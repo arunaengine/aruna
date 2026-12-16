@@ -87,7 +87,7 @@ impl From<IoError> for RemoveNodeError {
 /// Removes the device from the realm config and deletes its redeemed secrets in one transaction,
 /// so a refused removal keeps them and no removed device can replay one. The outbox drain is
 /// woken after the commit, and the durable outbox row stays retryable if that wake fails.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RemoveNodeOperation {
     config: RemoveNodeConfig,
     state: RemoveNodeState,
@@ -399,11 +399,16 @@ mod tests {
     };
     use crate::onboarding::create_secret::{CreateSecretInput, CreateSecretOperation};
     use crate::onboarding::secret_state::secret_state_entry;
+    use aruna_core::backoff::conflict_backoff;
     use aruna_core::effects::{Effect, StorageEffect};
+    use aruna_core::events::{Event, StorageEvent};
     use aruna_core::onboarding::{OnboardingMode, OnboardingPurpose, OnboardingSecretState};
+    use aruna_core::operation::SubOperation;
     use aruna_core::structs::identity::realm::{RealmId, RealmNodeKind};
+    use aruna_core::task::{TaskEvent, TaskKey};
     use aruna_core::user::id::UserId;
     use aruna_runner::driver::{DriverContext, drive};
+    use std::time::Duration;
 
     fn node(seed: u8) -> NodeId {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
@@ -487,6 +492,121 @@ mod tests {
             (ONBOARDING_KEYSPACE, secret_record_key(enrollment_id)),
             (ONBOARDING_KEYSPACE, secret_state_key(enrollment_id)),
         ]
+    }
+
+    /// The record, state and expiry rows of a secret that `consumed_rows` stores.
+    fn redeemed(enrollment_id: Ulid) -> Vec<(KeySpace, Key)> {
+        let expiry = (ONBOARDING_KEYSPACE, secret_expiry_key(9, enrollment_id));
+        let mut rows = secret_keys(enrollment_id).to_vec();
+        rows.push(expiry);
+        rows
+    }
+
+    /// The admin's removal of device 2, which redeemed `enrollments`, as the eviction runs it: a
+    /// child that reruns a lost conflict, beside the removal that names each attempt's calls.
+    fn retried(
+        actor: &Actor,
+        enrollments: &[Ulid],
+    ) -> (Box<dyn SubOperation>, RemoveNodeOperation) {
+        let mut config = removal(actor, DeviceEvictionScope::RealmAdmin);
+        config.enrollments = enrollments.to_vec();
+        let operation = RemoveNodeOperation::new(config);
+        let IoCall::Child(child) = IoCall::retry(operation.clone(), node(2).as_bytes()) else {
+            panic!("a retry runs as a child");
+        };
+        (child, operation)
+    }
+
+    fn begin() -> Effect {
+        Effect::Storage(StorageEffect::StartTransaction { read: false })
+    }
+
+    /// The batch read the runner sends for the read `call` in transaction `txn_id`.
+    fn read_in(call: IoCall, txn_id: Ulid) -> Effect {
+        let IoCall::Read(reads) = call else {
+            panic!("expected a read");
+        };
+        let txn_id = Some(txn_id);
+        Effect::Storage(StorageEffect::BatchRead { reads, txn_id })
+    }
+
+    /// The answer to the read `call` with `values`, one per row.
+    fn read_answer(call: IoCall, values: Vec<Option<Value>>) -> Event {
+        let IoCall::Read(reads) = call else {
+            panic!("expected a read");
+        };
+        let values = reads.into_iter().map(|(_, key)| key).zip(values).collect();
+        Event::Storage(StorageEvent::BatchReadResult { values })
+    }
+
+    /// Answers one attempt of `child` in `txn_id` up to its commit: the config, admin state and
+    /// fence rows, no publisher and the secret rows. Each read runs in the transaction, and the
+    /// write goes with exactly `deletes`.
+    fn attempt(
+        child: &mut dyn SubOperation,
+        operation: &RemoveNodeOperation,
+        txn_id: Ulid,
+        [current, secrets]: [Vec<Option<Value>>; 2],
+        deletes: Vec<(KeySpace, Key)>,
+    ) {
+        let started = Event::Storage(StorageEvent::TransactionStarted { txn_id });
+        let read = read_in(operation.read_current(), txn_id);
+        assert_eq!(child.step(started).as_slice(), &[read]);
+        let page = Effect::Storage(StorageEffect::Iter {
+            key_space: DISTRIBUTION_PUBLISHER_KEYSPACE,
+            prefix: Some(node(2).as_bytes().to_vec().into()),
+            start: None,
+            limit: 1,
+            txn_id: Some(txn_id),
+        });
+        let rows = read_answer(operation.read_current(), current);
+        assert_eq!(child.step(rows).as_slice(), &[page]);
+        let read = read_in(operation.secret_reads(), txn_id);
+        let no_publisher = Event::Storage(StorageEvent::IterResult {
+            values: Vec::new(),
+            next_start_after: None,
+        });
+        assert_eq!(child.step(no_publisher).as_slice(), &[read]);
+        let written = child.step(read_answer(operation.secret_reads(), secrets));
+        assert!(matches!(
+            written.as_slice(),
+            [Effect::Storage(StorageEffect::BatchWrite { txn_id: Some(id), .. })] if *id == txn_id
+        ));
+        let commit = Effect::Storage(StorageEffect::CommitTransaction { txn_id });
+        let done = Event::Storage(StorageEvent::BatchWriteResult {
+            entries: Vec::new(),
+        });
+        if deletes.is_empty() {
+            assert_eq!(child.step(done).as_slice(), &[commit]);
+            return;
+        }
+        let txn_id = Some(txn_id);
+        let delete = Effect::Storage(StorageEffect::BatchDelete { deletes, txn_id });
+        assert_eq!(child.step(done).as_slice(), &[delete]);
+        let deleted = Event::Storage(StorageEvent::BatchDeleteResult {
+            entries: Vec::new(),
+        });
+        assert_eq!(child.step(deleted).as_slice(), &[commit]);
+    }
+
+    /// Loses the commit `child` waits for as its lost run `lost` (from 1), which starts a fresh
+    /// attempt after the backoff.
+    fn lose(child: &mut dyn SubOperation, lost: u32) {
+        let conflict = Event::Storage(StorageEvent::Error {
+            error: StorageError::TransactionConflict,
+        });
+        let index = usize::try_from(lost - 1).unwrap();
+        let backoff = Effect::Delay(conflict_backoff(index, node(2).as_bytes()));
+        assert_eq!(child.step(conflict).as_slice(), &[backoff]);
+        assert!(!child.is_complete());
+        assert_eq!(child.step(Event::Delayed).as_slice(), &[begin()]);
+    }
+
+    fn outcome(child: Box<dyn SubOperation>) -> Result<RealmConfigDocument, RemoveNodeError> {
+        let Event::Child(result) = child.finalize() else {
+            panic!("a child answers with its outcome");
+        };
+        result.take().expect("the outcome of a removal")
     }
 
     // The removal writes its rows in the transaction and wakes the drain after the commit.
@@ -612,6 +732,160 @@ mod tests {
             turn,
             Err(RemoveNodeError::DeviceNotFound { node_id: node(2) })
         );
+    }
+
+    // A lost commit reruns the removal after the backoff in a new transaction that reads the
+    // config, fence, publisher and secret rows again and deletes only what the new rows name.
+    #[test]
+    fn conflict_rereads_rows() {
+        let realm_id = RealmId::from_bytes([6u8; 32]);
+        let actor = actor(realm_id);
+        let document = realm_with_device(realm_id, &actor, actor.user_id);
+        let stored = Some(document.to_bytes(&actor).unwrap().into());
+        let current: Vec<Option<Value>> = vec![stored, None, None];
+        let ids = [3u8, 4].map(|seed| Ulid::from_bytes([seed; 16]));
+        let (mut child, operation) = retried(&actor, &ids);
+        assert_eq!(child.start().as_slice(), &[begin()]);
+        let mut secrets = consumed_rows(ids[0], node(2)).to_vec();
+        secrets.extend(consumed_rows(ids[1], node(2)));
+        let deletes: Vec<_> = ids.iter().flat_map(|&id| redeemed(id)).collect();
+        let rows = [current.clone(), secrets];
+        attempt(&mut *child, &operation, Ulid::from(1u128), rows, deletes);
+        lose(&mut *child, 1);
+
+        // Since the lost run, another node claimed one secret and the other one went.
+        let mut secrets = consumed_rows(ids[0], node(7)).to_vec();
+        secrets.extend([None, None]);
+        let rerun = Ulid::from(2u128);
+        attempt(
+            &mut *child,
+            &operation,
+            rerun,
+            [current, secrets],
+            Vec::new(),
+        );
+        let committed = StorageEvent::TransactionCommitted {
+            txn_id: rerun,
+            sequence: 1,
+        };
+        let wake = child.step(Event::Storage(committed));
+        assert!(matches!(wake.as_slice(), [Effect::Task(_)]));
+        let woken = TaskEvent::TimerScheduled {
+            key: TaskKey::DrainSyncOutbox,
+            after: Duration::ZERO,
+        };
+        assert!(child.step(Event::Task(woken)).is_empty());
+        assert!(child.is_complete());
+        let device = node(2).to_string();
+        let removed = outcome(child).expect("the rerun removes the device");
+        assert!(removed.nodes.iter().all(|entry| entry.node_id != device));
+    }
+
+    // The rerun judges its own reads: a group deletion pending since the lost run, a publisher
+    // found since, or a device already gone refuses it before any write.
+    #[test]
+    fn rerun_checks_again() {
+        let realm_id = RealmId::from_bytes([6u8; 32]);
+        let actor = actor(realm_id);
+        let document = realm_with_device(realm_id, &actor, actor.user_id);
+        let mut gone = document.clone();
+        gone.nodes
+            .retain(|entry| entry.node_id != node(2).to_string());
+        let mut fence = MembershipFence::default();
+        fence.pending.insert(Ulid::from_bytes([8u8; 16]));
+        let (_, _, fence) = fence.entry(realm_id).unwrap();
+        let ids = [Ulid::from_bytes([3u8; 16])];
+        let (_, operation) = retried(&actor, &ids);
+        let secrets = || consumed_rows(ids[0], node(2)).to_vec();
+        let stored = |config: &RealmConfigDocument| -> Option<Value> {
+            Some(config.to_bytes(&actor).unwrap().into())
+        };
+        let rows = |config: &RealmConfigDocument, fence: Option<Value>| {
+            read_answer(operation.read_current(), vec![stored(config), None, fence])
+        };
+        let page = |values: Vec<(Key, Value)>| {
+            let next_start_after = None;
+            Event::Storage(StorageEvent::IterResult {
+                values,
+                next_start_after,
+            })
+        };
+        let publisher = (Key::from(vec![1]), Value::from(vec![2]));
+        let found = read_answer(operation.secret_reads(), secrets());
+        let refusals = [
+            (
+                vec![rows(&document, Some(fence))],
+                RemoveNodeError::DeletionPending,
+            ),
+            (
+                vec![rows(&document, None), page(vec![publisher])],
+                RemoveNodeError::PublisherRemoval,
+            ),
+            (
+                vec![rows(&gone, None), page(Vec::new()), found],
+                RemoveNodeError::DeviceNotFound { node_id: node(2) },
+            ),
+        ];
+        for (events, refusal) in refusals {
+            let (mut child, _) = retried(&actor, &ids);
+            assert_eq!(child.start().as_slice(), &[begin()]);
+            let current = vec![stored(&document), None, None];
+            let first = Ulid::from(1u128);
+            let deletes = redeemed(ids[0]);
+            attempt(
+                &mut *child,
+                &operation,
+                first,
+                [current, secrets()],
+                deletes,
+            );
+            lose(&mut *child, 1);
+            let rerun = Ulid::from(2u128);
+            let started = StorageEvent::TransactionStarted { txn_id: rerun };
+            let mut effects = child.step(Event::Storage(started));
+            for event in events {
+                assert!(matches!(
+                    effects.as_slice(),
+                    [Effect::Storage(
+                        StorageEffect::BatchRead { .. } | StorageEffect::Iter { .. }
+                    )]
+                ));
+                effects = child.step(event);
+            }
+            let abort = Effect::Storage(StorageEffect::AbortTransaction { txn_id: rerun });
+            assert_eq!(effects.as_slice(), &[abort]);
+            assert_eq!(outcome(child), Err(refusal));
+        }
+    }
+
+    // Each lost commit reruns after a longer backoff up to the runner's limit; losing the last
+    // rerun too ends the removal with the conflict.
+    #[test]
+    fn conflicts_exhaust_retries() {
+        let realm_id = RealmId::from_bytes([6u8; 32]);
+        let actor = actor(realm_id);
+        let document = realm_with_device(realm_id, &actor, actor.user_id);
+        let stored = Some(document.to_bytes(&actor).unwrap().into());
+        let current: Vec<Option<Value>> = vec![stored, None, None];
+        let ids = [Ulid::from_bytes([3u8; 16])];
+        let (mut child, operation) = retried(&actor, &ids);
+        assert_eq!(child.start().as_slice(), &[begin()]);
+        let retries = RemoveNodeOperation::conflict_retries();
+        for run in 1..=retries + 1 {
+            let rows = [current.clone(), consumed_rows(ids[0], node(2)).to_vec()];
+            let txn_id = Ulid::from(u128::from(run));
+            attempt(&mut *child, &operation, txn_id, rows, redeemed(ids[0]));
+            if run <= retries {
+                lose(&mut *child, run);
+            }
+        }
+        let conflict = StorageEvent::Error {
+            error: StorageError::TransactionConflict,
+        };
+        assert!(child.step(Event::Storage(conflict)).is_empty());
+        assert!(child.is_complete());
+        let lost = RemoveNodeError::StorageError(StorageError::TransactionConflict);
+        assert_eq!(outcome(child), Err(lost));
     }
 
     #[tokio::test]

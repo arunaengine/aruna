@@ -180,14 +180,14 @@ impl EvictOwnerOperation {
             .filter(|(node, _)| *node == name)
             .map(|&(_, enrollment_id)| enrollment_id)
             .collect();
-        Ok(Next::Call(IoCall::child(RemoveNodeOperation::new(
-            RemoveNodeConfig {
-                actor: self.actor.clone(),
-                node_id,
-                scope: DeviceEvictionScope::RealmAdmin,
-                enrollments,
-            },
-        ))))
+        let removal = RemoveNodeOperation::new(RemoveNodeConfig {
+            actor: self.actor.clone(),
+            node_id,
+            scope: DeviceEvictionScope::RealmAdmin,
+            enrollments,
+        });
+        // Inbound config changes write the rows the removal reads, so a lost commit reruns it.
+        Ok(Next::Call(IoCall::retry(removal, node_id.as_bytes())))
     }
 
     fn removed(&mut self, result: IoResult, index: usize) -> Turn {
@@ -312,9 +312,9 @@ mod tests {
         }))
     }
 
-    /// The removal of `device` with the secrets of `seeds` it redeemed.
+    /// The removal of `device` with the secrets of `seeds` it redeemed, rerun on a lost conflict.
     fn removal(device: NodeId, seeds: &[u8]) -> IoCall {
-        IoCall::child(RemoveNodeOperation::new(RemoveNodeConfig {
+        let removal = RemoveNodeOperation::new(RemoveNodeConfig {
             actor: actor(node(1)),
             node_id: device,
             scope: DeviceEvictionScope::RealmAdmin,
@@ -322,7 +322,8 @@ mod tests {
                 .iter()
                 .map(|&seed| Ulid::from_bytes([seed; 16]))
                 .collect(),
-        }))
+        });
+        IoCall::retry(removal, device.as_bytes())
     }
 
     fn sorted(mut devices: Vec<NodeId>) -> Vec<NodeId> {
