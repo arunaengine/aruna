@@ -19,7 +19,7 @@ use aruna_core::structs::execution::job::pages::{InputPage, PageManifest, spec_e
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
-use aruna_core::structs::storage::blob::group_permission_path;
+use aruna_core::structs::storage::blob::{BucketInfo, group_permission_path};
 use aruna_core::types::GroupId;
 use aruna_ops_data::s3::bucket::write_guard::{BucketGuardError, BucketGuardOperation};
 use tracing::warn;
@@ -31,7 +31,7 @@ use super::super::submission_rules::{
 use super::super::submit_external::IngressNode;
 use super::here::{AcceptedSubmission, placement_failure};
 use crate::jobs::lifecycle::screen::{ScreenError, ScreenTask};
-use crate::jobs::output_access::OutputWriter;
+use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 use crate::jobs::records::pages::{LoadChainOperation, PageReadError, StoreEntriesOperation};
 use crate::jobs::records::verify::FamilyView;
 use aruna_core::job_request::{RequestIdentity, SubmissionRequest, SubmitJobError};
@@ -68,6 +68,12 @@ enum ForwardedStep {
     Screen(Box<RealmConfigDocument>),
     /// A plugin task's grants checked again on the inputs its pages brought.
     Rescreen(Box<RealmConfigDocument>),
+    /// The group of the next written bucket is confirmed before the bucket is guarded.
+    Owner(
+        Box<(RealmConfigDocument, RequestIdentity)>,
+        VecDeque<String>,
+        String,
+    ),
     Guard(
         Box<(RealmConfigDocument, RequestIdentity)>,
         VecDeque<String>,
@@ -123,6 +129,17 @@ impl Operation for AdmitForwardedOperation {
             ForwardedStep::Device(config) => {
                 let resolved = result.child::<ResolvedInputs, SubmitJobError>()?;
                 self.device_resolved(*config, resolved.map_err(device_refusal)?)
+            }
+            ForwardedStep::Owner(state, buckets, bucket) => {
+                match result.child::<BucketInfo, OutputAccessError>()? {
+                    Ok(_) => {
+                        self.step = ForwardedStep::Guard(state, buckets);
+                        Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))))
+                    }
+                    // Another group's bucket is refused as a missing one, never as what it is.
+                    Err(error @ OutputAccessError::NotFound(_)) => Err(refused(error.into())),
+                    Err(_) => Err(SubmissionRefusal::Unavailable),
+                }
             }
             ForwardedStep::Guard(state, buckets) => match result.child::<(), BucketGuardError>()? {
                 // Offered directories keep the write rules of their own paths.
@@ -350,15 +367,18 @@ impl AdmitForwardedOperation {
         self.guard(Box::new((config, identity)), written)
     }
 
-    /// Checks one written bucket per turn, then stores the request's input entries.
+    /// Checks one written bucket per turn, its owner before its kind, then stores the request's
+    /// input entries.
     fn guard(
         &mut self,
         state: Box<(RealmConfigDocument, RequestIdentity)>,
         mut buckets: VecDeque<String>,
     ) -> ForwardedNext {
         if let Some(bucket) = buckets.pop_front() {
-            self.step = ForwardedStep::Guard(state, buckets);
-            return Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))));
+            let scope = (self.request.spec.group_id, self.node()?.local);
+            let owner = OutputAccessOperation::new(None, scope, &bucket);
+            self.step = ForwardedStep::Owner(state, buckets, bucket);
+            return Ok(Next::Call(IoCall::child(owner)));
         }
         let store = StoreEntriesOperation::request(
             state.1.submission_id,
@@ -742,18 +762,58 @@ mod tests {
         );
     }
 
-    // When the holder is the ingress node, its workspace and outputs are its own and guarded.
+    // When the holder is the ingress node, its workspace and outputs are its own and guarded,
+    // each once the run's group is known to own it.
     #[test]
     fn holder_buckets_guarded() {
         let mut config = Family::new([4; 32]).config;
         config.seed_job_control(node(1), 0);
         let mut admit = written_on(node(1));
-        let guard = IoCall::child(BucketGuardOperation::new("work"));
-        assert_eq!(admit.check_request(config, node(1)), Ok(Next::Call(guard)));
-        let ForwardedStep::Guard(_, rest) = &admit.step else {
-            panic!("the outputs wait for their guard, at {:?}", admit.step);
+        let scope = (admit.request.spec.group_id, node(1));
+        let owner = IoCall::child(OutputAccessOperation::new(None, scope, "work"));
+        assert_eq!(admit.check_request(config, node(1)), Ok(Next::Call(owner)));
+        let ForwardedStep::Owner(_, rest, bucket) = &admit.step else {
+            panic!("the outputs wait for their owner check, at {:?}", admit.step);
         };
+        assert_eq!(bucket, "work");
         assert_eq!(rest, &VecDeque::from(["results".to_string()]));
+    }
+
+    // A written bucket of another group, a table bucket among them, is refused as a missing one
+    // before its kind is read; a bucket of the run's group goes on to its guard.
+    #[test]
+    fn foreign_table_hidden() {
+        use aruna_core::structs::storage::format::Compression;
+        let waiting = || {
+            let mut admit = operation(Some(local_ingress()));
+            let state = (Family::new([4; 32]).config, request().identity().unwrap());
+            let bucket = "lake".to_string();
+            admit.step = ForwardedStep::Owner(Box::new(state), VecDeque::new(), bucket);
+            admit
+        };
+        let missing = || OutputAccessError::NotFound("lake".to_string());
+        let reason = SubmitJobError::from(missing()).to_string();
+        assert_eq!(reason, "invalid workspace: s3://lake: output bucket not found");
+        assert_eq!(
+            waiting().next(child(Err::<BucketInfo, _>(missing()))),
+            Err(SubmissionRefusal::Invalid { reason })
+        );
+        let owned = BucketInfo {
+            group_id: payload().group_id,
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            created_by: user(),
+            cors_configuration: None,
+            storage_routing: Vec::new(),
+            placement_policies: Vec::new(),
+            placement_policy_generation: 0,
+            compression: Compression::Off,
+            distribution: None,
+        };
+        let mut admit = waiting();
+        let guard = IoCall::child(BucketGuardOperation::new("lake"));
+        let answer = admit.next(child(Ok::<_, OutputAccessError>(owned)));
+        assert_eq!(answer, Ok(Next::Call(guard)));
+        assert!(matches!(admit.step, ForwardedStep::Guard(..)), "{:?}", admit.step);
     }
 
     // A device holds no output bucket: the holder pins its outputs here and checks each write
