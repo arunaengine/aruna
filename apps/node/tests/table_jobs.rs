@@ -14,7 +14,7 @@ use aruna_compute::registry::ExecutorRegistry;
 use aruna_core::query::FileFormat;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::{ComputeResources, ExecutionSpec, JobPayload};
-use aruna_core::structs::execution::job::local::{AttemptIntent, JobRecord};
+use aruna_core::structs::execution::job::local::{AttemptIntent, JobClaim, JobRecord};
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
 use aruna_core::structs::placement::record::FIRST_GRANTABLE_HANDLE;
 use aruna_core::structs::storage::blob::group_permission_path;
@@ -22,7 +22,8 @@ use aruna_core::structs::storage::table_job::{FinishError, TableFinish, TableJob
 use aruna_core::structured_id::{BucketId, PlacementHandle};
 use aruna_ops_data::s3::bucket::table::ReadTableOperation;
 use aruna_ops_data::testing::fresh_job_id;
-use aruna_ops_work::jobs::store::job_calls::{self, ClaimOutcome};
+use aruna_ops_work::jobs::JOB_LEASE_MS;
+use aruna_ops_work::jobs::store::job_calls;
 use aruna_ops_work::jobs::store::{JobMutation, row_calls};
 use aruna_ops_work::jobs::workflow::table::finish::FinishTableOperation;
 use aruna_query::job::{JOB_PROTOCOL, JobSource, JobSpec, JobTable, JobTask, StagedInput};
@@ -270,13 +271,16 @@ async fn claimed(seed: &SeedNode, lake: &Lake, table: &TableJob) -> TestResult<(
     };
     let now = unix_timestamp_millis();
     let payload = JobPayload::Execution(spec);
-    let record = JobRecord::new(job_id, payload, seed.user_id, node_id, now, now, None);
+    let mut record = JobRecord::new(job_id, payload, seed.user_id, node_id, now, now, None);
+    // One write with the claim set: a queued row would let the node's drain claim it first.
+    let token = Ulid::generate();
+    record.state = JobState::Claimed;
+    record.claim = Some(JobClaim {
+        holder_node_id: node_id,
+        claim_token: token,
+        lease_expires_ms: now.saturating_add(JOB_LEASE_MS),
+    });
     drive(row_calls::insert_job(&record), context).await?;
-    let claim = job_calls::claim_job(job_id, node_id, unix_timestamp_millis());
-    let ClaimOutcome::Claimed(record) = drive(claim, context).await? else {
-        return Err("the job was not claimed".into());
-    };
-    let token = record.claim.ok_or("no claim")?.claim_token;
     // A job commits only after an attempt ran, so its intent and control row exist.
     let intent = AttemptIntent {
         attempt_no: 1,
