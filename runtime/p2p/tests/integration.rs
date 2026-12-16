@@ -623,14 +623,14 @@ async fn export_body_capped() -> Result<(), Box<dyn std::error::Error>> {
     let peer = handle.node_id();
 
     let body = b"abc".to_vec();
-    let ask = handle.frame_request(peer, Alpn::Bao, &frame, &shape);
+    let ask = handle.frame_request(peer, Alpn::Metadata, &frame, &shape);
     let (asked, answered) = tokio::join!(ask, answer_export(&mut stream_rx, &body));
     let reply = answered?;
     let answer = asked.map_err(|error| error.message)?;
     assert_eq!(answer, [reply, body].concat());
 
     let body = vec![0u8; usize::try_from(metadata_body_limit(0))? + 1];
-    let ask = handle.frame_request(peer, Alpn::Bao, &frame, &shape);
+    let ask = handle.frame_request(peer, Alpn::Metadata, &frame, &shape);
     let (asked, answered) = tokio::join!(ask, answer_export(&mut stream_rx, &body));
     answered?;
     let refused = asked.expect_err("a body past the request's bound must fail the read");
