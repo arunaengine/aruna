@@ -1042,7 +1042,10 @@ fn refuses_left_attempts() {
         "job {logical} (cleanup owed): docker executor of backend lab, handle docker-attempt, \
          attempt epoch 1\n"
     );
-    assert!(text.starts_with("2 job attempts on outside executors"), "{text}");
+    assert!(
+        text.starts_with("2 job attempts on outside executors"),
+        "{text}"
+    );
     assert!(text.contains(&running) && text.contains(&owed), "{text}");
     assert!(text.contains("--abandon-attempts"), "{text}");
     assert_eq!(snapshot(&path), before);

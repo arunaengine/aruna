@@ -12,9 +12,9 @@ use super::{Rewrites, decode_error, rewritten};
 use crate::explorer::ExplorerError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    DEDUP_INDEX_KEYSPACE, FAMILY_ALIAS_KEYSPACE, FAMILY_CONFLICT_KEYSPACE,
-    FAMILY_PENDING_KEYSPACE, FAMILY_RECORD_KEYSPACE, JOB_ENTRY_KEYSPACE, JOB_KEYSPACE,
-    JOB_RESERVATION_KEYSPACE, RUN_CRATE_KEYSPACE,
+    DEDUP_INDEX_KEYSPACE, FAMILY_ALIAS_KEYSPACE, FAMILY_CONFLICT_KEYSPACE, FAMILY_PENDING_KEYSPACE,
+    FAMILY_RECORD_KEYSPACE, JOB_ENTRY_KEYSPACE, JOB_KEYSPACE, JOB_RESERVATION_KEYSPACE,
+    RUN_CRATE_KEYSPACE,
 };
 use aruna_core::structs::execution::job::family::{
     EffectiveResources, JobAdmissionRecord, JobFamilyId, JobFamilyRecord, JobRecordEnvelope,

@@ -82,14 +82,20 @@ pub(super) fn stale_pages(
             continue;
         }
         // A page key is its submission and the digest of the page's stored bytes.
-        let digest = key.get(32..).and_then(|digest| <[u8; 32]>::try_from(digest).ok());
+        let digest = key
+            .get(32..)
+            .and_then(|digest| <[u8; 32]>::try_from(digest).ok());
         let read = digest.map(|digest| (stored_page(&value, &digest), digest));
         match read {
             Some((Ok(_), _)) => {}
             Some((Err(_), digest)) if known_page(&value, &digest).is_ok() => {
                 stale.push(key.to_vec());
             }
-            _ => unknown.push(row_note(INPUT_PAGE_KEYSPACE, &key, "matches no known shape")),
+            _ => unknown.push(row_note(
+                INPUT_PAGE_KEYSPACE,
+                &key,
+                "matches no known shape",
+            )),
         }
     }
     Ok(stale)
