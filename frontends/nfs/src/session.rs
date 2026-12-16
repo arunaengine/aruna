@@ -154,7 +154,8 @@ impl SessionTable {
         );
         let replaced = self.replaced_by(request.client_id);
         // Nothing changes before the session fits, so a DELAY confirms nothing.
-        let (fore, dropped) = self.fit_budget(sender.host_id, proposed, &replaced)?;
+        let (fore, dropped) =
+            self.fit_budget(sender.host_id, request.client_id, proposed, &replaced)?;
         let back = ChannelAttributes {
             max_requests: 1,
             ..ChannelAttributes::negotiate(
@@ -271,12 +272,13 @@ impl SessionTable {
         }
     }
 
-    /// The fore channel a new session of `host_id` gets within CACHE_BUDGET and the sessions it
-    /// drops for room: sessions safe to drop, oldest first, then fewer slots, or DELAY when not
-    /// one slot fits. The sessions of `replaced` records leave anyway and count as free.
+    /// The fore channel a new session of `client_id` gets within CACHE_BUDGET and the sessions it
+    /// drops for room: sessions safe to drop that are not another client's saved CREATE_SESSION
+    /// result, oldest first, then fewer slots, or DELAY. Sessions of `replaced` records are free.
     fn fit_budget(
         &self,
         host_id: Ulid,
+        client_id: u64,
         fore: ChannelAttributes,
         replaced: &[u64],
     ) -> Result<(ChannelAttributes, Vec<[u8; 16]>), NfsStat4> {
@@ -294,6 +296,7 @@ impl SessionTable {
             if let Some(session) = self.sessions.get(id)
                 && !replaced.contains(&session.client_id)
                 && safe_to_drop(session)
+                && (session.client_id == client_id || !self.replayable(session.client_id, id))
             {
                 held -= session.reserved;
                 dropped.push(*id);
@@ -311,6 +314,15 @@ impl SessionTable {
             ..fore
         };
         Ok((fore, dropped))
+    }
+
+    /// Whether `session_id` is the saved CREATE_SESSION result of `client_id`. That client gets it
+    /// again when it retries a CREATE_SESSION whose reply it lost, so the session must stay.
+    fn replayable(&self, client_id: u64, session_id: &[u8; 16]) -> bool {
+        self.clients
+            .get(&client_id)
+            .and_then(|client| client.created.as_ref())
+            .is_some_and(|created| created.session_id == *session_id)
     }
 
     /// Removes one session with its place in the creation order and its reservation.

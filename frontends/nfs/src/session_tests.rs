@@ -463,6 +463,56 @@ async fn budget_keeps_replies() {
     assert_eq!(created.fore.max_requests, 1);
 }
 
+// A session whose CREATE_SESSION reply its client lost stays when another client of the host needs
+// room: that client waits with DELAY, and the retried CREATE_SESSION names a session that works.
+#[tokio::test]
+async fn budget_keeps_created() {
+    let now = Instant::now();
+    let mut table = SessionTable::new(1);
+    let caller = principal();
+    let first = table
+        .exchange(sender(&caller, 1), owner(0), [1; 8], now)
+        .expect("exchange");
+    let second = table
+        .exchange(sender(&caller, 1), owner(1), [1; 8], now)
+        .expect("exchange");
+    let charge = 64 * 1024;
+    let fore = ChannelAttributes {
+        max_requests: 1,
+        max_cached: (charge - size_of::<Session>() - size_of::<Slot>()) as u32,
+        ..proposal()
+    };
+    let count = CACHE_BUDGET / charge;
+    let mut sequence = first.sequence;
+    // Every session but the last keeps a reply; the reply of the last CREATE_SESSION was lost.
+    for number in 0..count {
+        let request = create_numbered(first.client_id, sequence, number, fore);
+        table
+            .create_session(sender(&caller, 1), request, now)
+            .expect("create");
+        sequence += 1;
+        if number + 1 < count {
+            let started = first_request(&mut table, number, now);
+            assert!(matches!(started, SlotDecision::Execute { .. }));
+            let reply = SlotReply::Uncached { digest: [1; 32] };
+            table.finish(&session(number), 0, reply);
+        }
+    }
+    let request = create_numbered(second.client_id, second.sequence, count, fore);
+    let refused = table.create_session(sender(&caller, 1), request, now);
+    assert_eq!(refused.unwrap_err(), NfsStat4::Delay);
+    let request = create_numbered(first.client_id, sequence - 1, count - 1, fore);
+    let (created, _) = table
+        .create_session(sender(&caller, 1), request, now)
+        .expect("replay");
+    assert_eq!(created.session_id, session(count - 1));
+    let started = first_request(&mut table, count - 1, now);
+    assert!(
+        matches!(started, SlotDecision::Execute { .. }),
+        "the replayed session exists"
+    );
+}
+
 // A host holds CLIENT_LIMIT client records. One more drops its oldest unconfirmed record, and
 // once every record is confirmed a new owner waits with DELAY while a known one is served.
 #[tokio::test]
