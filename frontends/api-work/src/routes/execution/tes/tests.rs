@@ -2039,6 +2039,7 @@ async fn refuses_unwritable_output() {
             let (status, payload) = created(state, owner, task).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "narrowed: {narrowed}");
             assert_eq!(payload["status_code"], 403);
+            assert_eq!(payload["msg"], "forbidden", "narrowed: {narrowed}");
         }
     }
 }
