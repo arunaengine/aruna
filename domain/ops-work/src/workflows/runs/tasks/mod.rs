@@ -606,11 +606,14 @@ impl RunTaskOperation {
         };
         let mut node = self.node.clone();
         node.now_ms = self.now_ms.max(node.now_ms);
+        // Without a caller's token only a holder admits the child, so it takes a family this node
+        // holds, if any, and this node admits, polls and cancels it itself.
         let submit = SubmitExternalOperation::new(submission, Some(node))
             .with_precaptured(self.run.captured_remote.clone())
             .with_path_restrictions(self.run.path_restrictions.clone())
             .with_disabled(self.disabled.clone())
-            .disallow_encrypted(!self.run.protected);
+            .disallow_encrypted(!self.run.protected)
+            .local_family(true);
         self.step = TaskStep::Submit;
         Ok(Next::Call(IoCall::child(submit)))
     }

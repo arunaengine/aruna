@@ -683,3 +683,56 @@ fn classifies_submit_refusals() {
         }
     }
 }
+
+// A task submits its child into a family this coordinator holds, whatever family the child's own
+// key falls into, then polls the child in its own projection and cancels it as the run's creator.
+#[test]
+fn follows_child_here() {
+    use crate::jobs::lifecycle::cancel::CancelFamilyOperation;
+    use aruna_core::structs::execution::job::family::SubmissionId;
+
+    let (run, start) = (sample_run(), start_task());
+    let key = task_key_of(&start.task_key_seed);
+    let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
+    assert!(matches!(task.submit(), Ok(Next::Call(IoCall::Read(_)))));
+    let occurrence = task_number(&start);
+    let submission = ExternalSubmission {
+        spec: task_spec(&run, &start, &key).expect("child spec"),
+        created_by: run.created_by,
+        scope: SubmissionScope::Keyed(child_key(run.run_id, &key, occurrence, start.attempt)),
+        workspace_mode: WorkspaceMode::None,
+        workspace_bucket: None,
+        retention_ms: RETENTION_MS,
+        auth_token: None,
+    };
+    let submit = SubmitExternalOperation::new(submission, Some(ingress()))
+        .disallow_encrypted(true)
+        .local_family(true);
+    let submitted = task.next(IoResult::Values(vec![None]));
+    assert_eq!(submitted, Ok(Next::Call(IoCall::child(submit))));
+
+    let job_id = JobId::from_bytes([9; 16]);
+    let accepted = AcceptedSubmission {
+        job_id,
+        created: true,
+        submission_id: SubmissionId([1; 32]),
+        state: LogicalJobState::Queued,
+    };
+    let recorded = task.next(child(Ok::<_, SubmitJobError>(accepted)));
+    assert!(
+        matches!(recorded, Ok(Next::Call(IoCall::Child(_)))),
+        "{recorded:?}"
+    );
+    let poll = FamilyProjectionOperation::new(job_id, 0).for_reader(run.created_by);
+    let polled = task.next(child(Ok::<_, CatalogError>(run.clone())));
+    assert_eq!(polled, Ok(Next::Call(IoCall::child(poll))));
+
+    let mut stored = task_record(&run, &start, &key, RunState::Queued);
+    stored.child_job_id = Some(job_id);
+    let serving = (run.node_id, run.realm_id);
+    let mut stop = StopTasksOperation::new(run.clone(), serving, Some(start.name.clone()));
+    assert!(matches!(stop.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let cancel = CancelFamilyOperation::new(&creator_auth(&run), job_id, None, Some(serving), 0);
+    let tasks = child(Ok::<_, CatalogError>(vec![stored]));
+    assert_eq!(stop.next(tasks), Ok(Next::Call(IoCall::child(cancel))));
+}
