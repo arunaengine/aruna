@@ -39,6 +39,7 @@ pub enum ExportAsk {
     Profile {
         profile_id: Ulid,
         expected_revision: Ulid,
+        metadata_bytes: u64,
     },
 }
 
@@ -135,6 +136,7 @@ impl Operation for ExportServeOperation {
                     ExportAsk::Profile {
                         profile_id,
                         expected_revision,
+                        metadata_bytes,
                     } => {
                         if !admits_profile_peer(&config, self.peer, realm_id) {
                             return refused(MetadataReadError::Forbidden);
@@ -142,9 +144,10 @@ impl Operation for ExportServeOperation {
                         if !holds_metadata_id(&config, realm_id, node, *profile_id) {
                             return refused(MetadataReadError::Unavailable);
                         }
+                        let bytes = (*metadata_bytes).min(local_bytes);
                         let local =
                             ProfileLocalOperation::new(realm_id, *profile_id, *expected_revision);
-                        self.call(ExportStage::Export(local_bytes), IoCall::child(local))
+                        self.call(ExportStage::Export(bytes), IoCall::child(local))
                     }
                 }
             }

@@ -44,11 +44,13 @@ pub(super) struct ForwardSubmissionOperation {
 type ForwardNext = Result<Next<AcceptedSubmission>, SubmitJobError>;
 
 impl ForwardSubmissionOperation {
+    /// `operation` is the request operation the caller used, which the holder judges it as.
     pub(super) fn new(
         request: &SubmissionRequest,
         identity: &RequestIdentity,
         holders: Vec<NodeId>,
         auth_token: Option<AuthToken>,
+        operation: &str,
     ) -> Self {
         let has_token = auth_token.is_some();
         let frame = auth_token.and_then(|auth_token| {
@@ -56,6 +58,7 @@ impl ForwardSubmissionOperation {
                 auth_token,
                 submission_id: identity.submission_id,
                 request: Box::new(request.clone()),
+                operation: operation.to_string(),
             };
             encode_message(&message)
                 .inspect_err(|error| warn!(error = %error, "Submission frame does not encode"))
@@ -196,7 +199,7 @@ mod tests {
     fn forward(token: Option<AuthToken>) -> ForwardSubmissionOperation {
         let request = request();
         let identity = request.identity().expect("identity derives");
-        ForwardSubmissionOperation::new(&request, &identity, vec![node(2), node(3)], token)
+        ForwardSubmissionOperation::new(&request, &identity, vec![node(2), node(3)], token, "rest")
     }
 
     fn token() -> Option<AuthToken> {
@@ -236,6 +239,33 @@ mod tests {
             forward(None).first(),
             Err(SubmitJobError::PlacementUnavailable(_))
         ));
+    }
+
+    // The holder learns the request operation the caller used; the frame decodes with it.
+    #[test]
+    fn sends_caller_operation() {
+        let request = request();
+        let identity = request.identity().expect("identity derives");
+        let operation = "mcp:submit_job";
+        let holders = vec![node(2)];
+        let mut sender =
+            ForwardSubmissionOperation::new(&request, &identity, holders, token(), operation);
+        let Ok(Next::Call(IoCall::Effect(effect))) = sender.first() else {
+            panic!("a holder is asked");
+        };
+        let Effect::Net(NetEffect::MetadataRequest(sent)) = *effect else {
+            panic!("the request goes over the metadata transport");
+        };
+        let expected = MetadataTransportMessage::ForwardJobSubmission {
+            auth_token: token().expect("bearer token"),
+            submission_id: identity.submission_id,
+            request: Box::new(request),
+            operation: operation.to_string(),
+        };
+        assert_eq!(
+            decode_message(&sent.frame).expect("frame decodes"),
+            expected
+        );
     }
 
     // An unreachable or unwilling holder leaves the next one to answer.
@@ -283,7 +313,8 @@ mod tests {
         let tag = aruna_core::structs::execution::job::input::PLUGIN_WORK_TAG.to_string();
         request.spec.tags.insert(tag, ulid::Ulid::nil().to_string());
         let identity = request.identity().expect("identity derives");
-        ForwardSubmissionOperation::new(&request, &identity, vec![node(2), node(3)], token())
+        let holders = vec![node(2), node(3)];
+        ForwardSubmissionOperation::new(&request, &identity, holders, token(), "rest")
     }
 
     fn invalid(peer: NodeId) -> IoResult {

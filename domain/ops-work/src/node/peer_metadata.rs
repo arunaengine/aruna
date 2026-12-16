@@ -239,12 +239,14 @@ impl MetadataPeerOperation {
                 auth_token,
                 submission_id,
                 request,
+                operation,
             } => {
                 let heartbeats = std::mem::take(&mut self.node.heartbeats);
                 let node = ingress_node(serving, heartbeats, now_ms);
                 let admit =
                     AdmitForwardedOperation::new(peer, auth_token, submission_id, *request, node)
-                        .with_disabled(self.node.disabled.clone());
+                        .with_disabled(self.node.disabled.clone())
+                        .with_operation(operation);
                 self.ask(Asked::Submission, admit)
             }
             Message::QueryLaunchClosure { launch } => {

@@ -347,6 +347,8 @@ pub enum MetadataTransportMessage {
         auth_token: AuthToken,
         submission_id: SubmissionId,
         request: Box<SubmissionRequest>,
+        /// The request operation the caller used, which the holder judges the run's writes as.
+        operation: String,
     },
     ForwardedJobSubmission {
         result: Result<SubmissionAck, SubmissionRefusal>,
@@ -489,6 +491,7 @@ pub enum MetadataTransportMessage {
         config_digest: [u8; 32],
         profile_id: Ulid,
         expected_revision: Ulid,
+        metadata_bytes: u64,
     },
     GroupDeletion {
         auth_token: Option<AuthToken>,
@@ -1005,12 +1008,9 @@ pub fn metadata_body_limit(metadata_bytes: u64) -> u64 {
 /// body of at most its metadata plus the envelope.
 pub fn request_shape(message: &MetadataTransportMessage) -> FrameShape {
     let body_cap = match message {
-        MetadataTransportMessage::ForwardExportDocument { metadata_bytes, .. } => {
+        MetadataTransportMessage::ForwardExportDocument { metadata_bytes, .. }
+        | MetadataTransportMessage::ForwardExportProfile { metadata_bytes, .. } => {
             Some(metadata_body_limit(*metadata_bytes))
-        }
-        // The channel carries one Profile document; the holder caps the body.
-        MetadataTransportMessage::ForwardExportProfile { .. } => {
-            Some(metadata_body_limit(u64::MAX))
         }
         _ => None,
     };
