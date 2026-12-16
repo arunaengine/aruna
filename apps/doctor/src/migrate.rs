@@ -30,6 +30,7 @@ use aruna_core::keyspaces::{
     USAGE_STATS_KEYSPACE, USER_SESSION_KEYSPACE, WITNESS_DEADLINE_KEYSPACE,
 };
 use aruna_core::node::vault::NodeVaultKey;
+use aruna_core::onboarding::OnboardingPhase;
 use aruna_core::plugin_installs::PluginInstall;
 use aruna_core::plugin_runs::{
     ForwardRow, JOURNAL_ROW, PENDING_ROW, PluginRun, RUN_ROW, SourceEvent,
@@ -335,9 +336,7 @@ fn run_steps(
         || Path::new(database_path).join("document-sync"),
         Path::to_path_buf,
     );
-    let finished = db.keyspace_exists(NODE_STATE_KEYSPACE)
-        && node_state(&db)?.is_some_and(|state| state.status == PersistedNodeStatus::Complete);
-    let sync_storage = sync_store(&sync_path, named.is_some(), finished)?;
+    let sync_storage = sync_store(&sync_path, named.is_some(), sync_ran(&db)?)?;
     let found_sync = sync_storage
         .as_ref()
         .map(|_| sync_path.display().to_string());
@@ -1012,13 +1011,13 @@ fn run_steps(
 /// The keyspace every document sync store holds.
 const SYNC_RECORDS: &str = "records";
 
-/// Opens the document sync store at `path`. A node opens it before it finishes its first start,
-/// so only an unfinished node may lack the default folder. A named folder, a link to a missing
-/// folder and a finished node must lead to a store.
+/// Opens the document sync store at `path`. Only a node that has not run its document sync may
+/// lack the default folder. A named folder, a link to a missing folder and a node whose sync ran
+/// (`synced`) must lead to a store.
 fn sync_store(
     path: &Path,
     named: bool,
-    finished: bool,
+    synced: bool,
 ) -> Result<Option<irokle::FjallStorage>, ExplorerError> {
     let refused = |found: &str| {
         ExplorerError::Refused(format!(
@@ -1034,7 +1033,7 @@ fn sync_store(
         }
         Ok(_) => {}
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-        Err(_) if named || finished => return Err(refused("no document sync store")),
+        Err(_) if named || synced => return Err(refused("no document sync store")),
         Err(_) => return Ok(None),
     }
     if !path.join(node_layout::FJALL_MARKER).try_exists()? {
@@ -1048,6 +1047,29 @@ fn sync_store(
         return Err(refused("a database without document sync records"));
     }
     Ok(Some(irokle::FjallStorage::from_database(sync_db)?))
+}
+
+/// Whether the node ran its document sync. It writes each fact only after it opened its sync
+/// store: a finished first start, the join phase after the realm documents arrived, and any row
+/// of the applied-ops keyspace, which only document apply writes.
+fn sync_ran(db: &OptimisticTxDatabase) -> Result<bool, ExplorerError> {
+    // Opening a missing keyspace would create it.
+    let state = if db.keyspace_exists(NODE_STATE_KEYSPACE) {
+        node_state(db)?
+    } else {
+        None
+    };
+    if state.is_some_and(|state| {
+        state.status == PersistedNodeStatus::Complete
+            || state.onboarding_phase == Some(OnboardingPhase::CoreDocumentsFetched)
+    }) {
+        return Ok(true);
+    }
+    if !db.keyspace_exists(APPLIED_OPS_KEYSPACE) {
+        return Ok(false);
+    }
+    let applied = db.keyspace(APPLIED_OPS_KEYSPACE, KeyspaceCreateOptions::default)?;
+    Ok(!db.read_tx().is_empty(&applied)?)
 }
 
 /// Node info documents in their older padded shape. An alpha.206 document is deleted instead.
@@ -1868,6 +1890,96 @@ mod tests {
             "a refused run creates no store"
         );
         assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
+    }
+
+    /// A joining node's state at `path`, stopped in onboarding `phase`.
+    fn joining_node(path: &Path, phase: aruna_core::onboarding::OnboardingPhase) {
+        use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
+        use aruna_core::structs::identity::node_state::PersistedNodeState;
+
+        node_state(path);
+        let rows = read(path, NODE_STATE_KEYSPACE);
+        let mut state: PersistedNodeState = postcard::from_bytes(&rows[NODE_STATE_KEY]).unwrap();
+        state.onboarding_phase = Some(phase);
+        let joining = postcard::to_allocvec(&state).unwrap();
+        write(path, NODE_STATE_KEYSPACE, vec![(NODE_STATE_KEY, joining)]);
+    }
+
+    #[test]
+    fn joining_needs_sync() {
+        use super::info_topics::cursor_key;
+        use crate::explorer::ExplorerError;
+        use aruna_core::document_apply::cursor::AppliedCursor;
+        use aruna_core::keyspaces::{APPLIED_OPS_KEYSPACE, NODE_STATE_KEYSPACE};
+        use aruna_core::onboarding::OnboardingPhase;
+        use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW};
+
+        // The join applied realm documents from its store on a named volume, then stopped
+        // waiting for placement: its phase is still the first one.
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        let database = path.to_str().unwrap();
+        joining_node(&path, OnboardingPhase::Bootstrapped);
+        let cursor = cursor_key(&irokle::TopicId::hash(b"realm-config"));
+        let applied = postcard::to_allocvec(&AppliedCursor::default()).unwrap();
+        write(
+            &path,
+            APPLIED_OPS_KEYSPACE,
+            vec![(cursor.as_slice(), applied)],
+        );
+        let named = temp.path().join("sync");
+        drop(irokle::FjallStorage::open(&named).unwrap());
+
+        let error = migrate_stores(database, None).unwrap_err();
+        assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        assert!(
+            !path.join("document-sync").exists(),
+            "a refused run creates no store"
+        );
+        assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
+
+        let output = migrate_stores(database, Some(named.as_path())).unwrap();
+        assert_eq!(output.sync_path, Some(named.display().to_string()));
+        assert_eq!(output.layout_after, Some(LAYOUT_NUMBER));
+    }
+
+    #[test]
+    fn fetched_needs_sync() {
+        use crate::explorer::ExplorerError;
+        use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+        use aruna_core::onboarding::OnboardingPhase;
+        use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
+
+        // The later join phase alone shows that the realm documents arrived through the store.
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        joining_node(&path, OnboardingPhase::CoreDocumentsFetched);
+
+        let error = migrate_stores(path.to_str().unwrap(), None).unwrap_err();
+
+        assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        assert!(
+            !path.join("document-sync").exists(),
+            "a refused run creates no store"
+        );
+        assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
+    }
+
+    #[test]
+    fn early_join_migrates() {
+        use aruna_core::onboarding::OnboardingPhase;
+        use aruna_core::structs::identity::node_layout::LAYOUT_NUMBER;
+
+        // A join that stopped before its sync applied anything may have no store at all.
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        joining_node(&path, OnboardingPhase::Bootstrapped);
+
+        let output = migrate_stores(path.to_str().unwrap(), None).unwrap();
+
+        assert_eq!(output.sync_path, None);
+        assert_eq!(output.layout_after, Some(LAYOUT_NUMBER));
+        assert!(!path.join("document-sync").exists());
     }
 
     #[test]

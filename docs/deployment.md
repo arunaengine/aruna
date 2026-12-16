@@ -697,8 +697,9 @@ on another host and run `migrate` of the new release on that copy, so a failure 
    `--sync-path` with that folder; the node's refusal message names it too. Mount the volume of the
    sync store first: `migrate` refuses a folder that holds no sync store (an empty folder or
    another database, such as `/data/craqle/store`), a link to a missing folder, and a missing store
-   of a node that finished its first start. It adds no keyspace and no row to a refused folder. The
-   output names the sync store it migrated in `sync_path`; `null` means there is none at
+   of a node whose document sync ran: it finished its first start, or it fetched or applied realm
+   documents through the sync while it joined. It adds no keyspace and no row to a refused folder.
+   The output names the sync store it migrated in `sync_path`; `null` means there is none at
    `/data/document-sync`, which is the case only for a node that stopped before it opened its
    document sync during its first start. As its last step, `migrate` writes the storage layout
    number of the new release into the database. The output shows the number before and after the
