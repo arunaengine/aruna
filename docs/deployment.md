@@ -702,9 +702,10 @@ on another host and run `migrate` of the new release on that copy, so a failure 
    The output names the sync store it migrated in `sync_path`; `null` means that no sync store
    was inspected, because none was named and none exists at `/data/document-sync`. A node whose
    sync store lives elsewhere therefore always needs `--sync-path`. As its last step, `migrate`
-   writes the storage layout number of the new release into the database. The output shows the number before and after the
-   run (`layout_before`, `layout_after`). A run that fails or lists `unknown_rows` or
-   `secrets_skipped` writes no number; see "A migrate that does not finish" below.
+   writes the storage layout number of the new release into the database. The output shows the
+   number before and after the run (`layout_before`, `layout_after`). A run that fails or lists
+   `unknown_rows` or `secrets_skipped` writes no number; see "A migrate that does not finish"
+   below.
 
 5. Start the node (`docker compose up -d`), check `http://127.0.0.1:3002/readyz`, and run
    `docker exec aruna /run/aruna-doctor info`. Keep the pre-upgrade backup until you are satisfied
