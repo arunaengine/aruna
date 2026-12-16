@@ -229,6 +229,12 @@ mod tests {
         value.map(|value| value.to_vec())
     }
 
+    /// `path` as a refusal prints it: absolute on this platform and quoted for a shell.
+    fn printed_path(path: &str) -> String {
+        let path = std::path::absolute(path).expect("absolute path");
+        shell_word(&path.display().to_string())
+    }
+
     #[tokio::test]
     async fn marks_fresh_store() {
         let temp = tempdir().expect("temp dir");
@@ -259,11 +265,8 @@ mod tests {
             refused.error,
             LayoutError::NeedsMigrate { stored: None, .. }
         ));
-        assert!(
-            refused
-                .to_string()
-                .contains("Run `aruna-doctor migrate /data`")
-        );
+        let default = format!("Run `aruna-doctor migrate {}`", printed_path("/data"));
+        assert!(refused.to_string().contains(&default), "{refused}");
         assert_eq!(refused.exit_code(), REFUSED_EXIT_CODE);
         assert_eq!(layout_row(&storage).await, None);
     }
@@ -304,11 +307,12 @@ mod tests {
             .await
             .expect_err("refused");
 
-        assert!(
-            refused
-                .to_string()
-                .contains("Run `aruna-doctor migrate /data --sync-path /sync`")
+        let named = format!(
+            "Run `aruna-doctor migrate {} --sync-path {}`",
+            printed_path("/data"),
+            printed_path("/sync")
         );
+        assert!(refused.to_string().contains(&named), "{refused}");
     }
 
     #[tokio::test]
