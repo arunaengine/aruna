@@ -177,9 +177,10 @@ impl Operation for RunTaskOperation {
             },
             TaskStep::CheckWrite(spec, pending) => match bucket_answer(result) {
                 Ok(_) => self.check_write(spec, pending),
-                Err(CatalogError::Forbidden | CatalogError::NotFound) => {
-                    self.refuse("the run's creator may not write a task output".into(), false)
-                }
+                Err(CatalogError::Forbidden | CatalogError::NotFound) => self.refuse(
+                    "the run's creator may not write a task output".into(),
+                    false,
+                ),
                 Err(error) => Err(error),
             },
             TaskStep::CheckEncryption(spec) => {

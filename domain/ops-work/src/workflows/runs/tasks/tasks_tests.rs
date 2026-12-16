@@ -479,9 +479,8 @@ async fn checks_restricted_outputs() {
             for (bucket, path) in output_paths(&spec).into_iter().rev() {
                 assert!(path.ends_with("/**"), "{path}");
                 let (auth, node) = (creator_auth(&run), run.node_id);
-                let access = || {
-                    ObjectAccessOperation::new(&auth, node, (&bucket, &path), Permission::WRITE)
-                };
+                let access =
+                    || ObjectAccessOperation::new(&auth, node, (&bucket, &path), Permission::WRITE);
                 assert_eq!(turn, Ok(Next::Call(IoCall::child(access()))));
                 let answer = drive(access(), &fixture.context).await;
                 match granted {
