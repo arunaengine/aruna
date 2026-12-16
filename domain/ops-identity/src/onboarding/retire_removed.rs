@@ -236,3 +236,291 @@ fn removals(
     });
     Ok(removed.collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::onboarding::list_secrets::OnboardingSecretEntry;
+    use crate::onboarding::secret_state::secret_state_entry;
+    use aruna_core::admin_documents::AdminDocumentOperation;
+    use aruna_core::calls::ChildOutcome;
+    use aruna_core::id::NodeId;
+    use aruna_core::onboarding::{OnboardingMode, OnboardingPurpose, OnboardingSecretState};
+    use aruna_core::reducer::AdminDocumentState;
+    use aruna_core::storage_entries::reducer_state_entry;
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::realm::RealmNodeKind;
+    use aruna_core::user::id::UserId;
+
+    /// When the realm config removed device 2, in Unix milliseconds.
+    const REMOVED_AT: u64 = 5_000;
+
+    fn node(seed: u8) -> NodeId {
+        iroh::SecretKey::from_bytes(&[seed; 32]).public()
+    }
+
+    fn realm() -> RealmId {
+        RealmId::from_bytes([8; 32])
+    }
+
+    fn owner() -> OnboardingMode {
+        let owner = UserId::local(Ulid::from_bytes([1; 16]), realm());
+        OnboardingMode::User { owner }
+    }
+
+    /// The reducer state row of a realm that added device 2 and server 3, then removed device 2.
+    fn removal_row() -> IoResult {
+        let realm_id = realm();
+        let user_id = UserId::local(Ulid::from_bytes([1; 16]), realm_id);
+        let actor = Actor {
+            node_id: node(1),
+            user_id,
+            realm_id,
+        };
+        let mut state = AdminDocumentState::new(AdminDocumentTarget::RealmConfig { realm_id });
+        let ensure = |node_id, kind| AdminDocumentOperation::ConfigNodeEnsured { node_id, kind };
+        let device = ensure(node(2), RealmNodeKind::User { owner: user_id });
+        state
+            .apply_operation(&actor, device, Ulid::from_parts(1_000, 1))
+            .unwrap();
+        let server = ensure(node(3), RealmNodeKind::Server);
+        state
+            .apply_operation(&actor, server, Ulid::from_parts(1_000, 2))
+            .unwrap();
+        let removed = AdminDocumentOperation::ConfigNodeRemoved {
+            node_id: node(2),
+            cutoffs: Vec::new(),
+        };
+        state
+            .apply_operation(&actor, removed, Ulid::from_parts(REMOVED_AT, 3))
+            .unwrap();
+        let (_, _, value) = reducer_state_entry(&state).unwrap();
+        IoResult::Values(vec![Some(value)])
+    }
+
+    fn answer<T, E>(result: Result<T, E>) -> IoResult
+    where
+        T: Send + std::fmt::Debug + PartialEq + 'static,
+        E: Send + std::fmt::Debug + PartialEq + 'static,
+    {
+        IoResult::Child(ChildOutcome::new(result))
+    }
+
+    /// A secret minted at `minted_ms` that `mode` binds, in `state`.
+    fn secret(
+        seed: u8,
+        minted_ms: u64,
+        mode: OnboardingMode,
+        state: OnboardingSecretState,
+    ) -> OnboardingSecretEntry {
+        let record = OnboardingSecretRecord {
+            enrollment_id: Ulid::from_parts(minted_ms, u128::from(seed)),
+            secret_hash: String::new(),
+            mode,
+            purpose: OnboardingPurpose::NodeEnrollment,
+            expires_at: 9,
+            claimed_node_id: None,
+        };
+        OnboardingSecretEntry { record, state }
+    }
+
+    fn finalizing(node_id: NodeId) -> OnboardingSecretState {
+        let node_id = node_id.to_string();
+        OnboardingSecretState::Finalizing { node_id }
+    }
+
+    fn consumed(node_id: NodeId) -> OnboardingSecretState {
+        let node_id = node_id.to_string();
+        OnboardingSecretState::Consumed { node_id }
+    }
+
+    /// The retirement of the secret of `seed` minted at `minted_ms` that `node_id` claimed.
+    fn retirement(seed: u8, minted_ms: u64, node_id: NodeId) -> IoCall {
+        let enrollment_id = Ulid::from_parts(minted_ms, u128::from(seed));
+        let claim = RetireClaim {
+            enrollment_id,
+            node_id: node_id.to_string(),
+            deleting: false,
+        };
+        IoCall::retry(claim, &enrollment_id.to_bytes())
+    }
+
+    /// The record and state rows of `entry` as one read answers them.
+    fn rows(entry: &OnboardingSecretEntry) -> IoResult {
+        let record = postcard::to_allocvec(&entry.record).unwrap();
+        let enrollment_id = entry.record.enrollment_id;
+        let (_, _, state) = secret_state_entry(enrollment_id, entry.state.clone()).unwrap();
+        IoResult::Values(vec![Some(ByteView::from(record)), Some(state)])
+    }
+
+    #[test]
+    fn retires_removed_claims() {
+        // The removed device's secrets minted before its removal go in every claimed state. A
+        // member's claim, unused and administrator secrets and a later secret stay.
+        let device = node(2);
+        let mut operation = RetireRemovedOperation::new(realm());
+        let first = IoCall::child(ListSecretsOperation::new(None));
+        assert_eq!(operation.first(), Ok(Next::Call(first)));
+        let after = ByteView::from(vec![7u8]);
+        let page = SecretPage {
+            entries: vec![
+                secret(10, 1_000, owner(), finalizing(device)),
+                secret(
+                    11,
+                    1_000,
+                    OnboardingMode::Server,
+                    OnboardingSecretState::Available,
+                ),
+                secret(12, 1_000, owner(), consumed(node(3))),
+            ],
+            next: Some(after.clone()),
+        };
+        let target = AdminDocumentTarget::RealmConfig { realm_id: realm() };
+        let read = IoCall::Read(vec![(DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target))]);
+        let turn = operation.next(answer(Ok::<_, ListSecretsError>(page)));
+        assert_eq!(turn, Ok(Next::Call(read)));
+        let turn = operation.next(removal_row());
+        assert_eq!(turn, Ok(Next::Call(retirement(10, 1_000, device))));
+        let second = IoCall::child(ListSecretsOperation::new(Some(after)));
+        let turn = operation.next(answer(Ok::<_, RetireRemovedError>(true)));
+        assert_eq!(turn, Ok(Next::Call(second)));
+
+        let reserved = OnboardingSecretState::Reserved {
+            node_id: device.to_string(),
+            expires_at: 0,
+        };
+        let page = SecretPage {
+            entries: vec![
+                secret(13, 2_000, owner(), consumed(device)),
+                secret(14, 9_000, owner(), finalizing(device)),
+                secret(15, 2_000, owner(), OnboardingSecretState::Available),
+                secret(16, 2_000, OnboardingMode::Management, consumed(node(3))),
+                secret(17, 2_000, owner(), reserved),
+            ],
+            next: None,
+        };
+        let turn = operation.next(answer(Ok::<_, ListSecretsError>(page)));
+        assert_eq!(turn, Ok(Next::Call(retirement(13, 2_000, device))));
+        let turn = operation.next(answer(Ok::<_, RetireRemovedError>(true)));
+        assert_eq!(turn, Ok(Next::Call(retirement(17, 2_000, device))));
+        // A secret that went since the scan counts as not retired.
+        let turn = operation.next(answer(Ok::<_, RetireRemovedError>(false)));
+        assert_eq!(turn, Ok(Next::Done(2)));
+    }
+
+    #[test]
+    fn claim_deletes_rows() {
+        // One write transaction reads the secret and deletes exactly its record, state and expiry
+        // rows while the removed node still holds it.
+        let entry = secret(10, 1_000, owner(), finalizing(node(2)));
+        let enrollment_id = entry.record.enrollment_id;
+        let mut claim = RetireClaim {
+            enrollment_id,
+            node_id: node(2).to_string(),
+            deleting: false,
+        };
+        assert_eq!(claim.transaction(), TransactionMode::Write);
+        assert_eq!(claim.first(), Ok(Next::Call(secret_reads(enrollment_id))));
+        let expiry = secret_expiry_key(entry.record.expires_at, enrollment_id);
+        let deletes = IoCall::Delete(vec![
+            (ONBOARDING_KEYSPACE, secret_record_key(enrollment_id)),
+            (ONBOARDING_KEYSPACE, secret_state_key(enrollment_id)),
+            (ONBOARDING_KEYSPACE, expiry),
+        ]);
+        assert_eq!(claim.next(rows(&entry)), Ok(Next::Call(deletes)));
+        assert_eq!(claim.next(IoResult::Done), Ok(Next::Done(true)));
+    }
+
+    #[test]
+    fn nothing_without_secrets() {
+        // A node without secrets, or with unused ones only, never reads the reducer state, and a
+        // realm without one has removed nothing.
+        let mut empty = RetireRemovedOperation::new(realm());
+        empty.first().unwrap();
+        let page = SecretPage {
+            entries: Vec::new(),
+            next: None,
+        };
+        let turn = empty.next(answer(Ok::<_, ListSecretsError>(page)));
+        assert_eq!(turn, Ok(Next::Done(0)));
+        let mut unused = RetireRemovedOperation::new(realm());
+        unused.first().unwrap();
+        let available = OnboardingSecretState::Available;
+        let page = SecretPage {
+            entries: vec![secret(11, 1_000, owner(), available)],
+            next: None,
+        };
+        let turn = unused.next(answer(Ok::<_, ListSecretsError>(page)));
+        assert_eq!(turn, Ok(Next::Done(0)));
+        let mut stateless = RetireRemovedOperation::new(realm());
+        stateless.first().unwrap();
+        let page = SecretPage {
+            entries: vec![secret(10, 1_000, owner(), finalizing(node(2)))],
+            next: None,
+        };
+        stateless
+            .next(answer(Ok::<_, ListSecretsError>(page)))
+            .unwrap();
+        let turn = stateless.next(IoResult::Values(vec![None]));
+        assert_eq!(turn, Ok(Next::Done(0)));
+    }
+
+    #[test]
+    fn retirement_is_idempotent() {
+        // A secret the removal transaction already deleted and one another node claimed since are
+        // kept without an error, and a rerun after the retirements deletes nothing.
+        let entry = secret(10, 1_000, owner(), finalizing(node(2)));
+        let claim = RetireClaim {
+            enrollment_id: entry.record.enrollment_id,
+            node_id: node(2).to_string(),
+            deleting: false,
+        };
+        let mut gone = claim.clone();
+        gone.first().unwrap();
+        let turn = gone.next(IoResult::Values(vec![None, None]));
+        assert_eq!(turn, Ok(Next::Done(false)));
+        let mut taken = claim;
+        taken.first().unwrap();
+        let other = secret(10, 1_000, owner(), finalizing(node(4)));
+        assert_eq!(taken.next(rows(&other)), Ok(Next::Done(false)));
+
+        let mut rerun = RetireRemovedOperation::new(realm());
+        rerun.first().unwrap();
+        let page = SecretPage {
+            entries: vec![secret(12, 1_000, owner(), consumed(node(3)))],
+            next: None,
+        };
+        rerun.next(answer(Ok::<_, ListSecretsError>(page))).unwrap();
+        assert_eq!(rerun.next(removal_row()), Ok(Next::Done(0)));
+    }
+
+    #[test]
+    fn unfit_answers_refused() {
+        // Each stage takes only its own answer, the state of another realm is refused, and a
+        // failed retirement ends the run with its cause.
+        let mut early = RetireRemovedOperation::new(realm());
+        early.first().unwrap();
+        let refused = early.next(IoResult::Done);
+        assert!(matches!(refused, Err(RetireRemovedError::StorageError(_))));
+        let page = SecretPage {
+            entries: vec![secret(10, 1_000, owner(), finalizing(node(2)))],
+            next: None,
+        };
+        let mut other = RetireRemovedOperation::new(RealmId::from_bytes([9; 32]));
+        other.first().unwrap();
+        let turn = other.next(answer(Ok::<_, ListSecretsError>(page.clone())));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
+        let mismatch = RetireRemovedError::AdminDocument(AdminDocumentError::TargetMismatch);
+        assert_eq!(other.next(removal_row()), Err(mismatch));
+
+        let mut failed = RetireRemovedOperation::new(realm());
+        failed.first().unwrap();
+        failed
+            .next(answer(Ok::<_, ListSecretsError>(page)))
+            .unwrap();
+        failed.next(removal_row()).unwrap();
+        let broken = || RetireRemovedError::StorageError(StorageError::TransactionConflict);
+        let turn = failed.next(answer(Err::<bool, _>(broken())));
+        assert_eq!(turn, Err(broken()));
+    }
+}
