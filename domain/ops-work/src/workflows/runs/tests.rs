@@ -3178,6 +3178,45 @@ async fn run_area_untracked() {
     assert!(event.path.ends_with("/results/out/final.bin"));
 }
 
+// A restricted creator's staging write is checked against its paths also in the run's own area:
+// a grant of the exact output prefix does not cover the staging key, a grant of the bucket does.
+#[tokio::test]
+async fn restricted_staging_checked() {
+    use aruna_core::structs::identity::auth::{PathRestriction, Permission};
+    use aruna_core::structs::storage::blob::{bucket_permission_path, object_permission_path};
+    use aruna_workflow_contract::ContractError;
+
+    for covered in [false, true] {
+        let runs = runs().await;
+        let (alice, node) = (runs.fixture.alice.clone(), runs.fixture.node);
+        let (realm_id, group) = (alice.realm_id, runs.fixture.group_a);
+        let output = match covered {
+            true => bucket_permission_path(realm_id, group, node, "results") + "/**",
+            false => object_permission_path(realm_id, group, node, "results", "hello"),
+        };
+        let marker = crate::workflows::workflow_path(realm_id, group);
+        let restrictions = [marker, output].map(|pattern| PathRestriction {
+            pattern,
+            permission: Permission::WRITE,
+        });
+        let mut auth = alice;
+        auth.path_restrictions = Some(restrictions.to_vec());
+        let request = runs.request(None, json!({"message": "Hola"}));
+        let record = runs.start(&auth, request).await.unwrap().record;
+        let staging = resolve(&record, "aruna-staging://step/tmp.bin").unwrap();
+        assert!(staging.owned);
+        let dir = tempfile::tempdir().unwrap();
+        let context = aruna_runner::testing::with_blob(&runs.fixture.context, dir.path()).await;
+        let body = super::data::WriteBody::Bytes(b"input".to_vec());
+        let routing = NodeRouting::default();
+        let op = super::data::WriteObjectOperation::new((record, node), routing, staging, body);
+        let answer = drive(op, &context).await.unwrap();
+        let uploaded = matches!(answer, HostRpcResult::UploadAck { .. });
+        let denied = matches!(answer, HostRpcResult::Failed(ContractError::Denied { .. }));
+        assert_eq!((uploaded, denied), (covered, !covered), "{answer:?}");
+    }
+}
+
 // Local empty-file reads of a standalone precaptured link check the link pin and keep its version.
 #[test]
 fn keeps_empty_link() {

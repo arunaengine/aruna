@@ -1260,7 +1260,10 @@ impl WriteObjectOperation {
         Ok(Next::Done(HostRpcResult::Failed(error)))
     }
 
+    /// A restricted creator's write is checked also in the run's own area, which its paths may
+    /// not cover, like the staging folder below an output prefix granted exactly.
     fn access(&self, target: &Target, permission: Permission) -> IoCall {
+        let checked = permission == Permission::WRITE && self.run.path_restrictions.is_some();
         IoCall::child(
             ObjectAccessOperation::new(
                 &creator_auth(&self.run),
@@ -1268,7 +1271,7 @@ impl WriteObjectOperation {
                 (&target.bucket, &target.key),
                 permission,
             )
-            .owned(target.owned),
+            .owned(target.owned && !checked),
         )
     }
 
@@ -1314,6 +1317,7 @@ impl WriteObjectOperation {
             quota_ceiling: ceiling,
             routing,
         })
+        .with_restrictions(self.run.path_restrictions.clone())
         .with_version_origin(Some(VersionOrigin::Job {
             run_id: self.run.run_id,
             started_by: Some(self.run.created_by),
