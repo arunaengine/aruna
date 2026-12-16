@@ -156,7 +156,7 @@ impl Operation for LocalRunOperation {
                     return Err(LocalExecutionError::Paused);
                 }
                 local_staging(&self.config.spec, self.config.workspace_mode)?;
-                self.guard(written_buckets(&self.config.spec, None, None))
+                self.access(written_buckets(&self.config.spec, None, None))
             }
             RunStep::Guard(_) => {
                 let RunStep::Guard(buckets) = std::mem::replace(&mut self.step, RunStep::Offers)
@@ -263,17 +263,18 @@ impl LocalRunOperation {
     /// Refuses a run that writes a table bucket before it takes a backend, one bucket per turn.
     fn guard(&mut self, mut buckets: VecDeque<String>) -> RunTurn {
         let Some(bucket) = buckets.pop_front() else {
-            return self.access(written_buckets(&self.config.spec, None, None));
+            self.step = RunStep::Offers;
+            return Ok(Next::Call(compute_call(ComputeEffect::Offers)));
         };
         self.step = RunStep::Guard(buckets);
         Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))))
     }
 
-    /// Refuses a run whose owner may not write a bucket it writes, one bucket per turn.
+    /// Refuses a run whose owner may not write a bucket it writes, one bucket per turn. It runs
+    /// before the table guards, so a table bucket of another group answers as a missing bucket.
     fn access(&mut self, mut buckets: VecDeque<String>) -> RunTurn {
         let Some(bucket) = buckets.pop_front() else {
-            self.step = RunStep::Offers;
-            return Ok(Next::Call(compute_call(ComputeEffect::Offers)));
+            return self.guard(written_buckets(&self.config.spec, None, None));
         };
         let owner = self.config.owner;
         let writer = (self.writer.clone())

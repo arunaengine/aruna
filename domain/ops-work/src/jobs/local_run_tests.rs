@@ -210,7 +210,8 @@ fn runs_off_refused() {
 
 #[test]
 fn table_outputs_refused() {
-    // A run whose output lands in a table bucket is refused before it takes a backend.
+    // A run whose output lands in a table bucket of its group is refused before it takes a
+    // backend, after the owner's write check of that bucket.
     let mut config = run_config(node(1), owner(2));
     config.spec.file_outputs.push(OutputSelection {
         container_path: "/out/rows.parquet".to_string(),
@@ -223,13 +224,38 @@ fn table_outputs_refused() {
         name: None,
         description: None,
     });
-    let mut run = local_run(config);
-    run.step = RunStep::Drain;
-    let guard = IoCall::child(BucketGuardOperation::new("lake"));
-    assert_eq!(run.next(drain(false)), Ok(Next::Call(guard)));
-    let refused = outcome::<(), _>(Err(BucketGuardError::TableBucket("lake".into())));
+    let group = config.spec.group_id;
+    let guarded = |answer: Result<(), BucketGuardError>| {
+        let mut run = local_run(config.clone());
+        run.step = RunStep::Drain;
+        let writer = OutputWriter::submitter(AuthContext::new(owner(2), REALM));
+        let check = OutputAccessOperation::new(Some(writer), (group, node(1)), "lake");
+        let checking = Ok(Next::Call(IoCall::child(check)));
+        assert_eq!(run.next(drain(false)), checking);
+        let guard = IoCall::child(BucketGuardOperation::new("lake"));
+        let owned = outcome::<_, OutputAccessError>(Ok(bucket_info(group)));
+        assert_eq!(run.next(owned), Ok(Next::Call(guard)));
+        run.next(outcome(answer))
+    };
+    let offers = Ok(Next::Call(compute_call(ComputeEffect::Offers)));
+    assert_eq!(guarded(Ok(())), offers);
+    let refused = guarded(Err(BucketGuardError::TableBucket("lake".into())));
     let table = SubmitJobError::TableBucket("lake".to_string());
-    assert_eq!(run.next(refused), Err(LocalExecutionError::Submit(table)));
+    assert_eq!(refused, Err(LocalExecutionError::Submit(table)));
+}
+
+fn bucket_info(group_id: Ulid) -> BucketInfo {
+    BucketInfo {
+        group_id,
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: owner(2),
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Compression::Off,
+        distribution: None,
+    }
 }
 
 // The owner must be allowed to write each output bucket of the device, as the transport's caller.
@@ -255,11 +281,9 @@ fn checks_output_access() {
     let checked = |answer: Result<BucketInfo, OutputAccessError>| {
         let mut run = local_run(config.clone()).with_writer(Some(writer.clone()));
         run.step = RunStep::Drain;
-        let guard = IoCall::child(BucketGuardOperation::new("results"));
-        assert_eq!(run.next(drain(false)), Ok(Next::Call(guard)));
         let check = OutputAccessOperation::new(Some(writer.clone()), (group, node(1)), "results");
-        let guarded = run.next(outcome::<(), BucketGuardError>(Ok(())));
-        assert_eq!(guarded, Ok(Next::Call(IoCall::child(check))));
+        let checking = Ok(Next::Call(IoCall::child(check)));
+        assert_eq!(run.next(drain(false)), checking);
         run.next(outcome(answer))
     };
     let (bucket, source) = ("results".to_string(), AuthorizeError::PermissionDenied);
@@ -278,19 +302,8 @@ fn checks_output_access() {
             SubmitJobError::InvalidWorkspace(_)
         ))
     ));
-    let info = BucketInfo {
-        group_id: group,
-        created_at: std::time::SystemTime::UNIX_EPOCH,
-        created_by: owner(2),
-        cors_configuration: None,
-        storage_routing: Vec::new(),
-        placement_policies: Vec::new(),
-        placement_policy_generation: 0,
-        compression: Compression::Off,
-        distribution: None,
-    };
-    let offers = Ok(Next::Call(compute_call(ComputeEffect::Offers)));
-    assert_eq!(checked(Ok(info)), offers);
+    let guard = IoCall::child(BucketGuardOperation::new("results"));
+    assert_eq!(checked(Ok(bucket_info(group))), Ok(Next::Call(guard)));
 }
 
 #[test]
@@ -709,6 +722,63 @@ async fn pins_output_destination() {
         panic!("expected an execution payload");
     };
     assert_eq!(spec.file_outputs[0].destination_node_id, Some(local));
+}
+
+// A bucket of another group, a table bucket among them, answers exactly as a missing one; the
+// owner's own table bucket is still refused as a table bucket.
+#[tokio::test]
+async fn hides_foreign_buckets() {
+    let (group, other) = (payload().group_id, Ulid::from_bytes([9u8; 16]));
+    let missing = lake_answer(None).await;
+    let text = "s3://lake: output bucket not found".to_string();
+    let hidden = LocalExecutionError::Submit(SubmitJobError::InvalidWorkspace(text));
+    assert_eq!(missing, Err(hidden));
+    assert_eq!(lake_answer(Some((other, false))).await, missing);
+    assert_eq!(lake_answer(Some((other, true))).await, missing);
+    let table = LocalExecutionError::Submit(SubmitJobError::TableBucket("lake".to_string()));
+    assert_eq!(lake_answer(Some((group, true))).await, Err(table));
+}
+
+/// The answer to the owner's run that writes bucket `lake`. `recorded` names the bucket's group
+/// and whether it is a table bucket; `None` leaves the bucket absent.
+async fn lake_answer(
+    recorded: Option<(Ulid, bool)>,
+) -> Result<SubmitJobResult, LocalExecutionError> {
+    use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
+    use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
+    use aruna_runner::testing::{seed_access, seed_bucket, write_value};
+
+    let ctx = test_ctx();
+    let local = node(1);
+    let scope = (REALM, payload().group_id, local);
+    let caller = seed_access(&ctx, scope, "none/**").await.user_id;
+    if let Some((group, table)) = recorded {
+        seed_bucket(&ctx, "lake", group, caller, Vec::new()).await;
+        if table {
+            let row = TableBucket {
+                incarnation: 1,
+                created_at_ms: 1,
+                created_by: caller,
+            };
+            let (key, value) = (bucket_key("lake"), row.to_bytes().unwrap());
+            write_value(&ctx.storage_handle, TABLE_BUCKET_KEYSPACE, key, value).await;
+        }
+    }
+    let config = realm_config(local, RealmNodeKind::User { owner: caller });
+    write_config(&ctx, &config, local).await;
+    let mut run = run_config(local, caller);
+    run.spec.file_outputs.push(OutputSelection {
+        container_path: "/out/rows.parquet".to_string(),
+        path_prefix: None,
+        destination_node_id: None,
+        destination: OutputDestination::S3 {
+            bucket: "lake".to_string(),
+            key: "rows.parquet".to_string(),
+        },
+        name: None,
+        description: None,
+    });
+    submit_local_execution(&ctx, run).await
 }
 
 /// One readable local object, seeded straight into the keyspaces a head read
