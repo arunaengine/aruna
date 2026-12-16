@@ -305,7 +305,7 @@ async fn evict_node(
     node_id: aruna_core::id::NodeId,
     scope: DeviceEvictionScope,
 ) -> ServerResult<()> {
-    let enrollments = claimed_enrollment(state, &node_id.to_string()).await?;
+    let enrollments = claimed_enrollments(state, &node_id.to_string()).await?;
     let config = RemoveNodeConfig {
         actor: Actor {
             node_id: state.get_node_id(),
@@ -314,7 +314,7 @@ async fn evict_node(
         },
         node_id,
         scope,
-        enrollments: enrollments.into_iter().collect(),
+        enrollments,
     };
     // Inbound config changes write the rows the removal reads, so a lost commit reruns it.
     let removal = || RemoveNodeOperation::new(config.clone());
@@ -336,12 +336,13 @@ async fn evict_node(
     Ok(())
 }
 
-/// Enrollment whose secret this node claimed, so an eviction can retire it.
-async fn claimed_enrollment(state: &Arc<ServerState>, node_id: &str) -> ServerResult<Option<Ulid>> {
+/// Every enrollment whose secret the node claimed, so an eviction retires them all.
+async fn claimed_enrollments(state: &Arc<ServerState>, node_id: &str) -> ServerResult<Vec<Ulid>> {
     let claimed = secrets_where(state, |entry| {
         entry.state.claimed_node_id() == Some(node_id)
     });
-    Ok((claimed.await?.into_iter().next()).map(|entry| entry.record.enrollment_id))
+    let entries = claimed.await?.into_iter();
+    Ok(entries.map(|entry| entry.record.enrollment_id).collect())
 }
 
 #[cfg(test)]

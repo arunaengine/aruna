@@ -446,6 +446,39 @@ async fn eviction_retires_secret() {
 }
 
 #[tokio::test]
+async fn evicts_every_claim() {
+    // A device that redeemed two secrets loses both with its removal, on either route.
+    let fixture = setup_devices().await;
+    let owned = [
+        redeemed_secret(&fixture, node(2)).await,
+        redeemed_secret(&fixture, node(2)).await,
+    ];
+    let status = revoke_user_device(
+        State(fixture.state.clone()),
+        UnrestrictedAuth(auth(fixture.owner)),
+        Path(node(2).to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let evicted = [
+        redeemed_secret(&fixture, node(3)).await,
+        redeemed_secret(&fixture, node(3)).await,
+    ];
+    let status = evict_device(
+        State(fixture.state.clone()),
+        Extension(Some(auth(fixture.admin))),
+        Path(node(3).to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    for enrollment_id in owned.into_iter().chain(evicted) {
+        assert!(!secret_stored(&fixture.state, enrollment_id).await);
+    }
+}
+
+#[tokio::test]
 async fn refuses_non_admin() {
     // Owning a device is not administering the realm: the admin route
     // refuses a plain member and an anonymous caller, and the device stays.
