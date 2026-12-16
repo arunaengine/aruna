@@ -195,8 +195,8 @@ impl DoctorValidationState {
 }
 
 impl DoctorValidationState {
-    /// Verifies `token` against the loaded realm state as the node does; a linked login is
-    /// resolved from the stored link of `driver_ctx`.
+    /// Verifies `token` as the node does: the issuing realm's config in `driver_ctx` decides its
+    /// revocation and the cutoffs of both ids, and a linked login is resolved from the stored link.
     async fn decode(
         &self,
         token: &str,
@@ -204,9 +204,7 @@ impl DoctorValidationState {
     ) -> Result<TokenClaims, ArunaBearerError> {
         let checks = TokenChecks {
             trust: IssuerTrust::Listed(self.trusted_realms.iter().copied().collect()),
-            revocation: RevocationCheck::Listed(
-                self.revoked_token_hashes.iter().cloned().collect(),
-            ),
+            revocation: RevocationCheck::Realm,
             linked_realm: self.linked_realm,
             keys: IssuerKeys::Uncached,
         };

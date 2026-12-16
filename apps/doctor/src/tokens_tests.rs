@@ -14,14 +14,16 @@ use aruna_api::auth::OidcValidator;
 use aruna_api::routes::onboarding::ListSecretsResponse;
 use aruna_api::server::state::ServerState;
 use aruna_api::server::{Server, ServerConfig};
-use aruna_core::auth::bearer_token_hash;
+use aruna_core::auth::{bearer_token_hash, user_cutoff_expiry, user_cutoff_hash};
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::keys::generate_signing_key;
 use aruna_core::keyspaces::{FEDERATION_KEYSPACE, REALM_CONFIG_KEYSPACE, USER_KEYSPACE};
 use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, SessionKind, TokenClaims};
-use aruna_core::structs::identity::realm::{OidcProviderConfig, RealmConfigDocument, RealmId};
+use aruna_core::structs::identity::realm::{
+    OidcProviderConfig, RealmConfigDocument, RealmId, TokenRevocation,
+};
 use aruna_core::structs::identity::user::User;
 use aruna_core::testing::EnvGuard;
 use aruna_core::user::id::UserId;
@@ -444,6 +446,38 @@ fn sign_aruna_token(signing_key: &SigningKey, claims: &TokenClaims) -> String {
     .unwrap()
 }
 
+/// Stores the config of `realm_id` with `revoked`, the revocation state the node judges by.
+async fn store_config(context: &DriverContext, realm_id: RealmId, revoked: Vec<TokenRevocation>) {
+    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    config.revoked_tokens = revoked;
+    let actor = Actor {
+        node_id: iroh::SecretKey::from_bytes(&[9; 32]).public(),
+        user_id: UserId::nil(realm_id),
+        realm_id,
+    };
+    let written = context
+        .storage_handle
+        .send_storage_effect(StorageEffect::Write {
+            key_space: REALM_CONFIG_KEYSPACE,
+            key: ByteView::from(realm_id.as_bytes().to_vec()),
+            value: config.to_bytes(&actor).unwrap().into(),
+            txn_id: None,
+        })
+        .await;
+    assert!(matches!(
+        written,
+        Event::Storage(StorageEvent::WriteResult { .. })
+    ));
+}
+
+/// A cutoff of every credential of `user_id` issued before `cutoff`.
+fn user_cutoff(user_id: UserId, cutoff: u64) -> TokenRevocation {
+    TokenRevocation {
+        token_hash: user_cutoff_hash(&user_id),
+        expires_at: user_cutoff_expiry(cutoff),
+    }
+}
+
 /// A federated session token of `claims`, signed by `signing_key`.
 fn federated_token(signing_key: &SigningKey, mut claims: TokenClaims) -> String {
     claims.sid = Some(Ulid::generate().to_string());
@@ -497,6 +531,11 @@ async fn revoked_token_blacklisted() {
     state.trusted_realms.insert(realm_id);
     state.revoked_token_hashes.insert(bearer_token_hash(&token));
     let context = DriverContext::storage_only(MemoryStorage::open());
+    let revoked = TokenRevocation {
+        token_hash: bearer_token_hash(&token),
+        expires_at: claims.exp,
+    };
+    store_config(&context, realm_id, vec![revoked]).await;
 
     let view = build_token_view(&token, &state, &context).await.unwrap();
 
@@ -521,11 +560,34 @@ async fn delegated_token_valid() {
     let mut state = DoctorValidationState::default();
     state.trusted_realms.insert(realm_id);
     let context = DriverContext::storage_only(MemoryStorage::open());
+    store_config(&context, realm_id, Vec::new()).await;
 
     let view = build_token_view(&token, &state, &context).await.unwrap();
 
     assert!(!view.is_blacklisted);
     assert!(matches!(view.valid, Valid::True));
+}
+
+#[tokio::test]
+async fn cutoff_ends_token() {
+    // An account-wide cutoff ends the token as on the node, though no token hash lists it.
+    let (realm_signing_key, realm_id, user_id) = aruna_token_fixture();
+    let claims = aruna_token_claims(realm_id, user_id);
+    let token = sign_aruna_token(&realm_signing_key, &claims);
+    let mut state = DoctorValidationState::default();
+    state.trusted_realms.insert(realm_id);
+    let context = DriverContext::storage_only(MemoryStorage::open());
+    store_config(&context, realm_id, Vec::new()).await;
+    let view = build_token_view(&token, &state, &context).await.unwrap();
+    assert!(matches!(view.valid, Valid::True));
+
+    store_config(&context, realm_id, vec![user_cutoff(user_id, claims.iat + 1)]).await;
+    let view = build_token_view(&token, &state, &context).await.unwrap();
+    assert!(!view.is_blacklisted);
+    match view.valid {
+        Valid::False { reason } => assert!(reason.contains("revoked")),
+        Valid::True => panic!("a token issued before the cutoff should be invalid"),
+    }
 }
 
 #[tokio::test]
@@ -537,6 +599,7 @@ async fn federated_session_judged() {
     state.trusted_realms.extend([realm_id, other_realm]);
     state.linked_realm = Some(realm_id);
     let context = DriverContext::storage_only(MemoryStorage::open());
+    store_config(&context, realm_id, Vec::new()).await;
 
     let local = federated_token(&realm_signing_key, aruna_token_claims(realm_id, user_id));
     let view = build_token_view(&local, &state, &context).await.unwrap();
@@ -552,16 +615,19 @@ async fn federated_session_judged() {
 
 #[tokio::test]
 async fn linked_login_judged() {
-    // A linked login is valid only while this realm's stored link names the token's user.
+    // A linked login is valid only while this realm's stored link names the token's user and
+    // no cutoff of the linked login ends it.
     let (realm_signing_key, realm_id, local) = aruna_token_fixture();
     let (_, _, via) = aruna_token_fixture();
     let mut claims = aruna_token_claims(realm_id, local);
     claims.via = Some(via.to_string());
+    let issued = claims.iat;
     let token = federated_token(&realm_signing_key, claims);
     let mut state = DoctorValidationState::default();
     state.trusted_realms.insert(realm_id);
     state.linked_realm = Some(realm_id);
     let context = DriverContext::storage_only(MemoryStorage::open());
+    store_config(&context, realm_id, Vec::new()).await;
 
     let view = build_token_view(&token, &state, &context).await.unwrap();
     match view.valid {
@@ -612,6 +678,13 @@ async fn linked_login_judged() {
 
     let view = build_token_view(&token, &state, &context).await.unwrap();
     assert!(matches!(view.valid, Valid::True));
+
+    store_config(&context, realm_id, vec![user_cutoff(via, issued + 1)]).await;
+    let view = build_token_view(&token, &state, &context).await.unwrap();
+    match view.valid {
+        Valid::False { reason } => assert!(reason.contains("revoked")),
+        Valid::True => panic!("a cutoff of the linked login should end the token"),
+    }
 }
 
 #[tokio::test]
