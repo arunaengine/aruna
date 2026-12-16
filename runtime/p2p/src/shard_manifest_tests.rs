@@ -128,13 +128,12 @@ async fn header_exchange_answers() {
     let header = widest_header();
     let serve = async {
         let asked = read_manifest_request(&mut holder).await;
-        write_manifest(&mut holder, &header).await.expect("holder answers");
-        asked
+        (asked, write_manifest(&mut holder, &header).await)
     };
     let exchange = exchange_header(&mut asker, &frame);
     let fetch = with_deadline(SHARD_IO_TIMEOUT, "reading", exchange);
-    let (asked, fetched) = tokio::join!(serve, fetch);
-    assert_eq!(asked, Ok(request()));
+    let (served, fetched) = tokio::join!(serve, fetch);
+    assert_eq!(served, (Ok(request()), Ok(())));
     assert_eq!(fetched, Ok(header));
 }
 
