@@ -341,9 +341,29 @@ if parsed.path.startswith("/api/v1/"):
         projection = "pending" if pending else os.environ.get("STUB_METADATA_STATE", "materialized")
         graph = [dict(e, name="changed") if change == "entity" and e["@id"] == "./" else e
                  for e in db["crate"]["@graph"]]
-        reply(200, {"raw": {"@context": db["crate"]["@context"], "@graph": graph},
-                    "winning_event_id": "e1", "projection_state": projection,
-                    "context_digest": "c1", "dataset_digest": "d1"})
+        raw = {"raw": {"@context": db["crate"]["@context"], "@graph": graph},
+               "winning_event_id": "e1", "projection_state": projection,
+               "context_digest": "c1", "dataset_digest": "d1"}
+        # A projection at other digests, as after a damaging upgrade, has no projected event id.
+        if projection == "materialized" and os.environ.get("STUB_UNPROJECTED") != role:
+            raw["projected_event_id"] = "e1"
+        reply(200, raw)
+    # The full view renders the projected graph: the root under the graph IRI, and on the new node
+    # in another entity order. STUB_ROCRATE_MISSING names a node whose projection does not answer.
+    if route == "/metadata/stub-document/rocrate" and query.get("view", "full") == "full" \
+            and db.get("crate"):
+        if os.environ.get("STUB_ROCRATE_MISSING") == role:
+            reply(503)
+        iri = db["metadata"]["graph_iri"]
+        rooted = lambda v: iri if v == "./" else {"@id": iri} if v == {"@id": "./"} else v
+        graph = [{k: rooted(v) for k, v in e.items()} for e in db["crate"]["@graph"]]
+        if change == "projection":
+            graph = [{k: v for k, v in e.items() if k != "description"} for e in graph]
+        if role == "new":
+            graph.reverse()
+        reply(200, {"rocrate": {"@context": db["crate"]["@context"], "@graph": graph},
+                    "total_data_entities": None, "returned_data_entities": None,
+                    "next_offset": None, "next_cursor": None, "revision": "e1"})
     reply(404)
 if user != "stub-access:stub-s3-secret":
     reply(403)
@@ -478,6 +498,8 @@ check_eq "every request goes to the loopback address" "" \
   "$(grep -v ' http://127\.0\.0\.1:[0-9]*/' "$CALLS")"
 check_has "objects are read from the new node" "$(grep ' new$' "$CALLS")" "/upgrade-check/multipart/parts.bin"
 check_has "metadata is read from the new node" "$(grep ' new$' "$CALLS")" "/metadata/stub-document/rocrate?view=raw"
+check_has "the projected RO-Crate is read from the new node" "$(grep ' new$' "$CALLS")" \
+  "/metadata/stub-document/rocrate new"
 check_eq "the document is created from an RO-Crate, the kind the release shows raw" "yes" \
   "$(python3 -c 'import json, sys; print("yes" if json.load(open(sys.argv[1])).get("crate") else "no")' \
     "$STATE/db.json")"
@@ -522,6 +544,11 @@ for fact in "node stub-peer" "user stub-user" "member stub-group" 'group stub-gr
   'metadata stub-document document_path "upgrade-check/record"' \
   'metadata stub-document updated_at "t2"' 'metadata stub-document winning_event_id "e1"' \
   'metadata stub-document entity {"@id": "./", "@type": "Dataset", "datePublished": "2026-12-15", "description": "Written by the old release", "name": "Upgrade check"}' \
+  'metadata stub-document projected_event_id equals winning_event_id' \
+  'metadata stub-document rocrate revision "e1"' \
+  'metadata stub-document rocrate @context "https://w3id.org/ro/crate/1.2/context"' \
+  'metadata stub-document rocrate entity {"@id": "https://w3id.org/aruna/stub-document", "@type": "Dataset", "datePublished": "2026-12-15", "description": "Written by the old release", "name": "Upgrade check"}' \
+  'metadata stub-document rocrate entity {"@id": "ro-crate-metadata.json", "@type": "CreativeWork", "about": {"@id": "https://w3id.org/aruna/stub-document"}' \
   "listing data/sequence.txt empty.txt multipart/parts.bin notes/readme.txt" \
   "object data/sequence.txt size 108894" "object data/sequence.txt sha256 " \
   "object notes/readme.txt etag " "object multipart/parts.bin size 6291457" \
@@ -579,7 +606,8 @@ for change in "body:-object data/sequence.txt sha256" "size:-object data/sequenc
   "etag:-object notes/readme.txt etag" "type:-object notes/readme.txt header content-type" \
   "meta:-object notes/readme.txt header x-amz-meta-written-by" "order:-listing data/sequence.txt" \
   "member:-member stub-group" "session:-session stub-session expires_at" \
-  "metadata:-metadata stub-document updated_at" "entity:-metadata stub-document entity"; do
+  "metadata:-metadata stub-document updated_at" "entity:-metadata stub-document entity" \
+  "projection:-metadata stub-document rocrate entity"; do
   run_check STUB_CHANGE="${change%%:*}" -- --old-image "$OLD" --new-image "$NEW"
   check_eq "a changed ${change%%:*} fails the check" 1 "$RC"
   check_has "the comparison names the changed ${change%%:*}" "$OUT" "${change#*:}"
@@ -656,6 +684,26 @@ run_check STUB_SUMMARY_LATE=1000 ARUNA_UPGRADE_METADATA_TIMEOUT_SECS=2 -- \
 check_eq "a summary that keeps answering 503 fails the check" 1 "$RC"
 check_has "the unanswered summary is named with its answer" "$OUT" \
   "the summary of the metadata document stub-document still answers 503 after 2s"
+
+# Case 15: the projected RO-Crate must read back on the old node, at its winning event, and stay
+# the same on the new node; raw and summary reads alone do not show a damaged projection.
+run_check STUB_CHANGE=projection -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a damaged projection fails the check" 1 "$RC"
+check_lacks "a damaged projection keeps the raw view" "$OUT" "-metadata stub-document entity"
+for node in old new; do
+  run_check STUB_UNPROJECTED="$node" -- --old-image "$OLD" --new-image "$NEW"
+  check_eq "a projection behind the winning event on the $node node fails the check" 1 "$RC"
+  check_has "the projected event id on the $node node is named" "$OUT" \
+    "metadata stub-document projected_event_id equals winning_event_id"
+  run_check STUB_ROCRATE_MISSING="$node" -- --old-image "$OLD" --new-image "$NEW"
+  check_eq "a projection missing on the $node node fails the check" 1 "$RC"
+  check_has "the missing projection on the $node node is named" "$OUT" \
+    'metadata stub-document rocrate @context "https://w3id.org/ro/crate/1.2/context"'
+done
+check_has "a projection missing on the new node is a failed read" "$OUT" "+rocrate unreadable"
+run_check STUB_UNPROJECTED=new -- --old-image "$OLD" --new-image "$NEW"
+check_has "the projected event id is named with both ids" "$OUT" \
+  '+metadata stub-document projected_event_id null is not winning_event_id "e1"'
 
 if ((FAILED > 0)); then
   printf '%d test(s) failed\n' "$FAILED" >&2

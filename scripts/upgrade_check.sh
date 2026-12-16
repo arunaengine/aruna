@@ -519,8 +519,31 @@ elif kind == "crate":
     body = json.loads(text)
     for field in ("projection_state", "winning_event_id", "context_digest", "dataset_digest"):
         lines.append("metadata %s %s %s" % (sys.argv[2], field, json.dumps(body.get(field))))
+    projected, winning = body.get("projected_event_id"), body.get("winning_event_id")
+    if projected is not None and projected == winning:
+        lines.append("metadata %s projected_event_id equals winning_event_id" % sys.argv[2])
+    else:
+        lines.append("metadata %s projected_event_id %s is not winning_event_id %s"
+                     % (sys.argv[2], json.dumps(projected), json.dumps(winning)))
     for entity in body["raw"]["@graph"]:
         lines.append("metadata %s entity %s" % (sys.argv[2], json.dumps(entity, sort_keys=True)))
+elif kind == "rocrate":
+    # JSON-LD arrays are unordered sets except @list values, so only those keep their order.
+    def plain(value, ordered=False):
+        if isinstance(value, dict):
+            return {key: plain(item, key == "@list") for key, item in value.items()}
+        if isinstance(value, list):
+            items = [plain(item) for item in value]
+            return items if ordered else sorted(items, key=lambda item: json.dumps(item, sort_keys=True))
+        return value
+    body = json.loads(text)
+    crate = body["rocrate"]
+    lines.append("metadata %s rocrate revision %s" % (sys.argv[2], json.dumps(body.get("revision"))))
+    lines.append("metadata %s rocrate @context %s"
+                 % (sys.argv[2], json.dumps(crate["@context"], sort_keys=True)))
+    for entity in crate["@graph"]:
+        lines.append("metadata %s rocrate entity %s"
+                     % (sys.argv[2], json.dumps(plain(entity), sort_keys=True)))
 elif kind == "listing":
     items = [e for e in ET.fromstring(text).iter() if e.tag.split("}")[-1] == "Contents"]
     print("listing " + " ".join(e.findtext("{*}Key") for e in items))
@@ -548,6 +571,7 @@ snapshot() {
     read_facts session-user session_facts
     read_facts metadata api_facts "/metadata/$DOCUMENT_ID" metadata "$DOCUMENT_ID"
     read_facts crate api_facts "/metadata/$DOCUMENT_ID/rocrate?view=raw" crate "$DOCUMENT_ID"
+    read_facts rocrate api_facts "/metadata/$DOCUMENT_ID/rocrate" rocrate "$DOCUMENT_ID"
     read_facts listing listing_facts
     for key in "${KEYS[@]}"; do
       read_facts "object $key" object_facts "$key"
@@ -638,8 +662,12 @@ EOF
 )"
 DOCUMENT_ID="$(api -X POST "$API/metadata" -d "$DOCUMENT" | json_field document_id)"
 wait_metadata
-printf 'metadata %s group_id "%s"\nmetadata %s projection_state "materialized"\n' \
-  "$DOCUMENT_ID" "$GROUP_ID" "$DOCUMENT_ID" >>"$EXPECTED"
+{
+  printf 'metadata %s group_id "%s"\nmetadata %s projection_state "materialized"\n' \
+    "$DOCUMENT_ID" "$GROUP_ID" "$DOCUMENT_ID"
+  printf 'metadata %s projected_event_id equals winning_event_id\n' "$DOCUMENT_ID"
+  printf 'metadata %s rocrate @context "https://w3id.org/ro/crate/1.2/context"\n' "$DOCUMENT_ID"
+} >>"$EXPECTED"
 
 s3 -X PUT "$S3/$BUCKET" >/dev/null
 : >"$FILES_DIR/empty"
