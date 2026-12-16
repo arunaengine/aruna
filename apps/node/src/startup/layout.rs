@@ -44,14 +44,18 @@ pub(crate) async fn check_layout(
         Err(error) => error,
     };
     let stored = stored_number(&error);
-    let named_sync = if sync_path == Path::new(database_path).join("document-sync") {
+    // The doctor may run in another folder, so the command names absolute paths.
+    let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let database = absolute(Path::new(database_path));
+    let sync = absolute(sync_path);
+    let named_sync = if sync == database.join("document-sync") {
         None
     } else {
-        Some(sync_path.display().to_string())
+        Some(sync.display().to_string())
     };
     let refused = LayoutRefused {
         error,
-        database_path: database_path.to_string(),
+        database_path: database.display().to_string(),
         sync_path: named_sync,
     };
     error!(
@@ -88,9 +92,10 @@ impl LayoutRefused {
 impl std::fmt::Display for LayoutRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let path = &self.database_path;
+        let word = shell_word(path);
         let migrate = match &self.sync_path {
-            Some(sync) => format!("aruna-doctor migrate {path} --sync-path {sync}"),
-            None => format!("aruna-doctor migrate {path}"),
+            Some(sync) => format!("aruna-doctor migrate {word} --sync-path {}", shell_word(sync)),
+            None => format!("aruna-doctor migrate {word}"),
         };
         match &self.error {
             LayoutError::NeedsMigrate {
@@ -127,7 +132,7 @@ impl std::fmt::Display for LayoutRefused {
             LayoutError::Unreadable(error) => write!(
                 f,
                 "The storage layout number of the database at {path} is unreadable: {error}. \
-                 Inspect it with `aruna-doctor node-state --database-path {path}`."
+                 Inspect it with `aruna-doctor node-state --database-path {word}`."
             ),
             LayoutError::Io(error) => write!(
                 f,
@@ -168,6 +173,16 @@ fn holds_rows(storage: &StorageHandle) -> Result<bool, IoError> {
         }
     }
     Ok(false)
+}
+
+/// `path` as one word for a POSIX shell: unchanged when every character is safe, else in single
+/// quotes, with each quote inside closed, escaped and reopened.
+fn shell_word(path: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%=,".contains(c);
+    if !path.is_empty() && path.chars().all(safe) {
+        return path.to_string();
+    }
+    format!("'{}'", path.replace('\'', r"'\''"))
 }
 
 #[cfg(test)]
@@ -291,6 +306,37 @@ mod tests {
                 .to_string()
                 .contains("Run `aruna-doctor migrate /data --sync-path /sync`")
         );
+    }
+
+    #[tokio::test]
+    async fn prints_absolute_paths() {
+        // The doctor may run in another folder than the node, so relative settings resolve here.
+        let temp = tempdir().expect("temp dir");
+        let storage = store_with(&temp, &[(NODE_STATE_KEY, b"identity".to_vec())]).await;
+        let folder = std::env::current_dir().expect("working directory");
+        let database = shell_word(&folder.join("data").display().to_string());
+        let sync = shell_word(&folder.join("sync store").display().to_string());
+
+        let refused = check_layout(&storage, "data", Path::new("sync store"))
+            .await
+            .expect_err("refused");
+        let named = format!("Run `aruna-doctor migrate {database} --sync-path {sync}`");
+        assert!(refused.to_string().contains(&named), "{refused}");
+
+        let refused = check_layout(&storage, "data", Path::new("data/document-sync"))
+            .await
+            .expect_err("refused");
+        let default = format!("Run `aruna-doctor migrate {database}` with");
+        assert!(refused.to_string().contains(&default), "{refused}");
+    }
+
+    #[test]
+    fn quotes_shell_words() {
+        assert_eq!(shell_word("/srv/aruna/data"), "/srv/aruna/data");
+        assert_eq!(shell_word("/srv/my data"), "'/srv/my data'");
+        assert_eq!(shell_word("/srv/$HOME/data"), "'/srv/$HOME/data'");
+        assert_eq!(shell_word("/srv/it's"), r"'/srv/it'\''s'");
+        assert_eq!(shell_word(""), "''");
     }
 
     #[tokio::test]
