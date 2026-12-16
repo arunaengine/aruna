@@ -52,7 +52,7 @@ use aruna_core::structs::execution::workflow::WorkflowRecord;
 use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, WorkflowTaskRecord};
 use aruna_core::structs::identity::admin_audit::AdminAuditRecord;
 use aruna_core::structs::identity::features::{Feature, FeatureMode};
-use aruna_core::structs::identity::node_state::PersistedNodeState;
+use aruna_core::structs::identity::node_state::{PersistedNodeState, PersistedNodeStatus};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, ReplicaQuota};
 use aruna_core::structs::identity::user::session::UserSession;
 use aruna_core::structs::persistent_id::{LegacyMapping, PersistentIdMapping};
@@ -324,7 +324,9 @@ fn migrate_stores(
         || Path::new(database_path).join("document-sync"),
         Path::to_path_buf,
     );
-    let sync_storage = sync_store(&sync_path, named.is_some())?;
+    let finished = db.keyspace_exists(NODE_STATE_KEYSPACE)
+        && node_state(&db)?.is_some_and(|state| state.status == PersistedNodeStatus::Complete);
+    let sync_storage = sync_store(&sync_path, named.is_some(), finished)?;
     let found_sync = sync_storage
         .as_ref()
         .map(|_| sync_path.display().to_string());
@@ -996,18 +998,33 @@ fn migrate_stores(
     })
 }
 
-/// Opens the document sync store at `path`. A node that never started its document sync has
-/// none, so a missing default folder means no store; a named folder must hold one.
-fn sync_store(path: &Path, named: bool) -> Result<Option<irokle::FjallStorage>, ExplorerError> {
-    if !named && !path.try_exists()? {
-        return Ok(None);
+/// Opens the document sync store at `path`. A node opens it before it finishes its first start,
+/// so only an unfinished node may lack the default folder. A named folder, a link to a missing
+/// folder and a finished node must lead to a store.
+fn sync_store(
+    path: &Path,
+    named: bool,
+    finished: bool,
+) -> Result<Option<irokle::FjallStorage>, ExplorerError> {
+    let refused = |found: &str| {
+        ExplorerError::Refused(format!(
+            "{found} at {}; name the folder in DOCUMENT_SYNC_STORAGE_PATH of this node with \
+             --sync-path, with its volume mounted",
+            path.display()
+        ))
+    };
+    // `try_exists` reports a link to a missing folder as absent; its own entry tells them apart.
+    match std::fs::symlink_metadata(path) {
+        Ok(entry) if entry.is_symlink() && !path.try_exists()? => {
+            return Err(refused("a link to a missing folder"));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        Err(_) if named || finished => return Err(refused("no document sync store")),
+        Err(_) => return Ok(None),
     }
     if !path.join(node_layout::FJALL_MARKER).try_exists()? {
-        return Err(ExplorerError::Refused(format!(
-            "no document sync store at {}; name the folder in DOCUMENT_SYNC_STORAGE_PATH of \
-             this node with --sync-path",
-            path.display()
-        )));
+        return Err(refused("no document sync store"));
     }
     let sync_db = OptimisticTxDatabase::builder(path)
         .cache_size(aruna_core::persistence::CACHE_BYTES)
@@ -1780,6 +1797,52 @@ mod tests {
         let output = migrate_output(other.to_str().unwrap()).unwrap();
         assert_eq!(output.sync_path, None);
         assert_eq!(output.layout_after, Some(LAYOUT_NUMBER));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_dangling_link() {
+        use crate::explorer::ExplorerError;
+        use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+        use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
+
+        // The default folder links to a volume that is not mounted: its store is not absent.
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        node_state(&path);
+        let volume = temp.path().join("volume");
+        std::os::unix::fs::symlink(&volume, path.join("document-sync")).unwrap();
+
+        let error = migrate_output(path.to_str().unwrap()).unwrap_err();
+
+        assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        assert!(!volume.exists(), "a refused run creates no store");
+        assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
+    }
+
+    #[test]
+    fn finished_needs_sync() {
+        use crate::explorer::ExplorerError;
+        use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
+        use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
+        use aruna_core::structs::identity::node_state::{PersistedNodeState, PersistedNodeStatus};
+
+        // A node opens its sync store before it finishes its first start, so a finished node
+        // without one has lost it: the run stops unmarked.
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        node_state(&path);
+        let rows = read(&path, NODE_STATE_KEYSPACE);
+        let mut state: PersistedNodeState = postcard::from_bytes(&rows[NODE_STATE_KEY]).unwrap();
+        state.status = PersistedNodeStatus::Complete;
+        let finished = postcard::to_allocvec(&state).unwrap();
+        write(&path, NODE_STATE_KEYSPACE, vec![(NODE_STATE_KEY, finished)]);
+
+        let error = migrate_output(path.to_str().unwrap()).unwrap_err();
+
+        assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        assert!(!path.join("document-sync").exists(), "a refused run creates no store");
+        assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
     }
 
     #[test]
