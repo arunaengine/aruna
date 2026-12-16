@@ -523,17 +523,23 @@ fn capacity_answers_503() {
 
 #[test]
 fn conflict_answers_409() {
-    // A removal that lost every rerun to concurrent realm config changes is retryable, as a lost
-    // realm config write is on the other routes.
+    // A removal or a secret retirement that lost every rerun to concurrent writes is retryable,
+    // as a lost realm config write is on the other routes.
     use aruna_core::errors::StorageError;
     use aruna_ops_identity::device_node::evict_owner::EvictOwnerError;
     use aruna_ops_identity::device_node::remove_node::RemoveNodeError;
+    use aruna_ops_identity::onboarding::delete_secret::DeleteSecretError;
     use aruna_ops_work::eviction::EvictionError;
     use axum::response::IntoResponse;
     let lost = RemoveNodeError::StorageError(StorageError::TransactionConflict);
-    let error = EvictionError::Evict(EvictOwnerError::Remove(lost));
-    let response = ServerError::from(error).into_response();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let retired = DeleteSecretError::StorageError(StorageError::TransactionConflict);
+    for evicted in [
+        EvictOwnerError::Remove(lost),
+        EvictOwnerError::Retire(retired),
+    ] {
+        let response = ServerError::from(EvictionError::Evict(evicted)).into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
 }
 
 #[tokio::test]

@@ -304,6 +304,9 @@ impl From<EvictionError> for ServerError {
             }
             EvictionError::Evict(EvictOwnerError::Remove(RemoveNodeError::StorageError(
                 StorageError::TransactionConflict,
+            )))
+            | EvictionError::Evict(EvictOwnerError::Retire(DeleteSecretError::StorageError(
+                StorageError::TransactionConflict,
             ))) => ServerError::config_conflict(),
             error => ServerError::InternalError(error.into()),
         }

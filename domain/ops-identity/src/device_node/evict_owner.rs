@@ -7,8 +7,9 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::DocumentTarget;
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::id::NodeId;
-use aruna_core::onboarding::OnboardingSecretRecord;
-use aruna_core::operation::Operation;
+use aruna_core::keyspaces::ONBOARDING_KEYSPACE;
+use aruna_core::onboarding::{OnboardingSecretRecord, OnboardingSecretState};
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::values;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
@@ -19,10 +20,11 @@ use ulid::Ulid;
 use crate::device_node::remove_node::{
     DeviceEvictionScope, RemoveNodeConfig, RemoveNodeError, RemoveNodeOperation,
 };
-use crate::onboarding::delete_secret::{
-    DeleteSecretError, DeleteSecretInput, DeleteSecretOperation,
-};
+use crate::onboarding::create_secret::{secret_expiry_key, secret_record_key};
+use crate::onboarding::delete_secret::DeleteSecretError;
 use crate::onboarding::list_secrets::{ListSecretsError, ListSecretsOperation, SecretPage};
+use crate::onboarding::secret_reads;
+use crate::onboarding::secret_state::{resolve_secret_state, secret_state_key};
 use crate::realm::mutate_placement::is_management;
 
 #[derive(Debug, Error, PartialEq)]
@@ -64,8 +66,9 @@ pub struct EvictOwnerOperation {
     devices: Vec<NodeId>,
     /// Enrollments this node holds whose secrets the devices redeemed, by redeeming device.
     secrets: Vec<(String, Ulid)>,
-    /// This node's other enrollments that would enroll a device for the owner.
-    unused: Vec<Ulid>,
+    /// This node's other enrollments that would enroll a device for the owner, each with the
+    /// state the scan read.
+    unused: Vec<(Ulid, OnboardingSecretState)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,7 +160,7 @@ impl EvictOwnerOperation {
                 self.secrets.push((node.to_string(), enrollment_id));
             } else if entry.record.mode.owner() == Some(self.owner) {
                 // A secret minted for another purpose never enrolls a device for the owner.
-                self.unused.push(enrollment_id);
+                self.unused.push((enrollment_id, entry.state));
             }
         }
         let Some(after) = page.next else {
@@ -200,20 +203,75 @@ impl EvictOwnerOperation {
 
     /// Retires the unused secret at `index`, or answers the devices once every one is retired.
     fn retire(&mut self, index: usize) -> Turn {
-        let Some(enrollment_id) = self.unused.get(index).copied() else {
+        let Some((enrollment_id, state)) = self.unused.get(index).cloned() else {
             return Ok(Next::Done(std::mem::take(&mut self.devices)));
         };
         self.stage = EvictStage::Retire(index);
-        let delete = DeleteSecretOperation::new(DeleteSecretInput { enrollment_id });
-        Ok(Next::Call(IoCall::child(delete)))
+        let retire = RetireUnused {
+            enrollment_id,
+            owner: self.owner,
+            state,
+            deleting: false,
+        };
+        // Reserves, consumes and prunes write the rows it reads, so a lost commit reruns it.
+        Ok(Next::Call(IoCall::retry(retire, &enrollment_id.to_bytes())))
     }
 
+    /// A secret gone or claimed since the scan is kept by its retirement and is no error.
     fn retired(&mut self, result: IoResult, index: usize) -> Turn {
-        match result.child::<OnboardingSecretRecord, DeleteSecretError>()? {
-            // A prune or a revocation may have removed it since the scan.
-            Ok(_) | Err(DeleteSecretError::NotFound) => self.retire(index + 1),
-            Err(error) => Err(error.into()),
+        result.child::<bool, DeleteSecretError>()??;
+        self.retire(index + 1)
+    }
+}
+
+/// Deletes the record, state and expiry rows of one of the owner's secrets in one write
+/// transaction while its state is still the one the scan read, and answers whether it did. A
+/// secret claimed since is left to the removal of the device that redeemed it.
+#[derive(Clone, Debug, PartialEq)]
+struct RetireUnused {
+    enrollment_id: Ulid,
+    owner: UserId,
+    state: OnboardingSecretState,
+    deleting: bool,
+}
+
+impl Operation for RetireUnused {
+    type Output = bool;
+    type Error = DeleteSecretError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<bool>, DeleteSecretError> {
+        Ok(Next::Call(secret_reads(self.enrollment_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, DeleteSecretError> {
+        if self.deleting {
+            result.done()?;
+            return Ok(Next::Done(true));
         }
+        let [record, state] = values::<2>(result)?;
+        let Some(record) = record else {
+            return Ok(Next::Done(false));
+        };
+        let record: OnboardingSecretRecord =
+            postcard::from_bytes(&record).map_err(ConversionError::from)?;
+        let state = resolve_secret_state(&record, state.as_ref())?;
+        if record.mode.owner() != Some(self.owner) || state != self.state {
+            return Ok(Next::Done(false));
+        }
+        self.deleting = true;
+        let id = self.enrollment_id;
+        Ok(Next::Call(IoCall::Delete(vec![
+            (ONBOARDING_KEYSPACE, secret_record_key(id)),
+            (ONBOARDING_KEYSPACE, secret_state_key(id)),
+            (
+                ONBOARDING_KEYSPACE,
+                secret_expiry_key(record.expires_at, id),
+            ),
+        ])))
     }
 }
 
@@ -221,9 +279,15 @@ impl EvictOwnerOperation {
 mod tests {
     use super::*;
     use crate::onboarding::list_secrets::OnboardingSecretEntry;
+    use crate::onboarding::secret_state::secret_state_entry;
+    use aruna_core::backoff::conflict_backoff;
     use aruna_core::calls::ChildOutcome;
-    use aruna_core::onboarding::{OnboardingMode, OnboardingPurpose, OnboardingSecretState};
+    use aruna_core::effects::{Effect, StorageEffect};
+    use aruna_core::events::{Event, StorageEvent};
+    use aruna_core::onboarding::{OnboardingMode, OnboardingPurpose};
+    use aruna_core::operation::SubOperation;
     use aruna_core::structs::identity::realm::{RealmId, RealmNodeKind};
+    use aruna_core::types::Value;
     use byteview::ByteView;
 
     const REALM: [u8; 32] = [6; 32];
@@ -305,11 +369,20 @@ mod tests {
         }
     }
 
-    fn delete(seed: u8) -> IoCall {
+    /// The retirement of user 2's secret of `seed` that the scan read in `state`.
+    fn unused(seed: u8, state: OnboardingSecretState) -> RetireUnused {
+        RetireUnused {
+            enrollment_id: Ulid::from_bytes([seed; 16]),
+            owner: user(2),
+            state,
+            deleting: false,
+        }
+    }
+
+    /// That retirement as the eviction calls it, rerun on a lost conflict.
+    fn retirement(seed: u8, state: OnboardingSecretState) -> IoCall {
         let enrollment_id = Ulid::from_bytes([seed; 16]);
-        IoCall::child(DeleteSecretOperation::new(DeleteSecretInput {
-            enrollment_id,
-        }))
+        IoCall::retry(unused(seed, state), &enrollment_id.to_bytes())
     }
 
     /// The removal of `device` with the secrets of `seeds` it redeemed, rerun on a lost conflict.
@@ -399,16 +472,17 @@ mod tests {
         let turn = operation.next(answer(Ok::<_, RemoveNodeError>(config.clone())));
         assert_eq!(turn, Ok(Next::Call(redeemed(devices[1]))));
         let turn = operation.next(answer(Ok::<_, RemoveNodeError>(config)));
-        assert_eq!(turn, Ok(Next::Call(delete(12))));
-        let turn = operation.next(answer(Ok::<_, DeleteSecretError>(record(12))));
+        let unclaimed = OnboardingSecretState::Available;
+        assert_eq!(turn, Ok(Next::Call(retirement(12, unclaimed))));
+        let turn = operation.next(answer(Ok::<_, DeleteSecretError>(true)));
         assert_eq!(turn, Ok(Next::Done(devices)));
     }
 
     #[test]
     fn retires_unused_secrets() {
         // Without devices only the owner's secrets are retired: unused or redeemed by a node that
-        // is no member. Another user's and an administrator's secret stay; one already gone is
-        // no error and a failed retirement stops the run.
+        // is no member. Another user's and an administrator's secret stay; one kept since the
+        // scan is no error, and a retirement that lost every rerun stops the run.
         let mut operation = EvictOwnerOperation::new(actor(node(5)), user(2)).secrets_only();
         let scan = IoCall::child(ListSecretsOperation::new(None));
         assert_eq!(operation.first(), Ok(Next::Call(scan)));
@@ -423,10 +497,12 @@ mod tests {
             next: None,
         };
         let turn = operation.next(answer(Ok::<_, ListSecretsError>(page)));
-        assert_eq!(turn, Ok(Next::Call(delete(12))));
-        let gone = Err::<OnboardingSecretRecord, _>(DeleteSecretError::NotFound);
-        assert_eq!(operation.next(answer(gone)), Ok(Next::Call(delete(16))));
-        let turn = operation.next(answer(Ok::<_, DeleteSecretError>(record(16))));
+        let unclaimed = OnboardingSecretState::Available;
+        assert_eq!(turn, Ok(Next::Call(retirement(12, unclaimed))));
+        let kept = Ok::<_, DeleteSecretError>(false);
+        let stale = retirement(16, consumed(node(9)));
+        assert_eq!(operation.next(answer(kept)), Ok(Next::Call(stale)));
+        let turn = operation.next(answer(Ok::<_, DeleteSecretError>(true)));
         assert_eq!(turn, Ok(Next::Done(Vec::new())));
 
         let mut failed = EvictOwnerOperation::new(actor(node(5)), user(2)).secrets_only();
@@ -439,7 +515,7 @@ mod tests {
             .next(answer(Ok::<_, ListSecretsError>(page)))
             .unwrap();
         let broken = || DeleteSecretError::StorageError(StorageError::TransactionConflict);
-        let turn = failed.next(answer(Err::<OnboardingSecretRecord, _>(broken())));
+        let turn = failed.next(answer(Err::<bool, _>(broken())));
         assert_eq!(turn, Err(EvictOwnerError::Retire(broken())));
     }
 
@@ -510,5 +586,164 @@ mod tests {
         assert_eq!(turn, Ok(Next::Call(removal(devices[1], &[]))));
         let turn = operation.next(answer(Ok::<_, RemoveNodeError>(config)));
         assert_eq!(turn, Ok(Next::Done(vec![devices[1]])));
+    }
+
+    /// The record and state rows of user 2's secret of `seed` in `state`.
+    fn stored(seed: u8, state: OnboardingSecretState) -> [Option<Value>; 2] {
+        let record = record(seed);
+        let (_, _, state) = secret_state_entry(record.enrollment_id, state).unwrap();
+        let record = postcard::to_allocvec(&record).unwrap();
+        [Some(ByteView::from(record)), Some(state)]
+    }
+
+    fn begin() -> Effect {
+        Effect::Storage(StorageEffect::StartTransaction { read: false })
+    }
+
+    /// The retirement of secret 12, which the scan read unclaimed, as the child the runner steps.
+    fn retry_child() -> Box<dyn SubOperation> {
+        let IoCall::Child(child) = retirement(12, OnboardingSecretState::Available) else {
+            panic!("a retry runs as a child");
+        };
+        child
+    }
+
+    /// Answers one attempt of the retirement of secret 12 in `txn_id` up to its commit: the read
+    /// runs in the transaction and the delete, when `deletes` holds, names exactly its three rows.
+    fn attempt(
+        child: &mut dyn SubOperation,
+        txn_id: Ulid,
+        rows: [Option<Value>; 2],
+        deletes: bool,
+    ) {
+        let id = Ulid::from_bytes([12; 16]);
+        let IoCall::Read(reads) = secret_reads(id) else {
+            panic!("the secret rows are one read");
+        };
+        let started = Event::Storage(StorageEvent::TransactionStarted { txn_id });
+        let read = Effect::Storage(StorageEffect::BatchRead {
+            reads: reads.clone(),
+            txn_id: Some(txn_id),
+        });
+        assert_eq!(child.step(started).as_slice(), &[read]);
+        let values = reads.into_iter().map(|(_, key)| key).zip(rows).collect();
+        let answered = child.step(Event::Storage(StorageEvent::BatchReadResult { values }));
+        let commit = Effect::Storage(StorageEffect::CommitTransaction { txn_id });
+        if !deletes {
+            assert_eq!(answered.as_slice(), &[commit]);
+            return;
+        }
+        let delete = Effect::Storage(StorageEffect::BatchDelete {
+            deletes: vec![
+                (ONBOARDING_KEYSPACE, secret_record_key(id)),
+                (ONBOARDING_KEYSPACE, secret_state_key(id)),
+                (ONBOARDING_KEYSPACE, secret_expiry_key(0, id)),
+            ],
+            txn_id: Some(txn_id),
+        });
+        assert_eq!(answered.as_slice(), &[delete]);
+        let deleted = Event::Storage(StorageEvent::BatchDeleteResult {
+            entries: Vec::new(),
+        });
+        assert_eq!(child.step(deleted).as_slice(), &[commit]);
+    }
+
+    /// Loses the commit of lost run `lost` (from 1), which starts a fresh attempt after the
+    /// backoff.
+    fn lose(child: &mut dyn SubOperation, lost: u32) {
+        let conflict = Event::Storage(StorageEvent::Error {
+            error: StorageError::TransactionConflict,
+        });
+        let index = usize::try_from(lost - 1).unwrap();
+        let seed = Ulid::from_bytes([12; 16]).to_bytes();
+        let backoff = Effect::Delay(conflict_backoff(index, &seed));
+        assert_eq!(child.step(conflict).as_slice(), &[backoff]);
+        assert!(!child.is_complete());
+        assert_eq!(child.step(Event::Delayed).as_slice(), &[begin()]);
+    }
+
+    /// Commits the attempt in `txn_id` and reads the retirement's outcome.
+    fn committed(
+        mut child: Box<dyn SubOperation>,
+        txn_id: Ulid,
+    ) -> Result<bool, DeleteSecretError> {
+        let committed = StorageEvent::TransactionCommitted {
+            txn_id,
+            sequence: 1,
+        };
+        assert!(child.step(Event::Storage(committed)).is_empty());
+        assert!(child.is_complete());
+        let Event::Child(result) = child.finalize() else {
+            panic!("a child answers with its outcome");
+        };
+        result.take().expect("the outcome of a retirement")
+    }
+
+    #[test]
+    fn conflict_rereads_secret() {
+        // A lost commit reruns the retirement after the backoff in a new transaction that reads
+        // the secret again and deletes it while it is still the unclaimed secret the scan read.
+        let mut child = retry_child();
+        assert_eq!(child.start().as_slice(), &[begin()]);
+        let unclaimed = || stored(12, OnboardingSecretState::Available);
+        attempt(&mut *child, Ulid::from(1u128), unclaimed(), true);
+        lose(&mut *child, 1);
+        let rerun = Ulid::from(2u128);
+        attempt(&mut *child, rerun, unclaimed(), true);
+        assert_eq!(committed(child, rerun), Ok(true));
+    }
+
+    #[test]
+    fn redeemed_secret_kept() {
+        // A secret that a node reserved, finalized or consumed since the lost run stays for the
+        // removal of that device, and one a prune deleted is no error: the rerun deletes nothing.
+        let claimant = node(7).to_string();
+        let reserved = OnboardingSecretState::Reserved {
+            node_id: claimant.clone(),
+            expires_at: 9,
+        };
+        let finalizing = OnboardingSecretState::Finalizing { node_id: claimant };
+        let since = [
+            stored(12, reserved),
+            stored(12, finalizing),
+            stored(12, consumed(node(7))),
+            [None, None],
+        ];
+        for rows in since {
+            let mut child = retry_child();
+            assert_eq!(child.start().as_slice(), &[begin()]);
+            let unclaimed = stored(12, OnboardingSecretState::Available);
+            attempt(&mut *child, Ulid::from(1u128), unclaimed, true);
+            lose(&mut *child, 1);
+            let rerun = Ulid::from(2u128);
+            attempt(&mut *child, rerun, rows, false);
+            assert_eq!(committed(child, rerun), Ok(false));
+        }
+    }
+
+    #[test]
+    fn retirement_exhausts_retries() {
+        // Each lost commit reruns after a longer backoff up to the runner's limit; losing the last
+        // rerun too ends the retirement with the conflict, which stops the eviction.
+        let mut child = retry_child();
+        assert_eq!(child.start().as_slice(), &[begin()]);
+        let unclaimed = || stored(12, OnboardingSecretState::Available);
+        let retries = RetireUnused::conflict_retries();
+        for run in 1..=retries {
+            attempt(&mut *child, Ulid::from(u128::from(run)), unclaimed(), true);
+            lose(&mut *child, run);
+        }
+        let last = Ulid::from(u128::from(retries) + 1);
+        attempt(&mut *child, last, unclaimed(), true);
+        let conflict = StorageEvent::Error {
+            error: StorageError::TransactionConflict,
+        };
+        assert!(child.step(Event::Storage(conflict)).is_empty());
+        assert!(child.is_complete());
+        let Event::Child(result) = child.finalize() else {
+            panic!("a child answers with its outcome");
+        };
+        let lost = DeleteSecretError::StorageError(StorageError::TransactionConflict);
+        assert_eq!(result.take::<bool, DeleteSecretError>(), Some(Err(lost)));
     }
 }
