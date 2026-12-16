@@ -555,3 +555,157 @@ fn refuses_unreadable_specs() {
         assert_eq!(read(&path, FAMILY_RECORD_KEYSPACE), rows);
     }
 }
+
+#[test]
+fn deletes_sessionless_families() {
+    // A spec of layout 1 lacks the session and cannot be signed again: it takes its family, its
+    // local jobs and its execution, and leaves the tombstone and the alias. A family without a
+    // spec here stays, another execution job gains an empty session, and a rerun changes nothing.
+    use crate::migrate::tests::strip;
+    use aruna_core::keyspaces::{FAMILY_TOMBSTONE_KEYSPACE, NODE_STATE_KEYSPACE};
+    use aruna_core::structs::execution::job::family::LogicalJobSpec;
+    use aruna_core::structs::execution::job::local::job_record_key;
+    use aruna_core::structs::execution::job::prune::FamilyTombstone;
+    use aruna_core::structs::execution::job::record_keys::family_prefix;
+    use aruna_core::structs::execution::job::record_rows::from_bytes;
+    use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    write(
+        &path,
+        NODE_STATE_KEYSPACE,
+        vec![(LAYOUT_ROW, encode_layout(1).to_vec())],
+    );
+    // Layout 1 stored no session, the job record's and the spec's last field.
+    let store = |job_id: JobId| {
+        let payload = JobPayload::Execution(execution());
+        let record = JobRecord::new(
+            job_id,
+            payload,
+            user(),
+            secret().public(),
+            1_000,
+            1_000,
+            None,
+        );
+        for (keyspace, key, value) in job_insert_entries(&record).unwrap() {
+            let value = match keyspace == JOB_KEYSPACE {
+                true => value[..value.len() - 1].to_vec(),
+                false => value.to_vec(),
+            };
+            write(&path, keyspace, vec![(key.as_ref(), value)]);
+        }
+        record
+    };
+    let (logical, physical) = (JobId::from_bytes([5u8; 16]), JobId::from_bytes([22u8; 16]));
+    let kept_job = JobId::from_bytes([21u8; 16]);
+    let execution_id = Ulid::from_bytes([23u8; 16]);
+    let resources = EffectiveResources {
+        cpu_cores: 1,
+        ram_bytes: 1024,
+        disk_bytes: 0,
+        max_walltime_ms: 60_000,
+        preemptible: false,
+        gpus: 0,
+    };
+    let group_id = execution().group_id;
+    let spec = LogicalJobSpec {
+        submission_id: OLD.submission_id,
+        job_id: logical,
+        origin_node_id: secret().public(),
+        ingress_node_id: secret().public(),
+        realm_id: REALM,
+        group_id,
+        created_by: user(),
+        created_at_ms: 1_000,
+        payload: execution(),
+        request_digest: OLD.request_digest,
+        spec_digest: [0u8; 32],
+        resources,
+        retention_ms: 60_000,
+        retry: JobRetryPolicy {
+            launches_per_witness: 1,
+        },
+        admission: JobAdmissionRecord {
+            submission_id: OLD.submission_id,
+            request_digest: OLD.request_digest,
+            job_id: logical,
+            group_id,
+            admitting_node_id: secret().public(),
+            membership_generation: 1,
+            resources,
+            admitted_at_ms: 1_000,
+        },
+        captured_inputs: Vec::new(),
+        input_pages: None,
+        output_policies: Vec::new(),
+        placement: PlacementRef::NIL,
+        session: None,
+    }
+    .store_digest()
+    .unwrap();
+    let sessionless = postcard::to_allocvec(&spec).unwrap();
+    let spec_row = strip(
+        &signed(JobFamilyRecord::Spec(Box::new(spec))),
+        &sessionless,
+        1,
+    );
+    let kept_claim = key(KEPT, JobRecordKind::Claim, 21);
+    let rows = [
+        (key(OLD, JobRecordKind::Spec, 5), spec_row),
+        (key(OLD, JobRecordKind::Claim, 5), claim(OLD, logical)),
+        (
+            key(OLD, JobRecordKind::Receipt, 23),
+            receipt(physical, execution_id, [10u8; 32]),
+        ),
+        (kept_claim.clone(), claim(KEPT, kept_job)),
+    ];
+    let rows = rows
+        .iter()
+        .map(|(key, value)| (key.as_slice(), value.clone()));
+    write(&path, FAMILY_RECORD_KEYSPACE, rows.collect());
+    let alias = [logical.to_bytes().as_slice(), &OLD.to_bytes()].concat();
+    write(&path, FAMILY_ALIAS_KEYSPACE, vec![(&alias, vec![1])]);
+    write(
+        &path,
+        JOB_RESERVATION_KEYSPACE,
+        vec![(&execution_id.to_bytes(), vec![1])],
+    );
+    store(logical);
+    store(physical);
+    let kept = store(kept_job);
+
+    let output = migrate_output(path.to_str().unwrap()).unwrap();
+
+    assert_eq!(
+        (output.old_families_deleted, output.families_tombstoned),
+        (1, 1)
+    );
+    assert_eq!(deleted(&output, FAMILY_RECORD_KEYSPACE), 3);
+    assert_eq!(deleted(&output, FAMILY_ALIAS_KEYSPACE), 0);
+    assert_eq!(deleted(&output, JOB_KEYSPACE), 2);
+    assert_eq!(deleted(&output, JOB_RESERVATION_KEYSPACE), 1);
+    assert_eq!(
+        (output.layout_before, output.layout_after),
+        (Some(1), Some(LAYOUT_NUMBER))
+    );
+    let records = read(&path, FAMILY_RECORD_KEYSPACE);
+    assert_eq!(records.into_keys().collect::<Vec<_>>(), [kept_claim]);
+    let tombstones = read(&path, FAMILY_TOMBSTONE_KEYSPACE);
+    let row = &tombstones[family_prefix(&OLD).as_ref()];
+    let tombstone: FamilyTombstone = from_bytes(row).unwrap();
+    assert_eq!(tombstone.created_by, Some(user()));
+    assert_eq!(tombstone.aliases, [logical]);
+    assert_eq!(read(&path, FAMILY_ALIAS_KEYSPACE).len(), 1);
+    let jobs = read(&path, JOB_KEYSPACE);
+    assert_eq!(jobs.len(), 1);
+    let migrated = JobRecord::from_bytes(&jobs[job_record_key(kept_job).as_ref()]).unwrap();
+    assert_eq!(migrated, kept);
+
+    let again = migrate_output(path.to_str().unwrap()).unwrap();
+    assert_eq!((again.old_families_deleted, again.jobs_rewritten), (0, 0));
+    assert!(again.old_runs_deleted.is_empty());
+    assert_eq!(read(&path, JOB_KEYSPACE), jobs);
+    assert_eq!(read(&path, FAMILY_RECORD_KEYSPACE).len(), 1);
+}
