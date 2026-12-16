@@ -2,6 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::calls::IoError;
+use aruna_core::errors::StorageError;
 use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, REFUSED_EXIT_CODE};
 use aruna_ops_identity::node_layout::{CheckLayoutOperation, LayoutError, LayoutStart};
 use aruna_runner::driver::{DriverContext, drive};
@@ -23,7 +25,14 @@ pub(crate) async fn check_layout(
     sync_path: &Path,
 ) -> Result<(), LayoutRefused> {
     let context = DriverContext::storage_only(storage.clone());
-    let error = match drive(CheckLayoutOperation::new(LAYOUT_NUMBER), &context).await {
+    let checked = match holds_rows(storage) {
+        Ok(rows) => {
+            let check = CheckLayoutOperation::new(LAYOUT_NUMBER).with_rows(rows);
+            drive(check, &context).await
+        }
+        Err(error) => Err(LayoutError::Io(error)),
+    };
+    let error = match checked {
         Ok(LayoutStart::Current) => return Ok(()),
         Ok(LayoutStart::Fresh) => {
             info!(
@@ -62,11 +71,12 @@ pub struct LayoutRefused {
 
 impl LayoutRefused {
     /// `REFUSED_EXIT_CODE` for a layout mismatch, which `migrate` or a newer release resolves;
-    /// the ordinary failure code for an unreadable number or a failed read, write or sync.
+    /// the ordinary failure code for a store without identity, an unreadable number or a failed
+    /// read, write or sync.
     pub fn exit_code(&self) -> i32 {
         match self.error {
             LayoutError::NeedsMigrate { .. } | LayoutError::NeedsNewer { .. } => REFUSED_EXIT_CODE,
-            LayoutError::Unreadable(_) | LayoutError::Io(_) => 1,
+            LayoutError::NoIdentity | LayoutError::Unreadable(_) | LayoutError::Io(_) => 1,
         }
     }
 }
@@ -103,6 +113,13 @@ impl std::fmt::Display for LayoutRefused {
                  {expected} of this release. Start the newer release that wrote it, or restore \
                  the backup taken before the upgrade."
             ),
+            LayoutError::NoIdentity => write!(
+                f,
+                "The database at {path} holds rows but neither a node identity nor a storage \
+                 layout number, so it is no node database, and the node does not start a new \
+                 node over it. Check DATABASE_DIR. A backup file is restored into a new folder \
+                 with `aruna-doctor restore`, not with `aruna-doctor import`."
+            ),
             LayoutError::Unreadable(error) => write!(
                 f,
                 "The storage layout number of the database at {path} is unreadable: {error}. \
@@ -127,8 +144,26 @@ fn stored_number(error: &LayoutError) -> Option<u32> {
     match error {
         LayoutError::NeedsMigrate { stored, .. } => *stored,
         LayoutError::NeedsNewer { stored, .. } => Some(*stored),
-        LayoutError::Unreadable(_) | LayoutError::Io(_) => None,
+        LayoutError::NoIdentity | LayoutError::Unreadable(_) | LayoutError::Io(_) => None,
     }
+}
+
+/// Whether any keyspace of the store holds a row, read for the check to decide on. A handle
+/// without a fjall database behind it, as in tests, counts as holding none.
+fn holds_rows(storage: &StorageHandle) -> Result<bool, IoError> {
+    let Some(database) = storage.database() else {
+        return Ok(false);
+    };
+    let failed = |error: fjall::Error| IoError::Storage(StorageError::ReadError(error.to_string()));
+    for name in database.list_keyspace_names() {
+        let keyspace = database
+            .keyspace(&name, fjall::KeyspaceCreateOptions::default)
+            .map_err(failed)?;
+        if !keyspace.is_empty().map_err(failed)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -208,6 +243,32 @@ mod tests {
                 .contains("Run `aruna-doctor migrate /data`")
         );
         assert_eq!(refused.exit_code(), REFUSED_EXIT_CODE);
+        assert_eq!(layout_row(&storage).await, None);
+    }
+
+    #[tokio::test]
+    async fn refuses_unidentified_store() {
+        // A backup file loaded with `import` keeps its prefixed keyspaces and has no identity.
+        let temp = tempdir().expect("temp dir");
+        let storage = store_with(&temp, &[]).await;
+        storage
+            .send_storage_effect(StorageEffect::Write {
+                key_space: "main/node_state",
+                key: NODE_STATE_KEY.to_vec().into(),
+                value: b"identity".to_vec().into(),
+                txn_id: None,
+            })
+            .await;
+
+        let refused = check_layout(&storage, "/data", Path::new("/data/document-sync"))
+            .await
+            .expect_err("refused");
+
+        assert!(
+            matches!(refused.error, LayoutError::NoIdentity),
+            "{refused}"
+        );
+        assert_eq!(refused.exit_code(), 1);
         assert_eq!(layout_row(&storage).await, None);
     }
 

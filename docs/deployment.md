@@ -725,7 +725,10 @@ For older data with a number the message names both numbers, for example "holds 
 and this release expects layout 2". A database with a higher number than the release expects is
 refused with the same exit code; start the newer release that wrote it. Exit code 81 means one of
 these two refusals, so a supervisor can tell "run `migrate`" apart from a crash (exit code 1). A
-new, empty database gets its number on the first start.
+new, empty database gets its number on the first start. A database that holds rows but neither a
+node identity nor a number is no node database: the node refuses it with exit code 1 and does not
+create a new identity there. A backup file loaded with `aruna-doctor import` instead of `restore`
+looks like that.
 
 `aruna-doctor info` shows the number the release expects. While the node is stopped it also shows
 the number the database holds, and then it ends with an error because no node answers. That error

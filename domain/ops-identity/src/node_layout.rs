@@ -33,6 +33,9 @@ pub enum LayoutError {
     /// Data a newer build wrote, which this build must not read.
     #[error("the database holds layout {stored}, newer than layout {expected} of this build")]
     NeedsNewer { stored: u32, expected: u32 },
+    /// Rows without a node identity or a number: no node database, so no new node starts there.
+    #[error("the database holds rows but neither a node identity nor a layout number")]
+    NoIdentity,
     #[error(transparent)]
     Unreadable(#[from] UnreadableLayout),
     #[error(transparent)]
@@ -40,12 +43,13 @@ pub enum LayoutError {
 }
 
 /// Reads the layout row and the identity row, then admits or refuses the start. A store with
-/// neither is fresh: it gets the expected number, synced before any identity is written. Rows
-/// without an identity row also count as fresh; a node writes its identity before any other row.
+/// neither is fresh: it gets the expected number, synced before any identity is written. A store
+/// that holds other rows but neither of these is refused, when the caller says so in `with_rows`.
 #[derive(Debug, PartialEq)]
 pub struct CheckLayoutOperation {
     expected: u32,
     marks: bool,
+    holds_rows: bool,
     state: State,
 }
 
@@ -87,7 +91,9 @@ impl Operation for CheckLayoutOperation {
     fn expected_error(error: &LayoutError) -> bool {
         matches!(
             error,
-            LayoutError::NeedsMigrate { .. } | LayoutError::NeedsNewer { .. }
+            LayoutError::NeedsMigrate { .. }
+                | LayoutError::NeedsNewer { .. }
+                | LayoutError::NoIdentity
         )
     }
 }
@@ -98,6 +104,7 @@ impl CheckLayoutOperation {
         Self {
             expected,
             marks: true,
+            holds_rows: false,
             state: State::Read,
         }
     }
@@ -108,8 +115,16 @@ impl CheckLayoutOperation {
         Self {
             expected,
             marks: false,
+            holds_rows: false,
             state: State::Read,
         }
+    }
+
+    /// Tells the check whether the store holds any row, which the caller reads before it. A
+    /// store with rows but neither the layout nor the identity row is then refused.
+    pub fn with_rows(mut self, holds_rows: bool) -> Self {
+        self.holds_rows = holds_rows;
+        self
     }
 
     /// Compares the stored number with the expected one, or writes it into a fresh store.
@@ -136,6 +151,8 @@ impl CheckLayoutOperation {
                 stored: None,
                 expected,
             }),
+            // Marking such rows would start a new node with a new identity over them.
+            None if self.holds_rows => Err(LayoutError::NoIdentity),
             None if !self.marks => Ok(Next::Done(LayoutStart::Fresh)),
             None => {
                 self.state = State::Written;
@@ -243,6 +260,39 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "the database holds layout none, this build expects 3"
+        );
+    }
+
+    #[test]
+    fn refuses_unidentified_rows() {
+        // Rows with neither an identity nor a number are no node database, never a fresh one.
+        let mut marking = CheckLayoutOperation::new(3).with_rows(true);
+        marking.first().unwrap();
+        assert_eq!(
+            marking.next(IoResult::Values(vec![None, None])),
+            Err(LayoutError::NoIdentity)
+        );
+        let mut read_only = CheckLayoutOperation::read_only(3).with_rows(true);
+        read_only.first().unwrap();
+        assert_eq!(
+            read_only.next(IoResult::Values(vec![None, None])),
+            Err(LayoutError::NoIdentity)
+        );
+        // With an identity or a number, the rows change nothing.
+        let mut identified = CheckLayoutOperation::new(3).with_rows(true);
+        identified.first().unwrap();
+        assert_eq!(
+            identified.next(IoResult::Values(vec![None, stored_state()])),
+            Err(LayoutError::NeedsMigrate {
+                stored: None,
+                expected: 3,
+            })
+        );
+        let mut marked = CheckLayoutOperation::new(3).with_rows(true);
+        marked.first().unwrap();
+        assert_eq!(
+            marked.next(IoResult::Values(vec![number(3), None])),
+            Ok(Next::Done(LayoutStart::Current))
         );
     }
 
@@ -361,6 +411,7 @@ mod tests {
         let unreadable = LayoutError::Unreadable(UnreadableLayout { length: 0 });
         assert!(CheckLayoutOperation::expected_error(&migrate));
         assert!(CheckLayoutOperation::expected_error(&newer));
+        assert!(CheckLayoutOperation::expected_error(&LayoutError::NoIdentity));
         assert!(!CheckLayoutOperation::expected_error(&unreadable));
         assert!(!CheckLayoutOperation::expected_error(&LayoutError::Io(
             IoError::Aborted
