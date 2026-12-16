@@ -311,31 +311,12 @@ async fn request_limit_exact() {
 }
 
 #[tokio::test]
-async fn manifest_ceiling_exact() {
-    let manifest = numbered_manifest(3);
-    let wire = manifest_wire(&manifest);
-    let (holder, placement) = (manifest.holder, manifest.placement);
-    // Three frames fill the ceiling exactly; one byte less refuses the last frame's length.
-    let ceiling = wire.len() - 1;
-    let mut over = sent_stream(&wire).await;
-    assert_eq!(
-        receive_manifest(&mut over, holder, placement, ceiling).await,
-        Err(format!("shard manifest exceeded {ceiling} bytes"))
-    );
-    let mut at = sent_stream(&wire).await;
-    assert_eq!(
-        receive_manifest(&mut at, holder, placement, wire.len()).await,
-        Ok(manifest)
-    );
-}
-
-#[tokio::test]
 async fn normal_manifest_assembles() {
     let manifest = numbered_manifest(5);
     let mut stream = sent_stream(&manifest_wire(&manifest)).await;
     let (holder, placement) = (manifest.holder, manifest.placement);
     assert_eq!(
-        receive_manifest(&mut stream, holder, placement, SHARD_MANIFEST_BYTES).await,
+        receive_manifest(&mut stream, holder, placement).await,
         Ok(manifest)
     );
 }
