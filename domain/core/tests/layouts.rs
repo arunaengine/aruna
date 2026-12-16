@@ -80,6 +80,8 @@ const UPLOAD: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000c);
 const DOCUMENT: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000d);
 const STRATEGY: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000e);
 const POLICY: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000f);
+const RUN: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0010);
+const WORKFLOW: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0011);
 const BUCKET: &str = "upgrade-check";
 const OBJECT: &str = "objects/sample.bin";
 const BLAKE3: [u8; 32] = [0x77; 32];
@@ -536,20 +538,25 @@ fn metadata_rows() -> Vec<Sample> {
         .collect()
 }
 
-/// An execution job with a granted input and the submitter's session, and its signed job spec.
+/// An execution job with a granted input and the submitter's session, its signed job spec, and a
+/// workflow run that captured the same input as a remote input under its starter's session.
 fn job_rows() -> Vec<Sample> {
-    use aruna_core::keyspaces::{FAMILY_RECORD_KEYSPACE, JOB_KEYSPACE};
+    use aruna_core::keyspaces::{FAMILY_RECORD_KEYSPACE, JOB_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
     use aruna_core::structs::execution::job::family::{
         EffectiveResources, JobAdmissionRecord, JobFamilyRecord, JobRecordEnvelope, JobRetryPolicy,
         LogicalJobSpec, SubmissionId,
     };
     use aruna_core::structs::execution::job::identity::JobId;
     use aruna_core::structs::execution::job::input::{
-        CapturedInput, ExecutionSpec, InputContent, JobPayload,
+        CapturedInput, ExecutionSpec, InputContent, InputMode, InputSelection, InputSource,
+        JobPayload,
     };
     use aruna_core::structs::execution::job::local::{JobRecord, job_record_key};
     use aruna_core::structs::execution::job::record_keys::record_key;
     use aruna_core::structs::execution::job::record_rows::to_bytes;
+    use aruna_core::structs::execution::workflow_run::{
+        CacheScope, PrecapturedInput, RunState, WorkflowRunRecord, run_key,
+    };
     use aruna_core::structs::identity::auth::SessionRef;
     use aruna_core::structs::storage::read_grant::{GrantScope, READ_OPERATION, ReadGrant};
     use aruna_core::structs::storage::replication::VersionedObjectArn;
@@ -666,6 +673,70 @@ fn job_rows() -> Vec<Sample> {
     .expect("spec digest");
     let envelope = JobRecordEnvelope::sign(REALM, JobFamilyRecord::Spec(Box::new(spec)), &secret)
         .expect("spec signs");
+    let run = WorkflowRunRecord {
+        run_id: RUN,
+        realm_id: REALM,
+        group_id: GROUP,
+        workflow_id: WORKFLOW,
+        workflow_name: "sample workflow".to_string(),
+        version: 1,
+        lineage: RUN,
+        state: RunState::Running,
+        node_id: node(),
+        created_by: USER,
+        created_at_ms: 1_790_005_200_000,
+        finished_at_ms: None,
+        error: None,
+        values_json: "{}".to_string(),
+        inputs_json: None,
+        output: None,
+        outputs: Vec::new(),
+        provenance_crate: false,
+        provenance_document_id: None,
+        provenance_status: None,
+        last_event_seq: 1,
+        local_only: false,
+        origin: None,
+        parent_job_id: None,
+        claim_token_digest: None,
+        attempts: 1,
+        steps: Vec::new(),
+        resumes_run_id: None,
+        repeats_run_id: None,
+        cache_scope: CacheScope::Group,
+        placement_site: None,
+        protected: false,
+        started_at_ms: Some(1_790_005_210_000),
+        secrets: Default::default(),
+        path_restrictions: Some(vec![restriction()]),
+        captured_remote: vec![PrecapturedInput {
+            pin_node_id: node(),
+            pin_bucket: BUCKET.to_string(),
+            pin_key: OBJECT.to_string(),
+            pin_version_id: VERSION,
+            resolved: InputSelection {
+                source: InputSource::S3 {
+                    bucket: BUCKET.to_string(),
+                    key: OBJECT.to_string(),
+                    version_id: Some(VERSION.to_string()),
+                },
+                source_node_id: Some(node()),
+                dest_key: "inputs/sample.bin".to_string(),
+                mode: InputMode::Snapshot,
+                container_path: None,
+                name: None,
+                description: None,
+            },
+            captured: input.clone(),
+        }],
+        directory_pins: Vec::new(),
+        directory_roots: Vec::new(),
+        used_tools: Vec::new(),
+        limits: None,
+        automation: None,
+        applet: None,
+        session: Some(session.clone()),
+    };
     let created_at = 1_790_005_100_000;
     let mut record = JobRecord::new(
         job_id,
@@ -690,6 +761,12 @@ fn job_rows() -> Vec<Sample> {
             FAMILY_RECORD_KEYSPACE,
             &record_key(&envelope.key()),
             &to_bytes(&envelope).expect("job spec encodes"),
+        ),
+        sample(
+            "workflow run",
+            WORKFLOW_RUN_KEYSPACE,
+            &run_key(RUN),
+            &run.to_bytes().expect("run encodes"),
         ),
     ]
 }
