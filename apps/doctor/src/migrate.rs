@@ -998,6 +998,9 @@ fn migrate_stores(
     })
 }
 
+/// The keyspace every document sync store holds.
+const SYNC_RECORDS: &str = "records";
+
 /// Opens the document sync store at `path`. A node opens it before it finishes its first start,
 /// so only an unfinished node may lack the default folder. A named folder, a link to a missing
 /// folder and a finished node must lead to a store.
@@ -1029,6 +1032,10 @@ fn sync_store(
     let sync_db = OptimisticTxDatabase::builder(path)
         .cache_size(aruna_core::persistence::CACHE_BYTES)
         .open()?;
+    // Irokle creates its keyspace in any database it opens, such as the metadata store.
+    if !sync_db.keyspace_exists(SYNC_RECORDS) {
+        return Err(refused("a database without document sync records"));
+    }
     Ok(Some(irokle::FjallStorage::from_database(sync_db)?))
 }
 
@@ -1842,6 +1849,32 @@ mod tests {
 
         assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
         assert!(!path.join("document-sync").exists(), "a refused run creates no store");
+        assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
+    }
+
+    #[test]
+    fn refuses_other_database() {
+        use crate::explorer::ExplorerError;
+        use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+        use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
+
+        // A named folder with another database, as the metadata store, gets no sync keyspace.
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        node_state(&path);
+        let other = temp.path().join("store");
+        write(&other, "graphs", vec![(b"graph", vec![1, 2, 3])]);
+
+        let error = migrate_stores(path.to_str().unwrap(), Some(other.as_path())).unwrap_err();
+
+        assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        let names: Vec<String> = {
+            let db = OptimisticTxDatabase::builder(&other).open().unwrap();
+            let names = db.list_keyspace_names().into_iter();
+            names.map(|name| String::from(&*name)).collect()
+        };
+        assert_eq!(names, ["graphs"]);
+        assert_eq!(read(&other, "graphs").len(), 1);
         assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
     }
 

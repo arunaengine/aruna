@@ -694,15 +694,16 @@ on another host and run `migrate` of the new release on that copy, so a failure 
    ```
 
    If `DOCUMENT_SYNC_STORAGE_PATH` names any folder other than `/data/document-sync`, add
-   `--sync-path` with that folder; the node's refusal message names it too. Mount the volume of
-   the sync store first: `migrate` refuses a named folder that holds no sync store, a link to a
-   missing folder, and a missing store of a node that finished its first start. The output names
-   the sync store it migrated in `sync_path`; `null` means there is none at `/data/document-sync`,
-   which is the case only for a node that stopped before it opened its document sync during its
-   first start. As its last step, `migrate` writes the storage layout number of the new release
-   into the database. The output shows the number before and after the run (`layout_before`,
-   `layout_after`). A run that fails or lists `unknown_rows` or `secrets_skipped` writes no
-   number; see "A migrate that does not finish" below.
+   `--sync-path` with that folder; the node's refusal message names it too. Mount the volume of the
+   sync store first: `migrate` refuses a folder that holds no sync store (an empty folder or
+   another database, such as `/data/craqle/store`), a link to a missing folder, and a missing store
+   of a node that finished its first start. It adds no keyspace and no row to a refused folder. The
+   output names the sync store it migrated in `sync_path`; `null` means there is none at
+   `/data/document-sync`, which is the case only for a node that stopped before it opened its
+   document sync during its first start. As its last step, `migrate` writes the storage layout
+   number of the new release into the database. The output shows the number before and after the
+   run (`layout_before`, `layout_after`). A run that fails or lists `unknown_rows` or
+   `secrets_skipped` writes no number; see "A migrate that does not finish" below.
 
 5. Start the node (`docker compose up -d`), check `http://127.0.0.1:3002/readyz`, and run
    `docker exec aruna /run/aruna-doctor info`. Keep the pre-upgrade backup until you are satisfied
