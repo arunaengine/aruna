@@ -2,11 +2,13 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::download::{download_error, raw_id};
+use super::objects::build_object_response;
+use super::resolve::{owner_origin, parse_object_id, resolve_object};
 use super::{
-    DATA_PREFIX, DrsBulkBody, GetObjectError, MAX_OBJECT_IDS, RequestedObjectId, ResolveOutcome,
-    ResolvedObject, build_object_response, download_error, drs_denied_error, encode_component,
-    get_authorizations, get_object, owner_origin, parse_object_id, post_objects, raw_id,
-    resolve_object, routed_deadline,
+    DATA_PREFIX, DrsBulkBody, MAX_OBJECT_IDS, RequestedObjectId, ResolveOutcome, ResolvedObject,
+    drs_denied_error, encode_component, get_authorizations, get_object, post_objects,
+    routed_deadline,
 };
 use crate::server::state::ServerState;
 use crate::tests::routes::{
@@ -28,6 +30,7 @@ use aruna_core::structs::storage::format::EncodingClass;
 use aruna_core::structs::storage::format::StoredFormat;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_core::user::id::UserId;
+use aruna_ops_data::s3::object::get::GetObjectError;
 use aruna_runner::testing::test_context;
 use axum::Extension;
 use axum::body::to_bytes;
@@ -790,6 +793,7 @@ fn keeps_encoded_keys() {
 }
 
 mod global {
+    use super::super::holders::issue_ticket;
     use super::super::*;
     use crate::auth::ValidatedBearer;
     use crate::lookup::bucket_info;
@@ -798,9 +802,14 @@ mod global {
         BUCKET, Node, PEER, distribute, mirror, node_id, node_state, peer_heartbeat, publish_api,
         unsigned_token,
     };
+    use aruna_clock::unix_timestamp_millis;
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::storage::global_id::GlobalId;
+    use aruna_ops_data::distribution::ticket::TicketInput;
     use axum::body::to_bytes;
+    use axum::extract::{ConnectInfo, Path, Query, State};
+    use axum::http::HeaderMap;
+    use axum::{Extension, Json};
 
     const PEER_API: &str = "https://peer.example";
 

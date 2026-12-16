@@ -174,7 +174,7 @@ mod tests {
         pin_outputs(&mut spec, node(1));
         assert_eq!(spec.file_outputs[0].destination_node_id, None);
         use crate::jobs::lifecycle::output_policies::OutputPoliciesOperation;
-        let mut policies = OutputPoliciesOperation::new(&spec, node(1));
+        let mut policies = OutputPoliciesOperation::new(&spec, node(1), None);
         let answered = aruna_core::operation::Operation::first(&mut policies);
         assert!(matches!(answered, Ok(aruna_core::calls::Next::Done(refs)) if refs.is_empty()));
     }

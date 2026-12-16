@@ -236,7 +236,10 @@ fn begins_nothing_empty() {
 
     let mut begin = BeginRebuildsOperation::new(8, (2, 64));
     begin.first().unwrap();
-    assert!(begin.next(IoResult::Done).is_err());
+    assert!(matches!(
+        begin.next(IoResult::Done),
+        Err(BeginRebuildsError::Io(IoError::Unexpected { .. }))
+    ));
 }
 
 // An active account starts a begin step; its commit continues from the new account.

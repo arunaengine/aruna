@@ -20,13 +20,17 @@ use aruna_ops_data::distribution::imports::{Kept, KeptStart};
 
 /// Handed over imports could not start, or their row could not follow.
 #[derive(Debug, Error, PartialEq)]
-#[error("{0}")]
-pub struct StartKeptError(String);
-
-impl From<IoError> for StartKeptError {
-    fn from(error: IoError) -> Self {
-        Self(error.to_string())
-    }
+pub enum StartKeptError {
+    #[error(transparent)]
+    Io(#[from] IoError),
+    #[error(transparent)]
+    Encoding(#[from] postcard::Error),
+    #[error(transparent)]
+    Submit(#[from] SubmitJobError),
+    #[error("handed over imports not kept: {0}")]
+    NotKept(#[source] JobMutationError),
+    #[error("handed over imports not dropped: {0}")]
+    NotDropped(#[source] JobMutationError),
 }
 
 #[derive(Debug, PartialEq)]
@@ -88,17 +92,12 @@ impl StartKeptOperation {
 
     fn keep_rest(&mut self) -> StartNext {
         self.kept.ready.remove(0);
-        let value =
-            postcard::to_allocvec(&self.kept).map_err(|error| StartKeptError(error.to_string()))?;
+        let value = postcard::to_allocvec(&self.kept)?;
         let row = (NODE_STATE_KEYSPACE, self.key.clone(), Value::from(value));
         self.step = StartStep::Kept;
         let write = RowBatch::write(Ok(vec![row]));
         Ok(Next::Call(IoCall::child(write)))
     }
-}
-
-fn row_failed(what: &str, error: JobMutationError) -> StartKeptError {
-    StartKeptError(format!("handed over imports not {what}: {error}"))
 }
 
 impl Operation for StartKeptOperation {
@@ -112,19 +111,17 @@ impl Operation for StartKeptOperation {
     fn next(&mut self, result: IoResult) -> StartNext {
         match self.step {
             StartStep::Handed => {
-                result
-                    .child::<SubmitJobResult, SubmitJobError>()?
-                    .map_err(|error| StartKeptError(error.to_string()))?;
+                result.child::<SubmitJobResult, SubmitJobError>()??;
                 self.keep_rest()
             }
             StartStep::Kept => {
                 let kept = result.child::<(), JobMutationError>()?;
-                kept.map_err(|error| row_failed("kept", error))?;
+                kept.map_err(StartKeptError::NotKept)?;
                 self.next_job()
             }
             StartStep::Dropped => {
                 let dropped = result.child::<(), JobMutationError>()?;
-                dropped.map_err(|error| row_failed("dropped", error))?;
+                dropped.map_err(StartKeptError::NotDropped)?;
                 Ok(Next::Done(()))
             }
         }
@@ -255,23 +252,27 @@ mod tests {
         let mut operation = start(1, serving());
         operation.first().unwrap();
         let refused = child(Err::<SubmitJobResult, _>(SubmitJobError::DocumentMissing));
-        assert!(operation.next(refused).is_err());
+        assert_eq!(
+            operation.next(refused),
+            Err(StartKeptError::Submit(SubmitJobError::DocumentMissing))
+        );
         assert_eq!(operation.kept.ready.len(), 1);
     }
 
     // A row that cannot follow ends the pass with what could not be written.
     #[test]
     fn row_failures_named() {
-        let failed = || child(Err::<(), _>(JobMutationError::Storage("down".to_string())));
+        let down = || JobMutationError::Storage("down".to_string());
+        let failed = || child(Err::<(), _>(down()));
         let mut operation = start(1, serving());
         operation.first().unwrap();
         operation.next(started()).unwrap();
         let error = operation.next(failed()).unwrap_err();
-        assert!(error.0.starts_with("handed over imports not kept"));
+        assert_eq!(error, StartKeptError::NotKept(down()));
 
         let mut operation = start(0, serving());
         assert!(is_child(&operation.first()));
         let error = operation.next(failed()).unwrap_err();
-        assert!(error.0.starts_with("handed over imports not dropped"));
+        assert_eq!(error, StartKeptError::NotDropped(down()));
     }
 }

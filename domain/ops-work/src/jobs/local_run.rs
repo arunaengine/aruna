@@ -17,8 +17,10 @@ use aruna_core::structs::execution::job::input::{
     ExecutionSpec, InputMode, InputSource, JobPayload, OutputDestination, WORKFLOW_RUN_TAG,
 };
 use aruna_core::structs::execution::job::local::{JobRecord, LocalAdmission, WorkspaceMode};
+use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
+use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::user::id::UserId;
 use thiserror::Error;
 use tracing::warn;
@@ -26,6 +28,7 @@ use ulid::Ulid;
 
 use crate::jobs::device_admission::{BackendAdmission, select_offer};
 use crate::jobs::lifecycle::written_buckets;
+use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 use crate::jobs::store::list_jobs::{ListJobsError, ListJobsOperation};
 use crate::jobs::submit::execution::{ExecutionSubmission, SubmitExecutionOperation};
 use crate::jobs::workflow::compute::{compute_answer, compute_call};
@@ -103,6 +106,8 @@ pub struct LocalRunOperation {
     admission: Option<LocalAdmission>,
     /// The features this device's operator turned off.
     disabled: BTreeSet<Feature>,
+    /// Who writes the outputs; `None` is the owner with no request context.
+    writer: Option<OutputWriter>,
     now_ms: u64,
     step: RunStep,
 }
@@ -113,6 +118,8 @@ enum RunStep {
     Drain,
     /// The guards of the buckets the run writes that are left after the one asked.
     Guard(VecDeque<String>),
+    /// The write checks of the buckets the run writes that are left after the one asked.
+    Access(VecDeque<String>),
     Offers,
     Admission,
     /// The head of the input at `index`, requested at `version` when the run named one.
@@ -149,7 +156,7 @@ impl Operation for LocalRunOperation {
                     return Err(LocalExecutionError::Paused);
                 }
                 local_staging(&self.config.spec, self.config.workspace_mode)?;
-                self.guard(written_buckets(&self.config.spec, None, None))
+                self.access(written_buckets(&self.config.spec, None, None))
             }
             RunStep::Guard(_) => {
                 let RunStep::Guard(buckets) = std::mem::replace(&mut self.step, RunStep::Offers)
@@ -164,6 +171,15 @@ impl Operation for LocalRunOperation {
                     }
                     Err(error) => Err(unavailable(error)),
                 }
+            }
+            RunStep::Access(_) => {
+                let RunStep::Access(buckets) = std::mem::replace(&mut self.step, RunStep::Offers)
+                else {
+                    return Err(unavailable("the run lost its bucket checks"));
+                };
+                let checked = result.child::<BucketInfo, OutputAccessError>()?;
+                checked.map_err(SubmitJobError::from)?;
+                self.access(buckets)
             }
             RunStep::Offers => self.select(compute_answer(result)?),
             RunStep::Admission => {
@@ -192,6 +208,7 @@ impl LocalRunOperation {
             active_cap: None,
             admission: None,
             disabled: BTreeSet::new(),
+            writer: None,
             now_ms: 0,
             step: RunStep::Config,
         }
@@ -200,6 +217,12 @@ impl LocalRunOperation {
     /// Refuses the run where this device's operator or the realm turned runs off.
     pub fn with_disabled(mut self, disabled: BTreeSet<Feature>) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Checks the output writes for the transport's caller and request context.
+    pub fn with_writer(mut self, writer: Option<OutputWriter>) -> Self {
+        self.writer = writer;
         self
     }
 
@@ -245,6 +268,21 @@ impl LocalRunOperation {
         };
         self.step = RunStep::Guard(buckets);
         Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))))
+    }
+
+    /// Refuses a run whose owner may not write a bucket it writes, one bucket per turn. It runs
+    /// before the table guards, so a table bucket of another group answers as a missing bucket.
+    fn access(&mut self, mut buckets: VecDeque<String>) -> RunTurn {
+        let Some(bucket) = buckets.pop_front() else {
+            return self.guard(written_buckets(&self.config.spec, None, None));
+        };
+        let owner = self.config.owner;
+        let writer = (self.writer.clone())
+            .unwrap_or_else(|| OutputWriter::submitter(AuthContext::new(owner, owner.realm_id)));
+        let scope = (self.config.spec.group_id, self.config.node_id);
+        let check = OutputAccessOperation::new(Some(writer), scope, &bucket);
+        self.step = RunStep::Access(buckets);
+        Ok(Next::Call(IoCall::child(check)))
     }
 
     /// Refuses at submit time what staging could only discover mid-run: other-node inputs are

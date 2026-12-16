@@ -15,7 +15,7 @@ use aruna_workflow_contract::{ArunaStepSettings, HostToCoordinator};
 use ulid::Ulid;
 
 use super::super::data::address_on;
-use super::super::tests::{ingress, sample_run, start_task};
+use super::super::tests::{child, ingress, runs, sample_run, start_task};
 use super::*;
 use crate::tests::records::{Family, captured_input, node};
 
@@ -362,4 +362,324 @@ fn reports_failed_child() {
         (finished.exit_code, finished.error.as_deref()),
         (Some(3), None)
     );
+}
+
+/// What a task does with a refused child submission.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Adopt,
+    Wait,
+    Retry,
+    Final,
+}
+
+/// Hands one refused child submission to a task on the realm or the local path.
+fn refused_step(local_only: bool, refusal: SubmitJobError) -> TaskStep {
+    let mut run = sample_run();
+    run.local_only = local_only;
+    let mut task = RunTaskOperation::new(run, ingress(), Box::new(start_task()));
+    task.step = TaskStep::Submit;
+    let refused = if local_only {
+        child(Err::<SubmitJobResult, _>(LocalExecutionError::Submit(
+            refusal,
+        )))
+    } else {
+        child(Err::<AcceptedSubmission, _>(refusal))
+    };
+    task.next(refused).expect("the refusal is handled");
+    task.step
+}
+
+// On both paths a denied output write, an unknown bucket and a persistent id refusal fail for good
+// with their own text, and an output check that could not run is tried again.
+#[test]
+fn names_output_refusals() {
+    use crate::jobs::output_access::OutputAccessError;
+    use aruna_ops_identity::auth::error::AuthorizeError;
+
+    let path = "/realm/g/group/data/node/results";
+    let unchecked = || {
+        SubmitJobError::from(OutputAccessError::Check {
+            path: path.into(),
+            source: AuthorizeError::CheckFailed("unread".into()),
+        })
+    };
+    for local_only in [false, true] {
+        let denied = SubmitJobError::from(OutputAccessError::Denied {
+            bucket: "results".into(),
+            path: path.into(),
+            source: AuthorizeError::PermissionDenied,
+        });
+        let missing = SubmitJobError::from(OutputAccessError::NotFound("results".into()));
+        let cases = [
+            (denied, "s3://results: output write denied"),
+            (
+                missing,
+                "invalid workspace: s3://results: output bucket not found",
+            ),
+            (
+                SubmitJobError::AuthorityDenied,
+                "persistent id submission is not authorized",
+            ),
+        ];
+        for (refusal, text) in cases {
+            let TaskStep::Finished(finished) = refused_step(local_only, refusal) else {
+                panic!("{text}: expected a finished task");
+            };
+            assert_eq!(finished.error.as_deref(), Some(text));
+            assert!(!finished.retryable, "{text}, local {local_only}");
+        }
+
+        let TaskStep::Finished(finished) = refused_step(local_only, unchecked()) else {
+            panic!("an unchecked write ends the attempt");
+        };
+        assert_eq!(finished.error, Some(unchecked().to_string()));
+        assert!(finished.retryable, "an unchecked write is retried");
+    }
+}
+
+// A restricted run checks each output its child writes as the creator, restrictions included,
+// before it submits the child: a grant of exactly the output prefix ends the attempt for good, a
+// grant of its descendants submits the child, and the local path hands the child the same writer.
+#[tokio::test]
+async fn checks_restricted_outputs() {
+    use aruna_core::structs::identity::auth::{PathRestriction, Permission};
+    use aruna_core::structs::storage::blob::object_permission_path;
+    use aruna_runner::driver::drive;
+
+    let runs = runs().await;
+    let fixture = &runs.fixture;
+    let (realm_id, group) = (fixture.alice.realm_id, fixture.group_a);
+    let prefix = object_permission_path(realm_id, group, fixture.node, "results", "hello");
+    let marker = crate::workflows::workflow_path(realm_id, group);
+    let exact = vec![marker, prefix.clone()];
+    let mut below = exact.clone();
+    below.push(format!("{prefix}/**"));
+    for (patterns, granted) in [(exact, false), (below, true)] {
+        let mut auth = fixture.alice.clone();
+        let restrictions = (patterns.into_iter())
+            .map(|pattern| PathRestriction {
+                pattern,
+                permission: Permission::WRITE,
+            })
+            .collect();
+        auth.path_restrictions = Some(restrictions);
+        let request = runs.request(None, serde_json::json!({"message": "Hola"}));
+        let admitted = runs.start(&auth, request).await.expect("admitted");
+        for local_only in [false, true] {
+            let mut run = admitted.record.clone();
+            run.local_only = local_only;
+            let mut start = start_task();
+            start.direct_inputs.clear();
+            start.staged_files.clear();
+            let key = task_key_of(&start.task_key_seed);
+            let spec = task_spec(&run, &start, &key).expect("child spec");
+            let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
+            let mut turn = task.submit();
+            for (bucket, path) in output_paths(&spec).into_iter().rev() {
+                assert!(path.ends_with("/**"), "{path}");
+                let scope = (run.group_id, run.node_id);
+                let access = || {
+                    let writer = Some(OutputWriter::submitter(creator_auth(&run)));
+                    OutputAccessOperation::new(writer, scope, &bucket).with_key(&path)
+                };
+                assert_eq!(turn, Ok(Next::Call(IoCall::child(access()))));
+                let answer = drive(access(), &fixture.context).await;
+                let denied = matches!(answer, Err(OutputAccessError::Denied { .. }));
+                match granted {
+                    true => assert!(answer.is_ok(), "{path}: {answer:?}"),
+                    false => assert!(denied, "{path}: {answer:?}"),
+                }
+                turn = task.next(child(answer));
+                if !granted {
+                    break;
+                }
+            }
+            if !granted {
+                let TaskStep::Finished(finished) = &task.step else {
+                    panic!("a refused output ends the attempt, local {local_only}");
+                };
+                let refusal = "s3://results: output write denied";
+                assert_eq!(finished.error.as_deref(), Some(refusal));
+                assert!(!finished.retryable);
+                continue;
+            }
+            assert_eq!(task.step, TaskStep::Submit);
+            if !local_only {
+                assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))), "{turn:?}");
+                continue;
+            }
+            let occurrence = task_number(&start);
+            let config = LocalExecutionConfig {
+                spec,
+                owner: run.created_by,
+                node_id: run.node_id,
+                idempotency_key: Some(child_key(run.run_id, &key, occurrence, start.attempt)),
+                workspace_mode: WorkspaceMode::None,
+                retention_ms: RETENTION_MS,
+            };
+            let writer = OutputWriter::submitter(creator_auth(&run));
+            let local = LocalRunOperation::new(config, None)
+                .with_disabled(BTreeSet::new())
+                .with_writer(Some(writer));
+            assert_eq!(turn, Ok(Next::Call(IoCall::child(local))));
+        }
+    }
+}
+
+// A denied output write ends a restricted run's attempt for good; a write check that decided
+// nothing, like an unread policy, lets the coordinator try the task again.
+#[test]
+fn classifies_write_refusals() {
+    use aruna_core::structs::identity::auth::PathRestriction;
+    use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
+
+    let mut run = sample_run();
+    run.path_restrictions = Some(vec![PathRestriction {
+        pattern: "/realm/g/group/data/node/results/hello/**".into(),
+        permission: Permission::WRITE,
+    }]);
+    let path = "/realm/g/group/data/node/results/hello/**".to_string();
+    let denied = OutputAccessError::Denied {
+        bucket: "results".into(),
+        path: path.clone(),
+        source: AuthorizeError::PermissionDenied,
+    };
+    let unread = PolicyEnforcementError::Unavailable("unread".into());
+    let undecided = OutputAccessError::Check {
+        path,
+        source: AuthorizeError::Policy(unread),
+    };
+    for (refusal, retryable) in [(denied, false), (undecided, true)] {
+        let mut start = start_task();
+        start.direct_inputs.clear();
+        start.staged_files.clear();
+        let spec = task_spec(&run, &start, &task_key_of(&start.task_key_seed)).expect("spec");
+        let (bucket, key) = output_paths(&spec).pop().expect("an output");
+        let writer = Some(OutputWriter::submitter(creator_auth(&run)));
+        let scope = (run.group_id, run.node_id);
+        let check = OutputAccessOperation::new(writer, scope, &bucket).with_key(&key);
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start));
+        assert_eq!(task.submit(), Ok(Next::Call(IoCall::child(check))));
+        let turn = task.next(child(Err::<BucketInfo, _>(refusal)));
+        assert!(matches!(turn, Ok(Next::Call(_))), "{turn:?}");
+        let TaskStep::Finished(finished) = &task.step else {
+            panic!("a refused output ends the attempt: {:?}", task.step);
+        };
+        assert_eq!(finished.retryable, retryable, "{:?}", finished.error);
+        if !retryable {
+            let text = "s3://results: output write denied";
+            assert_eq!(finished.error.as_deref(), Some(text));
+        }
+    }
+}
+
+// Each child refusal has one class on both paths. Only the realm path waits out a quota and only
+// the local path its run limit; a plan conflict adopts the child that holds the key.
+#[test]
+fn classifies_submit_refusals() {
+    use Outcome::{Adopt, Final, Retry, Wait};
+    use aruna_core::compute::quota::{QuotaDenied, QuotaDimension, QuotaScope};
+    use aruna_core::errors::{ConversionError, StorageError};
+    use aruna_core::job_request::UploadClaimError;
+    use aruna_core::structs::execution::job::input::CompositionError;
+    use aruna_core::structs::identity::group_delete::GroupWriteError;
+    use aruna_core::structured_id::clock_health::ClockHealthError;
+
+    let quota = QuotaDenied {
+        scope: QuotaScope::Group,
+        dimension: QuotaDimension::Jobs,
+        observed: 4,
+        requested: 1,
+        limit: 4,
+    };
+    let refusals = || {
+        let existing_job_id = JobId::from_bytes([9; 16]);
+        let clock = ClockHealthError::TimestampOverflow { timestamp_ms: 1 };
+        let composition = CompositionError::KeyConflict("reads".into());
+        [
+            (
+                SubmitJobError::GroupWrite(GroupWriteError::Frozen),
+                Retry,
+                Retry,
+            ),
+            (
+                SubmitJobError::Storage(StorageError::TransactionConflict),
+                Retry,
+                Retry,
+            ),
+            (
+                SubmitJobError::Conversion(ConversionError::InvalidUserId),
+                Retry,
+                Retry,
+            ),
+            (SubmitJobError::ClockHealth(clock), Retry, Retry),
+            (
+                SubmitJobError::PlacementUnavailable("busy".into()),
+                Retry,
+                Retry,
+            ),
+            (SubmitJobError::RunsOff, Retry, Retry),
+            (SubmitJobError::TableBucket("tables".into()), Retry, Retry),
+            (SubmitJobError::DocumentMissing, Retry, Retry),
+            (SubmitJobError::AuthorityDenied, Final, Final),
+            (
+                SubmitJobError::InputDenied("s3://reads".into()),
+                Final,
+                Final,
+            ),
+            (
+                SubmitJobError::OutputDenied("s3://results".into()),
+                Final,
+                Final,
+            ),
+            (
+                SubmitJobError::JobPlanConflict { existing_job_id },
+                Adopt,
+                Adopt,
+            ),
+            (
+                SubmitJobError::InvalidWorkspace("no bucket".into()),
+                Final,
+                Final,
+            ),
+            (SubmitJobError::TooManyOutputs { limit: 1 }, Retry, Retry),
+            (SubmitJobError::QuotaDenied(quota), Wait, Retry),
+            (SubmitJobError::Composition(composition), Retry, Retry),
+            (SubmitJobError::ActiveJobLimit { limit: 1 }, Retry, Wait),
+            (
+                SubmitJobError::Upload(UploadClaimError::NotFound),
+                Retry,
+                Retry,
+            ),
+            (SubmitJobError::ImportMissing, Retry, Retry),
+            (SubmitJobError::ImportRunning, Retry, Retry),
+            (SubmitJobError::SourceMissing, Retry, Retry),
+            (SubmitJobError::SourceRunning, Retry, Retry),
+            (
+                SubmitJobError::UnexpectedEvent("event".into()),
+                Retry,
+                Retry,
+            ),
+            (
+                SubmitJobError::RangeMoving(Ulid::from_bytes([2; 16])),
+                Retry,
+                Retry,
+            ),
+        ]
+    };
+    for local_only in [false, true] {
+        for (refusal, realm, local) in refusals() {
+            let label = format!("{refusal:?}, local {local_only}");
+            let outcome = match refused_step(local_only, refusal) {
+                TaskStep::Adopted(_) => Adopt,
+                TaskStep::Queued => Wait,
+                TaskStep::Finished(finished) if finished.retryable => Retry,
+                TaskStep::Finished(_) => Final,
+                other => panic!("{label}: unexpected step {other:?}"),
+            };
+            let expected = if local_only { local } else { realm };
+            assert_eq!(outcome, expected, "{label}");
+        }
+    }
 }

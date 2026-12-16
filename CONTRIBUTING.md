@@ -10,7 +10,7 @@ Thanks for your interest in contributing to Aruna. Please follow our
 ## Report issues and ideas
 
 Open a [GitHub issue](https://github.com/arunaengine/aruna/issues) to report bugs or propose
-features.
+features. Report a vulnerability as [SECURITY.md](SECURITY.md) describes.
 
 ## Before you start
 
@@ -21,13 +21,16 @@ features.
 - Read the root [STYLE.md](STYLE.md) for all naming, folder, comment, and fixture rules (the folder
   threshold, shared-prefix exception, term limits, and hoisting). Follow it directly instead of
   keeping a local copy.
+- A change to a stored row shape, a key layout or a keyspace raises the storage layout number and
+  adds its `aruna-doctor migrate` step and test; see "Add a persisted record" in
+  [REPO_STRUCTURE.md](REPO_STRUCTURE.md).
 
 ### Where behavior lives
 
 | Behavior | Location |
 | --- | --- |
 | Bucket, object, multipart and access operations | `domain/ops-data/src/s3/<family>/` |
-| Routes | `frontends/api/src/routes/{execution,access,storage}/` |
+| Routes | `frontends/api-{access,storage,metadata,work}/src/routes/` |
 | Records | `domain/core/src/structs/{placement,identity,storage,execution}/` |
 | Effect adapters | `runtime/runner/src/effect_adapters/` |
 
@@ -53,6 +56,8 @@ See [REPO_STRUCTURE.md](REPO_STRUCTURE.md) for the full map.
 - While working locally, run focused checks for the behavior you changed, then run `just lint`.
 - Avoid running the general test suite on every edit or commit.
 - Documentation-only changes need only reference and formatting checks.
+- Every crate inherits the lint levels in `[workspace.lints]` of the root `Cargo.toml`; the
+  unsafe code rules are in [STYLE.md](STYLE.md) section 12.
 
 ## Run selected tests
 

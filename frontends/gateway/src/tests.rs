@@ -330,5 +330,6 @@ fn settings() -> Settings {
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),
         trusted_proxy: None,
         host_cache: NonZeroUsize::MIN,
+        metrics: None,
     }
 }

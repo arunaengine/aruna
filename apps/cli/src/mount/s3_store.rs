@@ -749,4 +749,16 @@ mod tests {
             "lab%2Ddata/raw/run%201/file%2B2%2Ecsv"
         );
     }
+
+    #[test]
+    fn maps_unicode_keys() {
+        // Copy sources encode every non-alphanumeric byte of each part but keep the separators.
+        assert_eq!(
+            encode_copy_source("b", "dir/\u{e4} \u{fc}/x"),
+            "b/dir/%C3%A4%20%C3%BC/x"
+        );
+        assert_eq!(child_name("a.txt", "").as_deref(), Some("a.txt"));
+        assert_eq!(child_name("rawx/a.txt", "raw/"), None);
+        assert_eq!(child_name("raw//", "raw/"), None);
+    }
 }

@@ -17,6 +17,7 @@ use aruna_ops_work::applets::change::{AppletChange, ChangeAppletOperation};
 use aruna_ops_work::applets::draft::{DraftAction, DraftOperation};
 use aruna_ops_work::applets::{AppletAccessOperation, Need};
 use aruna_ops_work::jobs::lifecycle::submit_external::ExternalSubmission;
+use aruna_ops_work::jobs::output_access::OutputWriter;
 use aruna_runner::driver::drive;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -33,7 +34,7 @@ use super::source::{ReleaseRequest, ReleasedVersion};
 use super::{applet_error, applet_id, require_feature};
 use crate::auth::{UnrestrictedAuth, ValidatedBearer};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
-use crate::jobs::{JobRequestError, family_report, map_job_route, rfc3339, submit_external_job};
+use crate::jobs::{JobRequestError, family_report, map_job_route, rfc3339, submit_with_writer};
 use crate::routes::git::git_node;
 use crate::server::state::ServerState;
 
@@ -162,7 +163,9 @@ pub async fn start_build(
         retention_ms: state.rocrate_limits().artifact_retention_ms,
         auth_token: token,
     };
-    let accepted = submit_external_job(&state, submission)
+    // The output check sees the caller's session, as the access check above did.
+    let writer = OutputWriter::submitter(auth.clone());
+    let accepted = submit_with_writer(&state, submission, Some(writer))
         .await
         .map_err(|error| ServerError::from(JobRequestError::from_submit(error)))?;
     let draft = Draft {

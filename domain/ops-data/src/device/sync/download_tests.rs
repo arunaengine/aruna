@@ -60,7 +60,7 @@ fn base() -> SyncBase {
     }
 }
 
-// A member naming a holder redirects the read once; a second redirect is a failure.
+// A member naming a holder redirects the read once; a second redirect keeps the refusal.
 #[test]
 fn follows_holder_once() {
     let mut fetch = FetchRemoteOperation::new(realm(), &folder(), "a.txt", version());
@@ -69,7 +69,12 @@ fn follows_holder_once() {
         fetch.next(held_by()),
         Ok(Next::Call(IoCall::Child(_)))
     ));
-    assert!(fetch.next(held_by()).is_err());
+    assert!(matches!(
+        fetch.next(held_by()),
+        Err(FetchError::Read(BaoReadError::Refused(
+            BaoReadRefusal::HeldBy { .. }
+        )))
+    ));
 }
 
 // A failed fetch is marked on the entry, and the next download still runs.
@@ -78,7 +83,7 @@ fn failed_fetch_continues() {
     let plan = vec![download("a.txt"), download("b.txt")];
     let mut apply = ApplyDownloadsOperation::new(realm(), folder(), plan);
     apply.first().unwrap();
-    let failed = child(Err::<Blob, _>(FetchError("gone".to_string())));
+    let failed = child(Err::<Blob, _>(FetchError::NoBytes));
     assert!(matches!(
         apply.next(failed),
         Ok(Next::Call(IoCall::Child(_)))

@@ -2,9 +2,12 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use aruna_clock::unix_timestamp_millis;
@@ -56,6 +59,7 @@ const QUEUE_NAMES: [&str; 5] = [
     BLOB_REPLICATION_QUEUE,
     METADATA_REFRESH_QUEUE,
 ];
+const READINESS_CHECKS: [&str; 3] = ["startup", "storage", "sync"];
 
 /// Startup and drain gate for readiness. `started` flips once the node has
 /// finished bootstrap and its request listeners are bound; `draining` flips on
@@ -101,10 +105,11 @@ pub struct MonitoringState {
     metrics: Arc<NodeMetrics>,
     readiness: Readiness,
     recovery: RecoveryStatus,
-    /// The queue-lag sampler owner. It stays in place while a stop awaits, so a
-    /// caller cancelled mid-wait releases the lock and a later call resumes on
+    /// The queue-lag and readiness sampler owner. It stays in place while a stop awaits,
+    /// so a caller cancelled mid-wait releases the lock and a later call resumes on
     /// the same owner. The ops HTTP task drains separately.
     queue_refresher: tokio::sync::Mutex<Option<QueueRefresher>>,
+    volumes: Arc<VolumeMetrics>,
 }
 
 impl MonitoringState {
@@ -127,9 +132,13 @@ impl MonitoringState {
     ) -> Arc<Self> {
         metrics.register_collector(StorageCollector { ctx: ctx.clone() });
         let queue_metrics = register_queue_metrics(&metrics);
+        let readiness_metrics = register_readiness_metrics(&metrics, readiness.clone());
+        let volumes = Arc::new(VolumeMetrics::default());
         let queue_refresher = spawn_queue_refresher(
             Arc::downgrade(&ctx),
             queue_metrics,
+            readiness_metrics,
+            volumes.clone(),
             tokio_util::sync::CancellationToken::new(),
         );
         metrics.register_collector(RecoveryCollector {
@@ -144,7 +153,17 @@ impl MonitoringState {
             readiness,
             recovery,
             queue_refresher: tokio::sync::Mutex::new(Some(queue_refresher)),
+            volumes,
         })
+    }
+
+    /// Exports the space of the volumes that hold the database and the blob content, read
+    /// on each sampler tick. Only the first call takes effect.
+    pub fn watch_volumes(&self, database: PathBuf, content: PathBuf) {
+        let paths = [("database", database), ("content", content)];
+        if self.volumes.paths.set(paths).is_ok() {
+            self.volumes.register(&self.metrics);
+        }
     }
 
     /// Cancels the queue-lag sampler and awaits its completion; call before the
@@ -197,36 +216,18 @@ async fn healthz(State(state): State<Arc<MonitoringState>>) -> Response {
 }
 
 async fn readyz(State(state): State<Arc<MonitoringState>>) -> Response {
-    let draining = state.readiness.is_draining();
-    let startup = if !state.readiness.is_started() {
-        CheckOutcome::failed("node has not finished startup")
-    } else if draining {
-        CheckOutcome::failed("node is draining")
-    } else {
-        CheckOutcome::ok()
-    };
-    let (storage, sync) = if draining {
-        (
-            CheckOutcome::failed("not checked while node is draining"),
-            CheckOutcome::failed("not checked while node is draining"),
-        )
-    } else {
-        (
-            check_storage(&state.ctx).await,
-            check_sync(&state.ctx).await,
-        )
-    };
+    let report = check_readiness(&state.ctx, &state.readiness).await;
     // Degraded remote recovery is reported, never a readiness failure: a locally
     // safe node must not leave Service capacity because a peer is down.
-    let ready = startup.ok && storage.ok && sync.ok;
+    let ready = report.startup.ok && report.storage.ok && report.sync.ok;
 
     let recovery = state.recovery.snapshot();
     let body = ReadinessBody {
         ready,
         checks: ReadinessChecks {
-            startup: startup.status,
-            storage: storage.status,
-            sync: sync.status,
+            startup: report.startup.status,
+            storage: report.storage.status,
+            sync: report.sync.status,
         },
         recovery: RecoveryBody {
             state: recovery.state.label(),
@@ -302,6 +303,38 @@ impl CheckOutcome {
             ok: false,
             status: format!("failed: {reason}"),
         }
+    }
+}
+
+/// The outcome of each `/readyz` check, in the order of `READINESS_CHECKS`.
+struct ReadinessReport {
+    startup: CheckOutcome,
+    storage: CheckOutcome,
+    sync: CheckOutcome,
+}
+
+/// Runs the `/readyz` checks. The refresher samples the same checks into gauges.
+async fn check_readiness(ctx: &DriverContext, readiness: &Readiness) -> ReadinessReport {
+    let draining = readiness.is_draining();
+    let startup = if !readiness.is_started() {
+        CheckOutcome::failed("node has not finished startup")
+    } else if draining {
+        CheckOutcome::failed("node is draining")
+    } else {
+        CheckOutcome::ok()
+    };
+    let (storage, sync) = if draining {
+        (
+            CheckOutcome::failed("not checked while node is draining"),
+            CheckOutcome::failed("not checked while node is draining"),
+        )
+    } else {
+        (check_storage(ctx).await, check_sync(ctx).await)
+    };
+    ReadinessReport {
+        startup,
+        storage,
+        sync,
     }
 }
 
@@ -390,6 +423,11 @@ impl Collector for StorageCollector {
                 "Total storage transaction conflicts observed",
                 snapshot.conflicts_total,
             ),
+            (
+                "storage_failures",
+                "Total storage effect errors that ended a request, transaction conflicts excluded",
+                snapshot.failed_total,
+            ),
         ] {
             let counter = ConstCounter::new(value);
             let metric_encoder =
@@ -422,6 +460,16 @@ impl Collector for StorageCollector {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct QueueLabels {
     queue: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct CheckLabels {
+    check: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct VolumeLabels {
+    volume: &'static str,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -500,6 +548,167 @@ impl Collector for RecoveryCollector {
     }
 }
 
+/// Background-updated space gauges of the volumes that hold the node's data. A sample asks
+/// only the two data paths, each on its own thread, so no runtime worker waits on a file system.
+#[derive(Debug, Default)]
+struct VolumeMetrics {
+    paths: OnceLock<[(&'static str, PathBuf); 2]>,
+    available: Family<VolumeLabels, Gauge>,
+    size: Family<VolumeLabels, Gauge>,
+    /// Set while the read of that volume runs, so a hung file system holds at most one thread.
+    /// Its lock also orders the publication and the withdrawal of that volume's gauges.
+    reading: [Mutex<bool>; 2],
+}
+
+impl VolumeMetrics {
+    /// Starts a read of each watched volume whose last read has finished.
+    fn refresh(self: &Arc<Self>) {
+        self.start_reads(Arc::new(read_space));
+    }
+
+    /// Reads each idle volume on a detached thread and returns the threads it started. Unlike the
+    /// runtime's blocking pool, a thread stuck on a hung mount holds up neither the other volume
+    /// nor the process exit. A volume whose last read still runs is left out: its value is old.
+    fn start_reads(self: &Arc<Self>, read: SpaceProbe) -> Vec<std::thread::JoinHandle<()>> {
+        let Some(paths) = self.paths.get() else {
+            return Vec::new();
+        };
+        let mut started = Vec::new();
+        for (index, &(volume, ref path)) in paths.iter().enumerate() {
+            if !self.claim_read(volume, &mut self.lock_reading(index)) {
+                continue;
+            }
+            let (volumes, read, path) = (self.clone(), read.clone(), path.clone());
+            let thread = std::thread::Builder::new()
+                .name(format!("volume-{volume}"))
+                .spawn(move || {
+                    let mut guard = ReadGuard {
+                        volumes,
+                        index,
+                        volume,
+                        space: None,
+                    };
+                    guard.space = read(path.as_path());
+                });
+            match thread {
+                Ok(thread) => started.push(thread),
+                Err(error) => {
+                    tracing::warn!(volume, %error, "Could not start a volume space read");
+                    *self.lock_reading(index) = false;
+                }
+            }
+        }
+        started
+    }
+
+    /// Claims the read of `volume` while its flag `reading` is locked. A volume whose last read
+    /// still runs is withdrawn instead: its value is old.
+    fn claim_read(&self, volume: &'static str, reading: &mut bool) -> bool {
+        if *reading {
+            self.set_space(volume, None);
+            return false;
+        }
+        *reading = true;
+        true
+    }
+
+    /// The reading flag of volume `index`, locked. Each holder sets it whole, so a holder that
+    /// panicked left it valid.
+    fn lock_reading(&self, index: usize) -> MutexGuard<'_, bool> {
+        self.reading[index]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets the gauges of a volume, or leaves it out when its space cannot be read.
+    fn set_space(&self, volume: &'static str, space: Option<Space>) {
+        let labels = VolumeLabels { volume };
+        match space {
+            Some(space) => {
+                self.available
+                    .get_or_create(&labels)
+                    .set(i64::try_from(space.available).unwrap_or(i64::MAX));
+                self.size
+                    .get_or_create(&labels)
+                    .set(i64::try_from(space.size).unwrap_or(i64::MAX));
+            }
+            None => {
+                self.available.remove(&labels);
+                self.size.remove(&labels);
+            }
+        }
+    }
+
+    fn register(&self, metrics: &NodeMetrics) {
+        metrics.register(
+            "volume_available_bytes",
+            "Bytes the node may still write on the volume that holds this data",
+            self.available.clone(),
+        );
+        metrics.register(
+            "volume_size_bytes",
+            "Total bytes of the volume that holds this data",
+            self.size.clone(),
+        );
+    }
+}
+
+/// Ends the read of one volume when its thread ends, also when the probe panics.
+struct ReadGuard {
+    volumes: Arc<VolumeMetrics>,
+    index: usize,
+    volume: &'static str,
+    /// The space the probe returned; `None` while it runs, so a panic leaves the volume out.
+    space: Option<Space>,
+}
+
+impl Drop for ReadGuard {
+    fn drop(&mut self) {
+        // Under the flag's lock a refresh cannot withdraw the gauges between these two steps.
+        let mut reading = self.volumes.lock_reading(self.index);
+        self.volumes.set_space(self.volume, self.space);
+        *reading = false;
+    }
+}
+
+/// The space of one file system in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Space {
+    available: u64,
+    size: u64,
+}
+
+/// Reads the space of the file system that holds a path.
+type SpaceProbe = Arc<dyn Fn(&Path) -> Option<Space> + Send + Sync>;
+
+/// Asks the file system that holds `path` itself, so links and network mounts count. A file
+/// system that reports no size is left out.
+#[cfg(not(windows))]
+fn read_space(path: &Path) -> Option<Space> {
+    let stat = rustix::fs::statvfs(path).ok()?;
+    let size = stat.f_frsize.saturating_mul(stat.f_blocks);
+    let available = stat.f_frsize.saturating_mul(stat.f_bavail);
+    (size > 0).then_some(Space { available, size })
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn read_space(path: &Path) -> Option<Space> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let (mut available, mut size) = (0_u64, 0_u64);
+    // SAFETY: `wide` is NUL-terminated and outlives the call, both outputs point to live u64
+    // values, and the API accepts a null pointer for the unused free total.
+    let read = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (read != 0 && size > 0).then_some(Space { available, size })
+}
+
 /// Background-updated depth and oldest-record age gauges for durable work
 /// queues, reusing the same probes as the periodic `queue.lag` monitor.
 struct QueueMetrics {
@@ -556,6 +765,29 @@ impl QueueMetrics {
     }
 }
 
+/// Background-updated pass or fail gauges for the `/readyz` checks, so a scrape
+/// never waits on a storage probe.
+struct ReadinessMetrics {
+    readiness: Readiness,
+    checks: Family<CheckLabels, Gauge>,
+}
+
+impl ReadinessMetrics {
+    fn apply(&self, report: &ReadinessReport) {
+        let outcomes = [&report.startup, &report.storage, &report.sync];
+        for (check, outcome) in READINESS_CHECKS.into_iter().zip(outcomes) {
+            self.checks
+                .get_or_create(&CheckLabels { check })
+                .set(i64::from(outcome.ok));
+        }
+    }
+
+    async fn refresh(&self, ctx: &DriverContext) {
+        let report = check_readiness(ctx, &self.readiness).await;
+        self.apply(&report);
+    }
+}
+
 /// The queue-lag sampler: its cancellation token, its join handle, and the
 /// observed completion are one owner, so stopping is always "cancel and await
 /// completion" and a stop dropped mid-await cannot lose the handle.
@@ -583,6 +815,8 @@ impl QueueRefresher {
 fn spawn_queue_refresher(
     ctx: Weak<DriverContext>,
     queue_metrics: Arc<QueueMetrics>,
+    readiness_metrics: ReadinessMetrics,
+    volumes: Arc<VolumeMetrics>,
     cancel: tokio_util::sync::CancellationToken,
 ) -> QueueRefresher {
     let task_cancel = cancel.clone();
@@ -598,9 +832,14 @@ fn spawn_queue_refresher(
             let Some(ctx) = ctx.upgrade() else {
                 return;
             };
+            volumes.refresh();
+            let sample = async {
+                queue_metrics.refresh(ctx.as_ref(), &mut reporter).await;
+                readiness_metrics.refresh(ctx.as_ref()).await;
+            };
             tokio::select! {
                 _ = task_cancel.cancelled() => return,
-                _ = queue_metrics.refresh(ctx.as_ref(), &mut reporter) => {}
+                _ = sample => {}
             }
         }
     });
@@ -649,6 +888,20 @@ fn register_queue_metrics(metrics: &NodeMetrics) -> Arc<QueueMetrics> {
     });
     queue_metrics.seed();
     queue_metrics
+}
+
+fn register_readiness_metrics(metrics: &NodeMetrics, readiness: Readiness) -> ReadinessMetrics {
+    let checks = Family::<CheckLabels, Gauge>::default();
+    metrics.register(
+        "readiness_check",
+        "1 when the latest sample of this /readyz check passed",
+        checks.clone(),
+    );
+    // Failed until the first sample, which runs as soon as the refresher starts.
+    for check in READINESS_CHECKS {
+        checks.get_or_create(&CheckLabels { check }).set(0);
+    }
+    ReadinessMetrics { readiness, checks }
 }
 
 #[cfg(test)]

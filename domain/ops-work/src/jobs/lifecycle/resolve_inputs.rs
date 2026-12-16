@@ -27,6 +27,7 @@ use super::input_walk::{
 use super::output_policies::OutputPoliciesOperation;
 use super::remote_inputs::{RemoteInputsOperation, ResolveCaller};
 use super::submission_rules::{exact_version, is_directory};
+use crate::jobs::output_access::OutputWriter;
 use aruna_core::job_request::SubmitJobError;
 
 /// The caller of a resolve, and until when its grants hold.
@@ -42,6 +43,8 @@ pub(super) struct ResolveScope {
     pub(super) precaptured: Vec<PrecapturedInput>,
     /// Refuse resolved inputs whose final bucket is encrypted (unprotected workflow runs).
     pub(super) disallow_encrypted: bool,
+    /// Who must be allowed to write each output bucket; `None` checks only the bucket records.
+    pub(super) writer: Option<OutputWriter>,
 }
 
 impl ResolveScope {
@@ -70,6 +73,11 @@ impl ResolveScope {
 
     pub(super) fn disallow_encrypted(mut self, disallow: bool) -> Self {
         self.disallow_encrypted = disallow;
+        self
+    }
+
+    pub(super) fn with_writer(mut self, writer: OutputWriter) -> Self {
+        self.writer = Some(writer);
         self
     }
 
@@ -260,7 +268,8 @@ impl ResolveInputsOperation {
     fn remote_next(&mut self) -> ResolveNext {
         let Some((node, inputs)) = self.remote.pop_first() else {
             self.step = ResolveStep::Policies;
-            let policies = OutputPoliciesOperation::new(&self.spec, self.local());
+            let writer = self.scope.writer.clone();
+            let policies = OutputPoliciesOperation::new(&self.spec, self.local(), writer);
             return Ok(Next::Call(IoCall::child(policies)));
         };
         if let Some(allowed) = &self.scope.allowed_remote
@@ -378,6 +387,7 @@ mod tests {
             allowed_remote: None,
             precaptured: Vec::new(),
             disallow_encrypted: false,
+            writer: None,
         };
         ResolveInputsOperation::new(&spec, scope)
     }
@@ -497,6 +507,7 @@ mod tests {
                 captured,
             }],
             disallow_encrypted: false,
+            writer: None,
         };
         let mut resolve = ResolveInputsOperation::new(&spec, scope);
         // No remote RPC is issued: local capture is empty, then policies finish immediately.

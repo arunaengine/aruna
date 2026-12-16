@@ -31,6 +31,7 @@ use super::super::submission_rules::{
 use super::super::submit_external::IngressNode;
 use super::here::{AcceptedSubmission, placement_failure};
 use crate::jobs::lifecycle::screen::{ScreenError, ScreenTask};
+use crate::jobs::output_access::OutputWriter;
 use crate::jobs::records::pages::{LoadChainOperation, PageReadError, StoreEntriesOperation};
 use crate::jobs::records::verify::FamilyView;
 use aruna_core::job_request::{RequestIdentity, SubmissionRequest, SubmitJobError};
@@ -51,6 +52,8 @@ pub struct AdmitForwardedOperation {
     node: Option<IngressNode>,
     /// The features this node's operator turned off.
     disabled: BTreeSet<Feature>,
+    /// The submitter as its token proved it, who must be allowed to write a device run's outputs.
+    writer: Option<OutputWriter>,
     ids: IdMint,
     step: ForwardedStep,
 }
@@ -119,8 +122,7 @@ impl Operation for AdmitForwardedOperation {
             }
             ForwardedStep::Device(config) => {
                 let resolved = result.child::<ResolvedInputs, SubmitJobError>()?;
-                let resolved = resolved.map_err(|error| refusal_of(placement_failure(error)))?;
-                self.device_resolved(*config, resolved)
+                self.device_resolved(*config, resolved.map_err(device_refusal)?)
             }
             ForwardedStep::Guard(state, buckets) => match result.child::<(), BucketGuardError>()? {
                 // Offered directories keep the write rules of their own paths.
@@ -167,6 +169,7 @@ impl AdmitForwardedOperation {
             request,
             node,
             disabled: BTreeSet::new(),
+            writer: None,
             ids: IdMint::default(),
             step: ForwardedStep::Token,
         }
@@ -225,6 +228,7 @@ impl AdmitForwardedOperation {
         {
             return Err(SubmissionRefusal::Unauthorized);
         }
+        self.writer = Some(OutputWriter::submitter(auth.clone()));
         // A plugin task passes the replicated task check, sent by its install's receiver only.
         if tagged(&self.request.spec).is_some() {
             let request = &self.request;
@@ -283,6 +287,8 @@ impl AdmitForwardedOperation {
             return self.check_request(config, self.peer);
         }
         let node = self.node()?.clone();
+        // The outputs are pinned here, so this node, which holds their buckets, checks each write.
+        let writer = self.writer.clone().ok_or(SubmissionRefusal::Unavailable)?;
         let request = &mut self.request;
         pin_outputs(&mut request.spec, node.local);
         let scope = node
@@ -292,7 +298,8 @@ impl AdmitForwardedOperation {
                 request.retention_ms,
                 Some(self.token.clone()),
             )
-            .with_config(&config);
+            .with_config(&config)
+            .with_writer(writer);
         let resolve = ResolveInputsOperation::new(&request.spec, scope);
         self.step = ForwardedStep::Device(Box::new(config));
         Ok(Next::Call(IoCall::child(resolve)))
@@ -476,6 +483,15 @@ fn screen_refusal(error: ScreenError) -> SubmissionRefusal {
         refused => SubmissionRefusal::Invalid {
             reason: refused.to_string(),
         },
+    }
+}
+
+/// A device's caller who may not write an output is refused as unauthorized, so the device
+/// answers it as forbidden; every other failure keeps the ordinary refusal.
+fn device_refusal(error: SubmitJobError) -> SubmissionRefusal {
+    match error {
+        SubmitJobError::OutputDenied(_) => SubmissionRefusal::Unauthorized,
+        error => refusal_of(placement_failure(error)),
     }
 }
 
@@ -738,6 +754,61 @@ mod tests {
             panic!("the outputs wait for their guard, at {:?}", admit.step);
         };
         assert_eq!(rest, &VecDeque::from(["results".to_string()]));
+    }
+
+    // A device holds no output bucket: the holder pins its outputs here and checks each write
+    // for the submitter its token proved, and a denied write reaches the device as unauthorized.
+    #[test]
+    fn device_run_checked() {
+        use aruna_core::structs::execution::job::input::{OutputDestination, OutputSelection};
+        let config = Family::new([4; 32]).config;
+        let mut relayed = operation(Some(local_ingress()));
+        calls_child(relayed.configured(&auth(user()), config.clone()));
+        let writer = OutputWriter::submitter(auth(user()));
+        assert_eq!(relayed.writer, Some(writer.clone()));
+
+        let mut request = request();
+        request.spec.file_outputs.push(OutputSelection {
+            container_path: "/out/report.txt".to_string(),
+            path_prefix: None,
+            destination_node_id: None,
+            destination: OutputDestination::S3 {
+                bucket: "results".to_string(),
+                key: "report.txt".to_string(),
+            },
+            name: None,
+            description: None,
+        });
+        let (id, token) = (
+            request.identity().unwrap().submission_id,
+            AuthToken::bearer("token"),
+        );
+        let token = token.unwrap();
+        let device = node(9);
+        let ingress = Some(local_ingress());
+        let mut admit = AdmitForwardedOperation::new(device, token.clone(), id, request, ingress);
+        assert_eq!(
+            admit.normalize(config.clone()),
+            Err(SubmissionRefusal::Unavailable),
+            "a device run is never resolved without its writer"
+        );
+        admit.writer = Some(writer.clone());
+        let resolving = admit.normalize(config.clone());
+        let mut spec = admit.request.spec.clone();
+        pin_outputs(&mut spec, node(1));
+        assert_eq!(spec.file_outputs[0].destination_node_id, Some(node(1)));
+        let scope =
+            (local_ingress().resolve_scope(user(), &admit.request.scope, 1000, Some(token)))
+                .with_config(&config)
+                .with_writer(writer);
+        let resolve = ResolveInputsOperation::new(&spec, scope);
+        assert_eq!(resolving, Ok(Next::Call(IoCall::child(resolve))));
+        let refused = SubmitJobError::OutputDenied("s3://results".to_string());
+        let denied = Err::<ResolvedInputs, _>(refused);
+        assert_eq!(
+            admit.next(child(denied)),
+            Err(SubmissionRefusal::Unauthorized)
+        );
     }
 
     // A holder whose operator turned runs off refuses the run once it decides it.

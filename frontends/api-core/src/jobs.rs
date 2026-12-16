@@ -40,6 +40,7 @@ use aruna_ops_work::jobs::local_run::{
     LocalExecutionConfig, LocalExecutionError, LocalRunOperation,
 };
 use aruna_ops_work::jobs::node_inputs::ingress_node;
+use aruna_ops_work::jobs::output_access::OutputWriter;
 use aruna_ops_work::jobs::route::JobRouteError;
 use aruna_ops_work::jobs::session::SessionOperation;
 use ulid::Ulid;
@@ -151,7 +152,9 @@ impl JobRequestError {
                 Self::ServiceUnavailableReason("job_placement_unavailable".to_string())
             }
             SubmitJobError::QuotaDenied(denied) => Self::ComputeQuotaDenied(denied),
-            SubmitJobError::AuthorityDenied | SubmitJobError::InputDenied(_) => Self::Forbidden,
+            SubmitJobError::AuthorityDenied
+            | SubmitJobError::InputDenied(_)
+            | SubmitJobError::OutputDenied(_) => Self::Forbidden,
             SubmitJobError::RunsOff => Self::Forbidden,
             error @ SubmitJobError::TableBucket(_) => Self::Conflict(error.to_string()),
             other => Self::InternalError(other.to_string()),
@@ -282,10 +285,6 @@ pub async fn admit_execution(
     }
     let (file_outputs, workspace_outputs) =
         native_outputs(std::mem::take(&mut command.outputs), workspace_mode)?;
-    let written = output_buckets(workspace_bucket.as_deref(), &file_outputs);
-    for bucket in written {
-        validate_owned_bucket(state, &auth, group_id, &bucket, extras.clone()).await?;
-    }
     // The mounted folder is written freely from the kernel, so the caller needs
     // WRITE on that folder itself, not only on the bucket.
     if let (Some(prefix), Some(bucket)) = (
@@ -335,11 +334,14 @@ pub async fn admit_execution(
         table_job: None,
     };
     if auth.path_restrictions.is_some() {
-        restricted_scope(state, &auth, &spec, workspace_bucket.as_deref(), extras).await?;
+        let workspace = workspace_bucket.as_deref();
+        restricted_scope(state, &auth, &spec, workspace, extras.clone()).await?;
     }
+    // The run's operation checks every bucket it writes for this caller and request.
+    let writer = OutputWriter { auth, extras };
     let accepted = match target {
         ExecutionTarget::Local => {
-            local_submit(state, &auth, spec, command.idempotency_key, workspace_mode).await?
+            local_submit(state, writer, spec, command.idempotency_key, workspace_mode).await?
         }
         ExecutionTarget::Realm => {
             let realm = RealmSubmit {
@@ -347,7 +349,7 @@ pub async fn admit_execution(
                 workspace_mode,
                 workspace_bucket,
             };
-            submit_realm(state, &auth, bearer, spec, realm).await?
+            realm_run(state, writer, bearer, spec, realm).await?
         }
     };
 
@@ -369,6 +371,18 @@ pub async fn submit_realm(
     spec: ExecutionSpec,
     realm: RealmSubmit,
 ) -> Result<AcceptedExecution, JobRequestError> {
+    let writer = OutputWriter::submitter(auth.clone());
+    realm_run(state, writer, bearer, spec, realm).await
+}
+
+/// Submits a realm run of `spec` whose output writes `writer` must be allowed.
+async fn realm_run(
+    state: &ServerState,
+    writer: OutputWriter,
+    bearer: Option<ValidatedBearer>,
+    spec: ExecutionSpec,
+    realm: RealmSubmit,
+) -> Result<AcceptedExecution, JobRequestError> {
     let RealmSubmit {
         idempotency_key,
         workspace_mode,
@@ -376,7 +390,7 @@ pub async fn submit_realm(
     } = realm;
     let submission = ExternalSubmission {
         spec,
-        created_by: auth.user_id,
+        created_by: writer.auth.user_id,
         scope: submission_scope(idempotency_key),
         workspace_mode,
         workspace_bucket,
@@ -384,7 +398,7 @@ pub async fn submit_realm(
         auth_token: crate::metadata::forwarded_auth_token(bearer)
             .map_err(JobRequestError::from_server)?,
     };
-    let result = submit_external_job(state, submission)
+    let result = submit_with_writer(state, submission, Some(writer))
         .await
         .map_err(JobRequestError::from_submit)?;
     Ok(AcceptedExecution {
@@ -414,15 +428,16 @@ async fn local_auth(
 
 async fn local_submit(
     state: &ServerState,
-    auth: &AuthContext,
+    writer: OutputWriter,
     spec: ExecutionSpec,
     idempotency_key: Option<String>,
     workspace_mode: WorkspaceMode,
 ) -> Result<AcceptedExecution, JobRequestError> {
     let context = state.get_ctx();
+    let owner = writer.auth.user_id;
     let config = LocalExecutionConfig {
         spec,
-        owner: auth.user_id,
+        owner,
         node_id: state.get_node_id(),
         idempotency_key,
         workspace_mode,
@@ -430,13 +445,14 @@ async fn local_submit(
     };
     let result = drive(
         LocalRunOperation::new(config, context.node_and_realm())
-            .with_disabled(state.disabled_features()),
+            .with_disabled(state.disabled_features())
+            .with_writer(Some(writer)),
         context.as_ref(),
     )
     .await
     .map_err(JobRequestError::from_local)?;
     // A replay answers with the state the device already reduced for that job.
-    let state = read_owned_job(&context, auth.user_id, result.job_id)
+    let state = read_owned_job(&context, owner, result.job_id)
         .await
         .ok()
         .flatten()
@@ -488,6 +504,16 @@ pub async fn submit_external_job(
     state: &ServerState,
     submission: ExternalSubmission,
 ) -> Result<AcceptedSubmission, SubmitJobError> {
+    submit_with_writer(state, submission, None).await
+}
+
+/// The same admission, with every output write checked for `writer` rather than the bare
+/// submitter.
+pub async fn submit_with_writer(
+    state: &ServerState,
+    submission: ExternalSubmission,
+    writer: Option<OutputWriter>,
+) -> Result<AcceptedSubmission, SubmitJobError> {
     let context = state.get_ctx();
     let node = ingress_node(
         context.node_and_realm(),
@@ -495,7 +521,7 @@ pub async fn submit_external_job(
         unix_timestamp_millis(),
     );
     let submit = SubmitExternalOperation::new(submission, node);
-    let submit = submit.with_disabled(state.disabled_features());
+    let submit = (submit.with_disabled(state.disabled_features())).with_writer(writer);
     drive(submit, context.as_ref())
         .await
         .map_err(placement_failure)
@@ -563,32 +589,6 @@ pub fn workspace_request(
         }
         _ => Err(JobRequestError::BadRequest),
     }
-}
-
-/// A bucket the run writes into: it must exist, belong to the execution group,
-/// and grant the caller WRITE. Both the workspace and every explicit output
-/// destination pass this gate.
-pub async fn validate_owned_bucket(
-    state: &ServerState,
-    auth: &AuthContext,
-    group_id: Ulid,
-    bucket: &str,
-    extras: PolicyRequestExtras,
-) -> Result<(), JobRequestError> {
-    ensure_group_bucket(state, group_id, bucket).await?;
-    // A restricted caller may hold WRITE on a folder only; `restricted_scope` checks each object.
-    if auth.path_restrictions.is_some() {
-        return Ok(());
-    }
-    crate::auth::ensure_permission_with(
-        state,
-        auth,
-        bucket_permission_path(state.get_realm_id(), group_id, state.get_node_id(), bucket),
-        Permission::WRITE,
-        extras,
-    )
-    .await
-    .map_err(JobRequestError::from_server)
 }
 
 /// The bucket exists and belongs to `group_id`; anything else is a bad request.
@@ -805,20 +805,6 @@ pub fn native_outputs(
         }
     }
     Ok((explicit, workspace))
-}
-
-/// Every bucket the run writes into, the workspace bucket first.
-pub fn output_buckets(workspace: Option<&str>, outputs: &[OutputSelection]) -> Vec<String> {
-    let mut buckets: Vec<String> = workspace.map(str::to_string).into_iter().collect();
-    for output in outputs {
-        let OutputDestination::S3 { bucket, .. } = &output.destination else {
-            continue;
-        };
-        if !buckets.contains(bucket) {
-            buckets.push(bucket.clone());
-        }
-    }
-    buckets
 }
 
 pub fn validate_output_prefixes(prefixes: Vec<String>) -> Result<Vec<String>, JobRequestError> {

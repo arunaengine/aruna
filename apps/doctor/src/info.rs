@@ -1,8 +1,11 @@
-//! Prints the node's local configuration together with its info endpoint response.
+//! Prints the node's local configuration and storage layout with its info endpoint response.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::error::CliError;
+use crate::explorer::ExplorerError;
+use crate::migrate::node_layout::read_layout;
+use aruna_core::structs::identity::node_layout::LAYOUT_NUMBER;
 use aruna_core::structs::storage::backends::BackendsFile;
 use aruna_wire::address::client_bind_url;
 use aruna_wire::info::InfoResponse;
@@ -14,9 +17,20 @@ use std::time::Duration;
 pub async fn print_info(token: Option<String>) -> Result<(), CliError> {
     let _ = dotenvy::dotenv();
     let http_socket_addr: SocketAddr = dotenvy::var("SOCKET_ADDRESS")?.parse()?;
-    let endpoint_info = fetch_info(http_socket_addr, resolve_token(token).as_deref()).await?;
+    let endpoint_info = match fetch_info(http_socket_addr, resolve_token(token).as_deref()).await {
+        Ok(endpoint_info) => endpoint_info,
+        Err(error) => {
+            // Only a node that does not answer leaves its database free to read, for example
+            // after it refused to start on it. The command still fails, since no node answered.
+            let layout = LayoutView::read(dotenvy::var("DATABASE_DIR").ok()).await?;
+            let output = serde_json::json!({ "layout": layout });
+            println!("{}", serde_json::to_string_pretty(&output)?);
+            return Err(error);
+        }
+    };
     let output = DoctorInfoOutput {
         config: ConfigView::from_env(http_socket_addr)?,
+        layout: LayoutView::unread(RUNNING_NODE.to_string()),
         endpoint_info,
     };
 
@@ -85,7 +99,52 @@ pub(crate) async fn fetch_info_url(
 #[derive(Debug, Serialize)]
 struct DoctorInfoOutput {
     config: ConfigView,
+    layout: LayoutView,
     endpoint_info: InfoResponse,
+}
+
+/// Why a running node's layout number is not read: its database is in use.
+const RUNNING_NODE: &str = "the running node holds the database; a node starts only on the layout number its release \
+     expects";
+
+/// The storage layout number this release expects and the one the node's database holds.
+#[derive(Debug, Serialize)]
+struct LayoutView {
+    expected: u32,
+    /// `None` when the database holds no number yet or could not be read.
+    stored: Option<u32>,
+    /// Why the stored number could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unread: Option<String>,
+}
+
+impl LayoutView {
+    /// Reads the number of the database at `database_path`; call it only when no node answers.
+    async fn read(database_path: Option<String>) -> Result<Self, CliError> {
+        let Some(database_path) = database_path else {
+            return Ok(Self::unread("DATABASE_DIR is not set".to_string()));
+        };
+        let read = tokio::task::spawn_blocking(move || read_layout(&database_path)).await?;
+        Ok(match read {
+            Ok(stored) => Self {
+                expected: LAYOUT_NUMBER,
+                stored,
+                unread: None,
+            },
+            Err(ExplorerError::Fjall(fjall::Error::Locked)) => {
+                Self::unread(RUNNING_NODE.to_string())
+            }
+            Err(error) => Self::unread(error.to_string()),
+        })
+    }
+
+    fn unread(reason: String) -> Self {
+        Self {
+            expected: LAYOUT_NUMBER,
+            stored: None,
+            unread: Some(reason),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -284,8 +343,7 @@ fn env_key(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{ConfigView, fetch_info, http_base_url};
-    use crate::storage::load;
-    use crate::tests::fixtures::env_lock;
+    use crate::tests::fixtures::{env_lock, first_start};
     use aruna::inbound::initialize_net_holder;
     use aruna::tasks::incoming::restore::start_task_queues;
     use aruna_api::server::state::ServerState;
@@ -340,7 +398,7 @@ mod tests {
             ("ONBOARDING_SECRET", "".to_string()),
         ]);
 
-        let (config, storage_handle) = load().await.unwrap();
+        let (config, storage_handle) = first_start().await;
         let net = NetHandle::new(
             NetConfig {
                 bind_addr: "127.0.0.1:0".parse().unwrap(),

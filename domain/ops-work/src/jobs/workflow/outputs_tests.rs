@@ -391,35 +391,66 @@ fn put_at(step: PutStep) -> PutOutputOperation {
     put
 }
 
-// A destination bucket of another group is refused before any byte moves.
+/// The write check of the local destination object, for the run's creator as an S3 put.
+fn access_call() -> Next<OutputObject> {
+    let scope = scope_of(spec_with(output(PATH, node())), true);
+    let writer = OutputWriter {
+        auth: scope.auth(),
+        extras: PolicyRequestExtras::operation("s3.PutObject"),
+    };
+    let place = (spec().group_id, node());
+    let check = OutputAccessOperation::new(Some(writer), place, "out").with_key("a.txt");
+    Next::Call(IoCall::child(check))
+}
+
+// A destination bucket of another group, which the check answers as absent, is refused for good
+// before any byte moves.
 #[test]
 fn foreign_bucket_refused() {
     let mut put = put_to(node());
-    let read = GetBucketOperation::new("out".to_string());
-    assert_eq!(put.first(), Ok(Next::Call(IoCall::child(read))));
-    let foreign = bucket_info(Ulid::from_bytes([9; 16]));
+    assert_eq!(put.first(), Ok(access_call()));
+    let foreign = OutputAccessError::NotFound("out".to_string());
     assert_eq!(
-        put.next(child(Ok::<_, GetBucketError>(foreign))),
+        put.next(child(Err::<BucketInfo, _>(foreign))),
         Err(JobError::permanent(
-            "output bucket is outside the execution group"
+            "output bucket lookup failed: Bucket not found"
         ))
     );
 }
 
-// The creator needs write permission on the exact destination object.
+// The creator needs write permission on the exact destination object when it is written, and a
+// request policy that refuses it, also one added after the submission, fails the output.
 #[test]
 fn write_permission_checked() {
-    let mut put = put_to(node());
-    put.first().unwrap();
-    let owned = bucket_info(spec().group_id);
-    assert!(is_child(&put.next(child(Ok::<_, GetBucketError>(owned)))));
-    let denied = child(Ok::<_, AuthorizationError>(false));
-    assert_eq!(
-        put.next(denied),
-        Err(JobError::permanent("output out/a.txt access denied"))
-    );
-    let mut allowed = put_at(PutStep::Allowed);
-    let granted = child(Ok::<_, AuthorizationError>(true));
+    use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
+    let policy = PolicyEnforcementError::Denied {
+        name: "no-out-writes".to_string(),
+        reason: "denied".to_string(),
+    };
+    let path = "/out/a.txt".to_string();
+    for source in [
+        AuthorizeError::PermissionDenied,
+        AuthorizeError::Policy(policy),
+    ] {
+        let mut put = put_at(PutStep::Access);
+        let denied = OutputAccessError::Denied {
+            bucket: "out".to_string(),
+            path: path.clone(),
+            source,
+        };
+        assert_eq!(
+            put.next(child(Err::<BucketInfo, _>(denied))),
+            Err(JobError::permanent("output out/a.txt access denied"))
+        );
+    }
+    let unread = PolicyEnforcementError::Unavailable("unread".to_string());
+    let source = AuthorizeError::Policy(unread);
+    let failed = OutputAccessError::Check { path, source };
+    let retried = put_at(PutStep::Access).next(child(Err::<BucketInfo, _>(failed)));
+    let message = "output authorization failed: policy state unavailable: unread";
+    assert_eq!(retried, Err(JobError::retryable(message)));
+    let mut allowed = put_at(PutStep::Access);
+    let granted = child(Ok::<_, OutputAccessError>(bucket_info(spec().group_id)));
     assert_eq!(allowed.next(granted), Ok(read_config()));
 }
 

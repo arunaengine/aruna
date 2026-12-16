@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aruna_admission::RateLimits;
+use aruna_core::metrics::{NfsMetrics, NodeMetrics};
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -105,6 +106,7 @@ pub struct NfsServer<B> {
     backend: Arc<B>,
     limits: Arc<RateLimits>,
     gss: Arc<dyn GssAcceptor>,
+    metrics: NfsMetrics,
 }
 
 impl<B: NfsBackend> NfsServer<B> {
@@ -114,12 +116,19 @@ impl<B: NfsBackend> NfsServer<B> {
             backend,
             limits,
             gss: Arc::new(DisabledGssAcceptor),
+            metrics: NfsMetrics::default(),
         }
     }
 
     /// Installs an RPCSEC_GSS acceptor; without one every GSS credential is refused.
     pub fn with_gss(mut self, gss: Arc<dyn GssAcceptor>) -> Self {
         self.gss = gss;
+        self
+    }
+
+    /// Registers this server's operation, session and connection metrics in the node registry.
+    pub fn with_metrics(self, metrics: &NodeMetrics) -> Self {
+        self.metrics.register(metrics);
         self
     }
 
@@ -149,7 +158,7 @@ impl<B: NfsBackend> NfsServer<B> {
         let owner = blake3::derive_key("aruna-nfs-server-owner-v1", &self.config.node_secret);
         let max_record = self.config.max_record_bytes;
         let record_limit = u32::try_from(max_record).unwrap_or(u32::MAX);
-        let engine = Engine::new(
+        let mut engine = Engine::new(
             self.backend.clone(),
             key,
             EngineConfig {
@@ -163,6 +172,7 @@ impl<B: NfsBackend> NfsServer<B> {
                 server_owner: Bytes::copy_from_slice(&owner[..16]),
             },
         );
+        engine.metrics = self.metrics;
         let shared = Arc::new(Shared {
             engine,
             acceptor,
@@ -345,6 +355,7 @@ async fn serve_connection<B: NfsBackend>(
         debug!(peer = %peer, "Dropped an NFS connection: too many connections");
         return;
     };
+    let _open = shared.engine.metrics.open_connection();
     let admitted = tokio::select! {
         _ = abort.cancelled() => return,
         result = tokio::time::timeout(shared.deadline, admit(&shared, socket, ip)) => match result {
@@ -549,10 +560,12 @@ async fn answer<B: NfsBackend>(
             let owner = connection.host.owner;
             let work = shared.limits.try_acquire_work(owner);
             let admitted = work.is_some() && shared.limits.check_principal(owner).is_ok();
+            let started = Instant::now();
             let outcome = shared
                 .engine
-                .compound(connection, principal, call.body, admitted, Instant::now())
+                .compound(connection, principal, call.body, admitted, started)
                 .await;
+            shared.engine.metrics.record_compound(started.elapsed());
             drop(work);
             match outcome {
                 CompoundOutcome::Reply(body) => reply(&body),

@@ -3760,8 +3760,13 @@ async fn s3_abort_streaming() {
             .await,
         BlobEvent::Error(_)
     ));
-    release.send(()).unwrap();
-    assert!(matches!(writing.await.unwrap(), BlobEvent::Error(_)));
+    // The provider may end the write on the abort and drop the body before this release.
+    _ = release.send(());
+    assert!(matches!(
+        writing.await.unwrap(),
+        BlobEvent::Error(BlobError::WriteError(text))
+            if text == "the multipart upload was aborted"
+    ));
 
     let path = upload.location.get_storage_path().unwrap();
     let native = handler.native_for(&upload.location).unwrap().unwrap();
@@ -3796,29 +3801,26 @@ async fn s3_cancelled_write() {
         Ok::<_, std::io::Error>(bytes::Bytes::from(vec![1u8; 1024]))
     });
     let body = futures::StreamExt::chain(first, futures::stream::pending());
-    let writing = tokio::spawn({
-        let handler = handler.clone();
-        let upload = upload.clone();
-        async move {
-            handler
-                .write_upload_part(
-                    upload,
-                    1,
-                    Some(2048),
-                    test_user_id(),
-                    BackendStream::new(body),
-                )
-                .await
-        }
-    });
-    on_start.await.unwrap();
+    let mut writing = Box::pin(handler.write_upload_part(
+        upload.clone(),
+        1,
+        Some(2048),
+        test_user_id(),
+        BackendStream::new(body),
+    ));
+    tokio::select! {
+        biased;
+        _ = &mut writing => panic!("the part write ended before its body"),
+        started = on_start => started.unwrap(),
+    }
     assert!(matches!(
         handler.abort_upload(upload.clone()).await,
         BlobEvent::UploadAborted
     ));
 
-    writing.abort();
-    assert!(writing.await.unwrap_err().is_cancelled());
+    // Not polled since the abort, so the write can only end through its cancellation.
+    assert!(handler.chains().contains_key(&upload.upload_id));
+    drop(writing);
 
     assert!(!handler.chains().contains_key(&upload.upload_id));
 }

@@ -1,4 +1,4 @@
-//! Reads the placement policies of every bucket a run writes into.
+//! Checks every bucket a run writes into and reads its placement policies.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -14,17 +14,19 @@ use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::types::GroupId;
 
-use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
+use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 use aruna_core::job_request::SubmitJobError;
 
 /// The placement refs of every bucket the run writes into; all live on the ingress node and in
-/// the execution's group.
+/// the execution's group, and the writer may write each of them.
 #[derive(Debug, PartialEq)]
 pub(super) struct OutputPoliciesOperation {
     group_id: GroupId,
+    local: NodeId,
+    /// `None` for a plugin task, whose install grants decide its outputs.
+    writer: Option<OutputWriter>,
     /// Buckets still to read, the next one last.
     buckets: Vec<String>,
-    asked: String,
     policies: Vec<PlacementPolicyRef>,
     misplaced: bool,
 }
@@ -32,7 +34,7 @@ pub(super) struct OutputPoliciesOperation {
 type OutputsNext = Result<Next<Vec<PlacementPolicyRef>>, SubmitJobError>;
 
 impl OutputPoliciesOperation {
-    pub(super) fn new(spec: &ExecutionSpec, local: NodeId) -> Self {
+    pub(super) fn new(spec: &ExecutionSpec, local: NodeId, writer: Option<OutputWriter>) -> Self {
         // A run area output binds where the job executes, so only named buckets are read here.
         let misplaced = (spec.file_outputs.iter()).any(|output| match &output.destination {
             OutputDestination::S3 { .. } => output.destination_node_id != Some(local),
@@ -52,8 +54,9 @@ impl OutputPoliciesOperation {
         }
         Self {
             group_id: spec.group_id,
+            local,
+            writer,
             buckets: buckets.into_iter().rev().collect(),
-            asked: String::new(),
             policies: Vec::new(),
             misplaced,
         }
@@ -65,12 +68,9 @@ impl OutputPoliciesOperation {
                 .map_err(|error| SubmitJobError::InvalidWorkspace(error.to_string()))?;
             return Ok(Next::Done(policies));
         };
-        self.asked = bucket.clone();
-        Ok(Next::Call(IoCall::child(GetBucketOperation::new(bucket))))
-    }
-
-    fn refused(&self, reason: impl std::fmt::Display) -> SubmitJobError {
-        SubmitJobError::InvalidWorkspace(format!("s3://{}: {reason}", self.asked))
+        let scope = (self.group_id, self.local);
+        let check = OutputAccessOperation::new(self.writer.clone(), scope, &bucket);
+        Ok(Next::Call(IoCall::child(check)))
     }
 }
 
@@ -88,23 +88,7 @@ impl Operation for OutputPoliciesOperation {
     }
 
     fn next(&mut self, result: IoResult) -> OutputsNext {
-        let info = match result.child::<BucketInfo, GetBucketError>()? {
-            Ok(info) => info,
-            Err(GetBucketError::NotFound) => return Err(self.refused("output bucket not found")),
-            Err(
-                error @ (GetBucketError::ConversionError(_)
-                | GetBucketError::InvalidStateEvent { .. }),
-            ) => return Err(self.refused(error)),
-            Err(error) => {
-                return Err(SubmitJobError::PlacementUnavailable(format!(
-                    "s3://{}: {error}",
-                    self.asked
-                )));
-            }
-        };
-        if info.group_id != self.group_id {
-            return Err(self.refused("output bucket is outside the execution group"));
-        }
+        let info = result.child::<BucketInfo, OutputAccessError>()??;
         self.policies.extend(info.placement_policies);
         self.ask()
     }
@@ -113,11 +97,12 @@ impl Operation for OutputPoliciesOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::records::{node, payload};
+    use crate::tests::records::{REALM, node, payload, user};
     use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::execution::job::input::OutputSelection;
+    use aruna_core::structs::identity::auth::AuthContext;
     use aruna_core::structs::storage::format::Compression;
-    use ulid::Ulid;
+    use aruna_ops_identity::auth::error::AuthorizeError;
 
     fn spec(buckets: &[&str], destination: NodeId) -> ExecutionSpec {
         let mut spec = payload();
@@ -138,11 +123,15 @@ mod tests {
         spec
     }
 
-    fn bucket(group_id: GroupId) -> Result<BucketInfo, GetBucketError> {
+    fn writer() -> Option<OutputWriter> {
+        Some(OutputWriter::submitter(AuthContext::new(user(), REALM)))
+    }
+
+    fn bucket(group_id: GroupId) -> Result<BucketInfo, OutputAccessError> {
         Ok(BucketInfo {
             group_id,
             created_at: std::time::SystemTime::UNIX_EPOCH,
-            created_by: crate::tests::records::user(),
+            created_by: user(),
             cors_configuration: None,
             storage_routing: Vec::new(),
             placement_policies: Vec::new(),
@@ -152,55 +141,74 @@ mod tests {
         })
     }
 
-    fn answer(result: Result<BucketInfo, GetBucketError>) -> IoResult {
+    fn answer(result: Result<BucketInfo, OutputAccessError>) -> IoResult {
         IoResult::Child(ChildOutcome::new(result))
     }
 
-    // Each distinct bucket is read once; an output on another node is refused before any read.
+    fn checks(spec: &ExecutionSpec, bucket: &str) -> OutputsNext {
+        let scope = (spec.group_id, node(1));
+        let check = OutputAccessOperation::new(writer(), scope, bucket);
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    // Each distinct bucket, the workspace among them, is checked once for the writer; an output on
+    // another node is refused before any check.
     #[test]
-    fn reads_each_bucket() {
-        let spec = spec(&["b", "a", "b"], node(1));
-        let mut operation = OutputPoliciesOperation::new(&spec, node(1));
-        assert!(matches!(
-            operation.first(),
-            Ok(Next::Call(IoCall::Child(_)))
-        ));
-        assert_eq!(operation.asked, "a");
+    fn checks_each_bucket() {
+        let mut spec = spec(&["b", "a", "b"], node(1));
+        let workspace = Some("c".to_string());
+        job_request::store_workspace(&mut spec, WorkspaceMode::Existing, workspace).unwrap();
+        let mut operation = OutputPoliciesOperation::new(&spec, node(1), writer());
+        assert_eq!(operation.first(), checks(&spec, "a"));
         let second = operation.next(answer(bucket(spec.group_id)));
-        assert!(matches!(second, Ok(Next::Call(IoCall::Child(_)))));
-        assert_eq!(operation.asked, "b");
+        assert_eq!(second, checks(&spec, "b"));
+        let third = operation.next(answer(bucket(spec.group_id)));
+        assert_eq!(third, checks(&spec, "c"));
         assert_eq!(
             operation.next(answer(bucket(spec.group_id))),
             Ok(Next::Done(Vec::new()))
         );
 
-        let mut elsewhere = OutputPoliciesOperation::new(&spec, node(2));
+        let mut elsewhere = OutputPoliciesOperation::new(&spec, node(2), writer());
         assert!(matches!(
             elsewhere.first(),
             Err(SubmitJobError::InvalidWorkspace(_))
         ));
     }
 
-    // A missing bucket or one of another group is the submitter's error; a store failure is not.
+    // A missing bucket is the submitter's error, a denied write refuses the submitter, and a
+    // check without a verdict is retryable.
     #[test]
-    fn refuses_foreign_bucket() {
+    fn maps_bucket_refusals() {
         let spec = spec(&["a"], node(1));
         let started = || {
-            let mut operation = OutputPoliciesOperation::new(&spec, node(1));
-            operation.first().expect("bucket read");
+            let mut operation = OutputPoliciesOperation::new(&spec, node(1), writer());
+            operation.first().expect("bucket check");
             operation
         };
-        let foreign = bucket(Ulid::from_bytes([9u8; 16]));
+        let missing = OutputAccessError::NotFound("a".to_string());
+        assert_eq!(
+            started().next(answer(Err(missing))),
+            Err(SubmitJobError::InvalidWorkspace(
+                "s3://a: output bucket not found".to_string()
+            ))
+        );
+        let (bucket, source) = ("a".to_string(), AuthorizeError::PermissionDenied);
+        let path = "/realm/g/group/data/node/a".to_string();
+        let denied = OutputAccessError::Denied {
+            bucket,
+            path,
+            source,
+        };
+        assert_eq!(
+            started().next(answer(Err(denied))),
+            Err(SubmitJobError::OutputDenied("s3://a".to_string()))
+        );
+        let source = AuthorizeError::CheckFailed("unread".to_string());
+        let path = "/realm/g/group/data/node/a".to_string();
+        let failed = OutputAccessError::Check { path, source };
         assert!(matches!(
-            started().next(answer(foreign)),
-            Err(SubmitJobError::InvalidWorkspace(_))
-        ));
-        assert!(matches!(
-            started().next(answer(Err(GetBucketError::NotFound))),
-            Err(SubmitJobError::InvalidWorkspace(_))
-        ));
-        assert!(matches!(
-            started().next(answer(Err(GetBucketError::Incomplete))),
+            started().next(answer(Err(failed))),
             Err(SubmitJobError::PlacementUnavailable(_))
         ));
     }

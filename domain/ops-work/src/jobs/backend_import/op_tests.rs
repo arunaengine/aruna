@@ -436,7 +436,7 @@ fn empty_listing_succeeds() {
     );
 }
 
-// A stop is honored before the next object.
+// A stop is honored before the next object; another answer fails the run.
 #[test]
 fn stops_end_run() {
     let at_object = || {
@@ -457,6 +457,10 @@ fn stops_end_run() {
         at_object().next(stops(false, true)),
         Ok(Next::Done(JobRunOutcome::Interrupted))
     );
+    assert!(matches!(
+        at_object().next(job_event(JobEvent::Reported)),
+        Err(ImportRunError::UnexpectedAnswer(_))
+    ));
 }
 
 // A skip goes on without a write; an imported object is persisted at once.

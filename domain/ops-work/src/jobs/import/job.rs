@@ -33,13 +33,9 @@ use aruna_core::jobs::JobRunOutcome;
 
 /// A runner failure of the import job; its checkpoint stays for the next attempt.
 #[derive(Debug, PartialEq, thiserror::Error)]
-#[error("{0}")]
-pub struct ImportJobError(String);
-
-impl From<IoError> for ImportJobError {
-    fn from(error: IoError) -> Self {
-        Self(error.to_string())
-    }
+pub enum ImportJobError {
+    #[error(transparent)]
+    Io(#[from] IoError),
 }
 
 /// Imports an RO-Crate archive: acquires and validates it, writes its entries one by one, creates

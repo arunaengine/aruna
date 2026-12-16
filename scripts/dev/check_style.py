@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Style checks for folders, shared prefixes, names, comments, file headers and item order.
+"""Style checks for folders, prefixes, names, comments, file headers, item order and golden layouts.
 EXTERNAL_NAMES, SMALL_DOMAINS, ORDER_EXCEPTIONS and the HEADER_* tables hold the reviewed exceptions."""
 # Copyright (c) 2026 The Aruna Contributors
 # SPDX-License-Identifier: MIT or Apache-2.0
 import argparse
 import bisect
+import hashlib
 import io
+import json
 import keyword
 import os
 import re
@@ -134,6 +136,13 @@ ORDER_EXCEPTIONS = {
     "domain/kpabe/src/adversarial.rs": "test-only module included under #[cfg(test)] in lib.rs",
     "domain/ops-data/src/metadata/queue_calls.rs": "test-only module included under #[cfg(test)] in materialization_queue.rs",
 }
+
+# Golden layout files are added, never edited or deleted: each keeps the SHA-256 digest recorded
+# for it in LAYOUT_DIGESTS. A changed digest there is an explicit edit a reviewer sees.
+LAYOUT_FOLDER = "domain/core/tests/layouts"
+LAYOUT_DIGESTS = "scripts/dev/layout_digests.json"
+LAYOUT_NAME_RE = re.compile(r"[1-9][0-9]*\.json")
+
 OVERVIEW_MAX = 80
 ITEM_MODIFIERS = frozenset({"default", "unsafe", "async", "extern", "const"})
 TYPE_ITEMS = frozenset({"struct", "enum", "union"})
@@ -1523,6 +1532,36 @@ def check_headers(root):
         yield ("header", rel, 0, "HEADER_FOLDERS entry has no files; remove it")
 
 
+def check_layouts(root):
+    recorded = {}
+    manifest = os.path.join(root, LAYOUT_DIGESTS)
+    if os.path.isfile(manifest):
+        try:
+            with open(manifest, encoding="utf-8") as handle:
+                recorded = json.load(handle)
+        except ValueError:
+            recorded = None
+        if not isinstance(recorded, dict):
+            yield ("layout", LAYOUT_DIGESTS, 0, "must be a JSON object of golden file digests")
+            return
+    folder = os.path.join(root, LAYOUT_FOLDER)
+    present = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+    for name in present:
+        rel = f"{LAYOUT_FOLDER}/{name}"
+        path = os.path.join(folder, name)
+        if not LAYOUT_NAME_RE.fullmatch(name) or not os.path.isfile(path):
+            yield ("layout", rel, 0, "a golden layout file is named after its layout number, such as 1.json")
+            continue
+        with open(path, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()
+        if rel not in recorded:
+            yield ("layout", rel, 0, f'no recorded digest; add "{rel}": "{digest}" to {LAYOUT_DIGESTS}')
+        elif recorded[rel] != digest:
+            yield ("layout", rel, 0, "changed after its digest was recorded; a golden layout file is never edited, add the file of a new layout number instead")
+    for rel in sorted(set(recorded) - {f"{LAYOUT_FOLDER}/{name}" for name in present}):
+        yield ("layout", rel, 0, "deleted, but its digest is recorded; a golden layout file is never deleted")
+
+
 def iter_python_files(root):
     base = os.path.join(root, "scripts")
     for dirpath, dirnames, filenames in os.walk(base):
@@ -1861,6 +1900,7 @@ def report(findings, limit):
         "variant",
         "comment",
         "header",
+        "layout",
         "pyfile",
         "pydecl",
         "pyparam",
@@ -1889,6 +1929,7 @@ def report(findings, limit):
         "variant": "variant",
         "comment": "comment",
         "header": "header",
+        "layout": "golden layout",
         "pyfile": "python file",
         "pydecl": "python decl",
         "pyparam": "python param",
@@ -1953,6 +1994,7 @@ def main(argv):
     findings.extend(check_orphans(root))
     findings.extend(check_sources(root))
     findings.extend(check_headers(root))
+    findings.extend(check_layouts(root))
     findings.extend(python_findings(root))
     return report(findings, args.limit)
 

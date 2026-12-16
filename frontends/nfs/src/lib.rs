@@ -14,6 +14,7 @@ pub mod filehandle;
 mod files;
 #[cfg(fuzzing)]
 pub mod fuzzing;
+mod metrics;
 mod opens;
 pub mod record;
 pub mod rpc;

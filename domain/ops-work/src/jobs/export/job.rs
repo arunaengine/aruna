@@ -35,13 +35,9 @@ type Turn = Result<Next<JobRunOutcome>, ExportJobError>;
 
 /// A runner failure of the export job; its checkpoint stays for the next attempt.
 #[derive(Debug, PartialEq, thiserror::Error)]
-#[error("{0}")]
-pub struct ExportJobError(String);
-
-impl From<IoError> for ExportJobError {
-    fn from(error: IoError) -> Self {
-        Self(error.to_string())
-    }
+pub enum ExportJobError {
+    #[error(transparent)]
+    Io(#[from] IoError),
 }
 
 /// Runs an export and, for a push of a link, records how it ended.

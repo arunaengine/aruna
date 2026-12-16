@@ -104,4 +104,23 @@ mod tests {
         assert_eq!(human_size(1536), "1.5 KiB");
         assert_eq!(human_size(5 * 1024 * 1024), "5.0 MiB");
     }
+
+    #[test]
+    fn aligns_accented_cells() {
+        // Columns align by characters, so accented names do not shift the next column.
+        let rows = vec![
+            vec!["caf\u{e9}".to_string(), "1".to_string()],
+            vec!["x".to_string(), "2".to_string()],
+        ];
+        let text = render_table(&["NAME", "N"], &rows);
+        assert_eq!(text, "NAME  N\ncaf\u{e9}  1\nx     2\n");
+    }
+
+    #[test]
+    fn caps_size_units() {
+        // Sizes switch units at 1024 and stop at PiB for the largest counts.
+        assert_eq!(human_size(1023), "1023 B");
+        assert_eq!(human_size(1024), "1.0 KiB");
+        assert_eq!(human_size(u64::MAX), "16384.0 PiB");
+    }
 }

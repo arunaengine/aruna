@@ -133,16 +133,12 @@ impl SubmitExecutionCommand {
                 || self.session_idle_ms.is_some()
                 || self.session_mount.is_some()
             {
-                return Err(SessionCommandError::new(format!(
-                    "runtime, session_idle_after_ms and session_mount need the tag {SESSION_TAG}"
-                )));
+                return Err(SessionCommandError::MissingTag);
             }
             return Ok(());
         };
         if value != SESSION_TAG_NOTEBOOK {
-            return Err(SessionCommandError::new(format!(
-                "tag {SESSION_TAG} accepts only the value {SESSION_TAG_NOTEBOOK}"
-            )));
+            return Err(SessionCommandError::TagValue);
         }
         if [
             SESSION_RUNTIME_TAG,
@@ -154,37 +150,28 @@ impl SubmitExecutionCommand {
         .iter()
         .any(|tag| self.tags.contains_key(*tag))
         {
-            return Err(SessionCommandError::new(
-                "the session runtime, idle, expiry and mount tags are set by the node",
-            ));
+            return Err(SessionCommandError::ReservedTag);
         }
         let existing = self
             .workspace
             .as_ref()
             .is_some_and(|workspace| matches!(workspace.mode, WorkspaceMode::Existing));
         if !existing {
-            return Err(SessionCommandError::new(
-                "a session runs inside an existing workspace bucket",
-            ));
+            return Err(SessionCommandError::NoWorkspace);
         }
         if !self.image.trim().is_empty() || self.entrypoint.is_some() || !self.command.is_empty() {
-            return Err(SessionCommandError::new(
-                "a session takes image, entrypoint and command from its runtime",
-            ));
+            return Err(SessionCommandError::ImageGiven);
         }
         let id = self.runtime.as_deref().unwrap_or_default();
         let runtime = session_runtime(id).ok_or_else(|| {
             let known: Vec<&str> = SESSION_RUNTIMES.iter().map(|entry| entry.id).collect();
-            SessionCommandError::new(format!(
-                "unknown session runtime; known ids are {}",
-                known.join(", ")
-            ))
+            SessionCommandError::UnknownRuntime {
+                known: known.join(", "),
+            }
         })?;
         if let Some(idle) = self.session_idle_ms {
             if idle == 0 {
-                return Err(SessionCommandError::new(
-                    "session_idle_after_ms must be greater than zero",
-                ));
+                return Err(SessionCommandError::ZeroIdle);
             }
             self.tags
                 .insert(SESSION_IDLE_TAG.to_string(), idle.to_string());
@@ -357,13 +344,34 @@ pub struct AcceptedExecution {
 /// Why a session directive was refused. Every refusal is malformed caller
 /// input, and each transport maps it to its own bad-request answer.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct SessionCommandError(String);
-
-impl SessionCommandError {
-    fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
-    }
+pub enum SessionCommandError {
+    #[error(
+        "runtime, session_idle_after_ms and session_mount need the tag {tag}",
+        tag = SESSION_TAG
+    )]
+    MissingTag,
+    #[error(
+        "tag {tag} accepts only the value {value}",
+        tag = SESSION_TAG,
+        value = SESSION_TAG_NOTEBOOK
+    )]
+    TagValue,
+    #[error("the session runtime, idle, expiry and mount tags are set by the node")]
+    ReservedTag,
+    #[error("a session runs inside an existing workspace bucket")]
+    NoWorkspace,
+    #[error("a session takes image, entrypoint and command from its runtime")]
+    ImageGiven,
+    #[error("unknown session runtime; known ids are {known}")]
+    UnknownRuntime { known: String },
+    #[error("session_idle_after_ms must be greater than zero")]
+    ZeroIdle,
+    #[error("{0}")]
+    ContainerPath(String),
+    #[error("session_mount.prefix must be a relative, traversal-free bucket folder")]
+    MountPrefix,
+    #[error("session_mount.path must be a folder below the working directory, outside .aruna")]
+    MountPath,
 }
 
 /// The bucket slice a session mounts and the folder it appears at. An omitted
@@ -373,7 +381,7 @@ fn mount_request(
     mount: Option<&SessionMountSpec>,
     workdir: &str,
 ) -> Result<SessionMount, SessionCommandError> {
-    let workdir = normalize_container_path(workdir).map_err(SessionCommandError::new)?;
+    let workdir = normalize_container_path(workdir).map_err(SessionCommandError::ContainerPath)?;
     let prefix = match mount
         .and_then(|mount| mount.prefix.as_deref())
         .map(str::trim)
@@ -387,25 +395,21 @@ fn mount_request(
                     .split('/')
                     .any(|part| part.is_empty() || part == "." || part == "..")
             {
-                return Err(SessionCommandError::new(
-                    "session_mount.prefix must be a relative, traversal-free bucket folder",
-                ));
+                return Err(SessionCommandError::MountPrefix);
             }
             format!("{folder}/")
         }
     };
     let path = match mount.and_then(|mount| mount.path.as_deref()).map(str::trim) {
         None | Some("") => workdir.join(SESSION_MOUNT_DIR),
-        Some(path) => normalize_container_path(path).map_err(SessionCommandError::new)?,
+        Some(path) => normalize_container_path(path).map_err(SessionCommandError::ContainerPath)?,
     };
     let below = path
         .strip_prefix(&workdir)
         .ok()
         .filter(|rest| !rest.as_os_str().is_empty() && !rest.starts_with(".aruna"));
     if below.is_none() {
-        return Err(SessionCommandError::new(
-            "session_mount.path must be a folder below the working directory, outside .aruna",
-        ));
+        return Err(SessionCommandError::MountPath);
     }
     Ok(SessionMount {
         prefix,
@@ -554,7 +558,10 @@ mod pure_tests {
 
         let mut command = session_command();
         command.runtime = Some("nope".to_string());
-        assert!(command.resolve_session(None).is_err());
+        assert!(matches!(
+            command.resolve_session(None),
+            Err(SessionCommandError::UnknownRuntime { .. })
+        ));
     }
 
     #[test]
@@ -562,7 +569,10 @@ mod pure_tests {
         // A catalog runtime outside a session would leave the image unpinned.
         let mut command = session_command();
         command.tags.clear();
-        assert!(command.resolve_session(None).is_err());
+        assert_eq!(
+            command.resolve_session(None),
+            Err(SessionCommandError::MissingTag)
+        );
     }
 
     #[test]
@@ -648,6 +658,16 @@ mod pure_tests {
                 "{prefix:?} {path:?}"
             );
         }
+        // A relative folder keeps the reason of the path check.
+        let mut command = session_command();
+        command.session_mount = Some(SessionMountSpec {
+            prefix: None,
+            path: Some("work/data".to_string()),
+        });
+        assert!(matches!(
+            command.resolve_session(None),
+            Err(SessionCommandError::ContainerPath(_))
+        ));
 
         // Outside a session the block has nothing to mount.
         let mut command = plain_command();

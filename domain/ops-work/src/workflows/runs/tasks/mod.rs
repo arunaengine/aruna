@@ -28,6 +28,7 @@ use crate::jobs::lifecycle::submit_external::{
     ExternalSubmission, IngressNode, SubmitExternalOperation,
 };
 use crate::jobs::local_run::{LocalExecutionConfig, LocalExecutionError, LocalRunOperation};
+use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 use crate::jobs::route::JobRouteError;
 use crate::jobs::store::mutation_error::JobMutationError;
 use crate::jobs::store::row_calls;
@@ -39,7 +40,9 @@ use aruna_core::keyspaces::{BUCKET_ENCRYPTION_KEYSPACE, RUN_LOG_KEYSPACE, WORKFL
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::family::{JobProjection, LogicalJobSpec, LogicalJobState};
 use aruna_core::structs::execution::job::identity::{JobId, JobState, RETENTION_MS};
-use aruna_core::structs::execution::job::input::{ExecutionSpec, InputSource, run_area_bucket};
+use aruna_core::structs::execution::job::input::{
+    ExecutionSpec, InputSource, OutputDestination, run_area_bucket,
+};
 use aruna_core::structs::execution::job::local::{
     JobRecord, JobResultPayload, OutputObject, WorkspaceMode,
 };
@@ -48,6 +51,7 @@ use aruna_core::structs::execution::workflow_run::{
 };
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::identity::features::Feature;
+use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::types::Key;
@@ -96,6 +100,7 @@ enum TaskStep {
     Copy(Box<Copying>, RunFile),
     Queued,
     CheckAccess(Box<ExecutionSpec>, Vec<(String, String)>),
+    CheckWrite(Box<ExecutionSpec>, Vec<(String, String)>),
     CheckEncryption(Box<ExecutionSpec>),
     Submit,
     Adopted(JobId),
@@ -171,6 +176,7 @@ impl Operation for RunTaskOperation {
                 }
                 Err(error) => Err(error),
             },
+            TaskStep::CheckWrite(spec, pending) => self.write_checked(spec, pending, result),
             TaskStep::CheckEncryption(spec) => {
                 for row in result.values()? {
                     let settings = BucketEncryption::from_row(row.as_deref())
@@ -473,9 +479,7 @@ impl RunTaskOperation {
                     checks.push((bucket.clone(), key.clone()));
                 }
             }
-            if !checks.is_empty() {
-                return self.check_access(Box::new(spec), checks);
-            }
+            return self.check_access(Box::new(spec), checks);
         }
         self.check_encryption(Box::new(spec))
     }
@@ -486,7 +490,8 @@ impl RunTaskOperation {
         mut pending: Vec<(String, String)>,
     ) -> TaskNext {
         let Some((bucket, key)) = pending.pop() else {
-            return self.check_encryption(spec);
+            let writes = output_paths(&spec);
+            return self.check_write(spec, writes);
         };
         let access = ObjectAccessOperation::new(
             &creator_auth(&self.run),
@@ -496,6 +501,39 @@ impl RunTaskOperation {
         );
         self.step = TaskStep::CheckAccess(spec, pending);
         Ok(Next::Call(IoCall::child(access)))
+    }
+
+    /// The child writes below the run's output prefix, which the creator's restrictions may not
+    /// reach, so each S3 output of a restricted run is checked as the creator first.
+    fn check_write(
+        &mut self,
+        spec: Box<ExecutionSpec>,
+        mut pending: Vec<(String, String)>,
+    ) -> TaskNext {
+        let Some((bucket, key)) = pending.pop() else {
+            return self.check_encryption(spec);
+        };
+        let writer = Some(OutputWriter::submitter(creator_auth(&self.run)));
+        let scope = (self.run.group_id, self.run.node_id);
+        let access = OutputAccessOperation::new(writer, scope, &bucket).with_key(&key);
+        self.step = TaskStep::CheckWrite(spec, pending);
+        Ok(Next::Call(IoCall::child(access)))
+    }
+
+    /// A denied write ends the attempt for good; a check that decided nothing, like an unread
+    /// policy, lets the coordinator try again, as the child's own submission would.
+    fn write_checked(
+        &mut self,
+        spec: Box<ExecutionSpec>,
+        pending: Vec<(String, String)>,
+        result: IoResult,
+    ) -> TaskNext {
+        let error = match result.child::<BucketInfo, OutputAccessError>()? {
+            Ok(_) => return self.check_write(spec, pending),
+            Err(OutputAccessError::Io(error)) => return Err(error.into()),
+            Err(error) => SubmitJobError::from(error),
+        };
+        self.refuse(error.to_string(), retryable_refusal(&error))
     }
 
     fn check_encryption(&mut self, spec: Box<ExecutionSpec>) -> TaskNext {
@@ -552,7 +590,8 @@ impl RunTaskOperation {
                 },
                 None,
             )
-            .with_disabled(self.disabled.clone());
+            .with_disabled(self.disabled.clone())
+            .with_writer(Some(OutputWriter::submitter(creator_auth(&self.run))));
             self.step = TaskStep::Submit;
             return Ok(Next::Call(IoCall::child(local)));
         }
@@ -592,12 +631,7 @@ impl RunTaskOperation {
                 self.step = TaskStep::Queued;
                 return Ok(Next::Call(IoCall::Delay(delay.min(QUOTA_DELAY_CAP))));
             }
-            Err(
-                error @ (SubmitJobError::InvalidWorkspace(_)
-                | SubmitJobError::AuthorityDenied
-                | SubmitJobError::InputDenied(_)),
-            ) => return self.refuse(error.to_string(), false),
-            Err(error) => return self.refuse(error.to_string(), true),
+            Err(error) => return self.refuse(error.to_string(), retryable_refusal(&error)),
         };
         let mut task = self.record(RunState::Queued);
         task.child_job_id = Some(job_id);
@@ -616,6 +650,9 @@ impl RunTaskOperation {
                 warn!(run = %self.run.run_id, task = %self.request.name, limit, "waiting for local slot");
                 self.step = TaskStep::Queued;
                 return Ok(Next::Call(IoCall::Delay(delay.min(QUOTA_DELAY_CAP))));
+            }
+            Err(LocalExecutionError::Submit(error)) => {
+                return self.refuse(error.to_string(), retryable_refusal(&error));
             }
             Err(
                 error @ (LocalExecutionError::NotADevice
@@ -1131,6 +1168,50 @@ impl ChildSummary {
             error: (record.last_error.as_ref()).map(|error| error.message.clone()),
         }
     }
+}
+
+/// Whether a refused child submission may pass when the coordinator tries the task again. The
+/// realm and the local path share it after each adopts a plan conflict or waits out its limit.
+fn retryable_refusal(error: &SubmitJobError) -> bool {
+    match error {
+        SubmitJobError::InvalidWorkspace(_)
+        | SubmitJobError::AuthorityDenied
+        | SubmitJobError::InputDenied(_)
+        | SubmitJobError::OutputDenied(_) => false,
+        SubmitJobError::GroupWrite(_)
+        | SubmitJobError::Storage(_)
+        | SubmitJobError::Conversion(_)
+        | SubmitJobError::ClockHealth(_)
+        | SubmitJobError::PlacementUnavailable(_)
+        | SubmitJobError::RunsOff
+        | SubmitJobError::TableBucket(_)
+        | SubmitJobError::DocumentMissing
+        | SubmitJobError::JobPlanConflict { .. }
+        | SubmitJobError::TooManyOutputs { .. }
+        | SubmitJobError::QuotaDenied(_)
+        | SubmitJobError::Composition(_)
+        | SubmitJobError::ActiveJobLimit { .. }
+        | SubmitJobError::Upload(_)
+        | SubmitJobError::ImportMissing
+        | SubmitJobError::ImportRunning
+        | SubmitJobError::SourceMissing
+        | SubmitJobError::SourceRunning
+        | SubmitJobError::UnexpectedEvent(_)
+        | SubmitJobError::RangeMoving(_) => true,
+    }
+}
+
+/// The S3 objects an attempt writes, as `(bucket, key)`; a folder output is the subtree below it.
+fn output_paths(spec: &ExecutionSpec) -> Vec<(String, String)> {
+    (spec.file_outputs.iter())
+        .filter_map(|output| match &output.destination {
+            OutputDestination::S3 { bucket, key } => match output.path_prefix {
+                Some(_) => Some((bucket.clone(), format!("{key}/**"))),
+                None => Some((bucket.clone(), key.clone())),
+            },
+            OutputDestination::RunArea { .. } => None,
+        })
+        .collect()
 }
 
 /// Normalizes one manifest path for both storage lookup and coordinator local output joining.

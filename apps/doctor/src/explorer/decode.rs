@@ -27,6 +27,7 @@ use aruna_core::structs::execution::job::record_rows::{
     ConflictRecord, OutboxEntry, PendingNeed, PendingRecord, ProjectionCache,
 };
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
+use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, decode_layout};
 use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::identity::realm::{
     RealmAuthorizationDocument, RealmConfigDocument, RealmId,
@@ -391,6 +392,11 @@ fn decode_value(keyspace_name: &str, key: &[u8], value: &[u8]) -> DecodedValue {
         AUTH_KEYSPACE => decode_auth_value(value),
         API_STATE_KEYSPACE => decode_api_state(key, value),
         APPLIED_OPS_KEYSPACE => raw_value(value, Some("document sync applied op".to_string())),
+        NODE_STATE_KEYSPACE if key == LAYOUT_ROW => {
+            decode_value_with(value, decode_layout, |data| DecodedValue::LayoutNumber {
+                data,
+            })
+        }
         NODE_STATE_KEYSPACE => decode_value_with(
             value,
             |bytes| postcard::from_bytes::<PersistedNodeState>(bytes),

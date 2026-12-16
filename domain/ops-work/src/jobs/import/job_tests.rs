@@ -86,6 +86,16 @@ fn shutdown_interrupts() {
     );
 }
 
+// An answer the stop check does not expect fails with the runner's error.
+#[test]
+fn keeps_runner_error() {
+    let mut job = job(ImportPhase::Write, Step::Stops);
+    assert!(matches!(
+        job.next(reported_event()),
+        Err(ImportJobError::Io(IoError::Unexpected { .. }))
+    ));
+}
+
 // A cancel marks the open entries and turns to cleanup.
 #[test]
 fn cancel_turns_cleanup() {

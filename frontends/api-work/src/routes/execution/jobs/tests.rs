@@ -2,25 +2,32 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::report::{ReportCursor, decode_report_row};
+use super::status::node_url;
 use super::*;
-use crate::auth::UnrestrictedAuth;
+use crate::auth::{UnrestrictedAuth, ValidatedBearer};
+use crate::download::range_request;
+use crate::error::ServerError;
 use crate::jobs::{
-    JobRequestError, MAX_OUTPUT_PREFIXES, mount_permission_path, native_input, native_outputs,
-    output_buckets, validate_output_prefixes, workspace_request,
+    JobRequestError, MAX_OUTPUT_PREFIXES, bind_output_routes, family_response, forwarded_job_auth,
+    job_status_response, job_urls, mount_permission_path, native_input, native_outputs,
+    validate_output_prefixes, workspace_request,
 };
+use crate::server::state::ServerState;
 use crate::tests::execution::{auth_for, build_state, management_state, node_id, realm};
+use aruna_core::jobs::JobKind;
 use aruna_core::structs::checksum::HASH_BLAKE3;
-use aruna_core::structs::execution::job::identity::JobState;
+use aruna_core::structs::execution::job::identity::{JobId, JobState, SYSTEM_ENTRY_PREFIX};
 use aruna_core::structs::execution::job::input::{
     ArtifactRef, CollisionPolicy, ComputeResources, ExecutionSpec, ExportOmissionCounts,
-    ExportRoCrateResult, ExportRoCrateSpec, ImportMetadataTarget, ImportRoCrateResult,
-    ImportRoCrateSource, ImportRoCrateSpec, ImportRoCrateTarget, JobPayload, OutputDestination,
-    RoCrateLimits,
+    ExportRoCrateResult, ExportRoCrateSpec, ImportMetadataTarget, ImportReportRow,
+    ImportRoCrateResult, ImportRoCrateSource, ImportRoCrateSpec, ImportRoCrateTarget, JobPayload,
+    OutputDestination, RoCrateLimits,
 };
 use aruna_core::structs::execution::job::local::{
     JobProgress, JobRecord, JobResultPayload, WorkspaceMode,
 };
-use aruna_core::structs::identity::auth::{PathRestriction, Permission};
+use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
 use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
 use aruna_core::structs::storage::format::StoredFormat;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
@@ -34,10 +41,14 @@ use aruna_ops_work::jobs::store::job_calls::ClaimOutcome;
 use aruna_test_harness::jobs::insert_job;
 use aruna_test_harness::jobs::put_job_entry;
 use aruna_test_harness::jobs::{claim_job, complete_job, transition_to_running};
-use axum::http::header::RANGE;
+use axum::extract::{Path, Query, State};
+use axum::http::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, ETAG, RANGE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::Response;
+use axum::{Extension, Json};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::SystemTime;
 use ulid::Ulid;
 
@@ -1214,6 +1225,42 @@ async fn refuses_workflow_tags() {
     }
 }
 
+// The run's operation checks each output bucket: one the owner may not write answers 403 and
+// one this device does not record answers 400, as the route did itself before.
+#[tokio::test]
+async fn local_checks_outputs() {
+    use aruna_core::structs::storage::blob::bucket_permission_path;
+    let (_dir, state) = build_state().await;
+    let group = Ulid::from_bytes([5u8; 16]);
+    let denied = bucket_permission_path(realm(), group, node_id(), "dest");
+    let context = state.get_ctx();
+    let scope = (realm(), group, node_id());
+    let owner = aruna_runner::testing::seed_access(&context, scope, &denied).await;
+    aruna_runner::testing::seed_bucket(&context, "dest", group, owner.user_id, Vec::new()).await;
+    enroll_device(&state, owner.user_id).await;
+
+    for (bucket, refused) in [
+        ("dest", StatusCode::FORBIDDEN),
+        ("missing", StatusCode::BAD_REQUEST),
+    ] {
+        let mut request = local_request();
+        request.outputs.push(ExecutionOutputRequest {
+            container_path: "/out/report.txt".to_string(),
+            dest_key: "report.txt".to_string(),
+            bucket: Some(bucket.to_string()),
+        });
+        let result = submit_job(
+            State(state.clone()),
+            Extension(Some(owner.clone())),
+            Extension(None),
+            Json(request),
+        )
+        .await;
+        let status = result.err().map(|error| error.status_code());
+        assert_eq!(status, Some(refused), "{bucket}");
+    }
+}
+
 #[tokio::test]
 async fn local_refuses_stranger() {
     let (_dir, state) = build_state().await;
@@ -1386,14 +1433,6 @@ fn maps_bucket_output() {
             bucket: "results".to_string(),
             key: "reports/report.txt".to_string(),
         }
-    );
-    assert_eq!(
-        output_buckets(None, &explicit),
-        ["results".to_string(), "archive".to_string()]
-    );
-    assert_eq!(
-        output_buckets(Some("results"), &explicit),
-        ["results".to_string(), "archive".to_string()]
     );
 }
 

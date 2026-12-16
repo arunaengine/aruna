@@ -10,6 +10,7 @@
 use aruna::application::ProcessOutcome;
 use aruna::application::run_node;
 use aruna::default_env;
+use aruna::startup::layout::LayoutRefused;
 use aruna::telemetry::{init_tracing, shutdown_tracing};
 use tracing::warn;
 
@@ -140,7 +141,9 @@ async fn run_runtime() {
         }
         Err(error) => {
             eprintln!("{error}");
-            std::process::exit(1);
+            // A supervisor runs migrate on a layout mismatch instead of treating it as a crash.
+            let refused = error.downcast_ref::<LayoutRefused>();
+            std::process::exit(refused.map_or(1, LayoutRefused::exit_code));
         }
     }
 }

@@ -15,6 +15,7 @@ pub mod fuzzing;
 mod handshake;
 pub mod info;
 pub mod messages;
+mod metrics;
 pub mod ntlm;
 pub mod path;
 pub mod rename;

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::tests::{read, write};
+use super::super::tests::{node_state, read, write};
 use super::super::{migrate, migrate_output};
 use super::*;
 use crate::error::CliError;
@@ -423,6 +423,7 @@ fn older_values_kept() {
 async fn unknown_rows_fail() {
     let temp = tempfile::tempdir().expect("temporary directory");
     let path = temp.path().join("db");
+    node_state(&path);
     write(
         &path,
         ADMIN_AUDIT_KEYSPACE,

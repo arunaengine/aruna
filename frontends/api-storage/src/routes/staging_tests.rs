@@ -2,30 +2,38 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::batch::{ensure_batch_capacity, map_prefix_entries, normalize_prefix, stage_result};
+use super::blob::{reference_blob, snapshot_blob};
+use super::jobs::{staging_job_response, staging_job_visible};
 use super::*;
 use crate::auth::RealmAuth;
+use crate::jobs::{decode_cursor as decode_job_cursor, encode_cursor as encode_job_cursor};
+use crate::routes::storage::connectors::ApiConnectorKind;
 use crate::tests::routes::{
     seed_realm_auth, seed_realm_config, test_state, test_storage, write_doc,
 };
 use aruna_api::openapi::ApiDoc;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
     GROUP_KEYSPACE, REPLICATION_OBLIGATION_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
-use aruna_core::structs::execution::source_access::SourceMetadata;
+use aruna_core::structs::execution::job::identity::JobState;
+use aruna_core::structs::execution::job::input::JobPayload;
+use aruna_core::structs::execution::source_access::{SourceEntry, SourceEntryKind, SourceMetadata};
 use aruna_core::structs::execution::source_connector::SourceConnectorKind;
 use aruna_core::structs::execution::staging::{
     PortableSourceDescriptor, StagingStrategy, VersionSourceBinding,
 };
 use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, PathRestriction};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
-use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobHeadKey, BlobLocationKey, BlobVersion, CurrentVersionPointer,
     VersionKey,
 };
+use aruna_core::structs::storage::blob::{BucketInfo, bucket_permission_path};
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::format::EncodingClass;
 use aruna_core::structs::storage::format::StoredFormat;
@@ -35,6 +43,9 @@ use aruna_ops_data::s3::object::put::PutObjectError;
 use aruna_ops_data::staging::snapshot::MaterializeSnapshotError;
 use aruna_runner::driver::DriverContext;
 use aruna_runner::testing::test_context;
+use axum::Json;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -882,10 +893,15 @@ async fn read_doc(
 
 mod distributed {
     use super::super::*;
+    use crate::auth::{RealmAuth, ValidatedBearer};
     use crate::tests::distributed::{
         BUCKET, CLOSED_API, Node, PEER, distribute, mock_peer, node_id, node_state, publish_api,
         replicate,
     };
+    use aruna_runner::driver::drive;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::{Extension, Json};
 
     fn bearer() -> Extension<Option<ValidatedBearer>> {
         Extension(Some(ValidatedBearer::new_for_test("caller-token")))

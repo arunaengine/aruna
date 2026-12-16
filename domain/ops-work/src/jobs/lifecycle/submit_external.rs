@@ -15,10 +15,11 @@ use aruna_core::structs::execution::job::input::ExecutionSpec;
 use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::execution::job::pages::PageManifest;
 use aruna_core::structs::execution::workflow_run::PrecapturedInput;
-use aruna_core::structs::identity::auth::PathRestriction;
+use aruna_core::structs::identity::auth::{AuthContext, PathRestriction};
 use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::LabelMatch;
+use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::user::id::UserId;
 
 use super::admit::here::{
@@ -32,6 +33,7 @@ use super::resolve_inputs::{ResolveInputsOperation, ResolveScope, ResolvedInputs
 use super::submission_rules::{
     caller_of, family_view, is_device, pin_outputs, reference_shape, written_buckets,
 };
+use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 use crate::jobs::records::pages::{PageReadError, StoreEntriesOperation};
 use crate::jobs::records::verify::FamilyView;
 use crate::jobs::submit::execution::validate_execution;
@@ -80,6 +82,7 @@ impl IngressNode {
             allowed_remote: None,
             precaptured: Vec::new(),
             disallow_encrypted: false,
+            writer: None,
         }
     }
 
@@ -128,6 +131,8 @@ pub struct SubmitExternalOperation {
     disallow_encrypted: bool,
     /// The features this node's operator turned off.
     disabled: BTreeSet<Feature>,
+    /// Who writes the outputs; `None` is the submitter under its path restrictions.
+    writer: Option<OutputWriter>,
     ids: IdMint,
     step: SubmitStep,
 }
@@ -135,6 +140,8 @@ pub struct SubmitExternalOperation {
 #[derive(Debug, PartialEq)]
 enum SubmitStep {
     Config,
+    /// The group of the next bucket the run writes is confirmed before the bucket is guarded.
+    Owner(Box<RealmConfigDocument>, VecDeque<String>, String),
     Guard(Box<RealmConfigDocument>, VecDeque<String>),
     Labels(Box<RealmConfigDocument>),
     Resolve(Box<RealmConfigDocument>),
@@ -171,6 +178,17 @@ impl Operation for SubmitExternalOperation {
                 let config = result.child::<RealmConfigDocument, GetConfigError>()?;
                 let config = config.map_err(|_| unavailable("realm config unavailable"))?;
                 self.configured(config)
+            }
+            SubmitStep::Owner(config, buckets, bucket) => {
+                match result.child::<BucketInfo, OutputAccessError>()? {
+                    Ok(_) => {
+                        self.step = SubmitStep::Guard(config, buckets);
+                        Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))))
+                    }
+                    // Not guarded: the output check answers it as it answers a missing bucket.
+                    Err(OutputAccessError::NotFound(_)) => self.guard(*config, buckets),
+                    Err(error) => Err(error.into()),
+                }
             }
             SubmitStep::Guard(config, buckets) => match result.child::<(), BucketGuardError>()? {
                 // Offered directories keep the write rules of their own paths.
@@ -217,6 +235,7 @@ impl SubmitExternalOperation {
             path_restrictions: None,
             disallow_encrypted: false,
             disabled: BTreeSet::new(),
+            writer: None,
             ids: IdMint::default(),
             step: SubmitStep::Config,
         }
@@ -243,6 +262,12 @@ impl SubmitExternalOperation {
     /// Refuses locally resolved inputs whose final bucket is encrypted (unprotected workflow runs).
     pub fn disallow_encrypted(mut self, disallow: bool) -> Self {
         self.disallow_encrypted = disallow;
+        self
+    }
+
+    /// Checks the output writes for the transport's caller and request context.
+    pub fn with_writer(mut self, writer: Option<OutputWriter>) -> Self {
+        self.writer = writer;
         self
     }
 
@@ -312,13 +337,16 @@ impl SubmitExternalOperation {
         self.guard(config, written)
     }
 
-    /// Refuses the run when a bucket it writes is a table bucket, one bucket per turn.
+    /// Refuses the run when a bucket it writes is a table bucket of its group, one bucket per turn.
+    /// A missing bucket and another group's are left to the output check, which answers both alike.
     fn guard(&mut self, config: RealmConfigDocument, mut buckets: VecDeque<String>) -> SubmitNext {
         let Some(bucket) = buckets.pop_front() else {
             return self.guarded(config);
         };
-        self.step = SubmitStep::Guard(Box::new(config), buckets);
-        Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))))
+        let scope = (self.submission.spec.group_id, self.node()?.local);
+        let owner = OutputAccessOperation::new(None, scope, &bucket);
+        self.step = SubmitStep::Owner(Box::new(config), buckets, bucket);
+        Ok(Next::Call(IoCall::child(owner)))
     }
 
     fn guarded(&mut self, config: RealmConfigDocument) -> SubmitNext {
@@ -348,6 +376,7 @@ impl SubmitExternalOperation {
     fn resolve(&mut self, config: RealmConfigDocument) -> SubmitNext {
         let node = self.node()?.clone();
         pin_outputs(&mut self.submission.spec, node.local);
+        let writer = self.output_writer(node.realm_id);
         let submission = &self.submission;
         let scope = node
             .resolve_scope(
@@ -359,7 +388,8 @@ impl SubmitExternalOperation {
             .with_config(&config)
             .with_precaptured(std::mem::take(&mut self.precaptured))
             .with_path_restrictions(self.path_restrictions.clone())
-            .disallow_encrypted(self.disallow_encrypted);
+            .disallow_encrypted(self.disallow_encrypted)
+            .with_writer(writer);
         let resolve = ResolveInputsOperation::new(&submission.spec, scope);
         self.step = SubmitStep::Resolve(Box::new(config));
         Ok(Next::Call(IoCall::child(resolve)))
@@ -379,6 +409,15 @@ impl SubmitExternalOperation {
         );
         self.step = SubmitStep::Store(Box::new((config, request, identity)));
         Ok(Next::Call(IoCall::child(store)))
+    }
+
+    /// The outputs are written here, so this node checks every output bucket for the writer.
+    fn output_writer(&self, realm_id: RealmId) -> OutputWriter {
+        self.writer.clone().unwrap_or_else(|| {
+            let mut auth = AuthContext::new(self.submission.created_by, realm_id);
+            auth.path_restrictions = self.path_restrictions.clone();
+            OutputWriter::submitter(auth)
+        })
     }
 
     fn stored(
@@ -412,9 +451,11 @@ fn unavailable(reason: &str) -> SubmitJobError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::records::{Family, REALM, local_ingress, node, payload, user};
+    use crate::tests::records::{Family, REALM, local_ingress, node, payload, user, user_auth};
     use aruna_core::calls::ChildOutcome;
     use aruna_core::errors::StorageError;
+    use aruna_core::request_policy::PolicyRequestExtras;
+    use aruna_core::structs::execution::job::input::{OutputDestination, OutputSelection};
 
     fn submission(token: Option<AuthToken>) -> ExternalSubmission {
         ExternalSubmission {
@@ -442,6 +483,23 @@ mod tests {
 
     fn calls_child(next: SubmitNext) {
         assert!(matches!(next, Ok(Next::Call(IoCall::Child(_)))), "{next:?}");
+    }
+
+    /// The record of a bucket of the submission's group.
+    fn owned() -> BucketInfo {
+        use aruna_core::structs::storage::format::Compression;
+
+        BucketInfo {
+            group_id: payload().group_id,
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            created_by: user(),
+            cors_configuration: None,
+            storage_routing: Vec::new(),
+            placement_policies: Vec::new(),
+            placement_policy_generation: 0,
+            compression: Compression::Off,
+            distribution: None,
+        }
     }
 
     // A node without a network admits nothing, and says so as a retryable failure.
@@ -478,20 +536,62 @@ mod tests {
         );
     }
 
-    // A run that writes a table bucket is refused before any input is resolved.
+    // Only a bucket of the run's group is guarded: a table bucket of the group is refused before
+    // any input is resolved; a missing bucket and another group's reach the output check alike.
     #[test]
     fn table_writes_refused() {
-        let mut held = submission(None);
-        held.workspace_mode = WorkspaceMode::Existing;
-        held.workspace_bucket = Some("lake".to_string());
-        let mut submit = SubmitExternalOperation::new(held, Some(local_ingress()));
-        calls_child(submit.first());
-        let config = Family::new([4; 32]).config;
-        calls_child(submit.next(child(Ok::<_, GetConfigError>(config))));
-        assert!(matches!(&submit.step, SubmitStep::Guard(_, rest) if rest.is_empty()));
+        let mut config = Family::new([4; 32]).config;
+        config.seed_job_control(node(1), 0);
+        let two = || {
+            let mut two = submission(None);
+            for bucket in ["aaa", "lake"] {
+                two.spec.file_outputs.push(OutputSelection {
+                    container_path: format!("/out/{bucket}.txt"),
+                    path_prefix: None,
+                    destination_node_id: None,
+                    destination: OutputDestination::S3 {
+                        bucket: bucket.to_string(),
+                        key: "report.txt".to_string(),
+                    },
+                    name: None,
+                    description: None,
+                });
+            }
+            two
+        };
+        let scope = (payload().group_id, local_ingress().local);
+        let owner = |bucket: &str| -> SubmitNext {
+            let check = OutputAccessOperation::new(None, scope, bucket);
+            Ok(Next::Call(IoCall::child(check)))
+        };
+        let absent = |bucket: &str| {
+            let missing = OutputAccessError::NotFound(bucket.to_string());
+            child(Err::<BucketInfo, _>(missing))
+        };
+        let configured = || {
+            let mut submit = SubmitExternalOperation::new(two(), Some(local_ingress()));
+            calls_child(submit.first());
+            let asked = submit.next(child(Ok::<_, GetConfigError>(config.clone())));
+            assert_eq!(asked, owner("aaa"));
+            assert_eq!(submit.next(absent("aaa")), owner("lake"));
+            submit
+        };
+
+        let mut hidden = configured();
+        calls_child(hidden.next(absent("lake")));
+        assert!(
+            matches!(hidden.step, SubmitStep::Resolve(_)),
+            "{:?}",
+            hidden.step
+        );
+
+        let mut held = configured();
+        let guard = IoCall::child(BucketGuardOperation::new("lake".to_string()));
+        let guarding = held.next(child(Ok::<_, OutputAccessError>(owned())));
+        assert_eq!(guarding, Ok(Next::Call(guard)));
         let refused = BucketGuardError::TableBucket("lake".to_string());
         assert_eq!(
-            submit.next(child(Err::<(), _>(refused))),
+            held.next(child(Err::<(), _>(refused))),
             Err(SubmitJobError::TableBucket("lake".to_string()))
         );
     }
@@ -513,6 +613,119 @@ mod tests {
         calls_child(submit.next(child(Ok::<_, SubmitJobError>(resolved))));
         assert!(matches!(submit.step, SubmitStep::Store(_)));
         calls_child(submit.next(child(Ok::<Option<PageManifest>, PageReadError>(None))));
+        assert_eq!(submit.step, SubmitStep::Accept);
+    }
+
+    // A realm node writes the outputs, so its resolve checks every output bucket for the
+    // transport's caller, or for the submitter when no transport named one.
+    #[test]
+    fn resolve_checks_writer() {
+        let mut config = Family::new([4; 32]).config;
+        config.seed_job_control(node(1), 0);
+        let caller = OutputWriter {
+            auth: user_auth(),
+            extras: PolicyRequestExtras::operation("mcp:submit_job"),
+        };
+        let submitter = OutputWriter::submitter(AuthContext::new(user(), REALM));
+        for (given, expected) in [(None, submitter), (Some(caller.clone()), caller)] {
+            let mut submit = operation().with_writer(given);
+            calls_child(submit.first());
+            let resolving = submit.next(child(Ok::<_, GetConfigError>(config.clone())));
+            let keyed = SubmissionScope::Keyed("k".to_string());
+            let scope = (local_ingress().resolve_scope(user(), &keyed, 1000, None))
+                .with_config(&config)
+                .with_writer(expected);
+            let resolve = ResolveInputsOperation::new(&submit.submission.spec, scope);
+            assert_eq!(resolving, Ok(Next::Call(IoCall::child(resolve))));
+        }
+    }
+
+    // An applet build is checked as its submitter on the held bucket it writes, and a refused
+    // write names that bucket, not a persistent id refusal.
+    #[test]
+    fn applet_build_checked() {
+        use crate::applets::build::{Staged, build_spec};
+        use crate::jobs::output_access::OutputAccessError;
+        use aruna_core::applet::record::held_bucket;
+        use aruna_core::applet::settings::{BuildingSettings, default_catalogue};
+        use aruna_ops_identity::auth::error::AuthorizeError;
+
+        let mut applet = crate::applets::change::tests::applet();
+        applet.host_node = node(1);
+        let held = held_bucket(applet.group_id, applet.host_node);
+        let settings = BuildingSettings {
+            backend: "builders".into(),
+            image: format!("builder@sha256:{}", "a".repeat(64)),
+            mirror: None,
+            max_drafts: 6,
+            draft_ttl_hours: 24,
+            catalogue: default_catalogue(),
+        };
+        let staged = Staged {
+            applet,
+            commit: "abc".into(),
+            files: Vec::new(),
+        };
+        let mut build = submission(None);
+        build.spec = build_spec(&staged, ulid::Ulid::from_bytes([8; 16]), &settings);
+        let mut submit = SubmitExternalOperation::new(build, Some(local_ingress()));
+        calls_child(submit.first());
+        let config = Family::new([4; 32]).config;
+        let scope = (submit.submission.spec.group_id, local_ingress().local);
+        let owner = IoCall::child(OutputAccessOperation::new(None, scope, &held));
+        let configured = submit.next(child(Ok::<_, GetConfigError>(config.clone())));
+        assert_eq!(configured, Ok(Next::Call(owner)));
+        let guard = IoCall::child(BucketGuardOperation::new(held.clone()));
+        let guarding = submit.next(child(Ok::<_, OutputAccessError>(owned())));
+        assert_eq!(guarding, Ok(Next::Call(guard)));
+        let resolving = submit.next(child(Ok::<(), BucketGuardError>(())));
+        let keyed = SubmissionScope::Keyed("k".to_string());
+        let submitter = OutputWriter::submitter(AuthContext::new(user(), REALM));
+        let scope = (local_ingress().resolve_scope(user(), &keyed, 1000, None))
+            .with_config(&config)
+            .with_writer(submitter);
+        let resolve = ResolveInputsOperation::new(&submit.submission.spec, scope);
+        assert_eq!(resolving, Ok(Next::Call(IoCall::child(resolve))));
+
+        let denied = OutputAccessError::Denied {
+            bucket: held.clone(),
+            path: format!("/realm/g/group/data/node/{held}"),
+            source: AuthorizeError::PermissionDenied,
+        };
+        let refused = Err::<ResolvedInputs, _>(SubmitJobError::from(denied));
+        let Err(refused) = submit.next(child(refused)) else {
+            panic!("a denied output write refuses the build");
+        };
+        let text = format!("s3://{held}: output write denied");
+        assert_eq!(refused.to_string(), text);
+    }
+
+    // A device holds no output bucket, so it forwards the run without a write check; the holder
+    // that resolves the run checks it.
+    #[test]
+    fn device_forwards_outputs() {
+        let mut held = submission(Some(AuthToken::bearer("token").expect("bearer token")));
+        held.spec.file_outputs.push(OutputSelection {
+            container_path: "/out/report.txt".to_string(),
+            path_prefix: None,
+            destination_node_id: None,
+            destination: OutputDestination::S3 {
+                bucket: "dest".to_string(),
+                key: "report.txt".to_string(),
+            },
+            name: None,
+            description: None,
+        });
+        let mut device = local_ingress();
+        device.local = node(9);
+        let mut submit = SubmitExternalOperation::new(held, Some(device));
+        calls_child(submit.first());
+        let config = Family::new([4; 32]).config;
+        let owner = OutputAccessOperation::new(None, (payload().group_id, node(9)), "dest");
+        let configured = submit.next(child(Ok::<_, GetConfigError>(config)));
+        assert_eq!(configured, Ok(Next::Call(IoCall::child(owner))));
+        let absent = OutputAccessError::NotFound("dest".to_string());
+        calls_child(submit.next(child(Err::<BucketInfo, _>(absent))));
         assert_eq!(submit.step, SubmitStep::Accept);
     }
 

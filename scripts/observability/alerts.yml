@@ -1,8 +1,123 @@
-# Prometheus alert rules for stalled recovery, capped or old outbox work and probe loss.
+# Prometheus alert rules for nodes, storage, recovery, queues, requests, file servers and peers.
 # Copyright (c) 2026 The Aruna Contributors
 # SPDX-License-Identifier: MIT or Apache-2.0
 
 groups:
+  - name: aruna-node
+    rules:
+      # Five minutes rides out a restart or a rolling update. The job name is the one
+      # in prometheus.yml; change both together.
+      - alert: ArunaNodeDown
+        expr: up{job="aruna"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Aruna node metrics cannot be scraped
+          description: >-
+            Prometheus has not reached the node's metrics endpoint for five
+            minutes, so the node is down or its ops listener is unreachable.
+            Every other Aruna alert for this node is blind. Check the container
+            state, its log and port 3002.
+
+      # The ops listener answers before realm bootstrap, so a slow start shows here.
+      # Fifteen minutes is a conservative default; lower it once you know your start time.
+      - alert: ArunaStartupStalled
+        expr: max by (instance) (aruna_node_started) == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna node has not finished startup for 15 minutes
+          description: >-
+            The ops listener answers but the node has not reached its ready
+            phase, so it serves no traffic. Check the startup lines in the node
+            log and the checks that /readyz reports on port 3002.
+
+      # Every start sets a new start time; a node that dies before its first scrape is not
+      # counted. A rolling update restarts a node once, so more than 3 in 30 minutes is a loop.
+      - alert: ArunaNodeRestarting
+        expr: max by (instance) (changes(aruna_node_start_time_seconds[30m])) > 3
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna node restarted more than 3 times in 30 minutes
+          description: >-
+            The node start time changed more than three times in thirty
+            minutes, so the node keeps stopping and starting again. Read the
+            node log before each start and the exit reason of the container.
+
+      # The checks are sampled every 10 seconds. Five minutes rides out a short storage
+      # stall and the drain at a normal shutdown, which also fails every check.
+      - alert: ArunaNodeNotReady
+        expr: |
+          min by (instance, check) (aruna_readiness_check) == 0
+          and on (instance)
+          max by (instance) (aruna_node_started) == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna node is started but not ready
+          description: >-
+            The node finished startup, but its {{ $labels.check }} readiness
+            check has failed for five minutes, so /readyz answers 503 and load
+            balancers send it no traffic. Check the checks that /readyz reports
+            on port 3002 and the storage errors in the node log.
+
+  - name: aruna-storage
+    rules:
+      # The flag latches when the storage worker stops, and /healthz fails with it.
+      # One minute ignores the close at the end of a normal shutdown.
+      - alert: ArunaStorageWorkerDown
+        expr: max by (instance) (aruna_storage_channel_closed) == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Aruna storage worker has stopped
+          description: >-
+            The storage effect channel is closed, so the node can neither read
+            nor write and /healthz answers 503. A liveness probe restarts the
+            node; without one, read the storage error in the node log and
+            restart the node.
+
+      # Failures leave out retried conflicts; 1% points at disk or capacity trouble. The floor of
+      # 2 requests per second, above the idle probes, keeps one failed write a minute quiet.
+      - alert: ArunaStorageErrors
+        expr: |
+          (
+            sum by (instance) (rate(aruna_storage_failures_total[5m]))
+            / sum by (instance) (rate(aruna_storage_requests_total[5m]))
+          ) > 0.01
+          and
+          sum by (instance) (rate(aruna_storage_requests_total[5m])) > 2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna storage requests are failing
+          description: >-
+            More than 1% of storage requests ended in an error other than a
+            transaction conflict for ten minutes. Check free disk space and disk
+            health, then the storage errors in the node log.
+
+      # The database and the content share one volume by default, so both may fire together.
+      # 10% is a conservative default that leaves room for database compaction.
+      - alert: ArunaFreeSpaceLow
+        expr: |
+          min by (instance, volume) (aruna_volume_available_bytes / aruna_volume_size_bytes) < 0.1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna volume has less than 10% free space
+          description: >-
+            The volume that holds the node's {{ $labels.volume }} data has had
+            less than 10% of its space free for fifteen minutes. Writes and
+            database compaction fail when it fills. Free space or grow the
+            volume.
+
   - name: aruna-recovery
     rules:
       # Remote recovery is not converged and has published no progress for ten
@@ -21,6 +136,20 @@ groups:
             made no measurable progress for ten minutes. Check peer reachability
             and the startup.recovery.degraded events; do not restart the node
             merely because peers are unavailable.
+
+      # The failed outcome is counted only when the driver stops on an error or a
+      # panic. The driver does not start again before the node restarts.
+      - alert: ArunaRecoveryStopped
+        expr: max by (instance) (aruna_recovery_pass_total{outcome="failed"}) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna remote recovery driver has stopped
+          description: >-
+            The recovery driver ended with an error or a panic and will not run
+            again in this process; convergence now depends on durable retry
+            timers. Read the startup.recovery.degraded event, fix its cause and
+            restart the node to start a new driver.
 
   - name: aruna-queues
     rules:
@@ -57,3 +186,260 @@ groups:
           description: >-
             Queue depth and age are no longer observable, so backlog alerts are
             blind. Check the storage worker and the ops listener.
+
+      # The sampler runs every 10 seconds and each probe times out after 2 seconds,
+      # so five minutes without a new success while the probe reports up means it stopped.
+      - alert: ArunaQueueProbeStale
+        expr: |
+          (time() - max by (instance, queue) (aruna_queue_probe_last_success_timestamp_seconds)) > 300
+          and
+          min by (instance, queue) (aruna_queue_probe_up) == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna durable queue metrics are no longer refreshed
+          description: >-
+            The queue probe still reports success but has not succeeded for ten
+            minutes, so queue depth and age are frozen and the backlog alerts are
+            blind. Check the node log for the queue lag sampler and restart the
+            node if it stopped.
+
+      # A requeued job fails again within seconds, so one stuck document holds the count steady.
+      # A single rise never lifts both 2-hour windows at once; rises in both mean new failures.
+      - alert: ArunaDeadLettersGrowing
+        expr: |
+          max by (instance, queue) (
+            delta(aruna_queue_depth{queue="metadata_materialization_dead_letters"}[2h])
+          ) > 0
+          and
+          max by (instance, queue) (
+            delta(aruna_queue_depth{queue="metadata_materialization_dead_letters"}[2h] offset 2h)
+          ) > 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna parked materialization jobs keep growing
+          description: >-
+            The number of materialization jobs parked after repeated failures
+            rose in the last two hours and in the two hours before, and this held
+            for an hour, so new documents keep failing to materialize. One parked
+            job alone does not fire it. Parked jobs are requeued on their own;
+            check the materialization errors in the node log.
+
+  - name: aruna-requests
+    rules:
+      # 503 is left out: S3 SlowDown and retryable refusals use it. 5% and a floor of 0.1
+      # requests per second are conservative defaults that keep a quiet node from firing.
+      - alert: ArunaServerErrors
+        expr: |
+          (
+            sum by (instance, interface) (rate(aruna_http_requests_total{code=~"5..",code!="503"}[5m]))
+            / sum by (instance, interface) (rate(aruna_http_requests_total[5m]))
+          ) > 0.05
+          and
+          sum by (instance, interface) (rate(aruna_http_requests_total[5m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna answers more than 5% of requests with server errors
+          description: >-
+            For ten minutes more than 5% of the requests on one interface ended
+            with a 5xx status other than 503. Check the "Responses by Interface
+            and Code" dashboard panel, then the request errors in the node log.
+
+      # Only reads whose recorded duration ends at the response headers, so object size
+      # does not count. 2.5 s is a conservative default; raise it for remote backends.
+      - alert: ArunaS3ReadsSlow
+        expr: |
+          histogram_quantile(0.95,
+            sum by (instance, le) (rate(aruna_http_request_duration_seconds_bucket{interface="s3",op=~"GetObject|HeadObject|HeadBucket|ListBuckets|ListObjects|ListObjectsV2|ListObjectVersions"}[5m]))
+          ) > 2.5
+          and
+          sum by (instance) (rate(aruna_http_request_duration_seconds_count{interface="s3",op=~"GetObject|HeadObject|HeadBucket|ListBuckets|ListObjects|ListObjectsV2|ListObjectVersions"}[5m])) > 0.1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna S3 reads are slow
+          description: >-
+            The 95th percentile of S3 list, head and get requests stayed above
+            2.5 seconds for fifteen minutes. Check the "p95 Latency by Interface
+            and Operation" dashboard panel, the storage errors and, for objects
+            held on other nodes, peer reachability.
+
+  - name: aruna-file-servers
+    rules:
+      # server_error holds real faults only, as retry-later answers have their own class. 5% and a
+      # floor of 0.1 requests per second match ArunaServerErrors.
+      - alert: ArunaSmbServerErrors
+        expr: |
+          (
+            sum by (instance) (rate(aruna_smb_requests_total{status="server_error"}[5m]))
+            / sum by (instance) (rate(aruna_smb_requests_total[5m]))
+          ) > 0.05
+          and
+          sum by (instance) (rate(aruna_smb_requests_total[5m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna answers more than 5% of SMB requests with server errors
+          description: >-
+            For ten minutes more than 5% of SMB requests ended in an internal
+            error or a full disk. Check free space, the storage errors and the
+            SMB lines in the node log.
+
+      # A failed operation ends its COMPOUND, so the share is taken of COMPOUNDs: SEQUENCE and
+      # PUTFH would dilute a share of operations. The thresholds match ArunaSmbServerErrors.
+      - alert: ArunaNfsServerErrors
+        expr: |
+          (
+            sum by (instance) (rate(aruna_nfs_operations_total{status="server_error"}[5m]))
+            / sum by (instance) (rate(aruna_nfs_compound_duration_seconds_count[5m]))
+          ) > 0.05
+          and
+          sum by (instance) (rate(aruna_nfs_compound_duration_seconds_count[5m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna answers more than 5% of NFS requests with server errors
+          description: >-
+            For ten minutes more than 5% of NFS COMPOUND requests ended in a
+            server fault, an I/O error, a full volume or exhausted resources.
+            Check free space, the storage errors and the NFS lines in the node
+            log.
+
+      # The handshake limit lets one address try about one logon a second; the rest shows as
+      # closed. 0.2 a second for ten minutes is a password guess or a client with a stale one.
+      - alert: ArunaSmbLogonFailures
+        expr: |
+          sum by (instance) (rate(aruna_smb_sessions_total{outcome=~"bad_credentials|closed"}[5m])) > 0.2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna keeps refusing SMB logons
+          description: >-
+            For ten minutes more than 0.2 SMB session setups per second failed on
+            bad credentials or were closed, mostly by the handshake rate limit.
+            A client guesses passwords or retries a stale one. Check the SMB
+            lines in the node log.
+
+      # Reads, writes and opens usually take milliseconds; lock is left out, as a blocking lock
+      # waits by design. 5 s is a bucket bound; a floor of 0.1 per second skips rare requests.
+      - alert: ArunaSmbRequestsSlow
+        expr: |
+          histogram_quantile(0.99,
+            sum by (instance, command, le) (rate(aruna_smb_request_duration_seconds_bucket{command=~"read|write|create"}[5m]))
+          ) > 5
+          and
+          sum by (instance, command) (rate(aruna_smb_request_duration_seconds_count{command=~"read|write|create"}[5m])) > 0.1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna SMB requests are slow
+          description: >-
+            The 99th percentile of SMB {{ $labels.command }} requests stayed
+            above 5 seconds for fifteen minutes. Check the storage errors, free
+            space and, for files held on other nodes, peer reachability.
+
+      # One histogram holds every COMPOUND, renewals and large writes alike, so this finds broad
+      # slowness only. 5 s is a bucket bound; a floor of 0.1 per second skips rare requests.
+      - alert: ArunaNfsRequestsSlow
+        expr: |
+          histogram_quantile(0.99,
+            sum by (instance, le) (rate(aruna_nfs_compound_duration_seconds_bucket[5m]))
+          ) > 5
+          and
+          sum by (instance) (rate(aruna_nfs_compound_duration_seconds_count[5m])) > 0.1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna NFS requests are slow
+          description: >-
+            The 99th percentile of NFS COMPOUND requests stayed above 5 seconds
+            for fifteen minutes. Check the storage errors, free space and, for
+            files held on other nodes, peer reachability.
+
+      # A client is refused about once after a node restart; 0.1 a second for fifteen minutes is
+      # far more. Client mistakes and throttled principals both count as refused.
+      - alert: ArunaNfsSessionsRefused
+        expr: sum by (instance) (rate(aruna_nfs_sessions_total{outcome="refused"}[5m])) > 0.1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna keeps refusing NFS sessions
+          description: >-
+            For fifteen minutes more than 0.1 NFS CREATE_SESSION requests per
+            second were refused, so a client keeps failing to open a session.
+            Check the NFS lines in the node log and the mount options of the
+            client.
+
+  - name: aruna-peers
+    rules:
+      # A node removed from the realm keeps redialing and is refused each time, which needs the
+      # operator. 0.2 per second for fifteen minutes rides out a short membership change.
+      - alert: ArunaPeerUntrusted
+        expr: |
+          sum by (instance) (rate(aruna_peer_inbound_streams_total{outcome="refused_untrusted"}[5m])) > 0.2
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna keeps refusing streams of untrusted peers
+          description: >-
+            For fifteen minutes more than 0.2 inbound peer streams per second
+            were refused because the peer is no admitted realm member or its kind
+            may not use the protocol. A node removed from the realm may still
+            run. Find the peer in the node log.
+
+      # A device over its realm limit is refused by design. One refusal a second for thirty
+      # minutes means a device keeps hammering; the node log names it.
+      - alert: ArunaDeviceRefused
+        expr: |
+          sum by (instance) (rate(aruna_peer_inbound_streams_total{outcome="refused_device"}[5m])) > 1
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna keeps refusing a user device over its limit
+          description: >-
+            For thirty minutes more than one inbound stream per second from user
+            devices was refused because a device is over its realm limit. Find
+            the device in the node log and check its client.
+
+      # limit means all 256 handshake slots were taken, so any rate held for ten minutes counts.
+      - alert: ArunaPeerHandshakeLimit
+        expr: |
+          sum by (instance) (rate(aruna_peer_handshake_failures_total{reason="limit"}[5m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna peer handshake slots are full
+          description: >-
+            For ten minutes inbound peer connections were refused because all
+            handshake slots were taken. Check the node load and the peer lines in
+            the node log for a peer that keeps dialing.
+
+      # A slow link times out now and then; more than 0.5 a second for ten minutes points at an
+      # overloaded node or peers that cannot finish their handshake.
+      - alert: ArunaPeerHandshakeTimeouts
+        expr: |
+          sum by (instance) (rate(aruna_peer_handshake_failures_total{reason="timeout"}[5m])) > 0.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna peer handshakes keep timing out
+          description: >-
+            For ten minutes more than 0.5 inbound peer connections per second
+            timed out before their protocol was known. Check the node load, the
+            network path to the peers and the peer lines in the node log.

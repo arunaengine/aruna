@@ -239,6 +239,7 @@ dependencies = [
  "rand 0.10.5",
  "reqwest 0.13.5",
  "rmcp",
+ "rustix",
  "rustls",
  "rustls-webpki",
  "s3s",
@@ -257,6 +258,7 @@ dependencies = [
  "utoipa",
  "utoipa-axum",
  "webpki-roots",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 
