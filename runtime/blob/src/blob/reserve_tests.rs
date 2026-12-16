@@ -675,3 +675,40 @@ async fn upload_reuses_reservation() {
     assert!(body(&fake, "tenant/raw/b.bin").unwrap().is_empty());
     assert!(body(&fake, "tenant/raw/c.bin").is_some());
 }
+
+#[tokio::test]
+async fn forgets_late_part() {
+    // A part admitted before an abort claims only after the abort removed the upload's state.
+    // Whether the storage refuses it or its request is cancelled, no state stays behind.
+    let (_context, handler, resolved, _fake) = tenant().await;
+    let (upload, _) = opened(&handler, &resolved, "raw/a.bin").await;
+    assert!(matches!(
+        handler.abort_upload(upload.clone()).await,
+        BlobEvent::UploadAborted
+    ));
+    assert!(!handler.chains().contains_key(&upload.upload_id));
+
+    let late = handler.write_upload_part(
+        upload.clone(),
+        1,
+        Some(4),
+        test_user_id(),
+        stream_from_bytes(b"late"),
+    );
+    assert!(matches!(late.await, BlobEvent::Error(_)));
+    assert!(!handler.chains().contains_key(&upload.upload_id));
+
+    let pending = futures::stream::pending::<Result<Bytes, std::io::Error>>();
+    let mut cancelled = Box::pin(handler.write_upload_part(
+        upload.clone(),
+        1,
+        Some(4),
+        test_user_id(),
+        BackendStream::new(pending),
+    ));
+    // The first poll claims the part; the write then waits for a body that never comes.
+    assert!(futures::FutureExt::now_or_never(&mut cancelled).is_none());
+    assert!(handler.chains().contains_key(&upload.upload_id));
+    drop(cancelled);
+    assert!(!handler.chains().contains_key(&upload.upload_id));
+}

@@ -468,7 +468,10 @@ impl BlobHandler {
         };
         state.writes = state.writes.saturating_sub(1);
         let aborted = state.aborted;
-        if aborted && state.writes == 0 {
+        // A part admitted before an abort may claim after the abort removed the state and so
+        // recreate it; a state without claims or saved hashes is dropped once no write is left.
+        let unused = state.claims.is_empty() && state.chain.is_empty();
+        if state.writes == 0 && (aborted || unused) {
             uploads.remove(upload_id);
         }
         aborted
