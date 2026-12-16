@@ -347,6 +347,122 @@ async fn budget_drops_oldest() {
     }
 }
 
+/// CREATE_SESSION of `session(number)` for `client_id` with the fore channel `fore`.
+fn create_numbered(
+    client_id: u64,
+    sequence: u32,
+    number: usize,
+    fore: ChannelAttributes,
+) -> CreateRequest {
+    CreateRequest {
+        sequence,
+        session_id: session(number),
+        fore,
+        ..create(client_id, 0)
+    }
+}
+
+/// Starts the first request on slot 0 of `session(number)`.
+fn first_request(table: &mut SessionTable, number: usize, now: Instant) -> SlotDecision {
+    let caller = principal();
+    let request = SlotRequest {
+        session: session(number),
+        ..slot(1, 1)
+    };
+    table.begin(sender(&caller, 1), request, now)
+}
+
+// Sessions that run a request or keep the reply of their last one stay when the budget fills:
+// a never-used session goes first, then a new session gets fewer slots, and when not one slot
+// fits CREATE_SESSION answers DELAY and confirms nothing.
+#[tokio::test]
+async fn budget_keeps_replies() {
+    let now = Instant::now();
+    let mut table = SessionTable::new(1);
+    let caller = principal();
+    let exchange = table
+        .exchange(sender(&caller, 1), owner(0), [1; 8], now)
+        .expect("exchange");
+    let client_id = exchange.client_id;
+    let charge = 64 * 1024;
+    let fore = ChannelAttributes {
+        max_requests: 1,
+        max_cached: (charge - size_of::<Session>() - size_of::<Slot>()) as u32,
+        ..proposal()
+    };
+    let count = CACHE_BUDGET / charge;
+    let mut sequence = exchange.sequence;
+    // Session 0 keeps running, session 1 stays unused and every other one keeps a reply.
+    for number in 0..count - 1 {
+        let request = create_numbered(client_id, sequence, number, fore);
+        table
+            .create_session(sender(&caller, 1), request, now)
+            .expect("create");
+        sequence += 1;
+        if number == 1 {
+            continue;
+        }
+        let started = first_request(&mut table, number, now);
+        assert!(matches!(started, SlotDecision::Execute { .. }));
+        let reply = match number {
+            0 => continue,
+            2 => SlotReply::Cached {
+                digest: [1; 32],
+                bytes: Bytes::from_static(b"cached"),
+                grant: Box::new(grant()),
+            },
+            _ => SlotReply::Uncached { digest: [1; 32] },
+        };
+        table.finish(&session(number), 0, reply);
+    }
+    let wide = ChannelAttributes {
+        max_requests: 4,
+        ..fore
+    };
+    let request = create_numbered(client_id, sequence, count - 1, wide);
+    let (created, _) = table
+        .create_session(sender(&caller, 1), request, now)
+        .expect("fewer slots");
+    sequence += 1;
+    assert_eq!(created.fore.max_requests, 2);
+    let unused = table.bind(sender(&caller, 1), &session(1));
+    assert_eq!(unused, Err(NfsStat4::BadSession), "unused, so dropped");
+    for number in (0..count).filter(|number| *number != 1) {
+        let kept = table.bind(sender(&caller, 1), &session(number));
+        assert_eq!(kept, Ok(()), "session {number}");
+    }
+    let started = first_request(&mut table, count - 1, now);
+    assert!(matches!(started, SlotDecision::Execute { .. }));
+    let reply = SlotReply::Uncached { digest: [1; 32] };
+    table.finish(&session(count - 1), 0, reply);
+    let request = create_numbered(client_id, sequence, count, fore);
+    let refused = table.create_session(sender(&caller, 1), request, now);
+    assert_eq!(refused.unwrap_err(), NfsStat4::Delay);
+    let client = table.client(client_id).expect("the client stays");
+    assert_eq!(client.sequence, sequence, "nothing confirmed");
+    let running = SlotReply::Cached {
+        digest: [1; 32],
+        bytes: Bytes::from_static(b"running"),
+        grant: Box::new(grant()),
+    };
+    table.finish(&session(0), 0, running);
+    for (number, expected) in [(0, &b"running"[..]), (2, &b"cached"[..])] {
+        match first_request(&mut table, number, now) {
+            SlotDecision::Replay { bytes, .. } => assert_eq!(&bytes[..], expected),
+            other => panic!("session {number} replays, got {other:?}"),
+        }
+    }
+    let retried = first_request(&mut table, 3, now);
+    assert!(matches!(retried, SlotDecision::Uncached { .. }));
+    let destroyed = table.destroy_session(sender(&caller, 1), &session(3));
+    assert_eq!(destroyed, Ok(()));
+    let request = create_numbered(client_id, sequence, count, fore);
+    let (created, _) = table
+        .create_session(sender(&caller, 1), request, now)
+        .expect("room after a destroy");
+    assert_eq!(created.fore.max_requests, 1);
+}
+
 // A host holds CLIENT_LIMIT client records. One more drops its oldest unconfirmed record, and
 // once every record is confirmed a new owner waits with DELAY while a known one is served.
 #[tokio::test]
