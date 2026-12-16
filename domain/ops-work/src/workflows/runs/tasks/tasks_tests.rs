@@ -576,7 +576,11 @@ fn keeps_restricted_work() {
     let mut next = RunTaskOperation::new(run, ingress(), Box::new(later));
     let turn = next.submit();
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))), "{turn:?}");
-    assert!(matches!(next.step, TaskStep::CheckWrite(..)), "{:?}", next.step);
+    assert!(
+        matches!(next.step, TaskStep::CheckWrite(..)),
+        "{:?}",
+        next.step
+    );
 }
 
 // A denied output write ends a restricted run's attempt for good; a write check that decided

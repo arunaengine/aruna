@@ -580,7 +580,11 @@ mod tests {
 
         let mut hidden = configured();
         calls_child(hidden.next(absent("lake")));
-        assert!(matches!(hidden.step, SubmitStep::Resolve(_)), "{:?}", hidden.step);
+        assert!(
+            matches!(hidden.step, SubmitStep::Resolve(_)),
+            "{:?}",
+            hidden.step
+        );
 
         let mut held = configured();
         let guard = IoCall::child(BucketGuardOperation::new("lake".to_string()));

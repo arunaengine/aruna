@@ -663,7 +663,11 @@ async fn refuses_table_outputs() {
     use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
 
     let runs = runs().await;
-    let (context, alice, bob) = (&runs.fixture.context, &runs.fixture.alice, &runs.fixture.bob);
+    let (context, alice, bob) = (
+        &runs.fixture.context,
+        &runs.fixture.alice,
+        &runs.fixture.bob,
+    );
     let group_b = runs.fixture.group_b;
     aruna_runner::testing::seed_bucket(context, "lake", group_b, bob.user_id, Vec::new()).await;
     for bucket in ["results", "lake"] {

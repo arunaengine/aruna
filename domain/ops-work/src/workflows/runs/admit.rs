@@ -444,9 +444,9 @@ impl Operation for StartRunOperation {
             AdmitStep::Table(view) => match result.child::<(), BucketGuardError>()? {
                 // Offered directories keep the write rules of their own paths.
                 Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.encryption(*view),
-                Err(BucketGuardError::TableBucket(bucket)) => {
-                    Err(CatalogError::Conflict(SubmitJobError::TableBucket(bucket).to_string()))
-                }
+                Err(BucketGuardError::TableBucket(bucket)) => Err(CatalogError::Conflict(
+                    SubmitJobError::TableBucket(bucket).to_string(),
+                )),
                 Err(error) => Err(CatalogError::Storage(error.to_string())),
             },
             AdmitStep::Encryption(view) => {
