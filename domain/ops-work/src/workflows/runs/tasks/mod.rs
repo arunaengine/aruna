@@ -28,6 +28,7 @@ use crate::jobs::lifecycle::submit_external::{
     ExternalSubmission, IngressNode, SubmitExternalOperation,
 };
 use crate::jobs::local_run::{LocalExecutionConfig, LocalExecutionError, LocalRunOperation};
+use crate::jobs::output_access::OutputWriter;
 use crate::jobs::route::JobRouteError;
 use crate::jobs::store::mutation_error::JobMutationError;
 use crate::jobs::store::row_calls;
@@ -39,7 +40,9 @@ use aruna_core::keyspaces::{BUCKET_ENCRYPTION_KEYSPACE, RUN_LOG_KEYSPACE, WORKFL
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::family::{JobProjection, LogicalJobSpec, LogicalJobState};
 use aruna_core::structs::execution::job::identity::{JobId, JobState, RETENTION_MS};
-use aruna_core::structs::execution::job::input::{ExecutionSpec, InputSource, run_area_bucket};
+use aruna_core::structs::execution::job::input::{
+    ExecutionSpec, InputSource, OutputDestination, run_area_bucket,
+};
 use aruna_core::structs::execution::job::local::{
     JobRecord, JobResultPayload, OutputObject, WorkspaceMode,
 };
@@ -96,6 +99,7 @@ enum TaskStep {
     Copy(Box<Copying>, RunFile),
     Queued,
     CheckAccess(Box<ExecutionSpec>, Vec<(String, String)>),
+    CheckWrite(Box<ExecutionSpec>, Vec<(String, String)>),
     CheckEncryption(Box<ExecutionSpec>),
     Submit,
     Adopted(JobId),
@@ -168,6 +172,13 @@ impl Operation for RunTaskOperation {
                 Ok(_) => self.check_access(spec, pending),
                 Err(CatalogError::Forbidden | CatalogError::NotFound) => {
                     self.refuse("the run's creator may not read a task input".into(), false)
+                }
+                Err(error) => Err(error),
+            },
+            TaskStep::CheckWrite(spec, pending) => match bucket_answer(result) {
+                Ok(_) => self.check_write(spec, pending),
+                Err(CatalogError::Forbidden | CatalogError::NotFound) => {
+                    self.refuse("the run's creator may not write a task output".into(), false)
                 }
                 Err(error) => Err(error),
             },
@@ -473,14 +484,33 @@ impl RunTaskOperation {
                     checks.push((bucket.clone(), key.clone()));
                 }
             }
-            if !checks.is_empty() {
-                return self.check_access(Box::new(spec), checks);
-            }
+            return self.check_access(Box::new(spec), checks);
         }
         self.check_encryption(Box::new(spec))
     }
 
     fn check_access(
+        &mut self,
+        spec: Box<ExecutionSpec>,
+        mut pending: Vec<(String, String)>,
+    ) -> TaskNext {
+        let Some((bucket, key)) = pending.pop() else {
+            let writes = output_paths(&spec);
+            return self.check_write(spec, writes);
+        };
+        let access = ObjectAccessOperation::new(
+            &creator_auth(&self.run),
+            self.run.node_id,
+            (&bucket, &key),
+            Permission::READ,
+        );
+        self.step = TaskStep::CheckAccess(spec, pending);
+        Ok(Next::Call(IoCall::child(access)))
+    }
+
+    /// The child writes below the run's output prefix, which the creator's restrictions may not
+    /// reach, so each S3 output of a restricted run is checked as the creator first.
+    fn check_write(
         &mut self,
         spec: Box<ExecutionSpec>,
         mut pending: Vec<(String, String)>,
@@ -492,9 +522,9 @@ impl RunTaskOperation {
             &creator_auth(&self.run),
             self.run.node_id,
             (&bucket, &key),
-            Permission::READ,
+            Permission::WRITE,
         );
-        self.step = TaskStep::CheckAccess(spec, pending);
+        self.step = TaskStep::CheckWrite(spec, pending);
         Ok(Next::Call(IoCall::child(access)))
     }
 
@@ -552,7 +582,8 @@ impl RunTaskOperation {
                 },
                 None,
             )
-            .with_disabled(self.disabled.clone());
+            .with_disabled(self.disabled.clone())
+            .with_writer(Some(OutputWriter::submitter(creator_auth(&self.run))));
             self.step = TaskStep::Submit;
             return Ok(Next::Call(IoCall::child(local)));
         }
@@ -1160,6 +1191,19 @@ fn retryable_refusal(error: &SubmitJobError) -> bool {
         | SubmitJobError::UnexpectedEvent(_)
         | SubmitJobError::RangeMoving(_) => true,
     }
+}
+
+/// The S3 objects an attempt writes, as `(bucket, key)`; a folder output is the subtree below it.
+fn output_paths(spec: &ExecutionSpec) -> Vec<(String, String)> {
+    (spec.file_outputs.iter())
+        .filter_map(|output| match &output.destination {
+            OutputDestination::S3 { bucket, key } => match output.path_prefix {
+                Some(_) => Some((bucket.clone(), format!("{key}/**"))),
+                None => Some((bucket.clone(), key.clone())),
+            },
+            OutputDestination::RunArea { .. } => None,
+        })
+        .collect()
 }
 
 /// Normalizes one manifest path for both storage lookup and coordinator local output joining.

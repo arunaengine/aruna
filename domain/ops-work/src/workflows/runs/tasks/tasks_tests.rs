@@ -15,7 +15,7 @@ use aruna_workflow_contract::{ArunaStepSettings, HostToCoordinator};
 use ulid::Ulid;
 
 use super::super::data::address_on;
-use super::super::tests::{child, ingress, sample_run, start_task};
+use super::super::tests::{child, ingress, runs, sample_run, start_task};
 use super::*;
 use crate::tests::records::{Family, captured_input, node};
 
@@ -435,6 +435,91 @@ fn names_output_refusals() {
         };
         assert_eq!(finished.error, Some(unchecked().to_string()));
         assert!(finished.retryable, "an unchecked write is retried");
+    }
+}
+
+// A restricted run checks each output its child writes as the creator, restrictions included,
+// before it submits the child: a grant of exactly the output prefix ends the attempt for good, a
+// grant of its descendants submits the child, and the local path hands the child the same writer.
+#[tokio::test]
+async fn checks_restricted_outputs() {
+    use aruna_core::structs::identity::auth::{PathRestriction, Permission};
+    use aruna_core::structs::storage::blob::object_permission_path;
+    use aruna_runner::driver::drive;
+
+    let runs = runs().await;
+    let fixture = &runs.fixture;
+    let (realm_id, group) = (fixture.alice.realm_id, fixture.group_a);
+    let prefix = object_permission_path(realm_id, group, fixture.node, "results", "hello");
+    let exact = vec![crate::workflows::workflow_path(realm_id, group), prefix.clone()];
+    let mut below = exact.clone();
+    below.push(format!("{prefix}/**"));
+    for (patterns, granted) in [(exact, false), (below, true)] {
+        let mut auth = fixture.alice.clone();
+        let restrictions = (patterns.into_iter())
+            .map(|pattern| PathRestriction {
+                pattern,
+                permission: Permission::WRITE,
+            })
+            .collect();
+        auth.path_restrictions = Some(restrictions);
+        let request = runs.request(None, serde_json::json!({"message": "Hola"}));
+        let admitted = runs.start(&auth, request).await.expect("the prefix is granted");
+        for local_only in [false, true] {
+            let mut run = admitted.record.clone();
+            run.local_only = local_only;
+            let mut start = start_task();
+            start.direct_inputs.clear();
+            start.staged_files.clear();
+            let key = task_key_of(&start.task_key_seed);
+            let spec = task_spec(&run, &start, &key).expect("child spec");
+            let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
+            let mut turn = task.submit();
+            for (bucket, path) in output_paths(&spec).into_iter().rev() {
+                assert!(path.ends_with("/**"), "{path}");
+                let (auth, node) = (creator_auth(&run), run.node_id);
+                let access = || {
+                    ObjectAccessOperation::new(&auth, node, (&bucket, &path), Permission::WRITE)
+                };
+                assert_eq!(turn, Ok(Next::Call(IoCall::child(access()))));
+                let answer = drive(access(), &fixture.context).await;
+                match granted {
+                    true => assert!(answer.is_ok(), "{path}: {answer:?}"),
+                    false => assert_eq!(answer, Err(CatalogError::Forbidden), "{path}"),
+                }
+                turn = task.next(child(answer));
+                if !granted {
+                    break;
+                }
+            }
+            if !granted {
+                let TaskStep::Finished(finished) = &task.step else {
+                    panic!("a refused output ends the attempt, local {local_only}");
+                };
+                let refusal = "the run's creator may not write a task output";
+                assert_eq!(finished.error.as_deref(), Some(refusal));
+                assert!(!finished.retryable);
+                continue;
+            }
+            assert_eq!(task.step, TaskStep::Submit);
+            if !local_only {
+                assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))), "{turn:?}");
+                continue;
+            }
+            let occurrence = task_number(&start);
+            let config = LocalExecutionConfig {
+                spec,
+                owner: run.created_by,
+                node_id: run.node_id,
+                idempotency_key: Some(child_key(run.run_id, &key, occurrence, start.attempt)),
+                workspace_mode: WorkspaceMode::None,
+                retention_ms: RETENTION_MS,
+            };
+            let writer = OutputWriter::submitter(creator_auth(&run));
+            let local = (LocalRunOperation::new(config, None).with_disabled(BTreeSet::new()))
+                .with_writer(Some(writer));
+            assert_eq!(turn, Ok(Next::Call(IoCall::child(local))));
+        }
     }
 }
 
