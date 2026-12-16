@@ -1863,7 +1863,10 @@ mod tests {
         let error = migrate_output(path.to_str().unwrap()).unwrap_err();
 
         assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
-        assert!(!path.join("document-sync").exists(), "a refused run creates no store");
+        assert!(
+            !path.join("document-sync").exists(),
+            "a refused run creates no store"
+        );
         assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
     }
 

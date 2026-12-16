@@ -94,7 +94,10 @@ impl std::fmt::Display for LayoutRefused {
         let path = &self.database_path;
         let word = shell_word(path);
         let migrate = match &self.sync_path {
-            Some(sync) => format!("aruna-doctor migrate {word} --sync-path {}", shell_word(sync)),
+            Some(sync) => format!(
+                "aruna-doctor migrate {word} --sync-path {}",
+                shell_word(sync)
+            ),
             None => format!("aruna-doctor migrate {word}"),
         };
         match &self.error {

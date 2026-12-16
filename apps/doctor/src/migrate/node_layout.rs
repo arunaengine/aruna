@@ -59,7 +59,9 @@ pub(crate) fn refuse_newer(stored: Option<u32>) -> Result<(), ExplorerError> {
 pub(crate) fn refuse_unidentified(db: &OptimisticTxDatabase) -> Result<(), ExplorerError> {
     let mut check = CheckLayoutOperation::read_only(LAYOUT_NUMBER).with_rows(holds_rows(db)?);
     let Ok(Next::Call(IoCall::Read(reads))) = check.first() else {
-        return Err(ExplorerError::Decode("the layout check read no rows".to_string()));
+        return Err(ExplorerError::Decode(
+            "the layout check read no rows".to_string(),
+        ));
     };
     let mut values = Vec::with_capacity(reads.len());
     for (keyspace, key) in &reads {

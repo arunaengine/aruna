@@ -789,9 +789,18 @@ fn stalled_reading_withdrawn() {
     entry.recv().unwrap();
     join(volumes.start_reads(probe.clone()));
     let body = metrics.render();
-    assert!(!body.contains("aruna_volume_size_bytes{volume=\"database\"}"), "{body}");
-    assert!(!body.contains("aruna_volume_available_bytes{volume=\"database\"}"), "{body}");
-    assert!(body.contains("\naruna_volume_size_bytes{volume=\"content\"} 1000\n"), "{body}");
+    assert!(
+        !body.contains("aruna_volume_size_bytes{volume=\"database\"}"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("aruna_volume_available_bytes{volume=\"database\"}"),
+        "{body}"
+    );
+    assert!(
+        body.contains("\naruna_volume_size_bytes{volume=\"content\"} 1000\n"),
+        "{body}"
+    );
 
     stall.store(false, Ordering::SeqCst);
     release.send(()).unwrap();
@@ -809,7 +818,10 @@ fn stalled_reading_withdrawn() {
     assert!(failed.join().is_err(), "the database probe panicked");
     content.join().unwrap();
     let body = metrics.render();
-    assert!(!body.contains("aruna_volume_size_bytes{volume=\"database\"}"), "{body}");
+    assert!(
+        !body.contains("aruna_volume_size_bytes{volume=\"database\"}"),
+        "{body}"
+    );
     let started = volumes.start_reads(probe);
     assert_eq!(started.len(), 2, "the panic cleared the reading flag");
     join(started);
