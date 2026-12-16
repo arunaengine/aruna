@@ -14,6 +14,8 @@ SCRIPT="$REPO/scripts/upgrade_check.sh"
 STATE="$WORK_DIR/state"
 TRACE="$WORK_DIR/trace.log"
 CALLS="$WORK_DIR/calls.log"
+# Requests of every run that a proxy of the host could take.
+PROXIED="$WORK_DIR/proxied.log"
 RUNS="$WORK_DIR/runs.log"
 OLD=registry.test/aruna:old
 NEW=aruna:new
@@ -290,10 +292,11 @@ import hashlib, json, os, sys, urllib.parse
 state = os.environ["STATE"]
 args = sys.argv[1:]
 method, headers, body, dump, out, url, user = "GET", {}, b"", None, None, None, None
-fail, write_out, max_time = False, None, None
+fail, write_out, max_time, noproxy = False, None, None, None
 while args:
     arg = args.pop(0)
-    if arg in ("-X", "-H", "-d", "--data-binary", "-D", "-o", "-m", "--aws-sigv4", "--user", "-w"):
+    if arg in ("-X", "-H", "-d", "--data-binary", "-D", "-o", "-m", "--aws-sigv4", "--user", "-w",
+               "--noproxy"):
         value = args.pop(0)
         if arg == "-X": method = value
         elif arg == "-m": max_time = value
@@ -306,6 +309,7 @@ while args:
         elif arg == "-D": dump = value
         elif arg == "-o": out = value
         elif arg == "--user": user = value
+        elif arg == "--noproxy": noproxy = value
     elif arg == "-I": method = "HEAD"
     elif arg == "--version":
         print("curl 0.0.0 (stub)")
@@ -317,6 +321,9 @@ query = dict(urllib.parse.unquote(p).partition("=")[::2] for p in parsed.query.s
 role = open(os.path.join(state, "serving")).read().strip() if os.path.exists(os.path.join(state, "serving")) else None
 with open(os.environ["CALLS"], "a") as log:
     log.write(f"{method} {url} {role}\n")
+if noproxy != "*":
+    with open(os.environ["PROXIED"], "a") as log:
+        log.write(f"{method} {url}\n")
 if role is None:
     sys.exit(7)
 # A node answers only at the address its last start gave it on the run network.
@@ -503,7 +510,7 @@ run_check() {
   done
   shift
   OUT="$(env PATH="$FAKE_BIN:$PATH" STATE="$STATE" TRACE="$TRACE" CALLS="$CALLS" RUNS="$RUNS" \
-    STUB_NEW_IMAGE="$NEW" ${extra[@]+"${extra[@]}"} bash "$SCRIPT" "$@" 2>&1)"
+    PROXIED="$PROXIED" STUB_NEW_IMAGE="$NEW" ${extra[@]+"${extra[@]}"} bash "$SCRIPT" "$@" 2>&1)"
   RC=$?
 }
 
@@ -520,6 +527,7 @@ evidence() {
 }
 
 write_stubs
+: >"$PROXIED"
 SNAPSHOTS="doctor $NEW snapshot /data /digest/node
 doctor $NEW snapshot /data/document-sync /digest/document-sync"
 DOCTOR_USER="user=$(id -u):$(id -g) "
@@ -866,6 +874,8 @@ check_eq "containers that cannot be listed fail the check" 1 "$RC"
 check_lacks "unlisted containers print no pass line" "$OUT" "PASS upgrade check"
 check_eq "unlisted containers keep the run directory" "1" \
   "$(find "$REPO/target/upgrade-check" -mindepth 1 -maxdepth 1 -name 'run-*' | wc -l)"
+
+check_eq "no request of any run can go through a proxy of the host" "" "$(cat "$PROXIED")"
 
 if ((FAILED > 0)); then
   printf '%d test(s) failed\n' "$FAILED" >&2

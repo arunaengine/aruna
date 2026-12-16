@@ -277,7 +277,8 @@ wait_ready() {
     left=$((deadline - SECONDS))
     ((left > 0)) || die "$name was not ready after ${READY_TIMEOUT_SECS}s"
     code=0
-    curl -fsS -m "$((left < 6 ? left : 6))" "$OPS/readyz" >/dev/null 2>&1 || code=$?
+    curl --noproxy '*' -fsS -m "$((left < 6 ? left : 6))" "$OPS/readyz" >/dev/null 2>&1 \
+      || code=$?
     left=$((deadline - SECONDS))
     ((left > 0)) || die "$name was not ready after ${READY_TIMEOUT_SECS}s"
     ((code != 0)) || return 0
@@ -440,7 +441,7 @@ wait_metadata() {
 # or "answers 200 with projection state pending".
 metadata_answer() {
   local answer code state=""
-  answer="$(curl -sS -m "$2" -H "Authorization: Bearer $TOKEN" \
+  answer="$(curl --noproxy '*' -sS -m "$2" -H "Authorization: Bearer $TOKEN" \
     -w '\n%{http_code}' "$API/metadata/$DOCUMENT_ID$1" 2>/dev/null)" || answer=""
   code="${answer##*$'\n'}"
   if [[ -z "$code" || "$code" == 000 ]]; then
@@ -453,13 +454,14 @@ metadata_answer() {
   printf 'answers %s%s\n' "$code" "${state:+ with projection state $state}"
 }
 
+# Requests bypass any proxy of the host, which cannot reach the internal network of the run.
 api() {
-  curl -fsS -m "$REQUEST_TIMEOUT_SECS" -H "Authorization: Bearer $TOKEN" \
+  curl --noproxy '*' -fsS -m "$REQUEST_TIMEOUT_SECS" -H "Authorization: Bearer $TOKEN" \
     -H 'Content-Type: application/json' "$@"
 }
 
 s3() {
-  curl -fsS -m "$REQUEST_TIMEOUT_SECS" --aws-sigv4 "aws:amz:us-east-1:s3" \
+  curl --noproxy '*' -fsS -m "$REQUEST_TIMEOUT_SECS" --aws-sigv4 "aws:amz:us-east-1:s3" \
     --user "$ACCESS_KEY:$SECRET_KEY" "$@"
 }
 
@@ -646,7 +648,7 @@ api_facts() {
 }
 
 session_facts() {
-  curl -fsS -m "$REQUEST_TIMEOUT_SECS" -H "Authorization: Bearer $SESSION_TOKEN" \
+  curl --noproxy '*' -fsS -m "$REQUEST_TIMEOUT_SECS" -H "Authorization: Bearer $SESSION_TOKEN" \
     "$API/access/users/me" | facts me session-user
 }
 
