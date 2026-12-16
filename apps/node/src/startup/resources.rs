@@ -196,6 +196,13 @@ pub(crate) async fn acquire(
     }
     aruna_runner::driver::set_hang_limits(settings.hang_limits);
     let storage_handle = open_storage(&settings)?;
+    // Before an operation reads a row or a task starts, so no row of another layout loads.
+    super::layout::check_layout(
+        &storage_handle,
+        &settings.storage_path,
+        &settings.sync_storage_path,
+    )
+    .await?;
     // The node runtime always exists here; a missing one is a concrete startup
     // error, never a scheduler-less handle that only looks started.
     let task_handle = TaskHandle::try_new().map_err(std::io::Error::other)?;
@@ -297,12 +304,15 @@ impl Acquired {
         task_handle: TaskHandle,
     ) -> Self {
         let jobs_runtime = JobsRuntime::new_paused();
+        // A new start time on every start lets an alert count restarts.
+        let metrics = Arc::new(NodeMetrics::new());
+        metrics.set_start_time(aruna_clock::unix_timestamp_secs());
         Self {
             storage_handle,
             task_handle,
             jobs_runtime,
             shutdown: Shutdown::new(),
-            metrics: Arc::new(NodeMetrics::new()),
+            metrics,
             readiness: Readiness::new(),
             recovery: RecoveryStatus::new(),
             net_handle: None,
@@ -578,6 +588,13 @@ async fn fill(
         acquired.recovery.clone(),
     );
     acquired.monitoring = Some(ops_state.clone());
+    ops_state.watch_volumes(
+        config.storage_path.clone().into(),
+        config.blob_root.clone().into(),
+    );
+    if let Some(net_handle) = driver_ctx.net_handle.as_ref() {
+        net_handle.peer_metrics().register(&acquired.metrics);
+    }
     let ops_listener = TcpListener::bind(config.ops_socket_addr).await?;
     let bound = ops_listener.local_addr()?;
     let ops_handle = tokio::spawn(async move {

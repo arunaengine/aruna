@@ -674,6 +674,9 @@ restored `.env`.
 
 ### Upgrading to a new pinned release
 
+Before you upgrade a node whose data you cannot lose, restore its latest backup into a new folder
+on another host and run `migrate` of the new release on that copy, so a failure shows first there.
+
 1. Check the release notes for any new or changed environment variables.
 2. Take a live backup:
 
@@ -690,9 +693,97 @@ restored `.env`.
    docker compose run --rm --no-deps aruna /run/aruna-doctor migrate /data
    ```
 
+   If `DOCUMENT_SYNC_STORAGE_PATH` names any folder other than `/data/document-sync`, add
+   `--sync-path` with that folder; the node's refusal message names it too. Mount the volume of the
+   sync store first: `migrate` refuses a folder that holds no sync store (an empty folder or
+   another database, such as `/data/craqle/store`), a link to a missing folder, and a missing store
+   of a node whose document sync ran: it finished its first start, or it fetched or applied realm
+   documents through the sync while it joined. It adds no keyspace and no row to a refused folder.
+   The output names the sync store it migrated in `sync_path`; `null` means that no sync store
+   was inspected, because none was named and none exists at `/data/document-sync`. A node whose
+   sync store lives elsewhere therefore always needs `--sync-path`. As its last step, `migrate`
+   writes the storage layout number of the new release into the database. The output shows the
+   number before and after the run (`layout_before`, `layout_after`). A run that fails or lists
+   `unknown_rows` or `secrets_skipped` writes no number; see "A migrate that does not finish"
+   below.
+
 5. Start the node (`docker compose up -d`), check `http://127.0.0.1:3002/readyz`, and run
    `docker exec aruna /run/aruna-doctor info`. Keep the pre-upgrade backup until you are satisfied
    with the new version.
+
+#### Storage layout number
+
+The node checks the storage layout number right after it opens its database, before it loads its
+configuration and before any background work starts. If the number is missing or older than the
+release expects, the node does not start until `migrate` has run. It exits with code 81 and a
+message like this one, which a node prints on its first start after an upgrade from a release
+without layout numbers:
+
+```text
+The database at /data has no storage layout number: a release from before layout numbers wrote it.
+This release expects layout 1. Run `aruna-doctor migrate /data` with this release, then start the
+node again. If migrate fails or lists unknown rows, keep this release stopped, restore the backup
+taken before the upgrade, start the previous release on it and report the listed rows.
+```
+
+For older data with a number the message names both numbers, for example "holds storage layout 1,
+and this release expects layout 2". A database with a higher number than the release expects is
+refused with the same exit code; start the newer release that wrote it. Exit code 81 means one of
+these two refusals, so a supervisor can tell "run `migrate`" apart from a crash (exit code 1). A
+new, empty database gets its number on the first start. A database that holds rows but neither a
+node identity nor a number is no node database: the node refuses it with exit code 1 and does not
+create a new identity there. `migrate` refuses it too, before it changes a row, and writes no
+number. A backup file loaded with `aruna-doctor import` instead of `restore` looks like that.
+
+`aruna-doctor info` shows the number the release expects. While the node is stopped it also shows
+the number the database holds, and then it ends with an error because no node answers. That error
+is expected. `recover-admin`, `view-token` and `create-token --bootstrap-secret` refuse a database
+of another layout in the same way as the node. They work only on a node that has started once:
+they refuse a folder without a node database, such as an empty one, and write nothing there. Check
+`DATABASE_DIR` when they report that no node database was found. `topic purge`,
+`metadata repair-cursor` and `reclaim seed` refuse a database that a newer release wrote.
+
+#### A migrate that does not finish
+
+`migrate` stops on a record it cannot read. It also fails after its report when records match no
+known shape (`unknown_rows`) or secrets it cannot open (`secrets_skipped`). In these cases it
+writes no layout number, so the new release keeps refusing to start, and running `migrate` again
+ends the same way. Then:
+
+1. Keep the new release stopped.
+2. Restore the pre-upgrade backup into a new folder (see "Restoring from backup") and start the
+   previous release on it.
+3. Report the `migrate` output with the listed rows, so a later release can migrate them.
+
+#### Rolling back
+
+Never start an older binary on migrated data. An older binary refuses a database with a higher
+layout number, and a binary from before layout numbers does not check at all: it writes records in
+its old shape while the database keeps the new number. If that happened, run `migrate` of the new
+release again before the new release starts. To roll back, restore the pre-upgrade backup into a
+new folder (see "Restoring from backup") and start the older release on it. That backup holds the
+old layout, so the new release refuses it until `migrate` has run on it.
+
+#### Upgrade check in CI
+
+The `upgrade-check` job runs this upgrade from the last release on every pull request and every
+push to `main`. `scripts/upgrade_check.sh` starts the image of the floating `v3` tag on a fresh
+data directory and writes a group, an S3 credential, a user session, a metadata document and a
+bucket with several objects. After the node stops, the new build must refuse the old data with exit
+code 81 and change nothing; this step is skipped when both releases expect the same layout number.
+The check then runs `aruna-doctor migrate /data` of the new build, checks `layout_before`,
+`layout_after` and the number `aruna-doctor info` reads, and runs `migrate` a second time, which
+must change nothing. Last, it starts the new build and checks that everything reads back unchanged,
+including the full projected RO-Crate of the metadata document and its projected event. It covers
+only the records this workload writes. The nodes run on an internal Docker network that the check
+creates and removes. It has no route out of the host and publishes no port, so a node reaches no
+relay or discovery service and no other host reaches it. The check calls each node at its address
+on that network. The doctor runs without a network, except the last `aruna-doctor info`, which
+joins the network of the new node. A failed run keeps its evidence (facts, `migrate` reports and
+node logs, never a secret or the data) in `target/upgrade-check`, and CI uploads it as the
+`upgrade-check-evidence` artifact. If a container or the network of the run cannot be removed, the
+check fails and keeps its run directory and its evidence there. The job is not a required check
+yet. It is meant to become one once it has passed on a real run.
 
 ## Storage backends, external S3, and encryption
 
@@ -946,8 +1037,93 @@ Port `3002` (loopback only, unauthenticated) exposes three HTTP endpoints:
 - `GET /readyz` (`/ready`), returning `200` once storage, network, and listeners are ready
 - `GET /metrics` for Prometheus scraping
 
+The SMB and NFS servers and the peer transport add these metric families. Every label value comes
+from a fixed set, never from a user, share, path, host or peer id. The status `retry_later` marks an
+answer that asks the client to try again, such as a principal over its work limit, so
+`server_error` holds real faults only.
+
+| Family | Type | Labels | Counts |
+| --- | --- | --- | --- |
+| `aruna_smb_requests_total` | counter | `command`, `status` | SMB requests that reached dispatch; `status` is `success`, `client_error`, `access_denied`, `server_error`, `retry_later` or `cancelled` |
+| `aruna_smb_request_duration_seconds` | histogram | `command` | Time from an SMB request to its answer |
+| `aruna_smb_sessions_total` | counter | `outcome` | Session setups: `opened`, or refused as `bad_credentials`, `invalid_request`, `unsupported`, `unknown_session`, `retry_later`, `server_error` or `closed` (mostly the handshake rate limit) |
+| `aruna_smb_connections` | gauge | none | Open SMB connections over TCP and the tunnel |
+| `aruna_nfs_operations_total` | counter | `operation`, `status` | NFS operations by their RFC 8881 name; `status` as for SMB but without `cancelled` |
+| `aruna_nfs_compound_duration_seconds` | histogram | none | Time to run one COMPOUND |
+| `aruna_nfs_sessions_total` | counter | `outcome` | CREATE_SESSION results: `created` or `refused` |
+| `aruna_nfs_connections` | gauge | none | Open NFS connections, counted from before TLS admission |
+| `aruna_peer_inbound_streams_total` | counter | `protocol`, `outcome` | Inbound peer streams: `admitted`, `refused_budget`, `refused_device`, `refused_untrusted` or `dropped`; a refused connection counts as one stream, and a stream of the node to itself counts as admitted |
+| `aruna_peer_handshake_failures_total` | counter | `reason` | Inbound connections lost before their protocol was known: `limit`, `error`, `timeout` or `unknown_protocol` |
+| `aruna_peer_inbound_connected` | gauge | `kind` | Peers with an open inbound connection: `infrastructure` or `device` |
+
+The applet gateway (`aruna applet-gateway`) runs apart from the node and keeps its own metrics. Set
+`ARUNA_GATEWAY_METRICS` to a loopback address and port, such as `127.0.0.1:8091`, and the gateway
+serves `GET /metrics` there without authentication; any other address fails its start. The public
+applet listener never serves it. The gateway counts each applet request once, `/_edge/` routes
+excluded, and times it until its response headers are ready.
+
+| Family | Type | Labels | Counts |
+| --- | --- | --- | --- |
+| `aruna_gateway_requests_total` | counter | `status`, `outcome` | Applet requests; `status` is the class `1xx` to `5xx`, and `outcome` is `served`, `unknown_host` (no valid host, or no applet serves it), `refused` (a service worker script) or `unavailable` (no node answered) |
+| `aruna_gateway_request_duration_seconds` | histogram | `outcome` | Time from an applet request to its response headers |
+
 Example Prometheus scrape and alert rules are in [`scripts/observability/prometheus.yml`](../scripts/observability/prometheus.yml)
-and [`scripts/observability/alerts.yml`](../scripts/observability/alerts.yml). Set `LOG_FORMAT=json`
+and [`scripts/observability/alerts.yml`](../scripts/observability/alerts.yml). `ArunaNodeDown`
+expects the scrape job name `aruna` from `prometheus.yml`. Two alerts have severity `critical`
+because the node cannot serve: `ArunaNodeDown` and `ArunaStorageWorkerDown`. All other alerts are
+`warning`. The thresholds are conservative defaults. Tune them to your traffic and test a change
+with `promtool test rules scripts/observability/alerts.test.yml`. Panel names refer to the Grafana
+dashboard in
+[`aruna-observability.json`](../scripts/observability/grafana/dashboards/aruna-observability.json).
+
+| Alert | Meaning | Check first |
+| --- | --- | --- |
+| `ArunaNodeDown` | Prometheus has not scraped the node for 5 minutes. | Container state, node log, port `3002` |
+| `ArunaStartupStalled` | The node has not finished startup after 15 minutes. | Startup lines in the log, `GET /readyz` |
+| `ArunaNodeRestarting` | The node restarted more than 3 times in 30 minutes. | Node log before each start, exit reason of the container |
+| `ArunaNodeNotReady` | The node finished startup, but one `/readyz` check (label `check`) failed for 5 minutes. | `GET /readyz`, storage errors in the log |
+| `ArunaStorageWorkerDown` | The storage worker stopped: no reads, no writes, `/healthz` fails. | Storage error in the log, then restart the node |
+| `ArunaStorageErrors` | More than 1% of storage requests failed for 10 minutes, conflicts not counted, at more than 2 requests per second. | Free disk space, disk health, storage errors in the log |
+| `ArunaFreeSpaceLow` | The volume that holds the database or the blob content (label `volume`) had less than 10% free space for 15 minutes. | Free space or grow the volume |
+| `ArunaRecoveryStalled` | Remote recovery is not converged and made no progress for 10 minutes. | Peer reachability, `startup.recovery.degraded` events; do not restart only because peers are down |
+| `ArunaRecoveryStopped` | The recovery driver stopped on an error or panic and runs again only after a restart. | The `startup.recovery.degraded` event; restart once its cause is fixed |
+| `ArunaOutboxCapped` | A durable queue reached its depth scan ceiling, so its depth is a lower bound. | Peer reachability, `pipeline.drain.summary` events; panel "Document Sync Outbox Depth Capped". Never delete the outbox |
+| `ArunaOutboxOld` | A durable queue holds records older than 15 minutes. | Peer reachability, `pipeline.drain.summary` events; panel "Document Sync Outbox Oldest Age" |
+| `ArunaQueueProbeDown` | The queue depth probe fails, so the backlog alerts are blind. | Storage worker, ops listener; panel "Document Sync Outbox Probe" |
+| `ArunaQueueProbeStale` | The queue probe reports success but has not refreshed for 10 minutes. | Queue lag sampler in the log; restart the node if it stopped |
+| `ArunaDeadLettersGrowing` | The number of materialization jobs parked after repeated failures rose in the last 2 hours and in the 2 hours before, for an hour. One stuck job does not fire it. | Materialization errors in the log |
+| `ArunaServerErrors` | More than 5% of requests on one interface got a 5xx other than 503 for 10 minutes. | Panel "Responses by Interface and Code", request errors in the log |
+| `ArunaS3ReadsSlow` | The 95th percentile of S3 list, head and get requests stayed above 2.5 seconds for 15 minutes. | Panel "p95 Latency by Interface and Operation", storage errors, peer reachability |
+| `ArunaSmbServerErrors` | More than 5% of SMB requests ended in an internal error or a full disk for 10 minutes, at more than 0.1 requests per second. | Free space, storage errors, SMB lines in the log |
+| `ArunaNfsServerErrors` | More than 5% of NFS COMPOUND requests ended in a server fault, an I/O error or a full volume for 10 minutes, at more than 0.1 per second. | Free space, storage errors, NFS lines in the log |
+| `ArunaSmbLogonFailures` | More than 0.2 SMB session setups per second failed on bad credentials or were closed, mostly by the handshake rate limit, for 10 minutes. | SMB lines in the log; a client that guesses or retries a stale password |
+| `ArunaSmbRequestsSlow` | The 99th percentile of SMB read, write or create requests (label `command`) stayed above 5 seconds for 15 minutes. | Storage errors, free space, peer reachability |
+| `ArunaNfsRequestsSlow` | The 99th percentile of NFS COMPOUND requests stayed above 5 seconds for 15 minutes. | Storage errors, free space, peer reachability |
+| `ArunaNfsSessionsRefused` | More than 0.1 NFS CREATE_SESSION requests per second were refused for 15 minutes. | NFS lines in the log, mount options of the client |
+| `ArunaPeerUntrusted` | More than 0.2 inbound peer streams per second were refused for 15 minutes, because the peer is no admitted realm member or its kind may not use the protocol. | The peer in the node log; a node removed from the realm may still run |
+| `ArunaDeviceRefused` | More than 1 inbound stream per second from user devices over their realm limit was refused for 30 minutes. | The device in the node log and its client |
+| `ArunaPeerHandshakeLimit` | Inbound peer connections found all handshake slots taken in every 5-minute window for 10 minutes. | Node load; a peer that keeps dialing in the log |
+| `ArunaPeerHandshakeTimeouts` | More than 0.5 inbound peer handshakes per second timed out for 10 minutes. | Node load, network path to the peers, peer lines in the log |
+
+`ArunaNodeRestarting` counts only starts that Prometheus scraped, so a node that stops before its
+first scrape is caught by `ArunaNodeDown` instead. Every 10 seconds the node asks the file system
+that holds `DATABASE_DIR` and the one that holds `CONTENT_DIR` for their space, network mounts and
+links included. A path whose space cannot be read has no series, so `ArunaFreeSpaceLow` stays
+silent for it. `CRAQLE_STORAGE_PATH`, `DOCUMENT_SYNC_STORAGE_PATH` and `SPOOL_PATH` may lie on other
+volumes, and `CONTENT_DIR` is reported even when blobs live in another backend; watch those volumes
+with a host exporter.
+
+One fault can raise several alerts. Stuck storage fails the `storage` and `sync` readiness checks
+and the probe of every queue, and two data paths on one volume fire `ArunaFreeSpaceLow` twice.
+Group alerts by `instance` in Alertmanager.
+
+No shipped rule reads `refused_budget`, because a full stream queue in a burst is normal
+back-pressure, or `aruna_peer_inbound_connected`, because a single node has no peers. In a realm
+with several nodes, add a rule for `aruna_peer_inbound_connected{kind="infrastructure"}` at 0 while
+`aruna_node_started` is 1. Outbound peer connections, certificate expiry and quotas have
+no metric. Watch them through your container platform or a host exporter.
+
+Set `LOG_FORMAT=json`
 and `RUST_LOG` (`info` by default) for log shippers, and `OTEL_EXPORTER_OTLP_ENDPOINT` for
 OpenTelemetry traces. Run `/run/aruna-doctor info` (pass `--token` or `ARUNA_TOKEN` to inspect realm
 topology) on a live node, or `/run/aruna-doctor report --database-path /data` when stopped.

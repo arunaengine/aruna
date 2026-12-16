@@ -12,6 +12,7 @@ pub mod backend;
 mod compound;
 pub mod filehandle;
 mod files;
+mod metrics;
 mod opens;
 pub mod record;
 pub mod rpc;

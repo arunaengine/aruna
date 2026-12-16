@@ -10,7 +10,7 @@ use crate::cli::{
     Cli, Commands, ExploreCommands, IrohCommands, MetadataCommands, PortalCommands,
     ReclaimCommands, TopicCommands, TopicsCommands,
 };
-use crate::error::CliError;
+use crate::error::{CliError, error_text};
 use crate::explorer::commands::{
     explore_entries, explore_keyspaces, print_node_state, print_topic_placements,
     print_topic_status, print_topics_list, scan_locations,
@@ -27,6 +27,7 @@ use crate::report::print_report;
 use crate::storage::{import, snapshot};
 use crate::tokens::{create_bootstrap_token, create_oidc_token, recover_initial_admin, view_token};
 use clap::Parser;
+use std::process::ExitCode;
 
 mod backup;
 mod bundle;
@@ -46,7 +47,20 @@ mod tests;
 mod tokens;
 
 #[tokio::main]
-async fn main() -> Result<(), CliError> {
+async fn main() -> ExitCode {
+    match run_command().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // The last words of a command line tool, so standard error and not tracing: the
+            // operator reads the message and its causes instead of the Debug form.
+            eprintln!("{}", error_text(&error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Parses the command line and runs the chosen subcommand.
+async fn run_command() -> Result<(), CliError> {
     aruna_storage::limits::raise_open_files();
     let args = Cli::parse();
 

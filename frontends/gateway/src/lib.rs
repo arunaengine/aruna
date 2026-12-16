@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 mod hosts;
+mod metrics;
 mod notices;
 mod pages;
 mod policy;
@@ -22,13 +23,14 @@ use std::time::Instant;
 use axum::Router;
 use axum::extract::{Query, Request, State};
 use axum::http::StatusCode;
-use axum::http::header::{CACHE_CONTROL, HOST, HeaderMap, HeaderValue, ORIGIN};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderMap, HeaderValue, ORIGIN};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde::Deserialize;
 use tracing::{info, warn};
 
 use crate::hosts::{HostCache, normalize};
+use crate::metrics::{Metrics, Outcome};
 use crate::pages::{bare, page, unavailable};
 use crate::policy::Frame;
 use crate::session::Sealer;
@@ -42,22 +44,37 @@ pub enum GatewayError {
     Settings(String),
     #[error("the gateway listener failed")]
     Listen(#[source] std::io::Error),
+    #[error("the gateway metrics listener failed")]
+    Metrics(#[source] std::io::Error),
 }
 
-/// What every request shares: the settings, the node client, the decision cache and the
-/// cookie sealer.
+/// What every request shares: the settings, the node client, the decision cache, the
+/// cookie sealer and the request metrics.
 pub struct Gateway {
     settings: Settings,
     upstream: Upstream,
     hosts: HostCache,
     sealer: Sealer,
+    metrics: Metrics,
 }
 
-/// Serves until SIGTERM or Ctrl-C. The notice followers end with the runtime.
+/// Serves until SIGTERM or Ctrl-C. The notice followers and the metrics listener end with the
+/// runtime.
 pub async fn run(settings: Settings) -> Result<(), GatewayError> {
     let gateway = Gateway::new(settings)?;
     for node in 0..gateway.upstream.nodes() {
         tokio::spawn(notices::follow(gateway.clone(), node));
+    }
+    if let Some(address) = gateway.settings.metrics {
+        let listener = tokio::net::TcpListener::bind(address).await;
+        let listener = listener.map_err(GatewayError::Metrics)?;
+        info!(%address, "the gateway metrics listen");
+        let service = metrics_router(gateway.clone()).into_make_service();
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, service).await {
+                warn!(%error, "the gateway metrics listener stopped");
+            }
+        });
     }
     let listen = gateway.settings.listen;
     let listener = (tokio::net::TcpListener::bind(listen).await).map_err(GatewayError::Listen)?;
@@ -77,12 +94,21 @@ pub fn router(gateway: Arc<Gateway>) -> Router {
         .with_state(gateway)
 }
 
+/// The scrape router, served only on the loopback address of `ARUNA_GATEWAY_METRICS` and
+/// never merged into the public router.
+pub fn metrics_router(gateway: Arc<Gateway>) -> Router {
+    Router::new()
+        .route("/metrics", get(scrape))
+        .with_state(gateway)
+}
+
 impl Gateway {
     pub fn new(settings: Settings) -> Result<Arc<Self>, GatewayError> {
         let upstream = Upstream::new(settings.upstreams.clone(), settings.edge_key.clone())?;
         Ok(Arc::new(Self {
             hosts: HostCache::new(settings.host_cache),
             sealer: Sealer::new(&settings.edge_key),
+            metrics: Metrics::new(),
             upstream,
             settings,
         }))
@@ -119,25 +145,37 @@ fn request_host(request: &Request) -> Option<String> {
     }
 }
 
-/// Every applet request: find the host's decision, then serve `/_aruna/` or a pinned file.
+/// Every applet request, counted once by its outcome and the time to its response headers.
 async fn entry(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    let started = Instant::now();
+    let (outcome, response) = applet(&gateway, request).await;
+    gateway
+        .metrics
+        .record(outcome, response.status(), started.elapsed());
+    response
+}
+
+/// Finds the host's decision, then serves `/_aruna/` or a pinned file.
+async fn applet(gateway: &Gateway, request: Request) -> (Outcome, Response) {
     let none = Frame::Embed(&[]);
     let Some(host) = request_host(&request) else {
         let message = "The request names no valid host.";
-        return page(StatusCode::BAD_REQUEST, "Unknown address", message, none);
+        let response = page(StatusCode::BAD_REQUEST, "Unknown address", message, none);
+        return (Outcome::UnknownHost, response);
     };
     let answer = match gateway.decide(&host).await {
         Ok(Some(answer)) => answer,
         Ok(None) => {
             let message = "This address does not serve an applet.";
-            return page(StatusCode::NOT_FOUND, "No applet here", message, none);
+            let response = page(StatusCode::NOT_FOUND, "No applet here", message, none);
+            return (Outcome::UnknownHost, response);
         }
         Err(error) => {
             warn!(%error, %host, "no node answered for an applet host");
-            return unavailable(none);
+            return (Outcome::Unavailable, unavailable(none));
         }
     };
-    let visit = Visit::read(&gateway, host, answer, request.headers());
+    let visit = Visit::read(gateway, host, answer, request.headers());
     if service_worker(request.headers()) {
         let message = "Applet hosts do not allow service workers.";
         let mut response = page(
@@ -149,15 +187,16 @@ async fn entry(State(gateway): State<Arc<Gateway>>, request: Request) -> Respons
         response
             .headers_mut()
             .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        return response;
+        return (Outcome::Refused, response);
     }
-    match request.uri().path().strip_prefix("/_aruna/") {
+    let response = match request.uri().path().strip_prefix("/_aruna/") {
         Some(rest) => {
             let rest = rest.to_string();
-            runtime::route(&gateway, &visit, &rest, request).await
+            runtime::route(gateway, &visit, &rest, request).await
         }
-        None => serve::file(&gateway, &visit, request).await,
-    }
+        None => serve::file(gateway, &visit, request).await,
+    };
+    (Outcome::Served, response)
 }
 
 #[derive(Deserialize)]
@@ -171,6 +210,14 @@ async fn health() -> Response {
     policy::secure(headers, Frame::Embed(&[]));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+async fn scrape(State(gateway): State<Arc<Gateway>>) -> Response {
+    let Ok(body) = gateway.metrics.render() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let kind = "application/openmetrics-text; version=1.0.0; charset=utf-8";
+    ([(CONTENT_TYPE, kind)], body).into_response()
 }
 
 fn browser_request(headers: &HeaderMap) -> bool {

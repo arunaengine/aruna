@@ -1045,6 +1045,8 @@ async fn cached_read_shortened() {
 #[tokio::test]
 async fn uncached_retry_placed() {
     let mut harness = Harness::new().await;
+    let node = aruna_core::metrics::NodeMetrics::new();
+    harness.engine.metrics.register(&node);
     harness.sequence += 1;
     let body = Ops::new()
         .sequence(harness.session, harness.sequence, false)
@@ -1057,6 +1059,16 @@ async fn uncached_retry_placed() {
     assert_eq!(retried.count, 2);
     retried.sequence();
     assert_eq!(retried.next(NfsOp4::Putfh), NfsStat4::RetryUncached.code());
+    // A retry without a cached reply counts as retry later, not as a client error.
+    let body = node.render();
+    assert!(
+        body.contains("aruna_nfs_operations_total{operation=\"putfh\",status=\"retry_later\"} 1"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("operation=\"putfh\",status=\"client_error\""),
+        "{body}"
+    );
 }
 
 // A cached reply records each object use, so its replay is admitted for exactly those; a READ
@@ -1223,4 +1235,42 @@ async fn cached_read_progresses() {
         assert!(!result.opaque().is_empty(), "a read makes progress");
     }
     assert!(refused_read, "a READ with no room left is refused");
+}
+
+// Each operation counts once by name and status class, also the one that ends the compound.
+#[tokio::test]
+async fn operations_counted() {
+    let mut harness = Harness::new().await;
+    let node = aruna_core::metrics::NodeMetrics::new();
+    harness.engine.metrics.register(&node);
+    let illegal = harness
+        .ops()
+        .plain(NfsOp4::Putrootfh)
+        .op(NfsOp4::Illegal, |_| {});
+    let status = harness.run(illegal).await.status;
+    assert_eq!(status, NfsStat4::OperationIllegal.code());
+    let lone = Ops::new().plain(NfsOp4::Putrootfh);
+    let status = harness.run(lone).await.status;
+    assert_eq!(status, NfsStat4::NotInSession.code());
+
+    let body = node.render();
+    let mut counted: Vec<&str> = body
+        .lines()
+        .filter(|row| {
+            row.starts_with("aruna_nfs_operations_total") || row.starts_with("aruna_nfs_sessions")
+        })
+        .collect();
+    counted.sort_unstable();
+    assert_eq!(
+        counted,
+        [
+            "aruna_nfs_operations_total{operation=\"create_session\",status=\"success\"} 1",
+            "aruna_nfs_operations_total{operation=\"exchange_id\",status=\"success\"} 1",
+            "aruna_nfs_operations_total{operation=\"illegal\",status=\"client_error\"} 1",
+            "aruna_nfs_operations_total{operation=\"putrootfh\",status=\"client_error\"} 1",
+            "aruna_nfs_operations_total{operation=\"putrootfh\",status=\"success\"} 1",
+            "aruna_nfs_operations_total{operation=\"sequence\",status=\"success\"} 1",
+            "aruna_nfs_sessions_total{outcome=\"created\"} 1",
+        ]
+    );
 }

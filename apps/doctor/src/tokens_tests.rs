@@ -3,10 +3,12 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{
-    DoctorValidationState, Valid, build_token_view, create_bootstrap_token, create_oidc_token,
-    load_oidc_providers, password_grant_body, request_oidc_token,
+    DoctorValidationState, TokenView, Valid, build_token_view, create_bootstrap_token,
+    create_oidc_token, load_oidc_providers, password_grant_body, recover_initial_admin,
+    request_oidc_token, view_token,
 };
-use crate::tests::fixtures::env_lock;
+use crate::error::CliError;
+use crate::tests::fixtures::{env_lock, first_start, node_env};
 use aruna::bootstrap::ensure_onboarding_secret;
 use aruna::inbound::initialize_net_holder;
 use aruna::tasks::incoming::restore::start_task_queues;
@@ -20,6 +22,7 @@ use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::keys::generate_signing_key;
 use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+use aruna_core::onboarding::OnboardingSecret;
 use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, TokenClaims};
 use aruna_core::structs::identity::realm::{OidcProviderConfig, RealmConfigDocument, RealmId};
 use aruna_core::structs::identity::user::User;
@@ -714,4 +717,114 @@ async fn creates_bootstrap_token() -> Result<(), Box<dyn Error>> {
     node.net.shutdown().await;
     oidc_task.abort();
     Ok(())
+}
+
+// The commands that need a node refuse a folder without its database and write nothing there, so
+// a wrong DATABASE_DIR gets no new node identity.
+#[tokio::test]
+async fn refuses_empty_folder() {
+    let _guard = env_lock().lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let _env = node_folder(&dir);
+    let database = dir.path().join("data");
+    std::fs::create_dir(&database).unwrap();
+    let path = database.to_str().unwrap();
+
+    assert!(
+        refused_at(recover_initial_admin().await, path),
+        "recover-admin"
+    );
+    let viewed = view_token("token".to_string()).await;
+    assert!(refused_at(viewed, path), "view-token");
+    let secret = "secret".to_string();
+    let bootstrap = create_bootstrap_token(String::new(), String::new(), String::new(), secret);
+    assert!(
+        refused_at(bootstrap.await, path),
+        "create-token --bootstrap-secret"
+    );
+    let left = std::fs::read_dir(&database).unwrap().count();
+    assert_eq!(left, 0, "a refused command leaves the folder empty");
+}
+
+// recover-admin accepts the store a node's first start left, and binds the secret to its realm.
+#[tokio::test]
+async fn recovers_node_secret() {
+    let _guard = env_lock().lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let _env = node_folder(&dir);
+    let (config, storage) = first_start().await;
+    storage.close().await;
+
+    let secret = recover_initial_admin().await.unwrap();
+    let secret = OnboardingSecret::decode(&secret).unwrap();
+    assert_eq!(secret.realm_id, config.realm_id);
+}
+
+// view-token accepts the store a node's first start left and shows the token's claims.
+#[tokio::test]
+async fn views_node_token() {
+    let _guard = env_lock().lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let _env = node_folder(&dir);
+    let (_, storage) = first_start().await;
+    storage.close().await;
+
+    let (signing_key, realm_id, user_id) = aruna_token_fixture();
+    let token = sign_aruna_token(&signing_key, &aruna_token_claims(realm_id, user_id));
+    let view: TokenView = serde_json::from_str(&view_token(token).await.unwrap()).unwrap();
+    assert_eq!(view.claims.sub, user_id.to_string());
+}
+
+// create-token --bootstrap-secret without OIDC claims the admin of the realm on a node's store.
+#[tokio::test]
+async fn bootstraps_node_admin() {
+    let _guard = env_lock().lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let _env = node_folder(&dir);
+    let (config, storage) = first_start().await;
+    let context = DriverContext::storage_and_tasks(storage.clone());
+    let actor = Actor {
+        node_id: config.node_id,
+        user_id: UserId::local(Ulid::generate(), config.realm_id),
+        realm_id: config.realm_id,
+    };
+    drive(
+        CreateRealmOperation::new(CreateRealmConfig {
+            actor,
+            realm_description: "Doctor Test Realm".to_string(),
+            oidc_providers: Vec::new(),
+            node_location: None,
+            node_weight: None,
+            node_labels: Default::default(),
+        }),
+        &context,
+    )
+    .await
+    .unwrap();
+    let secret = ensure_onboarding_secret(&context, String::new(), &[7u8; 32], config.realm_id)
+        .await
+        .unwrap()
+        .encode()
+        .unwrap();
+    drop(context);
+    storage.close().await;
+
+    let token = create_bootstrap_token(String::new(), String::new(), String::new(), secret)
+        .await
+        .unwrap();
+    let admin = UserId::from_string(&decode_token_claims(&token).sub).unwrap();
+    assert_eq!(admin.realm_id, config.realm_id);
+}
+
+/// Whether `result` is the refusal of a folder without a node database at `path`.
+fn refused_at(result: Result<String, CliError>, path: &str) -> bool {
+    matches!(result, Err(CliError::MissingDatabase(named)) if named == path)
+}
+
+/// Points the environment at the node folders `data` and `blobs` in `dir`, without creating them.
+fn node_folder(dir: &TempDir) -> EnvGuard {
+    EnvGuard::set(&node_env(
+        &dir.path().join("data"),
+        &dir.path().join("blobs"),
+    ))
 }

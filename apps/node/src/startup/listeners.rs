@@ -332,6 +332,7 @@ impl StartedListeners {
             }),
         );
         let file_driver_ctx = driver_ctx.clone();
+        let file_metrics = metrics.clone();
         let mut smb_backend = None;
         let mut smb_tunnel = None;
         if vfs.smb_listen_addr.is_some() || vfs.smb_tunnel {
@@ -347,7 +348,8 @@ impl StartedListeners {
                 },
             ));
             let smb_server =
-                SmbServer::new(backend.clone(), shared_limits.clone(), SmbConfig::default())?;
+                SmbServer::new(backend.clone(), shared_limits.clone(), SmbConfig::default())?
+                    .with_metrics(&file_metrics);
             let (tunnel, handle) = match vfs.smb_listen_addr {
                 Some(address) => {
                     let listener = TcpListener::bind(address).await?;
@@ -500,7 +502,8 @@ impl StartedListeners {
             let mut server_config =
                 NfsServerConfig::new(address, tls, config.node_state.net_secret_key);
             server_config.lease_secs = u32::try_from(vfs.nfs_lease_secs).unwrap_or(u32::MAX);
-            let server = NfsServer::new(server_config, backend.clone(), shared_limits.clone());
+            let server = NfsServer::new(server_config, backend.clone(), shared_limits.clone())
+                .with_metrics(&file_metrics);
             let listener = TcpListener::bind(address).await?;
             started.nfs = Some(server.run_with_listener(listener, shutdown.token())?);
             nfs_backend = Some(backend);

@@ -8,6 +8,7 @@ pub mod features;
 pub mod group;
 pub mod group_delete;
 pub mod identifier;
+pub mod node_layout;
 pub mod node_state;
 pub mod realm;
 pub mod s3_session;

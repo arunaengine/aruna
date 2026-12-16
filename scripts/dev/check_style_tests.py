@@ -2,6 +2,8 @@
 """Self-tests for check_style.py. Plain Python; no Rust toolchain or build."""
 # Copyright (c) 2026 The Aruna Contributors
 # SPDX-License-Identifier: MIT or Apache-2.0
+import hashlib
+import json
 import os
 import sys
 import tempfile
@@ -1181,6 +1183,55 @@ class OrderScopeTest(TreeTest):
             self.order([("pkg/src/lib.rs", self.failing)]),
             [("order", "pkg/src/gone.rs", 0, "ORDER_EXCEPTIONS entry does not exist; remove it")],
         )
+
+
+class LayoutTest(TreeTest):
+    GOLDEN = "domain/core/tests/layouts/1.json"
+
+    def layouts(self, files, recorded):
+        with tempfile.TemporaryDirectory() as tmp:
+            for relpath, text in files:
+                self.write(tmp, relpath, text)
+            if recorded is not None:
+                self.write(tmp, check_style.LAYOUT_DIGESTS, json.dumps(recorded))
+            return sorted(check_style.check_layouts(tmp))
+
+    def digest(self, text):
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def test_recorded_file(self):
+        recorded = {self.GOLDEN: self.digest("{}\n")}
+        self.assertEqual(self.layouts([(self.GOLDEN, "{}\n")], recorded), [])
+        self.assertEqual(self.layouts([], None), [])
+
+    def test_edited_file(self):
+        recorded = {self.GOLDEN: self.digest("{}\n")}
+        findings = self.layouts([(self.GOLDEN, '{"layout": 1}\n')], recorded)
+        self.assertEqual([finding[:2] for finding in findings], [("layout", self.GOLDEN)])
+        self.assertIn("never edited", findings[0][3])
+
+    def test_deleted_file(self):
+        recorded = {self.GOLDEN: self.digest("{}\n")}
+        findings = self.layouts([], recorded)
+        self.assertEqual([finding[:2] for finding in findings], [("layout", self.GOLDEN)])
+        self.assertIn("never deleted", findings[0][3])
+
+    def test_new_file(self):
+        second = "domain/core/tests/layouts/2.json"
+        recorded = {self.GOLDEN: self.digest("{}\n")}
+        findings = self.layouts([(self.GOLDEN, "{}\n"), (second, "[]\n")], recorded)
+        digest = self.digest("[]\n")
+        expected = f'no recorded digest; add "{second}": "{digest}" to scripts/dev/layout_digests.json'
+        self.assertEqual(findings, [("layout", second, 0, expected)])
+
+    def test_file_name(self):
+        draft = "domain/core/tests/layouts/draft.json"
+        findings = self.layouts([(draft, "{}\n")], {})
+        self.assertEqual([finding[:2] for finding in findings], [("layout", draft)])
+
+    def test_broken_manifest(self):
+        findings = self.layouts([(self.GOLDEN, "{}\n")], ["not", "an", "object"])
+        self.assertEqual([finding[:2] for finding in findings], [("layout", check_style.LAYOUT_DIGESTS)])
 
 
 class OwnFilesTest(unittest.TestCase):

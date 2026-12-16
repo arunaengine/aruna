@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::info_topics::{self, InfoRows};
+use super::node_layout::{refuse_newer, stored_layout};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
 use aruna_core::keyspaces::{
@@ -58,6 +59,7 @@ fn purge_output(
         .map_err(|error| ExplorerError::Refused(format!("topic id: {error}")))?;
     // Opening takes the store lock, so this refuses while the node runs.
     let db = OptimisticTxDatabase::builder(Path::new(database_path)).open()?;
+    refuse_newer(stored_layout(&db)?)?;
     let realm_id = info_topics::node_realm(&db)?
         .ok_or_else(|| ExplorerError::Refused("node has no realm".to_string()))?;
     let held = sync_path.exists()
@@ -125,6 +127,8 @@ mod tests {
     use super::super::tests::{node_state, read, write};
     use super::*;
     use aruna_core::document::DocumentTarget;
+    use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+    use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::placement::record::PlacementRef;
     use tempfile::tempdir;
@@ -263,6 +267,20 @@ mod tests {
         assert_eq!(read(&store.path, SYNC_OUTBOX_KEYSPACE).len(), 1);
         assert_eq!(read(&store.path, APPLIED_OPS_KEYSPACE).len(), 1);
         assert!(topic_exists(&store, &store.kept));
+    }
+
+    #[test]
+    fn refuses_newer_layout() {
+        // Rows of a newer release are not this release's to delete.
+        let store = two_topics();
+        let newer = encode_layout(LAYOUT_NUMBER + 1).to_vec();
+        write(&store.path, NODE_STATE_KEYSPACE, vec![(LAYOUT_ROW, newer)]);
+
+        let error = run(&store, &store.purged.to_string(), true).unwrap_err();
+
+        assert!(matches!(error, ExplorerError::Refused(_)));
+        assert_eq!(read(&store.path, APPLIED_OPS_KEYSPACE).len(), 2);
+        assert!(topic_exists(&store, &store.purged));
     }
 
     #[test]

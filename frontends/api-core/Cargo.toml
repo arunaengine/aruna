@@ -63,6 +63,12 @@ tower-http = { workspace = true }
 tower = { workspace = true }
 s3s = { workspace = true }
 
+[target.'cfg(not(windows))'.dependencies]
+rustix = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
 [dev-dependencies]
 aruna-api = { workspace = true }
 aruna-test-harness = { workspace = true }

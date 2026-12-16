@@ -4,6 +4,7 @@
 
 use super::*;
 use aruna_core::effects::StorageEffect;
+use aruna_core::errors::StorageError;
 use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
 use aruna_ops_identity::shard::recovery::RecoveryError;
 use aruna_storage::storage::handle::StorageHandle;
@@ -68,6 +69,7 @@ fn state_with_refresher(refresher: QueueRefresher) -> Arc<MonitoringState> {
         readiness: Readiness::new(),
         recovery: RecoveryStatus::new(),
         queue_refresher: tokio::sync::Mutex::new(Some(refresher)),
+        volumes: Arc::default(),
     })
 }
 
@@ -293,6 +295,56 @@ async fn readyz_reports_draining() {
     );
 }
 
+#[tokio::test]
+async fn readiness_gauges_sampled() {
+    let metrics = NodeMetrics::new();
+    let readiness = Readiness::new();
+    let readiness_metrics = register_readiness_metrics(&metrics, readiness.clone());
+    let ctx = memory_ctx();
+    let help = concat!(
+        "# HELP aruna_readiness_check 1 when the latest sample of this /readyz check passed.\n",
+        "# TYPE aruna_readiness_check gauge\n",
+    );
+    assert!(metrics.render().contains(help));
+    assert_checks(&metrics, [0, 0, 0]);
+
+    // Without a net handle the sync check fails, as /readyz reports it.
+    readiness.set_ready();
+    readiness_metrics.refresh(ctx.as_ref()).await;
+    assert_checks(&metrics, [1, 1, 0]);
+
+    readiness.begin_drain();
+    readiness_metrics.refresh(ctx.as_ref()).await;
+    assert_checks(&metrics, [0, 0, 0]);
+}
+
+/// Asserts the readiness gauge of each check, in the order of `READINESS_CHECKS`.
+fn assert_checks(metrics: &NodeMetrics, values: [i64; 3]) {
+    let body = metrics.render();
+    for (check, value) in READINESS_CHECKS.into_iter().zip(values) {
+        let line = format!("\naruna_readiness_check{{check=\"{check}\"}} {value}\n");
+        assert!(body.contains(&line), "missing {line}: {body}");
+    }
+}
+
+// The refresher samples the checks without any /readyz request.
+#[tokio::test]
+async fn refresher_samples_readiness() {
+    let metrics = Arc::new(NodeMetrics::new());
+    let readiness = Readiness::new();
+    readiness.set_ready();
+    let ops = MonitoringState::new(memory_ctx(), metrics.clone(), readiness);
+    let expected = "aruna_readiness_check{check=\"storage\"} 1\n";
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !metrics.render().contains(expected) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first refresher tick must sample readiness");
+    ops.stop_queue_refresher().await;
+}
+
 #[test]
 fn failure_retains_depth() {
     let queue_metrics = QueueMetrics {
@@ -346,9 +398,12 @@ fn failure_retains_depth() {
 async fn refresher_stop_completes() {
     let metrics = NodeMetrics::new();
     let queue_metrics = register_queue_metrics(&metrics);
+    let readiness_metrics = register_readiness_metrics(&metrics, Readiness::new());
     let mut refresher = spawn_queue_refresher(
         Weak::new(),
         queue_metrics,
+        readiness_metrics,
+        Arc::default(),
         tokio_util::sync::CancellationToken::new(),
     );
 
@@ -492,4 +547,363 @@ async fn metrics_expose_storage() {
         body.contains("aruna_queue_probe_up{queue=\"document_sync_outbox\"}"),
         "{body}"
     );
+    assert!(body.contains("aruna_storage_failures_total "), "{body}");
+    assert!(
+        body.contains("aruna_readiness_check{check=\"storage\"} "),
+        "{body}"
+    );
+    // The alert rules read these series by name.
+    for series in [
+        "\naruna_storage_channel_closed 0\n",
+        "\naruna_queue_depth{queue=\"metadata_materialization_dead_letters\"} ",
+        "\naruna_queue_depth_capped{queue=\"document_sync_outbox\"} ",
+        "\naruna_queue_probe_last_success_timestamp_seconds{queue=\"document_sync_outbox\"} ",
+    ] {
+        assert!(body.contains(series), "missing {series}: {body}");
+    }
+}
+
+// A conflict counts as an error but not as a failure, because callers retry it.
+#[tokio::test]
+async fn storage_failures_exported() {
+    let (storage, receivers) = StorageHandle::new();
+    let receiver = receivers.foreground;
+    let responder = std::thread::spawn(move || {
+        for error in [
+            StorageError::TransactionNotFound,
+            StorageError::TransactionConflict,
+        ] {
+            let (_effect, response_tx, _span, _enqueued_at, _in_flight) =
+                receiver.recv().expect("storage effect should arrive");
+            assert!(response_tx.send(StorageEvent::Error { error }));
+        }
+    });
+    for _ in 0..2 {
+        let event = storage
+            .send_storage_effect(StorageEffect::StartTransaction { read: false })
+            .await;
+        assert!(matches!(event, Event::Storage(StorageEvent::Error { .. })));
+    }
+    responder.join().unwrap();
+
+    let metrics = NodeMetrics::new();
+    metrics.register_collector(StorageCollector {
+        ctx: ctx_with_storage(storage),
+    });
+    let body = metrics.render();
+    let expected = concat!(
+        "# HELP aruna_storage_requests Total storage effect requests dispatched\n",
+        "# TYPE aruna_storage_requests counter\n",
+        "aruna_storage_requests_total 2\n",
+        "# HELP aruna_storage_errors Total storage effect errors observed\n",
+        "# TYPE aruna_storage_errors counter\n",
+        "aruna_storage_errors_total 2\n",
+        "# HELP aruna_storage_conflicts Total storage transaction conflicts observed\n",
+        "# TYPE aruna_storage_conflicts counter\n",
+        "aruna_storage_conflicts_total 1\n",
+        "# HELP aruna_storage_failures Total storage effect errors that ended a request, ",
+        "transaction conflicts excluded\n",
+        "# TYPE aruna_storage_failures counter\n",
+        "aruna_storage_failures_total 1\n",
+    );
+    assert!(body.contains(expected), "{body}");
+}
+
+/// Sets each watched volume from `read`, as one finished sample does.
+fn apply(volumes: &VolumeMetrics, read: fn(&Path) -> Option<Space>) {
+    for &(volume, ref path) in volumes.paths.get().expect("watched volumes") {
+        volumes.set_space(volume, read(path.as_path()));
+    }
+}
+
+/// The database volume is half free and the content volume has 5% free.
+fn fixed_space(path: &Path) -> Option<Space> {
+    let available = if path.ends_with("database") { 500 } else { 50 };
+    Some(Space {
+        available,
+        size: 1_000,
+    })
+}
+
+#[tokio::test]
+async fn volume_space_exported() {
+    let state = state_with_refresher(controlled_refresher(Arc::default(), Arc::default()));
+    let body = state.metrics.render();
+    assert!(!body.contains("aruna_volume"), "{body}");
+    state.watch_volumes(
+        PathBuf::from("data/database"),
+        PathBuf::from("data/blobstore"),
+    );
+    // A second call neither moves the volumes nor registers them twice.
+    state.watch_volumes(PathBuf::from("other"), PathBuf::from("other"));
+    apply(&state.volumes, fixed_space);
+
+    let body = state.metrics.render();
+    for expected in [
+        concat!(
+            "# HELP aruna_volume_available_bytes Bytes the node may still write on the volume ",
+            "that holds this data.\n# TYPE aruna_volume_available_bytes gauge\n",
+        ),
+        "\naruna_volume_available_bytes{volume=\"database\"} 500\n",
+        "\naruna_volume_available_bytes{volume=\"content\"} 50\n",
+        concat!(
+            "# HELP aruna_volume_size_bytes Total bytes of the volume that holds this data.\n",
+            "# TYPE aruna_volume_size_bytes gauge\n",
+        ),
+        "\naruna_volume_size_bytes{volume=\"database\"} 1000\n",
+        "\naruna_volume_size_bytes{volume=\"content\"} 1000\n",
+    ] {
+        assert!(body.contains(expected), "missing {expected}: {body}");
+    }
+    assert_eq!(body.matches("# TYPE aruna_volume_size_bytes").count(), 1);
+}
+
+// A volume whose space cannot be read is left out instead of reported as empty.
+#[tokio::test]
+async fn unreadable_volume_omitted() {
+    let state = state_with_refresher(controlled_refresher(Arc::default(), Arc::default()));
+    state.watch_volumes(
+        PathBuf::from("data/database"),
+        PathBuf::from("data/blobstore"),
+    );
+    apply(&state.volumes, fixed_space);
+    apply(&state.volumes, |_| None);
+    let body = state.metrics.render();
+    assert!(!body.contains("aruna_volume_available_bytes{"), "{body}");
+    assert!(!body.contains("aruna_volume_size_bytes{"), "{body}");
+}
+
+// A hung volume read holds one thread outside the runtime: the other volume and later samples
+// go on, and the hung volume is read again only after its read returned.
+#[tokio::test]
+async fn stalled_volume_isolated() {
+    let volumes = Arc::new(VolumeMetrics::default());
+    let paths = [
+        ("database", PathBuf::from("data/database")),
+        ("content", PathBuf::from("data/blobstore")),
+    ];
+    volumes.paths.set(paths).expect("paths set once");
+    let metrics = NodeMetrics::new();
+    volumes.register(&metrics);
+    let (release, stalled) = std::sync::mpsc::channel::<()>();
+    let stalled = std::sync::Mutex::new(stalled);
+    let (entered, entry) = std::sync::mpsc::channel::<()>();
+    let entered = std::sync::Mutex::new(entered);
+    let database_reads = Arc::new(AtomicU64::new(0));
+    let outside = Arc::new(AtomicBool::new(true));
+    let probe: SpaceProbe = {
+        let (reads, outside) = (database_reads.clone(), outside.clone());
+        Arc::new(move |path: &Path| {
+            // A read on the runtime's blocking pool would hold up the runtime's shutdown.
+            if tokio::runtime::Handle::try_current().is_ok() {
+                outside.store(false, Ordering::SeqCst);
+            }
+            if path.ends_with("database") {
+                reads.fetch_add(1, Ordering::SeqCst);
+                entered.lock().unwrap().send(()).ok()?;
+                stalled.lock().unwrap().recv().ok()?;
+            }
+            fixed_space(path)
+        })
+    };
+
+    let started = volumes.start_reads(probe.clone());
+    let [stuck, content] = <[_; 2]>::try_from(started).expect("both reads start");
+    content.join().unwrap();
+    entry.recv().unwrap();
+    let body = metrics.render();
+    assert!(
+        body.contains("\naruna_volume_size_bytes{volume=\"content\"} 1000\n"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("aruna_volume_size_bytes{volume=\"database\"}"),
+        "{body}"
+    );
+    let again = volumes.start_reads(probe.clone());
+    assert_eq!(again.len(), 1, "only the idle volume starts a read");
+    for thread in again {
+        thread.join().unwrap();
+    }
+    assert_eq!(database_reads.load(Ordering::SeqCst), 1);
+
+    release.send(()).unwrap();
+    stuck.join().unwrap();
+    let body = metrics.render();
+    assert!(
+        body.contains("\naruna_volume_size_bytes{volume=\"database\"} 1000\n"),
+        "{body}"
+    );
+    release.send(()).unwrap();
+    for thread in volumes.start_reads(probe) {
+        thread.join().unwrap();
+    }
+    assert_eq!(database_reads.load(Ordering::SeqCst), 2);
+    assert!(
+        outside.load(Ordering::SeqCst),
+        "a volume read ran on the runtime"
+    );
+}
+
+// A read that hangs after a good one withdraws the old value at the next refresh, and a returned
+// read sets it again. A panicking probe leaves the volume out and lets the next read start.
+#[test]
+fn stalled_reading_withdrawn() {
+    let volumes = Arc::new(VolumeMetrics::default());
+    let paths = [
+        ("database", PathBuf::from("data/database")),
+        ("content", PathBuf::from("data/blobstore")),
+    ];
+    volumes.paths.set(paths).expect("paths set once");
+    let metrics = NodeMetrics::new();
+    volumes.register(&metrics);
+    let (entered, entry) = std::sync::mpsc::channel::<()>();
+    let (release, stalled) = std::sync::mpsc::channel::<()>();
+    let stall = Arc::new(AtomicBool::new(false));
+    let probe: SpaceProbe = {
+        let stall = stall.clone();
+        let entered = std::sync::Mutex::new(entered);
+        let stalled = std::sync::Mutex::new(stalled);
+        Arc::new(move |path: &Path| {
+            if path.ends_with("database") && stall.load(Ordering::SeqCst) {
+                entered.lock().unwrap().send(()).ok()?;
+                stalled.lock().unwrap().recv().ok()?;
+            }
+            fixed_space(path)
+        })
+    };
+    let join = |threads: Vec<std::thread::JoinHandle<()>>| {
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    };
+    let database = "\naruna_volume_size_bytes{volume=\"database\"} 1000\n";
+
+    join(volumes.start_reads(probe.clone()));
+    assert!(metrics.render().contains(database));
+
+    stall.store(true, Ordering::SeqCst);
+    let started = volumes.start_reads(probe.clone());
+    let [stuck, content] = <[_; 2]>::try_from(started).expect("both reads start");
+    content.join().unwrap();
+    entry.recv().unwrap();
+    join(volumes.start_reads(probe.clone()));
+    let body = metrics.render();
+    assert!(
+        !body.contains("aruna_volume_size_bytes{volume=\"database\"}"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("aruna_volume_available_bytes{volume=\"database\"}"),
+        "{body}"
+    );
+    assert!(
+        body.contains("\naruna_volume_size_bytes{volume=\"content\"} 1000\n"),
+        "{body}"
+    );
+
+    stall.store(false, Ordering::SeqCst);
+    release.send(()).unwrap();
+    stuck.join().unwrap();
+    assert!(metrics.render().contains(database));
+
+    let failing: SpaceProbe = Arc::new(|path: &Path| {
+        if path.ends_with("database") {
+            panic!("the database probe failed");
+        }
+        fixed_space(path)
+    });
+    let started = volumes.start_reads(failing);
+    let [failed, content] = <[_; 2]>::try_from(started).expect("both reads start");
+    assert!(failed.join().is_err(), "the database probe panicked");
+    content.join().unwrap();
+    let body = metrics.render();
+    assert!(
+        !body.contains("aruna_volume_size_bytes{volume=\"database\"}"),
+        "{body}"
+    );
+    let started = volumes.start_reads(probe);
+    assert_eq!(started.len(), 2, "the panic cleared the reading flag");
+    join(started);
+    assert!(metrics.render().contains(database));
+}
+
+// A read that returns while a refresh decides publishes after that decision, so the refresh never
+// withdraws the new value and never leaves one gauge of the volume without the other.
+#[test]
+fn finished_read_kept() {
+    let volumes = Arc::new(VolumeMetrics::default());
+    let paths = [
+        ("database", PathBuf::from("data/database")),
+        ("content", PathBuf::from("data/blobstore")),
+    ];
+    volumes.paths.set(paths).expect("paths set once");
+    let metrics = NodeMetrics::new();
+    volumes.register(&metrics);
+    let (entered, entry) = std::sync::mpsc::channel::<()>();
+    let (release, stalled) = std::sync::mpsc::channel::<()>();
+    let (returned, back) = std::sync::mpsc::channel::<()>();
+    let probe: SpaceProbe = {
+        let entered = std::sync::Mutex::new(entered);
+        let stalled = std::sync::Mutex::new(stalled);
+        let returned = std::sync::Mutex::new(returned);
+        Arc::new(move |path: &Path| {
+            if path.ends_with("database") {
+                entered.lock().unwrap().send(()).ok()?;
+                stalled.lock().unwrap().recv().ok()?;
+                returned.lock().unwrap().send(()).ok()?;
+            }
+            fixed_space(path)
+        })
+    };
+    let started = volumes.start_reads(probe);
+    let [reader, content] = <[_; 2]>::try_from(started).expect("both reads start");
+    content.join().unwrap();
+    entry.recv().unwrap();
+
+    // The refresh holds the flag of the database volume while the read returns its value.
+    let mut reading = volumes.lock_reading(0);
+    release.send(()).unwrap();
+    back.recv().unwrap();
+    assert!(
+        !volumes.claim_read("database", &mut reading),
+        "the read still runs"
+    );
+    drop(reading);
+    reader.join().unwrap();
+
+    let body = metrics.render();
+    for expected in [
+        "\naruna_volume_available_bytes{volume=\"database\"} 500\n",
+        "\naruna_volume_size_bytes{volume=\"database\"} 1000\n",
+    ] {
+        assert!(body.contains(expected), "missing {expected}: {body}");
+    }
+    assert!(!*volumes.lock_reading(0), "the read cleared its flag");
+}
+
+#[test]
+fn reads_real_space() {
+    let directory = std::env::current_dir().unwrap();
+    let space = read_space(&directory).expect("the working directory lies on a file system");
+    assert!(space.size > 0, "{space:?}");
+    assert!(space.available <= space.size, "{space:?}");
+}
+
+// The sampler reads the watched volumes without any scrape.
+#[tokio::test]
+async fn refresher_reads_volumes() {
+    let metrics = Arc::new(NodeMetrics::new());
+    let ops = MonitoringState::new(memory_ctx(), metrics.clone(), Readiness::new());
+    let directory = std::env::current_dir().unwrap();
+    ops.watch_volumes(directory.clone(), directory);
+    let expected = "\naruna_volume_size_bytes{volume=\"content\"} ";
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !metrics.render().contains(expected) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first refresher tick must read the volumes");
+    ops.stop_queue_refresher().await;
 }

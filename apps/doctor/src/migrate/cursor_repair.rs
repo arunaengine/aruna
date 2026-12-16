@@ -422,6 +422,8 @@ fn local_writers(
     document_id: Ulid,
 ) -> Result<BTreeMap<[u8; 32], String>, ExplorerError> {
     let db = OptimisticTxDatabase::builder(database_path).open()?;
+    // Runs before the repair writes: a newer release's graph is not this release's to change.
+    super::node_layout::refuse_newer(super::node_layout::stored_layout(&db)?)?;
     let state = info_topics::persisted_node_state(&db)?
         .ok_or_else(|| ExplorerError::Refused("node has no stored identity".to_string()))?;
     let node_id = iroh::SecretKey::from_bytes(&state.net_secret_key).public();

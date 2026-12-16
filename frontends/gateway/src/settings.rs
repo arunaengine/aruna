@@ -1,4 +1,4 @@
-//! Reads the gateway settings from the environment: node URLs, the edge key and the listener.
+//! Reads the gateway settings from the environment: node URLs, the edge key and the listeners.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -26,6 +26,8 @@ pub struct Settings {
     pub trusted_proxy: Option<IpAddr>,
     /// Hosts the decision cache keeps at most.
     pub host_cache: NonZeroUsize,
+    /// The loopback address that serves `/metrics`; none serves no metrics.
+    pub metrics: Option<SocketAddr>,
 }
 
 // Shows everything except the edge key.
@@ -37,6 +39,7 @@ impl fmt::Debug for Settings {
             .field("listen", &self.listen)
             .field("trusted_proxy", &self.trusted_proxy)
             .field("host_cache", &self.host_cache)
+            .field("metrics", &self.metrics)
             .finish_non_exhaustive()
     }
 }
@@ -84,14 +87,28 @@ impl Settings {
                 .map_err(|_| invalid("ARUNA_GATEWAY_HOST_CACHE is not a positive number"))?,
             None => NonZeroUsize::new(DEFAULT_HOSTS).unwrap_or(NonZeroUsize::MIN),
         };
+        let metrics = match lookup("ARUNA_GATEWAY_METRICS").filter(|value| !value.is_empty()) {
+            Some(address) => Some(loopback(&address).ok_or_else(|| {
+                invalid("ARUNA_GATEWAY_METRICS is not a loopback address and port")
+            })?),
+            None => None,
+        };
         Ok(Self {
             edge_key,
             upstreams,
             listen,
             trusted_proxy,
             host_cache,
+            metrics,
         })
     }
+}
+
+/// An address and port on a loopback interface, so the unauthenticated scrape stays on the
+/// host and never shares the public listener.
+fn loopback(value: &str) -> Option<SocketAddr> {
+    let address: SocketAddr = value.parse().ok()?;
+    address.ip().is_loopback().then_some(address)
 }
 
 #[cfg(test)]
@@ -137,5 +154,29 @@ mod tests {
             ("ARUNA_GATEWAY_HOST_CACHE", "0"),
         ];
         assert!(read(&bad_cache).is_err());
+    }
+
+    #[test]
+    fn metrics_loopback_only() {
+        let with = |metrics: &str| {
+            read(&[
+                ("APPLETS_EDGE_KEY", "secret"),
+                ("ARUNA_GATEWAY_UPSTREAMS", "http://node:8080"),
+                ("ARUNA_GATEWAY_METRICS", metrics),
+            ])
+        };
+        let settings = with("127.0.0.1:8091").expect("loopback address");
+        let expected: SocketAddr = "127.0.0.1:8091".parse().expect("address");
+        assert_eq!(settings.metrics, Some(expected));
+        assert!(with("[::1]:8091").is_ok_and(|settings| settings.metrics.is_some()));
+        assert!(with("").is_ok_and(|settings| settings.metrics.is_none()));
+        for refused in ["0.0.0.0:8091", "192.0.2.7:8091", "[::]:8091", "127.0.0.1"] {
+            assert!(with(refused).is_err(), "{refused}");
+        }
+        let unset = [
+            ("APPLETS_EDGE_KEY", "secret"),
+            ("ARUNA_GATEWAY_UPSTREAMS", "http://node:8080"),
+        ];
+        assert!(read(&unset).is_ok_and(|settings| settings.metrics.is_none()));
     }
 }

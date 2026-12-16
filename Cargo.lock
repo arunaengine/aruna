@@ -819,6 +819,7 @@ dependencies = [
  "rand 0.10.5",
  "reqwest 0.13.5",
  "rmcp",
+ "rustix",
  "rustls",
  "rustls-webpki",
  "s3s",
@@ -839,6 +840,7 @@ dependencies = [
  "utoipa",
  "utoipa-axum",
  "webpki-roots 1.0.12",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 
@@ -1420,6 +1422,7 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "lru 0.19.2",
+ "prometheus-client",
  "rand 0.10.5",
  "reqwest 0.13.5",
  "serde",
