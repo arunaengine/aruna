@@ -762,9 +762,37 @@ before the run does. Roles and policies are checked again at run time as before.
 All nodes of a realm take this release together. The job control, metadata and native read
 protocols changed their versions (`aruna/job-control/3`, `aruna/metadata/3`, `aruna/native/2`).
 A node of an older release and a node of this release refuse each other on these protocols, so
-they exchange no jobs, no metadata requests and no granted reads. Stop every node of the realm,
-run `migrate` on each one, then start them. Update Aruna Desktop and `aruna-cli` to this release
-too.
+they exchange no jobs, no metadata requests and no granted reads. Update Aruna Desktop and
+`aruna-cli` to this release too.
+
+The upgrade deletes every job submitted before it (see below), and no node adopts an attempt on
+an outside executor (Docker, Apptainer, Kubernetes or Slurm) whose job is gone. A node that stops
+leaves such attempts running for the node to adopt after its restart. So before you stop the nodes
+of the old release:
+
+1. Drain the compute plane of every node with `POST /api/v1/compute/drain` and
+   `{"draining": true}`. A draining node takes no new work, but draining alone leaves every
+   admitted, queued and running execution running.
+2. Let the running attempts finish, or have their submitters cancel their jobs with
+   `POST /api/v1/compute/jobs/{job_id}/cancel`.
+3. Check on each backend that no attempt of the node still runs and that its cleanup finished.
+   Apptainer and Slurm keep the files of an attempt in `attempts/<name>/workspace` below the
+   backend's state root until the cleanup removes it.
+4. Stop every node of the realm, run `migrate` on each one, start them, and undrain each node with
+   `{"draining": false}`.
+
+`migrate` checks the last step. When a job it would delete still has an attempt on an outside
+executor that has not finished, or a cleanup of one that has not run, it lists each one with its
+job, state, executor, backend, handle and, for Apptainer and Slurm, its workspace. It then stops
+before it changes anything, and the database keeps its layout number, so the new release keeps
+refusing it. Start the previous release on the same data again, do the steps above, then stop the
+nodes and run `migrate` again. Work that ends with the node process does not count.
+
+To go on anyway, run `migrate` with `--abandon-attempts`. It then runs as without the check and
+lists the attempts it left behind in `abandoned_attempts`. Nothing adopts them afterwards:
+containers, pods and Slurm jobs run on until they end or their scheduler stops them, their
+outputs are never collected, and Apptainer and Slurm keep the plaintext inputs and outputs of each
+attempt in its `workspace` folder until you remove it.
 
 On each node, `migrate` does this at this upgrade:
 
@@ -781,7 +809,7 @@ Users lose at this upgrade:
 
 - The status and history of every job submitted before it, finished or not. Its submitter reads
   the job as pruned until the tombstone expires, anyone else reads that it was not found.
-- Every job that had not finished. It stops and does not resume, so submit it again.
+- Every job that had not finished. It does not resume after the upgrade, so submit it again.
 - Plugin tasks that were running or still being sent. `migrate` settles each one as unknown and
   counts it in `tasks_settled`, so its install can start new tasks.
 
