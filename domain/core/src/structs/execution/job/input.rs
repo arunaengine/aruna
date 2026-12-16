@@ -172,6 +172,16 @@ pub fn run_area_bucket(group_id: GroupId, node_id: NodeId) -> String {
     format!("runs-{}-{node}", group_id.to_string().to_lowercase())
 }
 
+/// The folder below the output prefix that holds the task files of every run.
+pub const AREA_FOLDER: &str = ".uwe/runs";
+
+/// Whether `key` sits inside any run's internal `.uwe/runs/` area.
+pub fn is_run_area(key: &str) -> bool {
+    let prefix = format!("{AREA_FOLDER}/");
+    let nested = format!("/{AREA_FOLDER}/");
+    key.starts_with(&prefix) || key.contains(&nested)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputSelection {
     /// Absolute container path, which may carry POSIX 12.13 wildcards.

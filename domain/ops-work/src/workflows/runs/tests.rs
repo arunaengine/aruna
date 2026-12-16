@@ -20,7 +20,7 @@ use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::{
     InputMode, InputSelection, InputSource, OutputDestination, WORKFLOW_RUN_TAG, WORKFLOW_TASK_TAG,
-    node_tag,
+    is_run_area, node_tag,
 };
 use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::execution::workflow_run::{
@@ -3139,7 +3139,7 @@ async fn run_area_untracked() {
     let context = aruna_runner::testing::with_blob(&runs.fixture.context, dir.path()).await;
     let record = runs.started().await;
     let staging = resolve(&record, "aruna-staging://step/tmp.bin").unwrap();
-    assert!(staging.owned && super::data::is_run_area(&staging.key));
+    assert!(staging.owned && is_run_area(&staging.key));
     let op = super::data::WriteObjectOperation::new(
         (record.clone(), runs.fixture.node),
         NodeRouting::default(),

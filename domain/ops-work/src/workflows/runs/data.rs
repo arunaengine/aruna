@@ -16,6 +16,7 @@ use aruna_core::operation::Operation;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::checksum::HASH_SHA256;
+use aruna_core::structs::execution::job::input::{AREA_FOLDER, is_run_area};
 use aruna_core::structs::execution::workflow_run::{RunFile, RunOrigin, WorkflowRunRecord};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
@@ -55,15 +56,6 @@ use crate::workflows::CatalogError;
 
 /// The scheme of uploads only the coordinator held; they land in the run's area.
 pub const STAGING_SCHEME: &str = "aruna-staging://";
-/// The folder below the output prefix that holds the task files of every run.
-pub const AREA_FOLDER: &str = ".uwe/runs";
-
-/// Whether `key` sits inside any run's internal `.uwe/runs/` area.
-pub fn is_run_area(key: &str) -> bool {
-    let prefix = format!("{AREA_FOLDER}/");
-    let nested = format!("/{AREA_FOLDER}/");
-    key.starts_with(&prefix) || key.contains(&nested)
-}
 /// Keys one listing page of a data call reads.
 const LIST_KEYS: usize = 1000;
 
