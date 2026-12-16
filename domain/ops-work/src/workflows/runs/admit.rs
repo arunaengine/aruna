@@ -441,7 +441,7 @@ impl Operation for StartRunOperation {
             AdmitStep::DirAuth { view, scan } => self.check_entry(view, *scan, result),
             AdmitStep::Owner(view) => {
                 require_owner(result)?;
-                self.check_output(*view)
+                self.next_input(*view)
             }
             AdmitStep::Output(view) => {
                 require_bucket(result, MISSING_OUTPUT)?;
@@ -545,7 +545,7 @@ impl StartRunOperation {
 
     fn after_version(&mut self, view: VersionView) -> AdmitNext {
         let Some(key) = self.request.idempotency_key.clone() else {
-            return self.next_input(view);
+            return self.check_owner(view);
         };
         self.step = AdmitStep::Key(Box::new(view));
         let row = self.key_row(&key);
@@ -558,7 +558,7 @@ impl StartRunOperation {
     /// Reads the run a stored idempotency key started; an unknown key admits a new run.
     fn find_key(&mut self, view: Box<VersionView>, result: IoResult) -> AdmitNext {
         let Some(value) = result.value()? else {
-            return self.next_input(*view);
+            return self.check_owner(*view);
         };
         let known = RunKeyRecord::from_bytes(&value)?;
         self.step = AdmitStep::Existing {
@@ -584,7 +584,7 @@ impl StartRunOperation {
             Some(_) => Err(CatalogError::Conflict(
                 "the idempotency key started another run with other values".into(),
             )),
-            None => self.next_input(*view),
+            None => self.check_owner(*view),
         }
     }
 
@@ -614,6 +614,18 @@ impl StartRunOperation {
             )),
             ReconciledRun::Missing(_) | ReconciledRun::Deferred => Err(gone()),
         }
+    }
+
+    /// The run's group must own the output bucket before any input is read, also one naming the
+    /// same bucket, so another group's bucket answers as a missing one.
+    fn check_owner(&mut self, view: VersionView) -> AdmitNext {
+        let Some(output) = self.request.output.clone() else {
+            return self.next_input(view);
+        };
+        let scope = (self.request.group_id, self.node.0);
+        let owner = OutputAccessOperation::new(None, scope, &output.bucket);
+        self.step = AdmitStep::Owner(Box::new(view));
+        Ok(Next::Call(IoCall::child(owner)))
     }
 
     /// Checks READ on the next pinned input this node holds; inputs of other nodes are read
@@ -768,15 +780,7 @@ impl StartRunOperation {
             };
             return Ok(Next::Call(IoCall::child(access)));
         }
-        let Some(output) = self.request.output.clone() else {
-            return self.encryption(view);
-        };
-        // The run's group must own the output bucket before its write is checked, so another
-        // group's bucket answers as a missing one.
-        let scope = (self.request.group_id, self.node.0);
-        let owner = OutputAccessOperation::new(None, scope, &output.bucket);
-        self.step = AdmitStep::Owner(Box::new(view));
-        Ok(Next::Call(IoCall::child(owner)))
+        self.check_output(view)
     }
 
     /// Checks that the caller may write the output below its prefix.

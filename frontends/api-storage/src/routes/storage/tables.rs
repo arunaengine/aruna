@@ -579,6 +579,14 @@ pub async fn ingest_table(
     Path((bucket, namespace, table)): Path<(String, String, String)>,
     Json(request): Json<TableIngestRequest>,
 ) -> ServerResult<(StatusCode, Json<QueryJobAccepted>)> {
+    // A workspace named as the source too is checked before the source is read, so the source
+    // read cannot tell a bucket of another group from a missing one.
+    if request.source_bucket == request.workspace {
+        let names = (bucket.as_str(), namespace.as_str(), table.as_str());
+        let target = job_target(&state, &auth, names).await?;
+        group_write(&state, &auth, target.info.group_id).await?;
+        output_bucket(&state, &auth, target.info.group_id, &request.workspace).await?;
+    }
     let sources = BTreeMap::from([("source".to_string(), request.source)]);
     let source = admit_tables(&state, &auth, &request.source_bucket, &sources).await?;
     let source_table = source.tables.into_iter().next();
@@ -728,4 +736,81 @@ async fn table_job(
         resources,
     };
     submit(state, (auth, bearer), draft, planned).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::storage::writes::{WriteObjectInput, store_text};
+    use crate::tests::distributed::{BUCKET, bucket_info, node_state, write};
+    use aruna_core::keyspaces::{
+        BUCKET_ENCRYPTION_KEYSPACE, S3_BUCKET_KEYSPACE, TABLE_BUCKET_KEYSPACE,
+    };
+    use aruna_core::structs::storage::encryption::{BucketEncryption, EncryptionMode};
+    use aruna_core::structs::storage::table_bucket::{TablePointer, bucket_key, pointer_key};
+    use axum::response::IntoResponse;
+
+    // An ingest that names one bucket as its source and its workspace checks the workspace
+    // first, so a vault locked bucket of another group answers exactly as a missing one.
+    #[tokio::test]
+    async fn shared_source_hidden() {
+        let node = node_state().await;
+        let pointer = TablePointer {
+            table_uuid: "0198a5b2-7c1e-7000-8000-000000000002".to_string(),
+            format_version: 2,
+            sequence_number: 1,
+            metadata_location: format!("s3://{BUCKET}/_tables/lab/runs/metadata/00001.json"),
+            updated_at_ms: 1,
+        };
+        let written = WriteObjectInput {
+            bucket: BUCKET.into(),
+            key: pointer_key("lab", "runs"),
+            text: String::from_utf8(pointer.to_json().unwrap()).unwrap(),
+            content_type: None,
+            node_id: None,
+        };
+        let info = bucket_info(node.group_id, None);
+        let stored = store_text(&node.state, &node.owner, &info, written, Default::default());
+        stored.await.unwrap();
+        let row = TableBucket {
+            incarnation: 1,
+            created_at_ms: 1,
+            created_by: node.owner.user_id,
+        };
+        let (key, value) = (bucket_key(BUCKET), row.to_bytes().unwrap());
+        write(&node.state, TABLE_BUCKET_KEYSPACE, key, value).await;
+        let other = bucket_info(Ulid::from_bytes([40; 16]), None).to_bytes().unwrap();
+        write(&node.state, S3_BUCKET_KEYSPACE, "locked".into(), other).await;
+        let locked = BucketEncryption {
+            mode: EncryptionMode::VaultLocked,
+            ..BucketEncryption::default()
+        };
+        let locked = locked.to_bytes().unwrap();
+        write(&node.state, BUCKET_ENCRYPTION_KEYSPACE, "locked".into(), locked).await;
+        let mut answers = Vec::new();
+        for bucket in ["absent", "locked"] {
+            let request = TableIngestRequest {
+                source_bucket: bucket.into(),
+                source: TableSource::Key {
+                    key: "rows.parquet".into(),
+                    version_id: None,
+                },
+                sort_by: Vec::new(),
+                lookup: Vec::new(),
+                target_bytes: None,
+                workspace: bucket.into(),
+                resources: JobResources::default(),
+            };
+            let path = Path((BUCKET.to_string(), "lab".to_string(), "runs".to_string()));
+            let bearer = Extension(Some(ValidatedBearer::new_for_test("caller-token")));
+            let (state, auth) = (State(node.state.clone()), RealmAuth(node.owner.clone()));
+            let answer = ingest_table(state, auth, bearer, path, Json(request)).await;
+            let response = answer.expect_err("refused").into_response();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+            answers.push((status, body.unwrap()));
+        }
+        assert_eq!(answers[0].0, StatusCode::NOT_FOUND);
+        assert_eq!(answers[1], answers[0]);
+    }
 }

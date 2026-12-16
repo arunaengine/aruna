@@ -326,7 +326,8 @@ pub(super) fn log_calls() -> Vec<CoordinatorToHost> {
 }
 
 // An output bucket of another group answers exactly as a missing one, before its write is
-// checked, so the caller learns neither that it exists nor what it is.
+// checked and before an input that names the same bucket is read, so the caller learns neither
+// that it exists nor what it is.
 #[tokio::test]
 async fn foreign_output_hidden() {
     let runs = runs().await;
@@ -334,14 +335,30 @@ async fn foreign_output_hidden() {
     let context = &runs.fixture.context;
     aruna_runner::testing::seed_bucket(context, "foreign", group_b, bob, Vec::new()).await;
     let mut answers = Vec::new();
-    for bucket in ["absent", "foreign"] {
+    for (bucket, shared) in [
+        ("absent", false),
+        ("foreign", false),
+        ("absent", true),
+        ("foreign", true),
+    ] {
         let mut request = runs.request(None, json!({"message": "Hola"}));
         request.output.as_mut().unwrap().bucket = bucket.into();
+        if shared {
+            request.inputs.push(super::admit::PinnedInput {
+                name: "reads".into(),
+                bucket: bucket.into(),
+                key: "reads.fastq".into(),
+                version_id: Ulid::from_bytes([4; 16]),
+                source_node_id: None,
+            });
+        }
         answers.push(runs.start(&runs.fixture.alice, request).await);
     }
     let refusal = CatalogError::Invalid("the output bucket does not exist".into());
     assert_eq!(answers[0], Err(refusal));
-    assert_eq!(answers[1], answers[0]);
+    for answer in &answers[1..] {
+        assert_eq!(answer, &answers[0]);
+    }
 }
 
 // A table bucket of the run's group is refused as the output with its own refusal, once the
