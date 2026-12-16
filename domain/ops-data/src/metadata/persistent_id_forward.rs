@@ -37,7 +37,7 @@ use aruna_core::metadata::protocol::{
     PersistentIdResolution,
 };
 use aruna_ops_identity::auth::bearer_token::AccountDeactivatedOperation;
-use aruna_ops_identity::auth::error::{ArunaBearerError, AuthorizeError};
+use aruna_ops_identity::auth::error::{ArunaBearerError, AuthorizeError, PolicyEnforcementError};
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::forward::authorize::ForwardAuthError;
@@ -290,7 +290,7 @@ impl Operation for ServePidOperation {
             }
             ServeStage::Checked => match result.child::<(), AuthorizeError>()? {
                 Ok(()) => Ok(self.apply()),
-                Err(error) => Ok(Next::Done(forward_auth_error(error.into()))),
+                Err(error) => Ok(Next::Done(forward_auth_error(check_failure(error)))),
             },
             ServeStage::Answer => self.answered(result),
         }
@@ -550,9 +550,7 @@ impl Operation for LocalPidOperation {
             }
             LocalStage::Checked => {
                 let checked = result.child::<(), AuthorizeError>()?;
-                checked
-                    .map_err(ForwardAuthError::from)
-                    .map_err(write_denied)?;
+                checked.map_err(check_failure).map_err(write_denied)?;
                 self.answer()
             }
             LocalStage::Answer => match self.answered(result)? {
@@ -568,7 +566,7 @@ impl Operation for LocalPidOperation {
             }
             LocalStage::Reader(mapping) => {
                 let checked = result.child::<(), AuthorizeError>()?;
-                match checked.map_err(ForwardAuthError::from) {
+                match checked.map_err(check_failure) {
                     Ok(()) => Ok(shown(mapping)),
                     Err(ForwardAuthError::Forbidden) => self.admin_check(mapping),
                     Err(error) => Err(write_denied(error)),
@@ -576,9 +574,7 @@ impl Operation for LocalPidOperation {
             }
             LocalStage::Admin(mapping) => {
                 let checked = result.child::<(), AuthorizeError>()?;
-                checked
-                    .map_err(ForwardAuthError::from)
-                    .map_err(write_denied)?;
+                checked.map_err(check_failure).map_err(write_denied)?;
                 Ok(shown(mapping))
             }
         }
@@ -950,6 +946,17 @@ fn write_denied(error: ForwardAuthError) -> MetadataApiError {
     }
 }
 
+/// A failed check of a PID request: an unreadable policy state stays a retryable outage, never
+/// a refusal that hides an identifier or denies its change.
+fn check_failure(error: AuthorizeError) -> ForwardAuthError {
+    match error {
+        AuthorizeError::Policy(PolicyEnforcementError::Unavailable(reason)) => {
+            ForwardAuthError::Unavailable(reason)
+        }
+        error => ForwardAuthError::from(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1252,6 +1259,41 @@ mod tests {
             failed.next(broken),
             Err(MetadataApiError::ServiceUnavailable)
         );
+    }
+
+    #[test]
+    fn policy_outage_retryable() {
+        // An unreadable policy state is an outage at every PID check, never a refusal that would
+        // hide the mapping or deny the change.
+        let outage = || {
+            let down = PolicyEnforcementError::Unavailable("down".to_string());
+            child(Err::<(), _>(AuthorizeError::Policy(down)))
+        };
+        let unavailable: LocalTurn = Err(MetadataApiError::ServiceUnavailable);
+        let stranger = caller(4);
+        let mut reader = status_read(Some(stranger.clone()), mapping(false));
+        reader.next(row(Some(record(false)))).unwrap();
+        assert_eq!(reader.next(outage()), unavailable);
+        let mut admin = status_read(Some(stranger.clone()), mapping(false));
+        admin.next(row(Some(record(false)))).unwrap();
+        let asked = admin.next(denied());
+        assert_eq!(
+            asked,
+            asked_check(&stranger, &admin_path(), Permission::WRITE)
+        );
+        assert_eq!(admin.next(outage()), unavailable);
+        let request = PersistentIdRequest::AddIdentifiers {
+            identifiers: Vec::new(),
+            occurred_at_ms: 1,
+        };
+        let mut add = LocalPidOperation::new((realm(), None), document(), request, Some(stranger));
+        add.first().unwrap();
+        add.next(row(Some(record(false)))).unwrap();
+        assert_eq!(add.next(outage()), unavailable);
+        let mut serve = transition_read(node(9), mint_request());
+        serve.next(row(Some(record(false)))).unwrap();
+        let retryable = MetadataTransportMessage::ForwardedWriteUnavailable;
+        assert_eq!(serve.next(outage()), Ok(Next::Done(retryable)));
     }
 
     #[test]
