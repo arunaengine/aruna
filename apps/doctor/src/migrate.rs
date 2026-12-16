@@ -310,7 +310,8 @@ fn check_output(output: &MigrateOutput) -> Result<(), CliError> {
 }
 
 /// Migrates the node database at `database_path` and its document sync store, which is
-/// `<database_path>/document-sync` unless `named` names another folder.
+/// `<database_path>/document-sync` unless `named` names another folder. Rows without a node
+/// identity or a layout number are refused first, as the node refuses them.
 fn migrate_stores(
     database_path: &str,
     named: Option<&Path>,
@@ -318,6 +319,16 @@ fn migrate_stores(
     let db = OptimisticTxDatabase::builder(Path::new(database_path))
         .cache_size(aruna_core::persistence::CACHE_BYTES)
         .open()?;
+    node_layout::refuse_unidentified(&db)?;
+    run_steps(db, database_path, named)
+}
+
+/// Runs every step on the open node database `db` at `database_path` and on its sync store.
+fn run_steps(
+    db: OptimisticTxDatabase,
+    database_path: &str,
+    named: Option<&Path>,
+) -> Result<MigrateOutput, ExplorerError> {
     let layout_before = node_layout::stored_layout(&db)?;
     node_layout::refuse_newer(layout_before)?;
     let sync_path = named.map_or_else(
@@ -1435,9 +1446,13 @@ impl From<LegacyConflict> for ConflictRecord {
     }
 }
 
+/// The steps alone, for test databases that hold the rows of one step but no node identity.
 #[cfg(test)]
 fn migrate_output(database_path: &str) -> Result<MigrateOutput, ExplorerError> {
-    migrate_stores(database_path, None)
+    let db = OptimisticTxDatabase::builder(Path::new(database_path))
+        .cache_size(aruna_core::persistence::CACHE_BYTES)
+        .open()?;
+    run_steps(db, database_path, None)
 }
 
 #[cfg(test)]
