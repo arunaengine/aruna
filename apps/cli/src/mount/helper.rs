@@ -2,11 +2,6 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-// The macOS NetFS and Windows WNet calls are reachable only through FFI, so this module opts in
-// to unsafe code and keeps a SAFETY comment on every site.
-#![allow(unsafe_code)]
-#![deny(clippy::undocumented_unsafe_blocks)]
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -639,7 +634,11 @@ fn matches_share(source: &str, bucket: &str, prefix: &str) -> bool {
     }
 }
 
+// The macOS NetFS calls are reachable only through FFI, so this module opts in to unsafe code
+// and keeps a SAFETY comment on every site.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+#[deny(clippy::undocumented_unsafe_blocks)]
 mod macos_netfs {
     use std::ffi::c_void;
     use std::os::unix::ffi::OsStrExt;
@@ -852,7 +851,11 @@ mod macos_netfs {
     }
 }
 
+// The Windows WNet calls are reachable only through FFI, so this module opts in to unsafe code
+// and keeps a SAFETY comment on every site.
 #[cfg(windows)]
+#[allow(unsafe_code)]
+#[deny(clippy::undocumented_unsafe_blocks)]
 mod windows_net {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
