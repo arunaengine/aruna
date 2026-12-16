@@ -724,17 +724,18 @@ The node checks the storage layout number right after it opens its database, bef
 configuration and before any background work starts. If the number is missing or older than the
 release expects, the node does not start until `migrate` has run. It exits with code 81 and a
 message like this one, which a node prints on its first start after an upgrade from a release
-without layout numbers:
+with layout 1:
 
 ```text
-The database at /data has no storage layout number: a release from before layout numbers wrote it.
-This release expects layout 1. Run `aruna-doctor migrate /data` with this release, then start the
-node again. If migrate fails or lists unknown rows, keep this release stopped, restore the backup
-taken before the upgrade, start the previous release on it and report the listed rows.
+The database at /data holds storage layout 1, and this release expects layout 2. Run
+`aruna-doctor migrate /data` with this release, then start the node again. If migrate fails or
+lists unknown rows, keep this release stopped, restore the backup taken before the upgrade, start
+the previous release on it and report the listed rows.
 ```
 
-For older data with a number the message names both numbers, for example "holds storage layout 1,
-and this release expects layout 2". A database with a higher number than the release expects is
+For data of a release from before layout numbers the message says that the database has no
+storage layout number and names the one the release expects. A database with a higher number
+than the release expects is
 refused with the same exit code; start the newer release that wrote it. Exit code 81 means one of
 these two refusals, so a supervisor can tell "run `migrate`" apart from a crash (exit code 1). A
 new, empty database gets its number on the first start. A database that holds rows but neither a
@@ -749,6 +750,47 @@ of another layout in the same way as the node. They work only on a node that has
 they refuse a folder without a node database, such as an empty one, and write nothing there. Check
 `DATABASE_DIR` when they report that no node database was found. `topic purge`,
 `metadata repair-cursor` and `reclaim seed` refuse a database that a newer release wrote.
+
+#### Upgrading to storage layout 2
+
+Layout 2 stores the submitter's session with every job: its id and kind, nothing secret. The job
+spec, the local job record and each read grant of an input keep it, so a request policy that reads
+`request.session` gives the input reads of a run the same verdict at submission, at staging and on
+the node that serves a granted read. That session counts for the whole run, also when it ends
+before the run does. Roles and policies are checked again at run time as before.
+
+All nodes of a realm take this release together. The job control, metadata and native read
+protocols changed their versions (`aruna/job-control/3`, `aruna/metadata/3`, `aruna/native/2`).
+A node of an older release and a node of this release refuse each other on these protocols, so
+they exchange no jobs, no metadata requests and no granted reads. Stop every node of the realm,
+run `migrate` on each one, then start them. Update Aruna Desktop and `aruna-cli` to this release
+too.
+
+On each node, `migrate` does this at this upgrade:
+
+- Local job records, workflow runs and plugin task rows gain an empty session, also in the read
+  grants they hold. Nothing else in them changes.
+- Every job family whose signed spec the node holds is deleted, because the node that signed the
+  spec cannot sign it again. That removes the family's records, its pending and conflicting
+  records, outbox rows, witness deadlines and plan explains, the input pages only it names, and
+  its local job, cleanup and run crate job records with their index rows and reservations. The
+  family's aliases stay beside a finished prune tombstone. The output counts this in
+  `old_families_deleted`, `old_runs_deleted`, `families_tombstoned` and `run_crates_kept`.
+
+Users lose at this upgrade:
+
+- The status and history of every job submitted before it, finished or not. Its submitter reads
+  the job as pruned until the tombstone expires, anyone else reads that it was not found.
+- Every job that had not finished. It stops and does not resume, so submit it again.
+- Plugin tasks that were still being sent.
+
+What stays:
+
+- Every object a job wrote, and the run crate documents of finished runs.
+- Workflow runs with their outputs; their task jobs read as pruned. A resume or repeat of a run
+  admitted before the upgrade reuses the read grants of its remote inputs. Those grants no longer
+  verify, so the remote inputs are refused until the grants expire, after at most seven days. A
+  new run is not affected.
 
 #### A migrate that does not finish
 
