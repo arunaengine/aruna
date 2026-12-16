@@ -178,8 +178,6 @@ fn foreign_answer_refused() {
     let ExportMetadataResult::Full { record, jsonld } = export() else {
         unreachable!();
     };
-    let mut other = record.clone();
-    other.document_id = Ulid::from_parts(9, 9);
     let mut regraphed = record.clone();
     regraphed.graph_iri = MetadataRegistryRecord::graph_iri_for(Ulid::from_parts(9, 9));
     let answers = [
@@ -187,10 +185,7 @@ fn foreign_answer_refused() {
             record,
             jsonld: jsonld.clone(),
         },
-        ExportMetadataResult::Full {
-            record: other,
-            jsonld: jsonld.clone(),
-        },
+        export_of(Ulid::from_parts(9, 9)),
         ExportMetadataResult::Full {
             record: regraphed,
             jsonld,
