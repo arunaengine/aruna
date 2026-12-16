@@ -375,7 +375,7 @@ async fn mergeable(directory: &Path, old: &str, new: &str, token: &str) -> std::
         let bytes = crate::git::metadata_request(&format!("{url}{path}"), token, None).await?;
         Ok(serde_json::from_slice::<Value>(&bytes)?)
     };
-    // Scaffolded documents have no raw revision until their first replacement.
+    // The full view still answers when the raw view cannot, such as past its event replay budget.
     let current = match fetch("/rocrate?view=raw").await {
         Ok(mut view) => view["raw"].take(),
         Err(_) => fetch("/rocrate").await?["rocrate"].take(),

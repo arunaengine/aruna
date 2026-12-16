@@ -17,6 +17,8 @@ use ulid::Ulid;
 use super::*;
 use crate::device::replica::ReplicaOrigin;
 use crate::metadata::forward::holder_reads::peer_error_result;
+use crate::metadata::live_records::LiveRecordsError;
+use aruna_core::errors::StorageReadError;
 
 fn realm() -> RealmId {
     RealmId::from_bytes([1; 32])
@@ -124,6 +126,70 @@ fn other_caller_answers() {
     let mut routed = answered(UserId::local(Ulid::from_bytes([8; 16]), realm()));
     let results = vec![forwarded_export(node(2), Ok(Box::new(export())))];
     assert_eq!(routed.collect(results), Ok(Next::Done(export())));
+}
+
+#[test]
+fn device_matches_holder() {
+    // A document without a raw revision shows the same raw view from a holder's graph render
+    // and from a device replica that holds that render.
+    let ExportMetadataResult::Full { record, .. } = export() else {
+        unreachable!();
+    };
+    let jsonld = r#"{"@context":"https://w3id.org/ro/crate/1.2/context","@graph":[]}"#;
+    let request = ExportMetadataRequest {
+        view: RoCrateExportView::Raw,
+        ..export_request(record.document_id)
+    };
+    let mut holder = ExportOperation::new(realm(), request.clone());
+    holder.first().unwrap();
+    let answers = [
+        IoResult::Child(ChildOutcome::new(Ok::<
+            Option<ExportMetadataResult>,
+            MetadataApiError,
+        >(None))),
+        IoResult::Child(ChildOutcome::new(Ok::<_, LiveRecordsError>(Some(
+            record.clone(),
+        )))),
+        IoResult::Child(ChildOutcome::new(Ok::<_, MetadataApiError>(()))),
+        IoResult::Child(ChildOutcome::new(Ok::<_, StorageReadError>(true))),
+        IoResult::Event(Box::new(Event::Metadata(
+            MetadataEvent::RoCrateExportResult {
+                graph_iri: record.graph_iri.clone(),
+                jsonld: jsonld.to_string(),
+            },
+        ))),
+        IoResult::Child(ChildOutcome::new(Ok::<_, LiveRecordsError>(Some(
+            record.clone(),
+        )))),
+    ];
+    for answer in answers {
+        assert!(matches!(holder.next(answer), Ok(Next::Call(_))));
+    }
+    let rendered = holder.next(IoResult::Child(ChildOutcome::new(
+        Ok::<_, StorageReadError>(true),
+    )));
+
+    let mut replica = ReplicaRecord::new(
+        record.document_id,
+        record.group_id,
+        record.document_path.clone(),
+        ReplicaOrigin::Realm,
+    );
+    replica.record = Some(Box::new(record));
+    replica.displayed_jsonld = jsonld.to_string();
+    replica.dataset_digest = craqle::canonicalize_jsonld(jsonld)
+        .ok()
+        .map(|canonical| canonical.digest);
+    let mut device = DeviceExportOperation::new(replica, request);
+    assert!(matches!(device.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let shown = device.next(IoResult::Child(ChildOutcome::new(
+        Ok::<_, MetadataApiError>(()),
+    )));
+    assert!(matches!(
+        &shown,
+        Ok(Next::Done(ExportMetadataResult::Raw { .. }))
+    ));
+    assert_eq!(rendered, shown);
 }
 
 #[test]
