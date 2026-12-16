@@ -171,13 +171,8 @@ impl Operation for SubmitExternalOperation {
     }
 
     fn first(&mut self) -> SubmitNext {
-        if let SubmissionScope::Keyed(key) = &self.submission.scope
-            && key.starts_with(WORKFLOW_KEY_PREFIX)
-            && !self.local_family
-        {
-            return Err(SubmitJobError::InvalidWorkspace(format!(
-                "the idempotency key prefix `{WORKFLOW_KEY_PREFIX}` is reserved for workflow tasks"
-            )));
+        if !self.local_family {
+            check_namespace(&self.submission.scope)?;
         }
         let submission = &mut self.submission;
         let bucket = submission.workspace_bucket.clone();
@@ -525,6 +520,19 @@ fn unavailable(reason: &str) -> SubmitJobError {
     SubmitJobError::PlacementUnavailable(reason.to_string())
 }
 
+/// Refuses a key in the workflow task namespace. A workflow task's own submission, the only one
+/// that may use it, is admitted where it is made and never forwarded.
+pub(super) fn check_namespace(scope: &SubmissionScope) -> Result<(), SubmitJobError> {
+    if let SubmissionScope::Keyed(key) = scope
+        && key.starts_with(WORKFLOW_KEY_PREFIX)
+    {
+        return Err(SubmitJobError::InvalidWorkspace(format!(
+            "the idempotency key prefix `{WORKFLOW_KEY_PREFIX}` is reserved for workflow tasks"
+        )));
+    }
+    Ok(())
+}
+
 /// Key variants tried per family shard: with one shard held here, all of them miss with a chance
 /// below e^-64.
 const KEY_ROUNDS: u64 = 64;
@@ -589,6 +597,7 @@ mod tests {
     use aruna_core::request_policy::PolicyRequestExtras;
     use aruna_core::structs::execution::job::input::{OutputDestination, OutputSelection};
     use aruna_core::structs::identity::realm::RealmNodeKind;
+    use aruna_core::structs::placement::record::DEFAULT_SHARD_COUNT;
     use aruna_core::types::Value;
 
     fn submission(token: Option<AuthToken>) -> ExternalSubmission {
@@ -904,22 +913,38 @@ mod tests {
         config
     }
 
-    /// Answers the lookups of key variants, with a family found only under the key `found`, and
-    /// gives the call that follows them.
+    /// Answers the lookups of the variants of the test key `k`, each a one-row read below the
+    /// variant's submission in the family records, in variant order, with a family found only
+    /// under the key `found`, and gives the call that follows them.
     fn lookups(
         submit: &mut SubmitExternalOperation,
         mut next: SubmitNext,
         found: Option<&str>,
     ) -> SubmitNext {
-        let found = found.map(|key| {
+        let prefix_of = |key: &str| {
             let scope = SubmissionScope::Keyed(key.to_string());
             submission_prefix(submission_of(user(), &scope))
-        });
+        };
+        let rounds = KEY_ROUNDS * u64::from(DEFAULT_SHARD_COUNT);
+        let mut variants = vec![prefix_of("k")];
+        variants.extend((1..rounds).map(|n| prefix_of(&format!("k/{n}"))));
+        let found = found.map(prefix_of);
+        let mut last = None;
         loop {
-            let prefix = match next {
-                Ok(Next::Call(IoCall::Page { prefix, .. })) => prefix,
-                other => return other,
+            let prefix = match &next {
+                Ok(Next::Call(IoCall::Page { prefix, .. })) => prefix.clone(),
+                _ => return next,
             };
+            let page = IoCall::Page {
+                space: FAMILY_RECORD_KEYSPACE,
+                prefix: prefix.clone(),
+                after: None,
+                limit: 1,
+            };
+            assert_eq!(next, Ok(Next::Call(page)));
+            let variant = variants.iter().position(|candidate| *candidate == prefix);
+            assert!(variant.is_some() && variant > last, "{prefix:?}");
+            last = variant;
             let rows = if found.as_ref() == Some(&prefix) {
                 vec![(prefix, Value::from(b"claim".as_slice()))]
             } else {
