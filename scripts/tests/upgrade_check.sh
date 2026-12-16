@@ -207,9 +207,10 @@ case "$1" in
         mkdir -p "$data/keyspaces" "$data/document-sync" "$data/blobstore"
         touch "$data/version" "$data/document-sync/version" "$data/0.jnl"
         [[ -f "$data/blobstore/blob" ]] || echo blob >"$data/blobstore/blob"
-        [[ -f "$STATE/layout" ]] || echo "${STUB_OLD_LAYOUT:-null}" >"$STATE/layout"
+        # The old release wrote the previous layout number unless the case names another.
+        [[ -f "$STATE/layout" ]] || echo "${STUB_OLD_LAYOUT:-$((STUB_LAYOUT - 1))}" >"$STATE/layout"
         echo "rows of the old release" >"$STATE/rows-node"
-      elif [[ "$(cat "$STATE/layout")" != 1 && -z "${STUB_NO_REFUSAL:-}" ]]; then
+      elif [[ "$(cat "$STATE/layout")" != "$STUB_LAYOUT" && -z "${STUB_NO_REFUSAL:-}" ]]; then
         # A refused start may rotate Fjall files at the database root, which hold no rows.
         echo rotated >>"$data/0.jnl"
         [[ -z "${STUB_REFUSED_WRITES:-}" ]] || echo "row of a refused start" >>"$STATE/rows-node"
@@ -235,14 +236,16 @@ case "$1" in
         # Only a doctor in the network of the new node reaches it at the loopback address.
         if [[ "${ARUNA_TOKEN:-}" == stub-admin-token && -f "$STATE/serving" \
           && "$network" == "container:${name%-*}-new" ]]; then
-          echo '{"config": {}, "layout": {"expected": 1, "stored": null, "unread": "running"}, "endpoint_info": {}}'
+          printf '{"config": {}, "layout": {"expected": %s, "stored": null, "unread": "running"}, "endpoint_info": {}}\n' \
+            "$STUB_LAYOUT"
           exit 0
         fi
         # No node answers: the layout of the mounted data, then the failed request.
         if [[ -n "$data" && -z "${STUB_INFO_BLIND:-}" ]]; then
-          printf '{"layout": {"expected": 1, "stored": %s}}\n' "$(cat "$STATE/layout")"
+          printf '{"layout": {"expected": %s, "stored": %s}}\n' "$STUB_LAYOUT" "$(cat "$STATE/layout")"
         else
-          echo '{"layout": {"expected": 1, "stored": null, "unread": "no database at /data"}}'
+          printf '{"layout": {"expected": %s, "stored": null, "unread": "no database at /data"}}\n' \
+            "$STUB_LAYOUT"
         fi
         echo "error: request to http://127.0.0.1/api/v1/system/info failed" >&2
         exit 1
@@ -263,9 +266,9 @@ case "$1" in
         elif [[ -n "${STUB_REMIGRATE_TOUCH:-}" ]]; then
           echo changed >>"$data/blobstore/blob"
         fi
-        echo 1 >"$STATE/layout"
+        echo "$STUB_LAYOUT" >"$STATE/layout"
         printf '{"layout_before": %s, "layout_after": %s, "unknown_rows": []}\n' \
-          "$before" "${STUB_LAYOUT_AFTER:-1}"
+          "$before" "${STUB_LAYOUT_AFTER:-$STUB_LAYOUT}"
         ;;
       snapshot)
         # A counter stands in for the creation time in the 27 byte header, so headers differ.
@@ -510,7 +513,8 @@ run_check() {
   done
   shift
   OUT="$(env PATH="$FAKE_BIN:$PATH" STATE="$STATE" TRACE="$TRACE" CALLS="$CALLS" RUNS="$RUNS" \
-    PROXIED="$PROXIED" STUB_NEW_IMAGE="$NEW" ${extra[@]+"${extra[@]}"} bash "$SCRIPT" "$@" 2>&1)"
+    PROXIED="$PROXIED" STUB_NEW_IMAGE="$NEW" STUB_LAYOUT="$LAYOUT" ${extra[@]+"${extra[@]}"} \
+    bash "$SCRIPT" "$@" 2>&1)"
   RC=$?
 }
 
@@ -528,6 +532,10 @@ evidence() {
 
 write_stubs
 : >"$PROXIED"
+# The new image expects the layout number of this build; the old release wrote the one before.
+LAYOUT="$(sed -n 's/^pub const LAYOUT_NUMBER: u32 = \([0-9]*\);$/\1/p' \
+  "$ROOT_DIR/domain/core/src/structs/identity/node_layout.rs")"
+[[ "$LAYOUT" =~ ^[0-9]+$ ]] || { echo "no layout number in node_layout.rs" >&2; exit 1; }
 SNAPSHOTS="doctor $NEW snapshot /data /digest/node
 doctor $NEW snapshot /data/document-sync /digest/document-sync"
 DOCTOR_USER="user=$(id -u):$(id -g) "
@@ -544,7 +552,7 @@ check_eq "missing new image fails" 1 "$RC"
 check_has "missing new image is named" "$OUT" "--new-image or ARUNA_UPGRADE_NEW_IMAGE is required"
 check_eq "argument errors run no docker command" "" "$(cat "$TRACE")"
 
-# Case 2: a full upgrade from a release before layout numbers runs every step in order.
+# Case 2: a full upgrade from the release of the previous layout runs every step in order.
 run_check ARUNA_UPGRADE_OLD_IMAGE="$OLD" ARUNA_UPGRADE_NEW_IMAGE="$NEW" --
 check_eq "upgrade passes" 0 "$RC"
 check_has "upgrade prints the pass line" "$OUT" "PASS upgrade check from $OLD to $NEW"
@@ -573,7 +581,8 @@ rm refused
 rm new
 network rm"
 check_eq "steps run in the documented order" "$expected_trace" "$(cat "$TRACE")"
-check_has "the refusal names the layout numbers" "$OUT" "the old data holds layout null; the new image expects layout 1"
+check_has "the refusal names the layout numbers" "$OUT" \
+  "the old data holds layout $((LAYOUT - 1)); the new image expects layout $LAYOUT"
 check_has "the refusal is checked" "$OUT" "refused the old data with exit code 81 and changed nothing"
 check_has "the second migrate is checked" "$OUT" "a second run changed nothing"
 check_eq "every write goes to the old node" "" \
@@ -690,7 +699,7 @@ run_check STUB_LOSE_KEY=notes/readme.txt -- --old-image "$OLD" --new-image "$NEW
 check_eq "a lost object fails the check" 1 "$RC"
 check_has "the comparison names the object" "$OUT" "-object notes/readme.txt"
 check_has "the failure prints the fail line" "$OUT" "FAIL upgrade check from $OLD to $NEW"
-check_has "the failure prints the migrate report" "$OUT" '"layout_after": 1'
+check_has "the failure prints the migrate report" "$OUT" "\"layout_after\": $LAYOUT"
 check_has "the failure prints the log of the new node" "$OUT" "Last log lines of"
 check_eq "a failed run removes every container" "rm old
 rm refused
@@ -721,10 +730,15 @@ for change in "body:-object data/sequence.txt sha256" "size:-object data/sequenc
 done
 
 # Case 9: when both images expect one layout number, the new image starts without a refusal.
-run_check STUB_OLD_LAYOUT=1 -- --old-image "$OLD" --new-image "$NEW"
+run_check STUB_OLD_LAYOUT="$LAYOUT" -- --old-image "$OLD" --new-image "$NEW"
 check_eq "an upgrade within one layout passes" 0 "$RC"
 check_lacks "no refusal is started" "$(cat "$TRACE")" "wait refused"
 check_has "the shared layout is logged" "$OUT" "both images expect one layout number"
+# Data of a release before layout numbers is refused and migrated the same way.
+run_check STUB_OLD_LAYOUT=null -- --old-image "$OLD" --new-image "$NEW"
+check_eq "an upgrade from before layout numbers passes" 0 "$RC"
+check_has "the missing number is named" "$OUT" \
+  "the old data holds layout null; the new image expects layout $LAYOUT"
 
 # Case 10: every way the layout gate can break fails the check before the new node serves.
 run_check STUB_NO_REFUSAL=1 -- --old-image "$OLD" --new-image "$NEW"
@@ -740,9 +754,10 @@ check_has "the written row is named" "$OUT" "the refused start changed the data 
 run_check STUB_INFO_BLIND=1 -- --old-image "$OLD" --new-image "$NEW"
 check_eq "an unread layout fails" 1 "$RC"
 check_has "the unread layout is named" "$OUT" "could not read the layout: no database at /data"
-run_check STUB_LAYOUT_AFTER=2 -- --old-image "$OLD" --new-image "$NEW"
+run_check STUB_LAYOUT_AFTER=$((LAYOUT + 1)) -- --old-image "$OLD" --new-image "$NEW"
 check_eq "a migrate report with another layout fails" 1 "$RC"
-check_has "the reported layout is named" "$OUT" "layout_after is 2 instead of 1"
+check_has "the reported layout is named" "$OUT" \
+  "layout_after is $((LAYOUT + 1)) instead of $LAYOUT"
 run_check STUB_REMIGRATE_TOUCH=1 -- --old-image "$OLD" --new-image "$NEW"
 check_eq "a second migrate that changes data fails" 1 "$RC"
 check_has "the second migrate change is named" "$OUT" "a second aruna-doctor migrate changed the data"
