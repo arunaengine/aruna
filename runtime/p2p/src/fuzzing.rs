@@ -131,7 +131,11 @@ fn sent_stream(bytes: &[u8]) -> Option<BiStream> {
     peer.write_all(bytes).now_or_never()?.ok()?;
     let cancellation = Arc::new(StreamCancellation::default());
     let receiver = RecvStream::Local(Some(pipe), cancellation.clone());
-    Some(BiStream(SendStream::Local(None, cancellation), receiver, None))
+    Some(BiStream(
+        SendStream::Local(None, cancellation),
+        receiver,
+        None,
+    ))
 }
 
 /// An accepted value re-encodes to bytes that decode to the same value.
