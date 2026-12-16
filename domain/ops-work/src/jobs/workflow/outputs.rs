@@ -11,20 +11,20 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::effect::{ComputeAnswer, ComputeRequest, OutputBody, OutputFailure};
 use aruna_core::compute::{FenceContext, has_wildcard};
 use aruna_core::effects::Effect;
-use aruna_core::errors::AuthorizationError;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::jobs::{JobEffect, JobEvent};
 use aruna_core::operation::Operation;
+use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::execution::job::family::MAX_EXECUTION_OUTPUTS;
 use aruna_core::structs::execution::job::input::{ExecutionSpec, OutputSelection};
 use aruna_core::structs::execution::job::local::{
     AttemptControl, JobError, JobRecord, OutputObject,
 };
-use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
-use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
+use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::distribution::hint::SetHint;
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::origin::VersionOrigin;
@@ -39,11 +39,12 @@ use ulid::Ulid;
 use super::compute::{attempt_call, compute_answer};
 use super::credential::RunIdentity;
 use super::workspace::{
-    authorization_error, bucket_lookup_error, capture_cancelled, destination_of,
-    distinct_selections, expand_selection, gate_error, gate_stopped, output_metadata,
-    output_object, output_read_error, output_replication_error, output_stage_bucket,
-    put_object_error, routing_error,
+    bucket_lookup_error, capture_cancelled, destination_of, distinct_selections, expand_selection,
+    gate_error, gate_stopped, output_metadata, output_object, output_read_error,
+    output_replication_error, output_stage_bucket, put_object_error, routing_error,
+    write_check_error,
 };
+use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 use crate::jobs::store::job_calls::reserve_output_commits;
 use crate::jobs::store::mutation_error::JobMutationError;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
@@ -61,9 +62,6 @@ use aruna_ops_data::s3::object::delete::{
 };
 use aruna_ops_data::s3::object::put::{
     PutObjectConfig, PutObjectError, PutObjectInput, PutObjectOperation, PutObjectResult,
-};
-use aruna_ops_identity::auth::check_permissions::{
-    CheckPermissionsConfig, CheckPermissionsOperation,
 };
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::groups::routing::{
@@ -449,17 +447,22 @@ impl Operation for PutOutputOperation {
         }
         let (bucket, key) = self.destination();
         let (bucket, key) = (bucket.to_string(), key.to_string());
-        self.write_bucket = bucket.clone();
+        // The write is checked when it happens, so a policy added since the submission holds.
+        let writer = OutputWriter {
+            auth: scope.auth(),
+            extras: PolicyRequestExtras::operation("s3.PutObject"),
+        };
+        let place = (scope.run.group_id, scope.run.node_id);
+        let check = OutputAccessOperation::new(Some(writer), place, &bucket).with_key(&key);
+        self.write_bucket = bucket;
         self.write_key = key;
-        let read = GetBucketOperation::new(bucket);
-        self.call(PutStep::Bucket, IoCall::child(read))
+        self.call(PutStep::Access, IoCall::child(check))
     }
 
     fn next(&mut self, result: IoResult) -> PutNext {
         match std::mem::replace(&mut self.step, PutStep::Announce) {
             PutStep::Stage => self.stage_created(result),
-            PutStep::Bucket => self.bucket_read(result),
-            PutStep::Allowed => self.write_allowed(result),
+            PutStep::Access => self.write_allowed(result),
             PutStep::Config => self.quota_read(result),
             PutStep::Fetch => self.output_fetched(result),
             PutStep::Routing => self.routing_read(result),
@@ -657,42 +660,29 @@ impl PutOutputOperation {
         }
     }
 
-    fn bucket_read(&mut self, result: IoResult) -> PutNext {
-        let scope = self.scope.clone();
-        let info = result
-            .child::<BucketInfo, GetBucketError>()?
-            .map_err(|error| bucket_lookup_error("output", error))?;
-        if info.group_id != scope.run.group_id {
-            return Err(JobError::permanent(
-                "output bucket is outside the execution group",
-            ));
-        }
-        let (bucket, key) = self.destination();
-        let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
-            auth_context: scope.auth(),
-            path: object_permission_path(
-                scope.run.realm_id,
-                scope.run.group_id,
-                scope.run.node_id,
-                bucket,
-                key,
-            ),
-            required_permission: Permission::WRITE,
-        });
-        self.call(PutStep::Allowed, IoCall::child(check))
+    fn write_allowed(&mut self, result: IoResult) -> PutNext {
+        let checked = result.child::<BucketInfo, OutputAccessError>()?;
+        checked.map_err(|error| self.access_error(error))?;
+        self.read_config()
     }
 
-    fn write_allowed(&mut self, result: IoResult) -> PutNext {
-        let allowed = result
-            .child::<bool, AuthorizationError>()?
-            .map_err(|error| authorization_error("output", error))?;
-        if !allowed {
-            let (bucket, key) = self.destination();
-            return Err(JobError::permanent(format!(
-                "output {bucket}/{key} access denied"
-            )));
+    /// A denied write fails the output for good; a check that decided nothing may retry.
+    fn access_error(&self, error: OutputAccessError) -> JobError {
+        let (bucket, key) = self.destination();
+        match error {
+            OutputAccessError::NotFound(_) => {
+                bucket_lookup_error("output", GetBucketError::NotFound)
+            }
+            OutputAccessError::Lookup { source, .. } => bucket_lookup_error("output", source),
+            OutputAccessError::OtherGroup(_) => {
+                JobError::permanent("output bucket is outside the execution group")
+            }
+            OutputAccessError::Denied { .. } => {
+                JobError::permanent(format!("output {bucket}/{key} access denied"))
+            }
+            OutputAccessError::Check { source, .. } => write_check_error("output", source),
+            OutputAccessError::Io(error) => JobError::from(error),
         }
-        self.read_config()
     }
 
     fn quota_read(&mut self, result: IoResult) -> PutNext {
@@ -818,8 +808,7 @@ impl PutOutputOperation {
 #[derive(Debug, PartialEq)]
 enum PutStep {
     Stage,
-    Bucket,
-    Allowed,
+    Access,
     Config,
     Fetch,
     Routing,
