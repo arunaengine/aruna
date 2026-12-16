@@ -613,7 +613,10 @@ mod tests {
             expression: format!("permission == 'read' && path == '{group}'"),
             enabled: true,
         });
-        let (key, value) = (realm_id.as_bytes().to_vec(), config.to_bytes(&actor).unwrap());
+        let (key, value) = (
+            realm_id.as_bytes().to_vec(),
+            config.to_bytes(&actor).unwrap(),
+        );
         write(&node.state, REALM_CONFIG_KEYSPACE, key, value).await;
         assert_eq!(sql_answer(&node, &node.owner, BUCKET).await, before);
     }

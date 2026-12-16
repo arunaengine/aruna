@@ -868,7 +868,9 @@ mod tests {
             let scope = (payload().group_id, node(1));
             let mut check = OutputAccessOperation::new(None, scope, "lake");
             check.first().expect("the bucket is read");
-            check.next(child(found)).expect_err("no bucket of the group")
+            check
+                .next(child(found))
+                .expect_err("no bucket of the group")
         };
         for missing in [true, false] {
             let refused = owner_waiting().next(child(Err::<BucketInfo, _>(checked(missing))));
