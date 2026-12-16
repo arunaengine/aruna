@@ -1074,6 +1074,7 @@ struct Placed {
     mode: &'static str,
     staged_bytes: u64,
     /// The child's own spec keeps its work folder in the run area of the node that runs it.
+    /// A restricted run's later tasks may not read that area on another node.
     run_area: bool,
 }
 

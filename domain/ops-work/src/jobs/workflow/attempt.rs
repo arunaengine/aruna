@@ -76,6 +76,7 @@ impl AttemptScope {
             run: self.run(record)?,
             routing: self.wiring.routing.clone(),
             until_stop,
+            restrictions: None,
         })
     }
 }
