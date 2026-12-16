@@ -389,6 +389,46 @@ mod tests {
         );
     }
 
+    // The writer's session reaches the request policies: a policy that requires a portal session
+    // admits the writer that carries one and refuses the same caller without it.
+    #[tokio::test]
+    async fn session_reaches_policies() {
+        use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+        use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+        use aruna_runner::testing::{seed_bucket, seed_open_access, test_context};
+        use aruna_storage::storage::memory::MemoryStorage;
+
+        let context = test_context(MemoryStorage::open());
+        let policy = RequestPolicy {
+            policy_id: Ulid::from_parts(3, 3),
+            name: "portal-writes".to_string(),
+            kind: PolicyKind::Require,
+            when: None,
+            expression: "request.session.kind == 'portal'".to_string(),
+            enabled: true,
+        };
+        let scope = (REALM, group(), node(1));
+        let owner = seed_open_access(&context, scope, "none/**", None, vec![policy]).await;
+        seed_bucket(&context, "dest", group(), owner.user_id, Vec::new()).await;
+        let mut portal = owner.clone();
+        portal.session = Some(SessionRef {
+            sid: "portal-session".to_string(),
+            kind: SessionKind::Portal,
+            name: None,
+            via: None,
+        });
+        let checked = |auth: AuthContext| {
+            let writer = Some(OutputWriter::submitter(auth));
+            let check = OutputAccessOperation::new(writer, (group(), node(1)), "dest");
+            aruna_runner::driver::drive(check, &context)
+        };
+        let admitted = checked(portal).await.expect("admitted");
+        assert_eq!(admitted.group_id, group());
+        let refused = checked(owner).await.expect_err("refused");
+        let denied = SubmitJobError::OutputDenied("s3://dest".to_string());
+        assert_eq!(SubmitJobError::from(refused), denied);
+    }
+
     // Without a writer only the record is checked; an answer of another kind is refused.
     #[test]
     fn record_only_check() {
