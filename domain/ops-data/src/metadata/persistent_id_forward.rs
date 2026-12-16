@@ -18,6 +18,7 @@ use aruna_core::structs::placement::record::{
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structured_id::{MetaResourceId, StructuredId};
+use aruna_core::user::id::UserId;
 use tracing::warn;
 use ulid::Ulid;
 
@@ -35,7 +36,8 @@ use aruna_core::metadata::protocol::{
     MetadataReadError, MetadataTransportMessage, PersistentIdOutcome, PersistentIdRequest,
     PersistentIdResolution,
 };
-use aruna_ops_identity::auth::error::AuthorizeError;
+use aruna_ops_identity::auth::bearer_token::AccountDeactivatedOperation;
+use aruna_ops_identity::auth::error::{ArunaBearerError, AuthorizeError};
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::forward::authorize::ForwardAuthError;
@@ -221,12 +223,16 @@ pub struct ServePidOperation {
     auth_token: Option<AuthToken>,
     /// Whether the sender is an infrastructure node; a device's internal token is its owner's.
     infrastructure: bool,
+    /// The owner of a sending device, whose own token alone the device may forward.
+    owner: Option<UserId>,
     stage: ServeStage,
 }
 
 #[derive(Debug, PartialEq)]
 enum ServeStage {
     Config,
+    /// A device's bearer waits for its owner's account status.
+    Owner,
     Reader,
     Read,
     Caller,
@@ -254,6 +260,11 @@ impl Operation for ServePidOperation {
                 let config = config.inspect_err(config_unavailable).ok();
                 Ok(self.configured(config))
             }
+            ServeStage::Owner => match result.child::<bool, ArunaBearerError>()? {
+                Ok(false) => Ok(self.dispatch()),
+                Ok(true) => Ok(self.refused(ForwardAuthError::Unauthorized)),
+                Err(error) => Ok(self.refused(ForwardAuthError::Unavailable(error.to_string()))),
+            },
             ServeStage::Reader => match result.child::<AuthContext, ForwardAuthError>()? {
                 Ok(auth) => {
                     self.stage = ServeStage::Read;
@@ -310,6 +321,7 @@ impl ServePidOperation {
             request,
             auth_token,
             infrastructure: false,
+            owner: None,
             stage: ServeStage::Config,
         })
     }
@@ -342,12 +354,23 @@ impl ServePidOperation {
             return Next::Done(MetadataTransportMessage::ForwardedWriteUnavailable);
         }
         self.infrastructure = is_sync_eligible(&config, self.peer);
+        self.owner = config.node_kind(&self.peer).and_then(|kind| kind.owner());
+        let bearer = matches!(self.auth_token, Some(AuthToken::Bearer(_)));
+        let resolve = matches!(self.request, PersistentIdRequest::Resolve { .. });
+        // Only cutoffs judge a bearer, so a device forwards one only while its owner is active.
+        if let Some(owner) = self.owner.filter(|_| bearer && !resolve) {
+            self.stage = ServeStage::Owner;
+            return Next::Call(IoCall::child(AccountDeactivatedOperation::new(&owner)));
+        }
+        self.dispatch()
+    }
+
+    /// Resolves the caller the token names, or answers a request that needs none.
+    fn dispatch(&mut self) -> Next<MetadataTransportMessage> {
         // A status read shows a private mapping only to the caller its token names.
         if let (PersistentIdRequest::Status, Some(token)) = (&self.request, &self.auth_token) {
             self.stage = ServeStage::Reader;
-            let token = Some(token.clone());
-            let caller = ForwardedCallerOperation::for_token(self.peer, realm_id, token);
-            return Next::Call(IoCall::child(caller));
+            return self.caller_check(Some(token.clone()));
         }
         if matches!(
             self.request,
@@ -357,9 +380,27 @@ impl ServePidOperation {
             return Next::Call(self.local(None));
         }
         self.stage = ServeStage::Caller;
-        let caller =
-            ForwardedCallerOperation::for_token(self.peer, realm_id, self.auth_token.clone());
+        self.caller_check(self.auth_token.clone())
+    }
+
+    /// The caller `token` names; a device forwards only its owner's, as for other forwarded writes.
+    fn caller_check(&self, token: Option<AuthToken>) -> Next<MetadataTransportMessage> {
+        let (realm_id, _) = self.node;
+        let caller = match (self.owner, token) {
+            (Some(_), Some(token)) => {
+                ForwardedCallerOperation::owner_token(self.peer, realm_id, token)
+            }
+            (_, token) => ForwardedCallerOperation::for_token(self.peer, realm_id, token),
+        };
         Next::Call(IoCall::child(caller))
+    }
+
+    /// A caller refused before its request ran, answered as that request expects.
+    fn refused(&self, error: ForwardAuthError) -> Next<MetadataTransportMessage> {
+        match self.request {
+            PersistentIdRequest::Status => Self::served(Err(read_error(write_denied(error)))),
+            _ => Next::Done(forward_auth_error(error)),
+        }
     }
 
     fn caller(&mut self, auth: AuthContext) -> Next<MetadataTransportMessage> {
@@ -922,7 +963,6 @@ mod tests {
         PlacementRef,
     };
     use aruna_core::structured_id::{BucketId, PlacementHandle, StructuredId};
-    use aruna_core::user::id::UserId;
     use aruna_ops_identity::forward::write_peer::WritePeerOperation;
 
     type LocalTurn = Result<Next<PersistentIdOutcome>, MetadataApiError>;
@@ -1314,7 +1354,7 @@ mod tests {
         let owner = caller(2);
         let token = AuthToken::internal(owner.clone());
         let mut serve = forwarded(Some(token.clone()), PersistentIdRequest::Status);
-        let resolve = ForwardedCallerOperation::for_token(node(9), realm(), Some(token));
+        let resolve = ForwardedCallerOperation::owner_token(node(9), realm(), token);
         assert_eq!(
             serve.next(config_answer()),
             Ok(Next::Call(IoCall::child(resolve)))
@@ -1333,8 +1373,7 @@ mod tests {
     fn refused_device_unauthorized() {
         // The caller check is the peer check that refuses a device of a deactivated owner.
         let token = AuthToken::internal(caller(2));
-        let mut resolve =
-            ForwardedCallerOperation::for_token(node(9), realm(), Some(token.clone()));
+        let mut resolve = ForwardedCallerOperation::owner_token(node(9), realm(), token.clone());
         let peer_check = WritePeerOperation::new(node(9), token.clone());
         assert_eq!(resolve.first(), Ok(Next::Call(IoCall::child(peer_check))));
         let mut serve = forwarded(Some(token), PersistentIdRequest::Status);
@@ -1369,7 +1408,10 @@ mod tests {
         let owner = caller(2);
         let token = AuthToken::internal(owner.clone());
         let mut serve = sent_by(peer, Some(token.clone()), request);
-        let resolve = ForwardedCallerOperation::for_token(peer, realm(), Some(token));
+        let resolve = match peer == node(9) {
+            true => ForwardedCallerOperation::owner_token(peer, realm(), token),
+            false => ForwardedCallerOperation::for_token(peer, realm(), Some(token)),
+        };
         assert_eq!(
             serve.next(config_answer()),
             Ok(Next::Call(IoCall::child(resolve)))
@@ -1428,6 +1470,38 @@ mod tests {
             let answer = serve.next(row(Some(record(false))));
             assert_eq!(answer, applied(request));
         }
+    }
+
+    #[test]
+    fn device_bearer_bound() {
+        // A device forwards a bearer only while its owner is active, and then only the owner's
+        // own; an infrastructure node forwards any caller's bearer unchecked as before.
+        let bearer = AuthToken::bearer("caller-token").unwrap();
+        let status = || IoCall::child(AccountDeactivatedOperation::new(&caller(2).user_id));
+        let mut active = forwarded(Some(bearer.clone()), mint_request());
+        assert_eq!(active.next(config_answer()), Ok(Next::Call(status())));
+        let bound = ForwardedCallerOperation::owner_token(node(9), realm(), bearer.clone());
+        let answer = active.next(child(Ok::<_, ArunaBearerError>(false)));
+        assert_eq!(answer, Ok(Next::Call(IoCall::child(bound))));
+        let status_answer = |request, deactivated: Result<bool, ArunaBearerError>| {
+            let mut serve = forwarded(Some(bearer.clone()), request);
+            assert_eq!(serve.next(config_answer()), Ok(Next::Call(status())));
+            serve.next(child(deactivated))
+        };
+        let unauthorized = MetadataTransportMessage::ForwardedWriteDenied {
+            error: WriteAuthError::Unauthorized,
+        };
+        let refused = status_answer(mint_request(), Ok(true));
+        assert_eq!(refused, Ok(Next::Done(unauthorized)));
+        let hidden = status_answer(PersistentIdRequest::Status, Ok(true));
+        assert_eq!(hidden, forwarded_answer(Err(MetadataReadError::Unauthorized)));
+        // A failed status read is the node's outage, never a refusal.
+        let failed = status_answer(mint_request(), Err(ArunaBearerError::RevocationUnavailable));
+        let unavailable = MetadataTransportMessage::ForwardedWriteUnavailable;
+        assert_eq!(failed, Ok(Next::Done(unavailable)));
+        let mut server = sent_by(node(1), Some(bearer.clone()), mint_request());
+        let any = ForwardedCallerOperation::for_token(node(1), realm(), Some(bearer));
+        assert_eq!(server.next(config_answer()), Ok(Next::Call(IoCall::child(any))));
     }
 
     #[test]
