@@ -168,7 +168,7 @@ async fn oversized_answer_refused() {
 
 // A holder that never answers fails the exchange at its one deadline.
 #[tokio::test(start_paused = true)]
-async fn silent_holder_times_out() {
+async fn silent_holder_fails() {
     let (mut asker, _holder) = stream_pair();
     let frame = encode_frame(&request(), MAX_REQUEST_SIZE).expect("encode request");
     let exchange = exchange_header(&mut asker, &frame);
