@@ -115,13 +115,14 @@ pub(super) async fn output_bucket(
     group_id: Ulid,
     bucket: &str,
 ) -> ServerResult<()> {
-    refuse_table(state, bucket).await?;
-    readable_bucket(state, bucket).await?;
-    // The run's own check, made here as well so a refused caller gets nothing planned or stored.
+    // The run's own check, made here as well so a refused caller gets nothing planned or stored,
+    // and first, so a bucket of another group answers as a missing one before its type is read.
     let writer = OutputWriter::submitter(auth.clone());
     let check = OutputAccessOperation::new(Some(writer), (group_id, state.get_node_id()), bucket);
     let checked = aruna_runner::driver::drive(check, state.get_ctx().as_ref()).await;
     checked.map_err(|error| job_error(JobRequestError::from_submit(error.into())))?;
+    refuse_table(state, bucket).await?;
+    readable_bucket(state, bucket).await?;
     Ok(())
 }
 
@@ -470,5 +471,60 @@ mod tests {
         let spec = job_spec(&draft(), "query@sha256:0", Vec::new(), BTreeMap::new());
         assert_eq!(spec.entrypoint, Some(vec![binary.to_string()]));
         assert_eq!(spec.command, ["query-job", SPEC_PATH]);
+    }
+
+    // An output bucket of another group, a table bucket among them, is refused exactly as a
+    // missing one, before its type or its vault lock is read.
+    #[tokio::test]
+    async fn hides_foreign_outputs() {
+        use crate::tests::routes::{test_state, test_storage};
+        use aruna_core::effects::StorageEffect;
+        use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
+        use aruna_core::structs::identity::auth::NodeCapabilities;
+        use aruna_core::structs::identity::realm::RealmId;
+        use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
+        use aruna_core::user::id::UserId;
+        use aruna_runner::testing::{seed_bucket, test_context};
+        use axum::response::IntoResponse;
+        use std::str::FromStr;
+
+        let realm = RealmId([5; 32]);
+        let hex = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let node = NodeId::from_str(hex).expect("node id");
+        let (group, other) = (Ulid::from_parts(1, 1), Ulid::from_parts(1, 2));
+        let user = UserId::default();
+        let mut answers = Vec::new();
+        for (foreign, table) in [(false, false), (true, false), (true, true)] {
+            let (_dir, storage) = test_storage();
+            let context = Arc::new(test_context(storage));
+            let capabilities = NodeCapabilities::user_node(realm).expect("capabilities");
+            let state = test_state(context.clone(), realm, node, capabilities).await;
+            if foreign {
+                seed_bucket(&context, "lake", other, user, Vec::new()).await;
+            }
+            if table {
+                let row = TableBucket {
+                    incarnation: 1,
+                    created_at_ms: 1,
+                    created_by: user,
+                };
+                let effect = StorageEffect::Write {
+                    key_space: TABLE_BUCKET_KEYSPACE,
+                    key: bucket_key("lake").into(),
+                    value: row.to_bytes().expect("table row").into(),
+                    txn_id: None,
+                };
+                let _ = context.storage_handle.send_storage_effect(effect).await;
+            }
+            let auth = AuthContext::new(user, realm);
+            let refused = output_bucket(&state, &auth, group, "lake").await;
+            let response = refused.expect_err("refused").into_response();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+            answers.push((status, body.expect("body")));
+        }
+        assert_eq!(answers[0].0, StatusCode::BAD_REQUEST);
+        assert_eq!(answers[1], answers[0]);
+        assert_eq!(answers[2], answers[0]);
     }
 }
