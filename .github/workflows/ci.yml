@@ -1299,6 +1299,13 @@ jobs:
           cargo +nightly-2026-12-14 fmt --manifest-path apps/coordinator/Cargo.toml -- --check
           cargo +nightly-2026-12-14 fmt --manifest-path fuzz/Cargo.toml -- --check
 
+      # The seed example is linked, and .cargo/config.toml links with clang and mold.
+      - name: Install mold
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends mold
+
       # The fuzz targets call entry points that only `--cfg fuzzing` builds, as cargo fuzz does.
       # The kpabe seeds must equal what the fixture writes, so the envelope keeps known answers.
       - name: Check the fuzz crate and its seeds
