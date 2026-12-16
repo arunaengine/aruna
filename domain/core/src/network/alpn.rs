@@ -95,11 +95,11 @@ impl Alpn {
             Alpn::Dht => b"aruna/dht/2",
             Alpn::Bao => b"aruna/bao/2",
             Alpn::DocumentSync => irokle::net::IROKLE_SYNC_ALPN,
-            Alpn::Metadata => b"aruna/metadata/2",
-            Alpn::NativeReference => b"aruna/native/1",
+            Alpn::Metadata => b"aruna/metadata/3",
+            Alpn::NativeReference => b"aruna/native/2",
             Alpn::Notification => b"aruna/notification/1",
             Alpn::Shard => b"aruna/shard/1",
-            Alpn::JobControl => b"aruna/job-control/2",
+            Alpn::JobControl => b"aruna/job-control/3",
             Alpn::Heartbeat => b"aruna/heartbeat/1",
         }
     }
@@ -109,11 +109,11 @@ impl Alpn {
             b"aruna/dht/2" => Some(Alpn::Dht),
             b"aruna/bao/2" => Some(Alpn::Bao),
             irokle::net::IROKLE_SYNC_ALPN => Some(Alpn::DocumentSync),
-            b"aruna/metadata/2" => Some(Alpn::Metadata),
-            b"aruna/native/1" => Some(Alpn::NativeReference),
+            b"aruna/metadata/3" => Some(Alpn::Metadata),
+            b"aruna/native/2" => Some(Alpn::NativeReference),
             b"aruna/notification/1" => Some(Alpn::Notification),
             b"aruna/shard/1" => Some(Alpn::Shard),
-            b"aruna/job-control/2" => Some(Alpn::JobControl),
+            b"aruna/job-control/3" => Some(Alpn::JobControl),
             b"aruna/heartbeat/1" => Some(Alpn::Heartbeat),
             _ => None,
         }
@@ -129,11 +129,11 @@ impl std::fmt::Display for Alpn {
                 Ok(value) => write!(f, "{value}"),
                 Err(_) => write!(f, "<invalid-document-sync-alpn>"),
             },
-            Alpn::Metadata => write!(f, "aruna/metadata/2"),
-            Alpn::NativeReference => write!(f, "aruna/native/1"),
+            Alpn::Metadata => write!(f, "aruna/metadata/3"),
+            Alpn::NativeReference => write!(f, "aruna/native/2"),
             Alpn::Notification => write!(f, "aruna/notification/1"),
             Alpn::Shard => write!(f, "aruna/shard/1"),
-            Alpn::JobControl => write!(f, "aruna/job-control/2"),
+            Alpn::JobControl => write!(f, "aruna/job-control/3"),
             Alpn::Heartbeat => write!(f, "aruna/heartbeat/1"),
         }
     }
@@ -195,6 +195,9 @@ mod tests {
             b"aruna/bao/1".as_slice(),
             b"aruna/metadata/1".as_slice(),
             b"aruna/job-control/1".as_slice(),
+            b"aruna/metadata/2".as_slice(),
+            b"aruna/native/1".as_slice(),
+            b"aruna/job-control/2".as_slice(),
         ] {
             assert_eq!(Alpn::from_bytes(predecessor), None);
         }
