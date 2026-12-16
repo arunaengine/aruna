@@ -451,7 +451,8 @@ async fn checks_restricted_outputs() {
     let fixture = &runs.fixture;
     let (realm_id, group) = (fixture.alice.realm_id, fixture.group_a);
     let prefix = object_permission_path(realm_id, group, fixture.node, "results", "hello");
-    let exact = vec![crate::workflows::workflow_path(realm_id, group), prefix.clone()];
+    let marker = crate::workflows::workflow_path(realm_id, group);
+    let exact = vec![marker, prefix.clone()];
     let mut below = exact.clone();
     below.push(format!("{prefix}/**"));
     for (patterns, granted) in [(exact, false), (below, true)] {
@@ -464,7 +465,7 @@ async fn checks_restricted_outputs() {
             .collect();
         auth.path_restrictions = Some(restrictions);
         let request = runs.request(None, serde_json::json!({"message": "Hola"}));
-        let admitted = runs.start(&auth, request).await.expect("the prefix is granted");
+        let admitted = runs.start(&auth, request).await.expect("admitted");
         for local_only in [false, true] {
             let mut run = admitted.record.clone();
             run.local_only = local_only;
@@ -516,7 +517,8 @@ async fn checks_restricted_outputs() {
                 retention_ms: RETENTION_MS,
             };
             let writer = OutputWriter::submitter(creator_auth(&run));
-            let local = (LocalRunOperation::new(config, None).with_disabled(BTreeSet::new()))
+            let local = LocalRunOperation::new(config, None)
+                .with_disabled(BTreeSet::new())
                 .with_writer(Some(writer));
             assert_eq!(turn, Ok(Next::Call(IoCall::child(local))));
         }

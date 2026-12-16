@@ -116,7 +116,8 @@ impl Operation for AuthorizeOperation {
         let allowed = match self.grant {
             true => check_answer(result)?,
             false => {
-                let rules = read_rules(&self.auth, result.values()?).map_err(check_error)?;
+                let values = result.values()?;
+                let rules = read_rules(&self.auth, values).map_err(check_error)?;
                 !rules.denies(&self.path)
             }
         };

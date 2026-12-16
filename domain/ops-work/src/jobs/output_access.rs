@@ -386,11 +386,8 @@ mod tests {
             Ok(Next::Call(IoCall::child(denials)))
         );
         let denied = whole.next(verdict(Err(AuthorizeError::PermissionDenied)));
-        let error = SubmitJobError::from(denied.expect_err("denied"));
-        assert_eq!(
-            error,
-            SubmitJobError::OutputDenied("s3://dest".to_string())
-        );
+        let refusal = SubmitJobError::OutputDenied("s3://dest".to_string());
+        assert_eq!(SubmitJobError::from(denied.expect_err("denied")), refusal);
 
         let mut object = check(Some(restricted())).with_key("out/a.txt");
         object.first().expect("bucket read");
