@@ -281,11 +281,10 @@ the caller also needs WRITE on `/{realm}/admin/onboarding`, the grant of
   reaches the other nodes with the realm configuration.
 - Every enrolled device of the user is then removed from the realm, and the enrollment secrets
   they redeemed are retired. The user must enroll each device again.
-- Every other enrollment secret of the user that the serving node holds is retired too, so none
-  of them enrolls a device afterwards. Secrets that another management node minted stay until
-  they expire.
-- The node called serves a user without devices. A user's devices are removed by a management
-  node, so for such a user every other node relays the call to one.
+- Every other enrollment secret of the user that the serving management node holds is retired
+  too, so none of them enrolls a device afterwards. Secrets that another management node minted
+  stay until they expire.
+- A management node serves this route, and every other node relays the call to one.
 - The account stays active: the user can sign in again and gets new tokens.
 - Revoking one's own tokens also ends the token of this request.
 - If a device is not removed, the tokens stay revoked; repeating the request removes the rest.
@@ -301,7 +300,7 @@ the caller also needs WRITE on `/{realm}/admin/onboarding`, the grant of
         (status = 403, description = "Token is path-restricted or belongs to another realm, the target is of another realm, or the caller lacks WRITE on the user's administration path, or on the onboarding administration path when the user owns devices", body = ErrorResponse),
         (status = 409, description = "The tokens are revoked, but a device of the user is not removed because a group deletion is pending or the device publishes distributed buckets", body = ErrorResponse),
         (status = 502, description = "A relayed call failed after the management node may already have applied it; code `relay_failed`", body = ErrorResponse),
-        (status = 503, description = "The revocation set is at capacity (retryable), or the user owns devices and no management node was reachable; code `no_management_node`", body = ErrorResponse)
+        (status = 503, description = "The revocation set is at capacity (retryable), or no management node was reachable to serve the relayed call; code `no_management_node`", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -314,6 +313,10 @@ pub async fn revoke_user_tokens(
     let target = UserId::from_string(&id).map_err(|_| ServerError::BadRequest)?;
     let path = format!("/{}/admin/u/{target}", auth.realm_id);
     ensure_permission(&state, &auth, path, Permission::WRITE).await?;
+    // Only a management node holds enrollment secrets, so it alone can retire the user's.
+    if !state.is_management_node() {
+        return Ok(relay_management(&state, USER_TOKENS, request).await);
+    }
     let revoked = drive(
         RevokeEvictOperation::new(RevokeAllConfig {
             actor: actor(&state, &auth),

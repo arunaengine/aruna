@@ -655,3 +655,35 @@ async fn server_node_relays() {
     );
     assert!(matches!(status.await, Err(ServerError::NoManagementNode)));
 }
+
+#[tokio::test]
+async fn deviceless_call_relayed() {
+    // A server node holds no enrollment secrets, so it relays even a user without devices to a
+    // management node; here none is reachable and nothing is retired in place.
+    let fixture = setup_devices().await;
+    let realm_id = fixture.state.get_realm_id();
+    let capabilities =
+        NodeCapabilities::server_node(generate_signing_key(), realm_id, String::new()).unwrap();
+    let state = ServerState::new(
+        fixture.state.get_ctx(),
+        realm_id,
+        node(9),
+        capabilities,
+        false,
+        None,
+        aruna_runner::jobs::runtime::JobsRuntime::new(),
+    );
+    let state = Arc::new(state.await);
+    let deviceless = UserId::local(Ulid::generate(), realm_id);
+    let enrollment_id = mint_secret(&fixture.state, deviceless).await;
+    let relayed = revoke_user_tokens(
+        State(state),
+        UnrestrictedAuth(auth(fixture.admin)),
+        Path(deviceless.to_string()),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(relayed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(secret_stored(&fixture.state, enrollment_id).await);
+}
