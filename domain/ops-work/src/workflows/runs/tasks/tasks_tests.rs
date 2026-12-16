@@ -527,62 +527,6 @@ async fn checks_restricted_outputs() {
     }
 }
 
-// A restricted run keeps its work folder in its area of the output bucket on its own node, also
-// when another node ran the task, so the next task of the run reads the files without a check.
-#[test]
-fn keeps_restricted_work() {
-    use aruna_core::structs::identity::auth::PathRestriction;
-
-    let mut run = sample_run();
-    run.path_restrictions = Some(vec![PathRestriction {
-        pattern: "/realm/g/group/data/node/results/hello/**".into(),
-        permission: Permission::WRITE,
-    }]);
-    let (bucket, area) = area_of(&run).expect("an output bucket");
-    let work = format!("{area}tasks/run-7-1/work");
-    let spec = task_spec(&run, &start_task(), "key").expect("child spec");
-    let destination = OutputDestination::S3 {
-        bucket: bucket.clone(),
-        key: work.clone(),
-    };
-    assert_eq!(spec.file_outputs[1].destination, destination);
-    assert_eq!(spec.clone().bind_run_areas(node(4)), None);
-
-    let fixture = Family::new([1; 32]);
-    let (key, version) = (format!("{work}/out.txt"), Ulid::from_bytes([9; 16]));
-    let written = OutputObject {
-        node_id: run.node_id,
-        bucket: bucket.clone(),
-        key: key.clone(),
-        version_id: version,
-        execution_id: Ulid::from_bytes([6; 16]),
-        container_path: "/uwe/work/out.txt".into(),
-        size: 12,
-        digest: None,
-    };
-    let ran = projection(&fixture, node(4), vec![written]);
-    let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start_task()));
-    task.placed = Placed::of(&ran, &fixture.spec());
-    let file = task.output_file(&ChildSummary::from_projection(&ran), "out.txt");
-    assert_eq!(file.bucket.as_deref(), Some(bucket.as_str()));
-    assert_eq!(file.key.as_deref(), Some(key.as_str()));
-    assert_eq!(file.node_id, Some(run.node_id));
-    assert_eq!(file.version_id, Some(version.to_string()));
-
-    let address = file_address(run.node_id, &file).expect("an address");
-    assert!(resolve(&run, &address).expect("a target").owned);
-    let mut later = start_task();
-    later.direct_inputs[0].address = address;
-    let mut next = RunTaskOperation::new(run, ingress(), Box::new(later));
-    let turn = next.submit();
-    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))), "{turn:?}");
-    assert!(
-        matches!(next.step, TaskStep::CheckWrite(..)),
-        "{:?}",
-        next.step
-    );
-}
-
 // A denied output write ends a restricted run's attempt for good; a write check that decided
 // nothing, like an unread policy, lets the coordinator try the task again.
 #[test]

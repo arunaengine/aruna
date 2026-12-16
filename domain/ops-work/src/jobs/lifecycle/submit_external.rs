@@ -61,7 +61,6 @@ impl IngressNode {
             realm_id: self.realm_id,
             local: self.local,
             path_restrictions: None,
-            session: None,
         }
     }
 
@@ -699,100 +698,6 @@ mod tests {
         };
         let text = format!("s3://{held}: output write denied");
         assert_eq!(refused.to_string(), text);
-    }
-
-    // An applet build reads its staged source as the caller, session included: a policy that
-    // requires a portal session admits that read, and refuses the same caller without it.
-    #[tokio::test]
-    async fn build_reads_session() {
-        use crate::applets::build::{Staged, build_spec};
-        use aruna_core::applet::record::held_bucket;
-        use aruna_core::applet::settings::{BuildingSettings, default_catalogue};
-        use aruna_core::git::StoredObject;
-        use aruna_core::request_policy::{PolicyKind, RequestPolicy};
-        use aruna_core::structs::execution::job::input::InputSource;
-        use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
-        use aruna_ops_data::s3::object::read_access::SourceReadError;
-        use aruna_runner::driver::drive;
-        use aruna_runner::testing::{seed_bucket, seed_open_access, test_context};
-        use aruna_storage::storage::memory::MemoryStorage;
-
-        let context = test_context(MemoryStorage::open());
-        let mut applet = crate::applets::change::tests::applet();
-        applet.host_node = node(1);
-        let (group, held) = (applet.group_id, held_bucket(applet.group_id, node(1)));
-        let policy = RequestPolicy {
-            policy_id: ulid::Ulid::from_parts(3, 3),
-            name: "portal-reads".to_string(),
-            kind: PolicyKind::Require,
-            when: None,
-            expression: "request.session.kind == 'portal'".to_string(),
-            enabled: true,
-        };
-        let seeded = (REALM, group, node(1));
-        let owner = seed_open_access(&context, seeded, "none/**", None, vec![policy]).await;
-        seed_bucket(&context, &held, group, owner.user_id, Vec::new()).await;
-        let mut portal = owner.clone();
-        portal.session = Some(SessionRef {
-            sid: "portal-session".to_string(),
-            kind: SessionKind::Portal,
-            name: None,
-            via: None,
-        });
-        let source = StoredObject {
-            node_id: node(1),
-            group_id: Some(group),
-            bucket: held.clone(),
-            key: "sources/index.html".to_string(),
-            version_id: ulid::Ulid::from_bytes([9; 16]),
-            size: 4,
-            sha256: "0".repeat(64),
-            blake3: [0; 32],
-            global: None,
-        };
-        let settings = BuildingSettings {
-            backend: "builders".into(),
-            image: format!("builder@sha256:{}", "a".repeat(64)),
-            mirror: None,
-            max_drafts: 6,
-            draft_ttl_hours: 24,
-            catalogue: default_catalogue(),
-        };
-        let staged = Staged {
-            applet,
-            commit: "abc".into(),
-            files: vec![("index.html".into(), source)],
-        };
-        let mut build = submission(None);
-        build.created_by = owner.user_id;
-        build.spec = build_spec(&staged, ulid::Ulid::from_bytes([8; 16]), &settings);
-        let writer = OutputWriter::submitter(portal);
-        let mut submit = SubmitExternalOperation::new(build, Some(local_ingress()))
-            .with_writer(Some(writer.clone()));
-        calls_child(submit.first());
-        let config = Family::new([4; 32]).config;
-        calls_child(submit.next(child(Ok::<_, GetConfigError>(config.clone()))));
-        calls_child(submit.next(child(Ok::<_, OutputAccessError>(owned()))));
-        let resolving = submit.next(child(Ok::<(), BucketGuardError>(())));
-        let keyed = SubmissionScope::Keyed("k".to_string());
-        let scope = (local_ingress().resolve_scope(owner.user_id, &keyed, 1000, None))
-            .with_config(&config)
-            .with_writer(writer);
-        let resolve = ResolveInputsOperation::new(&submit.submission.spec, scope.clone());
-        assert_eq!(resolving, Ok(Next::Call(IoCall::child(resolve))));
-
-        let [input] = submit.submission.spec.inputs.as_slice() else {
-            panic!("one staged source");
-        };
-        let InputSource::S3 { bucket, key, .. } = &input.source else {
-            panic!("a staged source is an object");
-        };
-        let read = drive(scope.caller.read_check(bucket, key), &context).await;
-        assert_eq!(read, Ok(group));
-        let mut bare = scope.caller.clone();
-        bare.session = None;
-        let refused = drive(bare.read_check(bucket, key), &context).await;
-        assert_eq!(refused, Err(SourceReadError::Denied));
     }
 
     // A device holds no output bucket, so it forwards the run without a write check; the holder

@@ -52,13 +52,6 @@ pub(super) fn work_prefix(record: &WorkflowRunRecord, name: &str) -> String {
     format!("{}/tasks/{name}/work", record.run_id)
 }
 
-/// Whether an attempt keeps its work folder in the run's area of the output bucket. A protected,
-/// restricted or local device run never writes a realm run area, which its creator's restrictions
-/// and its output checks do not cover.
-pub(super) fn work_in_bucket(record: &WorkflowRunRecord) -> bool {
-    record.protected || record.local_only || record.path_restrictions.is_some()
-}
-
 /// The required label tags of a site the task names, else its step's, else the run's, and of
 /// the node its step names.
 pub(crate) fn site_tags(
@@ -228,7 +221,9 @@ pub fn task_spec(
         ram_bytes = cap_limit("RAM bytes", ram_bytes, limits.ram_bytes)?;
         walltime_ms = cap_limit("walltime ms", walltime_ms, limits.walltime_ms)?;
     }
-    let work = match work_in_bucket(record) {
+    let work = match record.protected || record.local_only {
+        // Protected and local device runs keep work files in the output bucket, never in a realm
+        // run area.
         true => OutputDestination::S3 {
             bucket: bucket.clone(),
             key: format!("{folder}work"),

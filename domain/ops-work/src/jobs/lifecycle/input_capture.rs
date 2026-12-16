@@ -687,7 +687,6 @@ mod tests {
                 realm_id: REALM,
                 local: node(1),
                 path_restrictions: None,
-                session: None,
             },
             submission_id: SubmissionId([4; 32]),
             expires_at: 10,

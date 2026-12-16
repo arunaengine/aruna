@@ -76,12 +76,7 @@ impl ResolveScope {
         self
     }
 
-    /// Checks the outputs for `writer`. A writer that is the submitter reads the inputs with the
-    /// session its transport saw, as it writes the outputs.
     pub(super) fn with_writer(mut self, writer: OutputWriter) -> Self {
-        if writer.auth.user_id == self.caller.created_by {
-            self.caller.session = writer.auth.session.clone();
-        }
         self.writer = Some(writer);
         self
     }
@@ -385,7 +380,6 @@ mod tests {
                 realm_id: REALM,
                 local: node(1),
                 path_restrictions: None,
-                session: None,
             },
             submission_id: SubmissionId([4; 32]),
             expires_at: 10,
@@ -499,7 +493,6 @@ mod tests {
                 realm_id: REALM,
                 local: node(1),
                 path_restrictions: None,
-                session: None,
             },
             submission_id: SubmissionId([4; 32]),
             expires_at: 10,

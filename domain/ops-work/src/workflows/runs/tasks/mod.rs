@@ -59,7 +59,7 @@ use aruna_workflow_contract::HostRpcResult;
 use aruna_workflow_contract::host::{DirectoryFile, StartTask, TaskFinished, TaskOutput};
 use byteview::ByteView;
 use pages::{StoredDirPage, page_dir_files};
-use spec::{attempt_folder, work_in_bucket, work_prefix};
+use spec::{attempt_folder, work_prefix};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use tracing::warn;
@@ -800,7 +800,7 @@ impl RunTaskOperation {
                 let key = format!("{folder}control/root/{abs}");
                 (bucket, key, self.run.node_id)
             }
-            false if work_in_bucket(&self.run) => {
+            false if self.run.protected || self.run.local_only => {
                 let rel = normalize_rel(path).unwrap_or_default();
                 let key = match rel.is_empty() {
                     true => format!("{folder}work"),
