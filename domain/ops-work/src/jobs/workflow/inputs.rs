@@ -318,8 +318,11 @@ impl InputSourceOperation {
                 JobError::permanent(format!("realm input {bucket}/{key} names no exact version"))
             })?;
         let realm_id = self.run.realm_id;
+        // The holder's policies see the session the run captured, as the local read does.
+        let mut auth_context = creator_auth(&self.run);
+        auth_context.session = self.record.session.clone();
         let request = BaoReadRequest {
-            auth_context: creator_auth(&self.run),
+            auth_context,
             realm_id,
             target: BaoReadTarget::ExactVersion(VersionedObjectArn {
                 realm_id,

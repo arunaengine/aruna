@@ -26,6 +26,7 @@ use aruna_core::structs::execution::job::local::{
     parse_dedup_value,
 };
 use aruna_core::structs::execution::job::rows::{dedup_index_key, job_insert_entries};
+use aruna_core::structs::identity::auth::SessionRef;
 use aruna_core::structs::storage::backend_import::{BackendImport, import_key};
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::distribution::snapshot::DistributionView;
@@ -180,6 +181,12 @@ impl SubmitJobOperation {
     /// Stores the backend values a device admitted the job under in the same transaction.
     pub fn with_admission(mut self, admission: Option<LocalAdmission>) -> Self {
         self.record.local_admission = admission;
+        self
+    }
+
+    /// Stores the submitter's session its input reads use, which every recheck of them sees.
+    pub fn with_session(mut self, session: Option<SessionRef>) -> Self {
+        self.record.session = session;
         self
     }
 

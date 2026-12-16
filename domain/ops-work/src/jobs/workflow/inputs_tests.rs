@@ -373,3 +373,45 @@ async fn recheck_reads_session() {
         assert_eq!(drive(read, &context).await, verdict);
     }
 }
+
+// A device asks the holder for an input with the session its job captured, which the holder's
+// policies judge the read by; a job without a session asks without one.
+#[test]
+fn device_reads_session() {
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+
+    let session = SessionRef {
+        sid: "portal-session".to_string(),
+        kind: SessionKind::Portal,
+        name: None,
+        via: None,
+    };
+    for kept in [Some(session), None] {
+        let mut job = record();
+        job.session = kept.clone();
+        let mut find = find(job, input(Some(holder()), Some(version())));
+        find.first().unwrap();
+        let mut auth_context = creator_auth(&run());
+        auth_context.session = kept;
+        let request = BaoReadRequest {
+            auth_context,
+            realm_id: realm(),
+            target: BaoReadTarget::ExactVersion(VersionedObjectArn {
+                realm_id: realm(),
+                node_id: holder(),
+                bucket: "in".to_string(),
+                key: "a.txt".to_string(),
+                version: version(),
+            }),
+            expected_blake3: None,
+            metadata_only: false,
+            destination: None,
+            known_refs: Vec::new(),
+            range: None,
+            disallow_encrypted: false,
+        };
+        let read = IoCall::child(ManagedReadOperation::new(holder(), request));
+        let role = child(Ok::<_, IoError>(true));
+        assert_eq!(find.next(role), Ok(Next::Call(read)));
+    }
+}
