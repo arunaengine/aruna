@@ -99,7 +99,7 @@ impl Alpn {
             Alpn::NativeReference => b"aruna/native/1",
             Alpn::Notification => b"aruna/notification/1",
             Alpn::Shard => b"aruna/shard/1",
-            Alpn::JobControl => b"aruna/job-control/2",
+            Alpn::JobControl => b"aruna/job-control/3",
             Alpn::Heartbeat => b"aruna/heartbeat/1",
         }
     }
@@ -113,7 +113,7 @@ impl Alpn {
             b"aruna/native/1" => Some(Alpn::NativeReference),
             b"aruna/notification/1" => Some(Alpn::Notification),
             b"aruna/shard/1" => Some(Alpn::Shard),
-            b"aruna/job-control/2" => Some(Alpn::JobControl),
+            b"aruna/job-control/3" => Some(Alpn::JobControl),
             b"aruna/heartbeat/1" => Some(Alpn::Heartbeat),
             _ => None,
         }
@@ -133,7 +133,7 @@ impl std::fmt::Display for Alpn {
             Alpn::NativeReference => write!(f, "aruna/native/1"),
             Alpn::Notification => write!(f, "aruna/notification/1"),
             Alpn::Shard => write!(f, "aruna/shard/1"),
-            Alpn::JobControl => write!(f, "aruna/job-control/2"),
+            Alpn::JobControl => write!(f, "aruna/job-control/3"),
             Alpn::Heartbeat => write!(f, "aruna/heartbeat/1"),
         }
     }
@@ -195,6 +195,7 @@ mod tests {
             b"aruna/bao/1".as_slice(),
             b"aruna/metadata/1".as_slice(),
             b"aruna/job-control/1".as_slice(),
+            b"aruna/job-control/2".as_slice(),
         ] {
             assert_eq!(Alpn::from_bytes(predecessor), None);
         }

@@ -145,7 +145,7 @@ impl Operation for AdmitForwardedOperation {
                 // Offered directories keep the write rules of their own paths.
                 Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.guard(state, buckets),
                 Err(BucketGuardError::TableBucket(bucket)) => {
-                    Err(refused(SubmitJobError::TableBucket(bucket)))
+                    Err(SubmissionRefusal::TableBucket { bucket })
                 }
                 Err(BucketGuardError::Storage(_) | BucketGuardError::Conversion(_)) => {
                     Err(SubmissionRefusal::Unavailable)
@@ -853,7 +853,8 @@ mod tests {
     }
 
     // As the caller sees it through the asking node, a missing bucket and a bucket of another
-    // group refused here read exactly as the local refusal of a missing bucket.
+    // group refused here read exactly as the local refusal of a missing bucket, and the group's
+    // own table bucket as the local table refusal.
     #[test]
     fn matches_local_answers() {
         use aruna_core::bucket_read::GetBucketError;
@@ -869,6 +870,10 @@ mod tests {
             let refusal = refused.expect_err("the holder refuses");
             assert_eq!(asked_answer(refusal), local);
         }
+        // The group's own table bucket reads as the local table refusal.
+        let refusal = table_refusal().expect_err("the holder refuses");
+        let local = SubmitJobError::TableBucket("lake".to_string());
+        assert_eq!(asked_answer(refusal), local);
     }
 
     // A device holds no output bucket: the holder pins its outputs here and checks each write
@@ -940,18 +945,20 @@ mod tests {
         );
     }
 
-    // A run that writes a table bucket is refused before its inputs are stored.
-    #[test]
-    fn table_writes_refused() {
+    /// The holder's refusal of a run that writes the table bucket `lake` of its group.
+    fn table_refusal() -> ForwardedNext {
         let config = Family::new([4; 32]).config;
         let identity = request().identity().unwrap();
         let mut admit = operation(Some(local_ingress()));
         admit.step = ForwardedStep::Guard(Box::new((config, identity)), VecDeque::new());
         let refused = BucketGuardError::TableBucket("lake".to_string());
-        let reason = SubmitJobError::TableBucket("lake".to_string()).to_string();
-        assert_eq!(
-            admit.next(child(Err::<(), _>(refused))),
-            Err(SubmissionRefusal::Invalid { reason })
-        );
+        admit.next(child(Err::<(), _>(refused)))
+    }
+
+    // A run that writes a table bucket is refused as one before its inputs are stored.
+    #[test]
+    fn table_writes_refused() {
+        let bucket = "lake".to_string();
+        assert_eq!(table_refusal(), Err(SubmissionRefusal::TableBucket { bucket }));
     }
 }
