@@ -155,11 +155,9 @@ async fn evicted_device_refused() -> TestResult<()> {
     assert_eq!(evicted, vec![device_id]);
     let seed_dropped = || async { !lists(seed.context.as_ref(), realm_id, &device_name).await };
     wait_until("the seed dropping the device", WAIT_CAP, seed_dropped).await?;
-    let read = || ReadSecretOperation::new(onboarding.enrollment_id);
-    let retired = || async { matches!(drive(read(), seed.context.as_ref()).await, Ok(None)) };
-    wait_until("the seed retiring the secret", WAIT_CAP, retired).await?;
 
-    // Replaying the secret at the node that minted it must not enroll the device again.
+    // Replaying the secret at the node that minted it must not enroll the device again, also
+    // before its cleanup retired the secret: the reservation judges the removal it holds.
     let encoded = onboarding.encode()?;
     let node_proof = device
         .sign(&node_proof_message(&encoded, &device_name, None))
@@ -185,6 +183,9 @@ async fn evicted_device_refused() -> TestResult<()> {
         .await?;
     assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
     assert!(!lists(seed.context.as_ref(), realm_id, &device_name).await);
+    let read = || ReadSecretOperation::new(onboarding.enrollment_id);
+    let retired = || async { matches!(drive(read(), seed.context.as_ref()).await, Ok(None)) };
+    wait_until("the seed retiring the secret", WAIT_CAP, retired).await?;
 
     tokio::join!(manager.shutdown(), seed.shutdown());
     Ok(())
