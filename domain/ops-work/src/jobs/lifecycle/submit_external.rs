@@ -825,13 +825,15 @@ mod tests {
         assert_eq!(refused, Err(SourceReadError::Denied));
     }
 
-    // A restricted portal caller reads a link but not its target outside the restrictions: the
-    // input reads carry the restrictions with the session, never the session alone.
+    // A restricted portal caller's resolution refuses a link to a target outside its restrictions
+    // and a directory with a child outside them: the reads keep the restrictions with the session.
     #[tokio::test]
     async fn restricted_link_refused() {
+        use aruna_core::structs::execution::job::input::{InputMode, InputSelection, InputSource};
         use aruna_core::structs::identity::auth::Permission;
         use aruna_core::structs::storage::blob::object_permission_path;
-        use aruna_ops_data::s3::object::read_access::SourceReadError;
+        use aruna_core::structs::storage::link::LinkTarget;
+        use aruna_core::structs::storage::replication::VersionedObjectArn;
         use aruna_runner::driver::drive;
         use aruna_runner::testing::test_context;
         use aruna_storage::storage::memory::MemoryStorage;
@@ -839,10 +841,11 @@ mod tests {
         let context = test_context(MemoryStorage::open());
         let group = payload().group_id;
         let mut portal = portal_owner(&context, group, "lab").await;
-        portal.path_restrictions = Some(vec![PathRestriction {
-            pattern: object_permission_path(REALM, group, node(1), "lab", "link"),
+        let readable = |key| PathRestriction {
+            pattern: object_permission_path(REALM, group, node(1), "lab", key),
             permission: Permission::READ,
-        }]);
+        };
+        portal.path_restrictions = Some(vec![readable("link"), readable("dir/open")]);
         let mut config = Family::new([4; 32]).config;
         config.seed_job_control(node(1), 0);
         let mut restricted = submission(None);
@@ -862,10 +865,44 @@ mod tests {
         assert_eq!(scope.caller.path_restrictions, portal.path_restrictions);
         assert_eq!(scope.caller.session, portal.session);
 
-        let link = drive(scope.caller.read_check("lab", "link"), &context).await;
-        assert_eq!(link, Ok(group));
-        let target = drive(scope.caller.read_check("lab", "target"), &context).await;
-        assert_eq!(target, Err(SourceReadError::Denied));
+        let version = |seed: u8| ulid::Ulid::from_bytes([seed; 16]);
+        let target = LinkTarget {
+            arn: VersionedObjectArn {
+                realm_id: REALM,
+                node_id: node(1),
+                bucket: "lab".to_string(),
+                key: "target".to_string(),
+                version: version(2),
+            },
+            group_id: group,
+        };
+        seed_object(&context, "link", version(1), Some(target.binding())).await;
+        seed_object(&context, "target", version(2), None).await;
+        seed_object(&context, "dir/open", version(3), None).await;
+        seed_object(&context, "dir/secret", version(4), None).await;
+        let resolve = |key: &str| {
+            let mut spec = payload();
+            spec.inputs = vec![InputSelection {
+                source: InputSource::S3 {
+                    bucket: "lab".to_string(),
+                    key: key.to_string(),
+                    version_id: None,
+                },
+                source_node_id: None,
+                dest_key: key.to_string(),
+                mode: InputMode::Snapshot,
+                container_path: Some(format!("/in/{key}")),
+                name: None,
+                description: None,
+            }];
+            ResolveInputsOperation::new(&spec, scope.clone())
+        };
+        let followed = drive(resolve("link"), &context).await;
+        let reference = format!("s3://lab/target?versionId={}", version(2));
+        assert_eq!(followed, Err(SubmitJobError::InputDenied(reference)));
+        let listed = drive(resolve("dir/"), &context).await;
+        let reference = "s3://lab/dir/".to_string();
+        assert_eq!(listed, Err(SubmitJobError::InputDenied(reference)));
         let mut session_only = scope.caller.clone();
         session_only.path_restrictions = None;
         let widened = drive(session_only.read_check("lab", "target"), &context).await;
@@ -874,6 +911,80 @@ mod tests {
             Ok(group),
             "only the restrictions refuse the target"
         );
+    }
+
+    /// One readable object of bucket `lab`, seeded into the rows a head and a listing read: the
+    /// current version pointer, the version, which `link` makes a link, and its blob location.
+    async fn seed_object(
+        context: &aruna_runner::driver::DriverContext,
+        key: &str,
+        version: ulid::Ulid,
+        link: Option<aruna_core::structs::execution::staging::VersionSourceBinding>,
+    ) {
+        use aruna_core::effects::StorageEffect;
+        use aruna_core::keyspaces::{
+            BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
+        };
+        use aruna_core::structs::checksum::HASH_BLAKE3;
+        use aruna_core::structs::storage::blob::{
+            BackendLocation, BackendRef, BlobHeadKey, BlobLocationKey, BlobVersion,
+            CurrentVersionPointer, VersionKey,
+        };
+        use aruna_core::structs::storage::format::{EncodingClass, StoredFormat};
+
+        let mut hash = [0u8; 32];
+        hash[..16].copy_from_slice(&version.to_bytes());
+        let created = std::time::SystemTime::UNIX_EPOCH;
+        let location = BackendLocation {
+            backend: BackendRef::node_default(),
+            storage_class: None,
+            root: "/data".to_string(),
+            storage_bucket: "lab".to_string(),
+            backend_path: key.to_string(),
+            ulid: version,
+            format: StoredFormat::default(),
+            created_by: user(),
+            created_at: created,
+            staging: false,
+            partial: false,
+            blob_size: 4,
+            hashes: std::collections::HashMap::from([(HASH_BLAKE3.to_string(), hash.to_vec())]),
+        };
+        let stored = BlobVersion::materialized(
+            hash,
+            BackendRef::node_default(),
+            EncodingClass::Raw,
+            created,
+            user(),
+            link,
+        );
+        let location_key =
+            BlobLocationKey::new(hash, EncodingClass::Raw, BackendRef::node_default());
+        for (key_space, row_key, value) in [
+            (
+                BLOB_HEAD_KEYSPACE,
+                BlobHeadKey::new("lab", key).to_bytes().unwrap(),
+                CurrentVersionPointer::new(version).to_bytes().unwrap(),
+            ),
+            (
+                BLOB_VERSIONS_KEYSPACE,
+                VersionKey::new("lab", key, version).to_bytes().unwrap(),
+                stored.to_bytes().unwrap(),
+            ),
+            (
+                BLOB_LOCATIONS_KEYSPACE,
+                location_key.to_bytes(),
+                location.to_bytes().unwrap(),
+            ),
+        ] {
+            let write = StorageEffect::Write {
+                key_space,
+                key: row_key.into(),
+                value: value.into(),
+                txn_id: None,
+            };
+            context.storage_handle.send_storage_effect(write).await;
+        }
     }
 
     // Only the submitter's own credential gives the admitted spec a session; a writer of another
