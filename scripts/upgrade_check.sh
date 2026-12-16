@@ -362,12 +362,18 @@ check_refusal() {
 }
 
 # Waits until the metadata document's graph is materialized; a create is accepted before that.
+# A 404 ends the wait: the document exists, so its raw view will not appear later.
 wait_metadata() {
   local deadline=$((SECONDS + METADATA_TIMEOUT_SECS))
-  local state
+  local answer state
   while true; do
-    state="$(api "$API/metadata/$DOCUMENT_ID/rocrate?view=raw" 2>/dev/null \
-      | json_field projection_state 2>/dev/null)" || state=""
+    answer="$(curl -sS -m "$REQUEST_TIMEOUT_SECS" -H "Authorization: Bearer $TOKEN" \
+      -w '\n%{http_code}' "$API/metadata/$DOCUMENT_ID/rocrate?view=raw" 2>/dev/null)" || answer=""
+    state=""
+    case "${answer##*$'\n'}" in
+      200) state="$(json_field projection_state <<<"${answer%$'\n'*}" 2>/dev/null)" || state="" ;;
+      404) die "the raw view of the metadata document $DOCUMENT_ID answers 404" ;;
+    esac
     case "$state" in
       materialized) return 0 ;;
       failed) die "the metadata document $DOCUMENT_ID failed to materialize" ;;
@@ -598,8 +604,19 @@ unset SESSION
 printf 'session %s kind "api"\nsession %s label "%s"\nsession %s revoked false\n%s\n' \
   "$SESSION_ID" "$SESSION_ID" "$SESSION_LABEL" "$SESSION_ID" \
   "session-user ${USER_ID_LINE#user }" >>"$EXPECTED"
-DOCUMENT="{\"group_id\":\"$GROUP_ID\",\"path\":\"upgrade-check/record\",\"name\":\"Upgrade check\","
-DOCUMENT+="\"description\":\"Written by the old release\",\"date_published\":\"2026-12-15\"}"
+# A document created from scaffold fields has no raw view until its first replacement (release
+# v3.0.0-alpha.232 answers 404), so the workload creates it from an RO-Crate.
+DOCUMENT="$(
+  cat <<EOF
+{"group_id": "$GROUP_ID", "path": "upgrade-check/record", "rocrate": {
+  "@context": "https://w3id.org/ro/crate/1.2/context",
+  "@graph": [
+    {"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+     "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"}, "about": {"@id": "./"}},
+    {"@id": "./", "@type": "Dataset", "name": "Upgrade check",
+     "description": "Written by the old release", "datePublished": "2026-12-15"}]}}
+EOF
+)"
 DOCUMENT_ID="$(api -X POST "$API/metadata" -d "$DOCUMENT" | json_field document_id)"
 wait_metadata
 printf 'metadata %s group_id "%s"\nmetadata %s projection_state "materialized"\n' \

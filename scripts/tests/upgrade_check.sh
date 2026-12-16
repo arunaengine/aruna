@@ -231,11 +231,13 @@ import hashlib, json, os, sys, urllib.parse
 state = os.environ["STATE"]
 args = sys.argv[1:]
 method, headers, body, dump, out, url, user = "GET", {}, b"", None, None, None, None
+fail, write_out = False, None
 while args:
     arg = args.pop(0)
-    if arg in ("-X", "-H", "-d", "--data-binary", "-D", "-o", "-m", "--aws-sigv4", "--user"):
+    if arg in ("-X", "-H", "-d", "--data-binary", "-D", "-o", "-m", "--aws-sigv4", "--user", "-w"):
         value = args.pop(0)
         if arg == "-X": method = value
+        elif arg == "-w": write_out = value
         elif arg == "-H":
             name, _, text = value.partition(":")
             headers[name.strip().lower()] = text.strip()
@@ -248,7 +250,7 @@ while args:
     elif arg == "--version":
         print("curl 0.0.0 (stub)")
         sys.exit(0)
-    elif arg.startswith("-"): pass
+    elif arg.startswith("-"): fail = fail or (not arg.startswith("--") and "f" in arg)
     else: url = arg
 parsed = urllib.parse.urlsplit(url)
 query = dict(urllib.parse.unquote(p).partition("=")[::2] for p in parsed.query.split("&") if p)
@@ -262,7 +264,7 @@ db = json.load(open(db_path)) if os.path.exists(db_path) else {"groups": [], "se
 
 def reply(code, payload=b"", head=None):
     json.dump(db, open(db_path, "w"))
-    if code >= 400:
+    if code >= 400 and fail:
         sys.stderr.write(f"curl: (22) The requested URL returned error: {code}\n")
         sys.exit(22)
     lines = [f"HTTP/1.1 {code} OK"] + [f"{k}: {v}" for k, v in (head or {}).items()]
@@ -272,6 +274,8 @@ def reply(code, payload=b"", head=None):
     if method != "HEAD":
         if out: open(out, "wb").write(data)
         else: sys.stdout.buffer.write(data)
+    if write_out:
+        sys.stdout.write(write_out.replace("\\n", "\n").replace("%{http_code}", str(code)))
     sys.exit(0)
 
 # The new node may lose one object or change one fact, so each comparison can be shown to fail.
@@ -309,18 +313,23 @@ if parsed.path.startswith("/api/v1/"):
         db["metadata"] = {"document_id": "stub-document", "group_id": request["group_id"],
                           "document_path": request["path"], "graph_iri": "https://w3id.org/aruna/stub-document",
                           "public": False, "replicas": 1, "created_at": "t2", "updated_at": "t2",
-                          "revision": "e1", "name": request["name"], "polls": 0}
-        reply(201, {k: v for k, v in db["metadata"].items() if k not in ("name", "polls")})
+                          "revision": "e1", "polls": 0}
+        # Like the release, only a document created from an RO-Crate has a raw view; one created
+        # from scaffold fields answers 404 there. STUB_RAW_MISSING names a node that loses it.
+        db["crate"] = request.get("rocrate")
+        reply(201, {k: v for k, v in db["metadata"].items() if k != "polls"})
     if route == "/metadata/stub-document" and "metadata" in db:
-        summary = {k: v for k, v in db["metadata"].items() if k not in ("name", "polls")}
+        summary = {k: v for k, v in db["metadata"].items() if k != "polls"}
         if change == "metadata": summary["updated_at"] = "t3"
         reply(200, summary)
-    if route == "/metadata/stub-document/rocrate" and query.get("view") == "raw" and "metadata" in db:
+    if route == "/metadata/stub-document/rocrate" and query.get("view") == "raw" and db.get("crate") \
+            and os.environ.get("STUB_RAW_MISSING") != role:
         db["metadata"]["polls"] += 1
         pending = os.environ.get("STUB_METADATA_PENDING") and db["metadata"]["polls"] < 2
         projection = "pending" if pending else os.environ.get("STUB_METADATA_STATE", "materialized")
-        entity = {"@id": "./", "@type": "Dataset", "name": "changed" if change == "entity" else db["metadata"]["name"]}
-        reply(200, {"raw": {"@context": "c", "@graph": [{"@id": "ro-crate-metadata.json"}, entity]},
+        graph = [dict(e, name="changed") if change == "entity" and e["@id"] == "./" else e
+                 for e in db["crate"]["@graph"]]
+        reply(200, {"raw": {"@context": db["crate"]["@context"], "@graph": graph},
                     "winning_event_id": "e1", "projection_state": projection,
                     "context_digest": "c1", "dataset_digest": "d1"})
     reply(404)
@@ -457,6 +466,9 @@ check_eq "every request goes to the loopback address" "" \
   "$(grep -v ' http://127\.0\.0\.1:[0-9]*/' "$CALLS")"
 check_has "objects are read from the new node" "$(grep ' new$' "$CALLS")" "/upgrade-check/multipart/parts.bin"
 check_has "metadata is read from the new node" "$(grep ' new$' "$CALLS")" "/metadata/stub-document/rocrate?view=raw"
+check_eq "the document is created from an RO-Crate, the kind the release shows raw" "yes" \
+  "$(python3 -c 'import json, sys; print("yes" if json.load(open(sys.argv[1])).get("crate") else "no")' \
+    "$STATE/db.json")"
 check_eq "every doctor run mounts the data directory" "" "$(grep '^doctor ' "$RUNS" | grep -v '/data:/data')"
 check_eq "every doctor run uses the host user" "" "$(grep '^doctor ' "$RUNS" | grep -v "$DOCTOR_USER")"
 check_eq "migrate, info and snapshot run with the new image" "" \
@@ -497,7 +509,7 @@ for fact in "node stub-peer" "user stub-user" "member stub-group" 'group stub-gr
   "session-user stub-user" 'metadata stub-document group_id "stub-group"' \
   'metadata stub-document document_path "upgrade-check/record"' \
   'metadata stub-document updated_at "t2"' 'metadata stub-document winning_event_id "e1"' \
-  'metadata stub-document entity {"@id": "./", "@type": "Dataset", "name": "Upgrade check"}' \
+  'metadata stub-document entity {"@id": "./", "@type": "Dataset", "datePublished": "2026-12-15", "description": "Written by the old release", "name": "Upgrade check"}' \
   "listing data/sequence.txt empty.txt multipart/parts.bin notes/readme.txt" \
   "object data/sequence.txt size 108894" "object data/sequence.txt sha256 " \
   "object notes/readme.txt etag " "object multipart/parts.bin size 6291457" \
@@ -600,6 +612,17 @@ check_lacks "no node starts on unmigrated data" "$(tail -n 4 "$TRACE")" "run-nod
 run_check STUB_METADATA_STATE=failed -- --old-image "$OLD" --new-image "$NEW"
 check_eq "a failed projection fails the check" 1 "$RC"
 check_has "the failed projection is named" "$OUT" "the metadata document stub-document failed to materialize"
+
+# Case 13: a raw view that answers 404, as the release answers for a document created from
+# scaffold fields, ends the wait at its first answer on either node.
+for node in old new; do
+  run_check STUB_RAW_MISSING="$node" -- --old-image "$OLD" --new-image "$NEW"
+  check_eq "a raw view missing on the $node node fails the check" 1 "$RC"
+  check_has "the missing raw view on the $node node is named" "$OUT" \
+    "the raw view of the metadata document stub-document answers 404"
+  check_eq "the missing raw view on the $node node is asked once" 1 \
+    "$(grep -c "/metadata/stub-document/rocrate?view=raw $node$" "$CALLS")"
+done
 
 if ((FAILED > 0)); then
   printf '%d test(s) failed\n' "$FAILED" >&2
