@@ -475,7 +475,12 @@ async fn restricted_hides_tables() {
             let body = start_body(route, (other, &workflow_id), bucket);
             answers.push(send(&node, &restricted, ("POST", route), &[], Some(body)).await);
         }
-        assert_eq!(answers[0].0, StatusCode::NOT_FOUND, "{route}: {}", answers[0].1);
+        assert_eq!(
+            answers[0].0,
+            StatusCode::NOT_FOUND,
+            "{route}: {}",
+            answers[0].1
+        );
         assert_eq!(answers[1], answers[0], "{route}");
     }
 }
@@ -504,7 +509,10 @@ async fn prefix_writer_refused() {
         user_id: owner,
         realm_id,
     };
-    let (key, value) = (group.to_bytes().into(), document.to_bytes(&actor).unwrap().into());
+    let (key, value) = (
+        group.to_bytes().into(),
+        document.to_bytes(&actor).unwrap().into(),
+    );
     write_doc(&node.state.get_ctx(), AUTH_KEYSPACE, key, value).await;
     for route in START_ROUTES {
         let body = start_body(route, (group, &workflow_id), "tables");

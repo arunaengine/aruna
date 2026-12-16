@@ -779,14 +779,22 @@ mod tests {
         };
         let (key, value) = (bucket_key(BUCKET), row.to_bytes().unwrap());
         write(&node.state, TABLE_BUCKET_KEYSPACE, key, value).await;
-        let other = bucket_info(Ulid::from_bytes([40; 16]), None).to_bytes().unwrap();
+        let other = bucket_info(Ulid::from_bytes([40; 16]), None)
+            .to_bytes()
+            .unwrap();
         write(&node.state, S3_BUCKET_KEYSPACE, "locked".into(), other).await;
         let locked = BucketEncryption {
             mode: EncryptionMode::VaultLocked,
             ..BucketEncryption::default()
         };
         let locked = locked.to_bytes().unwrap();
-        write(&node.state, BUCKET_ENCRYPTION_KEYSPACE, "locked".into(), locked).await;
+        write(
+            &node.state,
+            BUCKET_ENCRYPTION_KEYSPACE,
+            "locked".into(),
+            locked,
+        )
+        .await;
         let mut answers = Vec::new();
         for bucket in ["absent", "locked"] {
             let request = TableIngestRequest {

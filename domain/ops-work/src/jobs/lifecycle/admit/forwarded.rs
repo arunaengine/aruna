@@ -865,7 +865,9 @@ mod tests {
             let scope = (payload().group_id, node(1));
             let mut check = OutputAccessOperation::new(None, scope, "lake");
             check.first().expect("the bucket is read");
-            let checked = check.next(child(found)).expect_err("no bucket of the group");
+            let checked = check
+                .next(child(found))
+                .expect_err("no bucket of the group");
             let refused = owner_waiting().next(child(Err::<BucketInfo, _>(checked)));
             let refusal = refused.expect_err("the holder refuses");
             assert_eq!(asked_answer(refusal), local);
@@ -959,6 +961,9 @@ mod tests {
     #[test]
     fn table_writes_refused() {
         let bucket = "lake".to_string();
-        assert_eq!(table_refusal(), Err(SubmissionRefusal::TableBucket { bucket }));
+        assert_eq!(
+            table_refusal(),
+            Err(SubmissionRefusal::TableBucket { bucket })
+        );
     }
 }
