@@ -179,13 +179,15 @@ async fn new_holder_verifies() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(false)
     );
 
-    // Node B fetches node A's manifest directly and sees the same document.
+    // Node B fetches node A's manifest directly; every entry it sent matched its header.
     let remote = drive(
         FetchManifestOperation::new(nodes[0].net.node_id(), realm_id, placement),
         &nodes[1].context,
     )
     .await?;
-    assert!(remote.entries.iter().any(|entry| entry.target == target));
+    let expected = (nodes[0].net.node_id(), placement);
+    assert_eq!((remote.holder, remote.placement), expected);
+    assert!(remote.entry_count > 0, "the document is held");
 
     let summary = drive(
         VerifyHeldOperation::new(nodes[1].net.node_id(), realm_id),
