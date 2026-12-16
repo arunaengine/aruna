@@ -1163,4 +1163,56 @@ mod tests {
         let row = IoResult::Values(vec![Some(encrypted.to_bytes().unwrap().into())]);
         assert_eq!(read.next(row), Err(Reject::AccessDenied));
     }
+
+    // A granted read is checked as the caller with the session its issuer read with, and a grant
+    // without one is checked without, as before.
+    #[test]
+    fn grant_carries_session() {
+        use aruna_core::structs::execution::job::family::SubmissionId;
+        use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+        use aruna_core::structs::storage::read_grant::{GrantedRequest, ReadGrant};
+
+        let holder = iroh::SecretKey::from_bytes(&[1; 32]);
+        let reader = iroh::SecretKey::from_bytes(&[7; 32]);
+        let (node_id, realm_id) = ids();
+        let asked = read_request(NativeAuthority::Relationship(Ulid::nil()));
+        let scope = version_scope(ids(), &asked);
+        let digest = request_digest(&scope, &asked).unwrap();
+        let session = SessionRef {
+            sid: "portal-session".to_string(),
+            kind: SessionKind::Portal,
+            name: None,
+            via: None,
+        };
+        for session in [Some(session), None] {
+            let grant = ReadGrant {
+                realm_id,
+                issuer: node_id,
+                submission_id: SubmissionId([4; 32]),
+                user_id: user(5),
+                restrictions: None,
+                scope: scope.clone(),
+                operations: vec![READ_OPERATION.to_string()],
+                expires_at: 1_000,
+                session: session.clone(),
+            };
+            let signed = GrantedRequest {
+                realm_id,
+                issuer: reader.public(),
+                target: node_id,
+                operation: READ_OPERATION.to_string(),
+                request_digest: digest,
+                nonce: [6; 16],
+                issued_at: 100,
+                valid_secs: 15,
+                grant: grant.sign(&holder).unwrap(),
+            }
+            .sign(&reader)
+            .unwrap();
+            let request = read_request(NativeAuthority::Granted(Box::new(signed.clone())));
+            let vouched = vouched_grant(ids(), &request, &signed, 105).unwrap();
+            assert_eq!(vouched.auth.user_id, user(5));
+            assert_eq!(vouched.auth.session, session);
+        }
+    }
 }

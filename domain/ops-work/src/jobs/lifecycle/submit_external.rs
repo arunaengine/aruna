@@ -742,8 +742,8 @@ mod tests {
         owner
     }
 
-    // An applet build reads its staged source as its submitter, portal session included: a
-    // policy that requires one admits the read and refuses the same caller without it.
+    // An applet build reads its staged source as its submitter, portal session included, and its
+    // spec keeps it: a policy that requires one admits the read, refuses the caller without it.
     #[tokio::test]
     async fn build_reads_session() {
         use crate::applets::build::{Staged, build_spec};
@@ -804,6 +804,7 @@ mod tests {
         let resolve = ResolveInputsOperation::new(&submit.submission.spec, scope.clone());
         assert_eq!(resolving, Ok(Next::Call(IoCall::child(resolve))));
         assert_eq!(scope.caller.session, portal.session);
+        assert_eq!(submit.session, portal.session, "the admitted spec keeps the session");
 
         let [input] = submit.submission.spec.inputs.as_slice() else {
             panic!("one staged source");
@@ -868,6 +869,33 @@ mod tests {
             Ok(group),
             "only the restrictions refuse the target"
         );
+    }
+
+    // Only the submitter's own credential gives the admitted spec a session; a writer of another
+    // user, as a transport may name one, leaves the spec without one.
+    #[test]
+    fn other_writer_sessionless() {
+        use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+
+        let mut config = Family::new([4; 32]).config;
+        config.seed_job_control(node(1), 0);
+        let session = SessionRef {
+            sid: "portal-session".to_string(),
+            kind: SessionKind::Portal,
+            name: None,
+            via: None,
+        };
+        let mut own = AuthContext::new(user(), REALM);
+        own.session = Some(session.clone());
+        let mut other = own.clone();
+        other.user_id = UserId::new(ulid::Ulid::from_parts(9, 9), REALM);
+        for (auth, kept) in [(own, Some(session)), (other, None)] {
+            let writer = Some(OutputWriter::submitter(auth));
+            let mut submit = operation().with_writer(writer);
+            calls_child(submit.first());
+            calls_child(submit.next(child(Ok::<_, GetConfigError>(config.clone()))));
+            assert_eq!(submit.session, kept);
+        }
     }
 
     // A device holds no output bucket, so it forwards the run without a write check; the holder

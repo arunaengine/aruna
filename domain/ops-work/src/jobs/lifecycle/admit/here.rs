@@ -763,4 +763,32 @@ mod tests {
             SubmitJobError::JobPlanConflict { .. }
         ));
     }
+
+    // The signed spec keeps the session its admission carries, the one its inputs were read with.
+    #[test]
+    fn spec_keeps_session() {
+        use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+
+        let family = Family::new([1u8; 32]);
+        let session = SessionRef {
+            sid: "portal-session".to_string(),
+            kind: SessionKind::Portal,
+            name: None,
+            via: None,
+        };
+        let mut admission = admission(&family);
+        admission.session = Some(session.clone());
+        let mut operation = AdmitHereOperation::new(admission);
+        let Ok(Next::Call(IoCall::Effect(effect))) = operation.first() else {
+            panic!("the spec is signed first");
+        };
+        let Effect::Net(NetEffect::ExecutionSign(claim)) = *effect else {
+            panic!("the node key signs");
+        };
+        let JobFamilyRecord::Spec(spec) = claim.record else {
+            panic!("a spec is signed");
+        };
+        assert_eq!(spec.session, Some(session));
+        assert!(spec.verify_digest().is_ok(), "the digest covers the session");
+    }
 }

@@ -1518,4 +1518,28 @@ mod tests {
             Err(LaunchDecline::Unauthorized)
         );
     }
+
+    // A spec admitted on its holder and launched on another node gives the physical record its
+    // session, which the inputs are checked with again; a spec without one launches without.
+    #[test]
+    fn launch_keeps_session() {
+        use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+
+        let family = Family::new([8u8; 32]);
+        let (target, physical_id) = (family.target.public(), JobId::from_bytes([10u8; 16]));
+        let session = SessionRef {
+            sid: "portal-session".to_string(),
+            kind: SessionKind::Portal,
+            name: None,
+            via: None,
+        };
+        let mut spec = family.spec();
+        spec.session = Some(session.clone());
+        let spec = spec.store_digest().expect("spec digest stored");
+        for (spec, kept) in [(spec, Some(session)), (family.spec(), None)] {
+            let launch = family.launch(&spec, family.holder.public(), 0);
+            let record = materialize_local(&spec, &launch, physical_id, target, 4_000);
+            assert_eq!(record.map(|record| record.session), Ok(kept));
+        }
+    }
 }
