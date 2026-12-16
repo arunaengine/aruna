@@ -1064,8 +1064,9 @@ fn granted_input(
     (input, postcard::to_allocvec(&grant).unwrap())
 }
 
-// Layout 1 stored workflow runs and plugin task rows with read grants without the session: each
-// grant gains an empty one, the layout number becomes this release's, and a rerun changes nothing.
+// Layout 1 stored workflow runs without the run's session, and runs and plugin task rows with read
+// grants without one: each gains an empty session, the layout number becomes this release's, and a
+// rerun changes nothing.
 #[test]
 fn grants_gain_session() {
     use super::super::tests::strip;
@@ -1119,8 +1120,8 @@ fn grants_gain_session() {
         protected: false,
         started_at_ms: Some(110),
     };
-    // The nine later fields, each empty, complete the current record.
-    let fields = [postcard::to_allocvec(&run_old).unwrap(), vec![0; 9]].concat();
+    // The ten later fields, each empty, complete the current record.
+    let fields = [postcard::to_allocvec(&run_old).unwrap(), vec![0; 10]].concat();
     let mut run = WorkflowRunRecord::from_bytes(&fields).unwrap();
     let source = InputSource::S3 {
         bucket: "data".into(),
@@ -1183,6 +1184,8 @@ fn grants_gain_session() {
     let run_k = run_key(run_id);
     let task_k = task_key(Ulid::from_parts(40, 1), Ulid::from_parts(41, 1));
     let current_run = run.to_bytes().unwrap();
+    // Layout 1 stored no run session, the run's last field.
+    let old_run = strip(&current_run[..current_run.len() - 1], &grant, 1);
     let current_task = postcard::to_allocvec(&task).unwrap();
     let temp = tempfile::tempdir().expect("temporary directory");
     let path = temp.path().join("db");
@@ -1195,7 +1198,7 @@ fn grants_gain_session() {
     write(
         &path,
         WORKFLOW_RUN_KEYSPACE,
-        vec![(run_k.as_ref(), strip(&current_run, &grant, 1))],
+        vec![(run_k.as_ref(), old_run)],
     );
     write(
         &path,
@@ -1217,10 +1220,11 @@ fn grants_gain_session() {
         (output.layout_before, output.layout_after),
         (Some(1), Some(LAYOUT_NUMBER))
     );
-    assert_eq!(
-        read(&path, WORKFLOW_RUN_KEYSPACE)[run_k.as_ref()],
-        current_run
-    );
+    let runs = read(&path, WORKFLOW_RUN_KEYSPACE);
+    assert_eq!(runs[run_k.as_ref()], current_run);
+    let migrated = WorkflowRunRecord::from_bytes(&runs[run_k.as_ref()]).unwrap();
+    let granted = migrated.captured_remote[0].captured.grant.as_ref().unwrap();
+    assert_eq!((migrated.session, granted.grant.session.clone()), (None, None));
     assert_eq!(
         read(&path, PLUGIN_WORK_KEYSPACE)[task_k.as_slice()],
         current_task
@@ -1270,6 +1274,42 @@ fn unknown_tasks_kept() {
     );
     assert_eq!(
         read(&path, PLUGIN_WORK_KEYSPACE)[task_k.as_slice()],
+        vec![0xff; 3]
+    );
+}
+
+// A workflow run row of no known shape is listed and left as it is, and the run keeps the old
+// layout number, so the node keeps refusing the database.
+#[test]
+fn unknown_runs_kept() {
+    use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+    use aruna_core::structs::execution::workflow_run::run_key;
+    use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, encode_layout};
+
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let path = temp.path().join("db");
+    let run_k = run_key(Ulid::from_parts(22, 1));
+    write(
+        &path,
+        NODE_STATE_KEYSPACE,
+        vec![(LAYOUT_ROW, encode_layout(1).to_vec())],
+    );
+    write(
+        &path,
+        WORKFLOW_RUN_KEYSPACE,
+        vec![(run_k.as_ref(), vec![0xff; 3])],
+    );
+
+    let output = migrate_output(path.to_str().expect("path")).expect("migration runs");
+
+    assert_eq!(output.unknown_rows.len(), 1);
+    assert_eq!(output.workflow_runs_rewritten, 0);
+    assert_eq!(
+        (output.layout_before, output.layout_after),
+        (Some(1), Some(1))
+    );
+    assert_eq!(
+        read(&path, WORKFLOW_RUN_KEYSPACE)[run_k.as_ref()],
         vec![0xff; 3]
     );
 }

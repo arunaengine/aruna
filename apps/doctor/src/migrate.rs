@@ -265,7 +265,8 @@ pub struct MigrateOutput {
     /// Workflows from before `automation_id`, which gain none.
     pub workflows_scanned: usize,
     pub workflows_rewritten: usize,
-    /// Workflow runs from before trailing secret, pin, limit, automation and applet fields.
+    /// Workflow runs from before the run's session (layout 1) or before trailing secret, pin,
+    /// limit, automation and applet fields; their read grants gain an empty session too.
     pub workflow_runs_scanned: usize,
     pub workflow_runs_rewritten: usize,
     /// Applet records from before `automations` and `active_runs`.

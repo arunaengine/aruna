@@ -41,12 +41,12 @@ pub(super) const WORKFLOW_TASKS: Shapes =
     (WORKFLOW_TASK_KEYSPACE, &[&[("WorkflowTaskRecord", 25)]]);
 /// Workflows before `automation_id`.
 pub(super) const WORKFLOWS: Shapes = (WORKFLOW_KEYSPACE, &[&[("WorkflowRecord", 11)]]);
-/// Workflow runs whose remote input grants lack the session (layout 1), and runs before trailing
-/// secret, pin, limit, automation and applet fields.
+/// Workflow runs of layout 1, without the run's session and with read grants without one, and
+/// runs before the trailing applet, automation, limit, pin and secret fields, newest first.
 pub(super) const WORKFLOW_RUNS: Shapes = (
     WORKFLOW_RUN_KEYSPACE,
     &[
-        &[("ReadGrant", 8)],
+        &[("WorkflowRunRecord", 42), ("ReadGrant", 8)],
         &[("WorkflowRunRecord", 41), ("ReadGrant", 8)],
         &[("WorkflowRunRecord", 40), ("ReadGrant", 8)],
         &[("WorkflowRunRecord", 39), ("ReadGrant", 8)],
