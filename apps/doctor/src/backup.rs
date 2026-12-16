@@ -538,7 +538,9 @@ mod tests {
     #[test]
     fn refuses_newer_layout() {
         use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
-        use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
+        use aruna_core::structs::identity::node_layout::{
+            LAYOUT_NUMBER, LAYOUT_ROW, encode_layout,
+        };
 
         // A newer release's backup is neither given check records nor published.
         let dir = tempfile::tempdir().unwrap();

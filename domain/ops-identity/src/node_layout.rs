@@ -411,7 +411,9 @@ mod tests {
         let unreadable = LayoutError::Unreadable(UnreadableLayout { length: 0 });
         assert!(CheckLayoutOperation::expected_error(&migrate));
         assert!(CheckLayoutOperation::expected_error(&newer));
-        assert!(CheckLayoutOperation::expected_error(&LayoutError::NoIdentity));
+        assert!(CheckLayoutOperation::expected_error(
+            &LayoutError::NoIdentity
+        ));
         assert!(!CheckLayoutOperation::expected_error(&unreadable));
         assert!(!CheckLayoutOperation::expected_error(&LayoutError::Io(
             IoError::Aborted

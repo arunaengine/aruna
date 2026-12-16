@@ -1845,7 +1845,9 @@ mod tests {
             BACKEND_SECRET_KEYSPACE, NODE_STATE_KEYSPACE, SOURCE_SECRET_KEYSPACE,
         };
         use aruna_core::structs::execution::source_connector::SourceConnectorSecret;
-        use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
+        use aruna_core::structs::identity::node_layout::{
+            LAYOUT_NUMBER, LAYOUT_ROW, encode_layout,
+        };
         use aruna_core::structs::storage::group_backend::GroupStorageSecret;
         use std::collections::HashMap;
 
