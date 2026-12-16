@@ -234,15 +234,19 @@ start_node() {
   wait_ready "$name"
 }
 
-# Waits until container `$1` answers its readiness probe.
+# Waits until container `$1` answers its readiness probe. The state query gets the time left.
 wait_ready() {
   local name=$1
   local deadline=$((SECONDS + READY_TIMEOUT_SECS))
+  local left running code
   until curl -fsS -m 6 "http://127.0.0.1:$OPS_PORT/readyz" >/dev/null 2>&1; do
-    if [[ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" != "true" ]]; then
-      die "$name exited before it was ready"
-    fi
-    ((SECONDS < deadline)) || die "$name was not ready after ${READY_TIMEOUT_SECS}s"
+    left=$((deadline - SECONDS))
+    ((left > 0)) || die "$name was not ready after ${READY_TIMEOUT_SECS}s"
+    code=0
+    running="$(timeout --foreground "$left" docker inspect -f '{{.State.Running}}' "$name" \
+      2>/dev/null)" || code=$?
+    ((code != 124)) || die "docker inspect gave no state of $name within ${READY_TIMEOUT_SECS}s"
+    [[ "$running" == "true" ]] || die "$name exited before it was ready"
     sleep 1
   done
 }
@@ -369,28 +373,33 @@ check_refusal() {
 # answers. A create is accepted before both, so 404 and 503 answers are waited out too.
 wait_metadata() {
   local deadline=$((SECONDS + METADATA_TIMEOUT_SECS))
-  local answer last
+  local answer left
+  local last="the raw view of the metadata document $DOCUMENT_ID was not read"
   while true; do
-    answer="$(metadata_answer "/rocrate?view=raw")"
+    left=$((deadline - SECONDS))
+    ((left > 0)) || die "$last after ${METADATA_TIMEOUT_SECS}s"
+    answer="$(metadata_answer "/rocrate?view=raw" "$left")"
     last="the raw view of the metadata document $DOCUMENT_ID still $answer"
     case "$answer" in
       *"projection state materialized")
-        answer="$(metadata_answer "")"
+        left=$((deadline - SECONDS))
+        last="the summary of the metadata document $DOCUMENT_ID was not read"
+        ((left > 0)) || die "$last after ${METADATA_TIMEOUT_SECS}s"
+        answer="$(metadata_answer "" "$left")"
         last="the summary of the metadata document $DOCUMENT_ID still $answer"
         [[ "$answer" != "answers 200" ]] || return 0
         ;;
       *"projection state failed") die "the metadata document $DOCUMENT_ID failed to materialize" ;;
     esac
-    ((SECONDS < deadline)) || die "$last after ${METADATA_TIMEOUT_SECS}s"
     sleep 1
   done
 }
 
-# Describes the answer to `GET /metadata/<document>$1`, such as "answers 404" or "answers 200 with
-# projection state pending".
+# Describes the answer to `GET /metadata/<document>$1` within `$2` seconds, such as "answers 404"
+# or "answers 200 with projection state pending".
 metadata_answer() {
   local answer code state=""
-  answer="$(curl -sS -m "$REQUEST_TIMEOUT_SECS" -H "Authorization: Bearer $TOKEN" \
+  answer="$(curl -sS -m "$2" -H "Authorization: Bearer $TOKEN" \
     -w '\n%{http_code}' "$API/metadata/$DOCUMENT_ID$1" 2>/dev/null)" || answer=""
   code="${answer##*$'\n'}"
   if [[ -z "$code" || "$code" == 000 ]]; then

@@ -74,7 +74,10 @@ case "$1" in
     ;;
   ps) cat "$STATE/names" 2>/dev/null || true ;;
   inspect)
-    if [[ "$3" != *Running* ]]; then
+    # STUB_INSPECT_HANG holds the state query for that many seconds, as a hung daemon would.
+    if [[ -n "${STUB_INSPECT_HANG:-}" && "$3" == *Running* ]]; then
+      exec sleep "$STUB_INSPECT_HANG"
+    elif [[ "$3" != *Running* ]]; then
       cat "$STATE/exit-$suffix"
     elif [[ -f "$STATE/up-$suffix" ]]; then
       echo true
@@ -231,12 +234,13 @@ import hashlib, json, os, sys, urllib.parse
 state = os.environ["STATE"]
 args = sys.argv[1:]
 method, headers, body, dump, out, url, user = "GET", {}, b"", None, None, None, None
-fail, write_out = False, None
+fail, write_out, max_time = False, None, None
 while args:
     arg = args.pop(0)
     if arg in ("-X", "-H", "-d", "--data-binary", "-D", "-o", "-m", "--aws-sigv4", "--user", "-w"):
         value = args.pop(0)
         if arg == "-X": method = value
+        elif arg == "-m": max_time = value
         elif arg == "-w": write_out = value
         elif arg == "-H":
             name, _, text = value.partition(":")
@@ -259,6 +263,12 @@ with open(os.environ["CALLS"], "a") as log:
     log.write(f"{method} {url} {role}\n")
 if role is None:
     sys.exit(7)
+# Waits ask with -w; `limits` keeps the time each got, and STUB_METADATA_HANG makes each run out.
+if write_out:
+    with open(os.path.join(state, "limits"), "a") as log:
+        log.write(f"{parsed.path}?{parsed.query} {max_time}\n")
+    if os.environ.get("STUB_METADATA_HANG"):
+        sys.exit(28)
 db_path = os.path.join(state, "db.json")
 db = json.load(open(db_path)) if os.path.exists(db_path) else {"groups": [], "sessions": [], "objects": {}, "parts": {}}
 
@@ -288,7 +298,7 @@ def late(name, limit):
 lost = os.environ.get("STUB_LOSE_KEY") if role == "new" else None
 change = os.environ.get("STUB_CHANGE") if role == "new" else None
 if parsed.path == "/readyz":
-    reply(200)
+    reply(503 if os.environ.get("STUB_NOT_READY") else 200)
 if parsed.path.startswith("/api/v1/"):
     route = parsed.path[len("/api/v1"):]
     tokens = {"Bearer stub-admin-token": "admin", "Bearer stub-session-token": "session"}
@@ -684,6 +694,8 @@ run_check STUB_SUMMARY_LATE=1000 ARUNA_UPGRADE_METADATA_TIMEOUT_SECS=2 -- \
 check_eq "a summary that keeps answering 503 fails the check" 1 "$RC"
 check_has "the unanswered summary is named with its answer" "$OUT" \
   "the summary of the metadata document stub-document still answers 503 after 2s"
+check_has "the summary is asked with a time limit" "$(cat "$STATE/limits")" "/metadata/stub-document? "
+check_eq "no summary request may outlast the cap" "" "$(awk '$2 < 1 || $2 > 2' "$STATE/limits")"
 
 # Case 15: the projected RO-Crate must read back on the old node, at its winning event, and stay
 # the same on the new node; raw and summary reads alone do not show a damaged projection.
@@ -704,6 +716,24 @@ check_has "a projection missing on the new node is a failed read" "$OUT" "+rocra
 run_check STUB_UNPROJECTED=new -- --old-image "$OLD" --new-image "$NEW"
 check_has "the projected event id is named with both ids" "$OUT" \
   '+metadata stub-document projected_event_id null is not winning_event_id "e1"'
+
+# Case 16: no wait outlasts its cap. Each metadata request gets only the time left, and a state
+# query that hangs ends the readiness wait at its cap.
+run_check STUB_METADATA_HANG=1 ARUNA_UPGRADE_METADATA_TIMEOUT_SECS=2 -- \
+  --old-image "$OLD" --new-image "$NEW"
+check_eq "metadata requests that run out fail the check" 1 "$RC"
+check_has "the requests that ran out are named" "$OUT" \
+  "the raw view of the metadata document stub-document still gives no answer after 2s"
+check_has "the raw view is asked with a time limit" "$(cat "$STATE/limits")" "/rocrate?view=raw "
+check_eq "no raw view request may outlast the cap" "" "$(awk '$2 < 1 || $2 > 2' "$STATE/limits")"
+run_check STUB_NOT_READY=1 ARUNA_UPGRADE_READY_TIMEOUT_SECS=2 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a node that never gets ready fails the check" 1 "$RC"
+check_has "the readiness cap is named" "$OUT" "-old was not ready after 2s"
+run_check STUB_NOT_READY=1 STUB_INSPECT_HANG=30 ARUNA_UPGRADE_READY_TIMEOUT_SECS=2 -- \
+  --old-image "$OLD" --new-image "$NEW"
+check_eq "a hanging state query fails the check" 1 "$RC"
+check_has "the hanging state query is named" "$OUT" "docker inspect gave no state of"
+check_has "the hanging state query ends at the cap" "$OUT" "-old within 2s"
 
 if ((FAILED > 0)); then
   printf '%d test(s) failed\n' "$FAILED" >&2
