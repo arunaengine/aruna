@@ -1213,6 +1213,12 @@ impl StartRunOperation {
                     .is_none_or(|g| g.grant.expires_at > now_secs)
             });
         }
+        // A grant names the session it was issued to; a caller in another session is resolved
+        // again, and its start never falls back to that grant.
+        let session = self.auth.session.as_ref().map(SessionRef::id_and_kind);
+        self.captured.retain(|entry| {
+            (entry.captured.grant.as_ref()).is_none_or(|signed| signed.grant.session == session)
+        });
         for root in &self.directory_roots {
             if let Some(node) = root.source_node_id.filter(|n| *n != local) {
                 if !cfg
@@ -1828,3 +1834,7 @@ enum ReconcileStep {
     Attach,
     Rollback,
 }
+
+#[cfg(test)]
+#[path = "admit_tests.rs"]
+mod tests;
