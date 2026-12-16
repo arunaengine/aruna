@@ -1355,6 +1355,43 @@ fn adopts_stored_child() {
     assert_eq!(unseen, Next::Call(IoCall::Delay(POLL_DELAY)));
 }
 
+// A retry after its child was not run leaves that child behind: the coordinator's report of the
+// new attempt keeps no child id, so the attempt looks up the cache on its way to its own child.
+#[test]
+fn retry_drops_child() {
+    let run = sample_run();
+    let mut failed = changed_task(&run, RunState::Queued);
+    failed.state = RunState::Failed;
+    failed.child_job_id = Some(JobId::from_bytes([9; 16]));
+    let mut started = changed_task(&run, RunState::Running);
+    started.attempt = 2;
+    let mut merge = ChangeRunOperation::new(run.run_id, vec![RunChange::Task(Box::new(started))]);
+    assert!(matches!(merge.first(), Ok(Next::Call(IoCall::Read(_)))));
+    let rows = vec![
+        Some(run.to_bytes().unwrap().into()),
+        Some(failed.to_bytes().unwrap().into()),
+    ];
+    let Ok(Next::Call(IoCall::Write(writes))) = merge.next(IoResult::Values(rows)) else {
+        panic!("the new attempt is stored");
+    };
+    let (_, _, row) = (writes.iter())
+        .find(|(space, _, _)| *space == WORKFLOW_TASK_KEYSPACE)
+        .expect("task row");
+    let stored = WorkflowTaskRecord::from_bytes(row).unwrap();
+    assert_eq!((stored.attempt, stored.child_job_id), (2, None));
+
+    let mut request = start_task();
+    request.attempt = 2;
+    let key = task_key_of(&request.task_key_seed);
+    let scope = super::cache::task_scope(&run, &request);
+    let lookup = super::cache::LookupCacheOperation::new(&run, scope, &key);
+    let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(request));
+    assert!(matches!(task.first(), Ok(Next::Call(IoCall::Read(_)))));
+    let value = stored.to_bytes().unwrap();
+    let next = task.next(IoResult::Values(vec![Some(value.into())]));
+    assert_eq!(next, Ok(Next::Call(IoCall::child(lookup))));
+}
+
 // A child refused for quota waits and is sent again; a plan conflict names the child to adopt.
 #[test]
 fn waits_for_quota() {
