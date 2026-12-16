@@ -1143,6 +1143,7 @@ fn family_fixture() -> aruna_ops_work::jobs::lifecycle::report::FamilyReport {
         input_pages: None,
         output_policies: Vec::new(),
         placement: PlacementRef::NIL,
+        session: None,
     };
     let version_id = Ulid::from_bytes([9u8; 16]);
     let execution_id = Ulid::from_bytes([10u8; 16]);

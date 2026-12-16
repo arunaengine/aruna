@@ -772,6 +772,7 @@ fn sample_spec() -> LogicalJobSpec {
         input_pages: None,
         output_policies: Vec::new(),
         placement: placement(),
+        session: None,
     }
     .store_digest()
     .expect("spec digest stored")

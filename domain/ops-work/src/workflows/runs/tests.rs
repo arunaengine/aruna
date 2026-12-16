@@ -1643,6 +1643,7 @@ async fn refreshes_remote_grants() {
         }),
         operations: vec!["s3.GetObject".into()],
         expires_at: 5,
+        session: None,
     }
     .sign(&iroh::SecretKey::from_bytes(&[8; 32]))
     .unwrap();
@@ -1711,6 +1712,7 @@ async fn refreshes_remote_grants() {
         }),
         operations: vec!["s3.GetObject".into()],
         expires_at: 999,
+        session: None,
     }
     .sign(&iroh::SecretKey::from_bytes(&[8; 32]))
     .unwrap();

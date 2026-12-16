@@ -676,6 +676,7 @@ fn spec_record(realm_id: RealmId, family: JobFamilyId, group_id: Ulid) -> JobRec
         input_pages: None,
         output_policies: Vec::new(),
         placement: PlacementRef::NIL,
+        session: None,
     }
     .store_digest()
     .expect("spec digest stored");

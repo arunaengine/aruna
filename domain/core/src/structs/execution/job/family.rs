@@ -9,6 +9,7 @@ use super::pages::PageManifest;
 use crate::compute::ExecutionTargetId;
 use crate::errors::ConversionError;
 use crate::id::NodeId;
+use crate::structs::identity::auth::SessionRef;
 use crate::structs::identity::realm::RealmId;
 use crate::structs::placement::policy::PlacementPolicyRef;
 use crate::structs::placement::record::PlacementRef;
@@ -201,6 +202,9 @@ pub struct LogicalJobSpec {
     pub output_policies: Vec<PlacementPolicyRef>,
     /// Family placement derived from `submission_id`, never from the alias bucket.
     pub placement: PlacementRef,
+    /// The submitter's session the admission read the inputs with: only its id and kind, which
+    /// the request policies of every later recheck of those reads see for the whole run.
+    pub session: Option<SessionRef>,
 }
 
 impl LogicalJobSpec {
