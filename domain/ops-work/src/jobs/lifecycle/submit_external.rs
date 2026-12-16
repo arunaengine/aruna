@@ -9,12 +9,14 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::heartbeat::HeldHeartbeat;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
+use aruna_core::keyspaces::FAMILY_RECORD_KEYSPACE;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
-use aruna_core::structs::execution::job::family::JobFamilyId;
+use aruna_core::structs::execution::job::family::{JobFamilyId, SubmissionId};
 use aruna_core::structs::execution::job::input::ExecutionSpec;
 use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::execution::job::pages::PageManifest;
+use aruna_core::structs::execution::job::record_keys::submission_prefix;
 use aruna_core::structs::execution::workflow_run::PrecapturedInput;
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction};
 use aruna_core::structs::identity::features::{Feature, resolve};
@@ -143,6 +145,8 @@ pub struct SubmitExternalOperation {
 #[derive(Debug, PartialEq)]
 enum SubmitStep {
     Config,
+    /// Looks for a family admitted here under the variant of the key at this index.
+    Variants(Box<RealmConfigDocument>, Vec<(String, SubmissionId)>, usize),
     /// The group of the next bucket the run writes is confirmed before the bucket is guarded.
     Owner(Box<RealmConfigDocument>, VecDeque<String>, String),
     Guard(Box<RealmConfigDocument>, VecDeque<String>),
@@ -181,6 +185,19 @@ impl Operation for SubmitExternalOperation {
                 let config = result.child::<RealmConfigDocument, GetConfigError>()?;
                 let config = config.map_err(|_| unavailable("realm config unavailable"))?;
                 self.configured(config)
+            }
+            SubmitStep::Variants(config, variants, index) => {
+                let (rows, _) = result
+                    .page()
+                    .map_err(SubmitJobError::from)
+                    .map_err(placement_failure)?;
+                if rows.is_empty() {
+                    return self.find_variant(*config, variants, index + 1);
+                }
+                let found = variants.into_iter().nth(index);
+                let (key, _) = found.ok_or_else(|| unavailable("key variant missing"))?;
+                self.submission.scope = SubmissionScope::Keyed(key);
+                self.guard_writes(*config)
             }
             SubmitStep::Owner(config, buckets, bucket) => {
                 match result.child::<BucketInfo, OutputAccessError>()? {
@@ -276,8 +293,8 @@ impl SubmitExternalOperation {
     }
 
     /// Admits a keyed submission here under the first variant of its key whose family this node
-    /// holds, so it needs no caller's token. The variant follows the realm's placement, so a
-    /// repeated submission names the same family while that placement stays.
+    /// holds, so it needs no caller's token. A variant that already names a family here comes
+    /// first, so a repeated submission names the same family after a placement change too.
     pub fn local_family(mut self, local: bool) -> Self {
         self.local_family = local;
         self
@@ -341,16 +358,41 @@ impl SubmitExternalOperation {
             return Err(SubmitJobError::RunsOff);
         }
         // The key is fixed before the inputs resolve, as their capture is bound to the submission.
-        let keyed = match &self.submission.scope {
-            SubmissionScope::Keyed(key) if self.local_family => Some(key.clone()),
-            _ => None,
-        };
-        if let Some(key) = keyed {
+        if let SubmissionScope::Keyed(key) = &self.submission.scope
+            && self.local_family
+        {
+            let variants = key_variants(&config, self.submission.created_by, key);
+            return self.find_variant(config, variants, 0);
+        }
+        self.guard_writes(config)
+    }
+
+    /// Takes the first variant that names a family here already, as an earlier submission
+    /// admitted it under the placement of its time, else the first variant this node holds.
+    fn find_variant(
+        &mut self,
+        config: RealmConfigDocument,
+        variants: Vec<(String, SubmissionId)>,
+        index: usize,
+    ) -> SubmitNext {
+        let Some((_, submission_id)) = variants.get(index) else {
             let local = self.node()?.local;
-            if let Some(held) = held_key(&config, local, self.submission.created_by, &key) {
+            if let Some(held) = held_key(&config, local, &variants) {
                 self.submission.scope = SubmissionScope::Keyed(held);
             }
-        }
+            return self.guard_writes(config);
+        };
+        let page = IoCall::Page {
+            space: FAMILY_RECORD_KEYSPACE,
+            prefix: submission_prefix(*submission_id),
+            after: None,
+            limit: 1,
+        };
+        self.step = SubmitStep::Variants(Box::new(config), variants, index);
+        Ok(Next::Call(page))
+    }
+
+    fn guard_writes(&mut self, config: RealmConfigDocument) -> SubmitNext {
         let submission = &self.submission;
         let written = written_buckets(
             &submission.spec,
@@ -475,41 +517,55 @@ fn unavailable(reason: &str) -> SubmitJobError {
 /// below e^-64.
 const KEY_ROUNDS: u64 = 64;
 
-/// The first variant of `key` whose job family `local` holds: `key` itself, then `key/1`, `key/2`
-/// and on. `None` when this node holds no family shard or the family placement is undecided.
-fn held_key(
+/// The variants of `key` a family choice can take, at most one per job family shard: `key`
+/// itself, then `key/1`, `key/2` and on, each where it falls into a shard no earlier one did.
+/// Empty while the family placement is undecided.
+fn key_variants(
     config: &RealmConfigDocument,
-    local: NodeId,
     created_by: UserId,
     key: &str,
-) -> Option<String> {
-    let shards = config.strategy(&config.family_strategy_id)?.shard_count;
-    let mut missed = BTreeSet::new();
-    for variant in 0..u64::from(shards).saturating_mul(KEY_ROUNDS) {
+) -> Vec<(String, SubmissionId)> {
+    let Some(strategy) = config.strategy(&config.family_strategy_id) else {
+        return Vec::new();
+    };
+    let shards = u64::from(strategy.shard_count);
+    let mut seen = BTreeSet::new();
+    let mut variants = Vec::new();
+    for variant in 0..shards.saturating_mul(KEY_ROUNDS) {
         let candidate = match variant {
             0 => key.to_owned(),
             n => format!("{key}/{n}"),
         };
         let submission_id = submission_of(created_by, &SubmissionScope::Keyed(candidate.clone()));
-        let shard = config.family_placement(submission_id).ok()?.shard;
-        if missed.contains(&shard) {
-            continue;
+        let Ok(placement) = config.family_placement(submission_id) else {
+            return Vec::new();
+        };
+        if seen.insert(placement.shard) {
+            variants.push((candidate, submission_id));
         }
+        if seen.len() as u64 >= shards {
+            break;
+        }
+    }
+    variants
+}
+
+/// The first of `variants` whose job family `local` holds; `None` when it holds none of them.
+fn held_key(
+    config: &RealmConfigDocument,
+    local: NodeId,
+    variants: &[(String, SubmissionId)],
+) -> Option<String> {
+    let held = variants.iter().find(|(_, submission_id)| {
         // Placement follows the submission alone, so any digest names the same holders.
         let family = JobFamilyId {
-            submission_id,
+            submission_id: *submission_id,
             request_digest: [0; 32],
         };
         let view = FamilyView::resolve(config, config.realm_id, family);
-        if view.is_some_and(|view| view.holds(local)) {
-            return Some(candidate);
-        }
-        missed.insert(shard);
-        if missed.len() as u64 >= u64::from(shards) {
-            return None;
-        }
-    }
-    None
+        view.is_some_and(|view| view.holds(local))
+    });
+    held.map(|(key, _)| key.clone())
 }
 
 #[cfg(test)]
@@ -521,6 +577,7 @@ mod tests {
     use aruna_core::request_policy::PolicyRequestExtras;
     use aruna_core::structs::execution::job::input::{OutputDestination, OutputSelection};
     use aruna_core::structs::identity::realm::RealmNodeKind;
+    use aruna_core::types::Value;
 
     fn submission(token: Option<AuthToken>) -> ExternalSubmission {
         ExternalSubmission {
@@ -824,16 +881,47 @@ mod tests {
         FamilyView::resolve(config, REALM, family).is_some_and(|view| view.holds(local))
     }
 
+    /// A realm of these server nodes, each job family held by two of them.
+    fn realm(nodes: &[NodeId]) -> RealmConfigDocument {
+        let mut config = RealmConfigDocument::new(REALM, Vec::new(), 2);
+        for member in nodes {
+            config.ensure_node(*member, RealmNodeKind::Server);
+        }
+        config.seed_default_placement();
+        config.snapshot_candidate_map();
+        config
+    }
+
+    /// Answers the lookups of key variants, with a family found only under the key `found`, and
+    /// gives the call that follows them.
+    fn lookups(
+        submit: &mut SubmitExternalOperation,
+        mut next: SubmitNext,
+        found: Option<&str>,
+    ) -> SubmitNext {
+        let found = found.map(|key| {
+            let scope = SubmissionScope::Keyed(key.to_string());
+            submission_prefix(submission_of(user(), &scope))
+        });
+        loop {
+            let prefix = match next {
+                Ok(Next::Call(IoCall::Page { prefix, .. })) => prefix,
+                other => return other,
+            };
+            let rows = if found.as_ref() == Some(&prefix) {
+                vec![(prefix, Value::from(b"claim".as_slice()))]
+            } else {
+                Vec::new()
+            };
+            next = submit.next(IoResult::Page { rows, next: None });
+        }
+    }
+
     // A node outside the family of a key forwards it, and without the caller's token the forward
     // refuses; a local family moves the key to a variant held here and admits it here.
     #[test]
     fn prefers_held_family() {
-        let mut config = RealmConfigDocument::new(REALM, Vec::new(), 2);
-        for seed in 1..=5 {
-            config.ensure_node(node(seed), RealmNodeKind::Server);
-        }
-        config.seed_default_placement();
-        config.snapshot_candidate_map();
+        let mut config = realm(&(1..=5).map(node).collect::<Vec<_>>());
         let local = (1..=5)
             .map(node)
             .find(|candidate| !holds(&config, *candidate, "k"));
@@ -847,7 +935,8 @@ mod tests {
             let mut submit = SubmitExternalOperation::new(submission(None), Some(ingress.clone()))
                 .local_family(local_family);
             calls_child(submit.first());
-            calls_child(submit.next(child(Ok::<_, GetConfigError>(config.clone()))));
+            let asked = submit.next(child(Ok::<_, GetConfigError>(config.clone())));
+            calls_child(lookups(&mut submit, asked, None));
             let resolved = ResolvedInputs {
                 inputs: Vec::new(),
                 captured: Vec::new(),
@@ -890,6 +979,60 @@ mod tests {
         let admit = admit.expect("this node admits");
         assert_eq!(held.next(manifest()), Ok(Next::Call(IoCall::child(admit))));
         // A node that holds no family shard keeps the key and forwards as before.
-        assert_eq!(held_key(&config, node(9), user(), "k"), None);
+        let variants = key_variants(&config, user(), "k");
+        assert_eq!(held_key(&config, node(9), &variants), None);
+    }
+
+    // A replay after a placement change keeps the variant of its first admission, where a fresh
+    // choice now takes the key itself, so both name one family and the attempt keeps one child.
+    #[test]
+    fn replay_keeps_variant() {
+        let mut before = realm(&(1..=5).map(node).collect::<Vec<_>>());
+        let local = (1..=5)
+            .map(node)
+            .find(|candidate| !holds(&before, *candidate, "k"));
+        let local = local.expect("two of five nodes hold each family");
+        before.seed_job_control(local, 0);
+        // Two nodes with two replicas each hold every family, the key's too.
+        let other = (1..=5).map(node).find(|candidate| *candidate != local);
+        let mut after = realm(&[local, other.expect("a second node")]);
+        after.seed_job_control(local, 0);
+        assert!(holds(&after, local, "k"));
+        let ingress = IngressNode {
+            local,
+            ..local_ingress()
+        };
+        let admitted = |config: &RealmConfigDocument, found: Option<&str>| {
+            let mut submit = SubmitExternalOperation::new(submission(None), Some(ingress.clone()))
+                .local_family(true);
+            calls_child(submit.first());
+            let asked = submit.next(child(Ok::<_, GetConfigError>(config.clone())));
+            calls_child(lookups(&mut submit, asked, found));
+            let resolved = ResolvedInputs {
+                inputs: Vec::new(),
+                captured: Vec::new(),
+                policies: Vec::new(),
+            };
+            calls_child(submit.next(child(Ok::<_, SubmitJobError>(resolved))));
+            let SubmissionScope::Keyed(key) = submit.submission.scope.clone() else {
+                panic!("the submission stays keyed");
+            };
+            let request = submit.request(local);
+            let identity = request.identity().expect("identity derives");
+            let mut mint = submit.ids;
+            let admit = ingress.admission(&request, &identity, config, &mut mint);
+            let admit = admit.expect("this node admits");
+            let manifest = child(Ok::<Option<PageManifest>, PageReadError>(None));
+            assert_eq!(submit.next(manifest), Ok(Next::Call(IoCall::child(admit))));
+            (key, identity)
+        };
+
+        let (key, first) = admitted(&before, None);
+        assert_ne!(key, "k");
+        // The child's id was never stored: a fresh choice after the change takes another family,
+        assert_eq!(admitted(&after, None).0, "k");
+        // but the replay finds the first admission's family here and admits under it again.
+        let replay = admitted(&after, Some(key.as_str()));
+        assert_eq!(replay, (key, first));
     }
 }
