@@ -782,11 +782,13 @@ of the old release:
    `{"draining": false}`.
 
 `migrate` checks the last step. When a job it would delete still has an attempt on an outside
-executor that has not finished, or a cleanup of one that has not run, it lists each one with its
-job, state, executor, backend, handle and, for Apptainer and Slurm, its workspace. It then stops
-before it changes anything, and the database keeps its layout number, so the new release keeps
-refusing it. Start the previous release on the same data again, do the steps above, then stop the
-nodes and run `migrate` again. Work that ends with the node process does not count.
+executor that has not finished, or a cleanup of one that has not run, failed or was cancelled, it
+lists each one with its job, state, executor, backend, handle and, for Apptainer and Slurm, its
+workspace. It then stops before it changes anything, and the database keeps its layout number, so
+the new release keeps refusing it. Start the previous release on the same data again, do the steps
+above, then stop the nodes and run `migrate` again. Work that ends with the node process does not
+count. A cleanup that failed or was cancelled does not run again: remove its attempt on the
+backend by hand, then run `migrate` with `--abandon-attempts`.
 
 To go on anyway, run `migrate` with `--abandon-attempts`. It then runs as without the check and
 lists the attempts it left behind in `abandoned_attempts`. Nothing adopts them afterwards:

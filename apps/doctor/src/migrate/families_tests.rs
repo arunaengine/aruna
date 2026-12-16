@@ -1084,3 +1084,90 @@ fn passes_finished_attempts() {
     assert_eq!(output.old_families_deleted, 1);
     assert!(read(&path, JOB_KEYSPACE).is_empty());
 }
+
+/// The old family of [`attempt_family`] with a failed execution whose cleanup of its Slurm attempt
+/// failed too, as when the executor refused the removal. Returns the physical job.
+fn failed_cleanup(path: &Path) -> JobId {
+    let (_, physical) = attempt_family(path, JobState::Failed, false);
+    let cleanup = JobPayload::TerminalCleanup {
+        for_job: physical,
+        attempt: Some(intent("slurm")),
+        access_key: "workspace-key".to_string(),
+    };
+    let node = secret().public();
+    let id = cleanup_job_id(physical);
+    let mut record = JobRecord::new(id, cleanup, user(), node, 1_000, 1_000, None);
+    record.state = JobState::Failed;
+    store_sessionless(path, &record);
+    physical
+}
+
+#[test]
+fn refuses_failed_cleanup() {
+    // A failed cleanup is not run again, so its attempt stops the run like a running one, even
+    // though its execution and the cleanup job both ended.
+    use crate::migrate::migrate_checked;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let physical = failed_cleanup(&path);
+    let before = snapshot(&path);
+
+    let error = migrate_checked(path.to_str().unwrap()).unwrap_err();
+
+    let ExplorerError::Refused(text) = error else {
+        panic!("the migration refuses: {error}");
+    };
+    let failed = format!(
+        "job {physical} (cleanup failed): slurm executor of backend lab, handle slurm-attempt, \
+         attempt epoch 1, workspace attempts/slurm-attempt/workspace below the backend's state \
+         root"
+    );
+    assert!(text.starts_with("1 job attempts"), "{text}");
+    assert!(text.contains(&failed), "{text}");
+    assert_eq!(snapshot(&path), before);
+}
+
+#[test]
+fn abandons_failed_cleanup() {
+    // With the switch the run deletes the family with both jobs and lists the attempt.
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    failed_cleanup(&path);
+
+    let output = migrate_output(path.to_str().unwrap()).unwrap();
+
+    assert_eq!(output.abandoned_attempts.len(), 1);
+    assert_eq!(output.old_families_deleted, 1);
+    assert!(read(&path, JOB_KEYSPACE).is_empty());
+}
+
+#[test]
+fn passes_tombstoned_cleanup() {
+    // A failed cleanup whose attempt control row holds the tombstone removed the attempt before
+    // it failed, so nothing is left behind and the run goes on without the switch.
+    use crate::migrate::migrate_checked;
+    use aruna_core::keyspaces::ATTEMPT_CONTROL_KEYSPACE;
+    use aruna_core::structs::execution::job::local::{AttemptControl, attempt_control_key};
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let physical = failed_cleanup(&path);
+    let control = AttemptControl {
+        attempt_epoch: 1,
+        execution_id: Ulid::from_bytes([23u8; 16]),
+        controller_generation: 2,
+        bound_token: None,
+        tombstone_ref: Some("slurm-attempt-e1".to_string()),
+        output_commits: Vec::new(),
+        output_record: None,
+    };
+    let key = attempt_control_key(physical, 1);
+    let rows = vec![(key.as_slice(), control.to_bytes().unwrap())];
+    write(&path, ATTEMPT_CONTROL_KEYSPACE, rows);
+
+    let output = migrate_checked(path.to_str().unwrap()).unwrap();
+
+    assert!(output.abandoned_attempts.is_empty());
+    assert_eq!(output.old_families_deleted, 1);
+}

@@ -3,18 +3,21 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::structs::execution::job::identity::{JobExecutionClass, JobId};
+use aruna_core::keyspaces::ATTEMPT_CONTROL_KEYSPACE;
+use aruna_core::structs::execution::job::identity::{JobExecutionClass, JobId, JobState};
 use aruna_core::structs::execution::job::input::JobPayload;
-use aruna_core::structs::execution::job::local::AttemptIntent;
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use aruna_core::structs::execution::job::local::{
+    AttemptControl, AttemptIntent, attempt_control_key,
+};
+use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
 
 use super::families::Removal;
 use super::{compute, jobs};
 use crate::explorer::ExplorerError;
 
 /// One line per attempt that a job of `removal` holds on an outside executor and that has not
-/// finished: an execution that ran or may run there, or a cleanup of one still owed. Work that
-/// ends with the node process does not count.
+/// finished: an execution that ran or may run there, or a cleanup of one that did not succeed
+/// and left no tombstone. Work that ends with the node process does not count.
 pub(super) fn left_behind(
     db: &OptimisticTxDatabase,
     keyspace: &OptimisticTxKeyspace,
@@ -26,18 +29,16 @@ pub(super) fn left_behind(
         let Some(record) = jobs::any_record(&value) else {
             continue;
         };
-        if record.state.is_terminal() {
-            continue;
-        }
         let external = record.execution_class == JobExecutionClass::ExternalAttempt;
         match (&record.payload, &record.attempt_intent) {
-            (JobPayload::Execution(_), Some(intent)) if external => {
+            (JobPayload::Execution(_), Some(intent)) if external && !record.state.is_terminal() => {
                 // An execution of alpha.206 goes even when no removed family names it.
                 let gone = removal.deletes(record.job_id) || compute::old_job(&value).is_some();
                 if gone {
                     left.push(line(record.job_id, record.state.name(), intent));
                 }
             }
+            // A cleanup that failed or was cancelled is not run again and still owes the removal.
             (
                 JobPayload::TerminalCleanup {
                     for_job,
@@ -45,7 +46,16 @@ pub(super) fn left_behind(
                     ..
                 },
                 _,
-            ) if removal.deletes(*for_job) => left.push(line(*for_job, "cleanup owed", intent)),
+            ) if removal.deletes(*for_job) && record.state != JobState::Succeeded => {
+                if tombstoned(db, *for_job, intent.attempt_epoch)? {
+                    continue;
+                }
+                let state = match record.state.is_terminal() {
+                    true => format!("cleanup {}", record.state.name()),
+                    false => "cleanup owed".to_string(),
+                };
+                left.push(line(*for_job, &state, intent));
+            }
             _ => {}
         }
     }
@@ -59,11 +69,27 @@ pub(super) fn refusal(left: &[String]) -> ExplorerError {
          their job families at this upgrade, and no node adopts or cleans them up afterwards. \
          Nothing was changed.\n{}\nStart the previous release again, drain the compute plane of \
          every node, let these attempts finish or cancel their jobs, and wait until their cleanup \
-         finished. Then stop the nodes and run `aruna-doctor migrate` again. To leave the \
-         attempts behind instead, run it with `--abandon-attempts`.",
+         finished. Then stop the nodes and run `aruna-doctor migrate` again. A cleanup that \
+         failed or was cancelled does not run again: remove its attempt on the executor by hand. \
+         To leave the attempts behind, run it with `--abandon-attempts`.",
         left.len(),
         left.join("\n")
     ))
+}
+
+/// Whether the attempt control row of `job_id` at `epoch` holds the tombstone a cleanup records
+/// once the attempt is gone from its executor.
+fn tombstoned(db: &OptimisticTxDatabase, job_id: JobId, epoch: u64) -> Result<bool, ExplorerError> {
+    // Opening a missing keyspace would create it.
+    if !db.keyspace_exists(ATTEMPT_CONTROL_KEYSPACE) {
+        return Ok(false);
+    }
+    let rows = db.keyspace(ATTEMPT_CONTROL_KEYSPACE, KeyspaceCreateOptions::default)?;
+    let Some(value) = db.read_tx().get(&rows, attempt_control_key(job_id, epoch))? else {
+        return Ok(false);
+    };
+    let control = AttemptControl::from_bytes(&value);
+    Ok(control.is_ok_and(|control| control.tombstone_ref.is_some()))
 }
 
 /// How an attempt of job `job_id` in `state` is listed: its executor, backend and handle, and
