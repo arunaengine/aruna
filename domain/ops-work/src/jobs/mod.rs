@@ -25,6 +25,7 @@ pub mod lifecycle;
 pub mod local_run;
 pub mod metadata_class;
 pub mod node_inputs;
+pub mod output_access;
 pub mod output_record;
 pub(crate) mod page_intents;
 pub mod persistent_id;
