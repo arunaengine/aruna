@@ -10,6 +10,9 @@ ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 OLD_IMAGE="${ARUNA_UPGRADE_OLD_IMAGE:-ghcr.io/arunaengine/aruna:v3}"
 NEW_IMAGE="${ARUNA_UPGRADE_NEW_IMAGE:-}"
 WORK_DIR=""
+# One file per container this run made, holding the id Docker gave it.
+ID_DIR=""
+NETWORK_ID=""
 RUN_NAME=""
 KEEP=0
 READY_TIMEOUT_SECS="${ARUNA_UPGRADE_READY_TIMEOUT_SECS:-180}"
@@ -36,8 +39,8 @@ usage() {
   cat <<'EOF'
 Usage: bash scripts/upgrade_check.sh --new-image IMAGE [--old-image IMAGE] [--keep] [--help]
 
-Upgrades one node on this Linux host with Docker (host network, loopback ports only) the way
-docs/deployment.md describes for a new pinned release:
+Upgrades one node on this Linux host with Docker (a network of its own, ports published on
+loopback only) the way docs/deployment.md describes for a new pinned release:
   1. start the old image on a fresh data directory and create the first administrator
   2. write a fixed workload: a group, an S3 credential, a second user session, a metadata
      document, and a bucket with an empty, a small, a larger and a multipart object, one of them
@@ -55,7 +58,7 @@ docs/deployment.md describes for a new pinned release:
                      newest published release).
   --new-image IMAGE  Image to upgrade to, such as a local build (default:
                      ARUNA_UPGRADE_NEW_IMAGE; required).
-  --keep             Keep the stopped containers and the work directory under
+  --keep             Keep the stopped containers, their network and the work directory under
                      target/upgrade-check for inspection.
 
 ARUNA_UPGRADE_READY_TIMEOUT_SECS caps the wait for a node to become ready and
@@ -79,20 +82,29 @@ die() {
 
 cleanup() {
   local code=$?
-  local container
+  local id name containers
+  local failed=0
   set +e
   if ((code != 0)); then
     keep_evidence
   fi
-  while read -r container; do
+  containers="$(run_containers)" || failed=1
+  while read -r id name; do
+    [[ -n "$id" ]] || continue
     if [[ "$KEEP" == "1" ]]; then
-      docker stop -t "$STOP_TIMEOUT_SECS" "$container" >/dev/null 2>&1
+      docker stop -t "$STOP_TIMEOUT_SECS" "$id" >/dev/null 2>&1 || failed=1
     else
-      docker rm -f "$container" >/dev/null 2>&1
+      docker rm -f "$id" >/dev/null 2>&1 || failed=1
     fi
-  done < <(run_containers)
-  if [[ -n "$WORK_DIR" && "$KEEP" == "1" ]]; then
-    log "Kept $WORK_DIR and the stopped containers named $RUN_NAME-*"
+  done <<<"$containers"
+  if [[ -n "$NETWORK_ID" && "$KEEP" != "1" ]]; then
+    docker network rm "$NETWORK_ID" >/dev/null 2>&1 || failed=1
+  fi
+  if ((failed)); then
+    log "Could not stop or remove every container or network of this run; kept $WORK_DIR"
+    ((code != 0)) || code=1
+  elif [[ -n "$WORK_DIR" && "$KEEP" == "1" ]]; then
+    log "Kept $WORK_DIR, the stopped containers named $RUN_NAME-* and their network"
   elif [[ -n "$WORK_DIR" ]]; then
     rm -rf "$WORK_DIR"
   fi
@@ -106,7 +118,7 @@ cleanup() {
 
 # Keeps what explains a failure: facts, reports and node logs, with every known secret redacted.
 keep_evidence() {
-  local file name
+  local file id name
   [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]] || return 0
   EVIDENCE_DIR="$ROOT_DIR/target/upgrade-check/evidence-${WORK_DIR##*-}"
   mkdir -p "$EVIDENCE_DIR"
@@ -115,8 +127,8 @@ keep_evidence() {
       redact <"$file" >"$EVIDENCE_DIR/${file##*/}"
     fi
   done
-  while read -r name; do
-    docker logs "$name" 2>&1 | redact >"$EVIDENCE_DIR/${name##*-}.log"
+  while read -r id name; do
+    docker logs "$id" 2>&1 | redact >"$EVIDENCE_DIR/$name.log"
   done < <(run_containers)
   if [[ -n "$SUSPECT" && -f "$EVIDENCE_DIR/$SUSPECT.log" ]]; then
     log "Last log lines of $RUN_NAME-$SUSPECT:"
@@ -125,10 +137,22 @@ keep_evidence() {
   log "Kept the evidence of this failure in $EVIDENCE_DIR"
 }
 
-# Lists the containers of this run, doctor runs included, by the unique prefix of their names.
+# Lists the containers this run made that still exist, doctor runs included, as "<id> <name
+# suffix>" lines. Fails when Docker cannot answer, since the cleanup then cannot account for them.
 run_containers() {
-  [[ -n "$RUN_NAME" ]] || return 0
-  docker ps -a --format '{{.Names}}' 2>/dev/null | grep "^$RUN_NAME-" || true
+  local file id found
+  [[ -n "$ID_DIR" && -d "$ID_DIR" ]] || return 0
+  for file in "$ID_DIR"/*; do
+    [[ -s "$file" ]] || continue
+    id="$(<"$file")"
+    found="$(docker ps -aq --no-trunc --filter "id=$id")" || return 1
+    [[ -z "$found" ]] || printf '%s %s\n' "$id" "${file##*-}"
+  done
+}
+
+# Prints a new file for the id of container `<run>-$1`, numbered in the order of the runs.
+id_file() {
+  printf '%s/%03d-%s\n' "$ID_DIR" "$(find "$ID_DIR" -mindepth 1 | wc -l)" "$1"
 }
 
 # Prints stdin with every secret this run has seen replaced, so kept files never carry one.
@@ -158,7 +182,7 @@ for port in map(int, sys.argv[1:]):
                 probe.bind(("127.0.0.1", port))
             except OSError:
                 sys.exit("port %d was taken by another process; run the check again" % port)
-' "$HTTP_PORT" "$P2P_PORT" "$S3_PORT" "$OPS_PORT"
+' "$HTTP_PORT" "$S3_PORT" "$OPS_PORT"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -197,10 +221,11 @@ trap cleanup EXIT
 # The image has no shell or coreutils; running as this user keeps the data directory ours.
 USER_ID="$(id -u):$(id -g)"
 RUN_NAME="aruna-upgrade-$(basename "$WORK_DIR" | tr '[:upper:]' '[:lower:]')"
+ID_DIR="$WORK_DIR/ids"
 DATA_DIR="$WORK_DIR/data"
 FILES_DIR="$WORK_DIR/files"
 EXPECTED="$WORK_DIR/expected.txt"
-mkdir -p "$DATA_DIR" "$FILES_DIR"
+mkdir -p "$ID_DIR" "$DATA_DIR" "$FILES_DIR"
 
 HTTP_PORT="$(free_port)"
 P2P_PORT="$(free_port)"
@@ -208,16 +233,20 @@ S3_PORT="$(free_port)"
 OPS_PORT="$(free_port)"
 API="http://127.0.0.1:$HTTP_PORT/api/v1"
 S3="http://127.0.0.1:$S3_PORT"
+# The node listens on every address of its container, and only the TCP ports the script calls
+# reach the host, on its loopback address. The peer endpoint stays on the container loopback.
+PUBLISH=(-p "127.0.0.1:$HTTP_PORT:$HTTP_PORT" -p "127.0.0.1:$S3_PORT:$S3_PORT"
+  -p "127.0.0.1:$OPS_PORT:$OPS_PORT")
 
 cat >"$WORK_DIR/.env" <<EOF
 DATABASE_DIR=/data
-SOCKET_ADDRESS=127.0.0.1:$HTTP_PORT
+SOCKET_ADDRESS=0.0.0.0:$HTTP_PORT
 P2P_SOCKET_ADDRESS=127.0.0.1:$P2P_PORT
-OPS_SOCKET_ADDRESS=127.0.0.1:$OPS_PORT
+OPS_SOCKET_ADDRESS=0.0.0.0:$OPS_PORT
 API_PUBLIC_URL=http://127.0.0.1:$HTTP_PORT
 S3_HOST=127.0.0.1:$S3_PORT
 S3_PUBLIC_URL=$S3
-S3_ADDRESS=127.0.0.1:$S3_PORT
+S3_ADDRESS=0.0.0.0:$S3_PORT
 REALM_DESCRIPTION=Upgrade_Check_Realm
 FEDERATION_REGISTRY_URL=
 ARUNA_SHUTDOWN_GRACE_SECS=$SHUTDOWN_GRACE_SECS
@@ -229,20 +258,25 @@ start_node() {
   local name=$1
   local image=$2
   SUSPECT="${name##*-}"
-  docker run -d --name "$name" --network host --user "$USER_ID" \
-    -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" "$image" >/dev/null
+  docker run -d --cidfile "$(id_file "${name##*-}")" --name "$name" --network "$NETWORK_ID" \
+    "${PUBLISH[@]}" --user "$USER_ID" -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" \
+    "$image" >/dev/null
   wait_ready "$name"
 }
 
-# Waits until container `$1` answers its readiness probe.
+# Waits until container `$1` answers its readiness probe. The state query gets the time left.
 wait_ready() {
   local name=$1
   local deadline=$((SECONDS + READY_TIMEOUT_SECS))
+  local left running code
   until curl -fsS -m 6 "http://127.0.0.1:$OPS_PORT/readyz" >/dev/null 2>&1; do
-    if [[ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" != "true" ]]; then
-      die "$name exited before it was ready"
-    fi
-    ((SECONDS < deadline)) || die "$name was not ready after ${READY_TIMEOUT_SECS}s"
+    left=$((deadline - SECONDS))
+    ((left > 0)) || die "$name was not ready after ${READY_TIMEOUT_SECS}s"
+    code=0
+    running="$(timeout --foreground "$left" docker inspect -f '{{.State.Running}}' "$name" \
+      2>/dev/null)" || code=$?
+    ((code != 124)) || die "docker inspect gave no state of $name within ${READY_TIMEOUT_SECS}s"
+    [[ "$running" == "true" ]] || die "$name exited before it was ready"
     sleep 1
   done
 }
@@ -266,13 +300,14 @@ stop_node() {
   esac
 }
 
-# Runs aruna-doctor of image `$2` on the stopped data directory as container `<run>-$1`, a name
+# Runs aruna-doctor of image `$2` on the stopped data directory as container `<run>-$1`, whose id
 # the cleanup finds when the hang cap gave up on the run. Labels hold no dash.
 doctor() {
   local label=$1
   local image=$2
   shift 2
   timeout --foreground "$DOCTOR_TIMEOUT_SECS" docker run --rm --name "$RUN_NAME-$label" \
+    --cidfile "$(id_file "$label")" \
     --network host --user "$USER_ID" -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" \
     -e ARUNA_TOKEN --entrypoint /run/aruna-doctor "$image" "$@"
 }
@@ -336,6 +371,7 @@ rows_digest() {
   [[ "$1" == "node" ]] || folder="/data/$1"
   [[ -f "$DATA_DIR${folder#/data}/version" ]] || return 0
   timeout --foreground "$DOCTOR_TIMEOUT_SECS" docker run --rm --name "$RUN_NAME-digest" \
+    --cidfile "$(id_file digest)" \
     --network host --user "$USER_ID" -v "$DATA_DIR:/data" -v "$2:/digest" \
     --entrypoint /run/aruna-doctor "$NEW_IMAGE" snapshot "$folder" "/digest/$1" >/dev/null \
     || die "aruna-doctor snapshot of the $1 store failed"
@@ -351,8 +387,8 @@ check_refusal() {
   local before after code
   before="$(data_digest)"
   SUSPECT=refused
-  docker run -d --name "$name" --network host --user "$USER_ID" \
-    -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" "$NEW_IMAGE" >/dev/null
+  docker run -d --cidfile "$(id_file refused)" --name "$name" --network "$NETWORK_ID" \
+    --user "$USER_ID" -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" "$NEW_IMAGE" >/dev/null
   code="$(timeout --foreground "$READY_TIMEOUT_SECS" docker wait "$name")" \
     || die "the new image did not stop on the old data within ${READY_TIMEOUT_SECS}s"
   [[ "$code" == "$REFUSED_EXIT_CODE" ]] \
@@ -369,28 +405,33 @@ check_refusal() {
 # answers. A create is accepted before both, so 404 and 503 answers are waited out too.
 wait_metadata() {
   local deadline=$((SECONDS + METADATA_TIMEOUT_SECS))
-  local answer last
+  local answer left
+  local last="the raw view of the metadata document $DOCUMENT_ID was not read"
   while true; do
-    answer="$(metadata_answer "/rocrate?view=raw")"
+    left=$((deadline - SECONDS))
+    ((left > 0)) || die "$last after ${METADATA_TIMEOUT_SECS}s"
+    answer="$(metadata_answer "/rocrate?view=raw" "$left")"
     last="the raw view of the metadata document $DOCUMENT_ID still $answer"
     case "$answer" in
       *"projection state materialized")
-        answer="$(metadata_answer "")"
+        left=$((deadline - SECONDS))
+        last="the summary of the metadata document $DOCUMENT_ID was not read"
+        ((left > 0)) || die "$last after ${METADATA_TIMEOUT_SECS}s"
+        answer="$(metadata_answer "" "$left")"
         last="the summary of the metadata document $DOCUMENT_ID still $answer"
         [[ "$answer" != "answers 200" ]] || return 0
         ;;
       *"projection state failed") die "the metadata document $DOCUMENT_ID failed to materialize" ;;
     esac
-    ((SECONDS < deadline)) || die "$last after ${METADATA_TIMEOUT_SECS}s"
     sleep 1
   done
 }
 
-# Describes the answer to `GET /metadata/<document>$1`, such as "answers 404" or "answers 200 with
-# projection state pending".
+# Describes the answer to `GET /metadata/<document>$1` within `$2` seconds, such as "answers 404"
+# or "answers 200 with projection state pending".
 metadata_answer() {
   local answer code state=""
-  answer="$(curl -sS -m "$REQUEST_TIMEOUT_SECS" -H "Authorization: Bearer $TOKEN" \
+  answer="$(curl -sS -m "$2" -H "Authorization: Bearer $TOKEN" \
     -w '\n%{http_code}' "$API/metadata/$DOCUMENT_ID$1" 2>/dev/null)" || answer=""
   code="${answer##*$'\n'}"
   if [[ -z "$code" || "$code" == 000 ]]; then
@@ -519,8 +560,31 @@ elif kind == "crate":
     body = json.loads(text)
     for field in ("projection_state", "winning_event_id", "context_digest", "dataset_digest"):
         lines.append("metadata %s %s %s" % (sys.argv[2], field, json.dumps(body.get(field))))
+    projected, winning = body.get("projected_event_id"), body.get("winning_event_id")
+    if projected is not None and projected == winning:
+        lines.append("metadata %s projected_event_id equals winning_event_id" % sys.argv[2])
+    else:
+        lines.append("metadata %s projected_event_id %s is not winning_event_id %s"
+                     % (sys.argv[2], json.dumps(projected), json.dumps(winning)))
     for entity in body["raw"]["@graph"]:
         lines.append("metadata %s entity %s" % (sys.argv[2], json.dumps(entity, sort_keys=True)))
+elif kind == "rocrate":
+    # JSON-LD arrays are unordered sets except @list values, so only those keep their order.
+    def plain(value, ordered=False):
+        if isinstance(value, dict):
+            return {key: plain(item, key == "@list") for key, item in value.items()}
+        if isinstance(value, list):
+            items = [plain(item) for item in value]
+            return items if ordered else sorted(items, key=lambda item: json.dumps(item, sort_keys=True))
+        return value
+    body = json.loads(text)
+    crate = body["rocrate"]
+    lines.append("metadata %s rocrate revision %s" % (sys.argv[2], json.dumps(body.get("revision"))))
+    lines.append("metadata %s rocrate @context %s"
+                 % (sys.argv[2], json.dumps(crate["@context"], sort_keys=True)))
+    for entity in crate["@graph"]:
+        lines.append("metadata %s rocrate entity %s"
+                     % (sys.argv[2], json.dumps(plain(entity), sort_keys=True)))
 elif kind == "listing":
     items = [e for e in ET.fromstring(text).iter() if e.tag.split("}")[-1] == "Contents"]
     print("listing " + " ".join(e.findtext("{*}Key") for e in items))
@@ -548,6 +612,7 @@ snapshot() {
     read_facts session-user session_facts
     read_facts metadata api_facts "/metadata/$DOCUMENT_ID" metadata "$DOCUMENT_ID"
     read_facts crate api_facts "/metadata/$DOCUMENT_ID/rocrate?view=raw" crate "$DOCUMENT_ID"
+    read_facts rocrate api_facts "/metadata/$DOCUMENT_ID/rocrate" rocrate "$DOCUMENT_ID"
     read_facts listing listing_facts
     for key in "${KEYS[@]}"; do
       read_facts "object $key" object_facts "$key"
@@ -594,6 +659,7 @@ pull_image "$OLD_IMAGE"
 pull_image "$NEW_IMAGE" local
 
 log "1. Start the old image on a fresh data directory"
+NETWORK_ID="$(docker network create "$RUN_NAME")" || die "cannot create the Docker network $RUN_NAME"
 start_node "$RUN_NAME-old" "$OLD_IMAGE"
 stop_node "$RUN_NAME-old"
 SECRET="$(doctor admin "$OLD_IMAGE" recover-admin | tail -n 1)" \
@@ -638,8 +704,12 @@ EOF
 )"
 DOCUMENT_ID="$(api -X POST "$API/metadata" -d "$DOCUMENT" | json_field document_id)"
 wait_metadata
-printf 'metadata %s group_id "%s"\nmetadata %s projection_state "materialized"\n' \
-  "$DOCUMENT_ID" "$GROUP_ID" "$DOCUMENT_ID" >>"$EXPECTED"
+{
+  printf 'metadata %s group_id "%s"\nmetadata %s projection_state "materialized"\n' \
+    "$DOCUMENT_ID" "$GROUP_ID" "$DOCUMENT_ID"
+  printf 'metadata %s projected_event_id equals winning_event_id\n' "$DOCUMENT_ID"
+  printf 'metadata %s rocrate @context "https://w3id.org/ro/crate/1.2/context"\n' "$DOCUMENT_ID"
+} >>"$EXPECTED"
 
 s3 -X PUT "$S3/$BUCKET" >/dev/null
 : >"$FILES_DIR/empty"

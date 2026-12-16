@@ -64,6 +64,7 @@ role() { case "$1" in "$STUB_NEW_IMAGE") echo new ;; *) echo old ;; esac; }
 # The node database is the data directory: rows-node holds its rows and `layout` its number.
 last="${*: -1}"
 suffix="${last##*-}"
+[[ ! -f "$STATE/containers/$last" ]] || suffix="$(cat "$STATE/containers/$last")"
 case "$1" in
   pull)
     echo "pull $last" >>"$TRACE"
@@ -72,9 +73,20 @@ case "$1" in
   image)
     if [[ "$3" == "-f" ]]; then echo "sha256:stub"; elif [[ "${STUB_NO_LOCAL:-0}" == "1" ]]; then exit 1; fi
     ;;
-  ps) cat "$STATE/names" 2>/dev/null || true ;;
+  ps)
+    # Lists the names, or with an id filter that id while its container exists.
+    [[ -z "${STUB_PS_FAIL:-}" ]] || exit 1
+    if [[ "$last" == id=* ]]; then
+      [[ ! -f "$STATE/containers/${last#id=}" ]] || echo "${last#id=}"
+    else
+      cat "$STATE/names" 2>/dev/null || true
+    fi
+    ;;
   inspect)
-    if [[ "$3" != *Running* ]]; then
+    # STUB_INSPECT_HANG holds the state query for that many seconds, as a hung daemon would.
+    if [[ -n "${STUB_INSPECT_HANG:-}" && "$3" == *Running* ]]; then
+      exec sleep "$STUB_INSPECT_HANG"
+    elif [[ "$3" != *Running* ]]; then
       cat "$STATE/exit-$suffix"
     elif [[ -f "$STATE/up-$suffix" ]]; then
       echo true
@@ -95,6 +107,7 @@ case "$1" in
   stop)
     # Stops take their exit codes from STUB_STOP_CODES in order; a stopped container keeps its code.
     echo "stop $suffix" >>"$TRACE"
+    [[ "${STUB_CLEANUP_FAIL:-}" != "$suffix" ]] || exit 1
     read -ra codes <<<"${STUB_STOP_CODES:-0}"
     count="$(cat "$STATE/stops" 2>/dev/null || echo 0)"
     echo $((count + 1)) >"$STATE/stops"
@@ -114,19 +127,37 @@ case "$1" in
     [[ ! -f "$STATE/up-$suffix" ]] || exit 124
     cat "$STATE/exit-$suffix"
     ;;
-  rm) echo "rm $suffix" >>"$TRACE" ;;
+  network)
+    # The run creates one network, named after itself, and removes it by its id.
+    echo "network $2" >>"$TRACE"
+    if [[ "$2" == create ]]; then
+      echo "network $last" >>"$RUNS"
+      echo stub-network
+    else
+      [[ "$last" == stub-network && -z "${STUB_NETWORK_RM_FAIL:-}" ]]
+    fi
+    ;;
+  rm)
+    echo "rm $suffix" >>"$TRACE"
+    [[ "${STUB_CLEANUP_FAIL:-}" != "$suffix" ]] || exit 1
+    rm -f "$STATE/containers/$last"
+    ;;
   run)
     shift
-    detach=0 name="" doctor=0 user="" mounts=() data="" digest=""
+    detach=0 name="" doctor=0 user="" mounts=() data="" digest="" cidfile="" id="" network=""
+    ports=()
     while [[ "$1" == -* ]]; do
       case "$1" in
         -d) detach=1; shift ;;
         --rm) shift ;;
         --name) name=$2; shift 2 ;;
+        --cidfile) cidfile=$2; shift 2 ;;
         --entrypoint) doctor=1; shift 2 ;;
         --user) user=$2; shift 2 ;;
         -v) mounts+=("$2"); shift 2 ;;
-        --network | -e) shift 2 ;;
+        --network) network=$2; shift 2 ;;
+        -p) ports+=("$2"); shift 2 ;;
+        -e) shift 2 ;;
         *) echo "unexpected docker run option $1" >&2; exit 1 ;;
       esac
     done
@@ -139,9 +170,25 @@ case "$1" in
     image=$1
     shift
     suffix="${name##*-}"
+    if [[ -n "$cidfile" ]]; then
+      # The id is cid<n>, and containers/<id> holds the suffix while the container exists.
+      # Docker refuses an id file that exists.
+      [[ ! -e "$cidfile" ]] || { echo "container ID file found" >&2; exit 125; }
+      id="cid$(cat "$STATE/cids" 2>/dev/null || echo 0)"
+      echo $((${id#cid} + 1)) >"$STATE/cids"
+      echo "$id" >"$cidfile"
+    fi
     if ((detach)); then
       echo "run-node $image" >>"$TRACE"
-      echo "node $image user=$user mounts=${mounts[*]}" >>"$RUNS"
+      mkdir -p "$STATE/containers"
+      [[ -z "$id" ]] || echo "$suffix" >"$STATE/containers/$id"
+      # STUB_FOREIGN adds a container of another run under this run's name prefix.
+      if [[ -n "${STUB_FOREIGN:-}" && ! -f "$STATE/containers/foreign" ]]; then
+        echo "${name%-*}-foreign" >>"$STATE/names"
+        echo foreign >"$STATE/containers/foreign"
+      fi
+      echo "node $image user=$user mounts=${mounts[*]} network=$network ports=$(IFS=,; echo "${ports[*]}")" \
+        >>"$RUNS"
       echo "$name" >>"$STATE/names"
       role "$image" >"$STATE/role-$suffix"
       if [[ "$(role "$image")" == old ]]; then
@@ -231,12 +278,13 @@ import hashlib, json, os, sys, urllib.parse
 state = os.environ["STATE"]
 args = sys.argv[1:]
 method, headers, body, dump, out, url, user = "GET", {}, b"", None, None, None, None
-fail, write_out = False, None
+fail, write_out, max_time = False, None, None
 while args:
     arg = args.pop(0)
     if arg in ("-X", "-H", "-d", "--data-binary", "-D", "-o", "-m", "--aws-sigv4", "--user", "-w"):
         value = args.pop(0)
         if arg == "-X": method = value
+        elif arg == "-m": max_time = value
         elif arg == "-w": write_out = value
         elif arg == "-H":
             name, _, text = value.partition(":")
@@ -259,6 +307,12 @@ with open(os.environ["CALLS"], "a") as log:
     log.write(f"{method} {url} {role}\n")
 if role is None:
     sys.exit(7)
+# Waits ask with -w; `limits` keeps the time each got, and STUB_METADATA_HANG makes each run out.
+if write_out:
+    with open(os.path.join(state, "limits"), "a") as log:
+        log.write(f"{parsed.path}?{parsed.query} {max_time}\n")
+    if os.environ.get("STUB_METADATA_HANG"):
+        sys.exit(28)
 db_path = os.path.join(state, "db.json")
 db = json.load(open(db_path)) if os.path.exists(db_path) else {"groups": [], "sessions": [], "objects": {}, "parts": {}}
 
@@ -288,7 +342,7 @@ def late(name, limit):
 lost = os.environ.get("STUB_LOSE_KEY") if role == "new" else None
 change = os.environ.get("STUB_CHANGE") if role == "new" else None
 if parsed.path == "/readyz":
-    reply(200)
+    reply(503 if os.environ.get("STUB_NOT_READY") else 200)
 if parsed.path.startswith("/api/v1/"):
     route = parsed.path[len("/api/v1"):]
     tokens = {"Bearer stub-admin-token": "admin", "Bearer stub-session-token": "session"}
@@ -341,9 +395,29 @@ if parsed.path.startswith("/api/v1/"):
         projection = "pending" if pending else os.environ.get("STUB_METADATA_STATE", "materialized")
         graph = [dict(e, name="changed") if change == "entity" and e["@id"] == "./" else e
                  for e in db["crate"]["@graph"]]
-        reply(200, {"raw": {"@context": db["crate"]["@context"], "@graph": graph},
-                    "winning_event_id": "e1", "projection_state": projection,
-                    "context_digest": "c1", "dataset_digest": "d1"})
+        raw = {"raw": {"@context": db["crate"]["@context"], "@graph": graph},
+               "winning_event_id": "e1", "projection_state": projection,
+               "context_digest": "c1", "dataset_digest": "d1"}
+        # A projection at other digests, as after a damaging upgrade, has no projected event id.
+        if projection == "materialized" and os.environ.get("STUB_UNPROJECTED") != role:
+            raw["projected_event_id"] = "e1"
+        reply(200, raw)
+    # The full view renders the projected graph: the root under the graph IRI, and on the new node
+    # in another entity order. STUB_ROCRATE_MISSING names a node whose projection does not answer.
+    if route == "/metadata/stub-document/rocrate" and query.get("view", "full") == "full" \
+            and db.get("crate"):
+        if os.environ.get("STUB_ROCRATE_MISSING") == role:
+            reply(503)
+        iri = db["metadata"]["graph_iri"]
+        rooted = lambda v: iri if v == "./" else {"@id": iri} if v == {"@id": "./"} else v
+        graph = [{k: rooted(v) for k, v in e.items()} for e in db["crate"]["@graph"]]
+        if change == "projection":
+            graph = [{k: v for k, v in e.items() if k != "description"} for e in graph]
+        if role == "new":
+            graph.reverse()
+        reply(200, {"rocrate": {"@context": db["crate"]["@context"], "@graph": graph},
+                    "total_data_entities": None, "returned_data_entities": None,
+                    "next_offset": None, "next_cursor": None, "revision": "e1"})
     reply(404)
 if user != "stub-access:stub-s3-secret":
     reply(403)
@@ -447,6 +521,7 @@ run_check ARUNA_UPGRADE_OLD_IMAGE="$OLD" ARUNA_UPGRADE_NEW_IMAGE="$NEW" --
 check_eq "upgrade passes" 0 "$RC"
 check_has "upgrade prints the pass line" "$OUT" "PASS upgrade check from $OLD to $NEW"
 expected_trace="pull $OLD
+network create
 run-node $OLD
 stop old
 doctor $OLD recover-admin
@@ -467,7 +542,8 @@ run-node $NEW
 doctor $NEW info
 rm old
 rm refused
-rm new"
+rm new
+network rm"
 check_eq "steps run in the documented order" "$expected_trace" "$(cat "$TRACE")"
 check_has "the refusal names the layout numbers" "$OUT" "the old data holds layout null; the new image expects layout 1"
 check_has "the refusal is checked" "$OUT" "refused the old data with exit code 81 and changed nothing"
@@ -478,6 +554,8 @@ check_eq "every request goes to the loopback address" "" \
   "$(grep -v ' http://127\.0\.0\.1:[0-9]*/' "$CALLS")"
 check_has "objects are read from the new node" "$(grep ' new$' "$CALLS")" "/upgrade-check/multipart/parts.bin"
 check_has "metadata is read from the new node" "$(grep ' new$' "$CALLS")" "/metadata/stub-document/rocrate?view=raw"
+check_has "the projected RO-Crate is read from the new node" "$(grep ' new$' "$CALLS")" \
+  "/metadata/stub-document/rocrate new"
 check_eq "the document is created from an RO-Crate, the kind the release shows raw" "yes" \
   "$(python3 -c 'import json, sys; print("yes" if json.load(open(sys.argv[1])).get("crate") else "no")' \
     "$STATE/db.json")"
@@ -491,6 +569,11 @@ check_eq "migrate and info read the node configuration" "" \
   "$(grep -E '^doctor [^ ]+ (migrate|info) ' "$RUNS" | grep -v '/run/.env:ro')"
 check_eq "both starts of the new image mount the data directory" "2" \
   "$(grep -c "^node $NEW ${DOCTOR_USER}mounts=.*/data:/data" "$RUNS")"
+check_has "the run makes a network named after itself" "$(cat "$RUNS")" "network aruna-upgrade-run-"
+check_eq "every node runs on the network of the run" "" \
+  "$(grep '^node ' "$RUNS" | grep -v ' network=stub-network ')"
+check_eq "the refused start publishes no port" "" \
+  "$(grep "^node $NEW " "$RUNS" | head -n 1 | sed 's/.* ports=//')"
 check_eq "the run directory is removed" "" "$(ls "$REPO/target/upgrade-check")"
 check_no_secrets "upgrade"
 script_code="$(sed -n 's/^REFUSED_EXIT_CODE=//p' "$SCRIPT")"
@@ -498,7 +581,8 @@ node_code="$(sed -n 's/^pub const REFUSED_EXIT_CODE: i32 = \([0-9]*\);$/\1/p' \
   "$ROOT_DIR/domain/core/src/structs/identity/node_layout.rs")"
 check_eq "the refusal exit code is the node's" "$node_code" "$script_code"
 
-# Case 3: flags win over the environment; --keep keeps the stopped containers and the directory.
+# Case 3: flags win over the environment; --keep keeps the stopped containers, their network and
+# the directory.
 run_check ARUNA_UPGRADE_OLD_IMAGE=registry.test/aruna:ignored STUB_NO_LOCAL=1 STUB_METADATA_PENDING=1 -- \
   --old-image "$OLD" --new-image "$NEW" --keep
 check_eq "kept upgrade passes" 0 "$RC"
@@ -508,8 +592,18 @@ check_lacks "keep removes no container" "$(cat "$TRACE")" "rm "
 check_eq "keep stops the new node" "stop new" "$(tail -n 1 "$TRACE")"
 kept="$(find "$REPO/target/upgrade-check" -mindepth 1 -maxdepth 1)"
 check_has "keep leaves the read-back files" "$(ls "$kept")" "after.txt"
-check_eq "the node listens on loopback only" "" \
-  "$(grep -E '^(SOCKET|P2P_SOCKET|OPS_SOCKET|S3)_ADDRESS=' "$kept/.env" | grep -v '=127\.0\.0\.1:')"
+check_lacks "keep keeps the network" "$(cat "$TRACE")" "network rm"
+check_eq "the node listens on every address of its container" "" \
+  "$(grep -E '^(SOCKET|OPS_SOCKET|S3)_ADDRESS=' "$kept/.env" | grep -v '=0\.0\.0\.0:')"
+check_has "the peer endpoint stays on the container loopback" "$(cat "$kept/.env")" \
+  "P2P_SOCKET_ADDRESS=127.0.0.1:"
+listeners="$(sed -nE 's/^(SOCKET|OPS_SOCKET|S3)_ADDRESS=0\.0\.0\.0:([0-9]+)$/127.0.0.1:\2:\2/p' \
+  "$kept/.env" | sort)"
+check_eq "the node has three listeners" 3 "$(grep -c . <<<"$listeners")"
+for node in "$OLD" "$NEW"; do
+  check_eq "the $node node publishes its listeners alone, on the host loopback" "$listeners" \
+    "$(grep "^node $node " "$RUNS" | tail -n 1 | sed 's/.* ports=//' | tr , '\n' | sort)"
+done
 check_has "the node gets a long drain" "$(cat "$kept/.env")" "ARUNA_SHUTDOWN_GRACE_SECS=60"
 check_eq "both nodes saw the same facts" "$(cat "$kept/before.txt")" "$(cat "$kept/after.txt")"
 check_eq "a pending projection is awaited" "materialized" \
@@ -522,6 +616,11 @@ for fact in "node stub-peer" "user stub-user" "member stub-group" 'group stub-gr
   'metadata stub-document document_path "upgrade-check/record"' \
   'metadata stub-document updated_at "t2"' 'metadata stub-document winning_event_id "e1"' \
   'metadata stub-document entity {"@id": "./", "@type": "Dataset", "datePublished": "2026-12-15", "description": "Written by the old release", "name": "Upgrade check"}' \
+  'metadata stub-document projected_event_id equals winning_event_id' \
+  'metadata stub-document rocrate revision "e1"' \
+  'metadata stub-document rocrate @context "https://w3id.org/ro/crate/1.2/context"' \
+  'metadata stub-document rocrate entity {"@id": "https://w3id.org/aruna/stub-document", "@type": "Dataset", "datePublished": "2026-12-15", "description": "Written by the old release", "name": "Upgrade check"}' \
+  'metadata stub-document rocrate entity {"@id": "ro-crate-metadata.json", "@type": "CreativeWork", "about": {"@id": "https://w3id.org/aruna/stub-document"}' \
   "listing data/sequence.txt empty.txt multipart/parts.bin notes/readme.txt" \
   "object data/sequence.txt size 108894" "object data/sequence.txt sha256 " \
   "object notes/readme.txt etag " "object multipart/parts.bin size 6291457" \
@@ -579,7 +678,8 @@ for change in "body:-object data/sequence.txt sha256" "size:-object data/sequenc
   "etag:-object notes/readme.txt etag" "type:-object notes/readme.txt header content-type" \
   "meta:-object notes/readme.txt header x-amz-meta-written-by" "order:-listing data/sequence.txt" \
   "member:-member stub-group" "session:-session stub-session expires_at" \
-  "metadata:-metadata stub-document updated_at" "entity:-metadata stub-document entity"; do
+  "metadata:-metadata stub-document updated_at" "entity:-metadata stub-document entity" \
+  "projection:-metadata stub-document rocrate entity"; do
   run_check STUB_CHANGE="${change%%:*}" -- --old-image "$OLD" --new-image "$NEW"
   check_eq "a changed ${change%%:*} fails the check" 1 "$RC"
   check_has "the comparison names the changed ${change%%:*}" "$OUT" "${change#*:}"
@@ -656,6 +756,75 @@ run_check STUB_SUMMARY_LATE=1000 ARUNA_UPGRADE_METADATA_TIMEOUT_SECS=2 -- \
 check_eq "a summary that keeps answering 503 fails the check" 1 "$RC"
 check_has "the unanswered summary is named with its answer" "$OUT" \
   "the summary of the metadata document stub-document still answers 503 after 2s"
+check_has "the summary is asked with a time limit" "$(cat "$STATE/limits")" "/metadata/stub-document? "
+check_eq "no summary request may outlast the cap" "" "$(awk '$2 < 1 || $2 > 2' "$STATE/limits")"
+
+# Case 15: the projected RO-Crate must read back on the old node, at its winning event, and stay
+# the same on the new node; raw and summary reads alone do not show a damaged projection.
+run_check STUB_CHANGE=projection -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a damaged projection fails the check" 1 "$RC"
+check_lacks "a damaged projection keeps the raw view" "$OUT" "-metadata stub-document entity"
+for node in old new; do
+  run_check STUB_UNPROJECTED="$node" -- --old-image "$OLD" --new-image "$NEW"
+  check_eq "a projection behind the winning event on the $node node fails the check" 1 "$RC"
+  check_has "the projected event id on the $node node is named" "$OUT" \
+    "metadata stub-document projected_event_id equals winning_event_id"
+  run_check STUB_ROCRATE_MISSING="$node" -- --old-image "$OLD" --new-image "$NEW"
+  check_eq "a projection missing on the $node node fails the check" 1 "$RC"
+  check_has "the missing projection on the $node node is named" "$OUT" \
+    'metadata stub-document rocrate @context "https://w3id.org/ro/crate/1.2/context"'
+done
+check_has "a projection missing on the new node is a failed read" "$OUT" "+rocrate unreadable"
+run_check STUB_UNPROJECTED=new -- --old-image "$OLD" --new-image "$NEW"
+check_has "the projected event id is named with both ids" "$OUT" \
+  '+metadata stub-document projected_event_id null is not winning_event_id "e1"'
+
+# Case 16: no wait outlasts its cap. Each metadata request gets only the time left, and a state
+# query that hangs ends the readiness wait at its cap.
+run_check STUB_METADATA_HANG=1 ARUNA_UPGRADE_METADATA_TIMEOUT_SECS=2 -- \
+  --old-image "$OLD" --new-image "$NEW"
+check_eq "metadata requests that run out fail the check" 1 "$RC"
+check_has "the requests that ran out are named" "$OUT" \
+  "the raw view of the metadata document stub-document still gives no answer after 2s"
+check_has "the raw view is asked with a time limit" "$(cat "$STATE/limits")" "/rocrate?view=raw "
+check_eq "no raw view request may outlast the cap" "" "$(awk '$2 < 1 || $2 > 2' "$STATE/limits")"
+run_check STUB_NOT_READY=1 ARUNA_UPGRADE_READY_TIMEOUT_SECS=2 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a node that never gets ready fails the check" 1 "$RC"
+check_has "the readiness cap is named" "$OUT" "-old was not ready after 2s"
+run_check STUB_NOT_READY=1 STUB_INSPECT_HANG=30 ARUNA_UPGRADE_READY_TIMEOUT_SECS=2 -- \
+  --old-image "$OLD" --new-image "$NEW"
+check_eq "a hanging state query fails the check" 1 "$RC"
+check_has "the hanging state query is named" "$OUT" "docker inspect gave no state of"
+check_has "the hanging state query ends at the cap" "$OUT" "-old within 2s"
+
+# Case 17: the cleanup touches only the containers this run made. One it cannot stop or remove, or
+# a Docker that cannot list them, fails an otherwise passing run and keeps the run directory.
+run_check STUB_FOREIGN=1 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a run beside another run's container passes" 0 "$RC"
+check_lacks "the cleanup leaves another run's container" "$(cat "$TRACE")" " foreign"
+run_check STUB_CLEANUP_FAIL=new -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a container that cannot be removed fails the check" 1 "$RC"
+check_lacks "a failed removal prints no pass line" "$OUT" "PASS upgrade check"
+check_has "a failed removal prints the fail line" "$OUT" "FAIL upgrade check from $OLD to $NEW"
+kept="$(find "$REPO/target/upgrade-check" -mindepth 1 -maxdepth 1 -name 'run-*')"
+check_has "a failed removal names the kept directory" "$OUT" "kept $kept"
+check_eq "a failed removal keeps the run directory" "yes" "$([[ -d "$kept/data" ]] && echo yes)"
+check_eq "a failed removal still removes the other containers" "rm old
+rm refused
+rm new" "$(grep '^rm ' "$TRACE")"
+run_check STUB_CLEANUP_FAIL=new -- --old-image "$OLD" --new-image "$NEW" --keep
+check_eq "a container that cannot be stopped fails a kept run" 1 "$RC"
+check_has "the failed stop is named" "$OUT" \
+  "Could not stop or remove every container or network of this run"
+run_check STUB_NETWORK_RM_FAIL=1 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a network that cannot be removed fails the check" 1 "$RC"
+check_has "the failed network removal is named" "$OUT" \
+  "Could not stop or remove every container or network of this run"
+run_check STUB_PS_FAIL=1 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "containers that cannot be listed fail the check" 1 "$RC"
+check_lacks "unlisted containers print no pass line" "$OUT" "PASS upgrade check"
+check_eq "unlisted containers keep the run directory" "1" \
+  "$(find "$REPO/target/upgrade-check" -mindepth 1 -maxdepth 1 -name 'run-*' | wc -l)"
 
 if ((FAILED > 0)); then
   printf '%d test(s) failed\n' "$FAILED" >&2

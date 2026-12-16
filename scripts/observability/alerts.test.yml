@@ -54,7 +54,10 @@ tests:
       - series: 'aruna_queue_depth_capped{instance="node-a:3002",queue="document_sync_outbox"}'
         values: "1+0x10 0+0x10"
     alert_rule_test:
-      - eval_time: 8m
+      - eval_time: 4m
+        alertname: ArunaOutboxCapped
+        exp_alerts: []
+      - eval_time: 5m
         alertname: ArunaOutboxCapped
         exp_alerts:
           - exp_labels:
@@ -76,10 +79,10 @@ tests:
       - series: 'aruna_queue_oldest_age_seconds{instance="node-a:3002",queue="document_sync_outbox"}'
         values: "1000+0x15 0+0x15"
     alert_rule_test:
-      - eval_time: 5m
+      - eval_time: 9m
         alertname: ArunaOutboxOld
         exp_alerts: []
-      - eval_time: 13m
+      - eval_time: 10m
         alertname: ArunaOutboxOld
         exp_alerts:
           - exp_labels:
@@ -101,10 +104,10 @@ tests:
       - series: 'aruna_queue_probe_up{instance="node-a:3002",queue="document_sync_outbox"}'
         values: "0+0x10 1+0x10"
     alert_rule_test:
-      - eval_time: 3m
+      - eval_time: 4m
         alertname: ArunaQueueProbeDown
         exp_alerts: []
-      - eval_time: 8m
+      - eval_time: 5m
         alertname: ArunaQueueProbeDown
         exp_alerts:
           - exp_labels:
@@ -131,7 +134,7 @@ tests:
       - eval_time: 9m
         alertname: ArunaNodeDown
         exp_alerts: []
-      - eval_time: 11m
+      - eval_time: 10m
         alertname: ArunaNodeDown
         exp_alerts:
           - exp_labels:
@@ -157,7 +160,7 @@ tests:
       - eval_time: 14m
         alertname: ArunaStartupStalled
         exp_alerts: []
-      - eval_time: 16m
+      - eval_time: 15m
         alertname: ArunaStartupStalled
         exp_alerts:
           - exp_labels:
@@ -182,7 +185,7 @@ tests:
       - eval_time: 5m
         alertname: ArunaStorageWorkerDown
         exp_alerts: []
-      - eval_time: 7m
+      - eval_time: 6m
         alertname: ArunaStorageWorkerDown
         exp_alerts:
           - exp_labels:
@@ -218,7 +221,7 @@ tests:
       - eval_time: 10m
         alertname: ArunaStorageErrors
         exp_alerts: []
-      - eval_time: 12m
+      - eval_time: 11m
         alertname: ArunaStorageErrors
         exp_alerts:
           - exp_labels:
@@ -244,7 +247,7 @@ tests:
       - eval_time: 4m
         alertname: ArunaRecoveryStopped
         exp_alerts: []
-      - eval_time: 6m
+      - eval_time: 5m
         alertname: ArunaRecoveryStopped
         exp_alerts:
           - exp_labels:
@@ -278,7 +281,7 @@ tests:
       - eval_time: 15m
         alertname: ArunaQueueProbeStale
         exp_alerts: []
-      - eval_time: 17m
+      - eval_time: 16m
         alertname: ArunaQueueProbeStale
         exp_alerts:
           - exp_labels:
@@ -312,7 +315,7 @@ tests:
       - eval_time: 3h4m
         alertname: ArunaDeadLettersGrowing
         exp_alerts: []
-      - eval_time: 3h6m
+      - eval_time: 3h5m
         alertname: ArunaDeadLettersGrowing
         exp_alerts:
           - exp_labels:
@@ -377,7 +380,7 @@ tests:
       - eval_time: 10m
         alertname: ArunaServerErrors
         exp_alerts: []
-      - eval_time: 12m
+      - eval_time: 11m
         alertname: ArunaServerErrors
         exp_alerts:
           - exp_labels:
@@ -434,7 +437,7 @@ tests:
       - eval_time: 15m
         alertname: ArunaS3ReadsSlow
         exp_alerts: []
-      - eval_time: 17m
+      - eval_time: 16m
         alertname: ArunaS3ReadsSlow
         exp_alerts:
           - exp_labels:
@@ -448,8 +451,8 @@ tests:
                 and Operation" dashboard panel, the storage errors and, for objects
                 held on other nodes, peer reachability.
 
-  # Node A restarts at minutes 5, 10, 15 and 20, so a 30-minute window holds all four
-  # restarts at 29m and three at 36m. Node B restarts once, as in a rolling update.
+  # Node A restarts at minutes 5, 10, 15 and 20 and fires from 20m; a 30-minute window still
+  # holds all four restarts at 29m and three at 36m. Node B restarts once, as in a rolling update.
   - interval: 1m
     input_series:
       - series: 'aruna_node_start_time_seconds{instance="node-a:3002"}'
@@ -460,6 +463,18 @@ tests:
       - eval_time: 19m
         alertname: ArunaNodeRestarting
         exp_alerts: []
+      - eval_time: 20m
+        alertname: ArunaNodeRestarting
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+            exp_annotations:
+              summary: Aruna node restarted more than 3 times in 30 minutes
+              description: >-
+                The node start time changed more than three times in thirty
+                minutes, so the node keeps stopping and starting again. Read the
+                node log before each start and the exit reason of the container.
       - eval_time: 36m
         alertname: ArunaNodeRestarting
         exp_alerts: []
@@ -498,7 +513,7 @@ tests:
       - eval_time: 6m
         alertname: ArunaNodeNotReady
         exp_alerts: []
-      - eval_time: 8m
+      - eval_time: 7m
         alertname: ArunaNodeNotReady
         exp_alerts:
           - exp_labels:
@@ -532,7 +547,7 @@ tests:
       - eval_time: 14m
         alertname: ArunaFreeSpaceLow
         exp_alerts: []
-      - eval_time: 16m
+      - eval_time: 15m
         alertname: ArunaFreeSpaceLow
         exp_alerts:
           - exp_labels:
@@ -569,7 +584,7 @@ tests:
       - eval_time: 10m
         alertname: ArunaSmbServerErrors
         exp_alerts: []
-      - eval_time: 12m
+      - eval_time: 11m
         alertname: ArunaSmbServerErrors
         exp_alerts:
           - exp_labels:
@@ -612,7 +627,7 @@ tests:
       - eval_time: 10m
         alertname: ArunaNfsServerErrors
         exp_alerts: []
-      - eval_time: 12m
+      - eval_time: 11m
         alertname: ArunaNfsServerErrors
         exp_alerts:
           - exp_labels:
@@ -644,7 +659,7 @@ tests:
       - eval_time: 14m
         alertname: ArunaSmbLogonFailures
         exp_alerts: []
-      - eval_time: 16m
+      - eval_time: 15m
         alertname: ArunaSmbLogonFailures
         exp_alerts:
           - exp_labels:
@@ -703,7 +718,7 @@ tests:
       - eval_time: 15m
         alertname: ArunaSmbRequestsSlow
         exp_alerts: []
-      - eval_time: 17m
+      - eval_time: 16m
         alertname: ArunaSmbRequestsSlow
         exp_alerts:
           - exp_labels:
@@ -753,7 +768,7 @@ tests:
       - eval_time: 15m
         alertname: ArunaNfsRequestsSlow
         exp_alerts: []
-      - eval_time: 17m
+      - eval_time: 16m
         alertname: ArunaNfsRequestsSlow
         exp_alerts:
           - exp_labels:
@@ -779,7 +794,7 @@ tests:
       - eval_time: 19m
         alertname: ArunaNfsSessionsRefused
         exp_alerts: []
-      - eval_time: 21m
+      - eval_time: 20m
         alertname: ArunaNfsSessionsRefused
         exp_alerts:
           - exp_labels:
@@ -809,7 +824,7 @@ tests:
       - eval_time: 19m
         alertname: ArunaPeerUntrusted
         exp_alerts: []
-      - eval_time: 21m
+      - eval_time: 20m
         alertname: ArunaPeerUntrusted
         exp_alerts:
           - exp_labels:
@@ -837,7 +852,7 @@ tests:
       - eval_time: 34m
         alertname: ArunaDeviceRefused
         exp_alerts: []
-      - eval_time: 36m
+      - eval_time: 35m
         alertname: ArunaDeviceRefused
         exp_alerts:
           - exp_labels:
@@ -864,7 +879,7 @@ tests:
       - eval_time: 10m
         alertname: ArunaPeerHandshakeLimit
         exp_alerts: []
-      - eval_time: 12m
+      - eval_time: 11m
         alertname: ArunaPeerHandshakeLimit
         exp_alerts:
           - exp_labels:
@@ -888,7 +903,7 @@ tests:
       - eval_time: 14m
         alertname: ArunaPeerHandshakeTimeouts
         exp_alerts: []
-      - eval_time: 16m
+      - eval_time: 15m
         alertname: ArunaPeerHandshakeTimeouts
         exp_alerts:
           - exp_labels:
