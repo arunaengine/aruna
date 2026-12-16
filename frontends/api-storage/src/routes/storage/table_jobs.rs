@@ -29,7 +29,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use super::query::{PlanReads, TableSource, admit_tables, readable_bucket, run_planning};
-use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission};
+use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission, permission_granted};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::jobs::{JobRequestError, RealmSubmit, submit_realm};
 use crate::routes::iceberg::refuse_table;
@@ -407,6 +407,11 @@ pub async fn submit_sql_job(
     Json(request): Json<SqlJobRequest>,
 ) -> ServerResult<(StatusCode, Json<QueryJobAccepted>)> {
     let output = crate::lookup::bucket_info(&state, &request.output_bucket).await?;
+    // A bucket of a group the caller cannot read answers as a missing one.
+    let group = group_permission_path(state.get_realm_id(), output.group_id, state.get_node_id());
+    if !permission_granted(&state, &auth, group, Permission::READ).await? {
+        return Err(ServerError::NotFound);
+    }
     group_write(&state, &auth, output.group_id).await?;
     output_bucket(&state, &auth, output.group_id, &request.output_bucket).await?;
     let admitted = admit_tables(&state, &auth, &request.bucket, &request.tables).await?;
@@ -526,5 +531,54 @@ mod tests {
             ),
             "{refused:?}"
         );
+    }
+
+    /// The status and body a SQL job that reads and writes `bucket` gets as `auth`.
+    async fn sql_answer(
+        node: &crate::tests::distributed::Node,
+        auth: &AuthContext,
+        bucket: &str,
+    ) -> (StatusCode, Bytes) {
+        use axum::response::IntoResponse;
+
+        let request = SqlJobRequest {
+            bucket: bucket.to_string(),
+            sql: "SELECT 1".to_string(),
+            tables: BTreeMap::new(),
+            output_bucket: bucket.to_string(),
+            output_prefix: None,
+            resources: JobResources::default(),
+        };
+        let bearer = Extension(Some(ValidatedBearer::new_for_test("caller-token")));
+        let (state, auth) = (State(node.state.clone()), RealmAuth(auth.clone()));
+        let refused = submit_sql_job(state, auth, bearer, Json(request)).await;
+        let response = refused.expect_err("refused").into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        (status, body.unwrap())
+    }
+
+    // The SQL job route answers a bucket of a group the caller cannot read exactly as a missing
+    // one, and refuses a caller who reads the group but may not write it.
+    #[tokio::test]
+    async fn sql_hides_groups() {
+        use crate::tests::distributed::{BUCKET, node_state};
+        use crate::tests::routes::open_paths;
+        use aruna_core::structs::identity::auth::Actor;
+
+        let node = node_state().await;
+        let missing = sql_answer(&node, &node.stranger, "absent").await;
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
+        assert_eq!(sql_answer(&node, &node.stranger, BUCKET).await, missing);
+        let (realm_id, node_id) = (node.state.get_realm_id(), node.state.get_node_id());
+        let actor = Actor {
+            node_id,
+            user_id: node.owner.user_id,
+            realm_id,
+        };
+        let group = group_permission_path(realm_id, node.group_id, node_id);
+        open_paths(&node.state.get_ctx(), &actor, node.group_id, &[group]).await;
+        let denied = sql_answer(&node, &node.stranger, BUCKET).await;
+        assert_eq!(denied.0, StatusCode::FORBIDDEN);
     }
 }
