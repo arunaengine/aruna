@@ -1,22 +1,22 @@
-//! Tests the shard manifest frames, pages and response checks.
+//! Tests the shard manifest frames, the header exchange and the bounds of its answer.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
 use crate::config::{DiscoveryMethod, NetConfig, RelayMethod};
-use crate::streams::BiStream;
+use crate::streams::{BiStream, RecvStream, SendStream, StreamCancellation};
 use crate::{InboundEventHandler, NetHandle};
 use aruna_core::alpn::Alpn;
-use aruna_core::document::{
-    DocumentSyncRevision, DocumentTarget, ShardManifest, ShardManifestEntry,
-};
 use aruna_core::id::NodeId;
 use aruna_storage::storage::memory::MemoryStorage;
 use async_trait::async_trait;
 use std::{sync::Arc, time::Duration};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::sync::mpsc;
 use ulid::Ulid;
+
+/// Bytes each direction of an in-process test stream buffers.
+const PIPE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 struct StreamCapture(mpsc::UnboundedSender<BiStream>);
@@ -35,6 +35,46 @@ fn placement() -> PlacementRef {
     }
 }
 
+fn request() -> ShardTransportMessage {
+    ShardTransportMessage::ManifestRequest {
+        realm_id: RealmId::from_bytes([2; 32]),
+        placement: placement(),
+    }
+}
+
+/// A header with every integer at its longest encoding.
+fn widest_header() -> ManifestHeader {
+    let mut placement = placement();
+    placement.shard = u32::MAX;
+    ManifestHeader {
+        placement,
+        holder: iroh::SecretKey::from_bytes(&[1u8; 32]).public(),
+        digest: [7; 32],
+        updated_at_ms: u64::MAX,
+        entry_count: u64::MAX,
+        entry_digest: [8; 32],
+    }
+}
+
+/// Both ends of an in-process shard stream: the asking node's and the holder's.
+fn stream_pair() -> (BiStream, BiStream) {
+    let cancellation = Arc::new(StreamCancellation::default());
+    let (asker_send, holder_recv) = tokio::io::duplex(PIPE_BYTES);
+    let (holder_send, asker_recv) = tokio::io::duplex(PIPE_BYTES);
+    let asker = stream_end(asker_send, asker_recv, &cancellation);
+    (asker, stream_end(holder_send, holder_recv, &cancellation))
+}
+
+fn stream_end(
+    send: DuplexStream,
+    recv: DuplexStream,
+    cancellation: &Arc<StreamCancellation>,
+) -> BiStream {
+    let send = SendStream::Local(Some(send), cancellation.clone());
+    let recv = RecvStream::Local(Some(recv), cancellation.clone());
+    BiStream(send, recv, None)
+}
+
 #[test]
 fn request_round_trips() {
     let mut placement = placement();
@@ -51,197 +91,90 @@ fn request_round_trips() {
     );
 }
 
+// The largest answers fit the response bound: a header takes 149 bytes and a refusal at the
+// text limit takes the whole bound.
 #[test]
 fn response_round_trips() {
-    let holder = iroh::SecretKey::from_bytes(&[1u8; 32]).public();
-    let manifest = ShardManifest {
-        placement: placement(),
-        holder,
-        entries: vec![ShardManifestEntry {
-            target: DocumentTarget::MetadataDocumentLifecycle {
-                document_id: Ulid::from_bytes([4; 16]),
-            },
-            revision: DocumentSyncRevision {
-                generation: 3,
-                event_id: Ulid::from_bytes([5; 16]),
-                actor: holder,
-                updated_at_ms: 42,
-            },
-        }],
-        cursor: vec![1, 2, 3],
-        digest: [7u8; 32],
-        updated_at_ms: 99,
-    };
-    let reject = ShardTransportResponse::Reject("nope".to_string());
+    let reject = ShardTransportResponse::Reject("x".repeat(MAX_REASON_BYTES));
     let bytes = postcard::to_allocvec(&reject).unwrap();
-    assert_eq!(bytes[0], 0, "reject variant index changed");
+    assert_eq!(
+        (bytes[0], bytes.len()),
+        (0, MAX_RESPONSE_SIZE),
+        "reject variant or size changed"
+    );
     assert_eq!(
         postcard::from_bytes::<ShardTransportResponse>(&bytes).unwrap(),
         reject
     );
 
-    let page = partition_manifest(&manifest, MAX_RESPONSE_SIZE)
-        .unwrap()
-        .remove(0);
-    let response = ShardTransportResponse::ManifestPage(Box::new(page));
-    let bytes = postcard::to_allocvec(&response).unwrap();
-    assert_eq!(bytes[0], 1, "manifest page must follow reject");
+    let header = ShardTransportResponse::Manifest(Box::new(widest_header()));
+    let bytes = postcard::to_allocvec(&header).unwrap();
+    assert_eq!(
+        (bytes[0], bytes.len()),
+        (1, 149),
+        "header variant or size changed"
+    );
     assert_eq!(
         postcard::from_bytes::<ShardTransportResponse>(&bytes).unwrap(),
-        response
+        header
     );
 }
 
-#[test]
-fn tiny_budget_pages() {
-    let holder = iroh::SecretKey::from_bytes(&[1u8; 32]).public();
-    let entries = (1..=4)
-        .map(|seed| ShardManifestEntry {
-            target: DocumentTarget::MetadataDocumentLifecycle {
-                document_id: Ulid::from_bytes([seed; 16]),
-            },
-            revision: DocumentSyncRevision {
-                generation: u64::from(seed),
-                event_id: Ulid::from_bytes([seed + 4; 16]),
-                actor: holder,
-                updated_at_ms: u64::from(seed),
-            },
-        })
-        .collect::<Vec<_>>();
-    let manifest = ShardManifest {
-        placement: placement(),
-        holder,
-        cursor: vec![1, 2, 3],
-        digest: [7; 32],
-        updated_at_ms: 99,
-        entries,
+// The holder reads the request and answers with its header; the asking node reads that header.
+#[tokio::test(start_paused = true)]
+async fn header_exchange_answers() {
+    let (mut asker, mut holder) = stream_pair();
+    let frame = encode_frame(&request(), MAX_REQUEST_SIZE).expect("encode request");
+    let header = widest_header();
+    let serve = async {
+        let asked = read_manifest_request(&mut holder).await;
+        write_manifest(&mut holder, &header).await.expect("holder answers");
+        asked
     };
-    let entry_digest = manifest_entry_digest(&manifest.entries);
-    let sample_page = |entries: Vec<ShardManifestEntry>| ShardManifestPage {
-        placement: manifest.placement,
-        holder,
-        cursor: manifest.cursor.clone(),
-        digest: manifest.digest,
-        updated_at_ms: manifest.updated_at_ms,
-        entry_count: manifest.entries.len() as u64,
-        entry_digest,
-        page_index: 0,
-        last: false,
-        entries,
-    };
-    let budget = postcard::to_allocvec(&ShardTransportResponse::ManifestPage(Box::new(
-        sample_page(vec![manifest.entries[0].clone()]),
-    )))
-    .unwrap()
-    .len();
-    assert!(
-        postcard::to_allocvec(&ShardTransportResponse::ManifestPage(Box::new(
-            sample_page(manifest.entries[..2].to_vec()),
-        )))
-        .unwrap()
-        .len()
-            > budget
-    );
-
-    let pages = partition_manifest(&manifest, budget).expect("manifest pages");
-    assert_eq!(pages.len(), manifest.entries.len());
-    for (index, page) in pages.iter().enumerate() {
-        assert_eq!(page.page_index, index as u32);
-        assert_eq!(page.last, index + 1 == pages.len());
-        assert!(
-            postcard::to_allocvec(&ShardTransportResponse::ManifestPage(Box::new(
-                page.clone(),
-            )))
-            .unwrap()
-            .len()
-                <= budget
-        );
-    }
-
-    let mut assembler = ManifestAssembler::new(holder, manifest.placement);
-    let mut assembled = None;
-    for page in pages {
-        assembled = assembler.push(page).expect("valid page");
-    }
-    assert_eq!(assembled, Some(manifest));
+    let exchange = exchange_header(&mut asker, &frame);
+    let fetch = with_deadline(SHARD_IO_TIMEOUT, "reading", exchange);
+    let (asked, fetched) = tokio::join!(serve, fetch);
+    assert_eq!(asked, Ok(request()));
+    assert_eq!(fetched, Ok(header));
 }
 
-#[test]
-fn invalid_pages_fail() {
-    let holder = iroh::SecretKey::from_bytes(&[1u8; 32]).public();
-    let other_holder = iroh::SecretKey::from_bytes(&[2u8; 32]).public();
-    let entries = (1..=2)
-        .map(|seed| ShardManifestEntry {
-            target: DocumentTarget::MetadataDocumentLifecycle {
-                document_id: Ulid::from_bytes([seed; 16]),
-            },
-            revision: DocumentSyncRevision {
-                generation: u64::from(seed),
-                event_id: Ulid::from_bytes([seed + 4; 16]),
-                actor: holder,
-                updated_at_ms: u64::from(seed),
-            },
-        })
-        .collect::<Vec<_>>();
-    let manifest = ShardManifest {
-        placement: placement(),
-        holder,
-        cursor: vec![1, 2, 3],
-        digest: [7; 32],
-        updated_at_ms: 99,
-        entries,
+// A long refusal is cut at a character boundary, so its frame stays within the bound.
+#[tokio::test(start_paused = true)]
+async fn rejection_text_bounded() {
+    let (mut asker, mut holder) = stream_pair();
+    let reason = "\u{20ac}".repeat(100);
+    let refused = write_rejection(&mut holder, reason.clone()).await;
+    assert_eq!(refused, Ok(()));
+    let read = read_frame::<ShardTransportResponse>(&mut asker, MAX_RESPONSE_SIZE).await;
+    let Ok(ShardTransportResponse::Reject(sent)) = read else {
+        panic!("expected a refusal within the bound");
     };
-    let entry_digest = manifest_entry_digest(&manifest.entries);
-    let one_entry = manifest_page(
-        &manifest,
-        manifest.entries.len() as u64,
-        entry_digest,
-        0,
-        false,
-        vec![manifest.entries[0].clone()],
-    );
-    let pages = partition_manifest(&manifest, encoded_page_size(&one_entry).unwrap()).unwrap();
-    assert_eq!(pages.len(), 2);
-    let first = pages[0].clone();
-    let second = pages[1].clone();
-    let rejects_second = |changed: ShardManifestPage| {
-        let mut assembler = ManifestAssembler::new(holder, manifest.placement);
-        assert_eq!(assembler.push(first.clone()).unwrap(), None);
-        assert!(assembler.push(changed).is_err());
-    };
+    assert_eq!(sent.len(), MAX_REASON_BYTES - 1);
+    assert!(reason.starts_with(&sent));
+}
 
-    let mut changed = second.clone();
-    changed.placement.shard += 1;
-    rejects_second(changed);
-    let mut changed = second.clone();
-    changed.holder = other_holder;
-    rejects_second(changed);
-    let mut changed = second.clone();
-    changed.cursor.push(4);
-    rejects_second(changed);
-    let mut changed = second.clone();
-    changed.digest[0] ^= 1;
-    rejects_second(changed);
-    let mut changed = second.clone();
-    changed.updated_at_ms += 1;
-    rejects_second(changed);
-    let mut changed = second.clone();
-    changed.entry_count += 1;
-    rejects_second(changed);
-    let mut changed = second.clone();
-    changed.entry_digest[0] ^= 1;
-    rejects_second(changed);
-    let mut changed = second.clone();
-    changed.page_index += 1;
-    rejects_second(changed);
-    let mut changed = second;
-    changed.entries[0].revision.generation += 1;
-    rejects_second(changed);
+// The asking node refuses an answer longer than the bound from its length alone, before it
+// reads or allocates the body.
+#[tokio::test(start_paused = true)]
+async fn oversized_answer_refused() {
+    let (mut asker, mut holder) = stream_pair();
+    let oversized = u32::try_from(MAX_RESPONSE_SIZE + 1).unwrap();
+    holder.0.write_all(&oversized.to_be_bytes()).await.unwrap();
+    let frame = encode_frame(&request(), MAX_REQUEST_SIZE).expect("encode request");
+    let exchange = exchange_header(&mut asker, &frame);
+    let answer = with_deadline(SHARD_IO_TIMEOUT, "reading", exchange).await;
+    assert_eq!(answer, Err("shard frame exceeds maximum size".to_string()));
+}
 
-    let mut early_last = first;
-    early_last.last = true;
-    let mut assembler = ManifestAssembler::new(holder, manifest.placement);
-    assert!(assembler.push(early_last).is_err());
+// A holder that never answers fails the exchange at its one deadline.
+#[tokio::test(start_paused = true)]
+async fn silent_holder_times_out() {
+    let (mut asker, _holder) = stream_pair();
+    let frame = encode_frame(&request(), MAX_REQUEST_SIZE).expect("encode request");
+    let exchange = exchange_header(&mut asker, &frame);
+    let answer = with_deadline(SHARD_IO_TIMEOUT, "reading shard manifest header", exchange).await;
+    let timed_out = "timed out reading shard manifest header".to_string();
+    assert_eq!(answer, Err(timed_out));
 }
 
 #[tokio::test]
@@ -293,58 +226,6 @@ async fn oversized_request_rejected() {
     server.shutdown().await;
 }
 
-fn partition_manifest(
-    manifest: &ShardManifest,
-    max_size: usize,
-) -> Result<Vec<ShardManifestPage>, String> {
-    let plan = plan_manifest_pages(manifest, max_size)?;
-    Ok(plan
-        .ranges
-        .iter()
-        .enumerate()
-        .map(|(index, range)| {
-            manifest_page(
-                manifest,
-                plan.entry_count,
-                plan.entry_digest,
-                index as u32,
-                index + 1 == plan.ranges.len(),
-                manifest.entries[range.clone()].to_vec(),
-            )
-        })
-        .collect())
-}
-
-fn manifest_page(
-    manifest: &ShardManifest,
-    entry_count: u64,
-    entry_digest: [u8; 32],
-    page_index: u32,
-    last: bool,
-    entries: Vec<ShardManifestEntry>,
-) -> ShardManifestPage {
-    ShardManifestPage {
-        placement: manifest.placement,
-        holder: manifest.holder,
-        cursor: manifest.cursor.clone(),
-        digest: manifest.digest,
-        updated_at_ms: manifest.updated_at_ms,
-        entry_count,
-        entry_digest,
-        page_index,
-        last,
-        entries,
-    }
-}
-
-fn encoded_page_size(page: &ShardManifestPage) -> Result<usize, String> {
-    postcard::to_allocvec(&ShardTransportResponse::ManifestPage(Box::new(
-        page.clone(),
-    )))
-    .map(|bytes| bytes.len())
-    .map_err(|error| error.to_string())
-}
-
 #[tokio::test]
 async fn timeout_reports_operation() {
     let error = with_deadline(
@@ -356,60 +237,4 @@ async fn timeout_reports_operation() {
     .expect_err("pending shard IO must time out");
 
     assert_eq!(error, "timed out reading shard manifest request");
-}
-
-mod response_checks {
-    use super::*;
-
-    fn node_id(seed: u8) -> NodeId {
-        iroh::SecretKey::from_bytes(&[seed; 32]).public()
-    }
-
-    fn placement(shard: u32) -> PlacementRef {
-        PlacementRef {
-            strategy_id: ulid::Ulid::from_bytes([9; 16]),
-            shard,
-        }
-    }
-
-    fn manifest(holder: NodeId, placement: PlacementRef) -> ShardManifest {
-        ShardManifest {
-            placement,
-            holder,
-            entries: Vec::new(),
-            cursor: Vec::new(),
-            digest: [0; 32],
-            updated_at_ms: 0,
-        }
-    }
-
-    #[test]
-    fn response_rejects_placement() {
-        let holder = node_id(1);
-        let requested = placement(7);
-        let received = manifest(holder, placement(8));
-
-        let error = validate_manifest_response(received, holder, requested)
-            .expect_err("wrong placement must be rejected");
-
-        assert!(
-            error.contains("placement mismatch"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn response_rejects_holder() {
-        let requested_holder = node_id(1);
-        let placement = placement(7);
-        let received = manifest(node_id(2), placement);
-
-        let error = validate_manifest_response(received, requested_holder, placement)
-            .expect_err("wrong holder must be rejected");
-
-        assert!(
-            error.contains("holder mismatch"),
-            "unexpected error: {error}"
-        );
-    }
 }
