@@ -355,7 +355,11 @@ fn pins_restricted_previews() {
             }]);
         }
         planning.simulated(&graph, &[]).unwrap();
-        assert_eq!(planning.previews.len(), 1, "the GPU task waits for its round");
+        assert_eq!(
+            planning.previews.len(),
+            1,
+            "the GPU task waits for its round"
+        );
         let spec = &planning.previews[0].1;
         assert_eq!(spec.target_node_id, target, "restricted {restricted}");
     }

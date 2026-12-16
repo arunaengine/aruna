@@ -613,16 +613,26 @@ fn pins_restricted_child() {
     };
     assert_eq!(spec.file_outputs[1].destination, work);
     for output in &spec.file_outputs {
-        let OutputDestination::S3 { bucket: target, key } = &output.destination else {
+        let OutputDestination::S3 {
+            bucket: target,
+            key,
+        } = &output.destination
+        else {
             panic!("a restricted child writes no run area: {output:?}");
         };
-        assert!(*target == bucket && key.starts_with(&area), "{target}/{key}");
+        assert!(
+            *target == bucket && key.starts_with(&area),
+            "{target}/{key}"
+        );
     }
     assert_eq!(spec.clone().bind_run_areas(node(4)), None);
     assert_eq!(spec.target_node_id, Some(run.node_id));
 
     let open = task_spec(&sample_run(), &start_task(), "key").expect("child spec");
-    assert!(matches!(open.file_outputs[1].destination, OutputDestination::RunArea { .. }));
+    assert!(matches!(
+        open.file_outputs[1].destination,
+        OutputDestination::RunArea { .. }
+    ));
     assert_eq!(open.target_node_id, None);
     let mut protected = sample_run();
     protected.protected = true;
@@ -630,7 +640,10 @@ fn pins_restricted_child() {
     local.local_only = true;
     for other in [protected, local] {
         let spec = task_spec(&other, &start_task(), "key").expect("child spec");
-        assert_eq!((&spec.file_outputs[1].destination, spec.target_node_id), (&work, None));
+        assert_eq!(
+            (&spec.file_outputs[1].destination, spec.target_node_id),
+            (&work, None)
+        );
     }
 }
 
@@ -644,7 +657,11 @@ fn reads_restricted_work() {
     let key = format!("{area}tasks/run-7-1/work/out.txt");
     let mut logical = fixture.spec();
     logical.payload = task_spec(&run, &start_task(), "key").expect("child spec");
-    let ran = projection(&fixture, run.node_id, vec![work_output(run.node_id, &bucket, &key)]);
+    let ran = projection(
+        &fixture,
+        run.node_id,
+        vec![work_output(run.node_id, &bucket, &key)],
+    );
     let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start_task()));
     task.placed = Placed::of(&ran, &logical);
     let file = task.output_file(&ChildSummary::from_projection(&ran), "out.txt");
@@ -712,7 +729,10 @@ fn adopts_area_child() {
     assert_eq!(poll, Ok(Next::Call(IoCall::child(read))));
     let view = Ok::<_, JobRouteError>(Some((projected, logical)));
     let control = task.next(child(view));
-    assert!(matches!(control, Ok(Next::Call(IoCall::Child(_)))), "{control:?}");
+    assert!(
+        matches!(control, Ok(Next::Call(IoCall::Child(_)))),
+        "{control:?}"
+    );
     let files = BTreeMap::from([
         ("exit".to_owned(), b"0\n".to_vec()),
         ("manifest".to_owned(), b"file out.txt\n".to_vec()),

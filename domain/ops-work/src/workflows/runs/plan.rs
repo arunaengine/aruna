@@ -566,7 +566,11 @@ impl PlanRunOperation {
             output_prefixes: Vec::new(),
             collision_policy: Default::default(),
             // A restricted run's tasks run on its node, as their launch is pinned there.
-            target_node_id: self.auth.path_restrictions.is_some().then_some(self.node.local),
+            target_node_id: self
+                .auth
+                .path_restrictions
+                .is_some()
+                .then_some(self.node.local),
             table_job: None,
         }
     }
