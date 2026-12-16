@@ -15,7 +15,7 @@ use aruna_core::structs::execution::job::input::ExecutionSpec;
 use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::execution::job::pages::PageManifest;
 use aruna_core::structs::execution::workflow_run::PrecapturedInput;
-use aruna_core::structs::identity::auth::PathRestriction;
+use aruna_core::structs::identity::auth::{AuthContext, PathRestriction};
 use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::LabelMatch;
@@ -32,6 +32,7 @@ use super::resolve_inputs::{ResolveInputsOperation, ResolveScope, ResolvedInputs
 use super::submission_rules::{
     caller_of, family_view, is_device, pin_outputs, reference_shape, written_buckets,
 };
+use crate::jobs::output_access::OutputWriter;
 use crate::jobs::records::pages::{PageReadError, StoreEntriesOperation};
 use crate::jobs::records::verify::FamilyView;
 use crate::jobs::submit::execution::validate_execution;
@@ -80,6 +81,7 @@ impl IngressNode {
             allowed_remote: None,
             precaptured: Vec::new(),
             disallow_encrypted: false,
+            writer: None,
         }
     }
 
@@ -128,6 +130,8 @@ pub struct SubmitExternalOperation {
     disallow_encrypted: bool,
     /// The features this node's operator turned off.
     disabled: BTreeSet<Feature>,
+    /// Who writes the outputs; `None` is the submitter under its path restrictions.
+    writer: Option<OutputWriter>,
     ids: IdMint,
     step: SubmitStep,
 }
@@ -217,6 +221,7 @@ impl SubmitExternalOperation {
             path_restrictions: None,
             disallow_encrypted: false,
             disabled: BTreeSet::new(),
+            writer: None,
             ids: IdMint::default(),
             step: SubmitStep::Config,
         }
@@ -243,6 +248,12 @@ impl SubmitExternalOperation {
     /// Refuses locally resolved inputs whose final bucket is encrypted (unprotected workflow runs).
     pub fn disallow_encrypted(mut self, disallow: bool) -> Self {
         self.disallow_encrypted = disallow;
+        self
+    }
+
+    /// Checks the output writes for the transport's caller and request context.
+    pub fn with_writer(mut self, writer: Option<OutputWriter>) -> Self {
+        self.writer = writer;
         self
     }
 
@@ -348,6 +359,7 @@ impl SubmitExternalOperation {
     fn resolve(&mut self, config: RealmConfigDocument) -> SubmitNext {
         let node = self.node()?.clone();
         pin_outputs(&mut self.submission.spec, node.local);
+        let writer = self.output_writer(node.realm_id);
         let submission = &self.submission;
         let scope = node
             .resolve_scope(
@@ -359,7 +371,8 @@ impl SubmitExternalOperation {
             .with_config(&config)
             .with_precaptured(std::mem::take(&mut self.precaptured))
             .with_path_restrictions(self.path_restrictions.clone())
-            .disallow_encrypted(self.disallow_encrypted);
+            .disallow_encrypted(self.disallow_encrypted)
+            .with_writer(writer);
         let resolve = ResolveInputsOperation::new(&submission.spec, scope);
         self.step = SubmitStep::Resolve(Box::new(config));
         Ok(Next::Call(IoCall::child(resolve)))
@@ -379,6 +392,15 @@ impl SubmitExternalOperation {
         );
         self.step = SubmitStep::Store(Box::new((config, request, identity)));
         Ok(Next::Call(IoCall::child(store)))
+    }
+
+    /// The outputs are written here, so this node checks every output bucket for the writer.
+    fn output_writer(&self, realm_id: RealmId) -> OutputWriter {
+        self.writer.clone().unwrap_or_else(|| {
+            let mut auth = AuthContext::new(self.submission.created_by, realm_id);
+            auth.path_restrictions = self.path_restrictions.clone();
+            OutputWriter::submitter(auth)
+        })
     }
 
     fn stored(
@@ -412,9 +434,11 @@ fn unavailable(reason: &str) -> SubmitJobError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::records::{Family, REALM, local_ingress, node, payload, user};
+    use crate::tests::records::{Family, REALM, local_ingress, node, payload, user, user_auth};
     use aruna_core::calls::ChildOutcome;
     use aruna_core::errors::StorageError;
+    use aruna_core::request_policy::PolicyRequestExtras;
+    use aruna_core::structs::execution::job::input::{OutputDestination, OutputSelection};
 
     fn submission(token: Option<AuthToken>) -> ExternalSubmission {
         ExternalSubmission {
@@ -513,6 +537,58 @@ mod tests {
         calls_child(submit.next(child(Ok::<_, SubmitJobError>(resolved))));
         assert!(matches!(submit.step, SubmitStep::Store(_)));
         calls_child(submit.next(child(Ok::<Option<PageManifest>, PageReadError>(None))));
+        assert_eq!(submit.step, SubmitStep::Accept);
+    }
+
+    // A realm node writes the outputs, so its resolve checks every output bucket for the
+    // transport's caller, or for the submitter when no transport named one.
+    #[test]
+    fn resolve_checks_writer() {
+        let mut config = Family::new([4; 32]).config;
+        config.seed_job_control(node(1), 0);
+        let caller = OutputWriter {
+            auth: user_auth(),
+            extras: PolicyRequestExtras::operation("mcp:submit_job"),
+        };
+        let submitter = OutputWriter::submitter(AuthContext::new(user(), REALM));
+        for (given, expected) in [(None, submitter), (Some(caller.clone()), caller)] {
+            let mut submit = operation().with_writer(given);
+            calls_child(submit.first());
+            let resolving = submit.next(child(Ok::<_, GetConfigError>(config.clone())));
+            let keyed = SubmissionScope::Keyed("k".to_string());
+            let scope = (local_ingress().resolve_scope(user(), &keyed, 1000, None))
+                .with_config(&config)
+                .with_writer(expected);
+            let resolve = ResolveInputsOperation::new(&submit.submission.spec, scope);
+            assert_eq!(resolving, Ok(Next::Call(IoCall::child(resolve))));
+        }
+    }
+
+    // A device holds no output bucket, so it forwards the run without a write check; the holder
+    // that resolves the run checks it.
+    #[test]
+    fn device_forwards_outputs() {
+        let mut held = submission(Some(AuthToken::bearer("token").expect("bearer token")));
+        held.spec.file_outputs.push(OutputSelection {
+            container_path: "/out/report.txt".to_string(),
+            path_prefix: None,
+            destination_node_id: None,
+            destination: OutputDestination::S3 {
+                bucket: "dest".to_string(),
+                key: "report.txt".to_string(),
+            },
+            name: None,
+            description: None,
+        });
+        let mut device = local_ingress();
+        device.local = node(9);
+        let mut submit = SubmitExternalOperation::new(held, Some(device));
+        calls_child(submit.first());
+        let config = Family::new([4; 32]).config;
+        let guard = IoCall::child(BucketGuardOperation::new("dest".to_string()));
+        let configured = submit.next(child(Ok::<_, GetConfigError>(config)));
+        assert_eq!(configured, Ok(Next::Call(guard)));
+        calls_child(submit.next(child(Ok::<(), BucketGuardError>(()))));
         assert_eq!(submit.step, SubmitStep::Accept);
     }
 

@@ -232,6 +232,63 @@ fn table_outputs_refused() {
     assert_eq!(run.next(refused), Err(LocalExecutionError::Submit(table)));
 }
 
+// The owner must be allowed to write each output bucket of the device, as the transport's caller.
+#[test]
+fn checks_output_access() {
+    use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
+    use aruna_core::structs::identity::auth::AuthContext;
+    use aruna_ops_identity::auth::error::AuthorizeError;
+    let mut config = run_config(node(1), owner(2));
+    config.spec.file_outputs.push(OutputSelection {
+        container_path: "/out/report.txt".to_string(),
+        path_prefix: None,
+        destination_node_id: None,
+        destination: OutputDestination::S3 {
+            bucket: "results".to_string(),
+            key: "report.txt".to_string(),
+        },
+        name: None,
+        description: None,
+    });
+    let group = config.spec.group_id;
+    let writer = OutputWriter::submitter(AuthContext::new(owner(2), REALM));
+    let checked = |answer: Result<BucketInfo, OutputAccessError>| {
+        let mut run = local_run(config.clone()).with_writer(Some(writer.clone()));
+        run.step = RunStep::Drain;
+        let guard = IoCall::child(BucketGuardOperation::new("results"));
+        assert_eq!(run.next(drain(false)), Ok(Next::Call(guard)));
+        let check = OutputAccessOperation::new(Some(writer.clone()), (group, node(1)), "results");
+        let guarded = run.next(outcome::<(), BucketGuardError>(Ok(())));
+        assert_eq!(guarded, Ok(Next::Call(IoCall::child(check))));
+        run.next(outcome(answer))
+    };
+    let source = AuthorizeError::PermissionDenied;
+    let path = "/realm/g/group/data/node/results".to_string();
+    let denied = checked(Err(OutputAccessError::Denied { path, source }));
+    let refused = LocalExecutionError::Submit(SubmitJobError::AuthorityDenied);
+    assert_eq!(denied, Err(refused));
+    let missing = checked(Err(OutputAccessError::NotFound("results".to_string())));
+    assert!(matches!(
+        missing,
+        Err(LocalExecutionError::Submit(
+            SubmitJobError::InvalidWorkspace(_)
+        ))
+    ));
+    let info = BucketInfo {
+        group_id: group,
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: owner(2),
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Compression::Off,
+        distribution: None,
+    };
+    let offers = Ok(Next::Call(compute_call(ComputeEffect::Offers)));
+    assert_eq!(checked(Ok(info)), offers);
+}
+
 #[test]
 fn run_pins_inputs() {
     let version = Ulid::from_bytes([21; 16]);
@@ -616,7 +673,12 @@ async fn pins_output_destination() {
     // device names itself as the writer before the job exists.
     let ctx = device_ctx();
     let local = node(1);
-    let caller = owner(2);
+    let group = payload().group_id;
+    let scope = (REALM, group, local);
+    let caller = aruna_runner::testing::seed_access(&ctx, scope, "none/**")
+        .await
+        .user_id;
+    aruna_runner::testing::seed_bucket(&ctx, "results", group, caller, Vec::new()).await;
     let config = realm_config(local, RealmNodeKind::User { owner: caller });
     write_config(&ctx, &config, local).await;
     let mut run = run_config(local, caller);
