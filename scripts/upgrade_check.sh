@@ -34,13 +34,15 @@ SECRET=""
 TOKEN=""
 SESSION_TOKEN=""
 SECRET_KEY=""
+# Only the last `aruna-doctor info` joins a network: the one of the new node it asks.
+DOCTOR_NETWORK=none
 
 usage() {
   cat <<'EOF'
 Usage: bash scripts/upgrade_check.sh --new-image IMAGE [--old-image IMAGE] [--keep] [--help]
 
-Upgrades one node on this Linux host with Docker (a network of its own, ports published on
-loopback only) the way docs/deployment.md describes for a new pinned release:
+Upgrades one node on this Linux host with Docker (on an internal network of its own, which
+reaches nothing outside this host) the way docs/deployment.md describes for a new pinned release:
   1. start the old image on a fresh data directory and create the first administrator
   2. write a fixed workload: a group, an S3 credential, a second user session, a metadata
      document, and a bucket with an empty, a small, a larger and a multipart object, one of them
@@ -170,21 +172,6 @@ free_port() {
   python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
 }
 
-# Fails when another process took a picked port after the old node released it.
-check_ports() {
-  python3 -c '
-import socket, sys
-for port in map(int, sys.argv[1:]):
-    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
-        with socket.socket(socket.AF_INET, kind) as probe:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                probe.bind(("127.0.0.1", port))
-            except OSError:
-                sys.exit("port %d was taken by another process; run the check again" % port)
-' "$HTTP_PORT" "$S3_PORT" "$OPS_PORT"
-}
-
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --old-image)
@@ -231,12 +218,12 @@ HTTP_PORT="$(free_port)"
 P2P_PORT="$(free_port)"
 S3_PORT="$(free_port)"
 OPS_PORT="$(free_port)"
-API="http://127.0.0.1:$HTTP_PORT/api/v1"
-S3="http://127.0.0.1:$S3_PORT"
-# The node listens on every address of its container, and only the TCP ports the script calls
-# reach the host, on its loopback address. The peer endpoint stays on the container loopback.
-PUBLISH=(-p "127.0.0.1:$HTTP_PORT:$HTTP_PORT" -p "127.0.0.1:$S3_PORT:$S3_PORT"
-  -p "127.0.0.1:$OPS_PORT:$OPS_PORT")
+# The node listens on every address of its container and publishes no port. The script calls it
+# at its address on the run network; the public URLs name the container loopback, where the last
+# `aruna-doctor info` asks it. The peer endpoint stays on that loopback.
+API=""
+S3=""
+OPS=""
 
 cat >"$WORK_DIR/.env" <<EOF
 DATABASE_DIR=/data
@@ -245,7 +232,7 @@ P2P_SOCKET_ADDRESS=127.0.0.1:$P2P_PORT
 OPS_SOCKET_ADDRESS=0.0.0.0:$OPS_PORT
 API_PUBLIC_URL=http://127.0.0.1:$HTTP_PORT
 S3_HOST=127.0.0.1:$S3_PORT
-S3_PUBLIC_URL=$S3
+S3_PUBLIC_URL=http://127.0.0.1:$S3_PORT
 S3_ADDRESS=0.0.0.0:$S3_PORT
 REALM_DESCRIPTION=Upgrade_Check_Realm
 FEDERATION_REGISTRY_URL=
@@ -259,9 +246,21 @@ start_node() {
   local image=$2
   SUSPECT="${name##*-}"
   docker run -d --cidfile "$(id_file "${name##*-}")" --name "$name" --network "$NETWORK_ID" \
-    "${PUBLISH[@]}" --user "$USER_ID" -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" \
-    "$image" >/dev/null
+    --user "$USER_ID" -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" "$image" >/dev/null
   wait_ready "$name"
+}
+
+# Points the requests of the script at container `$1`, read within `$2` seconds. A container gets
+# its address on the run network when it starts, so each start reads it again.
+node_address() {
+  local address
+  address="$(timeout --foreground "$2" docker inspect \
+    -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1")" \
+    || die "docker inspect gave no address of $1 within ${READY_TIMEOUT_SECS}s"
+  [[ "$address" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || die "$1 has no address on the network of the run"
+  API="http://$address:$HTTP_PORT/api/v1"
+  S3="http://$address:$S3_PORT"
+  OPS="http://$address:$OPS_PORT"
 }
 
 # Waits until container `$1` answers its readiness probe. The state query gets the time left.
@@ -269,7 +268,8 @@ wait_ready() {
   local name=$1
   local deadline=$((SECONDS + READY_TIMEOUT_SECS))
   local left running code
-  until curl -fsS -m 6 "http://127.0.0.1:$OPS_PORT/readyz" >/dev/null 2>&1; do
+  node_address "$name" "$READY_TIMEOUT_SECS"
+  until curl -fsS -m 6 "$OPS/readyz" >/dev/null 2>&1; do
     left=$((deadline - SECONDS))
     ((left > 0)) || die "$name was not ready after ${READY_TIMEOUT_SECS}s"
     code=0
@@ -307,8 +307,8 @@ doctor() {
   local image=$2
   shift 2
   timeout --foreground "$DOCTOR_TIMEOUT_SECS" docker run --rm --name "$RUN_NAME-$label" \
-    --cidfile "$(id_file "$label")" \
-    --network host --user "$USER_ID" -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" \
+    --cidfile "$(id_file "$label")" --network "$DOCTOR_NETWORK" \
+    --user "$USER_ID" -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" \
     -e ARUNA_TOKEN --entrypoint /run/aruna-doctor "$image" "$@"
 }
 
@@ -372,7 +372,7 @@ rows_digest() {
   [[ -f "$DATA_DIR${folder#/data}/version" ]] || return 0
   timeout --foreground "$DOCTOR_TIMEOUT_SECS" docker run --rm --name "$RUN_NAME-digest" \
     --cidfile "$(id_file digest)" \
-    --network host --user "$USER_ID" -v "$DATA_DIR:/data" -v "$2:/digest" \
+    --network none --user "$USER_ID" -v "$DATA_DIR:/data" -v "$2:/digest" \
     --entrypoint /run/aruna-doctor "$NEW_IMAGE" snapshot "$folder" "/digest/$1" >/dev/null \
     || die "aruna-doctor snapshot of the $1 store failed"
   # Skips the 27 byte snapshot header (name, format version, creation time); rows follow in order.
@@ -659,7 +659,9 @@ pull_image "$OLD_IMAGE"
 pull_image "$NEW_IMAGE" local
 
 log "1. Start the old image on a fresh data directory"
-NETWORK_ID="$(docker network create "$RUN_NAME")" || die "cannot create the Docker network $RUN_NAME"
+# An internal network has no route out of the host, so no relay or discovery service is reached.
+NETWORK_ID="$(docker network create --internal "$RUN_NAME")" \
+  || die "cannot create the Docker network $RUN_NAME"
 start_node "$RUN_NAME-old" "$OLD_IMAGE"
 stop_node "$RUN_NAME-old"
 SECRET="$(doctor admin "$OLD_IMAGE" recover-admin | tail -n 1)" \
@@ -762,13 +764,13 @@ REMIGRATED="$(data_digest)"
 log "   migrate wrote layout $EXPECTED_LAYOUT, and a second run changed nothing"
 
 log "5. Start the new image on the same data directory and read everything back"
-check_ports
 start_node "$RUN_NAME-new" "$NEW_IMAGE"
 wait_metadata
 snapshot "$WORK_DIR/after.txt"
 diff -u "$WORK_DIR/before.txt" "$WORK_DIR/after.txt" >&2 \
   || die "the upgraded node does not show what the old node showed (diff above)"
-ARUNA_TOKEN="$TOKEN" doctor info "$NEW_IMAGE" info >"$WORK_DIR/info.json" \
+ARUNA_TOKEN="$TOKEN" DOCTOR_NETWORK="container:$RUN_NAME-new" doctor info "$NEW_IMAGE" info \
+  >"$WORK_DIR/info.json" \
   || die "aruna-doctor info failed"
 python3 -c 'import json, sys; json.load(open(sys.argv[1]))["endpoint_info"]' "$WORK_DIR/info.json" \
   || die "aruna-doctor info printed no endpoint info"

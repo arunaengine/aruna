@@ -59,6 +59,12 @@ write_stubs() {
 #!/usr/bin/env bash
 set -euo pipefail
 role() { case "$1" in "$STUB_NEW_IMAGE") echo new ;; *) echo old ;; esac; }
+# Gives container <suffix> the next address on the run network; each start gets a new one.
+address() {
+  count="$(cat "$STATE/addresses" 2>/dev/null || echo 1)"
+  echo $((count + 1)) >"$STATE/addresses"
+  echo "10.89.0.$((count + 1))" | tee "$STATE/ip-$1" >"$STATE/serving-ip"
+}
 # Containers are named <run>-<suffix>; the trace and the state files keep the suffix. A node
 # container is up while up-<suffix> exists, and `serving` names the role that answers requests.
 # The node database is the data directory: rows-node holds its rows and `layout` its number.
@@ -86,6 +92,8 @@ case "$1" in
     # STUB_INSPECT_HANG holds the state query for that many seconds, as a hung daemon would.
     if [[ -n "${STUB_INSPECT_HANG:-}" && "$3" == *Running* ]]; then
       exec sleep "$STUB_INSPECT_HANG"
+    elif [[ "$3" == *IPAddress* ]]; then
+      cat "$STATE/ip-$suffix"
     elif [[ "$3" != *Running* ]]; then
       cat "$STATE/exit-$suffix"
     elif [[ -f "$STATE/up-$suffix" ]]; then
@@ -113,13 +121,14 @@ case "$1" in
     echo $((count + 1)) >"$STATE/stops"
     if [[ -f "$STATE/up-$suffix" ]]; then
       echo "${codes[count]:-0}" >"$STATE/exit-$suffix"
-      rm -f "$STATE/up-$suffix" "$STATE/serving"
+      rm -f "$STATE/up-$suffix" "$STATE/serving" "$STATE/serving-ip"
     fi
     ;;
   start)
     echo "start $suffix" >>"$TRACE"
     cp "$STATE/role-$suffix" "$STATE/up-$suffix"
     cp "$STATE/role-$suffix" "$STATE/serving"
+    address "$suffix"
     ;;
   wait)
     # A container that still runs never ends the wait; its hang cap gives up with 124.
@@ -131,7 +140,7 @@ case "$1" in
     # The run creates one network, named after itself, and removes it by its id.
     echo "network $2" >>"$TRACE"
     if [[ "$2" == create ]]; then
-      echo "network $last" >>"$RUNS"
+      echo "network $last options=${*:3:$#-3}" >>"$RUNS"
       echo stub-network
     else
       [[ "$last" == stub-network && -z "${STUB_NETWORK_RM_FAIL:-}" ]]
@@ -207,11 +216,12 @@ case "$1" in
       fi
       cp "$STATE/role-$suffix" "$STATE/up-$suffix"
       cp "$STATE/role-$suffix" "$STATE/serving"
+      address "$suffix"
       exit 0
     fi
     ((doctor)) || exit 1
     echo "doctor $image $*" >>"$TRACE"
-    echo "doctor $image $1 user=$user mounts=${mounts[*]}" >>"$RUNS"
+    echo "doctor $image $1 user=$user mounts=${mounts[*]} network=$network" >>"$RUNS"
     case "$1" in
       recover-admin) printf 'minted\nstub-bootstrap-secret\n' ;;
       create-token)
@@ -220,7 +230,9 @@ case "$1" in
         echo stub-admin-token
         ;;
       info)
-        if [[ "${ARUNA_TOKEN:-}" == stub-admin-token && -f "$STATE/serving" ]]; then
+        # Only a doctor in the network of the new node reaches it at the loopback address.
+        if [[ "${ARUNA_TOKEN:-}" == stub-admin-token && -f "$STATE/serving" \
+          && "$network" == "container:${name%-*}-new" ]]; then
           echo '{"config": {}, "layout": {"expected": 1, "stored": null, "unread": "running"}, "endpoint_info": {}}'
           exit 0
         fi
@@ -306,6 +318,9 @@ role = open(os.path.join(state, "serving")).read().strip() if os.path.exists(os.
 with open(os.environ["CALLS"], "a") as log:
     log.write(f"{method} {url} {role}\n")
 if role is None:
+    sys.exit(7)
+# A node answers only at the address its last start gave it on the run network.
+if parsed.hostname != open(os.path.join(state, "serving-ip")).read().strip():
     sys.exit(7)
 # Waits ask with -w; `limits` keeps the time each got, and STUB_METADATA_HANG makes each run out.
 if write_out:
@@ -550,8 +565,12 @@ check_has "the refusal is checked" "$OUT" "refused the old data with exit code 8
 check_has "the second migrate is checked" "$OUT" "a second run changed nothing"
 check_eq "every write goes to the old node" "" \
   "$(grep -E '^(PUT|POST) ' "$CALLS" | grep -v ' old$')"
-check_eq "every request goes to the loopback address" "" \
-  "$(grep -v ' http://127\.0\.0\.1:[0-9]*/' "$CALLS")"
+check_eq "every request goes to a node address on the run network" "" \
+  "$(grep -v ' http://10\.89\.0\.[0-9]*:[0-9]*/' "$CALLS")"
+check_has "the restarted old node is asked at its new address" "$(grep ' old$' "$CALLS")" \
+  " http://10.89.0.3:"
+check_eq "the new node is asked at its own address" "" \
+  "$(grep ' new$' "$CALLS" | grep -v ' http://10\.89\.0\.4:')"
 check_has "objects are read from the new node" "$(grep ' new$' "$CALLS")" "/upgrade-check/multipart/parts.bin"
 check_has "metadata is read from the new node" "$(grep ' new$' "$CALLS")" "/metadata/stub-document/rocrate?view=raw"
 check_has "the projected RO-Crate is read from the new node" "$(grep ' new$' "$CALLS")" \
@@ -572,8 +591,14 @@ check_eq "both starts of the new image mount the data directory" "2" \
 check_has "the run makes a network named after itself" "$(cat "$RUNS")" "network aruna-upgrade-run-"
 check_eq "every node runs on the network of the run" "" \
   "$(grep '^node ' "$RUNS" | grep -v ' network=stub-network ')"
-check_eq "the refused start publishes no port" "" \
-  "$(grep "^node $NEW " "$RUNS" | head -n 1 | sed 's/.* ports=//')"
+check_eq "no node publishes a port" "" "$(grep '^node ' "$RUNS" | grep -v ' ports=$')"
+check_has "the network of the run is internal" "$(cat "$RUNS")" " options=--internal"
+check_eq "the doctor runs without a network until the last info" "" \
+  "$(grep '^doctor ' "$RUNS" | sed '$d' | grep -v ' network=none$')"
+last_doctor="$(grep '^doctor ' "$RUNS" | tail -n 1)"
+check_has "the last doctor run is info" "$last_doctor" "doctor $NEW info "
+check_eq "the last info shares the network of the new node" "yes" \
+  "$([[ "$last_doctor" == *" network=container:aruna-upgrade-run-"*"-new" ]] && echo yes)"
 check_eq "the run directory is removed" "" "$(ls "$REPO/target/upgrade-check")"
 check_no_secrets "upgrade"
 script_code="$(sed -n 's/^REFUSED_EXIT_CODE=//p' "$SCRIPT")"
@@ -597,13 +622,10 @@ check_eq "the node listens on every address of its container" "" \
   "$(grep -E '^(SOCKET|OPS_SOCKET|S3)_ADDRESS=' "$kept/.env" | grep -v '=0\.0\.0\.0:')"
 check_has "the peer endpoint stays on the container loopback" "$(cat "$kept/.env")" \
   "P2P_SOCKET_ADDRESS=127.0.0.1:"
-listeners="$(sed -nE 's/^(SOCKET|OPS_SOCKET|S3)_ADDRESS=0\.0\.0\.0:([0-9]+)$/127.0.0.1:\2:\2/p' \
-  "$kept/.env" | sort)"
-check_eq "the node has three listeners" 3 "$(grep -c . <<<"$listeners")"
-for node in "$OLD" "$NEW"; do
-  check_eq "the $node node publishes its listeners alone, on the host loopback" "$listeners" \
-    "$(grep "^node $node " "$RUNS" | tail -n 1 | sed 's/.* ports=//' | tr , '\n' | sort)"
-done
+check_eq "the node has three public addresses" 3 \
+  "$(grep -cE '^(API_PUBLIC_URL|S3_PUBLIC_URL|S3_HOST)=' "$kept/.env")"
+check_eq "the public addresses name the container loopback" "" \
+  "$(grep -E '^(API_PUBLIC_URL|S3_PUBLIC_URL|S3_HOST)=' "$kept/.env" | grep -vE '=(http://)?127\.0\.0\.1:')"
 check_has "the node gets a long drain" "$(cat "$kept/.env")" "ARUNA_SHUTDOWN_GRACE_SECS=60"
 check_eq "both nodes saw the same facts" "$(cat "$kept/before.txt")" "$(cat "$kept/after.txt")"
 check_eq "a pending projection is awaited" "materialized" \

@@ -765,20 +765,23 @@ old layout, so the new release refuses it until `migrate` has run on it.
 #### Upgrade check in CI
 
 The `upgrade-check` job runs this upgrade from the last release on every pull request and every
-push to `main`. `scripts/upgrade_check.sh` starts the image of the floating `v3` tag on a fresh data
-directory and writes a group, an S3 credential, a user session, a metadata document and a bucket
-with several objects. After the node stops, the new build must refuse the old data with exit code
-81 and change nothing; this step is skipped when both releases expect the same layout number. The
-check then runs `aruna-doctor migrate /data` of the new build, checks `layout_before`,
+push to `main`. `scripts/upgrade_check.sh` starts the image of the floating `v3` tag on a fresh
+data directory and writes a group, an S3 credential, a user session, a metadata document and a
+bucket with several objects. After the node stops, the new build must refuse the old data with exit
+code 81 and change nothing; this step is skipped when both releases expect the same layout number.
+The check then runs `aruna-doctor migrate /data` of the new build, checks `layout_before`,
 `layout_after` and the number `aruna-doctor info` reads, and runs `migrate` a second time, which
 must change nothing. Last, it starts the new build and checks that everything reads back unchanged,
 including the full projected RO-Crate of the metadata document and its projected event. It covers
-only the records this workload writes. The nodes run on a Docker network that the check creates and
-removes, and only their HTTP, S3 and ops ports are published, on `127.0.0.1`. A failed run keeps its
-evidence (facts, `migrate` reports and node logs, never a secret or the data) in
-`target/upgrade-check`, and CI uploads it as the `upgrade-check-evidence` artifact. If a container
-or the network of the run cannot be removed, the check fails and keeps its run directory there. The job is not a required check yet. It is meant to become
-one once it has passed on a real run.
+only the records this workload writes. The nodes run on an internal Docker network that the check
+creates and removes. It has no route out of the host and publishes no port, so a node reaches no
+relay or discovery service and no other host reaches it. The check calls each node at its address
+on that network. The doctor runs without a network, except the last `aruna-doctor info`, which
+joins the network of the new node. A failed run keeps its evidence (facts, `migrate` reports and
+node logs, never a secret or the data) in `target/upgrade-check`, and CI uploads it as the
+`upgrade-check-evidence` artifact. If a container or the network of the run cannot be removed, the
+check fails and keeps its run directory there. The job is not a required check yet. It is meant to
+become one once it has passed on a real run.
 
 ## Storage backends, external S3, and encryption
 
