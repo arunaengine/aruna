@@ -45,9 +45,9 @@ pub enum ShardTransportResponse {
 }
 
 impl NetHandle {
-    /// Fetches the header of a co-holder's manifest for one shard over the shard ALPN, within
-    /// [`SHARD_IO_TIMEOUT`]. A `Reject` from the co-holder (foreign realm, untrusted peer, or a
-    /// shard it does not hold) surfaces as an error.
+    /// Fetches the header of a co-holder's manifest for one shard over the shard ALPN. The request
+    /// and the answer share [`SHARD_IO_TIMEOUT`]; opening the stream has its own limit. A `Reject`
+    /// from the co-holder (foreign realm, untrusted peer, or a shard it does not hold) is an error.
     pub async fn fetch_manifest_header(
         &self,
         node_id: NodeId,
@@ -63,9 +63,7 @@ impl NetHandle {
             .open_stream(node_id, Alpn::Shard)
             .await
             .map_err(|error| error.to_string())?;
-        let reading = "reading shard manifest header";
-        let exchange = exchange_header(&mut stream, &frame);
-        let answer = with_deadline(SHARD_IO_TIMEOUT, reading, exchange).await;
+        let answer = exchange_header(&mut stream, &frame).await;
         close_shard_stream(&mut stream).await;
         answer
     }
@@ -176,14 +174,17 @@ fn root_hasher(genesis: &irokle::OpId, positions: u64) -> blake3::Hasher {
     hasher
 }
 
-/// Sends the request and reads the one frame that answers it.
+/// Sends the request and reads the one frame that answers it, both within [`SHARD_IO_TIMEOUT`].
 async fn exchange_header(stream: &mut BiStream, request: &[u8]) -> Result<ManifestHeader, String> {
-    write_frame(stream, request).await?;
-    stream.0.finish().map_err(|error| error.to_string())?;
-    match read_frame::<ShardTransportResponse>(stream, MAX_RESPONSE_SIZE).await? {
-        ShardTransportResponse::Manifest(header) => Ok(*header),
-        ShardTransportResponse::Reject(reason) => Err(reason),
-    }
+    let exchange = async {
+        write_frame(stream, request).await?;
+        stream.0.finish().map_err(|error| error.to_string())?;
+        match read_frame::<ShardTransportResponse>(stream, MAX_RESPONSE_SIZE).await? {
+            ShardTransportResponse::Manifest(header) => Ok(*header),
+            ShardTransportResponse::Reject(reason) => Err(reason),
+        }
+    };
+    with_deadline(SHARD_IO_TIMEOUT, "reading shard manifest header", exchange).await
 }
 
 async fn write_reject(stream: &mut BiStream, reason: String) -> Result<(), String> {

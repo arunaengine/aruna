@@ -130,8 +130,7 @@ async fn header_exchange_answers() {
         let asked = read_manifest_request(&mut holder).await;
         (asked, write_manifest(&mut holder, &header).await)
     };
-    let exchange = exchange_header(&mut asker, &frame);
-    let fetch = with_deadline(SHARD_IO_TIMEOUT, "reading", exchange);
+    let fetch = exchange_header(&mut asker, &frame);
     let (served, fetched) = tokio::join!(serve, fetch);
     assert_eq!(served, (Ok(request()), Ok(())));
     assert_eq!(fetched, Ok(header));
@@ -160,8 +159,7 @@ async fn oversized_answer_refused() {
     let oversized = u32::try_from(MAX_RESPONSE_SIZE + 1).unwrap();
     holder.0.write_all(&oversized.to_be_bytes()).await.unwrap();
     let frame = encode_frame(&request(), MAX_REQUEST_SIZE).expect("encode request");
-    let exchange = exchange_header(&mut asker, &frame);
-    let answer = with_deadline(SHARD_IO_TIMEOUT, "reading", exchange).await;
+    let answer = exchange_header(&mut asker, &frame).await;
     assert_eq!(answer, Err("shard frame exceeds maximum size".to_string()));
 }
 
@@ -170,8 +168,7 @@ async fn oversized_answer_refused() {
 async fn silent_holder_fails() {
     let (mut asker, _holder) = stream_pair();
     let frame = encode_frame(&request(), MAX_REQUEST_SIZE).expect("encode request");
-    let exchange = exchange_header(&mut asker, &frame);
-    let answer = with_deadline(SHARD_IO_TIMEOUT, "reading shard manifest header", exchange).await;
+    let answer = exchange_header(&mut asker, &frame).await;
     let timed_out = "timed out reading shard manifest header".to_string();
     assert_eq!(answer, Err(timed_out));
 }
