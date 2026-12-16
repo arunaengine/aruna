@@ -1072,8 +1072,8 @@ async fn sessions_capped() {
     assert_eq!(login.status(), status::SUCCESS, "a logoff frees its place");
 }
 
-// At SESSION_LIMIT a login takes the place of an expired session that owes no answer, while an
-// expired session with a waiting LOCK keeps its keys until that LOCK is answered.
+// At SESSION_LIMIT a login takes the place of an expired session that owes no answer. One with a
+// waiting LOCK keeps its keys and refuses LOGOFF until answered, and other sessions keep working.
 #[tokio::test(start_paused = true)]
 async fn expired_sessions_reclaimed() {
     let limit = crate::handshake::SESSION_LIMIT;
@@ -1109,6 +1109,7 @@ async fn expired_sessions_reclaimed() {
         let login = client.setup(other, SECRET, Wrapping::Spnego).await;
         assert_eq!(login.status(), status::SUCCESS);
     }
+    let live = (client.session_id, client.keys.take());
     // A failed close keeps the held range, so the waiting LOCK outlives the expiry.
     backend.state.lock().fail_close = true;
     backend.revoke(ACCESS_KEY);
@@ -1130,6 +1131,20 @@ async fn expired_sessions_reclaimed() {
     let first_leg = setup_body(&ntlm_negotiate());
     let refused = client.plain(Command::SessionSetup, &first_leg).await;
     assert_eq!(refused.status(), status::INSUFFICIENT_RESOURCES);
+    (client.session_id, client.keys) = waiting;
+    let logoff = client
+        .call(Command::Logoff, &crate::messages::empty_body())
+        .await;
+    assert_eq!(
+        logoff.status(),
+        status::NETWORK_SESSION_EXPIRED,
+        "the LOCK still waits for these keys"
+    );
+    let waiting = (client.session_id, client.keys.take());
+    (client.session_id, client.keys) = live;
+    let tree = client.connect(BUCKET).await;
+    assert_eq!(tree.status(), status::SUCCESS, "another session works on");
+    let live = (client.session_id, client.keys.take());
     (client.session_id, client.keys) = waiting;
     let cancel = Header {
         command: Command::Cancel.code(),
@@ -1154,6 +1169,9 @@ async fn expired_sessions_reclaimed() {
         status::SUCCESS,
         "an answered expired session gives its place"
     );
+    (client.session_id, client.keys) = live;
+    let tree = client.connect(BUCKET).await;
+    assert_eq!(tree.status(), status::SUCCESS, "the connection stays open");
 }
 
 // A client that sets up sessions and logs them off in any order, as a multiuser mount does for
