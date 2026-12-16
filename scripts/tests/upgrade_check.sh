@@ -356,7 +356,12 @@ def late(name, limit):
 # The new node may lose one object or change one fact, so each comparison can be shown to fail.
 lost = os.environ.get("STUB_LOSE_KEY") if role == "new" else None
 change = os.environ.get("STUB_CHANGE") if role == "new" else None
+# `ready-limits` keeps the time each probe got; one granted less than STUB_READY_DELAY runs out.
 if parsed.path == "/readyz":
+    with open(os.path.join(state, "ready-limits"), "a") as log:
+        log.write(f"{max_time}\n")
+    if float(os.environ.get("STUB_READY_DELAY", "0")) > float(max_time):
+        sys.exit(28)
     reply(503 if os.environ.get("STUB_NOT_READY") else 200)
 if parsed.path.startswith("/api/v1/"):
     route = parsed.path[len("/api/v1"):]
@@ -801,8 +806,8 @@ run_check STUB_UNPROJECTED=new -- --old-image "$OLD" --new-image "$NEW"
 check_has "the projected event id is named with both ids" "$OUT" \
   '+metadata stub-document projected_event_id null is not winning_event_id "e1"'
 
-# Case 16: no wait outlasts its cap. Each metadata request gets only the time left, and a state
-# query that hangs ends the readiness wait at its cap.
+# Case 16: no wait outlasts its cap. Each metadata request and readiness probe gets only the time
+# left, an answer the cap would not wait for fails, and a hanging state query ends the wait.
 run_check STUB_METADATA_HANG=1 ARUNA_UPGRADE_METADATA_TIMEOUT_SECS=2 -- \
   --old-image "$OLD" --new-image "$NEW"
 check_eq "metadata requests that run out fail the check" 1 "$RC"
@@ -813,6 +818,12 @@ check_eq "no raw view request may outlast the cap" "" "$(awk '$2 < 1 || $2 > 2' 
 run_check STUB_NOT_READY=1 ARUNA_UPGRADE_READY_TIMEOUT_SECS=2 -- --old-image "$OLD" --new-image "$NEW"
 check_eq "a node that never gets ready fails the check" 1 "$RC"
 check_has "the readiness cap is named" "$OUT" "-old was not ready after 2s"
+check_eq "no readiness probe may outlast the cap" "" "$(awk '$1 < 1 || $1 > 2' "$STATE/ready-limits")"
+run_check STUB_READY_DELAY=4 ARUNA_UPGRADE_READY_TIMEOUT_SECS=2 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a readiness answer later than the cap fails the check" 1 "$RC"
+check_has "the late readiness answer is named" "$OUT" "-old was not ready after 2s"
+check_eq "no late readiness probe may outlast the cap" "" \
+  "$(awk '$1 < 1 || $1 > 2' "$STATE/ready-limits")"
 run_check STUB_NOT_READY=1 STUB_INSPECT_HANG=30 ARUNA_UPGRADE_READY_TIMEOUT_SECS=2 -- \
   --old-image "$OLD" --new-image "$NEW"
 check_eq "a hanging state query fails the check" 1 "$RC"

@@ -263,15 +263,21 @@ node_address() {
   OPS="http://$address:$OPS_PORT"
 }
 
-# Waits until container `$1` answers its readiness probe. The state query gets the time left.
+# Waits until container `$1` answers its readiness probe. Each probe and state query gets only the
+# time left, at most 6 s for a probe, and an answer counts only while time is left.
 wait_ready() {
   local name=$1
   local deadline=$((SECONDS + READY_TIMEOUT_SECS))
   local left running code
   node_address "$name" "$READY_TIMEOUT_SECS"
-  until curl -fsS -m 6 "$OPS/readyz" >/dev/null 2>&1; do
+  while true; do
     left=$((deadline - SECONDS))
     ((left > 0)) || die "$name was not ready after ${READY_TIMEOUT_SECS}s"
+    code=0
+    curl -fsS -m "$((left < 6 ? left : 6))" "$OPS/readyz" >/dev/null 2>&1 || code=$?
+    left=$((deadline - SECONDS))
+    ((left > 0)) || die "$name was not ready after ${READY_TIMEOUT_SECS}s"
+    ((code != 0)) || return 0
     code=0
     running="$(timeout --foreground "$left" docker inspect -f '{{.State.Running}}' "$name" \
       2>/dev/null)" || code=$?
