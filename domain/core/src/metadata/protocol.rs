@@ -347,6 +347,8 @@ pub enum MetadataTransportMessage {
         auth_token: AuthToken,
         submission_id: SubmissionId,
         request: Box<SubmissionRequest>,
+        /// The request operation the caller used, which the holder judges the run's writes as.
+        operation: String,
     },
     ForwardedJobSubmission {
         result: Result<SubmissionAck, SubmissionRefusal>,

@@ -302,8 +302,10 @@ impl SubmitExternalOperation {
         let holders = view.holders().iter().copied();
         let holders = holders.filter(|holder| *holder != local).collect();
         let token = self.submission.auth_token.clone();
+        let operation = self.output_writer(self.node()?.realm_id).extras.operation;
         self.step = SubmitStep::Accept;
-        let forward = ForwardSubmissionOperation::new(request, identity, holders, token);
+        let forward =
+            ForwardSubmissionOperation::new(request, identity, holders, token, &operation);
         Ok(Next::Call(IoCall::child(forward)))
     }
 
