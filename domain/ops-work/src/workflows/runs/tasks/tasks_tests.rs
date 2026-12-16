@@ -15,7 +15,7 @@ use aruna_workflow_contract::{ArunaStepSettings, HostToCoordinator};
 use ulid::Ulid;
 
 use super::super::data::address_on;
-use super::super::tests::{ingress, sample_run, start_task};
+use super::super::tests::{child, ingress, sample_run, start_task};
 use super::*;
 use crate::tests::records::{Family, captured_input, node};
 
@@ -361,5 +361,60 @@ fn reports_failed_child() {
     assert_eq!(
         (finished.exit_code, finished.error.as_deref()),
         (Some(3), None)
+    );
+}
+
+// A child refused because the run may not write its output bucket fails for good and names the
+// bucket; an unknown bucket and a persistent id refusal keep their own text.
+#[test]
+fn names_output_refusals() {
+    use crate::jobs::output_access::OutputAccessError;
+    use aruna_ops_identity::auth::error::AuthorizeError;
+
+    let denied = || {
+        SubmitJobError::from(OutputAccessError::Denied {
+            bucket: "results".into(),
+            path: "/realm/g/group/data/node/results".into(),
+            source: AuthorizeError::PermissionDenied,
+        })
+    };
+    let missing = SubmitJobError::from(OutputAccessError::NotFound("results".into()));
+    let cases = [
+        (denied(), "s3://results: output write denied"),
+        (
+            missing,
+            "invalid workspace: s3://results: output bucket not found",
+        ),
+        (
+            SubmitJobError::AuthorityDenied,
+            "persistent id submission is not authorized",
+        ),
+    ];
+    for (refusal, text) in cases {
+        let mut task = RunTaskOperation::new(sample_run(), ingress(), Box::new(start_task()));
+        task.step = TaskStep::Submit;
+        let refused = child(Err::<AcceptedSubmission, _>(refusal));
+        task.next(refused).expect("the refusal is recorded");
+        let TaskStep::Finished(ref finished) = task.step else {
+            panic!("expected a finished task, got {:?}", task.step);
+        };
+        assert_eq!(finished.error.as_deref(), Some(text));
+        assert!(!finished.retryable, "{text}");
+    }
+
+    // A run whose tasks stay on its own node gets the same text from the local run.
+    let mut run = sample_run();
+    run.local_only = true;
+    let mut task = RunTaskOperation::new(run, ingress(), Box::new(start_task()));
+    task.step = TaskStep::Submit;
+    let refused = LocalExecutionError::Submit(denied());
+    let refused = child(Err::<SubmitJobResult, _>(refused));
+    task.next(refused).expect("the refusal is recorded");
+    let TaskStep::Finished(ref finished) = task.step else {
+        panic!("expected a finished task, got {:?}", task.step);
+    };
+    assert_eq!(
+        finished.error.as_deref(),
+        Some("s3://results: output write denied")
     );
 }

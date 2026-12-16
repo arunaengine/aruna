@@ -564,6 +564,62 @@ mod tests {
         }
     }
 
+    // An applet build is checked as its submitter on the held bucket it writes, and a refused
+    // write names that bucket, not a persistent id refusal.
+    #[test]
+    fn applet_build_checked() {
+        use crate::applets::build::{Staged, build_spec};
+        use crate::jobs::output_access::OutputAccessError;
+        use aruna_core::applet::record::held_bucket;
+        use aruna_core::applet::settings::{BuildingSettings, default_catalogue};
+        use aruna_ops_identity::auth::error::AuthorizeError;
+
+        let mut applet = crate::applets::change::tests::applet();
+        applet.host_node = node(1);
+        let held = held_bucket(applet.group_id, applet.host_node);
+        let settings = BuildingSettings {
+            backend: "builders".into(),
+            image: format!("builder@sha256:{}", "a".repeat(64)),
+            mirror: None,
+            max_drafts: 6,
+            draft_ttl_hours: 24,
+            catalogue: default_catalogue(),
+        };
+        let staged = Staged {
+            applet,
+            commit: "abc".into(),
+            files: Vec::new(),
+        };
+        let mut build = submission(None);
+        build.spec = build_spec(&staged, ulid::Ulid::from_bytes([8; 16]), &settings);
+        let mut submit = SubmitExternalOperation::new(build, Some(local_ingress()));
+        calls_child(submit.first());
+        let config = Family::new([4; 32]).config;
+        let guard = IoCall::child(BucketGuardOperation::new(held.clone()));
+        let configured = submit.next(child(Ok::<_, GetConfigError>(config.clone())));
+        assert_eq!(configured, Ok(Next::Call(guard)));
+        let resolving = submit.next(child(Ok::<(), BucketGuardError>(())));
+        let keyed = SubmissionScope::Keyed("k".to_string());
+        let submitter = OutputWriter::submitter(AuthContext::new(user(), REALM));
+        let scope = (local_ingress().resolve_scope(user(), &keyed, 1000, None))
+            .with_config(&config)
+            .with_writer(submitter);
+        let resolve = ResolveInputsOperation::new(&submit.submission.spec, scope);
+        assert_eq!(resolving, Ok(Next::Call(IoCall::child(resolve))));
+
+        let denied = OutputAccessError::Denied {
+            bucket: held.clone(),
+            path: format!("/realm/g/group/data/node/{held}"),
+            source: AuthorizeError::PermissionDenied,
+        };
+        let refused = Err::<ResolvedInputs, _>(SubmitJobError::from(denied));
+        let Err(refused) = submit.next(child(refused)) else {
+            panic!("a denied output write refuses the build");
+        };
+        let text = format!("s3://{held}: output write denied");
+        assert_eq!(refused.to_string(), text);
+    }
+
     // A device holds no output bucket, so it forwards the run without a write check; the holder
     // that resolves the run checks it.
     #[test]

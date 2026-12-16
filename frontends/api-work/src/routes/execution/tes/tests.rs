@@ -310,6 +310,10 @@ fn maps_submit_errors() {
         ),
         (SubmitJobError::AuthorityDenied, StatusCode::FORBIDDEN),
         (
+            SubmitJobError::OutputDenied("s3://dest".to_string()),
+            StatusCode::FORBIDDEN,
+        ),
+        (
             SubmitJobError::ClockHealth(ClockHealthError::TimestampOverflow {
                 timestamp_ms: u64::MAX,
             }),
