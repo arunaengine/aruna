@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use aruna_core::metrics::{NfsMetrics, StatusClass};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use tokio::time::Instant;
@@ -21,6 +22,7 @@ use crate::backend::{
     ReplayAccess, ReplayCheck, ReplayGrant, Revocation,
 };
 use crate::filehandle::{Filehandle, FilehandleKey};
+use crate::metrics::{record_operation, result_class};
 use crate::rpc::{AuthStat, RpcPrincipal};
 use crate::session::{
     CONFIRMED_FLAG, ChannelAttributes, CreateRequest, NON_PNFS_FLAG, RequestShape, Sender,
@@ -58,6 +60,7 @@ pub struct Engine<B> {
     /// Releases of revoked or expired state that failed; each sweep and revocation retries
     /// them until the backend no longer holds the open or lock.
     pending: Mutex<Vec<Cleanup>>,
+    pub(crate) metrics: NfsMetrics,
 }
 
 impl<B: NfsBackend> Engine<B> {
@@ -75,6 +78,7 @@ impl<B: NfsBackend> Engine<B> {
             server_owner: config.server_owner,
             sessions_made: AtomicU64::new(0),
             pending: Mutex::new(Vec::new()),
+            metrics: NfsMetrics::default(),
         }
     }
 
@@ -144,9 +148,21 @@ impl<B: NfsBackend> Engine<B> {
                             {
                                 SequenceFlow::Run(result) => result,
                                 SequenceFlow::Replay(bytes) => {
+                                    record_operation(
+                                        &self.metrics,
+                                        reply_code,
+                                        StatusClass::Success,
+                                    );
                                     return CompoundOutcome::Reply(bytes);
                                 }
-                                SequenceFlow::Deny(stat) => return CompoundOutcome::Denied(stat),
+                                SequenceFlow::Deny(stat) => {
+                                    record_operation(
+                                        &self.metrics,
+                                        reply_code,
+                                        StatusClass::AccessDenied,
+                                    );
+                                    return CompoundOutcome::Denied(stat);
+                                }
                             }
                         }
                         operation => {
@@ -183,6 +199,7 @@ impl<B: NfsBackend> Engine<B> {
                     },
                 },
             };
+            record_operation(&self.metrics, reply_code, result_class(&result));
             if let Err(error) = result {
                 if !error.keep {
                     results.truncate(header + 8);

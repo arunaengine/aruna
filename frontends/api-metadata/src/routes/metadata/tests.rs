@@ -144,7 +144,8 @@ async fn public_routes_work() {
     assert_eq!(listed.documents.len(), 1);
     assert_eq!(listed.documents[0].document_id, created.summary.document_id);
 
-    let raw = export_metadata_rocrate(
+    // A document created from fields has no raw revision: its raw view is the projected crate.
+    let (_, Json(scaffold)) = export_metadata_rocrate(
         State(test.state.clone()),
         Extension(None),
         Extension(None),
@@ -157,8 +158,29 @@ async fn public_routes_work() {
             here: false,
         }),
     )
-    .await;
-    assert!(matches!(raw, Err(ServerError::NotFound)));
+    .await
+    .unwrap();
+    let MetadataRoCrateResponse::Raw(scaffold) = scaffold else {
+        panic!("expected the raw view of a scaffold");
+    };
+    let (_, Json(full)) = export_metadata_rocrate(
+        State(test.state.clone()),
+        Extension(None),
+        Extension(None),
+        Path(document_id.clone()),
+        Query(RoCrateExportParams::default()),
+    )
+    .await
+    .unwrap();
+    let full = projected(full);
+    assert_eq!(scaffold.raw, full.rocrate);
+    assert_eq!(full.revision.as_ref(), Some(&scaffold.winning_event_id));
+    assert_eq!(scaffold.projection_state, "materialized");
+    assert_eq!(
+        scaffold.projected_event_id.as_ref(),
+        Some(&scaffold.winning_event_id)
+    );
+    assert!(scaffold.merged.is_none());
 
     let paged_jsonld = format!(
         r#"{{

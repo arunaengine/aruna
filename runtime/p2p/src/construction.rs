@@ -499,7 +499,8 @@ impl BackgroundRuntime {
         let (stream_tx, stream_rx) = mpsc::channel(64);
         let loopback_streams = parking_lot::Mutex::new(Some(stream_tx.clone()));
         let dht_inbound_tx = dht_resources.inbound_stream_tx.clone();
-        tasks.push(spawn_dht_forwarder(dht_rx, dht_inbound_tx));
+        let peer_metrics = peers.inbound_admission.metrics().clone();
+        tasks.push(spawn_dht_forwarder(dht_rx, dht_inbound_tx, peer_metrics));
 
         let inbound_stream_handlers = Arc::new(tokio::sync::Semaphore::new(MAX_STREAM_HANDLERS));
         tasks.push(spawn_stream_dispatch(

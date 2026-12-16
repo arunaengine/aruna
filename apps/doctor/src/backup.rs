@@ -6,6 +6,8 @@
 use crate::bundle::{CONFIG_KEYSPACE, CONTENT_KEYSPACE, MANIFEST_KEYSPACE, NODE_KEY};
 use crate::bundle::{check_bundle, config_root, content_root};
 use crate::error::CliError;
+use crate::explorer::ExplorerError;
+use crate::migrate::node_layout::{refuse_newer, stored_layout};
 use crate::storage::{
     ImportKeyspaceState, ensure_target_path, keyspace_name, publish_dir, staging_dir, sync_dir,
     sync_dirs,
@@ -242,6 +244,7 @@ fn restore_into(
             "bundle sections without a bundle manifest",
         ));
     }
+    refuse_newer_backup(&databases[0])?;
     queue_checks(&databases[0])?;
     for database in &databases {
         database.persist(PersistMode::SyncAll)?;
@@ -266,6 +269,18 @@ fn restore_into(
 /// the metadata store, then the staging root, which names every store and the Git tree.
 fn store_dirs(target: &Path) -> [PathBuf; 2] {
     [target.join("craqle"), target.to_path_buf()]
+}
+
+/// Refuses a backup that a newer release wrote, before this release adds its own records to it.
+/// A backup from before layout numbers restores as it is.
+fn refuse_newer_backup(main: &OptimisticTxDatabase) -> Result<(), SnapshotError> {
+    let error = match stored_layout(main).and_then(refuse_newer) {
+        Ok(()) => return Ok(()),
+        Err(ExplorerError::Fjall(error)) => return Err(error.into()),
+        Err(error) => error,
+    };
+    let message = format!("cannot restore this backup: {error}");
+    Err(std::io::Error::other(message).into())
 }
 
 /// Queues a storage check of every bucket, as a backup holds no blob contents: the node then
@@ -518,6 +533,39 @@ mod tests {
         );
         assert!(repo.join("objects").is_dir());
         assert!(!repo.join("index.lock").exists());
+    }
+
+    #[test]
+    fn refuses_newer_layout() {
+        use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+        use aruna_core::structs::identity::node_layout::{
+            LAYOUT_NUMBER, LAYOUT_ROW, encode_layout,
+        };
+
+        // A newer release's backup is neither given check records nor published.
+        let dir = tempfile::tempdir().unwrap();
+        let source_root = dir.path().join("source");
+        let source = open_source(&source_root);
+        let newer = encode_layout(LAYOUT_NUMBER + 1).to_vec();
+        source
+            .main
+            .inner()
+            .keyspace(NODE_STATE_KEYSPACE, KeyspaceCreateOptions::default)
+            .unwrap()
+            .insert(LAYOUT_ROW, newer)
+            .unwrap();
+        let file = dir.path().join("node.backup");
+        std::fs::write(&file, backup_bytes(&source_root, &source)).unwrap();
+
+        let target = dir.path().join("restored");
+        let refused = restore_backup(&file, &target).err().expect("refused");
+
+        assert!(
+            refused.to_string().contains("newer than layout"),
+            "{refused}"
+        );
+        assert!(!target.exists());
+        assert!(!staging_left(dir.path()), "no staging directory is left");
     }
 
     #[cfg(unix)]

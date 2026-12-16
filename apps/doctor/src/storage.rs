@@ -3,8 +3,13 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::error::CliError;
+use crate::migrate::node_layout::FJALL_MARKER;
+use aruna_config::identity::IdentityStore;
 use aruna_config::settings::read_settings;
-use aruna_config::{Config, resolve_config};
+use aruna_config::{Config, SetupError, resolve_config};
+use aruna_core::structs::identity::node_layout::LAYOUT_NUMBER;
+use aruna_ops_identity::node_layout::CheckLayoutOperation;
+use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::snapshot::{SnapshotError, SnapshotStats};
 use aruna_storage::snapshot::{SnapshotReader, SnapshotRecord, SnapshotWriter};
 use aruna_storage::storage::handle::StorageHandle;
@@ -28,20 +33,48 @@ pub struct ImportStats {
     pub target_path: PathBuf,
 }
 
-/// Parses the operator settings, opens the node store they name and resolves the configuration.
+/// Parses the operator settings, opens the node store they name, checks its storage layout and
+/// resolves the configuration. A store without a node identity is refused before anything is
+/// written, because resolving the configuration would create a new node there.
 pub async fn load() -> Result<(Config, StorageHandle), CliError> {
     let settings = read_settings().map_err(Box::new)?;
+    if !Path::new(&settings.storage_path)
+        .join(FJALL_MARKER)
+        .is_file()
+    {
+        return Err(CliError::MissingDatabase(settings.storage_path));
+    }
     let storage = FjallStorage::open_with_cache(
         &settings.storage_path,
         settings.fjall_persist_policy,
         settings.fjall_cache_bytes,
     )?;
+    check_layout(&storage).await?;
+    if !has_identity(&storage).await? {
+        storage.close().await;
+        return Err(CliError::MissingDatabase(settings.storage_path));
+    }
     let stop = tokio_util::sync::CancellationToken::new();
     match resolve_config(settings, storage.clone(), &stop).await {
         Ok(Some(config)) => Ok((config, storage)),
         Ok(None) => Err(std::io::Error::other("configuration resolution stopped").into()),
         Err(error) => Err(Box::new(error).into()),
     }
+}
+
+/// Refuses a store of another layout before a command reads or writes its rows, as the node does.
+/// An empty store passes unmarked, because the node marks it at its first start.
+async fn check_layout(storage: &StorageHandle) -> Result<(), CliError> {
+    let context = DriverContext::storage_only(storage.clone());
+    drive(CheckLayoutOperation::read_only(LAYOUT_NUMBER), &context).await?;
+    Ok(())
+}
+
+/// Whether the store holds a node identity, read through the identity store the node uses.
+async fn has_identity(storage: &StorageHandle) -> Result<bool, CliError> {
+    let identity = IdentityStore::from_storage(storage.clone()).load().await;
+    let identity = identity.map_err(|error| Box::new(SetupError::from(error)))?;
+    Ok(identity.is_some())
 }
 
 pub async fn snapshot(database_path: String, target_path: String) -> Result<(), CliError> {
@@ -318,9 +351,11 @@ pub(crate) fn ensure_target_path(target_db_path: &Path) -> Result<(), SnapshotEr
 #[cfg(test)]
 mod tests {
     use super::{
-        ImportKeyspaceState, KeyspaceCreateOptions, OptimisticTxDatabase, TXN_BYTE_LIMIT,
-        import_new_database, snapshot_database,
+        CheckLayoutOperation, DriverContext, FjallStorage, IdentityStore, ImportKeyspaceState,
+        KeyspaceCreateOptions, LAYOUT_NUMBER, OptimisticTxDatabase, TXN_BYTE_LIMIT, drive,
+        import_new_database, load, snapshot_database,
     };
+    use crate::error::CliError;
     use crate::tests::fixtures::{env_lock, node_env, seed_node, start_node};
     use aruna_core::keyspaces::{
         API_STATE_KEYSPACE, AUTH_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE,
@@ -387,6 +422,33 @@ mod tests {
             state.pending_txn.is_none(),
             "the batch committed on its bytes"
         );
+    }
+
+    // A store the node marked but left without an identity is refused too, and stays without one.
+    #[tokio::test]
+    async fn needs_node_identity() {
+        let _guard = env_lock().lock().await;
+        let temp = tempdir().unwrap();
+        let database = temp.path().join("data");
+        let _env = EnvGuard::set(&node_env(&database, &temp.path().join("blobs")));
+        let path = database.to_str().unwrap();
+        let storage = FjallStorage::open(path).unwrap();
+        let context = DriverContext::storage_only(storage.clone());
+        drive(CheckLayoutOperation::new(LAYOUT_NUMBER), &context)
+            .await
+            .unwrap();
+        drop(context);
+        storage.close().await;
+
+        let refused = load().await;
+        assert!(matches!(refused, Err(CliError::MissingDatabase(named)) if named == path));
+        let storage = FjallStorage::open(path).unwrap();
+        let identity = IdentityStore::from_storage(storage.clone()).load().await;
+        assert!(
+            identity.unwrap().is_none(),
+            "a refused load writes no identity"
+        );
+        storage.close().await;
     }
 
     #[tokio::test]

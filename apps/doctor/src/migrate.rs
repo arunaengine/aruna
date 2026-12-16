@@ -30,6 +30,7 @@ use aruna_core::keyspaces::{
     USAGE_STATS_KEYSPACE, USER_SESSION_KEYSPACE, WITNESS_DEADLINE_KEYSPACE,
 };
 use aruna_core::node::vault::NodeVaultKey;
+use aruna_core::onboarding::OnboardingPhase;
 use aruna_core::plugin_installs::PluginInstall;
 use aruna_core::plugin_runs::{
     ForwardRow, JOURNAL_ROW, PENDING_ROW, PluginRun, RUN_ROW, SourceEvent,
@@ -52,7 +53,7 @@ use aruna_core::structs::execution::workflow::WorkflowRecord;
 use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, WorkflowTaskRecord};
 use aruna_core::structs::identity::admin_audit::AdminAuditRecord;
 use aruna_core::structs::identity::features::{Feature, FeatureMode};
-use aruna_core::structs::identity::node_state::PersistedNodeState;
+use aruna_core::structs::identity::node_state::{PersistedNodeState, PersistedNodeStatus};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, ReplicaQuota};
 use aruna_core::structs::identity::user::session::UserSession;
 use aruna_core::structs::persistent_id::{LegacyMapping, PersistentIdMapping};
@@ -90,6 +91,7 @@ mod installs;
 mod jobs;
 mod layouts;
 mod mappings;
+pub(crate) mod node_layout;
 mod onboarding;
 mod pages;
 mod plugin_events;
@@ -113,6 +115,14 @@ mod walk_cursor;
 #[derive(Debug, Serialize)]
 pub struct MigrateOutput {
     pub database_path: String,
+    /// The document sync store the run migrated; `None` when the default folder held none, so the
+    /// steps of that store did not run. Name it with `--sync-path` when it lies elsewhere.
+    pub sync_path: Option<String>,
+    /// The storage layout number before the run; `None` for data from before layout numbers.
+    pub layout_before: Option<u32>,
+    /// The layout number after the run: this release's, or the old one when rows stayed unknown
+    /// or secrets stayed unopened.
+    pub layout_after: Option<u32>,
     pub records_scanned: usize,
     pub records_rewritten: usize,
     pub pending_scanned: usize,
@@ -146,6 +156,7 @@ pub struct MigrateOutput {
     pub secrets_scanned: usize,
     pub secrets_sealed: usize,
     /// Secret rows left unchanged because they could not be read, as `keyspace/key: reason`.
+    /// Any such row makes the command fail after it prints this output.
     pub secrets_skipped: Vec<String>,
     /// Source connector and group backend secrets moved into the node vault.
     pub vault_scanned: usize,
@@ -274,34 +285,61 @@ fn counts(rows: impl Iterator<Item = (&'static str, usize)>) -> BTreeMap<&'stati
 pub async fn migrate(database_path: String, sync_path: Option<String>) -> Result<(), CliError> {
     let output = tokio::task::spawn_blocking({
         let database_path = database_path.clone();
-        let sync_path = sync_path
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| Path::new(&database_path).join("document-sync"));
-        move || migrate_stores(&database_path, &sync_path)
+        move || migrate_stores(&database_path, sync_path.as_deref().map(Path::new))
     })
     .await
-    .map_err(std::io::Error::other)??;
+    .map_err(std::io::Error::other)?
+    .map_err(|error| match error {
+        // A row the run cannot read stops it before the layout number is written.
+        ExplorerError::Decode(_) => CliError::MigrateFailed(error),
+        error => CliError::from(error),
+    })?;
 
     println!("{}", serde_json::to_string_pretty(&output)?);
+    check_output(&output)
+}
+
+/// Fails a run that left rows of no known shape or secrets it could not open.
+fn check_output(output: &MigrateOutput) -> Result<(), CliError> {
     if !output.unknown_rows.is_empty() {
         return Err(CliError::UnknownRows(output.unknown_rows.len()));
+    }
+    if !output.secrets_skipped.is_empty() {
+        return Err(CliError::SkippedSecrets(output.secrets_skipped.len()));
     }
     Ok(())
 }
 
-/// Migrates the node database at `database_path` and its document sync store at `sync_path`.
-fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput, ExplorerError> {
+/// Migrates the node database at `database_path` and its document sync store, which is
+/// `<database_path>/document-sync` unless `named` names another folder. Rows without a node
+/// identity or a layout number are refused first, as the node refuses them.
+fn migrate_stores(
+    database_path: &str,
+    named: Option<&Path>,
+) -> Result<MigrateOutput, ExplorerError> {
     let db = OptimisticTxDatabase::builder(Path::new(database_path))
         .cache_size(aruna_core::persistence::CACHE_BYTES)
         .open()?;
-    let sync_storage = if sync_path.exists() {
-        let sync_db = OptimisticTxDatabase::builder(sync_path)
-            .cache_size(aruna_core::persistence::CACHE_BYTES)
-            .open()?;
-        Some(irokle::FjallStorage::from_database(sync_db)?)
-    } else {
-        None
-    };
+    node_layout::refuse_unidentified(&db)?;
+    run_steps(db, database_path, named)
+}
+
+/// Runs every step on the open node database `db` at `database_path` and on its sync store.
+fn run_steps(
+    db: OptimisticTxDatabase,
+    database_path: &str,
+    named: Option<&Path>,
+) -> Result<MigrateOutput, ExplorerError> {
+    let layout_before = node_layout::stored_layout(&db)?;
+    node_layout::refuse_newer(layout_before)?;
+    let sync_path = named.map_or_else(
+        || Path::new(database_path).join("document-sync"),
+        Path::to_path_buf,
+    );
+    let sync_storage = sync_store(&sync_path, named.is_some(), sync_ran(&db)?)?;
+    let found_sync = sync_storage
+        .as_ref()
+        .map(|_| sync_path.display().to_string());
     let record_rows = db.keyspace(FAMILY_RECORD_KEYSPACE, KeyspaceCreateOptions::default)?;
     let pending_rows = db.keyspace(FAMILY_PENDING_KEYSPACE, KeyspaceCreateOptions::default)?;
     let conflict_rows = db.keyspace(FAMILY_CONFLICT_KEYSPACE, KeyspaceCreateOptions::default)?;
@@ -794,7 +832,7 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
         ExplorerError::Decode("migration conflicted with a running node".to_string())
     })?;
     // The node rows go first, so an interrupted purge still finds `/node-info-v2` and resumes.
-    let (info_ops, fanout_cursors) = info_topics::purge_topics(sync_path, &info.topics)?;
+    let (info_ops, fanout_cursors) = info_topics::purge_topics(&sync_path, &info.topics)?;
     let families_scheduled =
         prune_index::missing_index(&db, [&record_rows, &pending_rows, &conflict_rows], now_ms)?;
     let blob_heads = layouts::blob_heads(&db, &head_rows, &deleted_versions)?;
@@ -855,9 +893,18 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
         trailing::IMPORT_INTENTS,
         &mut unknown_rows,
     )?;
+    // Last, and only after a clean run: unknown rows or unopened secrets keep the old number.
+    let layout_after = if unknown_rows.is_empty() && secrets_skipped.is_empty() {
+        Some(node_layout::write_layout(&db, layout_before)?)
+    } else {
+        layout_before
+    };
 
     Ok(MigrateOutput {
         database_path: database_path.to_string(),
+        sync_path: found_sync,
+        layout_before,
+        layout_after,
         records_scanned: records.scanned,
         records_rewritten: records.rows.len(),
         pending_scanned: pending.scanned,
@@ -959,6 +1006,70 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
         expiry_rows_written: expiries.rows.len(),
         unknown_rows,
     })
+}
+
+/// The keyspace every document sync store holds.
+const SYNC_RECORDS: &str = "records";
+
+/// Opens the document sync store at `path`. Only a node that has not run its document sync may
+/// lack the default folder. A named folder, a link to a missing folder and a node whose sync ran
+/// (`synced`) must lead to a store.
+fn sync_store(
+    path: &Path,
+    named: bool,
+    synced: bool,
+) -> Result<Option<irokle::FjallStorage>, ExplorerError> {
+    let refused = |found: &str| {
+        ExplorerError::Refused(format!(
+            "{found} at {}; name the folder in DOCUMENT_SYNC_STORAGE_PATH of this node with \
+             --sync-path, with its volume mounted",
+            path.display()
+        ))
+    };
+    // `try_exists` reports a link to a missing folder as absent; its own entry tells them apart.
+    match std::fs::symlink_metadata(path) {
+        Ok(entry) if entry.is_symlink() && !path.try_exists()? => {
+            return Err(refused("a link to a missing folder"));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        Err(_) if named || synced => return Err(refused("no document sync store")),
+        Err(_) => return Ok(None),
+    }
+    if !path.join(node_layout::FJALL_MARKER).try_exists()? {
+        return Err(refused("no document sync store"));
+    }
+    let sync_db = OptimisticTxDatabase::builder(path)
+        .cache_size(aruna_core::persistence::CACHE_BYTES)
+        .open()?;
+    // Irokle creates its keyspace in any database it opens, such as the metadata store.
+    if !sync_db.keyspace_exists(SYNC_RECORDS) {
+        return Err(refused("a database without document sync records"));
+    }
+    Ok(Some(irokle::FjallStorage::from_database(sync_db)?))
+}
+
+/// Whether the node ran its document sync. It writes each fact only after it opened its sync
+/// store: a finished first start, the join phase after the realm documents arrived, and any row
+/// of the applied-ops keyspace, which only document apply writes.
+fn sync_ran(db: &OptimisticTxDatabase) -> Result<bool, ExplorerError> {
+    // Opening a missing keyspace would create it.
+    let state = if db.keyspace_exists(NODE_STATE_KEYSPACE) {
+        node_state(db)?
+    } else {
+        None
+    };
+    if state.is_some_and(|state| {
+        state.status == PersistedNodeStatus::Complete
+            || state.onboarding_phase == Some(OnboardingPhase::CoreDocumentsFetched)
+    }) {
+        return Ok(true);
+    }
+    if !db.keyspace_exists(APPLIED_OPS_KEYSPACE) {
+        return Ok(false);
+    }
+    let applied = db.keyspace(APPLIED_OPS_KEYSPACE, KeyspaceCreateOptions::default)?;
+    Ok(!db.read_tx().is_empty(&applied)?)
 }
 
 /// Node info documents in their older padded shape. An alpha.206 document is deleted instead.
@@ -1357,20 +1468,22 @@ impl From<LegacyConflict> for ConflictRecord {
     }
 }
 
+/// The steps alone, for test databases that hold the rows of one step but no node identity.
 #[cfg(test)]
 fn migrate_output(database_path: &str) -> Result<MigrateOutput, ExplorerError> {
-    migrate_stores(
-        database_path,
-        &Path::new(database_path).join("document-sync"),
-    )
+    let db = OptimisticTxDatabase::builder(Path::new(database_path))
+        .cache_size(aruna_core::persistence::CACHE_BYTES)
+        .open()?;
+    run_steps(db, database_path, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         LegacyConflict, LegacyEnvelope, LegacyFamilyRecord, LegacyPending, LegacyResult,
-        LegacyUpdate, migrate_output,
+        LegacyUpdate, check_output, migrate_output, migrate_stores,
     };
+    use crate::error::CliError;
     use aruna_core::keyspaces::{CONNECTOR_SECRET_KEYSPACE, NODE_VAULT_KEYSPACE};
     use aruna_core::keyspaces::{
         FAMILY_CONFLICT_KEYSPACE, FAMILY_PENDING_KEYSPACE, FAMILY_PROJECTION_KEYSPACE,
@@ -1695,9 +1808,212 @@ mod tests {
     }
 
     #[test]
+    fn refuses_missing_sync() {
+        use crate::explorer::ExplorerError;
+        use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+        use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW};
+
+        // A named sync store that is missing or holds no store stops the run unmarked.
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        let database = path.to_str().unwrap();
+        node_state(&path);
+        let named = temp.path().join("sync");
+        let error = migrate_stores(database, Some(named.as_path())).unwrap_err();
+        assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        assert!(!named.exists(), "a refused run creates no store");
+        std::fs::create_dir(&named).unwrap();
+        let error = migrate_stores(database, Some(named.as_path())).unwrap_err();
+        assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        assert_eq!(std::fs::read_dir(&named).unwrap().count(), 0);
+        assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
+
+        // The store at the named folder is migrated; the default folder is not looked at.
+        drop(irokle::FjallStorage::open(&named).unwrap());
+        let output = migrate_stores(database, Some(named.as_path())).unwrap();
+        assert_eq!(output.sync_path, Some(named.display().to_string()));
+        assert_eq!(output.layout_after, Some(LAYOUT_NUMBER));
+        assert!(!path.join("document-sync").exists());
+
+        // Without a name, a missing default folder is a node that never opened its store.
+        let other = temp.path().join("other");
+        node_state(&other);
+        let output = migrate_output(other.to_str().unwrap()).unwrap();
+        assert_eq!(output.sync_path, None);
+        assert_eq!(output.layout_after, Some(LAYOUT_NUMBER));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_dangling_link() {
+        use crate::explorer::ExplorerError;
+        use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+        use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
+
+        // The default folder links to a volume that is not mounted: its store is not absent.
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        node_state(&path);
+        let volume = temp.path().join("volume");
+        std::os::unix::fs::symlink(&volume, path.join("document-sync")).unwrap();
+
+        let error = migrate_output(path.to_str().unwrap()).unwrap_err();
+
+        assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        assert!(!volume.exists(), "a refused run creates no store");
+        assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
+    }
+
+    #[test]
+    fn finished_needs_sync() {
+        use crate::explorer::ExplorerError;
+        use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
+        use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
+        use aruna_core::structs::identity::node_state::{PersistedNodeState, PersistedNodeStatus};
+
+        // A node opens its sync store before it finishes its first start, so a finished node
+        // without one has lost it: the run stops unmarked.
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        node_state(&path);
+        let rows = read(&path, NODE_STATE_KEYSPACE);
+        let mut state: PersistedNodeState = postcard::from_bytes(&rows[NODE_STATE_KEY]).unwrap();
+        state.status = PersistedNodeStatus::Complete;
+        let finished = postcard::to_allocvec(&state).unwrap();
+        write(&path, NODE_STATE_KEYSPACE, vec![(NODE_STATE_KEY, finished)]);
+
+        let error = migrate_output(path.to_str().unwrap()).unwrap_err();
+
+        assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        assert!(
+            !path.join("document-sync").exists(),
+            "a refused run creates no store"
+        );
+        assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
+    }
+
+    /// A joining node's state at `path`, stopped in onboarding `phase`.
+    fn joining_node(path: &Path, phase: aruna_core::onboarding::OnboardingPhase) {
+        use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
+        use aruna_core::structs::identity::node_state::PersistedNodeState;
+
+        node_state(path);
+        let rows = read(path, NODE_STATE_KEYSPACE);
+        let mut state: PersistedNodeState = postcard::from_bytes(&rows[NODE_STATE_KEY]).unwrap();
+        state.onboarding_phase = Some(phase);
+        let joining = postcard::to_allocvec(&state).unwrap();
+        write(path, NODE_STATE_KEYSPACE, vec![(NODE_STATE_KEY, joining)]);
+    }
+
+    #[test]
+    fn joining_needs_sync() {
+        use super::info_topics::cursor_key;
+        use crate::explorer::ExplorerError;
+        use aruna_core::document_apply::cursor::AppliedCursor;
+        use aruna_core::keyspaces::{APPLIED_OPS_KEYSPACE, NODE_STATE_KEYSPACE};
+        use aruna_core::onboarding::OnboardingPhase;
+        use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW};
+
+        // The join applied realm documents from its store on a named volume, then stopped
+        // waiting for placement: its phase is still the first one.
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        let database = path.to_str().unwrap();
+        joining_node(&path, OnboardingPhase::Bootstrapped);
+        let cursor = cursor_key(&irokle::TopicId::hash(b"realm-config"));
+        let applied = postcard::to_allocvec(&AppliedCursor::default()).unwrap();
+        write(
+            &path,
+            APPLIED_OPS_KEYSPACE,
+            vec![(cursor.as_slice(), applied)],
+        );
+        let named = temp.path().join("sync");
+        drop(irokle::FjallStorage::open(&named).unwrap());
+
+        let error = migrate_stores(database, None).unwrap_err();
+        assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        assert!(
+            !path.join("document-sync").exists(),
+            "a refused run creates no store"
+        );
+        assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
+
+        let output = migrate_stores(database, Some(named.as_path())).unwrap();
+        assert_eq!(output.sync_path, Some(named.display().to_string()));
+        assert_eq!(output.layout_after, Some(LAYOUT_NUMBER));
+    }
+
+    #[test]
+    fn fetched_needs_sync() {
+        use crate::explorer::ExplorerError;
+        use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+        use aruna_core::onboarding::OnboardingPhase;
+        use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
+
+        // The later join phase alone shows that the realm documents arrived through the store.
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        joining_node(&path, OnboardingPhase::CoreDocumentsFetched);
+
+        let error = migrate_stores(path.to_str().unwrap(), None).unwrap_err();
+
+        assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        assert!(
+            !path.join("document-sync").exists(),
+            "a refused run creates no store"
+        );
+        assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
+    }
+
+    #[test]
+    fn early_join_migrates() {
+        use aruna_core::onboarding::OnboardingPhase;
+        use aruna_core::structs::identity::node_layout::LAYOUT_NUMBER;
+
+        // A join that stopped before its sync applied anything may have no store at all.
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        joining_node(&path, OnboardingPhase::Bootstrapped);
+
+        let output = migrate_stores(path.to_str().unwrap(), None).unwrap();
+
+        assert_eq!(output.sync_path, None);
+        assert_eq!(output.layout_after, Some(LAYOUT_NUMBER));
+        assert!(!path.join("document-sync").exists());
+    }
+
+    #[test]
+    fn refuses_other_database() {
+        use crate::explorer::ExplorerError;
+        use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+        use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
+
+        // A named folder with another database, as the metadata store, gets no sync keyspace.
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        node_state(&path);
+        let other = temp.path().join("store");
+        write(&other, "graphs", vec![(b"graph", vec![1, 2, 3])]);
+
+        let error = migrate_stores(path.to_str().unwrap(), Some(other.as_path())).unwrap_err();
+
+        assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        let names: Vec<String> = {
+            let db = OptimisticTxDatabase::builder(&other).open().unwrap();
+            let names = db.list_keyspace_names().into_iter();
+            names.map(|name| String::from(&*name)).collect()
+        };
+        assert_eq!(names, ["graphs"]);
+        assert_eq!(read(&other, "graphs").len(), 1);
+        assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
+    }
+
+    #[test]
     fn seals_plain_secrets() {
         use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes};
+        use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
         use aruna_core::structs::execution::source_connector::SourceConnectorSecret;
+        use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
         use std::collections::HashMap;
 
         let temp = tempdir().unwrap();
@@ -1732,15 +2048,32 @@ mod tests {
         let key = CredentialEncryptionKey::derive(&[11u8; 32]);
         let aad = aruna_storage::storage::sealing::row_aad(CONNECTOR_SECRET_KEYSPACE, b"row");
         assert_eq!(open_bytes(&key, sealed, &aad).unwrap(), plain);
+        // The unopened secret keeps the old layout number and fails the command.
+        assert_eq!(output.layout_after, None);
+        assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
+        assert!(matches!(
+            check_output(&output),
+            Err(CliError::SkippedSecrets(1))
+        ));
         let again = migrate_output(path.to_str().unwrap()).unwrap();
         assert_eq!((again.secrets_sealed, again.secrets_skipped.len()), (0, 1));
+        assert_eq!(again.layout_after, None);
+        assert!(matches!(
+            check_output(&again),
+            Err(CliError::SkippedSecrets(1))
+        ));
     }
 
     #[test]
     fn moves_vault_secrets() {
         use aruna_core::credential_encryption::{CredentialEncryptionKey, seal_bytes};
-        use aruna_core::keyspaces::{BACKEND_SECRET_KEYSPACE, SOURCE_SECRET_KEYSPACE};
+        use aruna_core::keyspaces::{
+            BACKEND_SECRET_KEYSPACE, NODE_STATE_KEYSPACE, SOURCE_SECRET_KEYSPACE,
+        };
         use aruna_core::structs::execution::source_connector::SourceConnectorSecret;
+        use aruna_core::structs::identity::node_layout::{
+            LAYOUT_NUMBER, LAYOUT_ROW, encode_layout,
+        };
         use aruna_core::structs::storage::group_backend::GroupStorageSecret;
         use std::collections::HashMap;
 
@@ -1774,11 +2107,24 @@ mod tests {
         ];
         write(&path, SOURCE_SECRET_KEYSPACE, source_rows);
         write(&path, BACKEND_SECRET_KEYSPACE, vec![(&backend_key, sealed)]);
+        let older = encode_layout(LAYOUT_NUMBER - 1).to_vec();
+        write(
+            &path,
+            NODE_STATE_KEYSPACE,
+            vec![(LAYOUT_ROW, older.clone())],
+        );
 
         let output = migrate_output(path.to_str().unwrap()).unwrap();
 
         assert_eq!((output.vault_scanned, output.vault_moved), (3, 2));
         assert_eq!(output.secrets_skipped.len(), 1);
+        // The unopened secret keeps the older layout number and fails the command.
+        assert_eq!(output.layout_after, Some(LAYOUT_NUMBER - 1));
+        assert_eq!(read(&path, NODE_STATE_KEYSPACE)[LAYOUT_ROW], older);
+        assert!(matches!(
+            check_output(&output),
+            Err(CliError::SkippedSecrets(1))
+        ));
         assert_eq!(read(&path, SOURCE_SECRET_KEYSPACE).len(), 1);
         assert!(read(&path, BACKEND_SECRET_KEYSPACE).is_empty());
         let vault = read(&path, NODE_VAULT_KEYSPACE);

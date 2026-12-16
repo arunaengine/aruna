@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use aruna_core::calls::{ChildOutcome, IoError};
 use aruna_core::events::{MetadataAnswer, NetEvent, PeerRequestError};
-use aruna_core::metadata::MetadataError;
+use aruna_core::metadata::{MetadataError, MetadataRawRevision};
 use aruna_core::structs::identity::realm::{RealmNode, RealmNodeKind};
 use aruna_core::structs::placement::record::{METADATA_HANDLE, PlacementRef};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -17,6 +17,8 @@ use ulid::Ulid;
 use super::*;
 use crate::device::replica::ReplicaOrigin;
 use crate::metadata::forward::holder_reads::peer_error_result;
+use crate::metadata::live_records::LiveRecordsError;
+use aruna_core::errors::StorageReadError;
 
 fn realm() -> RealmId {
     RealmId::from_bytes([1; 32])
@@ -31,7 +33,10 @@ fn owner() -> UserId {
 }
 
 fn export() -> ExportMetadataResult {
-    let document_id = Ulid::from_parts(3, 3);
+    export_of(Ulid::from_parts(3, 3))
+}
+
+fn export_of(document_id: Ulid) -> ExportMetadataResult {
     let record = MetadataRegistryRecord {
         realm_id: realm(),
         group_id: Ulid::from_parts(2, 2),
@@ -127,6 +132,140 @@ fn other_caller_answers() {
 }
 
 #[test]
+fn raw_answer_routes() {
+    // A holder's rendered raw view answers a routed raw export, and its wait for the graph
+    // stays a refusal the caller can retry.
+    let ExportMetadataResult::Full { record, jsonld } = export() else {
+        unreachable!();
+    };
+    let raw = ExportMetadataResult::Raw {
+        raw: MetadataRawView {
+            revision: MetadataRawRevision {
+                jsonld,
+                winning_event_id: record.last_event_id,
+                context_digest: [1; 32],
+                dataset_digest: Some([2; 32]),
+                merged: None,
+            },
+            projection_state: MaterializationState::Materialized,
+            projected_event_id: Some(record.last_event_id),
+        },
+        dataset_digest: Some([2; 32]),
+        record,
+    };
+    let caller = || UserId::local(Ulid::from_bytes([8; 16]), realm());
+    let mut routed = answered(caller());
+    routed.request.view = RoCrateExportView::Raw;
+    let results = vec![forwarded_export(node(2), Ok(Box::new(raw.clone())))];
+    assert_eq!(routed.collect(results), Ok(Next::Done(raw)));
+
+    let mut waiting = answered(caller());
+    waiting.request.view = RoCrateExportView::Raw;
+    let results = vec![forwarded_export(
+        node(2),
+        Err(MetadataReadError::Unavailable),
+    )];
+    assert_eq!(
+        waiting.collect(results),
+        Err(MetadataApiError::ServiceUnavailable)
+    );
+}
+
+#[test]
+fn foreign_answer_refused() {
+    // A holder's answer of another view, for another document or with another document's graph
+    // is no answer to this export.
+    let ExportMetadataResult::Full { record, jsonld } = export() else {
+        unreachable!();
+    };
+    let mut regraphed = record.clone();
+    regraphed.graph_iri = MetadataRegistryRecord::graph_iri_for(Ulid::from_parts(9, 9));
+    let answers = [
+        ExportMetadataResult::Summary {
+            record,
+            jsonld: jsonld.clone(),
+        },
+        export_of(Ulid::from_parts(9, 9)),
+        ExportMetadataResult::Full {
+            record: regraphed,
+            jsonld,
+        },
+    ];
+    for answer in answers {
+        let mut routed = answered(UserId::local(Ulid::from_bytes([8; 16]), realm()));
+        let results = vec![forwarded_export(node(2), Ok(Box::new(answer)))];
+        assert_eq!(
+            routed.collect(results),
+            Err(MetadataApiError::ServiceUnavailable)
+        );
+    }
+}
+
+#[test]
+fn device_matches_holder() {
+    // A document without a raw revision shows the same raw view from a holder's graph render
+    // and from a device replica that holds that render.
+    let ExportMetadataResult::Full { record, .. } = export() else {
+        unreachable!();
+    };
+    let jsonld = r#"{"@context":"https://w3id.org/ro/crate/1.2/context","@graph":[]}"#;
+    let request = ExportMetadataRequest {
+        view: RoCrateExportView::Raw,
+        ..export_request(record.document_id)
+    };
+    let mut holder = ExportOperation::new(realm(), request.clone());
+    holder.first().unwrap();
+    let answers = [
+        IoResult::Child(ChildOutcome::new(Ok::<
+            Option<ExportMetadataResult>,
+            MetadataApiError,
+        >(None))),
+        IoResult::Child(ChildOutcome::new(Ok::<_, LiveRecordsError>(Some(
+            record.clone(),
+        )))),
+        IoResult::Child(ChildOutcome::new(Ok::<_, MetadataApiError>(()))),
+        IoResult::Child(ChildOutcome::new(Ok::<_, StorageReadError>(true))),
+        IoResult::Event(Box::new(Event::Metadata(
+            MetadataEvent::RoCrateExportResult {
+                graph_iri: record.graph_iri.clone(),
+                jsonld: jsonld.to_string(),
+            },
+        ))),
+        IoResult::Child(ChildOutcome::new(Ok::<_, LiveRecordsError>(Some(
+            record.clone(),
+        )))),
+    ];
+    for answer in answers {
+        assert!(matches!(holder.next(answer), Ok(Next::Call(_))));
+    }
+    let rendered = holder.next(IoResult::Child(ChildOutcome::new(
+        Ok::<_, StorageReadError>(true),
+    )));
+
+    let mut replica = ReplicaRecord::new(
+        record.document_id,
+        record.group_id,
+        record.document_path.clone(),
+        ReplicaOrigin::Realm,
+    );
+    replica.record = Some(Box::new(record));
+    replica.displayed_jsonld = jsonld.to_string();
+    replica.dataset_digest = craqle::canonicalize_jsonld(jsonld)
+        .ok()
+        .map(|canonical| canonical.digest);
+    let mut device = DeviceExportOperation::new(replica, request);
+    assert!(matches!(device.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let shown = device.next(IoResult::Child(ChildOutcome::new(
+        Ok::<_, MetadataApiError>(()),
+    )));
+    assert!(matches!(
+        &shown,
+        Ok(Next::Done(ExportMetadataResult::Raw { .. }))
+    ));
+    assert_eq!(rendered, shown);
+}
+
+#[test]
 fn sole_local_skips() {
     let mut config = RealmConfigDocument::default_for_realm(realm(), Vec::new());
     config.seed_default_placement();
@@ -217,10 +356,28 @@ fn multi_holder_conflicts() {
     conflict.holders = vec![node(2), node(3)];
     assert_eq!(
         conflict.collect(vec![
-            forwarded_export(node(2), Ok(Box::new(export()))),
+            forwarded_export(node(2), Ok(Box::new(export_of(document_id)))),
             forwarded_export(node(3), Err(MetadataReadError::NotFound)),
         ]),
         Err(MetadataApiError::ServiceUnavailable)
+    );
+
+    // A holder that is only behind answers unavailable, so the other holder's export answers.
+    let mut behind = RoutedExportOperation::new(
+        Some(node(9)),
+        realm(),
+        export_request(document_id),
+        None,
+        1_000,
+    );
+    behind.config = Some(config.clone());
+    behind.holders = vec![node(2), node(3)];
+    assert_eq!(
+        behind.collect(vec![
+            forwarded_export(node(2), Ok(Box::new(export_of(document_id)))),
+            forwarded_export(node(3), Err(MetadataReadError::Unavailable)),
+        ]),
+        Ok(Next::Done(export_of(document_id)))
     );
 
     // A Forbidden from one holder wins over a lagging peer's Ok.
@@ -235,7 +392,7 @@ fn multi_holder_conflicts() {
     denied.holders = vec![node(2), node(3)];
     assert_eq!(
         denied.collect(vec![
-            forwarded_export(node(2), Ok(Box::new(export()))),
+            forwarded_export(node(2), Ok(Box::new(export_of(document_id)))),
             forwarded_export(node(3), Err(MetadataReadError::Forbidden)),
         ]),
         Err(MetadataApiError::Forbidden)

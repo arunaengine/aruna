@@ -236,15 +236,27 @@ crates remain forbidden even as dev-dependencies. The current state:
 2. Never change an existing encoding silently.
 3. Test round trips and malformed bytes at the record boundary, and one real
    temporary-storage persistence test.
+4. A change to a stored row shape, a key layout or a keyspace raises `LAYOUT_NUMBER` in
+   `domain/core/src/structs/identity/node_layout.rs`. The same change adds the
+   `aruna-doctor migrate` step that brings older data to it (`apps/doctor/src/migrate/`) and a
+   test of that step. A node refuses to start on another number and exits with
+   `REFUSED_EXIT_CODE` (81) from the same file.
+5. `domain/core/tests/layouts.rs` encodes fixed sample rows and compares them with the golden file
+   of the current number in `domain/core/tests/layouts/`, so a changed row fails until the number
+   rises. Write the file of a new number with
+   `ARUNA_WRITE_LAYOUT=1 cargo nextest run -p aruna-core --test layouts` and record its digest in
+   `scripts/dev/layout_digests.json` as the style check prints it. The style check refuses an edit
+   or a deletion of a recorded golden file, and a new record type adds its sample to the test.
 
 ## Node lifecycle
 
 `apps/node/src/main.rs` starts the Tokio runtime and calls
 `aruna::application::run_node`, which runs in order:
 
-1. `startup::resources::acquire` opens storage, resolves identity, enrollment
-   and settings, then builds the network, metadata, blob, compute, operations
-   and task resources. On failure it tears down only what it acquired.
+1. `startup::resources::acquire` opens storage, checks its layout number,
+   resolves identity, enrollment and settings, then builds the network,
+   metadata, blob, compute, operations and task resources. On failure it tears
+   down only what it acquired.
 2. `startup::realm::prepare` replays metadata and prepares the realm mode
    (initialize, join or provision).
 3. `startup::listeners::bind` binds REST (including the optional authenticated SMB
@@ -272,7 +284,9 @@ crates remain forbidden even as dev-dependencies. The current state:
 - Speed is measured on request with
   `cargo run --release -p aruna --example measure`, which prints
   rates for fixed workloads on real backends in temporary folders. Peak memory
-  is read with `/usr/bin/time -v` around the built binary.
+  is read with `/usr/bin/time -v` around the built binary. The workflow
+  `.github/workflows/measure.yml` runs the example every week and keeps the printed
+  rates as an artifact; it asserts no speed.
 - `domain/core/tests/type_sizes.rs` fixes upper limits for the sizes of `Effect`,
   `Event` and `Effects`; a change may lower them.
 - Full local gate: `just lint`, `just check`, `just test` (see

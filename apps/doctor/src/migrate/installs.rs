@@ -478,7 +478,7 @@ mod tests {
     #[test]
     fn rewrites_alpha214_queued() {
         use super::super::migrate_output;
-        use super::super::tests::{read, write};
+        use super::super::tests::{node_state, read, write};
         use aruna_core::admin_documents::{
             AdminDocumentClock, AdminDocumentEvent, AdminDocumentTarget,
         };
@@ -557,6 +557,7 @@ mod tests {
         let cli_temp = tempfile::tempdir().unwrap();
         let cli_path = cli_temp.path().join("db");
         let (_, cli_old) = make(None);
+        node_state(&cli_path);
         write(&cli_path, SYNC_OUTBOX_KEYSPACE, vec![(b"cli214", cli_old)]);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()

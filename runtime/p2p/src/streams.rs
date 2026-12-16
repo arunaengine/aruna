@@ -4,6 +4,7 @@
 
 use aruna_core::alpn::{ADMISSION_CLOSE, Alpn, AlpnRole, MEMBERSHIP_CLOSE};
 use aruna_core::id::NodeId;
+use aruna_core::metrics::{HandshakeFailure, PeerKind, PeerMetrics, StreamOutcome};
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use iroh::Endpoint;
 use iroh::endpoint::{ClosedStream, Connection, ReadError, ReadToEndError, VarInt};
@@ -234,7 +235,7 @@ pub async fn run_accept_loop(
     shutdown: CancellationToken,
     inbound_ready: Arc<SetOnce<()>>,
 ) {
-    let inbound_budget = Arc::new(InboundConnectionBudget::default());
+    let inbound_budget = Arc::new(InboundConnectionBudget::for_admission(&inbound_admission));
     let handshake_budget = Arc::new(Semaphore::new(INBOUND_CONNECTION_LIMIT));
     loop {
         tokio::select! {
@@ -251,20 +252,26 @@ pub async fn run_accept_loop(
                 let shutdown = shutdown.clone();
                 let Ok(handshake_permit) = handshake_budget.clone().try_acquire_owned() else {
                     warn!("Dropping inbound Iroh connection: handshake limit reached");
+                    inbound_admission.metrics.record_handshake(HandshakeFailure::Limit);
                     incoming.refuse();
                     continue;
                 };
 
                 tokio::spawn(async move {
+                    let metrics = inbound_admission.metrics.clone();
                     let accepting = match incoming.accept() {
                         Ok(accepting) => accepting,
-                        Err(_) => return,
+                        Err(_) => {
+                            metrics.record_handshake(HandshakeFailure::Error);
+                            return;
+                        }
                     };
 
                     let conn = match tokio::time::timeout(STREAM_IO_TIMEOUT, accepting).await {
                         Ok(Ok(conn)) => conn,
                         Ok(Err(err)) => {
                             warn!(error = %err, "Failed to accept incoming Iroh connection");
+                            metrics.record_handshake(HandshakeFailure::Error);
                             return;
                         }
                         Err(err) => {
@@ -273,6 +280,7 @@ pub async fn run_accept_loop(
                                 timeout_ms = duration_ms(STREAM_IO_TIMEOUT),
                                 "Timed out accepting incoming Iroh connection"
                             );
+                            metrics.record_handshake(HandshakeFailure::Timeout);
                             return;
                         }
                     };
@@ -284,6 +292,7 @@ pub async fn run_accept_loop(
                             node_id = %peer_id,
                             "Dropping incoming connection with unknown ALPN"
                         );
+                        metrics.record_handshake(HandshakeFailure::UnknownProtocol);
                         conn.close(0u32.into(), b"unknown ALPN");
                         return;
                     };
@@ -293,6 +302,7 @@ pub async fn run_accept_loop(
                             node_id = %peer_id,
                             "Dropping inbound Iroh connection: realm admission rejected"
                         );
+                        metrics.record_stream(alpn, StreamOutcome::RefusedUntrusted);
                         conn.close(0u32.into(), ADMISSION_CLOSE.as_bytes());
                         return;
                     }
@@ -302,6 +312,7 @@ pub async fn run_accept_loop(
                             alpn = %alpn,
                             "Dropping inbound Iroh connection: node kind refuses this protocol"
                         );
+                        metrics.record_stream(alpn, StreamOutcome::RefusedUntrusted);
                         conn.close(0u32.into(), b"node kind");
                         return;
                     }
@@ -310,6 +321,7 @@ pub async fn run_accept_loop(
                     drop(handshake_permit);
                     let Some(mut permit) = inbound_budget.acquire() else {
                         warn!("Dropping inbound Iroh connection: connection limit reached");
+                        metrics.record_stream(alpn, StreamOutcome::RefusedBudget);
                         conn.close(0u32.into(), b"connection limit");
                         return;
                     };
@@ -318,6 +330,7 @@ pub async fn run_accept_loop(
                             node_id = %peer_id,
                             "Dropping inbound Iroh connection: peer limit reached"
                         );
+                        metrics.record_stream(alpn, StreamOutcome::RefusedBudget);
                         conn.close(0u32.into(), b"peer limit");
                         return;
                     }
@@ -325,14 +338,21 @@ pub async fn run_accept_loop(
                     if alpn != Alpn::Dht {
                         tokio::select! {
                             biased;
-                            _ = shutdown.cancelled() => return,
-                            _ = conn.closed() => return,
+                            _ = shutdown.cancelled() => {
+                                metrics.record_stream(alpn, StreamOutcome::Dropped);
+                                return;
+                            }
+                            _ = conn.closed() => {
+                                metrics.record_stream(alpn, StreamOutcome::Dropped);
+                                return;
+                            }
                             ready = wait_ready(&inbound_ready, known_peer) => if !ready {
                                 warn!(
                                     node_id = %peer_id,
                                     timeout_ms = duration_ms(STREAM_IO_TIMEOUT),
                                     "Dropping inbound Iroh connection: inbound streams not ready"
                                 );
+                                metrics.record_stream(alpn, StreamOutcome::RefusedUntrusted);
                                 conn.close(0u32.into(), b"not ready");
                                 return;
                             }
@@ -371,6 +391,7 @@ pub async fn run_accept_loop(
                             stream_handler.clone(),
                             document_sync.clone(),
                             peer_id,
+                            metrics.clone(),
                         ),
                     ));
                     let materialized_now = tokio::select! {
@@ -429,6 +450,7 @@ pub struct InboundAdmission {
     realm_config_materialized: Arc<AtomicBool>,
     materialized_signal: watch::Sender<bool>,
     membership_signal: watch::Sender<u64>,
+    metrics: PeerMetrics,
 }
 
 impl InboundAdmission {
@@ -448,7 +470,13 @@ impl InboundAdmission {
             realm_config_materialized: Arc::new(AtomicBool::new(false)),
             materialized_signal,
             membership_signal,
+            metrics: PeerMetrics::default(),
         }
+    }
+
+    /// The inbound stream, handshake and connected peer metrics this admission records.
+    pub(crate) fn metrics(&self) -> &PeerMetrics {
+        &self.metrics
     }
 
     /// Every registered realm node, User kind included: user nodes forward
@@ -858,9 +886,20 @@ impl ConnectionTimers {
 #[derive(Debug, Default)]
 struct InboundConnectionBudget {
     state: Mutex<InboundConnectionState>,
+    peer_kinds: PeerKinds,
+    metrics: PeerMetrics,
 }
 
 impl InboundConnectionBudget {
+    /// A budget that reports connected peers by the kinds `admission` knows.
+    fn for_admission(admission: &InboundAdmission) -> Self {
+        Self {
+            peer_kinds: admission.peer_kinds(),
+            metrics: admission.metrics.clone(),
+            ..Self::default()
+        }
+    }
+
     fn acquire(self: &Arc<Self>) -> Option<InboundConnectionPermit> {
         let mut state = self.state.lock();
         if state.global >= INBOUND_CONNECTION_LIMIT {
@@ -878,6 +917,8 @@ impl InboundConnectionBudget {
 struct InboundConnectionState {
     global: usize,
     per_peer: BTreeMap<NodeId, usize>,
+    /// The kind a peer was counted under when its first connection was admitted.
+    kinds: BTreeMap<NodeId, PeerKind>,
 }
 
 struct InboundConnectionPermit {
@@ -891,6 +932,11 @@ impl InboundConnectionPermit {
         let held = state.per_peer.get(&peer).copied().unwrap_or(0);
         if held >= CONNECTION_PEER_LIMIT {
             return false;
+        }
+        if held == 0 {
+            let kind = PeerKind::of(self.budget.peer_kinds.read().get(&peer));
+            self.budget.metrics.peer_connected(kind);
+            state.kinds.insert(peer, kind);
         }
         *state.per_peer.entry(peer).or_insert(0) += 1;
         self.peer = Some(peer);
@@ -908,6 +954,9 @@ impl Drop for InboundConnectionPermit {
             *held = held.saturating_sub(1);
             if *held == 0 {
                 state.per_peer.remove(&peer);
+                if let Some(kind) = state.kinds.remove(&peer) {
+                    self.budget.metrics.peer_disconnected(kind);
+                }
             }
         }
     }
@@ -962,6 +1011,9 @@ async fn run_admitted(
     let close_conn = conn.clone();
     let mut membership = admission.membership_watch();
     if !admission.admits(peer_id, alpn) {
+        admission
+            .metrics
+            .record_stream(alpn, StreamOutcome::RefusedUntrusted);
         close_conn.close(0u32.into(), MEMBERSHIP_CLOSE.as_bytes());
         return;
     }
@@ -973,6 +1025,7 @@ async fn run_admitted(
         stream_handler,
         document_sync,
         peer_id,
+        admission.metrics.clone(),
     );
     tokio::pin!(session);
     loop {
@@ -999,9 +1052,10 @@ async fn run_connection(
     stream_handler: mpsc::Sender<(Alpn, BiStream, NodeId)>,
     document_sync: std::sync::Arc<DocumentSyncService>,
     peer_id: NodeId,
+    metrics: PeerMetrics,
 ) {
     match alpn {
-        Alpn::Dht => run_dht_connection(conn, dht_handler, peer_id).await,
+        Alpn::Dht => run_dht_connection(conn, dht_handler, peer_id, &metrics).await,
         alpn @ (Alpn::Bao
         | Alpn::DocumentSync
         | Alpn::Metadata
@@ -1013,7 +1067,7 @@ async fn run_connection(
             if alpn == Alpn::DocumentSync {
                 document_sync.register_inbound_connection(&conn);
             }
-            run_app_connection(conn, alpn, stream_handler, peer_id).await;
+            run_app_connection(conn, alpn, stream_handler, peer_id, &metrics).await;
         }
     }
 }
@@ -1026,6 +1080,7 @@ async fn run_dht_connection(
         NodeId,
     )>,
     peer_id: NodeId,
+    metrics: &PeerMetrics,
 ) {
     let mut timers = ConnectionTimers::new();
     let mut seen_frames = stream_frames(&conn);
@@ -1052,11 +1107,13 @@ async fn run_dht_connection(
                     Ok(()) => timers.activity(),
                     Err(TrySendError::Full((mut send, mut recv, _))) => {
                         warn!(node_id = %peer_id, "Dropping inbound DHT stream: queue full");
+                        metrics.record_stream(Alpn::Dht, StreamOutcome::RefusedBudget);
                         let _ = send.finish();
                         let _ = recv.stop(0u32.into());
                     }
                     Err(TrySendError::Closed((mut send, mut recv, _))) => {
                         warn!(node_id = %peer_id, "Dropping inbound DHT stream: queue closed");
+                        metrics.record_stream(Alpn::Dht, StreamOutcome::Dropped);
                         let _ = send.finish();
                         let _ = recv.stop(0u32.into());
                         return;
@@ -1080,6 +1137,7 @@ async fn run_app_connection(
     alpn: Alpn,
     stream_handler: mpsc::Sender<(Alpn, BiStream, NodeId)>,
     peer_id: NodeId,
+    metrics: &PeerMetrics,
 ) {
     let mut timers = ConnectionTimers::new();
     let mut seen_frames = stream_frames(&conn);
@@ -1111,11 +1169,13 @@ async fn run_app_connection(
                         Ok(()) => timers.activity(),
                         Err(TrySendError::Full((_, mut stream, _))) => {
                             warn!(node_id = %peer_id, alpn = %alpn, "Dropping inbound app stream: queue full");
+                            metrics.record_stream(alpn, StreamOutcome::RefusedBudget);
                             let _ = stream.0.finish();
                             let _ = stream.1.stop(0u32.into());
                         }
                         Err(TrySendError::Closed((_, mut stream, _))) => {
                             warn!(node_id = %peer_id, alpn = %alpn, "Dropping inbound app stream: queue closed");
+                            metrics.record_stream(alpn, StreamOutcome::Dropped);
                             let _ = stream.0.finish();
                             let _ = stream.1.stop(0u32.into());
                             return;
@@ -1239,6 +1299,34 @@ mod tests {
         let state = budget.state.lock();
         assert_eq!(state.global, 0);
         assert!(state.per_peer.is_empty());
+    }
+
+    #[test]
+    fn connected_peers_counted() {
+        let node = aruna_core::metrics::NodeMetrics::new();
+        let admission = InboundAdmission::new(Arc::new(RwLock::new(Vec::new())), []);
+        admission.set_kinds(None, BTreeMap::from([(peer(2), user_kind())]));
+        admission.metrics().register(&node);
+        let budget = Arc::new(InboundConnectionBudget::for_admission(&admission));
+        let mut first = budget.acquire().expect("within global limit");
+        assert!(first.admit(peer(1)));
+        let mut second = budget.acquire().expect("within global limit");
+        assert!(second.admit(peer(1)));
+        let mut device = budget.acquire().expect("within global limit");
+        assert!(device.admit(peer(2)));
+        let connected = |kind: &str, count: i64| {
+            let line = format!("aruna_peer_inbound_connected{{kind=\"{kind}\"}} {count}");
+            node.render().lines().any(|row| row == line)
+        };
+
+        assert!(connected("infrastructure", 1), "one peer counts once");
+        assert!(connected("device", 1));
+        drop(first);
+        assert!(connected("infrastructure", 1));
+        drop(second);
+        drop(device);
+        assert!(connected("infrastructure", 0));
+        assert!(connected("device", 0));
     }
 
     #[test]

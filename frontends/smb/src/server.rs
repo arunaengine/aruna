@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aruna_admission::RateLimits;
+use aruna_core::metrics::{NodeMetrics, SmbMetrics};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -21,6 +22,7 @@ use tracing::{debug, info, warn};
 use crate::backend::{Revocation, SmbBackend};
 use crate::crypto::{self, unseal};
 use crate::dispatch::{Context, Element, Reply};
+use crate::metrics::{RequestTimer, record_session};
 use crate::ntlm::MicPolicy;
 use crate::session::{ConnectionState, Session, Stage, Waiting};
 use crate::status;
@@ -123,7 +125,8 @@ impl<B: SmbBackend> Connection<B> {
         }
         match command {
             Some(Command::Negotiate) => {
-                let reply = self.negotiate(&element)?;
+                let timer = RequestTimer::start(&self.shared.metrics, header.command);
+                let reply = timer.settle(self.negotiate(&element))?;
                 let accepted = reply.status == status::SUCCESS;
                 let message = self.build(&header, &reply, &context);
                 if accepted {
@@ -137,7 +140,10 @@ impl<B: SmbBackend> Connection<B> {
                 }
             }
             Some(Command::SessionSetup) => {
-                let reply = self.session_setup(&element).await?;
+                let timer = RequestTimer::start(&self.shared.metrics, header.command);
+                let setup = timer.settle(self.session_setup(&element).await);
+                record_session(&self.shared.metrics, &setup);
+                let reply = setup?;
                 let session_id = reply.session_id.unwrap_or(header.session_id);
                 let mut message = self.build(&header, &reply, &context);
                 if reply.status == status::MORE_PROCESSING {
@@ -174,7 +180,9 @@ impl<B: SmbBackend> Connection<B> {
                 } else {
                     status::USER_SESSION_DELETED
                 };
-                let message = self.build(&header, &Reply::fail(code), &context);
+                let reply = RequestTimer::start(&self.shared.metrics, header.command)
+                    .finish(Reply::fail(code));
+                let message = self.build(&header, &reply, &context);
                 self.transmit(message, None).await?;
                 if ready {
                     Err(Fatal("unencrypted request on an encrypted session"))
@@ -268,7 +276,8 @@ impl<B: SmbBackend> Connection<B> {
         for (index, element) in elements.iter().enumerate() {
             let related = element.header.is_related();
             let reply = if related && index == 0 {
-                Reply::fail(status::INVALID_PARAMETER)
+                RequestTimer::start(&self.shared.metrics, element.header.command)
+                    .finish(Reply::fail(status::INVALID_PARAMETER))
             } else {
                 if !related {
                     chain = Context::of(&element.header);
@@ -574,6 +583,12 @@ impl<B: SmbBackend> SmbServer<B> {
         })
     }
 
+    /// Registers this server's request, session and connection metrics in the node registry.
+    pub fn with_metrics(self, metrics: &NodeMetrics) -> Self {
+        self.shared.metrics.register(metrics);
+        self
+    }
+
     /// Accepts until `shutdown` is cancelled. Connection tasks are tracked by the returned
     /// handle so graceful and forced shutdown can await their release.
     pub fn run_with_listener(
@@ -866,6 +881,7 @@ pub(crate) struct Shared {
     pub config: SmbConfig,
     pub limits: Arc<RateLimits>,
     pub server_guid: [u8; 16],
+    pub metrics: SmbMetrics,
 }
 
 impl Shared {
@@ -875,6 +891,7 @@ impl Shared {
             config,
             limits,
             server_guid,
+            metrics: SmbMetrics::default(),
         })
     }
 
@@ -902,6 +919,7 @@ pub(crate) async fn serve_stream<B, S>(
     B: SmbBackend,
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
+    let _open = shared.metrics.open_connection();
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (outgoing, mut queue) = mpsc::channel::<Vec<u8>>(OUTGOING_DEPTH);
     let writer_task = tokio::spawn(async move {

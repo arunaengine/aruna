@@ -3,6 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::alpn::Alpn;
+use crate::structs::identity::realm::RealmNodeKind;
 use prometheus_client::collector::Collector;
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::encoding::text::encode;
@@ -13,6 +15,7 @@ use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::metrics::info::Info;
 use prometheus_client::registry::{Metric, Registry, Unit};
 use std::sync::{PoisonError, RwLock};
+use std::time::Duration;
 
 /// Exponential request-duration buckets in seconds, spanning ~1 ms to 60 s.
 const DURATION_BUCKETS_SECONDS: [f64; 15] = [
@@ -25,6 +28,7 @@ pub struct NodeMetrics {
     pub http_requests: Family<RequestLabels, Counter>,
     pub http_request_duration: Family<RouteLabels, Histogram>,
     node_started: Gauge,
+    start_time: Gauge,
 }
 
 impl NodeMetrics {
@@ -55,6 +59,13 @@ impl NodeMetrics {
             node_started.clone(),
         );
 
+        let start_time = Gauge::default();
+        registry.register(
+            "node_start_time_seconds",
+            "Unix timestamp in seconds when the node started; it changes on every restart",
+            start_time.clone(),
+        );
+
         registry.register(
             "build",
             "Build information",
@@ -68,11 +79,18 @@ impl NodeMetrics {
             http_requests,
             http_request_duration,
             node_started,
+            start_time,
         }
     }
 
     pub fn set_node_started(&self, started: bool) {
         self.node_started.set(i64::from(started));
+    }
+
+    /// Records the node start. The caller reads the clock, since core holds none.
+    pub fn set_start_time(&self, unix_seconds: u64) {
+        self.start_time
+            .set(i64::try_from(unix_seconds).unwrap_or(i64::MAX));
     }
 
     /// Late-register a metric into the node registry (used by feature branches).
@@ -216,6 +234,318 @@ impl WatchMetricReason {
     }
 }
 
+/// Request, session and connection metrics of the SMB server.
+#[derive(Clone, Debug)]
+pub struct SmbMetrics {
+    requests: Family<CommandStatusLabels, Counter>,
+    request_duration: Family<CommandLabels, Histogram>,
+    server: ServerMetrics,
+}
+
+impl SmbMetrics {
+    pub fn new() -> Self {
+        Self {
+            requests: Family::default(),
+            request_duration: duration_family(),
+            server: ServerMetrics::default(),
+        }
+    }
+
+    pub fn record_request(&self, command: &'static str, status: StatusClass, elapsed: Duration) {
+        self.requests
+            .get_or_create(&CommandStatusLabels {
+                command,
+                status: status.as_str(),
+            })
+            .inc();
+        self.request_duration
+            .get_or_create(&CommandLabels { command })
+            .observe(elapsed.as_secs_f64());
+    }
+
+    pub fn record_session(&self, outcome: &'static str) {
+        self.server.record_session(outcome);
+    }
+
+    /// Counts one open connection until the returned slot is dropped.
+    pub fn open_connection(&self) -> GaugeSlot {
+        self.server.open_connection()
+    }
+
+    pub fn register(&self, metrics: &NodeMetrics) {
+        metrics.register(
+            "smb_requests",
+            "SMB requests by command and status class",
+            self.requests.clone(),
+        );
+        metrics.register_with_unit(
+            "smb_request_duration",
+            "SMB request duration by command",
+            Unit::Seconds,
+            self.request_duration.clone(),
+        );
+        self.server.register(metrics, "smb");
+    }
+}
+
+impl Default for SmbMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Operation, COMPOUND, session and connection metrics of the NFS server.
+#[derive(Clone, Debug)]
+pub struct NfsMetrics {
+    operations: Family<OperationStatusLabels, Counter>,
+    compound_duration: Histogram,
+    server: ServerMetrics,
+}
+
+impl NfsMetrics {
+    pub fn new() -> Self {
+        Self {
+            operations: Family::default(),
+            compound_duration: Histogram::new(DURATION_BUCKETS_SECONDS),
+            server: ServerMetrics::default(),
+        }
+    }
+
+    pub fn record_operation(&self, operation: &'static str, status: StatusClass) {
+        self.operations
+            .get_or_create(&OperationStatusLabels {
+                operation,
+                status: status.as_str(),
+            })
+            .inc();
+    }
+
+    pub fn record_compound(&self, elapsed: Duration) {
+        self.compound_duration.observe(elapsed.as_secs_f64());
+    }
+
+    pub fn record_session(&self, created: bool) {
+        let outcome = if created { "created" } else { "refused" };
+        self.server.record_session(outcome);
+    }
+
+    /// Counts one open connection until the returned slot is dropped.
+    pub fn open_connection(&self) -> GaugeSlot {
+        self.server.open_connection()
+    }
+
+    pub fn register(&self, metrics: &NodeMetrics) {
+        metrics.register(
+            "nfs_operations",
+            "NFS operations by name and status class",
+            self.operations.clone(),
+        );
+        metrics.register_with_unit(
+            "nfs_compound_duration",
+            "NFS COMPOUND request duration",
+            Unit::Seconds,
+            self.compound_duration.clone(),
+        );
+        self.server.register(metrics, "nfs");
+    }
+}
+
+impl Default for NfsMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Inbound stream, handshake and connected peer metrics of the peer transport.
+#[derive(Clone, Debug, Default)]
+pub struct PeerMetrics {
+    inbound_streams: Family<StreamLabels, Counter>,
+    handshake_failures: Family<ReasonLabels, Counter>,
+    connected: Family<KindLabels, Gauge>,
+}
+
+impl PeerMetrics {
+    /// A refused connection counts as one refused stream, as no stream can open on it.
+    pub fn record_stream(&self, alpn: Alpn, outcome: StreamOutcome) {
+        self.inbound_streams
+            .get_or_create(&StreamLabels {
+                protocol: protocol_label(alpn),
+                outcome: outcome.as_str(),
+            })
+            .inc();
+    }
+
+    pub fn record_handshake(&self, failure: HandshakeFailure) {
+        self.handshake_failures
+            .get_or_create(&ReasonLabels {
+                reason: failure.as_str(),
+            })
+            .inc();
+    }
+
+    pub fn peer_connected(&self, kind: PeerKind) {
+        self.connected
+            .get_or_create(&KindLabels {
+                kind: kind.as_str(),
+            })
+            .inc();
+    }
+
+    pub fn peer_disconnected(&self, kind: PeerKind) {
+        self.connected
+            .get_or_create(&KindLabels {
+                kind: kind.as_str(),
+            })
+            .dec();
+    }
+
+    pub fn register(&self, metrics: &NodeMetrics) {
+        // Both kinds show from the start; adding zero keeps peers counted before registration.
+        for kind in [PeerKind::Infrastructure, PeerKind::Device] {
+            self.connected
+                .get_or_create(&KindLabels {
+                    kind: kind.as_str(),
+                })
+                .inc_by(0);
+        }
+        metrics.register(
+            "peer_inbound_streams",
+            "Inbound peer streams by protocol and outcome",
+            self.inbound_streams.clone(),
+        );
+        metrics.register(
+            "peer_handshake_failures",
+            "Inbound peer connections that failed before their protocol was known",
+            self.handshake_failures.clone(),
+        );
+        metrics.register(
+            "peer_inbound_connected",
+            "Peers with an open inbound connection by node kind",
+            self.connected.clone(),
+        );
+    }
+}
+
+/// How a file protocol request ended, as one bounded label value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusClass {
+    Success,
+    ClientError,
+    AccessDenied,
+    ServerError,
+    /// The server asks the client to try again later, for example over its work limit.
+    RetryLater,
+    /// The client cancelled it or the connection closed before an answer.
+    Cancelled,
+}
+
+impl StatusClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::ClientError => "client_error",
+            Self::AccessDenied => "access_denied",
+            Self::ServerError => "server_error",
+            Self::RetryLater => "retry_later",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// What happened to an inbound peer stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamOutcome {
+    Admitted,
+    /// A connection or stream queue budget was full.
+    RefusedBudget,
+    /// The user device is over its realm limit.
+    RefusedDevice,
+    /// The peer is no admitted member, its kind may not use the protocol, or it stayed
+    /// unknown until the wait ended.
+    RefusedUntrusted,
+    /// The node stopped or the peer left before the stream was served.
+    Dropped,
+}
+
+impl StreamOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Admitted => "admitted",
+            Self::RefusedBudget => "refused_budget",
+            Self::RefusedDevice => "refused_device",
+            Self::RefusedUntrusted => "refused_untrusted",
+            Self::Dropped => "dropped",
+        }
+    }
+}
+
+/// Why an inbound peer connection failed before its protocol was known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandshakeFailure {
+    /// Every handshake slot was taken.
+    Limit,
+    Error,
+    Timeout,
+    UnknownProtocol,
+}
+
+impl HandshakeFailure {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Limit => "limit",
+            Self::Error => "error",
+            Self::Timeout => "timeout",
+            Self::UnknownProtocol => "unknown_protocol",
+        }
+    }
+}
+
+/// The node kind of a connected peer as a metric label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerKind {
+    Infrastructure,
+    Device,
+}
+
+impl PeerKind {
+    /// A user device is a device; realm nodes and keys of unknown kind are infrastructure.
+    pub fn of(kind: Option<&RealmNodeKind>) -> Self {
+        match kind {
+            Some(kind) if !kind.is_sync_eligible() => Self::Device,
+            _ => Self::Infrastructure,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Infrastructure => "infrastructure",
+            Self::Device => "device",
+        }
+    }
+}
+
+/// One count held in a gauge and given back when the slot is dropped.
+#[derive(Debug)]
+#[must_use = "the count is given back as soon as the slot is dropped"]
+pub struct GaugeSlot {
+    gauge: Gauge,
+}
+
+impl GaugeSlot {
+    fn hold(gauge: &Gauge) -> Self {
+        gauge.inc();
+        Self {
+            gauge: gauge.clone(),
+        }
+    }
+}
+
+impl Drop for GaugeSlot {
+    fn drop(&mut self) {
+        self.gauge.dec();
+    }
+}
+
 /// Collapses nonstandard request methods to `other` so arbitrary extension
 /// tokens cannot mint unbounded label values.
 pub fn method_label(method: &str) -> &'static str {
@@ -241,6 +571,97 @@ struct WatchAuthorizationLabels {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct BuildInfoLabels {
     version: String,
+}
+
+/// Sessions by outcome and open connections, which both file protocol servers report.
+#[derive(Clone, Debug, Default)]
+struct ServerMetrics {
+    sessions: Family<OutcomeLabels, Counter>,
+    connections: Gauge,
+}
+
+impl ServerMetrics {
+    fn record_session(&self, outcome: &'static str) {
+        self.sessions
+            .get_or_create(&OutcomeLabels { outcome })
+            .inc();
+    }
+
+    fn open_connection(&self) -> GaugeSlot {
+        GaugeSlot::hold(&self.connections)
+    }
+
+    /// Registers `<protocol>_sessions` and `<protocol>_connections`.
+    fn register(&self, metrics: &NodeMetrics, protocol: &str) {
+        let upper = protocol.to_ascii_uppercase();
+        metrics.register(
+            &format!("{protocol}_sessions"),
+            &format!("{upper} session setups by outcome"),
+            self.sessions.clone(),
+        );
+        metrics.register(
+            &format!("{protocol}_connections"),
+            &format!("Open {upper} connections"),
+            self.connections.clone(),
+        );
+    }
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct CommandStatusLabels {
+    command: &'static str,
+    status: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct CommandLabels {
+    command: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct OutcomeLabels {
+    outcome: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct OperationStatusLabels {
+    operation: &'static str,
+    status: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct StreamLabels {
+    protocol: &'static str,
+    outcome: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct ReasonLabels {
+    reason: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct KindLabels {
+    kind: &'static str,
+}
+
+fn duration_family<S: Clone + std::hash::Hash + Eq>() -> Family<S, Histogram> {
+    Family::<S, Histogram>::new_with_constructor(|| Histogram::new(DURATION_BUCKETS_SECONDS))
+}
+
+/// The ALPN set is fixed, so each protocol has one short label.
+fn protocol_label(alpn: Alpn) -> &'static str {
+    match alpn {
+        Alpn::Dht => "dht",
+        Alpn::Bao => "bao",
+        Alpn::DocumentSync => "document_sync",
+        Alpn::Metadata => "metadata",
+        Alpn::NativeReference => "native_reference",
+        Alpn::Notification => "notification",
+        Alpn::Shard => "shard",
+        Alpn::JobControl => "job_control",
+        Alpn::Heartbeat => "heartbeat",
+    }
 }
 
 #[cfg(test)]
@@ -299,6 +720,27 @@ mod tests {
     }
 
     #[test]
+    fn start_time_rendered() {
+        let metrics = NodeMetrics::new();
+        assert!(
+            metrics
+                .render()
+                .contains("aruna_node_start_time_seconds 0\n")
+        );
+        metrics.set_start_time(1_765_800_000);
+        let body = metrics.render();
+        assert!(
+            body.contains(concat!(
+                "# HELP aruna_node_start_time_seconds Unix timestamp in seconds when the node ",
+                "started; it changes on every restart.\n",
+                "# TYPE aruna_node_start_time_seconds gauge\n",
+                "aruna_node_start_time_seconds 1765800000\n",
+            )),
+            "{body}"
+        );
+    }
+
+    #[test]
     fn late_registration_rendered() {
         let metrics = NodeMetrics::new();
         let gauge: Gauge = Gauge::default();
@@ -326,5 +768,40 @@ mod tests {
         assert!(body.contains(
             "aruna_notification_watch_delivery_suppressions_total{reason=\"token_restricted\"} 1"
         ));
+    }
+
+    #[test]
+    fn peer_metrics_labels() {
+        let metrics = NodeMetrics::new();
+        let peers = PeerMetrics::default();
+        peers.peer_connected(PeerKind::Infrastructure);
+        peers.register(&metrics);
+        peers.record_stream(Alpn::JobControl, StreamOutcome::Admitted);
+        peers.record_stream(Alpn::Bao, StreamOutcome::RefusedDevice);
+        peers.record_stream(Alpn::Bao, StreamOutcome::RefusedDevice);
+        peers.record_handshake(HandshakeFailure::UnknownProtocol);
+
+        let body = metrics.render();
+        for line in [
+            "aruna_peer_inbound_streams_total{protocol=\"job_control\",outcome=\"admitted\"} 1",
+            "aruna_peer_inbound_streams_total{protocol=\"bao\",outcome=\"refused_device\"} 2",
+            "aruna_peer_handshake_failures_total{reason=\"unknown_protocol\"} 1",
+            "aruna_peer_inbound_connected{kind=\"infrastructure\"} 1",
+            "aruna_peer_inbound_connected{kind=\"device\"} 0",
+        ] {
+            assert!(
+                body.lines().any(|row| row == line),
+                "missing {line} in {body}"
+            );
+        }
+        let realm = crate::structs::identity::realm::RealmId::from_bytes([7; 32]);
+        let owner = crate::user::id::UserId::nil(realm);
+        let device = RealmNodeKind::User { owner };
+        assert_eq!(PeerKind::of(Some(&device)), PeerKind::Device);
+        assert_eq!(
+            PeerKind::of(Some(&RealmNodeKind::Server)),
+            PeerKind::Infrastructure
+        );
+        assert_eq!(PeerKind::of(None), PeerKind::Infrastructure);
     }
 }

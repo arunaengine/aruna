@@ -22,12 +22,13 @@ use aruna_core::structs::execution::job::input::{
     CapturedInput, ComputeResources, ExecutionSpec, InputMode, InputSelection, InputSource,
     JobPayload, OutputDestination, OutputSelection,
 };
-use aruna_core::structs::execution::job::local::{JobRecord, RunCrateStatus};
+use aruna_core::structs::execution::job::local::{JobClaim, JobRecord, RunCrateStatus};
 use aruna_core::structs::placement::record::FIRST_GRANTABLE_HANDLE;
 use aruna_core::structured_id::{BucketId, PlacementHandle};
 use aruna_ops_data::s3::object::head::{HeadObjectInput, HeadObjectOperation};
 use aruna_ops_data::testing::fresh_job_id;
-use aruna_ops_work::jobs::store::job_calls::{self, ClaimOutcome};
+use aruna_ops_work::jobs::JOB_LEASE_MS;
+use aruna_ops_work::jobs::store::job_calls;
 use aruna_ops_work::jobs::store::{JobMutation, row_calls};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::jobs::runtime::JobsRuntime;
@@ -163,9 +164,8 @@ fn execution_spec(
     }
 }
 
-/// Insert a queued execution job and claim it, returning the claimed record. The
-/// job is inserted already-claimed so the seed node's background drain (which has
-/// no compute backend) never races us for it.
+/// Inserts an execution job already claimed and returns its record. One write, so the
+/// seed node's background drain (which has no compute backend) never races us for it.
 async fn claim_execution(fixture: &Fixture, spec: ExecutionSpec) -> (JobId, JobRecord) {
     let ctx = fixture.compute_ctx.as_ref();
     let node_id = ctx.net_handle.as_ref().unwrap().node_id();
@@ -181,12 +181,14 @@ async fn claim_execution(fixture: &Fixture, spec: ExecutionSpec) -> (JobId, JobR
         None,
     );
     record.captured_inputs = captured_inputs;
+    record.state = JobState::Claimed;
+    record.claim = Some(JobClaim {
+        holder_node_id: node_id,
+        claim_token: Ulid::generate(),
+        lease_expires_ms: record.created_at_ms.saturating_add(JOB_LEASE_MS),
+    });
     drive(row_calls::insert_job(&record), ctx).await.unwrap();
-    let claim = job_calls::claim_job(job_id, node_id, unix_timestamp_millis());
-    let ClaimOutcome::Claimed(claimed) = drive(claim, ctx).await.unwrap() else {
-        panic!("claim failed");
-    };
-    (job_id, claimed)
+    (job_id, record)
 }
 
 /// The inputs admission captures before a run is claimed. Outputs inherit

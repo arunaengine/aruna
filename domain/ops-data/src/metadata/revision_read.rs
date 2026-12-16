@@ -71,6 +71,7 @@ pub struct RawViewOperation {
     status: Option<MaterializationStatusRecord>,
     events: Option<RawEventsOperation>,
     step: ViewStep,
+    log_empty: bool,
 }
 
 type ViewTurn = Result<Next<RawViewOutput>, RawReadError>;
@@ -84,12 +85,18 @@ impl RawViewOperation {
             status: None,
             events: None,
             step: ViewStep::Document,
+            log_empty: false,
         }
     }
 
     /// Reads only the raw revision of a live document, outside any transaction.
     pub fn revision(document_id: Ulid) -> Self {
         Self::new(document_id, None, false)
+    }
+
+    /// Whether the replay found no event at all: this node holds no copy of the document.
+    pub fn log_empty(&self) -> bool {
+        self.log_empty
     }
 
     fn read(&mut self, step: ViewStep, key_space: &'static str, key: Key) -> ViewTurn {
@@ -152,6 +159,7 @@ impl RawViewOperation {
             // The event read is a plain read, so it has no calls after a commit.
             Next::Done(events) | Next::Then { output: events, .. } => {
                 self.events = None;
+                self.log_empty = events.is_empty();
                 let revision = resolve_raw_revision(&events)?;
                 self.done(revision)
             }
@@ -204,6 +212,11 @@ impl RawDisplayOperation {
         Self {
             view: RawViewOperation::new(document_id, None, true),
         }
+    }
+
+    /// Whether the replay found no event at all: this node holds no copy of the document.
+    pub fn log_empty(&self) -> bool {
+        self.view.log_empty()
     }
 
     fn view_turn(turn: Next<RawViewOutput>) -> Result<Next<Option<MetadataRawView>>, RawReadError> {
