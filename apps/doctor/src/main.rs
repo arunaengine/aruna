@@ -214,7 +214,8 @@ async fn run_command() -> Result<(), CliError> {
         Commands::Migrate {
             database_path,
             sync_path,
-        } => migrate(database_path, sync_path).await?,
+            abandon_attempts,
+        } => migrate(database_path, sync_path, abandon_attempts).await?,
     };
 
     Ok(())

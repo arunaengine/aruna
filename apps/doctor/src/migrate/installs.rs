@@ -566,6 +566,7 @@ mod tests {
             .block_on(super::super::migrate(
                 cli_path.to_str().unwrap().to_string(),
                 None,
+                false,
             ))
             .unwrap();
 

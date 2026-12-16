@@ -314,6 +314,11 @@ impl Removal {
         self.rows.get(name).is_some_and(|keys| keys.contains(key))
     }
 
+    /// Whether this removal deletes job `job_id`, as a job of a removed family.
+    pub(super) fn deletes(&self, job_id: JobId) -> bool {
+        self.jobs.contains(&job_id)
+    }
+
     /// Deleted rows by keyspace.
     pub(super) fn counts(&self) -> BTreeMap<String, usize> {
         self.rows

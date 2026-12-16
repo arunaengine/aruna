@@ -430,7 +430,7 @@ async fn unknown_rows_fail() {
         vec![(b"broken".as_slice(), vec![0xff; 3])],
     );
     let database = path.to_str().expect("path").to_string();
-    let result = migrate(database, None).await;
+    let result = migrate(database, None, false).await;
     assert!(matches!(result, Err(CliError::UnknownRows(1))));
     assert_eq!(
         read(&path, ADMIN_AUDIT_KEYSPACE)[b"broken".as_slice()],

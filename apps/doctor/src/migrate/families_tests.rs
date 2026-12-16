@@ -18,9 +18,11 @@ use aruna_core::structs::execution::job::family::{
     JobRecordEnvelope, JobRecordKey, JobRecordKind, JobRetryPolicy, LaunchIntent, SubmissionClaim,
     SubmissionId,
 };
-use aruna_core::structs::execution::job::identity::JobId;
+use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::{ExecutionSpec, JobPayload};
-use aruna_core::structs::execution::job::local::{JobRecord, RunCrateStatus};
+use aruna_core::structs::execution::job::local::{
+    AttemptIntent, JobRecord, RunCrateStatus, cleanup_job_id,
+};
 use aruna_core::structs::execution::job::pages::PageManifest;
 use aruna_core::structs::execution::job::rows::job_insert_entries;
 use aruna_core::structs::identity::realm::RealmId;
@@ -949,4 +951,133 @@ fn deletes_stale_dedup() {
     assert_eq!(dedup.into_keys().collect::<Vec<_>>(), [kept_key]);
     let again = migrate_output(path.to_str().unwrap()).unwrap();
     assert!(again.old_runs_deleted.is_empty());
+}
+
+/// An attempt of `kind` through backend `lab` at epoch 1.
+fn intent(kind: &str) -> AttemptIntent {
+    AttemptIntent {
+        attempt_no: 1,
+        external_name: format!("{kind}-attempt"),
+        executor_kind: kind.to_string(),
+        pinned_image: "alpine@sha256:digest".to_string(),
+        attempt_epoch: 1,
+        backend: "lab".to_string(),
+        config_generation: 0,
+        home_digest: [0u8; 32],
+    }
+}
+
+/// Stores `record` with its index rows as layout 1 stored it, without the session.
+fn store_sessionless(path: &Path, record: &JobRecord) {
+    for (keyspace, key, value) in job_insert_entries(record).unwrap() {
+        let value = match keyspace == JOB_KEYSPACE {
+            true => value[..value.len() - 1].to_vec(),
+            false => value.to_vec(),
+        };
+        write(path, keyspace, vec![(key.as_ref(), value)]);
+    }
+}
+
+/// The old family of layout 1 with a claim of its logical job and a receipt of its physical
+/// job, which is in `state` with a Slurm attempt, and a cleanup of the logical job's Docker
+/// attempt, if `owed`, still to run. Returns the logical and the physical job.
+fn attempt_family(path: &Path, state: JobState, owed: bool) -> (JobId, JobId) {
+    let (logical, physical) = (JobId::from_bytes([5u8; 16]), JobId::from_bytes([22u8; 16]));
+    layout_one(path);
+    let rows = [
+        (
+            key(OLD, JobRecordKind::Spec, 5),
+            layout_one_spec(logical, None),
+        ),
+        (key(OLD, JobRecordKind::Claim, 5), claim(OLD, logical)),
+        (
+            key(OLD, JobRecordKind::Receipt, 23),
+            receipt(physical, Ulid::from_bytes([23u8; 16]), [10u8; 32]),
+        ),
+    ];
+    let rows = rows
+        .iter()
+        .map(|(key, value)| (key.as_slice(), value.clone()));
+    write(path, FAMILY_RECORD_KEYSPACE, rows.collect());
+    let node = secret().public();
+    let payload = JobPayload::Execution(execution());
+    let mut record = JobRecord::new(physical, payload, user(), node, 1_000, 1_000, None);
+    (record.state, record.attempt_intent) = (state, Some(intent("slurm")));
+    store_sessionless(path, &record);
+    let cleanup = JobPayload::TerminalCleanup {
+        for_job: logical,
+        attempt: owed.then(|| intent("docker")),
+        access_key: "workspace-key".to_string(),
+    };
+    let cleanup_id = cleanup_job_id(logical);
+    let record = JobRecord::new(cleanup_id, cleanup, user(), node, 1_000, 1_000, None);
+    store_sessionless(path, &record);
+    (logical, physical)
+}
+
+#[test]
+fn refuses_left_attempts() {
+    // A running attempt on an outside executor and a cleanup still owed of a removed family stop
+    // the run before it changes anything; the refusal lists both and names the switch.
+    use crate::migrate::migrate_checked;
+    use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let (logical, physical) = attempt_family(&path, JobState::Running, true);
+    let before = snapshot(&path);
+    let records = read(&path, FAMILY_RECORD_KEYSPACE);
+    let state = read(&path, NODE_STATE_KEYSPACE);
+
+    let error = migrate_checked(path.to_str().unwrap()).unwrap_err();
+
+    let ExplorerError::Refused(text) = error else {
+        panic!("the migration refuses: {error}");
+    };
+    let running = format!(
+        "job {physical} (running): slurm executor of backend lab, handle slurm-attempt, attempt \
+         epoch 1, workspace attempts/slurm-attempt/workspace below the backend's state root"
+    );
+    let owed = format!(
+        "job {logical} (cleanup owed): docker executor of backend lab, handle docker-attempt, \
+         attempt epoch 1\n"
+    );
+    assert!(text.starts_with("2 job attempts on outside executors"), "{text}");
+    assert!(text.contains(&running) && text.contains(&owed), "{text}");
+    assert!(text.contains("--abandon-attempts"), "{text}");
+    assert_eq!(snapshot(&path), before);
+    assert_eq!(read(&path, FAMILY_RECORD_KEYSPACE), records);
+    assert_eq!(read(&path, NODE_STATE_KEYSPACE), state);
+}
+
+#[test]
+fn abandons_left_attempts() {
+    // With the switch the run goes on as before and lists the attempts it left behind.
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    attempt_family(&path, JobState::Running, true);
+
+    let output = migrate_output(path.to_str().unwrap()).unwrap();
+
+    assert_eq!(output.abandoned_attempts.len(), 2);
+    assert_eq!(output.old_families_deleted, 1);
+    assert_eq!(deleted(&output, JOB_KEYSPACE), 2);
+    assert!(read(&path, JOB_KEYSPACE).is_empty());
+}
+
+#[test]
+fn passes_finished_attempts() {
+    // A finished attempt and a cleanup that owes no outside executor anything leave nothing
+    // behind, so the run goes on without the switch.
+    use crate::migrate::migrate_checked;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    attempt_family(&path, JobState::Succeeded, false);
+
+    let output = migrate_checked(path.to_str().unwrap()).unwrap();
+
+    assert!(output.abandoned_attempts.is_empty());
+    assert_eq!(output.old_families_deleted, 1);
+    assert!(read(&path, JOB_KEYSPACE).is_empty());
 }
