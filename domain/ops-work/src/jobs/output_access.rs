@@ -462,7 +462,7 @@ mod tests {
                 name: "operation-writes".to_string(),
                 kind: PolicyKind::Deny,
                 when: None,
-                expression: format!("request.operation == '{refused}'"),
+                expression: format!("operation == '{refused}'"),
                 enabled: true,
             };
             let scope = (REALM, group(), node(1));
