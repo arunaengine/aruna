@@ -21,7 +21,7 @@ use ulid::Ulid;
 use super::run_wire::WorkflowTaskBody;
 use super::tests::{Node, Scripted, node, upload};
 use crate::auth::ValidatedBearer;
-use crate::tests::routes::write_doc;
+use crate::tests::routes::{seed_group_docs, write_doc};
 
 /// One request with extra headers; the body comes back as text, so a stream can be read whole.
 async fn send(
@@ -463,6 +463,15 @@ async fn restricted_hides_tables() {
     let other = Ulid::from_bytes([31; 16]);
     seed_table(&node, "lake", other).await;
     let (realm_id, node_id) = (node.state.get_realm_id(), node.state.get_node_id());
+    // The other group exists with its own owner, so a bucket check that ran before the group
+    // check would find no denial for the caller there and tell the table bucket apart.
+    let stranger = Actor {
+        node_id,
+        user_id: node.stranger.user_id,
+        realm_id,
+    };
+    let (context, owner) = (node.state.get_ctx(), stranger.user_id);
+    seed_group_docs(&context, realm_id, &stranger, other, "other", owner).await;
     let root = group_permission_path(realm_id, node.group_id, node_id);
     let mut restricted = node.owner.clone();
     restricted.path_restrictions = Some(vec![PathRestriction {
