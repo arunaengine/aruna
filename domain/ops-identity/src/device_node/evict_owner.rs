@@ -63,6 +63,8 @@ pub struct EvictOwnerOperation {
     actor: Actor,
     owner: UserId,
     stage: EvictStage,
+    /// The owner's devices as the first config read listed them. They are the answer, also a
+    /// device that was skipped because another eviction removed it or a merge moved it since.
     devices: Vec<NodeId>,
     /// Enrollments this node holds whose secrets the devices redeemed, by redeeming device.
     secrets: Vec<(String, Ulid)>,
