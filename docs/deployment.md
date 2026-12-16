@@ -699,10 +699,10 @@ on another host and run `migrate` of the new release on that copy, so a failure 
    another database, such as `/data/craqle/store`), a link to a missing folder, and a missing store
    of a node whose document sync ran: it finished its first start, or it fetched or applied realm
    documents through the sync while it joined. It adds no keyspace and no row to a refused folder.
-   The output names the sync store it migrated in `sync_path`; `null` means there is none at
-   `/data/document-sync`, which is the case only for a node that stopped before it opened its
-   document sync during its first start. As its last step, `migrate` writes the storage layout
-   number of the new release into the database. The output shows the number before and after the
+   The output names the sync store it migrated in `sync_path`; `null` means that no sync store
+   was inspected, because none was named and none exists at `/data/document-sync`. A node whose
+   sync store lives elsewhere therefore always needs `--sync-path`. As its last step, `migrate`
+   writes the storage layout number of the new release into the database. The output shows the number before and after the
    run (`layout_before`, `layout_after`). A run that fails or lists `unknown_rows` or
    `secrets_skipped` writes no number; see "A migrate that does not finish" below.
 
