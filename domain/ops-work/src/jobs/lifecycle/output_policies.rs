@@ -151,15 +151,19 @@ mod tests {
         Ok(Next::Call(IoCall::child(check)))
     }
 
-    // Each distinct bucket is checked once for the writer; an output on another node is refused
-    // before any check.
+    // Each distinct bucket, the workspace among them, is checked once for the writer; an output on
+    // another node is refused before any check.
     #[test]
     fn checks_each_bucket() {
-        let spec = spec(&["b", "a", "b"], node(1));
+        let mut spec = spec(&["b", "a", "b"], node(1));
+        let workspace = Some("c".to_string());
+        job_request::store_workspace(&mut spec, WorkspaceMode::Existing, workspace).unwrap();
         let mut operation = OutputPoliciesOperation::new(&spec, node(1), writer());
         assert_eq!(operation.first(), checks(&spec, "a"));
         let second = operation.next(answer(bucket(spec.group_id)));
         assert_eq!(second, checks(&spec, "b"));
+        let third = operation.next(answer(bucket(spec.group_id)));
+        assert_eq!(third, checks(&spec, "c"));
         assert_eq!(
             operation.next(answer(bucket(spec.group_id))),
             Ok(Next::Done(Vec::new()))

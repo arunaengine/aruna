@@ -11,7 +11,7 @@ use crate::error::ServerError;
 use crate::jobs::{
     JobRequestError, MAX_OUTPUT_PREFIXES, bind_output_routes, family_response, forwarded_job_auth,
     job_status_response, job_urls, mount_permission_path, native_input, native_outputs,
-    output_buckets, validate_output_prefixes, workspace_request,
+    validate_output_prefixes, workspace_request,
 };
 use crate::server::state::ServerState;
 use crate::tests::execution::{auth_for, build_state, management_state, node_id, realm};
@@ -1433,14 +1433,6 @@ fn maps_bucket_output() {
             bucket: "results".to_string(),
             key: "reports/report.txt".to_string(),
         }
-    );
-    assert_eq!(
-        output_buckets(None, &explicit),
-        ["results".to_string(), "archive".to_string()]
-    );
-    assert_eq!(
-        output_buckets(Some("results"), &explicit),
-        ["results".to_string(), "archive".to_string()]
     );
 }
 

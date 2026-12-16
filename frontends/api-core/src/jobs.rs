@@ -591,31 +591,6 @@ pub fn workspace_request(
     }
 }
 
-/// A bucket a table job writes into: it must exist, belong to the execution group,
-/// and grant the caller WRITE.
-pub async fn validate_owned_bucket(
-    state: &ServerState,
-    auth: &AuthContext,
-    group_id: Ulid,
-    bucket: &str,
-    extras: PolicyRequestExtras,
-) -> Result<(), JobRequestError> {
-    ensure_group_bucket(state, group_id, bucket).await?;
-    // A restricted caller may hold WRITE on a folder only; `restricted_scope` checks each object.
-    if auth.path_restrictions.is_some() {
-        return Ok(());
-    }
-    crate::auth::ensure_permission_with(
-        state,
-        auth,
-        bucket_permission_path(state.get_realm_id(), group_id, state.get_node_id(), bucket),
-        Permission::WRITE,
-        extras,
-    )
-    .await
-    .map_err(JobRequestError::from_server)
-}
-
 /// The bucket exists and belongs to `group_id`; anything else is a bad request.
 async fn ensure_group_bucket(
     state: &ServerState,
@@ -830,20 +805,6 @@ pub fn native_outputs(
         }
     }
     Ok((explicit, workspace))
-}
-
-/// Every bucket the run writes into, the workspace bucket first.
-pub fn output_buckets(workspace: Option<&str>, outputs: &[OutputSelection]) -> Vec<String> {
-    let mut buckets: Vec<String> = workspace.map(str::to_string).into_iter().collect();
-    for output in outputs {
-        let OutputDestination::S3 { bucket, .. } = &output.destination else {
-            continue;
-        };
-        if !buckets.contains(bucket) {
-            buckets.push(bucket.clone());
-        }
-    }
-    buckets
 }
 
 pub fn validate_output_prefixes(prefixes: Vec<String>) -> Result<Vec<String>, JobRequestError> {
