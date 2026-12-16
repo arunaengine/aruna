@@ -782,7 +782,8 @@ Users lose at this upgrade:
 - The status and history of every job submitted before it, finished or not. Its submitter reads
   the job as pruned until the tombstone expires, anyone else reads that it was not found.
 - Every job that had not finished. It stops and does not resume, so submit it again.
-- Plugin tasks that were still being sent.
+- Plugin tasks that were running or still being sent. `migrate` settles each one as unknown and
+  counts it in `tasks_settled`, so its install can start new tasks.
 
 What stays:
 

@@ -98,6 +98,7 @@ mod pages;
 mod plugin_events;
 mod prune_index;
 mod quarantine;
+mod recipes;
 mod removals;
 mod session_refs;
 mod sessions;
@@ -271,6 +272,9 @@ pub struct MigrateOutput {
     /// Plugin task rows whose request holds input grants from before the session, which gain none.
     pub task_rows_scanned: usize,
     pub task_rows_rewritten: usize,
+    /// Plugin recipe tasks dispatched or sent before an upgrade from before layout 2, whose job
+    /// families that upgrade deletes; each settles as unknown, so its install can start others.
+    pub tasks_settled: usize,
     /// Onboarding secrets read, and the expiry index rows written for those that had none.
     pub onboarding_secrets_scanned: usize,
     pub expiry_rows_written: usize,
@@ -739,6 +743,7 @@ fn run_steps(
     }
     let now_ms = aruna_clock::unix_timestamp_millis();
     let tombstones = removal.tombstones(now_ms)?;
+    let tasks = recipes::outstanding_tasks(&db, &work_rows, layout_before, now_ms)?;
 
     let mut txn = db.write_tx()?;
     for (keyspace, rows) in [
@@ -771,6 +776,7 @@ fn run_steps(
         (&staging_rows, &staged.rewrites.rows),
         (&owner_rows, &stale.owner_writes),
         (&cleanup_rows, &old_uploads.blob_deletes),
+        (&work_rows, &tasks),
     ]
     .into_iter()
     .chain(
@@ -1024,6 +1030,7 @@ fn run_steps(
         import_intents_rewritten: import_intents.rewritten,
         task_rows_scanned: task_rows.scanned,
         task_rows_rewritten: task_rows.rewritten,
+        tasks_settled: tasks.len(),
         onboarding_secrets_scanned: expiries.scanned,
         expiry_rows_written: expiries.rows.len(),
         unknown_rows,
