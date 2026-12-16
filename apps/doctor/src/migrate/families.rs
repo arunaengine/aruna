@@ -12,9 +12,9 @@ use super::{Rewrites, decode_error, rewritten};
 use crate::explorer::ExplorerError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    FAMILY_ALIAS_KEYSPACE, FAMILY_CONFLICT_KEYSPACE, FAMILY_PENDING_KEYSPACE,
-    FAMILY_RECORD_KEYSPACE, JOB_ENTRY_KEYSPACE, JOB_KEYSPACE, JOB_RESERVATION_KEYSPACE,
-    RUN_CRATE_KEYSPACE,
+    DEDUP_INDEX_KEYSPACE, FAMILY_ALIAS_KEYSPACE, FAMILY_CONFLICT_KEYSPACE,
+    FAMILY_PENDING_KEYSPACE, FAMILY_RECORD_KEYSPACE, JOB_ENTRY_KEYSPACE, JOB_KEYSPACE,
+    JOB_RESERVATION_KEYSPACE, RUN_CRATE_KEYSPACE,
 };
 use aruna_core::structs::execution::job::family::{
     EffectiveResources, JobAdmissionRecord, JobFamilyId, JobFamilyRecord, JobRecordEnvelope,
@@ -23,12 +23,12 @@ use aruna_core::structs::execution::job::family::{
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::{ExecutionSpec, JobPayload};
 use aruna_core::structs::execution::job::local::{
-    JobRecord, RunCrateStatus, cleanup_job_id, job_entry_prefix,
+    JobRecord, RunCrateStatus, cleanup_job_id, job_entry_prefix, parse_dedup_value,
 };
 use aruna_core::structs::execution::job::record_rows::{
     ConflictRecord, PendingNeed, PendingRecord,
 };
-use aruna_core::structs::execution::job::rows::prune_delete_entries;
+use aruna_core::structs::execution::job::rows::{dedup_index_key, prune_delete_entries};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -265,6 +265,7 @@ impl Removal {
                     self.add_stored(db, name, &key)?;
                 }
             }
+            self.add_dedup(db, &record)?;
             let entries = db.keyspace(JOB_ENTRY_KEYSPACE, KeyspaceCreateOptions::default)?;
             for entry in db
                 .read_tx()
@@ -342,6 +343,27 @@ impl Removal {
         let keyspace = db.keyspace(name, KeyspaceCreateOptions::default)?;
         if db.read_tx().get(&keyspace, key)?.is_some() {
             self.add(name, key);
+        }
+        Ok(())
+    }
+
+    /// Adds the dedup row of `record` while it still names that job. A finished job gave it up
+    /// already, an unfinished cleanup or run crate job still holds it.
+    fn add_dedup(
+        &mut self,
+        db: &OptimisticTxDatabase,
+        record: &JobRecord,
+    ) -> Result<(), ExplorerError> {
+        let Some(dedup_key) = &record.dedup_key else {
+            return Ok(());
+        };
+        let key = dedup_index_key(record.created_by, dedup_key);
+        let keyspace = db.keyspace(DEDUP_INDEX_KEYSPACE, KeyspaceCreateOptions::default)?;
+        let Some(value) = db.read_tx().get(&keyspace, key.as_ref())? else {
+            return Ok(());
+        };
+        if parse_dedup_value(&value).is_ok_and(|(job_id, _)| job_id == record.job_id) {
+            self.add(DEDUP_INDEX_KEYSPACE, &key);
         }
         Ok(())
     }

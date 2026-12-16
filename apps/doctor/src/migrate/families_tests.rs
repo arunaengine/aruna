@@ -898,3 +898,55 @@ fn refuses_broken_siblings() {
         );
     }
 }
+
+#[test]
+fn deletes_stale_dedup() {
+    // An unfinished run crate job of a removed run still holds its dedup row, which goes with the
+    // job. The dedup row of a job that stays is kept.
+    use aruna_core::keyspaces::DEDUP_INDEX_KEYSPACE;
+    use aruna_core::structs::execution::job::rows::dedup_index_key;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    layout_one(&path);
+    let (logical, physical) = (JobId::from_bytes([5u8; 16]), JobId::from_bytes([22u8; 16]));
+    let rows = [
+        (
+            key(OLD, JobRecordKind::Spec, 5),
+            layout_one_spec(logical, None),
+        ),
+        (
+            key(OLD, JobRecordKind::Receipt, 23),
+            receipt(physical, Ulid::from_bytes([23u8; 16]), [10u8; 32]),
+        ),
+    ];
+    let rows = rows
+        .iter()
+        .map(|(key, value)| (key.as_slice(), value.clone()));
+    write(&path, FAMILY_RECORD_KEYSPACE, rows.collect());
+    let child = |job: u8, for_job: JobId, dedup: &[u8]| {
+        let payload = JobPayload::WriteRunCrate { for_job };
+        let job_id = JobId::from_bytes([job; 16]);
+        let node = secret().public();
+        let dedup = Some(dedup.to_vec());
+        JobRecord::new(job_id, payload, user(), node, 1_000, 1_000, dedup)
+    };
+    let removed = child(40, physical, b"internal/run-crate/removed");
+    let other = JobId::from_bytes([42u8; 16]);
+    let kept = child(41, other, b"internal/run-crate/kept");
+    for record in [&removed, &kept] {
+        for (keyspace, key, value) in job_insert_entries(record).unwrap() {
+            write(&path, keyspace, vec![(key.as_ref(), value.to_vec())]);
+        }
+    }
+
+    let output = migrate_output(path.to_str().unwrap()).unwrap();
+
+    assert_eq!(deleted(&output, JOB_KEYSPACE), 1);
+    assert_eq!(deleted(&output, DEDUP_INDEX_KEYSPACE), 1);
+    let kept_key = dedup_index_key(user(), b"internal/run-crate/kept").to_vec();
+    let dedup = read(&path, DEDUP_INDEX_KEYSPACE);
+    assert_eq!(dedup.into_keys().collect::<Vec<_>>(), [kept_key]);
+    let again = migrate_output(path.to_str().unwrap()).unwrap();
+    assert!(again.old_runs_deleted.is_empty());
+}
