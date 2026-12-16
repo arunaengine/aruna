@@ -828,6 +828,60 @@ fn stalled_reading_withdrawn() {
     assert!(metrics.render().contains(database));
 }
 
+// A read that returns while a refresh decides publishes after that decision, so the refresh never
+// withdraws the new value and never leaves one gauge of the volume without the other.
+#[test]
+fn finished_read_kept() {
+    let volumes = Arc::new(VolumeMetrics::default());
+    let paths = [
+        ("database", PathBuf::from("data/database")),
+        ("content", PathBuf::from("data/blobstore")),
+    ];
+    volumes.paths.set(paths).expect("paths set once");
+    let metrics = NodeMetrics::new();
+    volumes.register(&metrics);
+    let (entered, entry) = std::sync::mpsc::channel::<()>();
+    let (release, stalled) = std::sync::mpsc::channel::<()>();
+    let (returned, back) = std::sync::mpsc::channel::<()>();
+    let probe: SpaceProbe = {
+        let entered = std::sync::Mutex::new(entered);
+        let stalled = std::sync::Mutex::new(stalled);
+        let returned = std::sync::Mutex::new(returned);
+        Arc::new(move |path: &Path| {
+            if path.ends_with("database") {
+                entered.lock().unwrap().send(()).ok()?;
+                stalled.lock().unwrap().recv().ok()?;
+                returned.lock().unwrap().send(()).ok()?;
+            }
+            fixed_space(path)
+        })
+    };
+    let started = volumes.start_reads(probe);
+    let [reader, content] = <[_; 2]>::try_from(started).expect("both reads start");
+    content.join().unwrap();
+    entry.recv().unwrap();
+
+    // The refresh holds the flag of the database volume while the read returns its value.
+    let mut reading = volumes.lock_reading(0);
+    release.send(()).unwrap();
+    back.recv().unwrap();
+    assert!(
+        !volumes.claim_read("database", &mut reading),
+        "the read still runs"
+    );
+    drop(reading);
+    reader.join().unwrap();
+
+    let body = metrics.render();
+    for expected in [
+        "\naruna_volume_available_bytes{volume=\"database\"} 500\n",
+        "\naruna_volume_size_bytes{volume=\"database\"} 1000\n",
+    ] {
+        assert!(body.contains(expected), "missing {expected}: {body}");
+    }
+    assert!(!*volumes.lock_reading(0), "the read cleared its flag");
+}
+
 #[test]
 fn reads_real_space() {
     let directory = std::env::current_dir().unwrap();

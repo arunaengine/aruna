@@ -7,7 +7,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use aruna_clock::unix_timestamp_millis;
@@ -556,7 +556,8 @@ struct VolumeMetrics {
     available: Family<VolumeLabels, Gauge>,
     size: Family<VolumeLabels, Gauge>,
     /// Set while the read of that volume runs, so a hung file system holds at most one thread.
-    reading: [AtomicBool; 2],
+    /// Its lock also orders the publication and the withdrawal of that volume's gauges.
+    reading: [Mutex<bool>; 2],
 }
 
 impl VolumeMetrics {
@@ -574,30 +575,49 @@ impl VolumeMetrics {
         };
         let mut started = Vec::new();
         for (index, &(volume, ref path)) in paths.iter().enumerate() {
-            if self.reading[index].swap(true, Ordering::AcqRel) {
-                self.set_space(volume, None);
+            if !self.claim_read(volume, &mut self.lock_reading(index)) {
                 continue;
             }
             let (volumes, read, path) = (self.clone(), read.clone(), path.clone());
             let thread = std::thread::Builder::new()
                 .name(format!("volume-{volume}"))
                 .spawn(move || {
-                    let guard = ReadGuard {
+                    let mut guard = ReadGuard {
                         volumes,
                         index,
                         volume,
+                        space: None,
                     };
-                    guard.volumes.set_space(volume, read(path.as_path()));
+                    guard.space = read(path.as_path());
                 });
             match thread {
                 Ok(thread) => started.push(thread),
                 Err(error) => {
                     tracing::warn!(volume, %error, "Could not start a volume space read");
-                    self.reading[index].store(false, Ordering::Release);
+                    *self.lock_reading(index) = false;
                 }
             }
         }
         started
+    }
+
+    /// Claims the read of `volume` while its flag `reading` is locked. A volume whose last read
+    /// still runs is withdrawn instead: its value is old.
+    fn claim_read(&self, volume: &'static str, reading: &mut bool) -> bool {
+        if *reading {
+            self.set_space(volume, None);
+            return false;
+        }
+        *reading = true;
+        true
+    }
+
+    /// The reading flag of volume `index`, locked. Each holder sets it whole, so a holder that
+    /// panicked left it valid.
+    fn lock_reading(&self, index: usize) -> MutexGuard<'_, bool> {
+        self.reading[index]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Sets the gauges of a volume, or leaves it out when its space cannot be read.
@@ -638,15 +658,16 @@ struct ReadGuard {
     volumes: Arc<VolumeMetrics>,
     index: usize,
     volume: &'static str,
+    /// The space the probe returned; `None` while it runs, so a panic leaves the volume out.
+    space: Option<Space>,
 }
 
 impl Drop for ReadGuard {
     fn drop(&mut self) {
-        // A probe that panicked returned no value, so the volume is left out as unreadable.
-        if std::thread::panicking() {
-            self.volumes.set_space(self.volume, None);
-        }
-        self.volumes.reading[self.index].store(false, Ordering::Release);
+        // Under the flag's lock a refresh cannot withdraw the gauges between these two steps.
+        let mut reading = self.volumes.lock_reading(self.index);
+        self.volumes.set_space(self.volume, self.space);
+        *reading = false;
     }
 }
 
