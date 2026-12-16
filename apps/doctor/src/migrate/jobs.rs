@@ -1,5 +1,5 @@
-//! Re-encodes job records and RO-Crate checkpoints from before repository transfers, job pauses
-//! or input content, and job records whose session references predate the linked login.
+//! Re-encodes job records and RO-Crate checkpoints from before repository transfers, job pauses,
+//! input content or the submitter's session, and job records whose sessions predate linked logins.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -38,7 +38,7 @@ use ulid::Ulid;
 
 /// Job records in an older layout. A record rewritten for its session references or its staging
 /// spec gets the plan digest of its rewritten payload, so a retry with the same idempotency key
-/// still matches. A staging spec takes the identity of the local bucket of its name.
+/// still matches. A staging spec stored before layout 1 takes the identity of its local bucket.
 pub(super) fn job_rows(
     db: &OptimisticTxDatabase,
     keyspace: &OptimisticTxKeyspace,
@@ -53,12 +53,19 @@ pub(super) fn job_rows(
         if round_trips::<JobRecord>(&value) {
             continue;
         }
-        let mut record =
-            upgraded(&value).ok_or_else(|| decode_error(name, &key, "unknown shape"))?;
-        if let JobPayload::Staging(spec) = &mut record.payload {
-            staging::bucket_identity(spec, buckets);
-            record.plan_digest = record.plan_digest.map(|_| record.payload.plan_digest());
-        }
+        // Layout 1 is the shape of every job a layout 1 database holds, so it is read first.
+        let record = match session_refs::decode::<JobRecord>(&value, session_refs::LAYOUT_ONE) {
+            Ok(record) => record,
+            Err(_) => {
+                let mut record =
+                    upgraded(&value).ok_or_else(|| decode_error(name, &key, "unknown shape"))?;
+                if let JobPayload::Staging(spec) = &mut record.payload {
+                    staging::bucket_identity(spec, buckets);
+                    record.plan_digest = record.plan_digest.map(|_| record.payload.plan_digest());
+                }
+                record
+            }
+        };
         let bytes = record
             .to_bytes()
             .map_err(|error| decode_error(name, &key, error))?;
@@ -90,10 +97,10 @@ fn upgraded(value: &[u8]) -> Option<JobRecord> {
     {
         return Some(input_record(old));
     }
-    if let Ok(legacy) = session_refs::decode::<LegacyJob>(value, &[]) {
+    if let Ok(legacy) = session_refs::decode::<LegacyJob>(value, session_refs::LAYOUT_ONE) {
         return Some(legacy.into());
     }
-    if let Ok(staging) = session_refs::decode::<StagingJob>(value, &[]) {
+    if let Ok(staging) = session_refs::decode::<StagingJob>(value, session_refs::LAYOUT_ONE) {
         return Some(staging.into());
     }
     for layout in [
@@ -617,6 +624,7 @@ where
             retention_ms: legacy.retention_ms,
             locally_exhausted: legacy.locally_exhausted,
             local_admission: None,
+            session: None,
         }
     }
 }

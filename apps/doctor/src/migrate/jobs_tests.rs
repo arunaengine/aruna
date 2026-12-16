@@ -200,10 +200,11 @@ fn rewrites_legacy_exports() {
 }
 
 /// `bytes` with the one occurrence of `from` replaced by `to`.
-/// `record` as releases before the local admission stored it: without that last field.
+/// `record` as releases before the local admission stored it: without that field and the
+/// session, its last fields.
 fn unadmitted(record: &JobRecord) -> Vec<u8> {
     let bytes = record.to_bytes().unwrap();
-    bytes[..bytes.len() - 1].to_vec()
+    bytes[..bytes.len() - 2].to_vec()
 }
 
 fn splice(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
@@ -436,6 +437,76 @@ fn rewrites_later_kinds() {
         let key = job_record_key(record.job_id);
         assert_eq!(JobRecord::from_bytes(&jobs[key.as_ref()]).unwrap(), *record);
     }
+    let again = migrate_output(path.to_str().unwrap()).unwrap();
+    assert_eq!(again.jobs_rewritten, 0);
+    assert_eq!(read(&path, JOB_KEYSPACE), jobs);
+}
+
+// A job of layout 1 and the read grant of its input gain an empty session; the rest keeps its
+// bytes, the plan digest included, and a second run changes nothing.
+#[test]
+fn sessionless_jobs_rewritten() {
+    use crate::migrate::tests::strip;
+    use aruna_core::structs::execution::job::family::SubmissionId;
+    use aruna_core::structs::storage::read_grant::{GrantScope, READ_OPERATION, ReadGrant};
+    use aruna_core::structs::storage::replication::VersionedObjectArn;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let holder = iroh::SecretKey::from_bytes(&[9u8; 32]);
+    let node = iroh::SecretKey::from_bytes(&[8u8; 32]).public();
+    let group = Ulid::from_bytes([7u8; 16]);
+    let version = Ulid::from_bytes([6u8; 16]);
+    let grant = ReadGrant {
+        realm_id: REALM,
+        issuer: holder.public(),
+        submission_id: SubmissionId([5u8; 32]),
+        user_id: UserId::nil(REALM),
+        restrictions: None,
+        scope: GrantScope::Version(VersionedObjectArn {
+            realm_id: REALM,
+            node_id: holder.public(),
+            bucket: "data".to_string(),
+            key: "table.csv".to_string(),
+            version,
+        }),
+        operations: vec![READ_OPERATION.to_string()],
+        expires_at: 99,
+        session: None,
+    };
+    let input = CapturedInput {
+        destination_key: "inputs/table.csv".to_string(),
+        source_node_id: holder.public(),
+        version_id: version,
+        content: InputContent::Blake3([5u8; 32]),
+        bytes: 42,
+        policies: Vec::new(),
+        source_group_id: group,
+        public: false,
+        link: None,
+        source_pin: None,
+        served_by: None,
+        database: None,
+        releases: Vec::new(),
+        releases_complete: false,
+        grant: Some(grant.clone().sign(&holder).unwrap()),
+    };
+    let job_id = JobId::from_bytes([3u8; 16]);
+    let payload = JobPayload::Execution(execution(group));
+    let mut record = JobRecord::new(job_id, payload, UserId::nil(REALM), node, 5, 5, None);
+    record.captured_inputs = vec![input];
+    // Layout 1 stored no session in the record or in its grants, each one's last field.
+    let bytes = record.to_bytes().unwrap();
+    let grant_bytes = postcard::to_allocvec(&grant).unwrap();
+    let stored = strip(&bytes[..bytes.len() - 1], &grant_bytes, 1);
+    write(&path, JOB_KEYSPACE, vec![(&job_record_key(job_id), stored)]);
+
+    let output = migrate_output(path.to_str().unwrap()).unwrap();
+
+    assert_eq!((output.jobs_scanned, output.jobs_rewritten), (1, 1));
+    let jobs = read(&path, JOB_KEYSPACE);
+    let migrated = JobRecord::from_bytes(&jobs[job_record_key(job_id).as_ref()]).unwrap();
+    assert_eq!(migrated, record);
     let again = migrate_output(path.to_str().unwrap()).unwrap();
     assert_eq!(again.jobs_rewritten, 0);
     assert_eq!(read(&path, JOB_KEYSPACE), jobs);

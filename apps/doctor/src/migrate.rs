@@ -11,6 +11,7 @@ use aruna_core::document::{DocumentOutboxRecord, DocumentTarget};
 use aruna_core::federation::FederationSettings;
 use aruna_core::git::{GitRecord, LOCAL_OBJECTS, StoredObject};
 use aruna_core::id::NodeId;
+use aruna_core::install_work::{TASK_ROW, TaskRow};
 use aruna_core::keyspaces::{
     APPLIED_OPS_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
     BROKEN_VERSION_KEYSPACE, CONNECTOR_REFERENCE_KEYSPACE, CONNECTOR_SECRET_KEYSPACE,
@@ -129,8 +130,9 @@ pub struct MigrateOutput {
     pub pending_rewritten: usize,
     pub conflicts_scanned: usize,
     pub conflicts_rewritten: usize,
-    /// Job families with a spec or launch stored in the alpha.134 layout, or that cannot be told
-    /// apart from it. Their digests cannot be rewritten, so each family and its runs are deleted.
+    /// Job families with a spec stored in layout 1, before the submitter's session, or a spec or
+    /// launch of the alpha.134 layout or one that cannot be told apart from it. Their digests
+    /// cannot be rewritten, so each family and its runs are deleted.
     pub old_families_deleted: usize,
     /// Rows of those families and of their local job and execution records, by keyspace.
     pub old_runs_deleted: BTreeMap<String, usize>,
@@ -169,8 +171,8 @@ pub struct MigrateOutput {
     /// Identifier index rows written or removed so the index matches the mappings.
     pub identifier_index_written: usize,
     pub identifier_index_removed: usize,
-    /// Local job records; export jobs gain empty repository fields, and session references
-    /// without a display name or linked login gain empty ones.
+    /// Local job records; every job gains an empty submitter's session, export jobs gain empty
+    /// repository fields, and session references without a display name or linked login empty ones.
     pub jobs_scanned: usize,
     pub jobs_rewritten: usize,
     /// Dedup rows whose plan digest follows a rewritten job.
@@ -265,6 +267,9 @@ pub struct MigrateOutput {
     /// Backend import write intents from before `condition` and `refused`.
     pub import_intents_scanned: usize,
     pub import_intents_rewritten: usize,
+    /// Plugin task rows whose request holds input grants from before the session, which gain none.
+    pub task_rows_scanned: usize,
+    pub task_rows_rewritten: usize,
     /// Onboarding secrets read, and the expiry index rows written for those that had none.
     pub onboarding_secrets_scanned: usize,
     pub expiry_rows_written: usize,
@@ -407,6 +412,7 @@ fn run_steps(
     let applet_rows = db.keyspace(trailing::APPLETS.0, KeyspaceCreateOptions::default)?;
     let import_intent_rows =
         db.keyspace(trailing::IMPORT_INTENTS.0, KeyspaceCreateOptions::default)?;
+    let work_rows = db.keyspace(trailing::TASKS.0, KeyspaceCreateOptions::default)?;
     let onboarding_rows = db.keyspace(ONBOARDING_KEYSPACE, KeyspaceCreateOptions::default)?;
     let document_rows = db.keyspace(DOCUMENT_STATE_KEYSPACE, KeyspaceCreateOptions::default)?;
 
@@ -893,6 +899,13 @@ fn run_steps(
         trailing::IMPORT_INTENTS,
         &mut unknown_rows,
     )?;
+    let task_rows = trailing::missing_fields_prefix::<TaskRow>(
+        &db,
+        &work_rows,
+        trailing::TASKS,
+        &[TASK_ROW],
+        &mut unknown_rows,
+    )?;
     // Last, and only after a clean run: unknown rows or unopened secrets keep the old number.
     let layout_after = if unknown_rows.is_empty() && secrets_skipped.is_empty() {
         Some(node_layout::write_layout(&db, layout_before)?)
@@ -1002,6 +1015,8 @@ fn run_steps(
         applets_rewritten: applets.rewritten,
         import_intents_scanned: import_intents.scanned,
         import_intents_rewritten: import_intents.rewritten,
+        task_rows_scanned: task_rows.scanned,
+        task_rows_rewritten: task_rows.rewritten,
         onboarding_secrets_scanned: expiries.scanned,
         expiry_rows_written: expiries.rows.len(),
         unknown_rows,

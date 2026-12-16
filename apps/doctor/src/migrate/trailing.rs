@@ -8,8 +8,8 @@ use super::{decode_error, row_note};
 use crate::explorer::ExplorerError;
 use aruna_core::keyspaces::{
     ADMIN_AUDIT_KEYSPACE, APPLETS_KEYSPACE, HARVEST_SOURCE_KEYSPACE, IMPORT_INTENT_KEYSPACE,
-    MIRROR_REPAIR_KEYSPACE, SYNC_OUTBOX_KEYSPACE, TASK_TIMER_KEYSPACE, WORKFLOW_KEYSPACE,
-    WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
+    MIRROR_REPAIR_KEYSPACE, PLUGIN_WORK_KEYSPACE, SYNC_OUTBOX_KEYSPACE, TASK_TIMER_KEYSPACE,
+    WORKFLOW_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
 };
 use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
 use serde::Serialize;
@@ -41,21 +41,25 @@ pub(super) const WORKFLOW_TASKS: Shapes =
     (WORKFLOW_TASK_KEYSPACE, &[&[("WorkflowTaskRecord", 25)]]);
 /// Workflows before `automation_id`.
 pub(super) const WORKFLOWS: Shapes = (WORKFLOW_KEYSPACE, &[&[("WorkflowRecord", 11)]]);
-/// Workflow runs before trailing secret, pin, limit, automation and applet fields.
+/// Workflow runs whose remote input grants lack the session (layout 1), and runs before trailing
+/// secret, pin, limit, automation and applet fields.
 pub(super) const WORKFLOW_RUNS: Shapes = (
     WORKFLOW_RUN_KEYSPACE,
     &[
-        &[("WorkflowRunRecord", 41)],
-        &[("WorkflowRunRecord", 40)],
-        &[("WorkflowRunRecord", 39)],
-        &[("WorkflowRunRecord", 38)],
-        &[("WorkflowRunRecord", 37)],
-        &[("WorkflowRunRecord", 36)],
-        &[("WorkflowRunRecord", 35)],
-        &[("WorkflowRunRecord", 34)],
-        &[("WorkflowRunRecord", 33)],
+        &[("ReadGrant", 8)],
+        &[("WorkflowRunRecord", 41), ("ReadGrant", 8)],
+        &[("WorkflowRunRecord", 40), ("ReadGrant", 8)],
+        &[("WorkflowRunRecord", 39), ("ReadGrant", 8)],
+        &[("WorkflowRunRecord", 38), ("ReadGrant", 8)],
+        &[("WorkflowRunRecord", 37), ("ReadGrant", 8)],
+        &[("WorkflowRunRecord", 36), ("ReadGrant", 8)],
+        &[("WorkflowRunRecord", 35), ("ReadGrant", 8)],
+        &[("WorkflowRunRecord", 34), ("ReadGrant", 8)],
+        &[("WorkflowRunRecord", 33), ("ReadGrant", 8)],
     ],
 );
+/// Plugin task rows whose request's input grants lack the session (layout 1).
+pub(super) const TASKS: Shapes = (PLUGIN_WORK_KEYSPACE, &[&[("ReadGrant", 8)]]);
 /// Backend import write intents before `condition` and `refused`.
 pub(super) const IMPORT_INTENTS: Shapes = (
     IMPORT_INTENT_KEYSPACE,
