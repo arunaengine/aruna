@@ -179,7 +179,7 @@ async fn new_holder_verifies() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(false)
     );
 
-    // Node B fetches node A's manifest directly; every entry it sent matched its header.
+    // Node B fetches the header of node A's manifest directly; it counts the document.
     let remote = drive(
         FetchManifestOperation::new(nodes[0].net.node_id(), realm_id, placement),
         &nodes[1].context,
