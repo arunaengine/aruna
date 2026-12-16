@@ -157,6 +157,47 @@ async fn admits_local_claim() {
 }
 
 #[tokio::test]
+async fn row_keeps_session() {
+    // The logical row keeps the session of its spec, the one its inputs were read with.
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+
+    let family = Family::new([1u8; 32]);
+    let (_dir, ctx) = context(&family.config, family.holder.public()).await;
+    let session = SessionRef {
+        sid: "portal-session".to_string(),
+        kind: SessionKind::Portal,
+        name: None,
+        via: None,
+    };
+    let mut spec = family.spec();
+    spec.session = Some(session.clone());
+    let spec = spec.store_digest().expect("spec digest stored");
+    let claim = family.claim(&spec);
+    let admitted = drive(
+        AdmitSubmissionOperation::new(AdmitSubmissionConfig {
+            realm_id: REALM,
+            local_node_id: family.holder.public(),
+            submission_id: family.submission_id,
+            request_digest: family.request_digest,
+            candidate: Box::new(candidate(&family, spec, claim)),
+            now_ms: 3_000,
+            quota_refusal: None,
+            quota_revision: None,
+            admit_by: None,
+        }),
+        &ctx,
+    )
+    .await
+    .expect("admitted");
+
+    let record = aruna_test_harness::jobs::read_job_record(&ctx, admitted.job_id, None)
+        .await
+        .expect("logical row read")
+        .expect("logical row exists");
+    assert_eq!(record.session, Some(session));
+}
+
+#[tokio::test]
 async fn replays_matching_claim() {
     // A second admission of the same request returns the canonical alias and
     // commits nothing new, whichever alias the replay would have minted.
