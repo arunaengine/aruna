@@ -3738,3 +3738,56 @@ async fn follow_takes_session() {
         assert_eq!(next.session, caller.session, "{follow:?}");
     }
 }
+
+// The run reads as its creator in the session it was started in: a rule that requires a portal
+// session admits its stat of an input object and refuses the same run without a session.
+#[tokio::test]
+async fn run_reads_session() {
+    use super::data::{DataCall, ReadDataOperation};
+    use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+
+    let runs = runs().await;
+    let (context, node) = (&runs.fixture.context, runs.fixture.node);
+    let mut portal = runs.fixture.alice.clone();
+    portal.session = Some(SessionRef {
+        sid: "portal-session".into(),
+        kind: SessionKind::Portal,
+        name: None,
+        via: None,
+    });
+    let request = runs.request(None, json!({"message": "Hola"}));
+    let started = runs.start(&portal, request).await.unwrap().record;
+    seed_object(&runs, "results", "in/a.txt", Ulid::from_bytes([91; 16])).await;
+    let realm_id = runs.fixture.alice.realm_id;
+    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    config.ensure_node(node, RealmNodeKind::Server);
+    config.seed_default_placement();
+    config.seed_job_control(node, 0);
+    config.request_policies = vec![RequestPolicy {
+        policy_id: Ulid::from_parts(3, 3),
+        name: "portal-reads".to_string(),
+        kind: PolicyKind::Require,
+        when: None,
+        expression: "request.session.kind == 'portal'".to_string(),
+        enabled: true,
+    }];
+    let actor = Actor {
+        node_id: node,
+        user_id: runs.fixture.alice.user_id,
+        realm_id,
+    };
+    let row = realm_id.as_bytes().to_vec();
+    write(context, REALM_CONFIG_KEYSPACE, row, config.to_bytes(&actor).unwrap()).await;
+
+    let mut bare = started.clone();
+    bare.session = None;
+    for (run, allowed) in [(started, true), (bare, false)] {
+        let address = "s3://results/in/a.txt".to_string();
+        let stat = ReadDataOperation::new(run, node, DataCall::Stat { address });
+        let answer = drive(stat, context).await.unwrap();
+        let passed = matches!(answer, HostRpcResult::StorageStat { entry: Some(_) });
+        let refused = matches!(answer, HostRpcResult::Failed(_));
+        assert!(if allowed { passed } else { refused }, "{answer:?}");
+    }
+}

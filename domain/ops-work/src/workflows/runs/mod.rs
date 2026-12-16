@@ -505,12 +505,13 @@ pub(crate) fn tasks_answer(result: IoResult) -> Result<Vec<WorkflowTaskRecord>, 
     result.child::<Vec<WorkflowTaskRecord>, CatalogError>()?
 }
 
-/// The caller the node acts as for a run: its creator with captured restrictions, never the node.
+/// The caller the node acts as for a run: its creator with captured restrictions and session,
+/// never the node.
 pub fn creator_auth(record: &WorkflowRunRecord) -> AuthContext {
     AuthContext {
         user_id: record.created_by,
         realm_id: record.realm_id,
         path_restrictions: record.path_restrictions.clone(),
-        session: None,
+        session: record.session.clone(),
     }
 }
