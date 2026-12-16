@@ -20,4 +20,4 @@ pub(crate) mod notification_calls;
 pub(crate) use aruna_api_access::routes::{access, info};
 pub(crate) use aruna_api_core::routes::{inventory, management_relay, relay, routes_at};
 pub(crate) use aruna_api_metadata::routes::{federation, git, metadata, rocrate_import};
-pub(crate) use aruna_api_storage::routes::{staging, storage};
+pub(crate) use aruna_api_storage::routes::{iceberg, staging, storage};
