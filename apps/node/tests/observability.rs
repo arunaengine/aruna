@@ -1277,21 +1277,12 @@ async fn gate_survives_outage() -> TestResult<()> {
         scrape.contains("aruna_readiness_check{check=\"storage\"} 1"),
         "{scrape}"
     );
-    // A volume read sets the database volume before the content volume.
-    let scrape = node
-        .wait_body(
-            "/metrics",
-            StatusCode::OK,
-            "aruna_volume_size_bytes{volume=\"content\"}",
-        )
-        .await;
+    // Each volume is read on its own thread, so each gauge is awaited on its own.
     for volume in ["database", "content"] {
+        let series = format!("aruna_volume_size_bytes{{volume=\"{volume}\"}}");
+        let scrape = node.wait_body("/metrics", StatusCode::OK, &series).await;
         assert!(
-            gauge_value(
-                &scrape,
-                &format!("aruna_volume_size_bytes{{volume=\"{volume}\"}}")
-            )
-            .is_some_and(|size| size > 0.0),
+            gauge_value(&scrape, &series).is_some_and(|size| size > 0.0),
             "size of the {volume} volume missing: {scrape}"
         );
     }

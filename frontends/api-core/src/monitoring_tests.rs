@@ -687,6 +687,8 @@ async fn stalled_volume_isolated() {
     volumes.register(&metrics);
     let (release, stalled) = std::sync::mpsc::channel::<()>();
     let stalled = std::sync::Mutex::new(stalled);
+    let (entered, entry) = std::sync::mpsc::channel::<()>();
+    let entered = std::sync::Mutex::new(entered);
     let database_reads = Arc::new(AtomicU64::new(0));
     let outside = Arc::new(AtomicBool::new(true));
     let probe: SpaceProbe = {
@@ -698,6 +700,7 @@ async fn stalled_volume_isolated() {
             }
             if path.ends_with("database") {
                 reads.fetch_add(1, Ordering::SeqCst);
+                entered.lock().unwrap().send(()).ok()?;
                 stalled.lock().unwrap().recv().ok()?;
             }
             fixed_space(path)
@@ -707,6 +710,7 @@ async fn stalled_volume_isolated() {
     let started = volumes.start_reads(probe.clone());
     let [stuck, content] = <[_; 2]>::try_from(started).expect("both reads start");
     content.join().unwrap();
+    entry.recv().unwrap();
     let body = metrics.render();
     assert!(
         body.contains("\naruna_volume_size_bytes{volume=\"content\"} 1000\n"),
