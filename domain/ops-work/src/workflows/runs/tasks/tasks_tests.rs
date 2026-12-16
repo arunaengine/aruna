@@ -478,14 +478,17 @@ async fn checks_restricted_outputs() {
             let mut turn = task.submit();
             for (bucket, path) in output_paths(&spec).into_iter().rev() {
                 assert!(path.ends_with("/**"), "{path}");
-                let (auth, node) = (creator_auth(&run), run.node_id);
-                let access =
-                    || ObjectAccessOperation::new(&auth, node, (&bucket, &path), Permission::WRITE);
+                let scope = (run.group_id, run.node_id);
+                let access = || {
+                    let writer = Some(OutputWriter::submitter(creator_auth(&run)));
+                    OutputAccessOperation::new(writer, scope, &bucket).with_key(&path)
+                };
                 assert_eq!(turn, Ok(Next::Call(IoCall::child(access()))));
                 let answer = drive(access(), &fixture.context).await;
+                let denied = matches!(answer, Err(OutputAccessError::Denied { .. }));
                 match granted {
                     true => assert!(answer.is_ok(), "{path}: {answer:?}"),
-                    false => assert_eq!(answer, Err(CatalogError::Forbidden), "{path}"),
+                    false => assert!(denied, "{path}: {answer:?}"),
                 }
                 turn = task.next(child(answer));
                 if !granted {
@@ -496,7 +499,7 @@ async fn checks_restricted_outputs() {
                 let TaskStep::Finished(finished) = &task.step else {
                     panic!("a refused output ends the attempt, local {local_only}");
                 };
-                let refusal = "the run's creator may not write a task output";
+                let refusal = "s3://results: output write denied";
                 assert_eq!(finished.error.as_deref(), Some(refusal));
                 assert!(!finished.retryable);
                 continue;
@@ -574,6 +577,53 @@ fn keeps_restricted_work() {
     let turn = next.submit();
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))), "{turn:?}");
     assert!(matches!(next.step, TaskStep::CheckWrite(..)), "{:?}", next.step);
+}
+
+// A denied output write ends a restricted run's attempt for good; a write check that decided
+// nothing, like an unread policy, lets the coordinator try the task again.
+#[test]
+fn classifies_write_refusals() {
+    use aruna_core::structs::identity::auth::PathRestriction;
+    use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
+
+    let mut run = sample_run();
+    run.path_restrictions = Some(vec![PathRestriction {
+        pattern: "/realm/g/group/data/node/results/hello/**".into(),
+        permission: Permission::WRITE,
+    }]);
+    let path = "/realm/g/group/data/node/results/hello/**".to_string();
+    let denied = OutputAccessError::Denied {
+        bucket: "results".into(),
+        path: path.clone(),
+        source: AuthorizeError::PermissionDenied,
+    };
+    let unread = PolicyEnforcementError::Unavailable("unread".into());
+    let undecided = OutputAccessError::Check {
+        path,
+        source: AuthorizeError::Policy(unread),
+    };
+    for (refusal, retryable) in [(denied, false), (undecided, true)] {
+        let mut start = start_task();
+        start.direct_inputs.clear();
+        start.staged_files.clear();
+        let spec = task_spec(&run, &start, &task_key_of(&start.task_key_seed)).expect("spec");
+        let (bucket, key) = output_paths(&spec).pop().expect("an output");
+        let writer = Some(OutputWriter::submitter(creator_auth(&run)));
+        let scope = (run.group_id, run.node_id);
+        let check = OutputAccessOperation::new(writer, scope, &bucket).with_key(&key);
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start));
+        assert_eq!(task.submit(), Ok(Next::Call(IoCall::child(check))));
+        let turn = task.next(child(Err::<BucketInfo, _>(refusal)));
+        assert!(matches!(turn, Ok(Next::Call(_))), "{turn:?}");
+        let TaskStep::Finished(finished) = &task.step else {
+            panic!("a refused output ends the attempt: {:?}", task.step);
+        };
+        assert_eq!(finished.retryable, retryable, "{:?}", finished.error);
+        if !retryable {
+            let text = "s3://results: output write denied";
+            assert_eq!(finished.error.as_deref(), Some(text));
+        }
+    }
 }
 
 // Each child refusal has one class on both paths. Only the realm path waits out a quota and only

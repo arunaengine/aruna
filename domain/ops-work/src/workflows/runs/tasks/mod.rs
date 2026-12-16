@@ -28,7 +28,7 @@ use crate::jobs::lifecycle::submit_external::{
     ExternalSubmission, IngressNode, SubmitExternalOperation,
 };
 use crate::jobs::local_run::{LocalExecutionConfig, LocalExecutionError, LocalRunOperation};
-use crate::jobs::output_access::OutputWriter;
+use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 use crate::jobs::route::JobRouteError;
 use crate::jobs::store::mutation_error::JobMutationError;
 use crate::jobs::store::row_calls;
@@ -51,6 +51,7 @@ use aruna_core::structs::execution::workflow_run::{
 };
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::identity::features::Feature;
+use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::types::Key;
@@ -175,14 +176,7 @@ impl Operation for RunTaskOperation {
                 }
                 Err(error) => Err(error),
             },
-            TaskStep::CheckWrite(spec, pending) => match bucket_answer(result) {
-                Ok(_) => self.check_write(spec, pending),
-                Err(CatalogError::Forbidden | CatalogError::NotFound) => self.refuse(
-                    "the run's creator may not write a task output".into(),
-                    false,
-                ),
-                Err(error) => Err(error),
-            },
+            TaskStep::CheckWrite(spec, pending) => self.write_checked(spec, pending, result),
             TaskStep::CheckEncryption(spec) => {
                 for row in result.values()? {
                     let settings = BucketEncryption::from_row(row.as_deref())
@@ -519,14 +513,27 @@ impl RunTaskOperation {
         let Some((bucket, key)) = pending.pop() else {
             return self.check_encryption(spec);
         };
-        let access = ObjectAccessOperation::new(
-            &creator_auth(&self.run),
-            self.run.node_id,
-            (&bucket, &key),
-            Permission::WRITE,
-        );
+        let writer = Some(OutputWriter::submitter(creator_auth(&self.run)));
+        let scope = (self.run.group_id, self.run.node_id);
+        let access = OutputAccessOperation::new(writer, scope, &bucket).with_key(&key);
         self.step = TaskStep::CheckWrite(spec, pending);
         Ok(Next::Call(IoCall::child(access)))
+    }
+
+    /// A denied write ends the attempt for good; a check that decided nothing, like an unread
+    /// policy, lets the coordinator try again, as the child's own submission would.
+    fn write_checked(
+        &mut self,
+        spec: Box<ExecutionSpec>,
+        pending: Vec<(String, String)>,
+        result: IoResult,
+    ) -> TaskNext {
+        let error = match result.child::<BucketInfo, OutputAccessError>()? {
+            Ok(_) => return self.check_write(spec, pending),
+            Err(OutputAccessError::Io(error)) => return Err(error.into()),
+            Err(error) => SubmitJobError::from(error),
+        };
+        self.refuse(error.to_string(), retryable_refusal(&error))
     }
 
     fn check_encryption(&mut self, spec: Box<ExecutionSpec>) -> TaskNext {
