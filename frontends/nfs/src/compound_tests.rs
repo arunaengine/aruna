@@ -1045,6 +1045,8 @@ async fn cached_read_shortened() {
 #[tokio::test]
 async fn uncached_retry_placed() {
     let mut harness = Harness::new().await;
+    let node = aruna_core::metrics::NodeMetrics::new();
+    harness.engine.metrics.register(&node);
     harness.sequence += 1;
     let body = Ops::new()
         .sequence(harness.session, harness.sequence, false)
@@ -1057,6 +1059,16 @@ async fn uncached_retry_placed() {
     assert_eq!(retried.count, 2);
     retried.sequence();
     assert_eq!(retried.next(NfsOp4::Putfh), NfsStat4::RetryUncached.code());
+    // A retry without a cached reply counts as retry later, not as a client error.
+    let body = node.render();
+    assert!(
+        body.contains("aruna_nfs_operations_total{operation=\"putfh\",status=\"retry_later\"} 1"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("operation=\"putfh\",status=\"client_error\""),
+        "{body}"
+    );
 }
 
 // A cached reply records each object use, so its replay is admitted for exactly those; a READ

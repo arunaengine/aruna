@@ -24,7 +24,8 @@ pub(crate) fn result_class(result: &OpResult) -> StatusClass {
 }
 
 /// DELAY asks the client to try again: the principal has no work slot, or a step such as the
-/// publication of a closed file is still pending.
+/// publication of a closed file is still pending. RETRY_UNCACHED_REP answers a repeated request
+/// whose reply was not cached; the request itself was valid.
 fn status_class(status: NfsStat4) -> StatusClass {
     match status {
         NfsStat4::Ok => StatusClass::Success,
@@ -35,7 +36,7 @@ fn status_class(status: NfsStat4) -> StatusClass {
         NfsStat4::ServerFault | NfsStat4::Io | NfsStat4::NoSpace | NfsStat4::Resource => {
             StatusClass::ServerError
         }
-        NfsStat4::Delay => StatusClass::RetryLater,
+        NfsStat4::Delay | NfsStat4::RetryUncached => StatusClass::RetryLater,
         _ => StatusClass::ClientError,
     }
 }
