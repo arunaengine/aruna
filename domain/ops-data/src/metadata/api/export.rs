@@ -366,11 +366,12 @@ impl RawExportOperation {
         self.raw_turn(turn)
     }
 
-    // The record read of this snapshot found the document live, so a missing view means
-    // only that it has no raw revision yet.
+    // The record read of this snapshot found the document live, so a missing view means it has
+    // no raw revision yet. Without any event here, this node holds only the document's record.
     fn raw_turn(&mut self, turn: Next<Option<MetadataRawView>>) -> RawTurn {
         let raw = match embedded(turn) {
             Ok(Some(raw)) => raw,
+            Ok(None) if self.log_empty() => return Err(MetadataApiError::NotFound),
             Ok(None) => return Ok(Next::Done(None)),
             Err(pending) => return Ok(pending),
         };
@@ -381,6 +382,10 @@ impl RawExportOperation {
             raw,
             dataset_digest,
         })))
+    }
+
+    fn log_empty(&self) -> bool {
+        matches!(&self.stage, RawStage::Raw(raw) if raw.log_empty())
     }
 }
 

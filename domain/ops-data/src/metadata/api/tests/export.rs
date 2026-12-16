@@ -184,6 +184,22 @@ async fn raw_renders_scaffold() {
     assert_eq!(dataset_digest, raw.revision.dataset_digest);
 }
 
+#[tokio::test]
+async fn raw_needs_copy() {
+    // A node that holds only the registry row of a document, and none of its events, has no
+    // copy to show: its raw view stays not found and does not wait for a graph.
+    let test = metadata_test();
+    let record = public_record(Ulid::generate(), Ulid::generate());
+    seed_policy_docs(&test, record.group_id).await;
+    for entry in aruna_core::storage_entries::registry_write_entries(&record)
+        .expect("registry entries encode")
+    {
+        write_entry(&test, entry).await;
+    }
+    let absent = export_view(&test, record.document_id, RoCrateExportView::Raw).await;
+    assert_eq!(absent, Err(MetadataApiError::NotFound));
+}
+
 async fn export_view(
     test: &MetadataTest,
     document_id: Ulid,
