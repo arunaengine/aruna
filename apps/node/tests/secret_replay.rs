@@ -14,6 +14,7 @@ use aruna_core::user::id::UserId;
 use aruna_ops_identity::device_node::evict_owner::EvictOwnerOperation;
 use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_ops_identity::onboarding::create_secret::{CreateSecretInput, CreateSecretOperation};
+use aruna_ops_identity::onboarding::read_secret::ReadSecretOperation;
 use aruna_ops_identity::onboarding::reserve_secret::{ReserveSecretInput, ReserveSecretOperation};
 use aruna_ops_identity::realm::ensure_config::{EnsureConfigOperation, EnsureConfigParams};
 use aruna_runner::driver::{DriverContext, drive};
@@ -31,9 +32,7 @@ const MANAGER_KEY: [u8; 32] = [22; 32];
 const DEVICE_KEY: [u8; 32] = [23; 32];
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "open gap: secrets live only on the management node that minted them, so an eviction \
-            served by another one leaves an unfinished enrollment that adds the device again"]
-async fn evicted_device_rejoins() -> TestResult<()> {
+async fn evicted_device_refused() -> TestResult<()> {
     let seed = spawn_low_seed().await?;
     let realm_id = seed.realm_id;
     let secret = create_onboarding_secret(&seed, OnboardingMode::Server).await?;
@@ -155,6 +154,9 @@ async fn evicted_device_rejoins() -> TestResult<()> {
     assert_eq!(evicted, vec![device_id]);
     let seed_dropped = || async { !lists(seed.context.as_ref(), realm_id, &device_name).await };
     wait_until("the seed dropping the device", WAIT_CAP, seed_dropped).await?;
+    let read = || ReadSecretOperation::new(onboarding.enrollment_id);
+    let retired = || async { matches!(drive(read(), seed.context.as_ref()).await, Ok(None)) };
+    wait_until("the seed retiring the secret", WAIT_CAP, retired).await?;
 
     // Replaying the secret at the node that minted it must not enroll the device again.
     let encoded = onboarding.encode()?;
