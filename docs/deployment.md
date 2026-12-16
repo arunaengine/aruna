@@ -768,10 +768,13 @@ with several objects. After the node stops, the new build must refuse the old da
 81 and change nothing; this step is skipped when both releases expect the same layout number. The
 check then runs `aruna-doctor migrate /data` of the new build, checks `layout_before`,
 `layout_after` and the number `aruna-doctor info` reads, and runs `migrate` a second time, which
-must change nothing. Last, it starts the new build and checks that everything reads back unchanged.
-It covers only the records this workload writes. A failed run keeps its evidence (facts, `migrate`
-reports and node logs, never a secret or the data) in `target/upgrade-check`, and CI uploads it as
-the `upgrade-check-evidence` artifact. The job is not a required check yet. It is meant to become
+must change nothing. Last, it starts the new build and checks that everything reads back unchanged,
+including the full projected RO-Crate of the metadata document and its projected event. It covers
+only the records this workload writes. The nodes run on a Docker network that the check creates and
+removes, and only their HTTP, S3 and ops ports are published, on `127.0.0.1`. A failed run keeps its
+evidence (facts, `migrate` reports and node logs, never a secret or the data) in
+`target/upgrade-check`, and CI uploads it as the `upgrade-check-evidence` artifact. If a container
+or the network of the run cannot be removed, the check fails and keeps its run directory there. The job is not a required check yet. It is meant to become
 one once it has passed on a real run.
 
 ## Storage backends, external S3, and encryption
