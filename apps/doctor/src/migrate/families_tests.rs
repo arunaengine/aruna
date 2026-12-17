@@ -861,10 +861,10 @@ fn deletes_granted_pages() {
 
 #[test]
 fn notes_longer_pages() {
-    // A page with one byte more than its shape, under the key of the page's own bytes, matches no
-    // known shape, in the current shape as in the layout 1 one: it is noted and kept.
+    // A page with one byte more than its shape is noted and kept, current or layout 1, under the
+    // digest of its bytes without that byte (the digest check) and of all its bytes (the decoder).
     use aruna_core::keyspaces::INPUT_PAGE_KEYSPACE;
-    use aruna_core::structs::execution::job::pages::{InputPage, PageEntries};
+    use aruna_core::structs::execution::job::pages::{InputPage, PageEntries, encoded_digest};
     use aruna_ops_work::jobs::records::pages::page_key;
 
     let temp = tempdir().unwrap();
@@ -875,12 +875,17 @@ fn notes_longer_pages() {
         entries: PageEntries::Launch(Vec::new()),
         next: None,
     };
-    let current_key = page_key(&KEPT.submission_id, &launch.digest().unwrap()).to_vec();
-    let current = [postcard::to_allocvec(&launch).unwrap(), vec![0]].concat();
+    let current = postcard::to_allocvec(&launch).unwrap();
     let (old, old_digest) = granted_page(3, None);
-    let old_key = page_key(&KEPT.submission_id, &old_digest).to_vec();
-    let old = [old, vec![0]].concat();
-    let left = BTreeMap::from([(current_key, current), (old_key, old)]);
+    let key_of = |digest: &[u8; 32]| page_key(&KEPT.submission_id, digest).to_vec();
+    let mut left = BTreeMap::new();
+    for (bytes, digest) in [(current, launch.digest().unwrap()), (old, old_digest)] {
+        // An option tag no shape accepts, so the extra byte never reads as a field.
+        let longer = [bytes, vec![0xff]].concat();
+        let whole = key_of(&encoded_digest(&longer));
+        left.insert(key_of(&digest), longer.clone());
+        left.insert(whole, longer);
+    }
     let pages = left
         .iter()
         .map(|(key, value)| (key.as_slice(), value.clone()));
@@ -888,7 +893,7 @@ fn notes_longer_pages() {
 
     let output = migrate_output(path.to_str().unwrap()).unwrap();
 
-    assert_eq!(output.unknown_rows.len(), 2, "{:?}", output.unknown_rows);
+    assert_eq!(output.unknown_rows.len(), 4, "{:?}", output.unknown_rows);
     assert_eq!(output.layout_after, Some(1));
     assert_eq!(read(&path, INPUT_PAGE_KEYSPACE), left);
 }
