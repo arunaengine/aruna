@@ -15,6 +15,7 @@ use aruna_core::operation::{Operation, SubOperation};
 use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::accounting::slot_key;
 use aruna_core::structs::storage::distribution::capacity::OBJECT_METADATA_BYTES;
+use aruna_core::structs::storage::distribution::snapshot::{DistributionSnapshot, SignedSnapshot};
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::user::id::UserId;
 use aruna_storage::storage::handle::StorageHandle;
@@ -533,12 +534,60 @@ fn foreign_binding_stops() {
 // the member holding it; until then nothing is written. Admission and reclaim share one hold.
 #[test]
 fn returning_range_waits() {
-    use aruna_core::structs::storage::distribution::fence::RangeFence;
-    use aruna_core::structs::storage::distribution::snapshot::{
-        DistributionSnapshot, SignedSnapshot,
-    };
     let hold = Some(HoldScope::DistributionSet(set_id()));
     assert_eq!(AdmitOperation::new(config()).hold_scope(), hold);
+    let fence = fenced_lower();
+    let (mut record, _) = crate::distribution::test_record::record(true);
+    record.config.ranges = ranges();
+    let mut waiting = AdmitOperation::new(config());
+    waiting.first().unwrap();
+    let reclaiming = Err(AdmitError::Reclaiming(ranges()[0].range_id));
+    let answer = record_answer(&config(), &record, false, &fence);
+    assert_eq!(waiting.next(answer), reclaiming);
+    for range in &mut record.config.ranges {
+        range.replicas = vec![member_id()];
+    }
+    let mut back = AdmitOperation::new(config());
+    back.first().unwrap();
+    let written = back.next(record_answer(&config(), &record, false, &fence));
+    assert!(matches!(written, Ok(Next::Call(IoCall::Write(_)))));
+}
+
+// A returning copy needs its own fill in this node's record: an older assignment of the range
+// or a conflicted record does not let it in.
+#[test]
+fn returning_copy_matches() {
+    let fence = fenced_lower();
+    let mut copy = config();
+    copy.fills = vec![RangeFill {
+        fill_id: Ulid::from_bytes([31; 16]),
+        range_id: ranges()[0].range_id,
+        member_id: member_id(),
+        admitted: false,
+    }];
+    let (mut record, _) = crate::distribution::test_record::record(true);
+    record.config.ranges = ranges();
+    for range in &mut record.config.ranges {
+        range.replicas = vec![member_id()];
+    }
+    let admit = |record: &DistributionSnapshot, conflicted: bool| {
+        let mut admission = AdmitOperation::new(copy.clone());
+        admission.first().unwrap();
+        admission.next(record_answer(&copy, record, conflicted, &fence))
+    };
+    let reclaiming = Err(AdmitError::Reclaiming(ranges()[0].range_id));
+    let older = admit(&record, false);
+    assert_eq!(older, reclaiming, "an older assignment is not enough");
+    record.lifecycle.fills = copy.fills.clone();
+    let conflicted = admit(&record, true);
+    assert_eq!(conflicted, reclaiming, "a conflicted record is not enough");
+    let written = admit(&record, false);
+    assert!(matches!(written, Ok(Next::Call(IoCall::Write(_)))));
+}
+
+/// A fence row of this node with the lower range fenced for a transfer.
+fn fenced_lower() -> LocalFence {
+    use aruna_core::structs::storage::distribution::fence::RangeFence;
     let mut fence = LocalFence::default();
     fence.fence_range(RangeFence {
         range_id: ranges()[0].range_id,
@@ -547,32 +596,28 @@ fn returning_range_waits() {
         since_ms: 0,
         uploads_open: false,
     });
-    let answer = |record: &DistributionSnapshot| {
-        let head = SignedSnapshot::sign(record.clone(), realm(), &secret()).unwrap();
-        let view = DistributionView {
-            head,
-            conflict: None,
-        };
-        let IoResult::Values(mut values) = first_read(&config(), member_id()) else {
-            panic!("expected the read values");
-        };
-        values[2] = Some(view.to_bytes().unwrap().into());
-        values[3] = Some(fence.to_bytes().unwrap().into());
-        IoResult::Values(values)
+    fence
+}
+
+/// The first read of `config` with `record` as this node's record, under a conflicting head
+/// when `conflicted`, and `fence` as its fence row.
+fn record_answer(
+    config: &AdmitConfig,
+    record: &DistributionSnapshot,
+    conflicted: bool,
+    fence: &LocalFence,
+) -> IoResult {
+    let head = SignedSnapshot::sign(record.clone(), realm(), &secret()).unwrap();
+    let view = DistributionView {
+        conflict: conflicted.then(|| head.clone()),
+        head,
     };
-    let (mut record, _) = crate::distribution::test_record::record(true);
-    record.config.ranges = ranges();
-    let mut waiting = AdmitOperation::new(config());
-    waiting.first().unwrap();
-    let reclaiming = Err(AdmitError::Reclaiming(ranges()[0].range_id));
-    assert_eq!(waiting.next(answer(&record)), reclaiming);
-    for range in &mut record.config.ranges {
-        range.replicas = vec![member_id()];
-    }
-    let mut back = AdmitOperation::new(config());
-    back.first().unwrap();
-    let written = back.next(answer(&record));
-    assert!(matches!(written, Ok(Next::Call(IoCall::Write(_)))));
+    let IoResult::Values(mut values) = first_read(config, member_id()) else {
+        panic!("expected the read values");
+    };
+    values[2] = Some(view.to_bytes().unwrap().into());
+    values[3] = Some(fence.to_bytes().unwrap().into());
+    IoResult::Values(values)
 }
 
 // With no capacity bound the ranges are opened, then the claim is signed.

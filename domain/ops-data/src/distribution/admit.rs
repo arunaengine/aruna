@@ -286,8 +286,8 @@ impl AdmitOperation {
     }
 
     /// The first range to open or grow that this node may still reclaim: it fenced ranges of the
-    /// set and its own record does not show the member holding the range yet. Read in the
-    /// transaction, a record installed meanwhile conflicts the admission.
+    /// set and its own unconflicted record does not show the member holding the range yet, nor
+    /// the very fill of a returning copy. Read in the transaction, a newer record conflicts it.
     fn reclaimed(
         &self,
         record: Option<Value>,
@@ -300,17 +300,28 @@ impl AdmitOperation {
         }
         let first = ranges.first().map(|range| range.range_id);
         let record = record.as_deref().map(DistributionView::from_bytes);
-        let Some(record) = record.transpose()? else {
+        let Some(record) = record.transpose()?.filter(|view| !view.conflicted()) else {
             return Ok(first);
         };
-        let (member_id, listed) = (self.config.member_id, &record.head.snapshot.config.ranges);
+        let (member_id, snapshot) = (self.config.member_id, &record.head.snapshot);
         let holds = |range: &KeyRange| {
-            (listed.iter()).any(|known| {
+            (snapshot.config.ranges.iter()).any(|known| {
                 known.range_id == range.range_id
                     && (known.coordinator == member_id || known.replicas.contains(&member_id))
             })
         };
-        let missing = ranges.iter().find(|range| !holds(range));
+        // An older assignment of the range is not the copy this admission answers.
+        let filled = |fill: &RangeFill| {
+            (snapshot.lifecycle.fills.iter()).any(|known| {
+                (known.fill_id, known.range_id, known.member_id)
+                    == (fill.fill_id, fill.range_id, fill.member_id)
+            })
+        };
+        let shown = |range: &KeyRange| {
+            let fill = (self.config.fills.iter()).find(|fill| fill.range_id == range.range_id);
+            holds(range) && fill.is_none_or(&filled)
+        };
+        let missing = ranges.iter().find(|range| !shown(range));
         Ok(missing.map(|range| range.range_id))
     }
 
