@@ -337,6 +337,8 @@ pub(super) fn sources_match(
 pub(super) fn refusal_of(error: SubmitJobError) -> SubmissionRefusal {
     match error {
         SubmitJobError::PlacementUnavailable(_) => SubmissionRefusal::Unavailable,
+        // The asking node wraps the reason again, so its caller reads the text a local refusal has.
+        SubmitJobError::InvalidWorkspace(reason) => SubmissionRefusal::Invalid { reason },
         other => SubmissionRefusal::Invalid {
             reason: other.to_string(),
         },
