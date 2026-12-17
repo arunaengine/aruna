@@ -128,71 +128,11 @@ fn reclaiming_names_range() {
     let member_id = Ulid::from_bytes([2; 16]);
     let mut admit = AdmitMemberOperation::new((None, None), auth, signed, member_id, Vec::new());
     let range_id = Ulid::from_bytes([7; 16]);
-    let marked = admit.admitted(Err(AdmitError::Reclaiming(range_id)));
-    let Ok(Next::Call(IoCall::Write(rows))) = marked else {
-        panic!("expected the set's lifecycle marker");
-    };
-    assert_eq!(
-        rows[0].0, DISTRIBUTION_LIFECYCLE_KEYSPACE,
-        "this node retries by itself"
-    );
-    let refused = admit.next(IoResult::Done);
+    let refused = admit.admitted(Err(AdmitError::Reclaiming(range_id)));
     let Err(SyncRefusal::Invalid(reason)) = refused else {
         panic!("expected a refusal with its reason");
     };
     assert!(reason.contains(&range_id.to_string()), "{reason}");
-}
-
-// A member's node learns the sizes of the ranges this node coordinates; another node learns
-// nothing.
-#[test]
-fn serves_range_sizes() {
-    use aruna_core::calls::ChildOutcome;
-    let realm_id = RealmId::from_bytes([9; 32]);
-    let record = snapshot();
-    let range_id = record.config.ranges[0].range_id;
-    let view = DistributionView {
-        head: SignedSnapshot::sign(record.clone(), realm_id, &secret(1)).unwrap(),
-        conflict: None,
-    };
-    let viewed = || IoResult::Child(ChildOutcome::new(Ok::<_, StatusError>(Some(view.clone()))));
-    let local = Some(secret(1).public());
-    let ask = |peer: u8| {
-        ServeSizesOperation::new(
-            local,
-            secret(peer).public(),
-            record.set_id(),
-            vec![range_id],
-        )
-    };
-    let mut member = ask(2);
-    assert!(matches!(member.first(), Ok(Next::Call(IoCall::Child(_)))));
-    assert!(matches!(
-        member.next(viewed()),
-        Ok(Next::Call(IoCall::Child(_)))
-    ));
-    let counters = RangeCounters {
-        versions: 3,
-        delete_markers: 1,
-        logical_bytes: 40,
-        ..RangeCounters::default()
-    };
-    let counted = IoResult::Child(ChildOutcome::new(Ok::<_, PurgeError>(Some(counters))));
-    let size = RangeSize {
-        range_id,
-        bytes: 40,
-        objects: 4,
-    };
-    let sizes = MetadataTransportMessage::RangeSizes {
-        result: Ok(vec![size]),
-    };
-    assert_eq!(member.next(counted), Ok(Next::Done(sizes)));
-    let mut stranger = ask(3);
-    stranger.first().unwrap();
-    let refused = MetadataTransportMessage::RangeSizes {
-        result: Err(SyncRefusal::Unauthorized),
-    };
-    assert_eq!(stranger.next(viewed()), Ok(Next::Done(refused)));
 }
 
 // A refused member's bucket goes, but only while it is still that member's bucket.

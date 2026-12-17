@@ -29,7 +29,7 @@ use crate::metadata::persistent_id::forward::ServePidOperation;
 use crate::metadata::read_peer::ReadPeerOperation;
 use crate::metadata::serve::publish::serve_publish;
 use crate::s3::bucket::forward::BucketForwardOperation;
-use crate::transfer::forward::{ServeSizesOperation, serve_admission};
+use crate::transfer::forward::serve_admission;
 use aruna_core::metadata::protocol::{MetadataReadError, MetadataTransportMessage as Message};
 use aruna_ops_identity::forward::realm::ApplyRelayOperation;
 use aruna_ops_identity::forward::token::ApplyRevokeOperation;
@@ -226,11 +226,6 @@ pub fn forward_call(
         publish @ (Message::ForwardDistributionRequest { .. }
         | Message::SubmitDistributionStatement { .. }) => {
             (IoCall::child(serve_publish(local, peer, publish)), refused)
-        }
-        Message::FetchRangeSizes { set_id, ranges } => {
-            let local = local.map(|(node, _)| node);
-            let serve = ServeSizesOperation::new(local, peer, set_id, ranges);
-            (IoCall::child(serve), refused)
         }
         fetch @ Message::FetchRealmDocuments { .. } => (
             IoCall::child(serve_realm_documents(local, peer, fetch)),
