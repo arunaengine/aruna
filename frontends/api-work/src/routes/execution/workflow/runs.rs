@@ -235,7 +235,8 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
   bucket, or a placement on another node.
 - 403 without WRITE on the group's workflows or on the output, or without READ on an input.
 - 404 when the group or the version is not visible to the caller.
-- 409 with `table_bucket` when the output is a table bucket of the group."#,
+- 409 with `table_bucket` when the output is a table bucket of the group.
+- 503 when this realm server holds no job family shard, so it cannot admit the run's tasks."#,
     params(("Idempotency-Key" = Option<String>, Header, description = "Starts the run once; 1 to 256 bytes")),
     request_body(content = WorkflowRunRequest, example = json!({
         "group_id": "01JABCDEF0123456789ABCDEFG", "workflow_id": "01K8W1B3D5F7H9KMQ1S3V5X7Z2",
@@ -256,7 +257,8 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
         (status = 400, description = "An invalid request", body = ErrorResponse),
         (status = 403, description = "A missing permission", body = ErrorResponse),
         (status = 404, description = "The group or version is not visible", body = ErrorResponse),
-        (status = 409, description = "The key started another run, or the output is a table bucket", body = ErrorResponse)
+        (status = 409, description = "The key started another run, or the output is a table bucket", body = ErrorResponse),
+        (status = 503, description = "This node holds no job family shard", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -600,7 +602,8 @@ pub(super) async fn cancel(
   admin.
 - 404 for an unknown run or one the caller cannot read.
 - 409 while the run is queued, planning, running or cancelling on this node, or with
-  `table_bucket` when the saved output is a table bucket."#,
+  `table_bucket` when the saved output is a table bucket.
+- 503 when this realm server holds no job family shard, so it cannot admit the run's tasks."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
     responses(
         (status = 202, description = "The new run, queued", body = WorkflowRunBody, example = json!({
@@ -615,7 +618,8 @@ pub(super) async fn cancel(
         (status = 400, description = "The saved output bucket is missing or of another group", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's workflows", body = ErrorResponse),
         (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse),
-        (status = 409, description = "The run has not ended, or its output is a table bucket", body = ErrorResponse)
+        (status = 409, description = "The run has not ended, or its output is a table bucket", body = ErrorResponse),
+        (status = 503, description = "This node holds no job family shard", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -650,7 +654,8 @@ pub async fn resume_run(
 - 400 when the saved output bucket is missing or belongs to another group.
 - 404 for an unknown run or one the caller cannot read.
 - 409 while the run is queued, planning, running or cancelling, or with `table_bucket` when the
-  saved output is a table bucket."#,
+  saved output is a table bucket.
+- 503 when this realm server holds no job family shard, so it cannot admit the run's tasks."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
     responses(
         (status = 202, description = "The new run, queued", body = WorkflowRunBody, example = json!({
@@ -665,7 +670,8 @@ pub async fn resume_run(
         (status = 400, description = "The saved output bucket is missing or of another group", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's workflows", body = ErrorResponse),
         (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse),
-        (status = 409, description = "The run has not ended, or its output is a table bucket", body = ErrorResponse)
+        (status = 409, description = "The run has not ended, or its output is a table bucket", body = ErrorResponse),
+        (status = 503, description = "This node holds no job family shard", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
