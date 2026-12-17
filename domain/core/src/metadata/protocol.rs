@@ -794,6 +794,13 @@ pub enum MetadataTransportMessage {
             MetadataReadError,
         >,
     },
+    /// A member's node asks a coordinator for the sizes of ranges of a set, to admit itself
+    /// again without a caller; answered by `RangeSizes`.
+    FetchRangeSizes { set_id: Ulid, ranges: Vec<Ulid> },
+    /// The sizes of the asked ranges the node coordinates with complete counters.
+    RangeSizes {
+        result: Result<Vec<RangeSize>, SyncRefusal>,
+    },
 }
 
 /// PKCS8 PEM of the realm signing key; Debug never prints it.
@@ -1342,6 +1349,8 @@ pub fn transport_message_kind(message: &MetadataTransportMessage) -> &'static st
         MetadataTransportMessage::AppletStored { .. } => "applet_stored",
         MetadataTransportMessage::ReadWorkflowRun { .. } => "read_workflow_run",
         MetadataTransportMessage::WorkflowRunRead { .. } => "workflow_run_read",
+        MetadataTransportMessage::FetchRangeSizes { .. } => "fetch_range_sizes",
+        MetadataTransportMessage::RangeSizes { .. } => "range_sizes",
     }
 }
 

@@ -25,13 +25,15 @@ use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::distribution::accounting::{
     Charge, RangeAccount, RangeCounters, account_key, generation_key,
 };
+use aruna_core::structs::storage::distribution::capacity::{RangeSize, with_unopened};
 use aruna_core::structs::storage::distribution::fence::{LocalFence, RangeFence};
 use aruna_core::structs::storage::distribution::lifecycle::MAX_CURSOR_BYTES;
+use aruna_core::structs::storage::distribution::request::PublishRefusal;
 use aruna_core::structs::storage::distribution::snapshot::{
     DistributionSnapshot, DistributionView, OpenTransfer,
 };
 use aruna_core::structs::storage::distribution::statement::{
-    Statement, StatementClaim, StatementKind,
+    SignedStatement, Statement, StatementClaim, StatementKind,
 };
 use aruna_core::structs::storage::distribution::{
     DistributionBinding, DistributionMember, KeyRange, MemberState, MetadataCoverage,
@@ -41,22 +43,26 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 use ulid::Ulid;
 
+use super::forward::member_admission;
 use super::purge_steps::{
     ClearSetOperation, DeleteRowsOperation, DropResumeOperation, PurgeError, PurgeRangeOperation,
     PurgeRestOperation, PurgeTarget, Purged, RangeUploadsOperation, ReadRowOperation,
 };
 use super::status_view::{ReadViewOperation, StatusError};
+use crate::distribution::admit::{AdmitError, AdmitOperation};
 use crate::distribution::fence_row::{FenceChange, FenceError, UpdateFenceOperation};
 use crate::distribution::imports::{
     FencedImportsOperation, FetchImportsOperation, ImportError, KeepResumeOperation,
 };
 use crate::distribution::roots::{RootsCheckOperation, RootsError, RootsOutcome, Sweep};
 use crate::distribution::split::{accounting_settled, lineage};
-use crate::distribution::submit::{StateOperation, Stated};
+use crate::distribution::submit::{StateOperation, Stated, SubmitOperation};
 use crate::replication::members::{OwesFanoutOperation, RecordError};
 use crate::s3::bucket::delete::{DeleteBucketError, DeleteBucketOperation};
 use crate::s3::usage::{MarkDirtyOperation, dirty_rows};
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
+use aruna_core::metadata::protocol::MetadataTransportMessage;
+use aruna_ops_identity::forward::transport::{peer_answer, peer_call};
 
 /// Sets one pass looks at, and purge pages it spends at most.
 const SET_BATCH: usize = 16;
@@ -138,6 +144,8 @@ pub(super) struct TendLifecycleOperation {
     current: Option<(Vec<u8>, Vec<u8>, Ulid)>,
     budget: usize,
     waiting: bool,
+    /// The bytes this node may store, for the admissions it retries.
+    capacity: Option<u64>,
 }
 
 /// What the pending call of a lifecycle pass answers.
@@ -195,7 +203,13 @@ impl TendLifecycleOperation {
             current: None,
             budget: PURGE_PAGES,
             waiting: false,
+            capacity: None,
         }
+    }
+
+    pub(super) fn with_capacity(mut self, capacity: Option<u64>) -> Self {
+        self.capacity = capacity;
+        self
     }
 
     fn finish(&mut self, poll: bool) -> Passing {
@@ -236,7 +250,9 @@ impl TendLifecycleOperation {
         };
         let sweeps = self.cursors.sweeps.clone();
         let ids = (self.realm_id, self.local);
+        let tag = <[u8; 8]>::try_from(seen.as_slice()).map_or(0, u64::from_be_bytes);
         let work = SetWorkOperation::new(ids, set_id, self.budget, sweeps);
+        let work = work.with_admission(self.capacity, tag);
         self.current = Some((key, seen, set_id));
         self.step = PassStep::Set;
         Ok(Next::Call(IoCall::child(work)))
@@ -334,6 +350,9 @@ struct SetWorkOperation {
     parts: VecDeque<Part>,
     left: Left,
     changed: Vec<(Ulid, Option<Sweep>)>,
+    capacity: Option<u64>,
+    /// The revision the set's marker names; a refused admission names the one it answered.
+    tag: u64,
 }
 
 /// What the pending call of one set's work answers.
@@ -350,6 +369,7 @@ enum Part {
     Leave,
     HandOver(OpenTransfer),
     TakeOver(OpenTransfer),
+    Admit,
     Reclaim,
 }
 
@@ -405,7 +425,14 @@ impl SetWorkOperation {
             parts: VecDeque::new(),
             left: Left::Settled,
             changed: Vec::new(),
+            capacity: None,
+            tag: 0,
         }
+    }
+
+    fn with_admission(mut self, capacity: Option<u64>, tag: u64) -> Self {
+        (self.capacity, self.tag) = (capacity, tag);
+        self
     }
 
     fn settled(&self) -> Next<Worked> {
@@ -417,6 +444,10 @@ impl SetWorkOperation {
             return Ok(self.settled());
         };
         let snapshot = &view.head.snapshot;
+        // A refused admission's copies show only in the revision it answered.
+        if snapshot.number < self.tag {
+            return Ok(worked(Left::Waiting, self.budget));
+        }
         if !(snapshot.config.members.iter()).any(|m| m.node_id == self.local) {
             return Ok(self.settled());
         }
@@ -466,6 +497,13 @@ impl SetWorkOperation {
                 self.parts.push_back(Part::TakeOver(open.clone()));
             }
         }
+        let copying = (scope.snapshot.lifecycle.fills.iter())
+            .any(|fill| fill.member_id == member_id && !fill.admitted);
+        let unadmitted = scope.member.incarnation.is_none() || copying;
+        let staying = scope.member.state != MemberState::Leaving;
+        if unadmitted && staying && scope.binding.is_some() && !conflicted {
+            self.parts.push_back(Part::Admit);
+        }
         if !conflicted {
             self.parts.push_back(Part::Reclaim);
         }
@@ -488,6 +526,10 @@ impl SetWorkOperation {
             Part::TakeOver(open) => {
                 let sweep = self.sweeps.get(&open.transfer_id).cloned();
                 IoCall::child(TakeOverOperation::new(scope, open, self.budget, sweep))
+            }
+            Part::Admit => {
+                let retry = RetryAdmissionOperation::new(scope, self.capacity, self.budget);
+                IoCall::child(retry)
             }
             Part::Reclaim => IoCall::child(ReclaimOperation::new(scope, self.budget)),
         }))
@@ -1163,6 +1205,122 @@ impl TakeOverOperation {
     }
 }
 
+/// Admits this node's member again after a refusal that ends by itself: asks each other
+/// coordinator for the sizes of the member's ranges, admits against this node's record and
+/// submits the statement. Such a refusal again leaves it waiting for the next pass.
+#[derive(Debug, PartialEq)]
+struct RetryAdmissionOperation {
+    scope: SetScope,
+    capacity: Option<u64>,
+    budget: usize,
+    asks: VecDeque<(NodeId, Vec<Ulid>)>,
+    sizes: Vec<RangeSize>,
+    step: RetryStep,
+}
+
+/// What the pending call of an admission retry answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RetryStep {
+    Sizes(NodeId),
+    Admit,
+    Submit,
+}
+
+impl Operation for RetryAdmissionOperation {
+    type Output = Worked;
+    type Error = PurgeError;
+
+    fn first(&mut self) -> Working {
+        self.next_ask()
+    }
+
+    fn next(&mut self, result: IoResult) -> Working {
+        let set_id = self.scope.set_id;
+        match self.step {
+            RetryStep::Sizes(node_id) => {
+                match peer_answer(result)? {
+                    Ok(MetadataTransportMessage::RangeSizes { result: Ok(sizes) }) => {
+                        self.sizes.extend(sizes)
+                    }
+                    Ok(_) => warn!(%set_id, %node_id, "A coordinator reported no range sizes"),
+                    Err(error) => warn!(%set_id, %node_id, %error, "A coordinator was not reached"),
+                }
+                self.next_ask()
+            }
+            RetryStep::Admit => match result.child::<SignedStatement, AdmitError>()? {
+                Ok(statement) => {
+                    let ids = Some((self.scope.local, self.scope.realm_id));
+                    let publisher = self.scope.snapshot.root.publisher;
+                    let submit = SubmitOperation::new(ids, publisher, statement);
+                    self.step = RetryStep::Submit;
+                    Ok(Next::Call(IoCall::child(submit)))
+                }
+                Err(error) => {
+                    warn!(%set_id, %error, "This node's admission was refused again");
+                    Ok(worked(retried(&error), self.budget))
+                }
+            },
+            RetryStep::Submit => {
+                if let Err(refusal) = result.child::<(), PublishRefusal>()? {
+                    warn!(%set_id, %refusal, "The publisher did not take this node's admission");
+                    return Ok(worked(Left::Waiting, self.budget));
+                }
+                Ok(worked(Left::Settled, self.budget))
+            }
+        }
+    }
+}
+
+impl RetryAdmissionOperation {
+    fn new(scope: SetScope, capacity: Option<u64>, budget: usize) -> Self {
+        let (snapshot, member_id) = (&scope.snapshot, scope.member.member_id);
+        let mut asks: Vec<(NodeId, Vec<Ulid>)> = Vec::new();
+        for range in snapshot.held_ranges(member_id) {
+            let coordinator = snapshot.member(range.coordinator);
+            let other = coordinator.filter(|coordinator| coordinator.member_id != member_id);
+            let Some(node_id) = other.map(|coordinator| coordinator.node_id) else {
+                continue;
+            };
+            match asks.iter_mut().find(|(asked, _)| *asked == node_id) {
+                Some((_, ranges)) => ranges.push(range.range_id),
+                None => asks.push((node_id, vec![range.range_id])),
+            }
+        }
+        Self {
+            scope,
+            capacity,
+            budget,
+            asks: asks.into(),
+            sizes: Vec::new(),
+            step: RetryStep::Admit,
+        }
+    }
+
+    /// Asks the next coordinator for its sizes; once each was asked, admits the member.
+    fn next_ask(&mut self) -> Working {
+        let set_id = self.scope.set_id;
+        while let Some((node_id, ranges)) = self.asks.pop_front() {
+            let ask = MetadataTransportMessage::FetchRangeSizes { set_id, ranges };
+            match peer_call(node_id, &ask) {
+                Ok(call) => {
+                    self.step = RetryStep::Sizes(node_id);
+                    return Ok(Next::Call(call));
+                }
+                Err(error) => warn!(%set_id, %node_id, %error, "A coordinator was not asked"),
+            }
+        }
+        let snapshot = &self.scope.snapshot;
+        let sizes = with_unopened(snapshot, &self.sizes);
+        let node = (self.scope.local, self.scope.realm_id);
+        let member_id = self.scope.member.member_id;
+        let Some(config) = member_admission(node, self.capacity, snapshot, member_id, sizes) else {
+            return Ok(worked(Left::Settled, self.budget));
+        };
+        self.step = RetryStep::Admit;
+        Ok(Next::Call(IoCall::child(AdmitOperation::new(config))))
+    }
+}
+
 /// Purges a range this node fenced for a transfer, or each range split from it, once the record
 /// no longer lists it as a byte holder, the range is ready and has at least as many ready byte
 /// copies without this node as it had at the fence.
@@ -1567,6 +1725,20 @@ fn worked(left: Left, budget: usize) -> Next<Worked> {
         budget,
         sweeps: Vec::new(),
     })
+}
+
+/// A refusal that ends by itself keeps the set waiting for the next pass; any other one is
+/// the administrator's to resolve.
+fn retried(error: &AdmitError) -> Left {
+    match error {
+        AdmitError::Reclaiming(_)
+        | AdmitError::Retired(_)
+        | AdmitError::UsageIncomplete
+        | AdmitError::SizeUnknown(_)
+        | AdmitError::SignUnavailable(_)
+        | AdmitError::Storage(_) => Left::Waiting,
+        _ => Left::Settled,
+    }
 }
 
 /// The ranges `member` fenced and gave away, split children included, and whether each keeps
@@ -2791,6 +2963,75 @@ mod tests {
             postcard::from_bytes::<Watermark>(&bytes).unwrap(),
             watermark
         );
+    }
+
+    #[test]
+    fn admission_retry_ends() {
+        // A refused copy of the upper range is admitted again from this node's record: its
+        // coordinator reports the size, a refusal that ends by itself keeps the set waiting,
+        // and a statement the publisher takes settles it.
+        use aruna_core::calls::ChildOutcome;
+        use aruna_core::events::{Event, MetadataAnswer, NetEvent};
+        use aruna_core::metadata::protocol::encode_message;
+        let (record, _) = crate::distribution::test_record::replicated(true, 1);
+        let upper = record.config.ranges[1].range_id;
+        let scope = SetScope {
+            realm_id: realm(),
+            local: secret(1).public(),
+            set_id: record.set_id(),
+            member: record.member(member(1)).unwrap().clone(),
+            binding: Some(binding(&record, 1, 5)),
+            snapshot: record.clone(),
+        };
+        let size = RangeSize {
+            range_id: upper,
+            ..RangeSize::default()
+        };
+        let reply = MetadataTransportMessage::RangeSizes {
+            result: Ok(vec![size]),
+        };
+        let answer = || {
+            let answer = MetadataAnswer {
+                peer: secret(2).public(),
+                elapsed: Duration::ZERO,
+                result: Ok(encode_message(&reply).unwrap()),
+            };
+            IoResult::Event(Box::new(Event::Net(NetEvent::MetadataAnswer(Box::new(answer)))))
+        };
+        let asked = |retry: &mut RetryAdmissionOperation| {
+            assert!(matches!(retry.first(), Ok(Next::Call(IoCall::Effect(_)))));
+            let admit = retry.next(answer());
+            assert!(matches!(admit, Ok(Next::Call(IoCall::Child(_)))), "then it admits");
+            assert_eq!(retry.sizes, vec![size]);
+        };
+        let mut waiting = RetryAdmissionOperation::new(scope.clone(), None, 4);
+        let coordinator = (secret(2).public(), vec![upper]);
+        assert_eq!(waiting.asks, VecDeque::from([coordinator]));
+        asked(&mut waiting);
+        let refused = Err::<SignedStatement, _>(AdmitError::Reclaiming(upper));
+        let refused = IoResult::Child(ChildOutcome::new(refused));
+        assert_eq!(waiting.next(refused), Ok(worked(Left::Waiting, 4)));
+
+        let mut taken = RetryAdmissionOperation::new(scope, None, 4);
+        asked(&mut taken);
+        let statement = Statement::admit(realm(), record.set_id(), member(1), 5, [7; 32]);
+        let signed = Ok::<_, AdmitError>(statement.sign(&secret(1)));
+        let submit = taken.next(IoResult::Child(ChildOutcome::new(signed)));
+        assert!(matches!(submit, Ok(Next::Call(IoCall::Child(_)))), "it is submitted");
+        let accepted = IoResult::Child(ChildOutcome::new(Ok::<(), PublishRefusal>(())));
+        assert_eq!(taken.next(accepted), Ok(worked(Left::Settled, 4)));
+    }
+
+    #[test]
+    fn marker_awaits_record() {
+        // A refused admission marked the set with the revision it answered; a pass over an
+        // older record of this node waits instead of settling the marker.
+        let (record, _) = record(true);
+        let ids = (realm(), secret(1).public());
+        let work = SetWorkOperation::new(ids, record.set_id(), 4, BTreeMap::new());
+        let mut work = work.with_admission(None, record.number + 1);
+        assert!(matches!(work.first(), Ok(Next::Call(IoCall::Child(_)))));
+        assert_eq!(work.next(view_answer(&record)), Ok(worked(Left::Waiting, 4)));
     }
 
     #[test]

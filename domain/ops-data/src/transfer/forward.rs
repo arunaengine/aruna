@@ -5,6 +5,7 @@
 
 // Only the publisher accepts them (D33). Nothing is queued.
 
+use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -12,21 +13,28 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::PeerAuthRefusal;
 use aruna_core::heartbeat::Here;
 use aruna_core::id::NodeId;
+use aruna_core::keyspaces::DISTRIBUTION_LIFECYCLE_KEYSPACE;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::{NodeRealm, RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::blob::{BucketInfo, bucket_permission_path};
+use aruna_core::structs::storage::distribution::accounting::RangeCounters;
 use aruna_core::structs::storage::distribution::capacity::RangeSize;
 use aruna_core::structs::storage::distribution::request::PublishRefusal;
-use aruna_core::structs::storage::distribution::snapshot::{DistributionSnapshot, SignedSnapshot};
+use aruna_core::structs::storage::distribution::snapshot::{
+    DistributionSnapshot, DistributionView, SignedSnapshot,
+};
 use aruna_core::structs::storage::distribution::statement::SignedStatement;
-use aruna_core::structs::storage::distribution::{DistributionBinding, DistributionMember};
+use aruna_core::structs::storage::distribution::{DistributionBinding, DistributionMember, KeyRange};
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::synced_folder::SyncRefusal;
 use tracing::warn;
 use ulid::Ulid;
 
+use super::lifecycle::RangeCountersOperation;
+use super::purge_steps::PurgeError;
+use super::status_view::{ReadViewOperation, StatusError};
 use crate::distribution::admit::{AdmitConfig, AdmitError, AdmitOperation};
 use crate::distribution::publish::PublishError;
 use crate::distribution::split::lineage;
@@ -208,6 +216,7 @@ enum AdmitStep {
     Existing,
     Admit,
     Remove,
+    Mark,
 }
 
 type Admitting = Result<Next<SignedStatement>, SyncRefusal>;
@@ -261,6 +270,13 @@ impl Operation for AdmitMemberOperation {
             AdmitStep::Admit => self.admitted(result.child::<SignedStatement, AdmitError>()?),
             AdmitStep::Remove => {
                 result.child::<(), StorageError>()?.ok();
+                Err(self.refused.take().ok_or(IoError::Unfinished)?)
+            }
+            AdmitStep::Mark => {
+                if let Err(error) = result.done() {
+                    let set_id = self.signed.snapshot.set_id();
+                    warn!(%set_id, %error, "A refused admission was not marked for a retry");
+                }
                 Err(self.refused.take().ok_or(IoError::Unfinished)?)
             }
         }
@@ -352,31 +368,10 @@ impl AdmitMemberOperation {
     }
 
     fn admit(&mut self) -> Admitting {
-        let (node_id, realm_id) = self.node()?;
-        let member = self.member()?;
-        let snapshot = &self.signed.snapshot;
-        let admit = AdmitConfig {
-            realm_id,
-            node_id,
-            bucket: snapshot.config.bucket.clone(),
-            set_id: snapshot.set_id(),
-            member_id: self.member_id,
-            intent: member.intent,
-            ranges: (snapshot.held_ranges(self.member_id).into_iter())
-                .cloned()
-                .collect(),
-            strategy: member.strategy,
-            coverage: member.coverage,
-            sizes: self.sizes.clone(),
-            capacity: self.capacity,
-            fills: (snapshot.lifecycle.fills.iter())
-                .filter(|fill| fill.member_id == self.member_id && !fill.admitted)
-                .cloned()
-                .collect(),
-            ancestors: (snapshot.held_ranges(self.member_id).into_iter())
-                .map(|range| (range.range_id, lineage(Some(snapshot), range).split_off(1)))
-                .collect(),
-        };
+        let (node, snapshot) = (self.node()?, &self.signed.snapshot);
+        let sizes = self.sizes.clone();
+        let admit = member_admission(node, self.capacity, snapshot, self.member_id, sizes);
+        let admit = admit.ok_or(SyncRefusal::NotFound)?;
         self.step = AdmitStep::Admit;
         Ok(Next::Call(IoCall::child(AdmitOperation::new(admit))))
     }
@@ -392,6 +387,13 @@ impl AdmitMemberOperation {
                 | AdmitError::InsufficientCapacity { .. }
                 | AdmitError::SizeUnknown(_)
         );
+        let passing = matches!(
+            error,
+            AdmitError::Reclaiming(_)
+                | AdmitError::Retired(_)
+                | AdmitError::UsageIncomplete
+                | AdmitError::SizeUnknown(_)
+        );
         // A refusal with a reason tells the administrator what the retry waits for.
         let refusal = match error {
             AdmitError::BindingChanged(_)
@@ -402,7 +404,19 @@ impl AdmitMemberOperation {
             | AdmitError::Retired(_) => SyncRefusal::Invalid(error.to_string()),
             _ => SyncRefusal::Unavailable,
         };
-        if !capacity_refused || self.member()?.incarnation.is_some() {
+        let admitted = self.member()?.incarnation.is_some();
+        if passing && (admitted || !capacity_refused) {
+            // The set's lifecycle marker makes this node's own pass admit the member again
+            // once the refusal ends; its revision keeps the pass waiting for that record.
+            let snapshot = &self.signed.snapshot;
+            let key = snapshot.set_id().to_bytes().to_vec();
+            let tag = snapshot.number.to_be_bytes().to_vec();
+            let marker = (DISTRIBUTION_LIFECYCLE_KEYSPACE, key.into(), tag.into());
+            self.refused = Some(refusal);
+            self.step = AdmitStep::Mark;
+            return Ok(Next::Call(IoCall::Write(vec![marker])));
+        }
+        if !capacity_refused || admitted {
             return Err(refusal);
         }
         // A member never admitted holds nothing, so its bucket goes and a new create may use
@@ -414,6 +428,123 @@ impl AdmitMemberOperation {
         self.step = AdmitStep::Remove;
         Ok(Next::Call(IoCall::child(remove)))
     }
+}
+
+/// A coordinator's answer to a member node's size request: the sizes of the asked ranges it
+/// coordinates with complete counters, for a node the set's record names as a member.
+#[derive(Debug, PartialEq)]
+pub struct ServeSizesOperation {
+    local: Option<NodeId>,
+    peer: NodeId,
+    set_id: Ulid,
+    ranges: VecDeque<Ulid>,
+    current: Option<Ulid>,
+    sizes: Vec<RangeSize>,
+}
+
+impl Operation for ServeSizesOperation {
+    type Output = MetadataTransportMessage;
+    type Error = IoError;
+
+    fn first(&mut self) -> Served {
+        let read = ReadViewOperation {
+            set_id: self.set_id,
+        };
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Served {
+        if let Some(range_id) = self.current.take() {
+            let counters = result.child::<Option<RangeCounters>, PurgeError>()?;
+            if let Ok(Some(counters)) = counters {
+                let count = |value: i128| u64::try_from(value.max(0)).unwrap_or(u64::MAX);
+                let objects = counters.versions.saturating_add(counters.delete_markers);
+                self.sizes.push(RangeSize {
+                    range_id,
+                    bytes: count(counters.logical_bytes),
+                    objects: count(objects),
+                });
+            }
+            return Ok(self.next_range());
+        }
+        let view = result.child::<Option<DistributionView>, StatusError>()?;
+        let Ok(Some(view)) = view.map(|view| view.filter(|view| !view.conflicted())) else {
+            return Ok(Next::Done(sizes_answer(Err(SyncRefusal::NotFound))));
+        };
+        let snapshot = view.snapshot();
+        if !(snapshot.config.members.iter()).any(|member| member.node_id == self.peer) {
+            return Ok(Next::Done(sizes_answer(Err(SyncRefusal::Unauthorized))));
+        }
+        let local = self.local;
+        let coordinated = |range_id: &Ulid| {
+            (snapshot.config.ranges.iter()).any(|range| {
+                range.range_id == *range_id
+                    && snapshot.member(range.coordinator).map(|m| m.node_id) == local
+            })
+        };
+        let asked = std::mem::take(&mut self.ranges);
+        self.ranges = asked.into_iter().filter(coordinated).collect();
+        Ok(self.next_range())
+    }
+}
+
+impl ServeSizesOperation {
+    pub fn new(local: Option<NodeId>, peer: NodeId, set_id: Ulid, ranges: Vec<Ulid>) -> Self {
+        Self {
+            local,
+            peer,
+            set_id,
+            ranges: ranges.into(),
+            current: None,
+            sizes: Vec::new(),
+        }
+    }
+
+    fn next_range(&mut self) -> Next<MetadataTransportMessage> {
+        let Some(range_id) = self.ranges.pop_front() else {
+            return Next::Done(sizes_answer(Ok(std::mem::take(&mut self.sizes))));
+        };
+        self.current = Some(range_id);
+        let read = RangeCountersOperation::new(self.set_id, range_id);
+        Next::Call(IoCall::child(read))
+    }
+}
+
+/// What a member admission checks and opens on this node: the member's ranges, its copies not
+/// admitted yet and their ancestry from `snapshot`, with the ranges' expected `sizes`.
+pub(super) fn member_admission(
+    (node_id, realm_id): (NodeId, RealmId),
+    capacity: Option<u64>,
+    snapshot: &DistributionSnapshot,
+    member_id: Ulid,
+    sizes: Vec<RangeSize>,
+) -> Option<AdmitConfig> {
+    let member = snapshot.member(member_id)?;
+    let held = snapshot.held_ranges(member_id);
+    Some(AdmitConfig {
+        realm_id,
+        node_id,
+        bucket: snapshot.config.bucket.clone(),
+        set_id: snapshot.set_id(),
+        member_id,
+        intent: member.intent,
+        ranges: held.iter().copied().cloned().collect(),
+        strategy: member.strategy,
+        coverage: member.coverage,
+        sizes,
+        capacity,
+        fills: (snapshot.lifecycle.fills.iter())
+            .filter(|fill| fill.member_id == member_id && !fill.admitted)
+            .cloned()
+            .collect(),
+        ancestors: (held.iter())
+            .map(|range| (range.range_id, lineage(Some(snapshot), range).split_off(1)))
+            .collect(),
+    })
+}
+
+fn sizes_answer(result: Result<Vec<RangeSize>, SyncRefusal>) -> MetadataTransportMessage {
+    MetadataTransportMessage::RangeSizes { result }
 }
 
 /// Deletes the bucket of the name while it still carries this member's binding; a bucket that
