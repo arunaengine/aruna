@@ -866,7 +866,7 @@ fn classifies_submit_refusals() {
             let label = format!("{refusal:?}, local {local_only}");
             let outcome = match refused_step(local_only, refusal) {
                 TaskStep::Adopted(_) => Adopt,
-                TaskStep::Queued => Wait,
+                TaskStep::Queued | TaskStep::Quota => Wait,
                 TaskStep::Finished(finished) if finished.retryable => Retry,
                 TaskStep::Finished(_) => Final,
                 other => panic!("{label}: unexpected step {other:?}"),
@@ -875,6 +875,145 @@ fn classifies_submit_refusals() {
             assert_eq!(outcome, expected, "{label}");
         }
     }
+}
+
+// A child that asks for more than one job may ever use ends the task on both paths at once, for
+// good and with the limit in its reason, where a group quota only makes the realm path wait.
+#[test]
+fn refuses_job_quota() {
+    use aruna_core::compute::quota::{QuotaDenied, QuotaDimension, QuotaScope};
+
+    let denied = QuotaDenied {
+        scope: QuotaScope::Job,
+        dimension: QuotaDimension::CpuCores,
+        observed: 0,
+        requested: 8,
+        limit: 4,
+    };
+    let text =
+        "compute quota denied: Job CpuCores quota exceeded: 8 requested, 0 in use, 4 allowed";
+    for local_only in [false, true] {
+        let refusal = SubmitJobError::QuotaDenied(denied);
+        let TaskStep::Finished(finished) = refused_step(local_only, refusal) else {
+            panic!("a job quota ends the task, local {local_only}");
+        };
+        assert_eq!(finished.error.as_deref(), Some(text));
+        assert!(!finished.retryable, "final, local {local_only}");
+    }
+}
+
+// A child refused for its group's quota reads the members' heartbeats after the wait and is sent
+// again with the fresh ones, so a peer whose job ended no longer holds the task back.
+#[test]
+fn refreshes_peer_demand() {
+    use crate::jobs::demand::merge_view;
+    use aruna_core::compute::quota::{
+        ComputeDemandSnapshot, ComputeQuota, DemandFamily, DemandGroup, admits,
+    };
+    use aruna_core::heartbeat::{HeldHeartbeat, HolderFacts, NodeHeartbeat};
+    use aruna_core::structs::execution::job::family::{EffectiveResources, SubmissionId};
+    use aruna_core::structs::identity::realm::RealmNodeKind;
+    use aruna_core::structs::storage::node_info::NodeUtilization;
+
+    let (run, peer) = (sample_run(), node(2));
+    let resources = EffectiveResources {
+        cpu_cores: 1,
+        ram_bytes: 0,
+        disk_bytes: 0,
+        max_walltime_ms: 1,
+        preemptible: false,
+        gpus: 0,
+    };
+    let held = |families: Vec<DemandFamily>| HeldHeartbeat {
+        node_id: peer,
+        heartbeat: NodeHeartbeat {
+            realm_id: ingress().realm_id,
+            epoch: Default::default(),
+            sequence: 1,
+            utilization: NodeUtilization {
+                storage_bytes_used: 0,
+                documents_held: None,
+                load_permille: None,
+                heartbeat_at_ms: 0,
+                download_slots: None,
+                storage_capacity_bytes: None,
+            },
+            availability: Vec::new(),
+            reservation: Default::default(),
+            demand: ComputeDemandSnapshot {
+                groups: vec![DemandGroup {
+                    group_id: run.group_id,
+                    families,
+                    truncated: false,
+                }],
+                ..Default::default()
+            },
+            jobs: None,
+        },
+        age_ms: 0,
+        received_at_ms: 0,
+    };
+    let busy = held(vec![DemandFamily {
+        submission_id: SubmissionId([1; 32]),
+        request_digest: [2; 32],
+        resources,
+    }]);
+    let idle = held(Vec::new());
+    let mut config = RealmConfigDocument::new(ingress().realm_id, Vec::new(), 5);
+    config.ensure_node(ingress().local, RealmNodeKind::Server);
+    config.ensure_node(peer, RealmNodeKind::Server);
+    let members = config.sync_eligible_nodes().expect("realm members");
+    // The group may hold one job: the peer's job fills it, and the task's child needs the slot.
+    let quota = ComputeQuota {
+        max_jobs: Some(1),
+        ..ComputeQuota::default()
+    };
+    let judge = |fresh: &BTreeMap<NodeId, HeldHeartbeat>| {
+        let local = ComputeDemandSnapshot::default();
+        let (view, truncated) = merge_view(local, &members, ingress().local, fresh, &run.group_id);
+        assert!(!truncated, "every member has a fresh heartbeat");
+        admits(&view, &quota, &resources)
+    };
+
+    let first = IngressNode {
+        fresh: BTreeMap::from([(peer, busy)]),
+        ..ingress()
+    };
+    let denied = judge(&first.fresh).unwrap_err();
+    let mut task = RunTaskOperation::new(run.clone(), first, Box::new(start_task()));
+    task.stamp(5);
+    task.step = TaskStep::Submit;
+    let refusal = Err::<AcceptedSubmission, _>(SubmitJobError::from(denied));
+    let refused = task.next(child(refusal));
+    assert!(
+        matches!(refused, Ok(Next::Call(IoCall::Delay(_)))),
+        "{refused:?}"
+    );
+    let read = GetConfigOperation::new(ingress().realm_id);
+    let woke = task.next(IoResult::Woke);
+    assert_eq!(woke, Ok(Next::Call(IoCall::child(read))));
+    let ask = HeartbeatEffect::Holders {
+        holders: members.clone(),
+        now_ms: 5,
+    };
+    let heartbeats = IoCall::net(NetEffect::Heartbeat(Box::new(ask)));
+    let asked = task.next(child(Ok::<_, GetConfigError>(config)));
+    assert_eq!(asked, Ok(Next::Call(heartbeats)));
+    let facts = HolderFacts {
+        local: ingress().local,
+        realm_id: ingress().realm_id,
+        held: vec![idle.clone()],
+        avoided: Vec::new(),
+    };
+    let holders = HeartbeatEvent::Holders(Box::new(facts));
+    let event = Event::Net(NetEvent::Heartbeat(holders));
+    let resent = task.next(IoResult::Event(Box::new(event)));
+    assert!(
+        matches!(resent, Ok(Next::Call(IoCall::Read(_)))),
+        "{resent:?}"
+    );
+    assert_eq!(task.node.fresh, BTreeMap::from([(peer, idle)]));
+    assert_eq!(judge(&task.node.fresh), Ok(()));
 }
 
 // A task submits its child into a family this coordinator holds, whatever family the child's own

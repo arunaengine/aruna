@@ -35,6 +35,9 @@ use crate::jobs::store::mutation_error::JobMutationError;
 use crate::jobs::store::row_calls;
 use crate::workflows::CatalogError;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::effects::NetEffect;
+use aruna_core::events::{Event, NetEvent};
+use aruna_core::heartbeat::{HeartbeatEffect, HeartbeatEvent, MAX_HEARTBEAT_AGE};
 use aruna_core::id::NodeId;
 use aruna_core::job_request::{SubmissionScope, SubmitJobError, SubmitJobResult};
 use aruna_core::keyspaces::{BUCKET_ENCRYPTION_KEYSPACE, RUN_LOG_KEYSPACE, WORKFLOW_TASK_KEYSPACE};
@@ -105,6 +108,12 @@ enum TaskStep {
     Lookup,
     Copy(Box<Copying>, RunFile),
     Queued,
+    /// The wait of a child its group's quota refused, before the realm's members are read.
+    Quota,
+    /// The realm config read that names the members whose demand the next submission judges.
+    Members,
+    /// The members' heartbeats; the fresh ones are the view the next submission judges with.
+    Demand,
     CheckAccess(Box<ExecutionSpec>, Vec<(String, String)>),
     CheckWrite(Box<ExecutionSpec>, Vec<(String, String)>),
     CheckEncryption(Box<ExecutionSpec>),
@@ -178,6 +187,16 @@ impl Operation for RunTaskOperation {
                 }
                 self.submit()
             }
+            TaskStep::Quota => match result {
+                IoResult::Woke => self.read_members(),
+                other => Err(IoError::Unexpected {
+                    expected: "IoResult::Woke",
+                    got: other.label(),
+                }
+                .into()),
+            },
+            TaskStep::Members => self.ask_peers(result),
+            TaskStep::Demand => self.refresh_view(result),
             TaskStep::CheckAccess(spec, pending) => match bucket_answer(result) {
                 Ok(_) => self.check_access(spec, pending),
                 Err(CatalogError::Forbidden | CatalogError::NotFound) => {
@@ -651,12 +670,12 @@ impl RunTaskOperation {
             Ok(accepted) => accepted.job_id,
             // Another attempt of this node submitted the child already; it is the same task.
             Err(SubmitJobError::JobPlanConflict { existing_job_id }) => existing_job_id,
-            Err(SubmitJobError::QuotaDenied(denied)) => {
-                // A refused quota is a wait, never a failure of the task.
+            Err(SubmitJobError::QuotaDenied(denied)) if denied.requested <= denied.limit => {
+                // Demand frees up as other jobs end; a request above the limit itself never fits.
                 self.waits += 1;
                 let delay = POLL_DELAY.saturating_mul(1 << self.waits.min(5));
                 warn!(run = %self.run.run_id, task = %self.request.name, %denied, "waiting for quota");
-                self.step = TaskStep::Queued;
+                self.step = TaskStep::Quota;
                 return Ok(Next::Call(IoCall::Delay(delay.min(QUOTA_DELAY_CAP))));
             }
             Err(error) => return self.refuse(error.to_string(), retryable_refusal(&error)),
@@ -695,6 +714,53 @@ impl RunTaskOperation {
         let mut task = self.record(RunState::Queued);
         task.child_job_id = Some(job_id);
         self.change(task, TaskStep::Adopted(job_id))
+    }
+
+    /// Reads the realm's members after a quota wait, so the next submission judges their demand
+    /// anew instead of the view the call arrived with.
+    fn read_members(&mut self) -> TaskNext {
+        self.step = TaskStep::Members;
+        let read = GetConfigOperation::new(self.node.realm_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    /// Asks for the members' heartbeats; an unread config empties the view, so a group cap
+    /// refuses until the members can be read again.
+    fn ask_peers(&mut self, result: IoResult) -> TaskNext {
+        let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+        let Ok(Ok(holders)) = config.map(|config| config.sync_eligible_nodes()) else {
+            self.node.fresh.clear();
+            return self.submit();
+        };
+        self.step = TaskStep::Demand;
+        let ask = HeartbeatEffect::Holders {
+            holders,
+            now_ms: self.now_ms,
+        };
+        let effect = NetEffect::Heartbeat(Box::new(ask));
+        Ok(Next::Call(IoCall::net(effect)))
+    }
+
+    /// Keeps the fresh heartbeats as the coordinator does when a call arrives; without a network
+    /// none is held.
+    fn refresh_view(&mut self, result: IoResult) -> TaskNext {
+        let held = match result.event()? {
+            Event::Net(NetEvent::Heartbeat(HeartbeatEvent::Holders(facts))) => facts.held,
+            Event::Net(NetEvent::Error(_)) => Vec::new(),
+            event => {
+                return Err(IoError::Unexpected {
+                    expected: "HeartbeatEvent::Holders",
+                    got: event.label(),
+                }
+                .into());
+            }
+        };
+        let max_age_ms = MAX_HEARTBEAT_AGE.as_millis() as u64;
+        self.node.fresh = (held.into_iter())
+            .filter(|held| held.age_ms <= max_age_ms)
+            .map(|held| (held.node_id, held))
+            .collect();
+        self.submit()
     }
 
     fn poll(&mut self, job_id: JobId) -> TaskNext {
@@ -1241,6 +1307,7 @@ fn retryable_refusal(error: &SubmitJobError) -> bool {
         | SubmitJobError::AuthorityDenied
         | SubmitJobError::InputDenied(_)
         | SubmitJobError::OutputDenied(_) => false,
+        SubmitJobError::QuotaDenied(denied) => denied.requested <= denied.limit,
         SubmitJobError::GroupWrite(_)
         | SubmitJobError::Storage(_)
         | SubmitJobError::Conversion(_)
@@ -1251,7 +1318,6 @@ fn retryable_refusal(error: &SubmitJobError) -> bool {
         | SubmitJobError::DocumentMissing
         | SubmitJobError::JobPlanConflict { .. }
         | SubmitJobError::TooManyOutputs { .. }
-        | SubmitJobError::QuotaDenied(_)
         | SubmitJobError::Composition(_)
         | SubmitJobError::ActiveJobLimit { .. }
         | SubmitJobError::Upload(_)

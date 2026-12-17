@@ -1594,9 +1594,12 @@ fn retry_drops_child() {
     assert_eq!(next, Ok(Next::Call(IoCall::child(lookup))));
 }
 
-// A child refused for quota waits and is sent again; a plan conflict names the child to adopt.
+// A child refused for quota waits and is sent again, with its view as it was when the members
+// cannot be read; a plan conflict names the child to adopt.
 #[test]
 fn waits_for_quota() {
+    use aruna_ops_identity::document_repository::GetConfigError;
+
     let run = sample_run();
     let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start_task()));
     task.stamp(5);
@@ -1622,7 +1625,10 @@ fn waits_for_quota() {
     let refused: Result<AcceptedSubmission, SubmitJobError> = Err(denied.into());
     let wait = task.next(child(refused)).unwrap();
     assert!(matches!(wait, Next::Call(IoCall::Delay(_))));
-    let recheck = task.next(IoResult::Woke).unwrap();
+    let members = task.next(IoResult::Woke).unwrap();
+    assert!(matches!(members, Next::Call(IoCall::Child(_))));
+    let unread = Err::<RealmConfigDocument, _>(GetConfigError::DocumentNotFound);
+    let recheck = task.next(child(unread)).unwrap();
     assert!(matches!(recheck, Next::Call(IoCall::Read(_))));
     let again = task.next(IoResult::Values(vec![None])).unwrap();
     assert!(matches!(again, Next::Call(IoCall::Child(_))));
