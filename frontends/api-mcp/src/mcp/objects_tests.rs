@@ -137,9 +137,14 @@ async fn changed_source_kept() {
     let info = crate::lookup::bucket_info(&node.state, BUCKET)
         .await
         .unwrap();
+    let first = versions(&node, "source.md").await;
+    let [ListVersionsItem::Version { version_id, .. }] = first.as_slice() else {
+        panic!("the seeded source has one version");
+    };
     let input = copy_input("source.md", "dest.md");
     let copied = server.copy_here(&node.owner, &input, (&info, &info)).await;
     let copied = copied.unwrap();
+    assert_eq!(copied.source_version_id, Some(version_id.to_string()));
     seed(&node, "source.md").await;
     let newer = versions(&node, "source.md").await;
     assert_eq!(newer.len(), 2);
@@ -149,6 +154,7 @@ async fn changed_source_kept() {
     let body = crate::mcp::refused(kept).structured_content.unwrap();
     assert_eq!(body["code"], "Conflict");
     let message = body["error"].as_str().unwrap();
+    assert!(message.contains("source changed"), "{message}");
     assert!(message.contains(&copied.version_id), "{message}");
     assert_eq!(versions(&node, "source.md").await, newer);
     assert_eq!(keys(&server, &node).await, ["dest.md", "source.md"]);

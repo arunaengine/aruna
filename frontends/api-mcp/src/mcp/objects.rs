@@ -168,7 +168,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Move one object to a key of an ordinary bucket on the same node: copy it, then delete the source key with a delete marker. Needs READ and WRITE on the source and WRITE on the destination. Distributed buckets, buckets on different nodes and offered directories are refused. The source key is deleted only while its newest version is still the one copied. When the source changed meanwhile or the delete fails, the source stays and the error names the copy, which stays too.",
+        description = "Move one object to a key of an ordinary bucket on the same node: copy it, then delete the source key with a delete marker. Needs READ and WRITE on the source and WRITE on the destination. Distributed buckets, buckets on different nodes and offered directories are refused. The destination must differ from the source, and source_version_id must be omitted: a move takes the latest version. The source key is deleted only while its newest version is still the one copied. When the head of the source changed meanwhile or the delete fails, the delete is skipped and the error names the copy, which stays.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -323,7 +323,7 @@ impl McpServer {
     }
 
     /// Deletes the source of a move only while its head is still the copied version. Otherwise
-    /// the source stays, and the error names the copy.
+    /// the delete is skipped, and the error names the copy.
     async fn delete_source(
         &self,
         auth: &AuthContext,
@@ -344,13 +344,16 @@ impl McpServer {
             Some(Err(DeleteObjectError::VersionChanged)) => Err(explained(
                 ServerError::Conflict("source changed".to_string()),
                 format!(
-                    "{copy}, but a newer version of the source was written meanwhile, so the \
-                     source key stays"
+                    "{copy}, but the head of the source key changed meanwhile, so the move did \
+                     not delete it"
                 ),
             )),
             _ => Err(explained(
                 ServerError::Conflict("source not deleted".to_string()),
-                format!("{copy}, but the source key was not deleted; delete it with delete_object"),
+                format!(
+                    "{copy}, but deleting the source key failed and its state is not known; \
+                     look at both keys before you delete one"
+                ),
             )),
         }
     }
