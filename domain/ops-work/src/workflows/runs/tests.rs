@@ -1190,7 +1190,13 @@ async fn fenced_run_waits() {
     let runs = runs().await;
     let record = runs.started().await;
     let fence = START_FENCE_KEY.to_vec();
-    write(&runs.fixture.context, COMPUTE_DEPARTURE_KEYSPACE, fence, Vec::new()).await;
+    write(
+        &runs.fixture.context,
+        COMPUTE_DEPARTURE_KEYSPACE,
+        fence,
+        Vec::new(),
+    )
+    .await;
     assert_eq!(runs.prepare(&record).await, Prepared::Fenced);
     assert!(runs.host.sessions().0.is_empty(), "no coordinator opened");
     let outcome = prepared_outcome(record.run_id, Prepared::Fenced);
