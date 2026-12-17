@@ -274,7 +274,10 @@ fn materialized_range_reads() {
 fn changed_file_refused() {
     // A linked file with other bytes than the version ends the read with an error, never with a
     // result that carries the version's ETag.
-    for range in [None, Some(ObjectRangeRequest::StartEnd { start: 2, end: 4 })] {
+    for range in [
+        None,
+        Some(ObjectRangeRequest::StartEnd { start: 2, end: 4 }),
+    ] {
         let mut operation = GetObjectOperation::new(GetObjectInput {
             bucket: "s3test".to_string(),
             key: "linked.txt".to_string(),

@@ -77,7 +77,9 @@ impl BlobHandler {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(error)) if error.kind() == ErrorKind::Unsupported => Ok(()),
             Ok(Err(error)) => Err(open_failure(error)),
-            Err(_) => Err(BlobError::ReadError("timed out opening the linked file".to_string())),
+            Err(_) => Err(BlobError::ReadError(
+                "timed out opening the linked file".to_string(),
+            )),
         }
     }
 

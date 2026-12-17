@@ -967,7 +967,8 @@ async fn refuses_later_change() {
     // The rewrite may land in the same clock tick, so its time is set apart explicitly.
     let path = share.path().join("raw/a.txt");
     let file = std::fs::File::options().write(true).open(path).unwrap();
-    file.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    file.set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
     let read = ranged(&handler, location, 0..4).await;
     assert_eq!(read, Err(BlobError::FileChanged));
 }

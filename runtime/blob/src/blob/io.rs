@@ -2346,7 +2346,10 @@ impl Verified {
     }
 
     fn streamed(&self) -> String {
-        format!("expected {} bytes but streamed {} bytes", self.expected.0, self.read)
+        format!(
+            "expected {} bytes but streamed {} bytes",
+            self.expected.0, self.read
+        )
     }
 
     /// A linked file changed outside Aruna; any other copy failed its integrity check.

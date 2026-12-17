@@ -1577,7 +1577,9 @@ impl GetObjectOperation {
     fn handle_received_blob(&mut self, event: Event) -> Turn {
         let mut blob = match event.into_blob() {
             Ok(BlobEvent::ReadFinished { blob, .. }) => blob,
-            Ok(BlobEvent::Error(BlobError::FileChanged)) => return Err(GetObjectError::FileChanged),
+            Ok(BlobEvent::Error(BlobError::FileChanged)) => {
+                return Err(GetObjectError::FileChanged);
+            }
             Ok(blob) => {
                 return Err(
                     self.unexpected("Event::Blob(BlobEvent::ReadFinished)", Event::blob(blob))
