@@ -1805,6 +1805,41 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn partial_reclaim_returns() {
+        // A range taken back while its reclaim stopped part way keeps its account. Fenced again,
+        // it is purged from its start, so a key written below the old cursor goes as well.
+        use crate::distribution::test_store::{account, apply, has_row, write};
+        use aruna_core::structs::storage::distribution::inventory::head_position;
+        let node = Returning::new().await;
+        let (set_id, range_id) = (node.record.set_id(), node.range_id());
+        node.install(&node.record).await;
+        node.admit(Vec::new()).await.unwrap();
+        let added = apply(&node.handle, write(set_id, "k5", 5, 10)).await;
+        assert_eq!(added, Ok(true));
+        node.fence(1).await;
+        node.install(&node.away()).await;
+        // Two pages: the open uploads, then the rows of "k5".
+        assert_eq!(node.reclaim(2).await, Left::Waiting);
+        assert!(!has_row(&node.handle, head_position(set_id, "k5")).await);
+        let kept = account(&node.handle, set_id, range_id).await;
+        assert!(kept.is_some(), "the purge stopped part way");
+        let fills = node.back().lifecycle.fills;
+        let reclaiming = Err(AdmitError::Reclaiming(range_id));
+        let refused = node.admit(fills.clone()).await;
+        assert_eq!(refused, reclaiming, "the record still gives it away");
+        node.install(&node.back()).await;
+        node.admit(fills).await.unwrap();
+        let added = apply(&node.handle, write(set_id, "k1", 1, 10)).await;
+        assert_eq!(added, Ok(true));
+        node.fence(2).await;
+        node.install(&node.away()).await;
+        assert_eq!(node.reclaim(64).await, Left::Settled);
+        let row = has_row(&node.handle, head_position(set_id, "k1")).await;
+        assert!(!row, "the key below the old cursor is purged");
+        assert!(account(&node.handle, set_id, range_id).await.is_none());
+    }
+
     #[test]
     fn reclaim_skips_return() {
         // Under the set's hold the reclaim reads the record before each page: a range the member
