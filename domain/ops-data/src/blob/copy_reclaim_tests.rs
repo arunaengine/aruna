@@ -979,6 +979,8 @@ async fn keeps_external_bytes() {
         b"v1".to_vec(),
     )
     .await;
+    let proof = proof_keys(imported.ulid, imported.blob_size).next().unwrap();
+    write(&context, FILE_PROOF_KEYSPACE, proof.to_vec(), vec![2]).await;
     let candidate = ReclaimCandidateKey::new(backend, EncodingClass::Raw, HASH);
     let queued = ReclaimCandidate {
         enqueued_at: SystemTime::UNIX_EPOCH,
@@ -1002,6 +1004,8 @@ async fn keeps_external_bytes() {
     );
     let version = read(&context, BACKEND_VERSION_KEYSPACE, backend_version).await;
     assert!(version.is_none());
+    // The proof of the file goes with its location.
+    assert!(read(&context, FILE_PROOF_KEYSPACE, proof.to_vec()).await.is_none());
     let (cleanups, _) = iter_prefix_page(
         &context.storage_handle,
         BLOB_CLEANUP_KEYSPACE,

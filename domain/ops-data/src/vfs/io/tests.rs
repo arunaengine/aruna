@@ -62,6 +62,13 @@ fn begun() -> VfsCommitOperation {
     operation
 }
 
+// A linked file with other bytes than the version fails for good, so NFS hints no retry.
+#[test]
+fn changed_file_fails() {
+    let error = read_error(GetObjectError::FileChanged);
+    assert!(matches!(error, VfsError::Storage(_)), "{error:?}");
+}
+
 #[test]
 fn clean_commit_skips() {
     // A clean instance is still admitted to write at its guarded size, then makes no checkpoint.

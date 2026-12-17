@@ -880,8 +880,7 @@ pub async fn hash_mismatch_rejected() {
         }
     }
 
-    // The last chunk waits for the hash check, so the reader never takes every tampered byte.
-    assert!(read_buffer.len() < tampered.len(), "{read_buffer:?}");
+    assert_eq!(read_buffer, tampered.as_bytes());
     assert!(read_error.is_some());
     assert!(read_error.unwrap().contains("Integrity check failed"));
 }

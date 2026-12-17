@@ -172,6 +172,37 @@ fn reservation_skipped() {
     assert_eq!(import.first(), Ok(Next::Done(Outcome::Skipped)));
 }
 
+// A hashed file brings its block hashes as the proof rows its version commits with.
+#[test]
+fn hash_keeps_proof() {
+    use aruna_core::structs::storage::proof::{FileProof, proof_key};
+    let location = BackendLocation {
+        backend: BackendRef::Group(Ulid::from_bytes([3; 16])),
+        storage_class: None,
+        root: String::new(),
+        storage_bucket: String::new(),
+        backend_path: "raw/a".to_string(),
+        ulid: Ulid::from_bytes([4; 16]),
+        format: Default::default(),
+        created_by: Default::default(),
+        created_at: SystemTime::UNIX_EPOCH,
+        staging: false,
+        partial: false,
+        blob_size: 4,
+        hashes: Default::default(),
+    };
+    let hashed = BlobEvent::ExternalHashed {
+        location: location.clone(),
+        version: None,
+        etag: None,
+        blocks: Some(vec![[9; 32]]),
+    };
+    let result = answer(Ok::<_, BlobError>(hashed));
+    let (_, _, _, proof) = super::reads::hashed_of(result, &object("raw/a")).unwrap();
+    let page = FileProof::Blocks(vec![[9; 32]]).to_bytes().unwrap();
+    assert_eq!(proof, vec![(proof_key(location.ulid, 0), Value::from(page))]);
+}
+
 // A listed file without a page decision reads its row first.
 #[test]
 fn object_reads_row() {
@@ -556,6 +587,7 @@ fn skips_refused_conditional() {
             location: make_location(),
             version: None,
             etag: None,
+            blocks: None,
         }))
     };
 
