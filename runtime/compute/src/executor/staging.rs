@@ -228,6 +228,18 @@ impl StageLayout {
         }
         hasher.finalize().to_hex().to_string()
     }
+
+    /// The working directory that gets its own writable scratch mount, unless an input mount or
+    /// an output parent already takes that path.
+    pub fn scratch_path(&self, spec: &TaskSpec) -> Result<Option<PathBuf>, BackendError> {
+        let Some(workdir) = spec.workdir.as_deref() else {
+            return Ok(None);
+        };
+        let scratch = normalize_container_path(workdir).map_err(BackendError::InvalidSpec)?;
+        let taken = self.mounts.iter().any(|input| input.path == scratch)
+            || self.output_parents.contains(&scratch);
+        Ok((!taken).then_some(scratch))
+    }
 }
 
 impl StagePlan {

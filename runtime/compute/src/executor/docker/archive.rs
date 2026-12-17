@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::io::{StreamReader, SyncIoBridge};
 
 use super::super::staging::StageLayout;
+use super::writable_workdir;
 
 /// The bound on a staged upload's tar stream. The plan bounds the payload by the disk request
 /// and each entry streams its exact size, so headers and padding never count against it.
@@ -77,9 +78,11 @@ impl<'a> ArchivePlan<'a> {
         for path in &outputs {
             add_parents(path, 0o777, &mut directories);
         }
-        // The non-root run identity writes caches and scratch relative to its
-        // working directory, so that one ships writable like output parents.
-        if let Some(workdir) = &spec.workdir {
+        // The non-root run identity writes caches and scratch relative to its working
+        // directory, so that one ships writable like output parents unless a tmpfs holds it.
+        if let Some(workdir) = &spec.workdir
+            && writable_workdir(spec)?.is_none()
+        {
             let path = container_path(workdir)?;
             if !files.contains(&path) {
                 add_parents(&path, 0o755, &mut directories);
