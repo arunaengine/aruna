@@ -3772,7 +3772,8 @@ async fn body_errors_documented() {
 
 #[tokio::test]
 async fn missing_field_rejected() {
-    // A body without a required field answers 400 with an ErrorResponse that names the field.
+    // An empty object lacks the one required field of each body; the route answers 400 with an
+    // ErrorResponse that names the field.
     use crate::auth::ValidatedBearer;
     use crate::error::ErrorResponse;
     use axum::body::{Body, to_bytes};
@@ -3785,18 +3786,18 @@ async fn missing_field_rejected() {
         .layer(Extension(Some(test.auth.clone())))
         .layer(Extension(Option::<ValidatedBearer>::None))
         .with_state(test.state.clone());
-    let document = format!("/metadata/{}", Ulid::generate());
-    let bodies = [
-        ("PUT", format!("{document}/rocrate"), json!({ "public": true }), "rocrate"),
-        ("POST", format!("{document}/sparql/query"), json!({ "mode": "local" }), "query"),
-        ("POST", "/metadata/sparql/query".to_string(), json!({}), "query"),
+    let id = Ulid::generate();
+    let routes = [
+        ("PUT", format!("/metadata/{id}/rocrate"), "rocrate"),
+        ("POST", format!("/metadata/{id}/sparql/query"), "query"),
+        ("POST", "/metadata/sparql/query".to_string(), "query"),
     ];
-    for (method, uri, body, field) in bodies {
+    for (method, uri, field) in routes {
         let request = Request::builder()
             .method(method)
             .uri(uri.as_str())
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.to_string()))
+            .body(Body::from("{}"))
             .unwrap();
         let response = router.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
