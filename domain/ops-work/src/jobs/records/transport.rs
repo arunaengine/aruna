@@ -697,10 +697,18 @@ fn launch_unavailable() -> LaunchNext {
 
 #[cfg(test)]
 mod pure_tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::jobs::job::reads::tests::{child, is_child};
+    use crate::jobs::lifecycle::cancel::FlagRunOperation;
+    use crate::jobs::store::job_calls::CancelRequestOutcome;
+    use crate::jobs::store::mutation_error::JobMutationError;
+    use crate::jobs::submit::schedule_drain_effect;
     use crate::tests::records::{Family, node};
     use aruna_core::structs::execution::job::family::JobRecordBody;
+    use aruna_core::structs::execution::job::identity::JobId;
+    use aruna_core::task::{TaskEvent, TaskKey};
 
     fn record_request(family: &Family) -> MetadataTransportMessage {
         let spec = family.spec();
@@ -864,6 +872,65 @@ mod pure_tests {
         assert!(matches!(refused, Err(IoError::Unexpected { .. })));
         let refused = stopping().next(IoResult::Done);
         assert!(matches!(refused, Err(IoError::Unexpected { .. })));
+    }
+
+    // A run whose cancel write failed leaves the record unacknowledged, so the publisher retries
+    // it. The stop still flags the other run and wakes the drain for it first.
+    #[test]
+    fn failed_flag_unacknowledged() {
+        let family = Family::new([23u8; 32]);
+        let local = Some((family.target.public(), crate::tests::records::REALM));
+        let mut serve = ServeRecordOperation::new(node(2), record_request(&family), local, 5);
+        serve.accepted = Some(Box::new(Accepted {
+            family: family.family(),
+            admission: Admission::Duplicate,
+            rearms: false,
+            paged: Vec::new(),
+            bound: None,
+        }));
+        assert!(is_child(&serve.settle().unwrap()));
+        let spec = family.spec();
+        let cancel = family.sign(
+            &family.holder,
+            JobFamilyRecord::Cancel(family.cancel(&spec)),
+        );
+        let cancels = child(Ok::<_, FamilyReadError>(vec![cancel]));
+        let stop = IoCall::child(CancelRunsOperation::new(family.family(), local, 5));
+        assert_eq!(serve.next(cancels), Ok(Next::Call(stop)));
+
+        let mut runs = CancelRunsOperation::new(family.family(), local, 5);
+        assert!(is_child(&runs.first().unwrap()));
+        let launch = family.launch(&spec, family.holder.public(), 0);
+        let receipt = |execution| {
+            let receipt = family.receipt(&launch, execution);
+            family.sign(&family.target, JobFamilyRecord::Receipt(Box::new(receipt)))
+        };
+        let receipts = child(Ok::<_, FamilyReadError>(vec![receipt(1), receipt(2)]));
+        let (first, second) = (JobId::from_bytes([31; 16]), JobId::from_bytes([32; 16]));
+        let flag_first = IoCall::child(FlagRunOperation::new(first, local, 5));
+        assert_eq!(runs.next(receipts), Ok(Next::Call(flag_first)));
+
+        let mut flag = FlagRunOperation::new(first, local, 5);
+        flag.first().expect("the request starts");
+        let lost = JobMutationError::Storage("job mutation exhausted conflict retries".into());
+        let failed = flag.next(child(Err::<CancelRequestOutcome, _>(lost)));
+        let failed = failed.expect_err("the failed write is passed on");
+        let flag_second = IoCall::child(FlagRunOperation::new(second, local, 5));
+        let next = runs.next(child(Err::<bool, _>(failed.clone())));
+        assert_eq!(next, Ok(Next::Call(flag_second)));
+        let wake = IoCall::Effect(Box::new(schedule_drain_effect()));
+        let flagged = runs.next(child(Ok::<_, IoError>(true)));
+        assert_eq!(flagged, Ok(Next::Call(wake)));
+        let scheduled = TaskEvent::TimerScheduled {
+            key: TaskKey::DrainJobQueue,
+            after: Duration::ZERO,
+        };
+        let woken = runs.next(IoResult::Event(Box::new(Event::Task(scheduled))));
+        assert_eq!(woken, Err(failed.clone()));
+
+        let stopped = child(Err::<(), _>(failed));
+        let unavailable = MetadataTransportMessage::ForwardedWriteUnavailable;
+        assert_eq!(serve.next(stopped), Ok(Next::Done(unavailable)));
     }
 
     // A launch sent along with its receipt needs a scheduler that was a member at its clock; an

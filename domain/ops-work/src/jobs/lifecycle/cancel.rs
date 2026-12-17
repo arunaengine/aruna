@@ -4,6 +4,7 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, JobRecordFrame, NetEffect};
+use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, ExecutionSignEvent, NetEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
@@ -18,6 +19,7 @@ use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::tagged;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::task::TaskEvent;
 use tracing::{debug, warn};
 
 use super::LifecycleError;
@@ -507,6 +509,7 @@ impl PublishCancelOperation {
 
 /// Stops every physical execution of one family this node runs. The replicated record reaches
 /// no local attempt by itself, so each local row is flagged here and the drain is woken once.
+/// A row that fails does not stop the others, and the first failure is passed on at the end.
 #[derive(Debug, PartialEq)]
 pub struct CancelRunsOperation {
     family: JobFamilyId,
@@ -515,6 +518,10 @@ pub struct CancelRunsOperation {
     /// Rows still to flag, the next one last; `None` until the receipts are read.
     pending: Option<Vec<JobId>>,
     flagged: bool,
+    /// The first row that could not be flagged.
+    failed: Option<IoError>,
+    /// The failure held back while the drain wakes for the rows flagged before it.
+    waking: Option<IoError>,
 }
 
 type LocalRunsNext = Result<Next<()>, IoError>;
@@ -532,15 +539,29 @@ impl Operation for CancelRunsOperation {
     }
 
     fn next(&mut self, result: IoResult) -> LocalRunsNext {
+        if let Some(error) = self.waking.take() {
+            return match result.task()? {
+                TaskEvent::TimerScheduled { .. } | TaskEvent::Error { .. } => Err(error),
+                _ => Err(IoError::Unexpected {
+                    expected: "TaskEvent::TimerScheduled",
+                    got: "another task event",
+                }),
+            };
+        }
         if self.pending.is_some() {
-            self.flagged |= result.child::<bool, IoError>()?.unwrap_or(false);
+            match result.child::<bool, IoError>()? {
+                Ok(flagged) => self.flagged |= flagged,
+                Err(error) => {
+                    self.failed.get_or_insert(error);
+                }
+            }
             return self.flag_next();
         }
         let receipts = match result.child::<Vec<JobRecordEnvelope>, FamilyReadError>()? {
             Ok(receipts) => receipts,
             Err(error) => {
                 warn!(error = %error, "Family receipts unreadable for a local cancel");
-                return Ok(Next::Done(()));
+                return Err(IoError::Storage(StorageError::ReadError(error.to_string())));
             }
         };
         let Some((local, _)) = self.serving else {
@@ -561,27 +582,36 @@ impl CancelRunsOperation {
             now_ms,
             pending: None,
             flagged: false,
+            failed: None,
+            waking: None,
         }
     }
 
     fn flag_next(&mut self) -> LocalRunsNext {
-        match self.pending.as_mut().and_then(Vec::pop) {
-            Some(physical) => {
-                let flag = FlagRunOperation::new(physical, self.serving, self.now_ms);
-                Ok(Next::Call(IoCall::child(flag)))
-            }
-            None if self.flagged => Ok(Next::Then {
+        if let Some(physical) = self.pending.as_mut().and_then(Vec::pop) {
+            let flag = FlagRunOperation::new(physical, self.serving, self.now_ms);
+            return Ok(Next::Call(IoCall::child(flag)));
+        }
+        let wake = effect_call(schedule_drain_effect());
+        match (self.failed.take(), self.flagged) {
+            (None, true) => Ok(Next::Then {
                 output: (),
-                calls: vec![effect_call(schedule_drain_effect())],
+                calls: vec![wake],
             }),
-            None => Ok(Next::Done(())),
+            (None, false) => Ok(Next::Done(())),
+            // The rows flagged before the failure still need the drain to stop them.
+            (Some(error), true) => {
+                self.waking = Some(error);
+                Ok(Next::Call(wake))
+            }
+            (Some(error), false) => Err(error),
         }
     }
 }
 
 /// Requests cancellation of one local physical row and answers whether the drain must look at
-/// it. A settled or pruned row is a no-op, and a repeated request leaves the row untouched. A
-/// terminal publication that stays pending is retried by the settle timer.
+/// it. A settled or pruned row is a no-op, a repeated request leaves the row untouched, and a
+/// failed write is an error. A pending terminal publication is retried by the settle timer.
 #[derive(Debug, PartialEq)]
 pub struct FlagRunOperation {
     physical: JobId,
@@ -624,7 +654,7 @@ impl Operation for FlagRunOperation {
                 }
                 Err(error) => {
                     warn!(job_id = %physical, error = %error, "Local execution cancel flag failed");
-                    Ok(Next::Done(false))
+                    Err(IoError::Storage(StorageError::WriteError(error.to_string())))
                 }
             },
             FlagStep::Publish => {
@@ -691,10 +721,13 @@ fn unavailable(reason: impl std::fmt::Display) -> JobRouteError {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::tests::records::{Family, REALM, node};
     use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::execution::job::local::JobRecord;
+    use aruna_core::task::TaskKey;
     use ulid::Ulid;
 
     fn child<T, E>(result: Result<T, E>) -> IoResult
@@ -753,6 +786,29 @@ mod tests {
         );
     }
 
+    // A cancel write that lost every conflict retry is passed on as a failure.
+    #[test]
+    fn flag_failure_passed() {
+        let mut store = set_cancel_requested(job(), 5);
+        let mut turn = store.first();
+        let exhausted = loop {
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+            let lost = Err::<(JobRecord, bool), _>(JobMutationError::Conflict);
+            match store.next(child(lost)) {
+                Ok(Next::Call(IoCall::Delay(_))) => turn = store.next(IoResult::Woke),
+                other => break other.expect_err("the retries run out"),
+            }
+        };
+        let written = StorageError::WriteError(exhausted.to_string());
+        let mut operation = flag();
+        operation.first().expect("the request starts");
+        let failed = Err::<CancelRequestOutcome, _>(exhausted);
+        assert_eq!(
+            operation.next(child(failed)),
+            Err(IoError::Storage(written))
+        );
+    }
+
     // A terminal row is published, and a pending publication arms the settle timer.
     #[test]
     fn pending_publication_rearms() {
@@ -788,6 +844,83 @@ mod tests {
                 calls: vec![effect_call(schedule_drain_effect())],
             })
         );
+    }
+
+    // Rows that are gone or settled need nothing, so the stop succeeds without a drain wake.
+    #[test]
+    fn settled_rows_succeed() {
+        let family = Family::new([1; 32]).family();
+        let mut runs = CancelRunsOperation::new(family, serving(), 5);
+        runs.pending = Some(vec![job()]);
+        assert_eq!(
+            runs.next(child(Ok::<_, IoError>(false))),
+            Ok(Next::Done(()))
+        );
+    }
+
+    // A failed row does not stop the next one. The drain wakes for the flagged row before the
+    // failure is passed on, and a failure with nothing flagged ends the stop at once.
+    #[test]
+    fn failed_row_continues() {
+        let family = Family::new([1; 32]).family();
+        let failed = IoError::Storage(StorageError::WriteError("lost".to_string()));
+        let mut runs = CancelRunsOperation::new(family, serving(), 5);
+        runs.pending = Some(vec![job()]);
+        let next = runs.next(child(Err::<bool, _>(failed.clone())));
+        assert!(matches!(next, Ok(Next::Call(IoCall::Child(_)))));
+        let wake = effect_call(schedule_drain_effect());
+        assert_eq!(
+            runs.next(child(Ok::<_, IoError>(true))),
+            Ok(Next::Call(wake))
+        );
+        assert_eq!(runs.next(drain_woken()), Err(failed.clone()));
+
+        let mut runs = CancelRunsOperation::new(family, serving(), 5);
+        runs.pending = Some(Vec::new());
+        let unflagged = runs.next(child(Err::<bool, _>(failed.clone())));
+        assert_eq!(unflagged, Err(failed));
+    }
+
+    // The drain wake answers with its timer; another answer is refused.
+    #[test]
+    fn wake_answer_checked() {
+        let family = Family::new([1; 32]).family();
+        let waking = || {
+            let mut runs = CancelRunsOperation::new(family, serving(), 5);
+            runs.waking = Some(IoError::Unfinished);
+            runs
+        };
+        let refused = TaskEvent::Error {
+            key: None,
+            message: "no task handle".to_string(),
+        };
+        let refused = IoResult::Event(Box::new(Event::Task(refused)));
+        assert_eq!(waking().next(drain_woken()), Err(IoError::Unfinished));
+        assert_eq!(waking().next(refused), Err(IoError::Unfinished));
+        let other = waking().next(IoResult::Done);
+        assert!(
+            matches!(other, Err(IoError::Unexpected { .. })),
+            "{other:?}"
+        );
+    }
+
+    // Unreadable receipts leave the local runs unknown, so the stop fails.
+    #[test]
+    fn unread_receipts_fail() {
+        let family = Family::new([1; 32]).family();
+        let mut runs = CancelRunsOperation::new(family, serving(), 5);
+        assert!(matches!(runs.first(), Ok(Next::Call(IoCall::Child(_)))));
+        let unread = Err::<Vec<JobRecordEnvelope>, _>(FamilyReadError::NotFinished);
+        let read = StorageError::ReadError(FamilyReadError::NotFinished.to_string());
+        assert_eq!(runs.next(child(unread)), Err(IoError::Storage(read)));
+    }
+
+    fn drain_woken() -> IoResult {
+        let scheduled = TaskEvent::TimerScheduled {
+            key: TaskKey::DrainJobQueue,
+            after: Duration::ZERO,
+        };
+        IoResult::Event(Box::new(Event::Task(scheduled)))
     }
 
     // Without a network there is no local executor to stop.
