@@ -154,7 +154,7 @@ Self-scoped like the status read: only the submitter may cancel, and anybody els
         (status = 400, description = "The bearer token cannot be forwarded to the owning node", body = ErrorResponse),
         (status = 403, description = "The token is path-restricted or belongs to another realm", body = ErrorResponse),
         (status = 404, description = "No such job, or it was submitted by somebody else; absence and foreign ownership are deliberately indistinguishable", body = ErrorResponse),
-        (status = 503, description = "The node owning this job could not be reached, so no cancellation was recorded; retryable, the caller may repeat the request", body = ErrorResponse)
+        (status = 503, description = "The node owning this job could not be reached, so no cancellation was recorded, or the cancellation was recorded but this node could not stop its own runs yet. Retryable: a repeated request reuses the recorded cancellation and only retries the stops. The answer repeats while the node cannot read or write the job's rows; if it persists, an operator has to check that node's job storage", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
