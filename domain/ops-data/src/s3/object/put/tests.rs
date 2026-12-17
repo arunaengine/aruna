@@ -1902,6 +1902,42 @@ fn existing_location_kept() {
 }
 
 #[test]
+fn keeps_fresh_upload() {
+    // A location row is no proof of bytes: a stored copy the backend reports missing never
+    // replaces the upload, whose row is rewritten; a confirmed copy still replaces it.
+    for exists in [false, true] {
+        let config = config();
+        let mut written = hashed(test_location(config.user_id));
+        let mut stored = written.clone();
+        (written.ulid, stored.ulid) = (Ulid::from_parts(1, 1), Ulid::from_parts(2, 2));
+        let mut parent = PutObjectOperation::new(config);
+        parent.written_location = Some(written.clone());
+        let turn = parent.read_stored_copy();
+        assert_eq!(read_spaces(&turn), [BLOB_LOCATIONS_KEYSPACE]);
+        let row: Value = stored.to_bytes().unwrap().into();
+        let turn = parent.next(values(vec![Some(row.clone())]));
+        let stat = asked(&turn).as_blob();
+        assert!(matches!(stat, Some(BlobEffect::StatCopy { location }) if *location == stored));
+        let turn = parent.next(event(Event::blob(BlobEvent::CopyStat { exists })));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+
+        let mut child = parent.publish_child();
+        child.hash_checked(Some(row)).unwrap();
+        let rows = child.location_rows().unwrap();
+        assert!(!child.new_blob, "a rewritten row adds no stored copy");
+        if exists {
+            assert_eq!(child.output, Some(stored));
+            assert_eq!(child.cleanup_location, Some(written));
+            assert!(rows.is_empty());
+        } else {
+            assert_eq!(child.output, Some(written.clone()));
+            assert_eq!(child.cleanup_location, None);
+            assert_eq!(BackendLocation::from_bytes(&rows[0].2).unwrap(), written);
+        }
+    }
+}
+
+#[test]
 fn dedup_still_announces() {
     // Ordinary deduplicated PUTs still announce to the DHT so an expired or previously
     // distributed-only blob stays discoverable; distributed buckets skip DHT registration.

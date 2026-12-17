@@ -186,10 +186,18 @@ impl PutObjectOperation {
         match value {
             Some(value) => {
                 let existing = BackendLocation::from_bytes(value.as_ref())?;
-                if !self.adopted && existing != written {
-                    self.cleanup_location = Some(written);
+                let other = !self.adopted && existing != written;
+                // Only the copy the backend confirmed before this transaction replaces the
+                // written bytes; a row that names any other copy is rewritten to name them.
+                self.replaced = other && self.stored_copy.as_ref() != Some(&existing);
+                if self.replaced {
+                    self.output = Some(written);
+                } else {
+                    if other {
+                        self.cleanup_location = Some(written);
+                    }
+                    self.output = Some(existing);
                 }
-                self.output = Some(existing);
             }
             None => {
                 self.new_blob = true;
@@ -200,10 +208,10 @@ impl PutObjectOperation {
     }
 
     /// The location row of new bytes, written with the head or the path index, so a version an
-    /// import registered meanwhile commits nothing. A row read in this transaction is not
-    /// rewritten: identical uploads would conflict on it, and its read already fences a reclaim.
+    /// import registered meanwhile commits nothing. A row read in this transaction stays unless
+    /// nobody confirmed its copy: identical uploads conflict on it, and its read fences a reclaim.
     pub(super) fn location_rows(&self) -> Result<Vec<(&'static str, Key, Value)>, PutObjectError> {
-        match self.new_blob {
+        match self.new_blob || self.replaced {
             true => Ok(vec![self.location_row()?]),
             false => Ok(Vec::new()),
         }
