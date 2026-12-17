@@ -21,7 +21,7 @@ use aruna_core::structs::storage::node_info::{
 use aruna_core::types::{Key, KeySpace, Value};
 use thiserror::Error;
 
-use aruna_core::node::state::OPERATOR_DRAIN_KEY;
+use aruna_core::node::state::{OPERATOR_DRAIN_KEY, START_FENCE_KEY};
 
 /// The newest advertisement revision not yet handed to replication. It is written in the same
 /// transaction as that revision, so a failure after the commit only delays the publish.
@@ -103,8 +103,8 @@ pub(crate) struct InfoWritten {
 }
 
 /// Writes the info row and its owed revision marker in one transaction. A revision reads the
-/// membership generation, the row and the operator drain in one read inside it, so no publisher
-/// carries a stale drain forward; its lost conflict is retried by the runner.
+/// membership generation, the row, the operator drain and the start fence in one read inside it,
+/// so no publisher carries a stale drain forward; its lost conflict is retried by the runner.
 #[derive(Debug, PartialEq)]
 pub(crate) struct InfoWriteOperation {
     realm_id: RealmId,
@@ -155,7 +155,8 @@ impl Operation for InfoWriteOperation {
                         let mut values = values.into_iter();
                         self.generation = revision_generation(values.next().flatten());
                         let (row, drain) = (values.next().flatten(), values.next().flatten());
-                        self.revised(row, drain)?
+                        let fenced = values.next().flatten().is_some();
+                        self.revised(row, drain.is_some() || fenced)?
                     }
                 };
                 if !written.written {
@@ -234,7 +235,8 @@ impl InfoWriteOperation {
         ])
     }
 
-    /// The realm config revision, the info row and the operator drain of the revised node.
+    /// The realm config revision, the info row, the operator drain and the start fence of the
+    /// revised node.
     fn reads(&self) -> Vec<(KeySpace, Key)> {
         let node_id = match &self.write {
             Write::Seed(document) => document.node_id,
@@ -249,6 +251,10 @@ impl InfoWriteOperation {
             (
                 COMPUTE_DEPARTURE_KEYSPACE,
                 Key::from(OPERATOR_DRAIN_KEY.to_vec()),
+            ),
+            (
+                COMPUTE_DEPARTURE_KEYSPACE,
+                Key::from(START_FENCE_KEY.to_vec()),
             ),
         ]
     }
@@ -277,11 +283,7 @@ impl InfoWriteOperation {
 
     /// The revised row, or the stored one unwritten when there is no row or nothing durable
     /// changed.
-    fn revised(
-        &self,
-        row: Option<Value>,
-        drain: Option<Value>,
-    ) -> Result<InfoWritten, InfoWriteError> {
+    fn revised(&self, row: Option<Value>, draining: bool) -> Result<InfoWritten, InfoWriteError> {
         let (Write::Revise { change, .. }, Some(row)) = (&self.write, row) else {
             return Ok(InfoWritten {
                 written: false,
@@ -292,8 +294,9 @@ impl InfoWriteOperation {
             .map_err(|error| InfoWriteError::Document(error.to_string()))?;
         let mut document = stored.clone();
         change.apply(&mut document);
-        // The published drain is exactly the operator's durable flag or a departure.
-        document.compute_draining = drain.is_some() || document.leaving;
+        // The published drain is exactly the operator's durable flag, the start fence or a
+        // departure.
+        document.compute_draining = draining || document.leaving;
         document.epoch.membership_generation = self.generation;
         if durable_view(&document) == durable_view(&stored) {
             return Ok(InfoWritten {
@@ -391,7 +394,7 @@ mod state_machine_tests {
 
     fn rows(row: Option<&NodeInfoDocument>, drained: bool) -> IoResult {
         let row = row.map(|document| Value::from(document.to_bytes().unwrap()));
-        IoResult::Values(vec![None, row, drained.then(|| Value::from(vec![1]))])
+        IoResult::Values(vec![None, row, drained.then(|| Value::from(vec![1])), None])
     }
 
     fn unwritten(document: Option<NodeInfoDocument>) -> Turn {
@@ -428,7 +431,7 @@ mod state_machine_tests {
         let Ok(Next::Call(IoCall::Read(reads))) = &first else {
             panic!("a revision reads first, got {first:?}");
         };
-        assert_eq!((reads.len(), &reads[0]), (3, &revision));
+        assert_eq!((reads.len(), &reads[0]), (4, &revision));
         operation
     }
 
@@ -505,6 +508,25 @@ mod state_machine_tests {
         let mut drained = reading(snapshots());
         let answer = drained.next(rows(Some(&document(2)), true));
         assert!(matches!(answer, Ok(Next::Call(IoCall::Write(_)))));
+    }
+
+    #[test]
+    fn fence_drains_revision() {
+        // While the start fence holds, a revision advertises the drain without an operator flag.
+        let mut fenced = reading(snapshots());
+        let row = Value::from(document(2).to_bytes().unwrap());
+        let fence = Value::from(&[][..]);
+        let answer = fenced.next(IoResult::Values(vec![None, Some(row), None, Some(fence)]));
+        assert!(matches!(answer, Ok(Next::Call(IoCall::Write(_)))));
+        let written = fenced.next(IoResult::Done);
+        let Ok(Next::Done(InfoWritten {
+            document: Some(document),
+            ..
+        })) = &written
+        else {
+            panic!("the revision ends after its write, got {written:?}");
+        };
+        assert!(document.compute_draining && !document.leaving);
     }
 
     #[test]
