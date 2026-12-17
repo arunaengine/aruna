@@ -192,18 +192,20 @@ impl Operation for PullFamilyOperation {
 
 impl PullFamilyOperation {
     /// `None` when this node holds the family, whose records are then current here, or when its
-    /// placement is unknown.
+    /// placement is unknown. `turn` names the holder asked first, counted in holder order.
     pub(crate) fn new(
         config: &RealmConfigDocument,
         local: NodeId,
         family: (SubmissionId, Option<[u8; 32]>),
         now_ms: u64,
+        turn: usize,
     ) -> Option<Self> {
         let placement = config.family_placement(family.0).ok()?;
         let mut holders = resolve_shard_holders(config, &placement);
         if holders.contains(&local) {
             return None;
         }
+        holders.rotate_left(turn.checked_rem(holders.len()).unwrap_or(0));
         holders.truncate(MAX_RECORD_HOLDERS);
         Some(Self {
             fetch: FetchFamilyOperation::new(placement, holders, family, ASK_DEADLINE),

@@ -93,6 +93,7 @@ pub struct RunTaskOperation {
     scope: CacheScope,
     placed: Option<Placed>,
     waits: u32,
+    pulls: usize,
     started: bool,
     now_ms: u64,
     step: TaskStep,
@@ -258,6 +259,7 @@ impl RunTaskOperation {
             scope,
             placed: None,
             waits: 0,
+            pulls: 0,
             started: false,
             now_ms: 0,
             step: TaskStep::Stored,
@@ -832,10 +834,12 @@ impl RunTaskOperation {
         config: &RealmConfigDocument,
     ) -> TaskNext {
         let family = (family.submission_id, Some(family.request_digest));
-        let pull = PullFamilyOperation::new(config, self.node.local, family, self.now_ms);
+        let pull =
+            PullFamilyOperation::new(config, self.node.local, family, self.now_ms, self.pulls);
         let Some(pull) = pull else {
             return self.wait(job_id);
         };
+        self.pulls += 1;
         self.step = TaskStep::Pull(job_id);
         Ok(Next::Call(IoCall::child(pull)))
     }

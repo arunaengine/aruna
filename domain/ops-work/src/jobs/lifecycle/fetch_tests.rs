@@ -158,11 +158,16 @@ fn pulls_into_records() {
 
     let family = Family::new([8u8; 32]);
     let ids = (family.submission_id, Some(family.request_digest));
-    assert!(PullFamilyOperation::new(&family.config, node(1), ids, 5).is_none());
-    let mut pull = PullFamilyOperation::new(&family.config, node(9), ids, 5).expect("a pull");
-    let holders = resolve_shard_holders(&family.config, &family.placement);
-    let fetch = super::FetchFamilyOperation::new(family.placement, holders, ids, ASK_DEADLINE);
+    assert!(PullFamilyOperation::new(&family.config, node(1), ids, 5, 0).is_none());
+    let mut pull = PullFamilyOperation::new(&family.config, node(9), ids, 5, 0).expect("a pull");
+    let mut holders = resolve_shard_holders(&family.config, &family.placement);
+    let fetch = FetchFamilyOperation::new(family.placement, holders.clone(), ids, ASK_DEADLINE);
     assert_eq!(pull.first(), Ok(Next::Call(IoCall::child(fetch))));
+    // A later pull asks the next holder first.
+    let mut later = PullFamilyOperation::new(&family.config, node(9), ids, 5, 1).expect("a pull");
+    holders.rotate_left(1);
+    let fetch = FetchFamilyOperation::new(family.placement, holders, ids, ASK_DEADLINE);
+    assert_eq!(later.first(), Ok(Next::Call(IoCall::child(fetch))));
 
     let record = spec_record(&family);
     let page = Ok::<_, LifecycleError>((Some(node(2)), vec![record.clone()]));
