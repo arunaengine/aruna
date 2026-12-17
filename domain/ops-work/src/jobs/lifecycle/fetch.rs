@@ -215,7 +215,12 @@ impl PullFamilyOperation {
         holders.rotate_left(turn.checked_rem(holders.len()).unwrap_or(0));
         holders.truncate(MAX_RECORD_HOLDERS);
         Some(Self {
-            fetch: Some(FetchFamilyOperation::new(placement, holders, family, ASK_DEADLINE)),
+            fetch: Some(FetchFamilyOperation::new(
+                placement,
+                holders,
+                family,
+                ASK_DEADLINE,
+            )),
             realm_id: config.realm_id,
             local,
             now_ms,
