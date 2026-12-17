@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use aruna_workflow_contract::preflight::RunLogPage;
 use serde::{Deserialize, Serialize};
@@ -602,6 +602,27 @@ pub fn encode_page(page: &RunLogPage) -> Result<Vec<u8>, ConversionError> {
 
 pub fn decode_page(bytes: &[u8]) -> Result<RunLogPage, ConversionError> {
     Ok(serde_json::from_slice(bytes)?)
+}
+
+/// The value of a run's delivery row: the holders that lack its final copy, 32 bytes each, in
+/// ascending order.
+pub fn encode_owed(peers: &BTreeSet<NodeId>) -> Vec<u8> {
+    peers.iter().flat_map(|peer| *peer.as_bytes()).collect()
+}
+
+/// The holders a delivery row names; a value that is no whole number of ids does not read.
+pub fn decode_owed(bytes: &[u8]) -> Result<BTreeSet<NodeId>, ConversionError> {
+    let invalid = || ConversionError::InvalidLength("a delivery row".to_string());
+    let chunks = bytes.chunks_exact(32);
+    if !chunks.remainder().is_empty() {
+        return Err(invalid());
+    }
+    chunks
+        .map(|chunk| {
+            let id = <[u8; 32]>::try_from(chunk).map_err(|_| invalid())?;
+            NodeId::from_bytes(&id).map_err(|_| invalid())
+        })
+        .collect()
 }
 
 /// The row of a run: its id.

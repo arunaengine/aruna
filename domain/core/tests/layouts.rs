@@ -116,6 +116,7 @@ fn rows_match_golden() {
         metadata_rows(),
         job_rows(),
         proof_rows(),
+        delivery_rows(),
     ]
     .concat();
     let produced: HashMap<&str, &Sample> = samples
@@ -810,6 +811,17 @@ fn proof_rows() -> Vec<Sample> {
         sample(name, FILE_PROOF_KEYSPACE, &proof_key(id, page), &value)
     };
     pages.into_iter().map(row).collect()
+}
+
+/// The delivery row of a run whose final copy two holders of its group's records still lack.
+fn delivery_rows() -> Vec<Sample> {
+    use aruna_core::keyspaces::RUN_DELIVERY_KEYSPACE;
+    use aruna_core::structs::execution::workflow_run::{encode_owed, run_key};
+
+    let other = iroh::SecretKey::from_bytes(&[0x23; 32]).public();
+    let value = encode_owed(&[node(), other].into());
+    let (name, key) = ("workflow run delivery", run_key(RUN));
+    vec![sample(name, RUN_DELIVERY_KEYSPACE, &key, &value)]
 }
 
 /// Writes the golden file of the current number on request, and never over an existing one.

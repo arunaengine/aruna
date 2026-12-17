@@ -852,7 +852,7 @@ What stays:
 
 #### Upgrading to storage layout 3
 
-Layout 3 adds two kinds of stored rows and changes no existing one. Stop the node, run `migrate`
+Layout 3 adds three kinds of stored rows and changes no existing one. Stop the node, run `migrate`
 and start it again. No user data is deleted, and the step can be run again.
 
 - Linked files (files in an outside storage that Aruna imports by reference) get a stored proof of
@@ -866,6 +866,9 @@ and start it again. No user data is deleted, and the step can be run again.
   node keep their part data when one of them is deleted. `migrate` writes the owner rows and
   counts them in `multipart_owners_written`. Part data that no version names is left in place and
   counted in `ownerless_summaries`.
+- A workflow run whose final copy a holder of its group's records missed gets a row in the new
+  keyspace `workflow_run_deliveries`, and the node sends the copy again every five minutes until
+  each such holder has it; `migrate` only creates the keyspace.
 
 #### A migrate that does not finish
 
