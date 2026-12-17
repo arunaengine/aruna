@@ -11,6 +11,7 @@ use super::input::{CapturedInput, ExportRoCrateResult, ImportRoCrateResult, JobP
 use crate::errors::ConversionError;
 use crate::id::NodeId;
 use crate::structs::execution::notification::invert_timestamp_ms;
+use crate::structs::identity::auth::SessionRef;
 use crate::structs::storage::storage_purge::{StoragePurgeResult, StoragePurgeScope};
 use crate::structured_id::StructuredId;
 use crate::types::{GroupId, Key};
@@ -695,6 +696,8 @@ pub struct JobRecord {
     pub locally_exhausted: bool,
     /// Written by the device at submission, never taken from the request.
     pub local_admission: Option<LocalAdmission>,
+    /// The session its spec captured at admission; the recheck of each input read sees it.
+    pub session: Option<SessionRef>,
 }
 
 impl JobRecord {
@@ -740,6 +743,7 @@ impl JobRecord {
             retention_ms: RETENTION_MS,
             locally_exhausted: false,
             local_admission: None,
+            session: None,
         }
     }
 

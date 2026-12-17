@@ -18,6 +18,15 @@ use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use thiserror::Error;
 
+/// The request operations a run is submitted under: the REST routes and the MCP tools that
+/// start a run.
+const SUBMIT_OPERATIONS: [&str; 4] = [
+    "rest",
+    "mcp:submit_job",
+    "mcp:run_script",
+    "mcp:start_session",
+];
+
 /// Who writes a run's outputs: its submitter, with the request context its transport saw.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutputWriter {
@@ -32,6 +41,15 @@ impl OutputWriter {
             auth,
             extras: PolicyRequestExtras::rest(),
         }
+    }
+
+    /// The submitter of a forwarded run, judged as the operation its caller used. A name no run
+    /// is submitted under answers `None`, so it never reaches a policy.
+    pub fn forwarded(auth: AuthContext, operation: &str) -> Option<Self> {
+        SUBMIT_OPERATIONS.contains(&operation).then(|| Self {
+            auth,
+            extras: PolicyRequestExtras::operation(operation),
+        })
     }
 }
 
@@ -427,6 +445,39 @@ mod tests {
         let refused = checked(owner).await.expect_err("refused");
         let denied = SubmitJobError::OutputDenied("s3://dest".to_string());
         assert_eq!(SubmitJobError::from(refused), denied);
+    }
+
+    // A forwarded run is judged as its caller's operation: a policy that refuses that operation
+    // stops an MCP caller's write and one that refuses `rest` does not; a REST caller stays `rest`.
+    #[tokio::test]
+    async fn forwarded_operation_judged() {
+        use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+        use aruna_runner::testing::{seed_bucket, seed_open_access, test_context};
+        use aruna_storage::storage::memory::MemoryStorage;
+
+        for (refused, allowed) in [("mcp:submit_job", false), ("rest", true)] {
+            let context = test_context(MemoryStorage::open());
+            let policy = RequestPolicy {
+                policy_id: Ulid::from_parts(3, 3),
+                name: "operation-writes".to_string(),
+                kind: PolicyKind::Deny,
+                when: None,
+                expression: format!("operation == '{refused}'"),
+                enabled: true,
+            };
+            let scope = (REALM, group(), node(1));
+            let owner = seed_open_access(&context, scope, "none/**", None, vec![policy]).await;
+            seed_bucket(&context, "dest", group(), owner.user_id, Vec::new()).await;
+            let writer = OutputWriter::forwarded(owner.clone(), "mcp:submit_job");
+            assert!(writer.is_some(), "a tool that submits runs is known");
+            let check = OutputAccessOperation::new(writer, (group(), node(1)), "dest");
+            let verdict = aruna_runner::driver::drive(check, &context).await;
+            assert_eq!(verdict.is_ok(), allowed, "{refused} refused: {verdict:?}");
+            let rest = OutputWriter::forwarded(owner.clone(), "rest");
+            assert_eq!(rest, Some(OutputWriter::submitter(owner)));
+        }
+        let caller = AuthContext::new(user(), REALM);
+        assert_eq!(OutputWriter::forwarded(caller, "mcp:delete_bucket"), None);
     }
 
     // Without a writer only the record is checked; an answer of another kind is refused.

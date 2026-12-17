@@ -18,7 +18,7 @@ use aruna_core::structs::execution::workflow::{StoredWorkflowLanguage, ToolRecor
 use aruna_core::structs::execution::workflow_run::{
     CacheScope, RunState, WorkflowRunRecord, WorkflowSecretScope,
 };
-use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::identity::auth::{AuthContext, Permission, SessionRef};
 use aruna_core::workflow::WorkflowError;
 use aruna_workflow_contract::preflight::{
     Diagnostic, Severity, SourceFile, WorkflowLanguage, WorkflowSource,
@@ -330,6 +330,7 @@ impl PlanRunOperation {
             limits: None,
             automation: None,
             applet: None,
+            session: self.auth.session.as_ref().map(SessionRef::id_and_kind),
         }
     }
 

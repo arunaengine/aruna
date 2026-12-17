@@ -133,6 +133,19 @@ pub struct SessionRef {
     pub via: Option<UserId>,
 }
 
+impl SessionRef {
+    /// Only the id and kind, which request policies read: a job or a run keeps no display name
+    /// and no linked login.
+    pub fn id_and_kind(&self) -> Self {
+        Self {
+            sid: self.sid.clone(),
+            kind: self.kind,
+            name: None,
+            via: None,
+        }
+    }
+}
+
 /// Path restriction for token scope.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PathRestriction {

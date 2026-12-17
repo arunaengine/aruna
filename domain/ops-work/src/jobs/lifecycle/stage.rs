@@ -11,7 +11,7 @@ use aruna_core::structs::execution::job::input::{
     InputSelection, InputSource, JobPayload, WORKFLOW_UNPROTECTED_TAG,
 };
 use aruna_core::structs::execution::job::local::{JobError, JobRecord};
-use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::identity::auth::{AuthContext, SessionRef};
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use tracing::{debug, warn};
 use ulid::Ulid;
@@ -47,6 +47,8 @@ impl From<IoError> for StageError {
 #[derive(Debug, PartialEq)]
 pub struct StageInputOperation {
     created_by: aruna_core::user::id::UserId,
+    /// The session the job's spec captured, which the holder's policies see as at admission.
+    session: Option<SessionRef>,
     source_node: Option<NodeId>,
     /// The endpoint owning the bucket, key and version identity of this input.
     ingress: Option<NodeId>,
@@ -92,6 +94,7 @@ impl StageInputOperation {
         };
         Self {
             created_by: record.created_by,
+            session: record.session.clone(),
             source_node: input.source_node_id,
             ingress,
             bucket: bucket.to_string(),
@@ -133,7 +136,7 @@ impl StageInputOperation {
                         user_id: self.created_by,
                         realm_id,
                         path_restrictions: None,
-                        session: None,
+                        session: self.session.clone(),
                     },
                     realm_id,
                     target,

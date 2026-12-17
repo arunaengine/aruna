@@ -52,6 +52,8 @@ pub struct AdmitForwardedOperation {
     node: Option<IngressNode>,
     /// The features this node's operator turned off.
     disabled: BTreeSet<Feature>,
+    /// The request operation the caller used, which the forwarding node vouches for.
+    operation: String,
     /// The submitter as its token proved it, who must be allowed to write a device run's outputs.
     writer: Option<OutputWriter>,
     ids: IdMint,
@@ -186,6 +188,7 @@ impl AdmitForwardedOperation {
             request,
             node,
             disabled: BTreeSet::new(),
+            operation: PolicyRequestExtras::rest().operation,
             writer: None,
             ids: IdMint::default(),
             step: ForwardedStep::Token,
@@ -195,6 +198,13 @@ impl AdmitForwardedOperation {
     /// Refuses the run where this node's operator turned runs off, as the realm policy does.
     pub fn with_disabled(mut self, disabled: BTreeSet<Feature>) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Checks the caller's writes as `operation`, the one its request used; an unknown name
+    /// refuses the run.
+    pub fn with_operation(mut self, operation: String) -> Self {
+        self.operation = operation;
         self
     }
 
@@ -246,7 +256,13 @@ impl AdmitForwardedOperation {
         {
             return Err(SubmissionRefusal::Unauthorized);
         }
-        self.writer = Some(OutputWriter::submitter(auth.clone()));
+        let writer = OutputWriter::forwarded(auth.clone(), &self.operation).ok_or_else(|| {
+            SubmissionRefusal::Invalid {
+                reason: "the request operation is unknown".to_string(),
+            }
+        })?;
+        let extras = writer.extras.clone();
+        self.writer = Some(writer);
         // A plugin task passes the replicated task check, sent by its install's receiver only.
         if tagged(&self.request.spec).is_some() {
             let request = &self.request;
@@ -256,7 +272,8 @@ impl AdmitForwardedOperation {
             return Ok(Next::Call(IoCall::child(screen)));
         }
         let group_id = self.request.spec.group_id;
-        let check = GroupWriteOperation::new(auth, group_id, self.node()?.local);
+        let local = self.node()?.local;
+        let check = GroupWriteOperation::new(auth, group_id, local).with_extras(extras);
         self.step = ForwardedStep::Group(Box::new(config));
         Ok(Next::Call(IoCall::child(check)))
     }
@@ -309,15 +326,19 @@ impl AdmitForwardedOperation {
         let writer = self.writer.clone().ok_or(SubmissionRefusal::Unavailable)?;
         let request = &mut self.request;
         pin_outputs(&mut request.spec, node.local);
-        let scope = node
+        let mut scope = node
             .resolve_scope(
                 request.created_by,
                 &request.scope,
                 request.retention_ms,
                 Some(self.token.clone()),
             )
-            .with_config(&config)
-            .with_writer(writer);
+            .with_config(&config);
+        // Only a bearer verified here proves the session; a device asserts any other token.
+        if matches!(self.token, AuthToken::Bearer(_)) {
+            scope = scope.with_submitter(&writer.auth);
+        }
+        let scope = scope.with_writer(writer);
         let resolve = ResolveInputsOperation::new(&request.spec, scope);
         self.step = ForwardedStep::Device(Box::new(config));
         Ok(Next::Call(IoCall::child(resolve)))
@@ -405,10 +426,14 @@ impl AdmitForwardedOperation {
         }
         self.request.input_pages = manifest;
         let plugin_task = plugin_tag(&self.request.spec.tags).is_some();
+        let node = self.node()?;
+        // The spec keeps the session the inputs were read with, which only a bearer proves here.
+        let mut caller = node.input_caller(self.request.created_by);
+        if let (AuthToken::Bearer(_), Some(writer)) = (&self.token, &self.writer) {
+            caller.adopt(&writer.auth);
+        }
         let mut mint = self.ids;
-        let admit = self
-            .node()?
-            .admission(&self.request, identity, config, &mut mint);
+        let admit = node.admission(&self.request, identity, config, &mut mint, caller.session);
         self.ids = mint;
         let admit = admit.map_err(|error| admission_refusal(error, plugin_task))?;
         self.step = ForwardedStep::Admit;
@@ -421,6 +446,8 @@ impl AdmitForwardedOperation {
 pub(in crate::jobs::lifecycle) struct GroupWriteOperation {
     check: CheckPermissionsConfig,
     group_id: GroupId,
+    /// The request context the policies judge the write in.
+    extras: PolicyRequestExtras,
     compiling: bool,
 }
 
@@ -476,8 +503,15 @@ impl GroupWriteOperation {
         Self {
             check,
             group_id,
+            extras: PolicyRequestExtras::rest(),
             compiling: false,
         }
+    }
+
+    /// Judges the write in the caller's request context instead of a plain request.
+    pub(in crate::jobs::lifecycle) fn with_extras(mut self, extras: PolicyRequestExtras) -> Self {
+        self.extras = extras;
+        self
     }
 }
 
@@ -491,7 +525,7 @@ impl GroupWriteOperation {
             &self.check.path,
             &Permission::WRITE,
             Some(&self.check.auth_context),
-            PolicyRequestExtras::rest(),
+            self.extras.clone(),
         );
         evaluator.evaluate(&request).is_ok()
     }
@@ -836,7 +870,8 @@ mod tests {
         let identity = request.identity().unwrap();
         let token = Some(AuthToken::bearer("token").unwrap());
         let holders = vec![node(2)];
-        let mut forward = ForwardSubmissionOperation::new(&request, &identity, holders, token);
+        let mut forward =
+            ForwardSubmissionOperation::new(&request, &identity, holders, token, "rest");
         forward.first().expect("the holder is asked");
         let reply = MetadataTransportMessage::ForwardedJobSubmission {
             result: Err(refusal),
@@ -965,6 +1000,34 @@ mod tests {
             admit.next(child(denied)),
             Err(SubmissionRefusal::Unauthorized)
         );
+    }
+
+    // The holder checks the group and output writes as the request operation the caller used,
+    // and refuses a name no run is submitted under instead of passing it to a policy.
+    #[test]
+    fn forwarded_operation_checked() {
+        let config = Family::new([4; 32]).config;
+        let tool = "mcp:submit_job";
+        let mut relayed = operation(Some(local_ingress())).with_operation(tool.to_string());
+        let turn = relayed.configured(&auth(user()), config.clone());
+        let extras = PolicyRequestExtras::operation(tool);
+        let check = GroupWriteOperation::new(&auth(user()), payload().group_id, node(1));
+        let check = check.with_extras(extras.clone());
+        assert_eq!(turn, Ok(Next::Call(IoCall::child(check))));
+        let writer = OutputWriter {
+            auth: auth(user()),
+            extras,
+        };
+        assert_eq!(relayed.writer, Some(writer));
+
+        let unknown = "mcp:delete_bucket".to_string();
+        let mut refused = operation(Some(local_ingress())).with_operation(unknown);
+        let reason = "the request operation is unknown".to_string();
+        assert_eq!(
+            refused.configured(&auth(user()), config),
+            Err(SubmissionRefusal::Invalid { reason })
+        );
+        assert_eq!(refused.writer, None);
     }
 
     // A holder whose operator turned runs off refuses the run once it decides it.

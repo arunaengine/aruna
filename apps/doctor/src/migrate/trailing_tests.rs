@@ -430,7 +430,7 @@ async fn unknown_rows_fail() {
         vec![(b"broken".as_slice(), vec![0xff; 3])],
     );
     let database = path.to_str().expect("path").to_string();
-    let result = migrate(database, None).await;
+    let result = migrate(database, None, false).await;
     assert!(matches!(result, Err(CliError::UnknownRows(1))));
     assert_eq!(
         read(&path, ADMIN_AUDIT_KEYSPACE)[b"broken".as_slice()],
@@ -1012,4 +1012,307 @@ fn upgrades_feature_records() {
     assert_eq!(again.workflow_runs_rewritten, 0);
     assert_eq!(again.applets_rewritten, 0);
     assert_eq!(again.import_intents_rewritten, 0);
+}
+
+/// An input that `holder` granted, and the encoded grant inside it.
+fn granted_input(
+    holder: &iroh::SecretKey,
+) -> (
+    aruna_core::structs::execution::job::input::CapturedInput,
+    Vec<u8>,
+) {
+    use aruna_core::structs::execution::job::family::SubmissionId;
+    use aruna_core::structs::execution::job::input::{CapturedInput, InputContent};
+    use aruna_core::structs::storage::read_grant::{GrantScope, READ_OPERATION, ReadGrant};
+    use aruna_core::structs::storage::replication::VersionedObjectArn;
+
+    let version = Ulid::from_parts(31, 1);
+    let grant = ReadGrant {
+        realm_id: REALM,
+        issuer: holder.public(),
+        submission_id: SubmissionId([5; 32]),
+        user_id: user(1),
+        restrictions: None,
+        scope: GrantScope::Version(VersionedObjectArn {
+            realm_id: REALM,
+            node_id: holder.public(),
+            bucket: "data".into(),
+            key: "reads.fq".into(),
+            version,
+        }),
+        operations: vec![READ_OPERATION.to_string()],
+        expires_at: 99,
+        session: None,
+    };
+    let input = CapturedInput {
+        destination_key: "reads.fq".into(),
+        source_node_id: holder.public(),
+        version_id: version,
+        content: InputContent::Blake3([5; 32]),
+        bytes: 42,
+        policies: Vec::new(),
+        source_group_id: Ulid::from_parts(20, 1),
+        public: false,
+        link: None,
+        source_pin: None,
+        served_by: None,
+        database: None,
+        releases: Vec::new(),
+        releases_complete: false,
+        grant: Some(grant.clone().sign(holder).unwrap()),
+    };
+    (input, postcard::to_allocvec(&grant).unwrap())
+}
+
+// Layout 1 stored workflow runs without the run's session, and runs and plugin task rows with read
+// grants without one: each gains an empty session, the layout number becomes this release's, and a
+// rerun changes nothing.
+#[test]
+fn grants_gain_session() {
+    use super::super::tests::strip;
+    use aruna_core::install_work::{TaskRow, task_key};
+    use aruna_core::job_request::{SubmissionRequest, SubmissionScope};
+    use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+    use aruna_core::structs::execution::job::input::{
+        ExecutionSpec, InputMode, InputSelection, InputSource,
+    };
+    use aruna_core::structs::execution::workflow_run::{
+        CacheScope, PrecapturedInput, RunState, WorkflowRunRecord, run_key,
+    };
+    use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
+
+    let holder = iroh::SecretKey::from_bytes(&[9; 32]);
+    let node_id = iroh::SecretKey::from_bytes(&[8; 32]).public();
+    let (group_id, run_id) = (Ulid::from_parts(20, 1), Ulid::from_parts(22, 1));
+    let (input, grant) = granted_input(&holder);
+    let run_old = Alpha209WorkflowRun {
+        run_id,
+        realm_id: REALM,
+        group_id,
+        workflow_id: Ulid::from_parts(21, 1),
+        workflow_name: "qc".into(),
+        version: 1,
+        lineage: run_id,
+        state: RunState::Succeeded,
+        node_id,
+        created_by: user(1),
+        created_at_ms: 100,
+        finished_at_ms: Some(200),
+        error: None,
+        values_json: "{}".into(),
+        inputs_json: None,
+        output: None,
+        outputs: Vec::new(),
+        provenance_crate: false,
+        provenance_document_id: None,
+        provenance_status: None,
+        last_event_seq: 1,
+        local_only: false,
+        origin: None,
+        parent_job_id: None,
+        claim_token_digest: None,
+        attempts: 1,
+        steps: Vec::new(),
+        resumes_run_id: None,
+        repeats_run_id: None,
+        cache_scope: CacheScope::Group,
+        placement_site: None,
+        protected: false,
+        started_at_ms: Some(110),
+    };
+    // The ten later fields, each empty, complete the current record.
+    let fields = [postcard::to_allocvec(&run_old).unwrap(), vec![0; 10]].concat();
+    let mut run = WorkflowRunRecord::from_bytes(&fields).unwrap();
+    let source = InputSource::S3 {
+        bucket: "data".into(),
+        key: "reads.fq".into(),
+        version_id: Some(input.version_id.to_string()),
+    };
+    run.captured_remote = vec![PrecapturedInput {
+        pin_node_id: holder.public(),
+        pin_bucket: "data".into(),
+        pin_key: "reads.fq".into(),
+        pin_version_id: input.version_id,
+        resolved: InputSelection {
+            source,
+            source_node_id: Some(holder.public()),
+            dest_key: "reads.fq".into(),
+            mode: InputMode::Snapshot,
+            container_path: Some("/in/reads.fq".into()),
+            name: None,
+            description: None,
+        },
+        captured: input.clone(),
+    }];
+    let spec = ExecutionSpec {
+        group_id,
+        name: None,
+        description: None,
+        tags: Default::default(),
+        image: "alpine".into(),
+        entrypoint: None,
+        command: vec!["true".into()],
+        workdir: None,
+        env: Default::default(),
+        resources: Default::default(),
+        executor_constraint: None,
+        inputs: Vec::new(),
+        file_outputs: Vec::new(),
+        workspace_outputs: Vec::new(),
+        output_prefixes: Vec::new(),
+        collision_policy: Default::default(),
+        backend: None,
+        target_node_id: None,
+        table_job: None,
+    };
+    let task = TaskRow {
+        admit_by: 5,
+        targets: vec![node_id],
+        request: Some(SubmissionRequest {
+            created_by: user(1),
+            spec,
+            scope: SubmissionScope::Keyed("task".into()),
+            retention_ms: 1_000,
+            ingress_node_id: node_id,
+            captured_inputs: vec![input],
+            output_policies: Vec::new(),
+            input_pages: None,
+            admit_by: Some(5),
+        }),
+        ..TaskRow::default()
+    };
+    let run_k = run_key(run_id);
+    let task_k = task_key(Ulid::from_parts(40, 1), Ulid::from_parts(41, 1));
+    let current_run = run.to_bytes().unwrap();
+    // Layout 1 stored no run session, the run's last field.
+    let old_run = strip(&current_run[..current_run.len() - 1], &grant, 1);
+    let current_task = postcard::to_allocvec(&task).unwrap();
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let path = temp.path().join("db");
+    let database = path.to_str().expect("path");
+    write(
+        &path,
+        NODE_STATE_KEYSPACE,
+        vec![(LAYOUT_ROW, encode_layout(1).to_vec())],
+    );
+    write(
+        &path,
+        WORKFLOW_RUN_KEYSPACE,
+        vec![(run_k.as_ref(), old_run)],
+    );
+    write(
+        &path,
+        PLUGIN_WORK_KEYSPACE,
+        vec![(task_k.as_slice(), strip(&current_task, &grant, 1))],
+    );
+
+    let output = migrate_output(database).expect("migration runs");
+
+    assert_eq!(
+        (output.workflow_runs_scanned, output.workflow_runs_rewritten),
+        (1, 1)
+    );
+    assert_eq!(
+        (output.task_rows_scanned, output.task_rows_rewritten),
+        (1, 1)
+    );
+    assert_eq!(
+        (output.layout_before, output.layout_after),
+        (Some(1), Some(LAYOUT_NUMBER))
+    );
+    let runs = read(&path, WORKFLOW_RUN_KEYSPACE);
+    assert_eq!(runs[run_k.as_ref()], current_run);
+    let migrated = WorkflowRunRecord::from_bytes(&runs[run_k.as_ref()]).unwrap();
+    let granted = migrated.captured_remote[0].captured.grant.as_ref().unwrap();
+    assert_eq!(
+        (migrated.session, granted.grant.session.clone()),
+        (None, None)
+    );
+    assert_eq!(
+        read(&path, PLUGIN_WORK_KEYSPACE)[task_k.as_slice()],
+        current_task
+    );
+
+    let again = migrate_output(database).expect("migration repeats");
+    assert_eq!(again.workflow_runs_rewritten, 0);
+    assert_eq!(again.task_rows_rewritten, 0);
+    assert_eq!(
+        read(&path, WORKFLOW_RUN_KEYSPACE)[run_k.as_ref()],
+        current_run
+    );
+    assert_eq!(
+        read(&path, PLUGIN_WORK_KEYSPACE)[task_k.as_slice()],
+        current_task
+    );
+}
+
+// A plugin task row of no known shape is listed and left as it is, and the run keeps the old
+// layout number, so the node keeps refusing the database.
+#[test]
+fn unknown_tasks_kept() {
+    use aruna_core::install_work::task_key;
+    use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+    use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, encode_layout};
+
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let path = temp.path().join("db");
+    let task_k = task_key(Ulid::from_parts(40, 1), Ulid::from_parts(41, 1));
+    write(
+        &path,
+        NODE_STATE_KEYSPACE,
+        vec![(LAYOUT_ROW, encode_layout(1).to_vec())],
+    );
+    write(
+        &path,
+        PLUGIN_WORK_KEYSPACE,
+        vec![(task_k.as_slice(), vec![0xff; 3])],
+    );
+
+    let output = migrate_output(path.to_str().expect("path")).expect("migration runs");
+
+    assert_eq!(output.unknown_rows.len(), 1);
+    assert_eq!(
+        (output.layout_before, output.layout_after),
+        (Some(1), Some(1))
+    );
+    assert_eq!(
+        read(&path, PLUGIN_WORK_KEYSPACE)[task_k.as_slice()],
+        vec![0xff; 3]
+    );
+}
+
+// A workflow run row of no known shape is listed and left as it is, and the run keeps the old
+// layout number, so the node keeps refusing the database.
+#[test]
+fn unknown_runs_kept() {
+    use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+    use aruna_core::structs::execution::workflow_run::run_key;
+    use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, encode_layout};
+
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let path = temp.path().join("db");
+    let run_k = run_key(Ulid::from_parts(22, 1));
+    write(
+        &path,
+        NODE_STATE_KEYSPACE,
+        vec![(LAYOUT_ROW, encode_layout(1).to_vec())],
+    );
+    write(
+        &path,
+        WORKFLOW_RUN_KEYSPACE,
+        vec![(run_k.as_ref(), vec![0xff; 3])],
+    );
+
+    let output = migrate_output(path.to_str().expect("path")).expect("migration runs");
+
+    assert_eq!(output.unknown_rows.len(), 1);
+    assert_eq!(output.workflow_runs_rewritten, 0);
+    assert_eq!(
+        (output.layout_before, output.layout_after),
+        (Some(1), Some(1))
+    );
+    assert_eq!(
+        read(&path, WORKFLOW_RUN_KEYSPACE)[run_k.as_ref()],
+        vec![0xff; 3]
+    );
 }

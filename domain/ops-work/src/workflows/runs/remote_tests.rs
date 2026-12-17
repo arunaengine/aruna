@@ -79,6 +79,7 @@ fn resolves_precaptured_link() {
         limits: None,
         automation: None,
         applet: None,
+        session: None,
     };
     let link_target = Target {
         bucket: "data".into(),
@@ -215,6 +216,7 @@ fn prefers_directory_pin() {
         limits: None,
         automation: None,
         applet: None,
+        session: None,
     };
     let child = Target {
         bucket: "data".into(),
@@ -329,6 +331,7 @@ fn base_run() -> WorkflowRunRecord {
         limits: None,
         automation: None,
         applet: None,
+        session: None,
     }
 }
 

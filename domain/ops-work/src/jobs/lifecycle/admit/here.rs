@@ -22,6 +22,7 @@ use aruna_core::structs::execution::job::family::{
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::record_keys::{family_prefix, kind_prefix};
 use aruna_core::structs::execution::job::record_rows::ProjectionCache;
+use aruna_core::structs::identity::auth::SessionRef;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use tracing::{debug, warn};
 
@@ -99,6 +100,8 @@ pub(in crate::jobs::lifecycle) struct LocalAdmission {
     pub(in crate::jobs::lifecycle) now_ms: u64,
     /// The fresh heartbeats the quota's group view merges.
     pub(in crate::jobs::lifecycle) fresh: BTreeMap<NodeId, HeldHeartbeat>,
+    /// The submitter's session the inputs were read with; `None` for any other caller.
+    pub(in crate::jobs::lifecycle) session: Option<SessionRef>,
 }
 
 /// Signs and commits the spec and claim of the minted alias, canonical at this accept; a replay
@@ -244,6 +247,7 @@ impl AdmitHereOperation {
             local,
             job_id,
             now_ms,
+            session,
             ..
         } = &self.admission;
         let placement = config
@@ -282,6 +286,7 @@ impl AdmitHereOperation {
             input_pages: request.input_pages,
             output_policies: request.output_policies.clone(),
             placement,
+            session: session.clone(),
         }
         .store_digest()
         .map_err(unavailable)
@@ -515,6 +520,7 @@ mod tests {
             job_id: JobId::from_bytes([7u8; 16]),
             now_ms: 1_000,
             fresh: BTreeMap::new(),
+            session: None,
         }
     }
 
@@ -756,5 +762,36 @@ mod tests {
             placement_failure(conflict),
             SubmitJobError::JobPlanConflict { .. }
         ));
+    }
+
+    // The signed spec keeps the session its admission carries, the one its inputs were read with.
+    #[test]
+    fn spec_keeps_session() {
+        use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+
+        let family = Family::new([1u8; 32]);
+        let session = SessionRef {
+            sid: "portal-session".to_string(),
+            kind: SessionKind::Portal,
+            name: None,
+            via: None,
+        };
+        let mut admission = admission(&family);
+        admission.session = Some(session.clone());
+        let mut operation = AdmitHereOperation::new(admission);
+        let Ok(Next::Call(IoCall::Effect(effect))) = operation.first() else {
+            panic!("the spec is signed first");
+        };
+        let Effect::Net(NetEffect::ExecutionSign(claim)) = *effect else {
+            panic!("the node key signs");
+        };
+        let JobFamilyRecord::Spec(spec) = claim.record else {
+            panic!("a spec is signed");
+        };
+        assert_eq!(spec.session, Some(session));
+        assert!(
+            spec.verify_digest().is_ok(),
+            "the digest covers the session"
+        );
     }
 }

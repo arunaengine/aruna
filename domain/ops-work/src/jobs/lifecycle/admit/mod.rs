@@ -467,6 +467,7 @@ fn logical_record(spec: &LogicalJobSpec) -> JobRecord {
         WorkspaceMode::Existing => bucket,
         WorkspaceMode::None => None,
     };
+    record.session = spec.session.clone();
     record
 }
 

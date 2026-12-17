@@ -210,10 +210,14 @@ fn spec_row() -> Vec<u8> {
         input_pages: None,
         output_policies: Vec::new(),
         placement: PlacementRef::NIL,
+        session: None,
     };
+    let sessionless = postcard::to_allocvec(&spec).unwrap();
     let record = JobFamilyRecord::Spec(Box::new(spec));
     let envelope = JobRecordEnvelope::sign(REALM, record, &secret()).unwrap();
-    without_name(&postcard::to_allocvec(&envelope).unwrap())
+    // Alpha.206 stored no session either, the spec's last field.
+    let envelope = strip(&postcard::to_allocvec(&envelope).unwrap(), &sessionless, 1);
+    without_name(&envelope)
 }
 
 #[test]
@@ -251,9 +255,9 @@ fn deletes_unnamed_jobs() {
     old.attempt_intent = Some(intent.clone());
     let mut old_keys = Vec::new();
     for (keyspace, key, value) in job_insert_entries(&old).unwrap() {
-        // Alpha.206 stored no local admission, the job record's last field.
+        // Alpha.206 stored no local admission and no session, the job record's last fields.
         let value = match keyspace == JOB_KEYSPACE {
-            true => unnamed_intent(&without_name(&value[..value.len() - 1])),
+            true => unnamed_intent(&without_name(&value[..value.len() - 2])),
             false => value.to_vec(),
         };
         write(&path, keyspace, vec![(key.as_ref(), value)]);
@@ -621,8 +625,8 @@ fn deletes_unnamed_documents() {
     assert_eq!(kept(PLAN_EXPLAIN_KEYSPACE), [new_key]);
 }
 
-// A job of that release other than an execution only gains the local admission it lacks and
-// stays with its index rows, as on a node that ran alpha.159; a second run changes nothing.
+// A job of that release other than an execution only gains the local admission and session it
+// lacks and stays with its index rows, as on a node that ran alpha.159; a rerun changes nothing.
 #[test]
 fn keeps_other_jobs() {
     let temp = tempdir().unwrap();
@@ -641,9 +645,9 @@ fn keeps_other_jobs() {
     );
     let mut keys = Vec::new();
     for (keyspace, key, value) in job_insert_entries(&record).unwrap() {
-        // That release stored no local admission, the job record's last field.
+        // That release stored no local admission and no session, the job record's last fields.
         let value = match keyspace == JOB_KEYSPACE {
-            true => value[..value.len() - 1].to_vec(),
+            true => value[..value.len() - 2].to_vec(),
             false => value.to_vec(),
         };
         write(&path, keyspace, vec![(key.as_ref(), value)]);
@@ -927,10 +931,13 @@ fn deletes_recent_specs() {
             input_pages: None,
             output_policies: Vec::new(),
             placement: PlacementRef::NIL,
+            session: None,
         };
+        let sessionless = postcard::to_allocvec(&logical).unwrap();
         let record = JobFamilyRecord::Spec(Box::new(logical));
         let envelope = JobRecordEnvelope::sign(REALM, record, &secret()).unwrap();
-        postcard::to_allocvec(&envelope).unwrap()
+        // Those releases stored no session, the spec's last field.
+        strip(&postcard::to_allocvec(&envelope).unwrap(), &sessionless, 1)
     };
     let mut with_backend = execution();
     with_backend.backend = Some("default".to_string());
@@ -959,8 +966,9 @@ fn deletes_recent_specs() {
             None,
         );
         for (space, row_key, row_value) in job_insert_entries(&record).unwrap() {
+            // Those releases stored no session either, the job record's last field.
             let value = match space == JOB_KEYSPACE {
-                true => strip(&row_value, &backend_bytes, stripped),
+                true => strip(&row_value[..row_value.len() - 1], &backend_bytes, stripped),
                 false => row_value.to_vec(),
             };
             write(&path, space, vec![(row_key.as_ref(), value)]);
@@ -1051,10 +1059,13 @@ fn deletes_older_specs() {
         input_pages: None,
         output_policies: Vec::new(),
         placement: PlacementRef::NIL,
+        session: None,
     };
+    let sessionless = postcard::to_allocvec(&spec).unwrap();
     let envelope =
         JobRecordEnvelope::sign(REALM, JobFamilyRecord::Spec(Box::new(spec)), &secret()).unwrap();
-    let mut old_spec = postcard::to_allocvec(&envelope).unwrap();
+    // That release stored no session, the spec's and the job record's last field.
+    let mut old_spec = strip(&postcard::to_allocvec(&envelope).unwrap(), &sessionless, 1);
     old_spec = strip(&old_spec, &exec_bytes, 2);
     old_spec = strip(&old_spec, &comp_bytes, 1);
     old_spec = strip(&old_spec, &eff_bytes, 1);
@@ -1077,7 +1088,11 @@ fn deletes_older_specs() {
     );
     for (space, row_key, row_value) in job_insert_entries(&record).unwrap() {
         let value = match space == JOB_KEYSPACE {
-            true => strip(&strip(&row_value, &exec_bytes, 2), &comp_bytes, 1),
+            true => strip(
+                &strip(&row_value[..row_value.len() - 1], &exec_bytes, 2),
+                &comp_bytes,
+                1,
+            ),
             false => row_value.to_vec(),
         };
         write(&path, space, vec![(row_key.as_ref(), value)]);

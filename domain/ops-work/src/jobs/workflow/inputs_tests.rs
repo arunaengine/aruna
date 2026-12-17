@@ -323,3 +323,95 @@ fn unusable_source_ends() {
     let reply = child(Err::<StagedSource, _>(error.clone()));
     assert_eq!(failed.next(reply), Err(error));
 }
+
+// A local input is checked again with the session its job's spec captured: a policy that requires
+// a portal session admits the read, and refuses a job without a session, as it did before.
+#[tokio::test]
+async fn recheck_reads_session() {
+    use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+    use aruna_runner::driver::drive;
+    use aruna_runner::testing::{seed_bucket, seed_open_access, test_context};
+    use aruna_storage::storage::memory::MemoryStorage;
+
+    let context = test_context(MemoryStorage::open());
+    let policy = RequestPolicy {
+        policy_id: Ulid::from_parts(3, 3),
+        name: "portal-reads".to_string(),
+        kind: PolicyKind::Require,
+        when: None,
+        expression: "request.session.kind == 'portal'".to_string(),
+        enabled: true,
+    };
+    let group = Ulid::from_bytes([3; 16]);
+    let seeded = (realm(), group, node());
+    let owner = seed_open_access(&context, seeded, "none/**", None, vec![policy]).await;
+    seed_bucket(&context, "in", group, owner.user_id, Vec::new()).await;
+    let session = SessionRef {
+        sid: "portal-session".to_string(),
+        kind: SessionKind::Portal,
+        name: None,
+        via: None,
+    };
+    for (kept, verdict) in [
+        (Some(session), Ok(group)),
+        (None, Err(SourceReadError::Denied)),
+    ] {
+        let mut job = record();
+        job.created_by = owner.user_id;
+        job.session = kept.clone();
+        let run = RunIdentity::new(&spec(), &job, realm(), node());
+        let selected = input(None, None);
+        let source = source_object(&selected).unwrap();
+        let mut find = InputSourceOperation::new(run, Arc::new(job), selected, source);
+        let mut auth = creator_auth(&run);
+        auth.session = kept;
+        let object = ("in", "a.txt");
+        let read = SourceReadOperation::of_object(&auth, node(), object, READ_OPERATION);
+        assert_eq!(find.first(), Ok(Next::Call(IoCall::child(read))));
+        let read = SourceReadOperation::of_object(&auth, node(), object, READ_OPERATION);
+        assert_eq!(drive(read, &context).await, verdict);
+    }
+}
+
+// A device asks the holder for an input with the session its job captured, which the holder's
+// policies judge the read by; a job without a session asks without one.
+#[test]
+fn device_reads_session() {
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+
+    let session = SessionRef {
+        sid: "portal-session".to_string(),
+        kind: SessionKind::Portal,
+        name: None,
+        via: None,
+    };
+    for kept in [Some(session), None] {
+        let mut job = record();
+        job.session = kept.clone();
+        let mut find = find(job, input(Some(holder()), Some(version())));
+        find.first().unwrap();
+        let mut auth_context = creator_auth(&run());
+        auth_context.session = kept;
+        let request = BaoReadRequest {
+            auth_context,
+            realm_id: realm(),
+            target: BaoReadTarget::ExactVersion(VersionedObjectArn {
+                realm_id: realm(),
+                node_id: holder(),
+                bucket: "in".to_string(),
+                key: "a.txt".to_string(),
+                version: version(),
+            }),
+            expected_blake3: None,
+            metadata_only: false,
+            destination: None,
+            known_refs: Vec::new(),
+            range: None,
+            disallow_encrypted: false,
+        };
+        let read = IoCall::child(ManagedReadOperation::new(holder(), request));
+        let role = child(Ok::<_, IoError>(true));
+        assert_eq!(find.next(role), Ok(Next::Call(read)));
+    }
+}

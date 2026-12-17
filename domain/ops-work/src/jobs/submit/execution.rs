@@ -16,6 +16,7 @@ use aruna_core::structs::execution::job::input::{
     WORKFLOW_SECRETS_TAG, parse_workflow_secrets, plugin_tag,
 };
 use aruna_core::structs::execution::job::local::{LocalAdmission, WorkspaceMode, user_dedup_key};
+use aruna_core::structs::identity::auth::SessionRef;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::{
     DEFAULT_SHARD_COUNT, FIRST_GRANTABLE_HANDLE, shard_for_subject,
@@ -194,6 +195,8 @@ pub struct SubmitExecutionOperation {
     entropy: [u8; 16],
     ids: IdMint,
     minted: bool,
+    /// The submitter's session the job keeps for its input reads; `None` for any other caller.
+    session: Option<SessionRef>,
 }
 
 impl SubmitExecutionOperation {
@@ -208,7 +211,14 @@ impl SubmitExecutionOperation {
             entropy: [0; 16],
             ids: IdMint::default(),
             minted: false,
+            session: None,
         }
+    }
+
+    /// Stores `session` in the job, so its input reads see the submitter's session.
+    pub fn with_session(mut self, session: Option<SessionRef>) -> Self {
+        self.session = session;
+        self
     }
 
     fn subject(&self) -> &[u8] {
@@ -229,9 +239,12 @@ impl SubmitExecutionOperation {
             workspace_bucket: submission.workspace_bucket.clone(),
             active_cap: submission.active_cap,
         };
-        let admission = submission.local_admission.clone();
-        let build =
-            move || SubmitJobOperation::new(spec.clone(), job_id).with_admission(admission.clone());
+        let (admission, session) = (submission.local_admission.clone(), self.session.clone());
+        let build = move || {
+            SubmitJobOperation::new(spec.clone(), job_id)
+                .with_admission(admission.clone())
+                .with_session(session.clone())
+        };
         Ok(Next::Call(IoCall::retry_with(build, &job_id.to_bytes())))
     }
 }

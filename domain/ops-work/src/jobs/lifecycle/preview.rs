@@ -126,6 +126,7 @@ impl PreviewPlanOperation {
                 strategy_id: Ulid::nil(),
                 shard: 0,
             },
+            session: None,
         })
     }
 }

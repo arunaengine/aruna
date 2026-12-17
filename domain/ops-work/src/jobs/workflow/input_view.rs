@@ -494,9 +494,12 @@ pub fn decode_token(bucket: &str, token: &str) -> Option<String> {
     (owner == bucket).then(|| marker.to_string())
 }
 
-/// The run creator as admitted: submissions refuse path restricted credentials.
+/// The run creator as admitted: submissions refuse path restricted credentials, and its session
+/// is the one the submission captured, as ordinary staging reads with it.
 pub fn creator(record: &JobRecord, realm_id: RealmId) -> AuthContext {
-    AuthContext::new(record.created_by, realm_id)
+    let mut auth = AuthContext::new(record.created_by, realm_id);
+    auth.session = record.session.clone();
+    auth
 }
 
 fn source_of(entry: &ViewEntry) -> (&str, &str) {

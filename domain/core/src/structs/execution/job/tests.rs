@@ -772,6 +772,7 @@ fn sample_spec() -> LogicalJobSpec {
         input_pages: None,
         output_policies: Vec::new(),
         placement: placement(),
+        session: None,
     }
     .store_digest()
     .expect("spec digest stored")
@@ -979,15 +980,15 @@ fn canonical_encodings() {
         digests,
         [
             "2e3adfb3440145e2f0acf7dcac006c00cdbccb0fa8df37b935fc0ba4055993d2",
-            "b12593fde01f590ee852367e894ace5de34dbaae0ea7aba66755556ee9df3d8b",
+            "7eb7ba05a5491ab3627de8b5a586000f17d8d9418fbef2194333ae653627e84c",
             "dbf2e891f86ecc501865cc534fc54319e31258b38e83a3b5787cabe98d466547",
-            "c0e67d61b26cb0e9c005d79a20e63f4da8f08388497bc7e4248bf49916d62654",
-            "060db57d071ce2b488647239115bed2a7fcec46cc243b8d08013c163ac749bb0",
-            "6465f326b702a46e89e643d6a58323184d5dca31ce09d85da3bd98a924914314",
-            "2a34b6a80a6dd55f3884c12aa7a22d2fbf2ecac6ff57fc14a0b170e4e21bbe9b",
-            "438a9944c7f58c8b6249b93150b027424389d3e1790cae25f1c33dc1426e1111",
-            "f8dcb9e3efc39129fc07eded71ac3fb623f1bb0149ba209dc325a0a629706bf9",
-            "b664afcbd2e26182847c168d6f1d17763d4161eccfa4fcb2d6533051176eed26",
+            "22e270b255e767cbf44b14b79f4b6a3103be79151df2b320251a412bc7a392c2",
+            "ac8c629e1ecb2c5ad30d232bdfac876b9cfe9cab287de08ce568faa3e0741010",
+            "86f4d66a43fe36fc0171811f33259962a6afcfe6596c8899758ca279d86be290",
+            "9b3f9daa8a436d0c365c08bc9d4e43294861f63c4cd88551f8b95c54bc15ea62",
+            "e6861e73ed6ba501e1b3b0bbdfb47794b3fef22d77a6cc9a9ece07f371d84ede",
+            "11d90741d669b821279911d68ddff5c99fe5620826275237bae12e52444bcbc8",
+            "5a282c79693c3f5010d57e0646149dbe5547876c3ae32762c8470e98cca18742",
             "4fc7a54b9e841491ec560e5aa7d9c7559b9bbdb966cb63dc7e97a0d93ad64894",
         ]
     );

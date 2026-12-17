@@ -82,6 +82,8 @@ const UPLOAD: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000c);
 const DOCUMENT: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000d);
 const STRATEGY: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000e);
 const POLICY: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000f);
+const RUN: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0010);
+const WORKFLOW: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0011);
 const BUCKET: &str = "upgrade-check";
 const OBJECT: &str = "objects/sample.bin";
 const BLAKE3: [u8; 32] = [0x77; 32];
@@ -111,6 +113,7 @@ fn rows_match_golden() {
         object_rows(),
         upload_rows(),
         metadata_rows(),
+        job_rows(),
     ]
     .concat();
     let produced: HashMap<&str, &Sample> = samples
@@ -541,6 +544,239 @@ fn metadata_rows() -> Vec<Sample> {
             sample(&name, keyspace, &key, &value)
         })
         .collect()
+}
+
+/// An execution job with a granted input and the submitter's session, its signed job spec, and a
+/// workflow run that captured the same input as a remote input under its starter's session.
+fn job_rows() -> Vec<Sample> {
+    use aruna_core::keyspaces::{FAMILY_RECORD_KEYSPACE, JOB_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
+    use aruna_core::structs::execution::job::family::{
+        EffectiveResources, JobAdmissionRecord, JobFamilyRecord, JobRecordEnvelope, JobRetryPolicy,
+        LogicalJobSpec, SubmissionId,
+    };
+    use aruna_core::structs::execution::job::identity::JobId;
+    use aruna_core::structs::execution::job::input::{
+        CapturedInput, ExecutionSpec, InputContent, InputMode, InputSelection, InputSource,
+        JobPayload,
+    };
+    use aruna_core::structs::execution::job::local::{JobRecord, job_record_key};
+    use aruna_core::structs::execution::job::record_keys::record_key;
+    use aruna_core::structs::execution::job::record_rows::to_bytes;
+    use aruna_core::structs::execution::workflow_run::{
+        CacheScope, PrecapturedInput, RunState, WorkflowRunRecord, run_key,
+    };
+    use aruna_core::structs::identity::auth::SessionRef;
+    use aruna_core::structs::storage::read_grant::{GrantScope, READ_OPERATION, ReadGrant};
+    use aruna_core::structs::storage::replication::VersionedObjectArn;
+
+    let secret = iroh::SecretKey::from_bytes(&[0x22; 32]);
+    let job_id = JobId::from_bytes([0x12; 16]);
+    let submission_id = SubmissionId([0x13; 32]);
+    let session = SessionRef {
+        sid: SESSION.to_string(),
+        kind: SessionKind::Portal,
+        name: None,
+        via: None,
+    };
+    let grant = ReadGrant {
+        realm_id: REALM,
+        issuer: node(),
+        submission_id,
+        user_id: USER,
+        restrictions: Some(vec![restriction()]),
+        scope: GrantScope::Version(VersionedObjectArn {
+            realm_id: REALM,
+            node_id: node(),
+            bucket: BUCKET.to_string(),
+            key: OBJECT.to_string(),
+            version: VERSION,
+        }),
+        operations: vec![READ_OPERATION.to_string()],
+        expires_at: 1_800_000_000,
+        session: Some(session.clone()),
+    };
+    let input = CapturedInput {
+        destination_key: "inputs/sample.bin".to_string(),
+        source_node_id: node(),
+        version_id: VERSION,
+        content: InputContent::Blake3(BLAKE3),
+        bytes: 1_024,
+        policies: Vec::new(),
+        source_group_id: GROUP,
+        public: false,
+        link: None,
+        source_pin: None,
+        served_by: None,
+        database: None,
+        releases: Vec::new(),
+        releases_complete: true,
+        grant: Some(grant.sign(&secret).expect("grant signs")),
+    };
+    let payload = ExecutionSpec {
+        group_id: GROUP,
+        name: Some("sample run".to_string()),
+        description: None,
+        tags: Default::default(),
+        image: "alpine".to_string(),
+        entrypoint: None,
+        command: vec!["true".to_string()],
+        workdir: None,
+        env: Default::default(),
+        resources: Default::default(),
+        executor_constraint: None,
+        inputs: Vec::new(),
+        file_outputs: Vec::new(),
+        workspace_outputs: Vec::new(),
+        output_prefixes: Vec::new(),
+        collision_policy: Default::default(),
+        backend: None,
+        target_node_id: None,
+        table_job: None,
+    };
+    let resources = EffectiveResources {
+        cpu_cores: 1,
+        ram_bytes: 1 << 30,
+        disk_bytes: 0,
+        max_walltime_ms: 60_000,
+        preemptible: false,
+        gpus: 0,
+    };
+    let spec = LogicalJobSpec {
+        submission_id,
+        job_id,
+        origin_node_id: node(),
+        ingress_node_id: node(),
+        realm_id: REALM,
+        group_id: GROUP,
+        created_by: USER,
+        created_at_ms: 1_790_005_000_000,
+        payload: payload.clone(),
+        request_digest: [0x14; 32],
+        spec_digest: [0; 32],
+        resources,
+        retention_ms: 60_000,
+        retry: JobRetryPolicy {
+            launches_per_witness: 3,
+        },
+        admission: JobAdmissionRecord {
+            submission_id,
+            request_digest: [0x14; 32],
+            job_id,
+            group_id: GROUP,
+            admitting_node_id: node(),
+            membership_generation: 0,
+            resources,
+            admitted_at_ms: 1_790_005_000_000,
+        },
+        captured_inputs: vec![input.clone()],
+        input_pages: None,
+        output_policies: Vec::new(),
+        placement: PlacementRef {
+            strategy_id: STRATEGY,
+            shard: 9,
+        },
+        session: Some(session.clone()),
+    }
+    .store_digest()
+    .expect("spec digest");
+    let envelope = JobRecordEnvelope::sign(REALM, JobFamilyRecord::Spec(Box::new(spec)), &secret)
+        .expect("spec signs");
+    let run = WorkflowRunRecord {
+        run_id: RUN,
+        realm_id: REALM,
+        group_id: GROUP,
+        workflow_id: WORKFLOW,
+        workflow_name: "sample workflow".to_string(),
+        version: 1,
+        lineage: RUN,
+        state: RunState::Running,
+        node_id: node(),
+        created_by: USER,
+        created_at_ms: 1_790_005_200_000,
+        finished_at_ms: None,
+        error: None,
+        values_json: "{}".to_string(),
+        inputs_json: None,
+        output: None,
+        outputs: Vec::new(),
+        provenance_crate: false,
+        provenance_document_id: None,
+        provenance_status: None,
+        last_event_seq: 1,
+        local_only: false,
+        origin: None,
+        parent_job_id: None,
+        claim_token_digest: None,
+        attempts: 1,
+        steps: Vec::new(),
+        resumes_run_id: None,
+        repeats_run_id: None,
+        cache_scope: CacheScope::Group,
+        placement_site: None,
+        protected: false,
+        started_at_ms: Some(1_790_005_210_000),
+        secrets: Default::default(),
+        path_restrictions: Some(vec![restriction()]),
+        captured_remote: vec![PrecapturedInput {
+            pin_node_id: node(),
+            pin_bucket: BUCKET.to_string(),
+            pin_key: OBJECT.to_string(),
+            pin_version_id: VERSION,
+            resolved: InputSelection {
+                source: InputSource::S3 {
+                    bucket: BUCKET.to_string(),
+                    key: OBJECT.to_string(),
+                    version_id: Some(VERSION.to_string()),
+                },
+                source_node_id: Some(node()),
+                dest_key: "inputs/sample.bin".to_string(),
+                mode: InputMode::Snapshot,
+                container_path: None,
+                name: None,
+                description: None,
+            },
+            captured: input.clone(),
+        }],
+        directory_pins: Vec::new(),
+        directory_roots: Vec::new(),
+        used_tools: Vec::new(),
+        limits: None,
+        automation: None,
+        applet: None,
+        session: Some(session.clone()),
+    };
+    let created_at = 1_790_005_100_000;
+    let mut record = JobRecord::new(
+        job_id,
+        JobPayload::Execution(payload),
+        USER,
+        node(),
+        created_at,
+        created_at,
+        None,
+    );
+    record.captured_inputs = vec![input];
+    record.session = Some(session);
+    vec![
+        sample(
+            "execution job",
+            JOB_KEYSPACE,
+            &job_record_key(job_id),
+            &record.to_bytes().expect("job encodes"),
+        ),
+        sample(
+            "job spec",
+            FAMILY_RECORD_KEYSPACE,
+            &record_key(&envelope.key()),
+            &to_bytes(&envelope).expect("job spec encodes"),
+        ),
+        sample(
+            "workflow run",
+            WORKFLOW_RUN_KEYSPACE,
+            &run_key(RUN),
+            &run.to_bytes().expect("run encodes"),
+        ),
+    ]
 }
 
 /// Writes the golden file of the current number on request, and never over an existing one.

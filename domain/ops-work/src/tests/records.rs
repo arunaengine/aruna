@@ -152,6 +152,7 @@ impl Family {
             input_pages: None,
             output_policies: Vec::new(),
             placement: self.placement,
+            session: None,
         }
         .store_digest()
         .expect("spec digest stored")

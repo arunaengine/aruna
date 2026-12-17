@@ -96,10 +96,10 @@ impl Alpn {
             Alpn::Bao => b"aruna/bao/2",
             Alpn::DocumentSync => irokle::net::IROKLE_SYNC_ALPN,
             Alpn::Metadata => b"aruna/metadata/3",
-            Alpn::NativeReference => b"aruna/native/1",
+            Alpn::NativeReference => b"aruna/native/2",
             Alpn::Notification => b"aruna/notification/1",
             Alpn::Shard => b"aruna/shard/2",
-            Alpn::JobControl => b"aruna/job-control/2",
+            Alpn::JobControl => b"aruna/job-control/3",
             Alpn::Heartbeat => b"aruna/heartbeat/1",
         }
     }
@@ -110,10 +110,10 @@ impl Alpn {
             b"aruna/bao/2" => Some(Alpn::Bao),
             irokle::net::IROKLE_SYNC_ALPN => Some(Alpn::DocumentSync),
             b"aruna/metadata/3" => Some(Alpn::Metadata),
-            b"aruna/native/1" => Some(Alpn::NativeReference),
+            b"aruna/native/2" => Some(Alpn::NativeReference),
             b"aruna/notification/1" => Some(Alpn::Notification),
             b"aruna/shard/2" => Some(Alpn::Shard),
-            b"aruna/job-control/2" => Some(Alpn::JobControl),
+            b"aruna/job-control/3" => Some(Alpn::JobControl),
             b"aruna/heartbeat/1" => Some(Alpn::Heartbeat),
             _ => None,
         }
@@ -130,10 +130,10 @@ impl std::fmt::Display for Alpn {
                 Err(_) => write!(f, "<invalid-document-sync-alpn>"),
             },
             Alpn::Metadata => write!(f, "aruna/metadata/3"),
-            Alpn::NativeReference => write!(f, "aruna/native/1"),
+            Alpn::NativeReference => write!(f, "aruna/native/2"),
             Alpn::Notification => write!(f, "aruna/notification/1"),
             Alpn::Shard => write!(f, "aruna/shard/2"),
-            Alpn::JobControl => write!(f, "aruna/job-control/2"),
+            Alpn::JobControl => write!(f, "aruna/job-control/3"),
             Alpn::Heartbeat => write!(f, "aruna/heartbeat/1"),
         }
     }
@@ -197,6 +197,8 @@ mod tests {
             b"aruna/job-control/1".as_slice(),
             b"aruna/metadata/2".as_slice(),
             b"aruna/shard/1".as_slice(),
+            b"aruna/native/1".as_slice(),
+            b"aruna/job-control/2".as_slice(),
         ] {
             assert_eq!(Alpn::from_bytes(predecessor), None);
         }

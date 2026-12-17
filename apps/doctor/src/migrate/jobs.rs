@@ -1,5 +1,5 @@
-//! Re-encodes job records and RO-Crate checkpoints from before repository transfers, job pauses
-//! or input content, and job records whose session references predate the linked login.
+//! Re-encodes job records and RO-Crate checkpoints from before repository transfers, job pauses,
+//! input content or the submitter's session, and job records whose sessions predate linked logins.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -38,7 +38,7 @@ use ulid::Ulid;
 
 /// Job records in an older layout. A record rewritten for its session references or its staging
 /// spec gets the plan digest of its rewritten payload, so a retry with the same idempotency key
-/// still matches. A staging spec takes the identity of the local bucket of its name.
+/// still matches. A staging spec stored before layout 1 takes the identity of its local bucket.
 pub(super) fn job_rows(
     db: &OptimisticTxDatabase,
     keyspace: &OptimisticTxKeyspace,
@@ -50,15 +50,22 @@ pub(super) fn job_rows(
     for entry in db.read_tx().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         scanned += 1;
-        if round_trips::<JobRecord>(&value) {
+        if reads_whole::<JobRecord>(&value) {
             continue;
         }
-        let mut record =
-            upgraded(&value).ok_or_else(|| decode_error(name, &key, "unknown shape"))?;
-        if let JobPayload::Staging(spec) = &mut record.payload {
-            staging::bucket_identity(spec, buckets);
-            record.plan_digest = record.plan_digest.map(|_| record.payload.plan_digest());
-        }
+        // Layout 1 is the shape of every job a layout 1 database holds, so it is read first.
+        let record = match session_refs::decode::<JobRecord>(&value, session_refs::LAYOUT_ONE) {
+            Ok(record) => record,
+            Err(_) => {
+                let mut record =
+                    upgraded(&value).ok_or_else(|| decode_error(name, &key, "unknown shape"))?;
+                if let JobPayload::Staging(spec) = &mut record.payload {
+                    staging::bucket_identity(spec, buckets);
+                    record.plan_digest = record.plan_digest.map(|_| record.payload.plan_digest());
+                }
+                record
+            }
+        };
         let bytes = record
             .to_bytes()
             .map_err(|error| decode_error(name, &key, error))?;
@@ -73,15 +80,23 @@ type StagingJob = LegacyJob<ExportRoCrateSpec, ExportRoCrateResult>;
 /// A record of alpha.134: a staging job, progress and captured inputs in their older shapes.
 type InputJob = LegacyJob<ExportRoCrateSpec, ExportRoCrateResult, LegacyProgress, LegacyInput>;
 
+/// A stored job record read into the current shape from any layout this step rewrites.
+pub(super) fn any_record(value: &[u8]) -> Option<JobRecord> {
+    if let Ok(record) = session_refs::decode::<JobRecord>(value, &[]) {
+        return Some(record);
+    }
+    session_refs::decode::<JobRecord>(value, session_refs::LAYOUT_ONE)
+        .ok()
+        .or_else(|| upgraded(value))
+}
+
 /// The current record of an older row; every byte of the row must be used.
 fn upgraded(value: &[u8]) -> Option<JobRecord> {
     if let Some(record) = super::compute::old_job(value) {
         return Some(record);
     }
-    // The round trip keeps a row of another shape from reading as one of alpha.134.
-    if let Ok(old) = postcard::from_bytes::<InputJob>(value)
-        && postcard::to_allocvec(&old).is_ok_and(|bytes| bytes == value)
-    {
+    // Every byte must be used, so a row of another shape does not read as one of alpha.134.
+    if let Ok(old) = session_refs::decode::<InputJob>(value, &[]) {
         return Some(input_record(old));
     }
     // An alpha.134 execution job stored its spec before the backend name.
@@ -90,10 +105,10 @@ fn upgraded(value: &[u8]) -> Option<JobRecord> {
     {
         return Some(input_record(old));
     }
-    if let Ok(legacy) = session_refs::decode::<LegacyJob>(value, &[]) {
+    if let Ok(legacy) = session_refs::decode::<LegacyJob>(value, session_refs::LAYOUT_ONE) {
         return Some(legacy.into());
     }
-    if let Ok(staging) = session_refs::decode::<StagingJob>(value, &[]) {
+    if let Ok(staging) = session_refs::decode::<StagingJob>(value, session_refs::LAYOUT_ONE) {
         return Some(staging.into());
     }
     for layout in [
@@ -222,11 +237,11 @@ pub(super) fn checkpoint_rows(
         scanned += 1;
         let (current, candidate) = match kind {
             Checkpoint::Export => (
-                round_trips::<ExportCheckpoint>(&value),
+                reads_whole::<ExportCheckpoint>(&value),
                 [export_prefix.as_slice(), &value].concat(),
             ),
             Checkpoint::Import => (
-                round_trips::<ImportCheckpoint>(&value),
+                reads_whole::<ImportCheckpoint>(&value),
                 [value.as_ref(), &import_suffix].concat(),
             ),
         };
@@ -234,8 +249,8 @@ pub(super) fn checkpoint_rows(
             continue;
         }
         let upgraded = match kind {
-            Checkpoint::Export => round_trips::<ExportCheckpoint>(&candidate),
-            Checkpoint::Import => round_trips::<ImportCheckpoint>(&candidate),
+            Checkpoint::Export => reads_whole::<ExportCheckpoint>(&candidate),
+            Checkpoint::Import => reads_whole::<ImportCheckpoint>(&candidate),
         };
         if !upgraded {
             return Err(decode_error(name, &key, "unknown checkpoint shape"));
@@ -245,11 +260,10 @@ pub(super) fn checkpoint_rows(
     Ok(Rewrites { scanned, rows })
 }
 
-fn round_trips<T: Serialize + for<'a> Deserialize<'a>>(value: &[u8]) -> bool {
-    postcard::from_bytes::<T>(value)
-        .ok()
-        .and_then(|decoded| postcard::to_allocvec(&decoded).ok())
-        .is_some_and(|bytes| bytes == value)
+/// Whether every byte of `value` reads as `T`. Encoding it again is no check: an artifact
+/// location keeps its hashes in a map, which comes out in another order.
+fn reads_whole<T: for<'a> Deserialize<'a>>(value: &[u8]) -> bool {
+    session_refs::decode::<T>(value, &[]).is_ok()
 }
 
 /// Previous shape of `ExportRoCrateSpec`, before the repository destination.
@@ -617,6 +631,7 @@ where
             retention_ms: legacy.retention_ms,
             locally_exhausted: legacy.locally_exhausted,
             local_admission: None,
+            session: None,
         }
     }
 }

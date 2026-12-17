@@ -229,9 +229,11 @@ impl InputSourceOperation {
         })
     }
 
-    /// Authorizes the creator like an S3 GET of the object under its bucket's own group.
+    /// Authorizes the creator like an S3 GET of the object under its bucket's own group, with the
+    /// session its submission captured, as at admission.
     fn authorize(&mut self, step: SourceStep, bucket: &str, key: &str) -> SourceNext {
-        let auth = creator_auth(&self.run);
+        let mut auth = creator_auth(&self.run);
+        auth.session = self.record.session.clone();
         let object = (bucket, key);
         let read = SourceReadOperation::of_object(&auth, self.run.node_id, object, READ_OPERATION);
         self.call(step, IoCall::child(read))
@@ -316,8 +318,11 @@ impl InputSourceOperation {
                 JobError::permanent(format!("realm input {bucket}/{key} names no exact version"))
             })?;
         let realm_id = self.run.realm_id;
+        // The holder's policies see the session the run captured, as the local read does.
+        let mut auth_context = creator_auth(&self.run);
+        auth_context.session = self.record.session.clone();
         let request = BaoReadRequest {
-            auth_context: creator_auth(&self.run),
+            auth_context,
             realm_id,
             target: BaoReadTarget::ExactVersion(VersionedObjectArn {
                 realm_id,

@@ -1,11 +1,11 @@
-//! Finds rows stored as alpha.206 stored them, before compute backends had names: job family
-//! records, job and launch records, node info documents with their queued copies, plan explains.
+//! Finds rows stored before compute backends had names (alpha.206): job family records, job and
+//! launch records, node info documents, their queued copies, plan explains; and layout 1 specs.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::families::exact;
 use super::removals::outbox_record;
-use super::session_refs::{self, Layout, SESSION_REF};
+use super::session_refs::{self, LAYOUT_ONE, Layout, SESSION_REF};
 use super::tombstones::Stated;
 use crate::explorer::ExplorerError;
 use aruna_core::compute::quota::{
@@ -50,6 +50,8 @@ macro_rules! alpha_206 {
             ("LaunchRecord", 7),
             ("JobReservationRecord", 7),
             ("JobRecord", 28),
+            ("LogicalJobSpec", 19),
+            ("ReadGrant", 8),
         ]
     };
 }
@@ -75,19 +77,35 @@ pub(super) const NAME_JOBS_PREGPU: Layout = alpha_206!(
 );
 
 /// Post-alpha.206 `ExecutionSpec` shapes that carried `backend` (and later `target_node_id`)
-/// before `table_job` was added, including pre-GPU resource shapes.
+/// before `table_job` was added, including pre-GPU resource shapes, with the job structs of then.
 const SPEC_LAYOUTS: [Layout; 4] = [
-    &[("ExecutionSpec", 18)],
-    &[("ExecutionSpec", 17)],
+    &[
+        ("ExecutionSpec", 18),
+        ("JobRecord", 29),
+        ("LogicalJobSpec", 19),
+        ("ReadGrant", 8),
+    ],
+    &[
+        ("ExecutionSpec", 17),
+        ("JobRecord", 29),
+        ("LogicalJobSpec", 19),
+        ("ReadGrant", 8),
+    ],
     &[
         ("ExecutionSpec", 17),
         ("ComputeResources", 5),
         ("EffectiveResources", 5),
+        ("JobRecord", 29),
+        ("LogicalJobSpec", 19),
+        ("ReadGrant", 8),
     ],
     &[
         ("ExecutionSpec", 16),
         ("ComputeResources", 5),
         ("EffectiveResources", 5),
+        ("JobRecord", 29),
+        ("LogicalJobSpec", 19),
+        ("ReadGrant", 8),
     ],
 ];
 
@@ -109,13 +127,16 @@ pub(super) const NODE_INFO_LAYOUTS: [Layout; 7] = [
     ],
 ];
 
+/// A spec envelope stored in layout 1 or in a post-alpha.206 layout, read into the current shape.
 fn old_spec_envelope<Tail: Serialize + DeserializeOwned>(
     value: &[u8],
 ) -> Option<JobRecordEnvelope> {
     if exact::<(JobRecordEnvelope, Tail)>(value).is_some() {
         return None;
     }
-    SPEC_LAYOUTS.iter().find_map(|layout| {
+    // Layout 1 goes first: it is the shape of every spec a layout 1 database holds.
+    let mut layouts = std::iter::once(LAYOUT_ONE).chain(SPEC_LAYOUTS);
+    layouts.find_map(|layout| {
         let (envelope, _) =
             session_refs::decode::<(JobRecordEnvelope, Tail)>(value, layout).ok()?;
         matches!(envelope.record, JobFamilyRecord::Spec(_)).then_some(envelope)
@@ -150,10 +171,23 @@ where
     }
 }
 
-/// Physical job and execution an alpha.206 receipt names on this node.
-pub(super) fn receipt_jobs(value: &[u8]) -> Option<(JobId, Ulid)> {
+/// Whether `value` reads as a family record of layout 1, of a later alpha.206 spec layout or of
+/// alpha.206 itself, followed by the `Tail` its keyspace stores.
+pub(super) fn known_record<Tail: Serialize + DeserializeOwned>(value: &[u8]) -> bool {
+    old_spec_envelope::<Tail>(value).is_some()
+        || exact::<(Envelope, Tail)>(value).is_some()
+        || session_refs::decode::<(Envelope, Tail)>(value, UNNAMED).is_ok()
+        || session_refs::decode::<(Envelope, Tail)>(value, UNNAMED_PRE_GPU).is_ok()
+}
+
+/// Physical job and execution an alpha.206 receipt names on this node, and the submitted job.
+pub(super) fn receipt_jobs(value: &[u8]) -> Option<(JobId, Ulid, JobId)> {
     match exact::<Envelope>(value)?.record {
-        Record::Receipt(receipt) => Some((receipt.physical_job_id, receipt.execution_id)),
+        Record::Receipt(receipt) => Some((
+            receipt.physical_job_id,
+            receipt.execution_id,
+            receipt.job_id,
+        )),
         _ => None,
     }
 }

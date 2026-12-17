@@ -18,7 +18,7 @@ use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::execution::job::pages::PageManifest;
 use aruna_core::structs::execution::job::record_keys::submission_prefix;
 use aruna_core::structs::execution::workflow_run::PrecapturedInput;
-use aruna_core::structs::identity::auth::{AuthContext, PathRestriction};
+use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, SessionRef};
 use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::LabelMatch;
@@ -68,6 +68,7 @@ impl IngressNode {
             realm_id: self.realm_id,
             local: self.local,
             path_restrictions: None,
+            session: None,
         }
     }
 
@@ -93,13 +94,15 @@ impl IngressNode {
         }
     }
 
-    /// Mints the alias of this accept and admits the submission here.
+    /// Mints the alias of this accept and admits the submission here, its spec keeping the
+    /// `session` its inputs were read with.
     pub(super) fn admission(
         &self,
         request: &SubmissionRequest,
         identity: &RequestIdentity,
         config: &RealmConfigDocument,
         ids: &mut IdMint,
+        session: Option<SessionRef>,
     ) -> Result<AdmitHereOperation, SubmitJobError> {
         let subject = identity.submission_id.0.as_slice();
         let job_id = mint_configured_job(config, self.local, subject, ids, self.now_ms)?;
@@ -111,6 +114,7 @@ impl IngressNode {
             job_id,
             now_ms: self.now_ms,
             fresh: self.fresh.clone(),
+            session,
         }))
     }
 }
@@ -142,6 +146,8 @@ pub struct SubmitExternalOperation {
     writer: Option<OutputWriter>,
     /// Moves a keyed submission to a variant of its key whose job family this node holds.
     local_family: bool,
+    /// The session the inputs were read with, which the admitted spec keeps.
+    session: Option<SessionRef>,
     ids: IdMint,
     step: SubmitStep,
 }
@@ -264,6 +270,7 @@ impl SubmitExternalOperation {
             disabled: BTreeSet::new(),
             writer: None,
             local_family: false,
+            session: None,
             ids: IdMint::default(),
             step: SubmitStep::Config,
         }
@@ -293,7 +300,8 @@ impl SubmitExternalOperation {
         self
     }
 
-    /// Checks the output writes for the transport's caller and request context.
+    /// Checks the output writes for the transport's caller and request context. A caller that is
+    /// the submitter also reads the inputs with its own session and path restrictions.
     pub fn with_writer(mut self, writer: Option<OutputWriter>) -> Self {
         self.writer = writer;
         self
@@ -338,8 +346,10 @@ impl SubmitExternalOperation {
         let holders = view.holders().iter().copied();
         let holders = holders.filter(|holder| *holder != local).collect();
         let token = self.submission.auth_token.clone();
+        let operation = self.output_writer(self.node()?.realm_id).extras.operation;
         self.step = SubmitStep::Accept;
-        let forward = ForwardSubmissionOperation::new(request, identity, holders, token);
+        let forward =
+            ForwardSubmissionOperation::new(request, identity, holders, token, &operation);
         Ok(Next::Call(IoCall::child(forward)))
     }
 
@@ -461,7 +471,9 @@ impl SubmitExternalOperation {
             .with_precaptured(std::mem::take(&mut self.precaptured))
             .with_path_restrictions(self.path_restrictions.clone())
             .disallow_encrypted(self.disallow_encrypted)
+            .with_submitter(&writer.auth)
             .with_writer(writer);
+        self.session = scope.caller.session.clone();
         let resolve = ResolveInputsOperation::new(&submission.spec, scope);
         self.step = SubmitStep::Resolve(Box::new(config));
         Ok(Next::Call(IoCall::child(resolve)))
@@ -509,7 +521,8 @@ impl SubmitExternalOperation {
             return self.forward(&request, &identity, &view);
         }
         let mut mint = self.ids;
-        let admit = node.admission(&request, &identity, &config, &mut mint)?;
+        let session = self.session.clone();
+        let admit = node.admission(&request, &identity, &config, &mut mint, session)?;
         self.ids = mint;
         self.step = SubmitStep::Accept;
         Ok(Next::Call(IoCall::child(admit)))
@@ -843,6 +856,307 @@ mod tests {
         assert_eq!(refused.to_string(), text);
     }
 
+    /// The owner of `group` with a portal session, under a request policy that refuses every
+    /// request without one, and `bucket` of that group on node 1.
+    async fn portal_owner(
+        context: &aruna_runner::driver::DriverContext,
+        group: aruna_core::types::GroupId,
+        bucket: &str,
+    ) -> AuthContext {
+        use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+        use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+        use aruna_runner::testing::{seed_bucket, seed_open_access};
+
+        let policy = RequestPolicy {
+            policy_id: ulid::Ulid::from_parts(3, 3),
+            name: "portal-reads".to_string(),
+            kind: PolicyKind::Require,
+            when: None,
+            expression: "request.session.kind == 'portal'".to_string(),
+            enabled: true,
+        };
+        let seeded = (REALM, group, node(1));
+        let mut owner = seed_open_access(context, seeded, "none/**", None, vec![policy]).await;
+        seed_bucket(context, bucket, group, owner.user_id, Vec::new()).await;
+        owner.session = Some(SessionRef {
+            sid: "portal-session".to_string(),
+            kind: SessionKind::Portal,
+            name: None,
+            via: None,
+        });
+        owner
+    }
+
+    // An applet build reads its staged source as its submitter, portal session included, and its
+    // spec keeps it: a policy that requires one admits the read, refuses the caller without it.
+    #[tokio::test]
+    async fn build_reads_session() {
+        use crate::applets::build::{Staged, build_spec};
+        use aruna_core::applet::record::held_bucket;
+        use aruna_core::applet::settings::{BuildingSettings, default_catalogue};
+        use aruna_core::git::StoredObject;
+        use aruna_core::structs::execution::job::input::InputSource;
+        use aruna_ops_data::s3::object::read_access::SourceReadError;
+        use aruna_runner::driver::drive;
+        use aruna_runner::testing::test_context;
+        use aruna_storage::storage::memory::MemoryStorage;
+
+        let context = test_context(MemoryStorage::open());
+        let mut applet = crate::applets::change::tests::applet();
+        applet.host_node = node(1);
+        let (group, held) = (applet.group_id, held_bucket(applet.group_id, node(1)));
+        let portal = portal_owner(&context, group, &held).await;
+        let source = StoredObject {
+            node_id: node(1),
+            group_id: Some(group),
+            bucket: held.clone(),
+            key: "sources/index.html".to_string(),
+            version_id: ulid::Ulid::from_bytes([9; 16]),
+            size: 4,
+            sha256: "0".repeat(64),
+            blake3: [0; 32],
+            global: None,
+        };
+        let settings = BuildingSettings {
+            backend: "builders".into(),
+            image: format!("builder@sha256:{}", "a".repeat(64)),
+            mirror: None,
+            max_drafts: 6,
+            draft_ttl_hours: 24,
+            catalogue: default_catalogue(),
+        };
+        let staged = Staged {
+            applet,
+            commit: "abc".into(),
+            files: vec![("index.html".into(), source)],
+        };
+        let mut build = submission(None);
+        build.created_by = portal.user_id;
+        build.spec = build_spec(&staged, ulid::Ulid::from_bytes([8; 16]), &settings);
+        let writer = OutputWriter::submitter(portal.clone());
+        let mut submit = SubmitExternalOperation::new(build, Some(local_ingress()))
+            .with_writer(Some(writer.clone()));
+        calls_child(submit.first());
+        let config = Family::new([4; 32]).config;
+        calls_child(submit.next(child(Ok::<_, GetConfigError>(config.clone()))));
+        calls_child(submit.next(child(Ok::<_, OutputAccessError>(owned()))));
+        let resolving = submit.next(child(Ok::<(), BucketGuardError>(())));
+        let keyed = SubmissionScope::Keyed("k".to_string());
+        let scope = (local_ingress().resolve_scope(portal.user_id, &keyed, 1000, None))
+            .with_config(&config)
+            .with_submitter(&portal)
+            .with_writer(writer);
+        let resolve = ResolveInputsOperation::new(&submit.submission.spec, scope.clone());
+        assert_eq!(resolving, Ok(Next::Call(IoCall::child(resolve))));
+        assert_eq!(scope.caller.session, portal.session);
+        assert_eq!(
+            submit.session, portal.session,
+            "the admitted spec keeps the session"
+        );
+
+        let [input] = submit.submission.spec.inputs.as_slice() else {
+            panic!("one staged source");
+        };
+        let InputSource::S3 { bucket, key, .. } = &input.source else {
+            panic!("a staged source is an object");
+        };
+        let read = drive(scope.caller.read_check(bucket, key), &context).await;
+        assert_eq!(read, Ok(group));
+        let mut bare = scope.caller.clone();
+        bare.session = None;
+        let refused = drive(bare.read_check(bucket, key), &context).await;
+        assert_eq!(refused, Err(SourceReadError::Denied));
+    }
+
+    // A restricted portal caller's resolution refuses a link to a target outside its restrictions
+    // and a directory with a child outside them: the reads keep the restrictions with the session.
+    #[tokio::test]
+    async fn restricted_link_refused() {
+        use aruna_core::structs::execution::job::input::{InputMode, InputSelection, InputSource};
+        use aruna_core::structs::identity::auth::Permission;
+        use aruna_core::structs::storage::blob::object_permission_path;
+        use aruna_core::structs::storage::link::LinkTarget;
+        use aruna_core::structs::storage::replication::VersionedObjectArn;
+        use aruna_runner::driver::drive;
+        use aruna_runner::testing::test_context;
+        use aruna_storage::storage::memory::MemoryStorage;
+
+        let context = test_context(MemoryStorage::open());
+        let group = payload().group_id;
+        let mut portal = portal_owner(&context, group, "lab").await;
+        let readable = |key| PathRestriction {
+            pattern: object_permission_path(REALM, group, node(1), "lab", key),
+            permission: Permission::READ,
+        };
+        portal.path_restrictions = Some(vec![readable("link"), readable("dir/open")]);
+        let mut config = Family::new([4; 32]).config;
+        config.seed_job_control(node(1), 0);
+        let mut restricted = submission(None);
+        restricted.created_by = portal.user_id;
+        let writer = OutputWriter::submitter(portal.clone());
+        let mut submit = SubmitExternalOperation::new(restricted, Some(local_ingress()))
+            .with_writer(Some(writer.clone()));
+        calls_child(submit.first());
+        let resolving = submit.next(child(Ok::<_, GetConfigError>(config.clone())));
+        let keyed = SubmissionScope::Keyed("k".to_string());
+        let scope = (local_ingress().resolve_scope(portal.user_id, &keyed, 1000, None))
+            .with_config(&config)
+            .with_submitter(&portal)
+            .with_writer(writer);
+        let resolve = ResolveInputsOperation::new(&submit.submission.spec, scope.clone());
+        assert_eq!(resolving, Ok(Next::Call(IoCall::child(resolve))));
+        assert_eq!(scope.caller.path_restrictions, portal.path_restrictions);
+        assert_eq!(scope.caller.session, portal.session);
+
+        let version = |seed: u8| ulid::Ulid::from_bytes([seed; 16]);
+        let target = LinkTarget {
+            arn: VersionedObjectArn {
+                realm_id: REALM,
+                node_id: node(1),
+                bucket: "lab".to_string(),
+                key: "target".to_string(),
+                version: version(2),
+            },
+            group_id: group,
+        };
+        seed_object(&context, "link", version(1), Some(target.binding())).await;
+        seed_object(&context, "target", version(2), None).await;
+        seed_object(&context, "dir/open", version(3), None).await;
+        seed_object(&context, "dir/secret", version(4), None).await;
+        let resolve = |key: &str| {
+            let mut spec = payload();
+            spec.inputs = vec![InputSelection {
+                source: InputSource::S3 {
+                    bucket: "lab".to_string(),
+                    key: key.to_string(),
+                    version_id: None,
+                },
+                source_node_id: None,
+                dest_key: key.to_string(),
+                mode: InputMode::Snapshot,
+                container_path: Some(format!("/in/{key}")),
+                name: None,
+                description: None,
+            }];
+            ResolveInputsOperation::new(&spec, scope.clone())
+        };
+        let followed = drive(resolve("link"), &context).await;
+        let reference = format!("s3://lab/target?versionId={}", version(2));
+        assert_eq!(followed, Err(SubmitJobError::InputDenied(reference)));
+        let listed = drive(resolve("dir/"), &context).await;
+        let reference = "s3://lab/dir/".to_string();
+        assert_eq!(listed, Err(SubmitJobError::InputDenied(reference)));
+        let mut session_only = scope.caller.clone();
+        session_only.path_restrictions = None;
+        let widened = drive(session_only.read_check("lab", "target"), &context).await;
+        assert_eq!(
+            widened,
+            Ok(group),
+            "only the restrictions refuse the target"
+        );
+    }
+
+    /// One readable object of bucket `lab`, seeded into the rows a head and a listing read: the
+    /// current version pointer, the version, which `link` makes a link, and its blob location.
+    async fn seed_object(
+        context: &aruna_runner::driver::DriverContext,
+        key: &str,
+        version: ulid::Ulid,
+        link: Option<aruna_core::structs::execution::staging::VersionSourceBinding>,
+    ) {
+        use aruna_core::effects::StorageEffect;
+        use aruna_core::keyspaces::{
+            BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
+        };
+        use aruna_core::structs::checksum::HASH_BLAKE3;
+        use aruna_core::structs::storage::blob::{
+            BackendLocation, BackendRef, BlobHeadKey, BlobLocationKey, BlobVersion,
+            CurrentVersionPointer, VersionKey,
+        };
+        use aruna_core::structs::storage::format::{EncodingClass, StoredFormat};
+
+        let mut hash = [0u8; 32];
+        hash[..16].copy_from_slice(&version.to_bytes());
+        let created = std::time::SystemTime::UNIX_EPOCH;
+        let location = BackendLocation {
+            backend: BackendRef::node_default(),
+            storage_class: None,
+            root: "/data".to_string(),
+            storage_bucket: "lab".to_string(),
+            backend_path: key.to_string(),
+            ulid: version,
+            format: StoredFormat::default(),
+            created_by: user(),
+            created_at: created,
+            staging: false,
+            partial: false,
+            blob_size: 4,
+            hashes: std::collections::HashMap::from([(HASH_BLAKE3.to_string(), hash.to_vec())]),
+        };
+        let stored = BlobVersion::materialized(
+            hash,
+            BackendRef::node_default(),
+            EncodingClass::Raw,
+            created,
+            user(),
+            link,
+        );
+        let location_key =
+            BlobLocationKey::new(hash, EncodingClass::Raw, BackendRef::node_default());
+        for (key_space, row_key, value) in [
+            (
+                BLOB_HEAD_KEYSPACE,
+                BlobHeadKey::new("lab", key).to_bytes().unwrap(),
+                CurrentVersionPointer::new(version).to_bytes().unwrap(),
+            ),
+            (
+                BLOB_VERSIONS_KEYSPACE,
+                VersionKey::new("lab", key, version).to_bytes().unwrap(),
+                stored.to_bytes().unwrap(),
+            ),
+            (
+                BLOB_LOCATIONS_KEYSPACE,
+                location_key.to_bytes(),
+                location.to_bytes().unwrap(),
+            ),
+        ] {
+            let write = StorageEffect::Write {
+                key_space,
+                key: row_key.into(),
+                value: value.into(),
+                txn_id: None,
+            };
+            context.storage_handle.send_storage_effect(write).await;
+        }
+    }
+
+    // Only the submitter's own credential gives the admitted spec a session; a writer of another
+    // user, as a transport may name one, leaves the spec without one.
+    #[test]
+    fn other_writer_sessionless() {
+        use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+
+        let mut config = Family::new([4; 32]).config;
+        config.seed_job_control(node(1), 0);
+        let session = SessionRef {
+            sid: "portal-session".to_string(),
+            kind: SessionKind::Portal,
+            name: None,
+            via: None,
+        };
+        let mut own = AuthContext::new(user(), REALM);
+        own.session = Some(session.clone());
+        let mut other = own.clone();
+        other.user_id = UserId::new(ulid::Ulid::from_parts(9, 9), REALM);
+        for (auth, kept) in [(own, Some(session)), (other, None)] {
+            let writer = Some(OutputWriter::submitter(auth));
+            let mut submit = operation().with_writer(writer);
+            calls_child(submit.first());
+            calls_child(submit.next(child(Ok::<_, GetConfigError>(config.clone()))));
+            assert_eq!(submit.session, kept);
+        }
+    }
+
     // A device holds no output bucket, so it forwards the run without a write check; the holder
     // that resolves the run checks it.
     #[test]
@@ -992,12 +1306,13 @@ mod tests {
             .copied()
             .filter(|holder| *holder != local)
             .collect();
-        let expected = ForwardSubmissionOperation::new(&request, &identity, holders, None);
+        let expected = ForwardSubmissionOperation::new(&request, &identity, holders, None, "rest");
         assert_eq!(
             plain.next(manifest()),
             Ok(Next::Call(IoCall::child(expected)))
         );
-        let mut refused = ForwardSubmissionOperation::new(&request, &identity, Vec::new(), None);
+        let mut refused =
+            ForwardSubmissionOperation::new(&request, &identity, Vec::new(), None, "rest");
         assert!(matches!(
             refused.first(),
             Err(SubmitJobError::PlacementUnavailable(_))
@@ -1012,7 +1327,7 @@ mod tests {
         let request = held.request(local);
         let identity = request.identity().expect("identity derives");
         let mut mint = held.ids;
-        let admit = ingress.admission(&request, &identity, &config, &mut mint);
+        let admit = ingress.admission(&request, &identity, &config, &mut mint, None);
         let admit = admit.expect("this node admits");
         assert_eq!(held.next(manifest()), Ok(Next::Call(IoCall::child(admit))));
         // A node that holds no family shard keeps the key and forwards as before.
@@ -1081,7 +1396,7 @@ mod tests {
             let request = submit.request(local);
             let identity = request.identity().expect("identity derives");
             let mut mint = submit.ids;
-            let admit = ingress.admission(&request, &identity, config, &mut mint);
+            let admit = ingress.admission(&request, &identity, config, &mut mint, None);
             let admit = admit.expect("this node admits");
             let manifest = child(Ok::<Option<PageManifest>, PageReadError>(None));
             assert_eq!(submit.next(manifest), Ok(Next::Call(IoCall::child(admit))));

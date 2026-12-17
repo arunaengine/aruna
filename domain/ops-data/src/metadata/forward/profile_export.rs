@@ -31,6 +31,10 @@ use aruna_ops_identity::realm::peer_trust::is_sync_eligible;
 
 type ExportTurn = Result<Next<ExportMetadataResult>, MetadataReadError>;
 
+/// Bytes a fetched Profile may have, the default node metadata limit. The request carries it, so
+/// the holder serves within it and this node reads no larger body.
+const PROFILE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// One registered Profile revision, from any holder that serves exactly that revision.
 #[derive(Debug, PartialEq)]
 pub struct ProfileExportOperation {
@@ -144,6 +148,7 @@ impl ProfileExportOperation {
             config_digest,
             profile_id: self.profile_id,
             expected_revision: self.expected_revision,
+            metadata_bytes: PROFILE_BYTES,
         });
         let holds = holders.contains(&local_node);
         self.peers = holders
@@ -184,7 +189,7 @@ impl ProfileExportOperation {
             self.realm_id,
             request,
             token,
-            u64::MAX,
+            PROFILE_BYTES,
         ))))
     }
 
