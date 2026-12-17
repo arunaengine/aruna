@@ -99,8 +99,13 @@ impl CoordinatorBackend {
         }
         let name = parse_name(&self.run, job.name);
         let request = self.start_request(job, &name).await?;
+        if cancel.is_cancelled() {
+            return Err(ExecutorError::Cancelled);
+        }
         let started = self.rpc.call(HostRpcRequest::StartTask(Box::new(request)));
+        // The start is polled first and so sent first: the host never cancels an unknown task.
         let answer = tokio::select! {
+            biased;
             answer = started => answer,
             () = cancel.cancelled() => {
                 let stop = HostRpcRequest::CancelTask { name: job.name.to_owned() };
