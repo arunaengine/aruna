@@ -1142,10 +1142,10 @@ impl TakeOverOperation {
         if !wanted.reached_by(&counters) {
             // Every delivery was made before the fence, so a difference is damage to look at.
             let (set_id, transfer_id) = (self.scope.set_id, self.open.transfer_id);
-            let (versions, delete_markers) = (counters.versions, counters.delete_markers);
-            let (wanted_versions, wanted_markers) = (wanted.versions, wanted.delete_markers);
+            let held = (counters.versions, counters.delete_markers);
+            let fenced = (wanted.versions, wanted.delete_markers);
             warn!(
-                %set_id, %transfer_id, versions, delete_markers, wanted_versions, wanted_markers,
+                %set_id, %transfer_id, ?held, ?fenced,
                 "A transfer waits: this copy does not hold what the fenced range held"
             );
             return self.waiting();
