@@ -49,8 +49,6 @@ const OPEN_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// A `Completing` upload past the completion deadline lost the request that
 /// owned it; the margin keeps the sweep off a completion still running.
 const COMPLETING_TTL_MS: u64 = COMPLETION_DEADLINE_MS + BLOB_CLEANUP_AFTER.as_millis() as u64;
-/// Aborts are transactional, so one run reclaims a bounded slice of the backlog.
-const UPLOAD_SWEEP_BATCH: usize = 32;
 
 /// How long a recorded copy upload may go without a copied part before the cleanup takes it
 /// for a leftover; each part renews it.
@@ -390,6 +388,10 @@ impl SweepUploadsOperation {
 
     fn next_abort(&mut self) -> Turn<UploadSweepOutcome> {
         let Some(record) = self.stale.pop_front() else {
+            // Later pages follow, so uploads whose abort keeps failing hide no later one.
+            if !self.pages.done() {
+                return Ok(Next::Call(self.pages.call()));
+            }
             self.receipt_pass = true;
             return self.next_receipts();
         };
@@ -416,14 +418,8 @@ impl SweepUploadsOperation {
                 Ok(_) => {}
                 Err(error) => warn!(error = %error, "Skipping an undecodable multipart upload"),
             }
-            if self.stale.len() >= UPLOAD_SWEEP_BATCH {
-                return self.next_abort();
-            }
         }
-        if self.pages.done() {
-            return self.next_abort();
-        }
-        Ok(Next::Call(self.pages.call()))
+        self.next_abort()
     }
 }
 
