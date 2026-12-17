@@ -31,7 +31,7 @@ use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::storage::encryption::{BucketEncryption, EncryptionMode};
 use aruna_core::structs::storage::routing::NodeRouting;
-use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowHost};
+use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowError, WorkflowHost};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_workflow_contract::host::{
     DirectInput, HostRpcRequest, HostRpcResult, StagedFile, StartTask, TaskFolders, TaskResources,
@@ -63,7 +63,7 @@ use super::{ChangeRunOperation, RunChange};
 use crate::jobs::lifecycle::admit::here::AcceptedSubmission;
 use crate::jobs::lifecycle::family_reads::{FamilyProjectionOperation, FamilyView};
 use crate::jobs::lifecycle::submit_external::IngressNode;
-use crate::workflows::CatalogError;
+use crate::workflows::{CatalogError, unexpected};
 use crate::workflows::tests::{Fixture, answer, fixture, new_workflow, upload, write};
 
 const CWL: &str = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\n";
@@ -1469,6 +1469,45 @@ fn collects_uploads() {
         uploads.chunk(&id, 2, Vec::new(), true),
         Chunk::Answer(HostRpcResult::Failed(_))
     ));
+}
+
+// A session step takes only the answer kind of its own effect. A failure of that effect stays a
+// coordinator error, and an answer of another kind is refused.
+#[test]
+fn session_checks_answer() {
+    let run_id = Ulid::from_bytes([7; 16]);
+    let reply = |mut session: SessionOperation, answer: WorkflowAnswer| {
+        assert!(matches!(session.first(), Ok(Next::Call(IoCall::Effect(_)))));
+        session.next(IoResult::Event(Box::new(Event::Workflow(Box::new(answer)))))
+    };
+    let receive = || SessionOperation::receive(run_id);
+    let send = || SessionOperation::send(run_id, HostToCoordinator::Shutdown);
+    let close = || SessionOperation::close(run_id);
+
+    let frame = event(1, task(TaskState::Started, None));
+    let received = WorkflowAnswer::Received(Ok(Some(frame.clone())));
+    assert_eq!(reply(receive(), received), Ok(Next::Done(Some(frame))));
+    let ended = WorkflowAnswer::Received(Ok(None));
+    assert_eq!(reply(receive(), ended), Ok(Next::Done(None)));
+    let sent = WorkflowAnswer::Sent(Ok(()));
+    assert_eq!(reply(send(), sent), Ok(Next::Done(None)));
+    let closed = WorkflowAnswer::Closed(Ok(()));
+    assert_eq!(reply(close(), closed), Ok(Next::Done(None)));
+    let gone = WorkflowError::UnknownSession(super::run::session_name(run_id));
+    let failed = WorkflowAnswer::Closed(Err(gone.clone()));
+    assert_eq!(reply(close(), failed), Err(CatalogError::Coordinator(gone)));
+
+    let sent = WorkflowAnswer::Sent(Ok(()));
+    let error = reply(receive(), sent).unwrap_err();
+    assert_eq!(error, unexpected("WorkflowAnswer::Received"));
+    let ended = WorkflowAnswer::Received(Ok(None));
+    let error = reply(send(), ended).unwrap_err();
+    assert_eq!(error, unexpected("WorkflowAnswer::Sent"));
+    let opened = WorkflowAnswer::Opened(Ok(()));
+    let error = reply(close(), opened).unwrap_err();
+    assert_eq!(error, unexpected("WorkflowAnswer::Closed"));
+    let error = reply(receive(), WorkflowAnswer::RunWoken).unwrap_err();
+    assert_eq!(error, unexpected("WorkflowAnswer::Received"));
 }
 
 // A stale report of a task never replaces a newer one, and the tails read back by offset.
