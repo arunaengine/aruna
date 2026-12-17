@@ -406,7 +406,7 @@ impl PutObjectOperation {
         let key = written.ulid.to_bytes().to_vec().into();
         rows.push((BLOB_CLEANUP_KEYSPACE, key, work.to_bytes()?.into()));
         self.version_id = self.existing_pointer.as_ref().map(|head| head.version_id);
-        self.call(PutObjectState::WriteRepair, IoCall::Write(rows))
+        self.call(PutObjectState::WriteCleanupRow, IoCall::Write(rows))
     }
 
     pub(super) fn write_current_lookup(
