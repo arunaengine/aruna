@@ -367,29 +367,27 @@ fn workdir_gets_tmpfs() {
 
 #[test]
 fn taken_workdir_skipped() {
-    // An input mount at the workdir already takes that path, as in the Kubernetes scratch rule.
-    let mut mounted = TaskSpec::new(AttemptRef::new("j1", 0), "alpine");
-    mounted.workdir = Some("/data".to_string());
-    mounted.security.read_only_rootfs = true;
-    mounted.staging_mode = StagingMode::S3Mount;
-    mounted.s3_mounts.push(aruna_core::compute::S3Mount {
-        bucket: "bucket".to_string(),
-        key: "input".to_string(),
-        path: "/data".to_string(),
-        cached: false,
-    });
-    mounted.secret_env.insert(
-        "AWS_ACCESS_KEY_ID".to_string(),
-        aruna_core::compute::Secret::new("key"),
-    );
-    let host = build_config(&DockerConfig::default(), &fence(), &mounted)
+    // A tmpfs would hide a file staged below the workdir, so that one stays in the container layer.
+    let mut staged = TaskSpec::new(AttemptRef::new("j1", 0), "alpine");
+    staged.session = true;
+    staged.workdir = Some("/work".to_string());
+    staged.security.read_only_rootfs = true;
+    staged.inputs.push(TaskInput::from_bytes(
+        "/work/script.py",
+        b"print()".to_vec(),
+    ));
+    assert!(validate_spec(&DockerConfig::default(), &staged).is_ok());
+    let host = build_config(&DockerConfig::default(), &fence(), &staged)
         .unwrap()
         .host_config
         .unwrap();
     assert_eq!(host.mounts, None);
+    let plan = ArchivePlan::new(&staged).unwrap();
+    assert_eq!(plan.directories[Path::new("work")], 0o777);
 
     // An output parent needs a writable root, which keeps the workdir in the container layer.
     let mut output = TaskSpec::new(AttemptRef::new("j2", 0), "alpine");
+    output.session = true;
     output.workdir = Some("/results".to_string());
     output.output_paths.push("/results/out.txt".to_string());
     let host = build_config(&DockerConfig::default(), &fence(), &output)
@@ -404,6 +402,21 @@ fn taken_workdir_skipped() {
 #[test]
 fn skips_missing_workdir() {
     let mut spec = TaskSpec::new(AttemptRef::new("j1", 0), "alpine");
+    spec.session = true;
+    spec.security.read_only_rootfs = true;
+    spec.resources.disk_bytes = Some(1 << 30);
+    let host = build_config(&DockerConfig::default(), &fence(), &spec)
+        .unwrap()
+        .host_config
+        .unwrap();
+    assert_eq!(host.mounts, None);
+}
+
+#[test]
+fn session_only_tmpfs() {
+    // A batch task with a read-only root keeps what its image ships in the workdir, as before.
+    let mut spec = TaskSpec::new(AttemptRef::new("j1", 0), "alpine");
+    spec.workdir = Some("/app".to_string());
     spec.security.read_only_rootfs = true;
     spec.resources.disk_bytes = Some(1 << 30);
     let host = build_config(&DockerConfig::default(), &fence(), &spec)

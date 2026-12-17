@@ -1331,13 +1331,15 @@ fn build_config(
     })
 }
 
-/// The working directory that gets a writable tmpfs: only below a read-only root, since a
-/// writable root keeps the directory the archive creates and the inputs staged beneath it.
+/// The working directory that gets a writable tmpfs: only a session task's below a read-only root,
+/// which the workflow coordinator asks for, and never over a file staged below it.
 fn writable_workdir(spec: &TaskSpec) -> Result<Option<PathBuf>, BackendError> {
-    if !spec.security.read_only_rootfs {
+    if !spec.session || !spec.security.read_only_rootfs {
         return Ok(None);
     }
-    StageLayout::from_spec(spec)?.scratch_path(spec)
+    let layout = StageLayout::from_spec(spec)?;
+    let scratch = layout.scratch_path(spec)?;
+    Ok(scratch.filter(|path| !layout.files.iter().any(|file| file.path.starts_with(path))))
 }
 
 fn validate_image_volumes(
