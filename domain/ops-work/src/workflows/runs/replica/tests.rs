@@ -1285,6 +1285,8 @@ async fn keeps_ended_history() {
     };
     let active = drive(write(&copy), context).await;
     assert_eq!(active, Err(CatalogError::NotFound));
+    copy.state = RunState::Unknown;
+    assert_eq!(drive(write(&copy), context).await, Ok(1));
     copy.state = RunState::Succeeded;
     assert_eq!(drive(write(&copy), context).await, Ok(1));
 }

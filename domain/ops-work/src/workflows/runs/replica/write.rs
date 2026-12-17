@@ -543,7 +543,7 @@ impl WriteReplicaOperation {
             stored.source.is_none() && frame.source.is_none(),
         ];
         // An ended run whose workflow was deleted keeps its history without catalog rows.
-        if missing.iter().all(|row| *row) && self.run.state.is_terminal() {
+        if missing.iter().all(|row| *row) && !self.run.state.is_active() {
             return Ok(());
         }
         // Publish catalog rows and the run together only when every required row is available.
