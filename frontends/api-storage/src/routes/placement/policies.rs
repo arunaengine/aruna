@@ -4,7 +4,7 @@
 
 use super::{PolicyRefBody, decode_cursor};
 use crate::auth::{RealmAuth, UnrestrictedAuth, ValidatedBearer};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::metadata::forwarded_auth_token;
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
@@ -185,7 +185,7 @@ read, and every verifier re-runs the same check against its own replicated view.
             "created_by": "01K2ZK4Q0X3D5M6P7R8S9T0V2A@0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
             "created_at_ms": 1755500000000u64
         })),
-        (status = 400, description = "The definition is invalid, or an id, node id or digest could not be parsed", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the definition is invalid, or an id, node id or digest could not be parsed", body = ErrorResponse),
         (status = 403, description = "Token from another realm, no WRITE on the realm-configuration path for a realm-wide rule, or no WRITE on the owning group's admin path for a group-owned one", body = ErrorResponse),
         (status = 409, description = "The policy id already carries a different definition, which is never replaced", body = ErrorResponse),
         (status = 503, description = "No holder could commit the publication; nothing was written", body = ErrorResponse)
@@ -196,7 +196,7 @@ pub async fn create_placement_policy(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Extension(bearer_token): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<CreatePolicyRequest>,
+    JsonBody(request): JsonBody<CreatePolicyRequest>,
 ) -> ServerResult<Json<PolicyResponse>> {
     let policy_id = request
         .policy_id

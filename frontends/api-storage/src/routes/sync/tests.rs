@@ -196,7 +196,7 @@ async fn decrypting_copy_consent() {
     let (status, _) = replicate_blob(
         State(state.clone()),
         RealmAuth(auth.clone()),
-        Json(ReplicateBlobRequest {
+        JsonBody(ReplicateBlobRequest {
             bucket: "source".to_string(),
             path: Some("old".to_string()),
             version_id: Some(Ulid::from_bytes([12; 16]).to_string()),
@@ -241,7 +241,7 @@ async fn decrypting_sync_consent() {
         State(state.clone()),
         UnrestrictedAuth(auth.clone()),
         Extension(Some(ValidatedBearer::new_for_test("sync-test-token"))),
-        Json(request),
+        JsonBody(request),
     )
     .await
     .unwrap();
@@ -374,7 +374,7 @@ async fn refuses_foreign_pause() {
         UnrestrictedAuth(auth),
         Extension(Some(ValidatedBearer::new_for_test("sync-test-token"))),
         Path(relationship.id.to_string()),
-        Json(UpdateSyncRequest {
+        JsonBody(UpdateSyncRequest {
             reference_handling: None,
             state: Some(ApiSyncState::Paused),
         }),
@@ -414,7 +414,7 @@ async fn patch(
         UnrestrictedAuth(auth.clone()),
         Extension(Some(ValidatedBearer::new_for_test("sync-test-token"))),
         Path(relationship.id.to_string()),
-        Json(request),
+        JsonBody(request),
     )
     .await
 }
@@ -527,7 +527,7 @@ async fn accepts_unrestricted_create() {
         State(state),
         UnrestrictedAuth(auth),
         Extension(Some(ValidatedBearer::new_for_test("sync-test-token"))),
-        Json(create_request(test_node(3))),
+        JsonBody(create_request(test_node(3))),
     )
     .await
     .unwrap();
@@ -569,7 +569,7 @@ async fn mirror_denies_create() {
         State(state),
         UnrestrictedAuth(auth),
         Extension(Some(ValidatedBearer::new_for_test("sync-test-token"))),
-        Json(create_request(test_node(3))),
+        JsonBody(create_request(test_node(3))),
     )
     .await
     .unwrap_err();
@@ -827,7 +827,7 @@ async fn retry_create(state: Arc<ServerState>, auth: AuthContext) {
         State(state.clone()),
         UnrestrictedAuth(auth),
         Extension(Some(ValidatedBearer::new_for_test("sync-test-token"))),
-        Json(request),
+        JsonBody(request),
     )
     .await
     .unwrap();

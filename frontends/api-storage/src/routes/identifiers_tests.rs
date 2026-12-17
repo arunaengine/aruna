@@ -20,7 +20,7 @@ async fn rules_tried_unstored() {
     let tried = |parser| {
         test_rules(
             RealmAuth(test.auth.clone()),
-            Json(ParserTestRequest {
+            JsonBody(ParserTestRequest {
                 parser,
                 key: "SAMN02138552/contigs.fna.gz".to_string(),
                 source_url: None,

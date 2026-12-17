@@ -5,7 +5,7 @@
 use super::blob::{StageTargetRequest, reference_blob, snapshot_blob};
 use super::{ApiStagingStrategy, validate_source_path};
 use crate::auth::{RealmAuth, parse_connector_id, parse_group_id};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::id::NodeId;
 use aruna_core::structs::execution::source_access::{ListRequest, SourceEntry, SourceEntryKind};
@@ -158,7 +158,7 @@ route, and sending `prefixes` additionally requires READ on the group's data pat
                 ]
             })
         ),
-        (status = 400, description = "The group or connector id does not parse, `node_id` names another node, a prefix is not a confined relative path, or the batch would exceed 1000 objects", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the group or connector id does not parse, `node_id` names another node, a prefix is not a confined relative path, or the batch would exceed 1000 objects", body = ErrorResponse),
         (status = 403, description = "Token from another realm, or prefixes were given and the caller has no READ on the group's data path", body = ErrorResponse),
         (status = 501, description = "The `sync` strategy is declared but not implemented", body = ErrorResponse)
     ),
@@ -167,7 +167,7 @@ route, and sending `prefixes` additionally requires READ on the group's data pat
 pub async fn stage_batch(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<StageBatchRequest>,
+    JsonBody(request): JsonBody<StageBatchRequest>,
 ) -> ServerResult<(StatusCode, Json<StageBatchResponse>)> {
     const BATCH_LIMIT: usize = 1000;
 

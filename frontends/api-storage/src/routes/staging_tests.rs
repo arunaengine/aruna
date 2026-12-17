@@ -7,6 +7,7 @@ use super::blob::{reference_blob, snapshot_blob};
 use super::jobs::{staging_job_response, staging_job_visible};
 use super::*;
 use crate::auth::RealmAuth;
+use crate::error::JsonBody;
 use crate::jobs::{decode_cursor as decode_job_cursor, encode_cursor as encode_job_cursor};
 use crate::routes::storage::connectors::ApiConnectorKind;
 use crate::tests::routes::{
@@ -411,7 +412,7 @@ async fn batch_rejects_cap() {
     let result = stage_batch(
         State(test.state),
         RealmAuth(test.auth_source_read),
-        Json(StageBatchRequest {
+        JsonBody(StageBatchRequest {
             group_id: test.bucket_group_id.to_string(),
             node_id: None,
             connector_id: test.connector_id.to_string(),
@@ -437,7 +438,7 @@ async fn batch_rejects_node() {
     let result = stage_batch(
         State(test.state),
         RealmAuth(test.auth_source_read),
-        Json(StageBatchRequest {
+        JsonBody(StageBatchRequest {
             group_id: test.bucket_group_id.to_string(),
             node_id: Some(other_node.to_string()),
             connector_id: test.connector_id.to_string(),
@@ -530,7 +531,7 @@ async fn batch_sync_unimplemented() {
     let result = stage_batch(
         State(test.state),
         RealmAuth(test.auth_source_read),
-        Json(StageBatchRequest {
+        JsonBody(StageBatchRequest {
             group_id: test.bucket_group_id.to_string(),
             node_id: None,
             connector_id: test.connector_id.to_string(),
@@ -1074,7 +1075,7 @@ mod distributed {
             RealmAuth(node.owner.clone()),
             bearer(),
             axum::http::HeaderMap::new(),
-            Json(request),
+            JsonBody(request),
         )
         .await
     }
@@ -1093,7 +1094,7 @@ mod distributed {
                 RealmAuth(node.owner.clone()),
                 bearer(),
                 axum::http::HeaderMap::new(),
-                Json(StageRequest::Snapshot(target(&node, key))),
+                JsonBody(StageRequest::Snapshot(target(&node, key))),
             )
         };
 
@@ -1212,7 +1213,7 @@ mod distributed {
         let refused = stage_batch(
             State(node.state.clone()),
             RealmAuth(node.owner.clone()),
-            Json(blocking),
+            JsonBody(blocking),
         )
         .await;
         assert!(matches!(refused, Err(ServerError::BadRequestReason(_))));
@@ -1225,7 +1226,7 @@ mod distributed {
             stage_batch(
                 State(node.state.clone()),
                 RealmAuth(node.owner.clone()),
-                Json(request),
+                JsonBody(request),
             )
         };
         // A prefix that is no confined path and a prefix the unknown connector cannot list
