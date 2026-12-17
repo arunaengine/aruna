@@ -1476,7 +1476,7 @@ fn worked(left: Left, budget: usize) -> Next<Worked> {
 
 /// The ranges `member` fenced and gave away, split children included, and whether each keeps
 /// its copies without it: not moving, listed members ready, as many filled byte holders as at
-/// the fence. An `all` coverage member keeps its records, so it gives nothing away.
+/// its newest fence. An `all` coverage member keeps its records, so it gives nothing away.
 fn given_away<'a>(
     snapshot: &'a DistributionSnapshot,
     fence: &LocalFence,
@@ -1486,27 +1486,29 @@ fn given_away<'a>(
         return Vec::new();
     }
     let mut given = Vec::new();
-    for fenced in &fence.ranges {
+    let ranges = (snapshot.config.ranges.iter()).filter(|range| {
+        range.coordinator != member.member_id && !range.replicas.contains(&member.member_id)
+    });
+    for range in ranges {
+        // A range fenced again after its split is judged by its own fence only.
+        let newest = (fence.ranges.iter())
+            .filter(|fenced| snapshot.descends(range, fenced.range_id))
+            .max_by_key(|fenced| fenced.epoch);
+        let Some(fenced) = newest else {
+            continue;
+        };
         let copies = usize::try_from(fence.copies_of(fenced.range_id)).unwrap_or(usize::MAX);
-        let ranges = (snapshot.config.ranges.iter())
-            .filter(|range| snapshot.descends(range, fenced.range_id))
-            .filter(|range| {
-                range.coordinator != member.member_id && !range.replicas.contains(&member.member_id)
-            });
-        for range in ranges {
-            let moving =
-                (snapshot.lifecycle.transfers.iter()).any(|t| t.range_id == range.range_id);
-            let ready = (snapshot
-                .byte_holders(range, Some(member.member_id))
-                .into_iter())
-            .filter(|holder| holder.state == MemberState::Ready)
-            .filter(|holder| !snapshot.filling(range.range_id, holder.member_id))
-            .count();
-            given.push((
-                range,
-                !moving && snapshot.range_ready(range) && ready >= copies,
-            ));
-        }
+        let moving = (snapshot.lifecycle.transfers.iter()).any(|t| t.range_id == range.range_id);
+        let ready = (snapshot
+            .byte_holders(range, Some(member.member_id))
+            .into_iter())
+        .filter(|holder| holder.state == MemberState::Ready)
+        .filter(|holder| !snapshot.filling(range.range_id, holder.member_id))
+        .count();
+        given.push((
+            range,
+            !moving && snapshot.range_ready(range) && ready >= copies,
+        ));
     }
     given
 }
@@ -1683,6 +1685,52 @@ mod tests {
         let mut all = former.clone();
         all.coverage = MetadataCoverage::All;
         assert!(given_away(&snapshot, &fence, &all).is_empty());
+    }
+
+    #[test]
+    fn newest_fence_decides() {
+        // A child range fenced again after its split is judged once, by its own newer fence.
+        use crate::distribution::test_record::member;
+        use aruna_core::structs::storage::distribution::fence::RangeFence;
+        use aruna_core::structs::storage::distribution::snapshot::RangeFill;
+        let (mut snapshot, _) = crate::distribution::test_record::replicated(true, 1);
+        let parent = snapshot.config.ranges[0].range_id;
+        let child_id = Ulid::from_bytes([60; 16]);
+        let mut copy = snapshot.member(member(2)).unwrap().clone();
+        copy.member_id = member(3);
+        snapshot.config.members.push(copy);
+        let child = &mut snapshot.config.ranges[0];
+        (child.range_id, child.lineage) = (child_id, Some(parent));
+        (child.coordinator, child.replicas) = (member(2), vec![member(3)]);
+        snapshot.lifecycle.fills.push(RangeFill {
+            fill_id: Ulid::from_bytes([62; 16]),
+            range_id: child_id,
+            member_id: member(3),
+            admitted: true,
+        });
+        let former = snapshot.member(member(1)).unwrap().clone();
+        // The parent was fenced at epoch 1, the child after its return at epoch 3.
+        let fenced = |parent_copies: u32, child_copies: u32| {
+            let mut fence = LocalFence::default();
+            let rows = [(parent, 1, parent_copies), (child_id, 3, child_copies)];
+            for (range_id, epoch, copies) in rows {
+                fence.fence_range(RangeFence {
+                    range_id,
+                    transfer_id: range_id,
+                    epoch,
+                    since_ms: 0,
+                    uploads_open: false,
+                });
+                fence.copies.push((range_id, copies));
+            }
+            fence
+        };
+        let given = given_away(&snapshot, &fenced(1, 2), &former);
+        assert_eq!(given.len(), 1, "the child is judged once");
+        assert_eq!((given[0].0.range_id, given[0].1), (child_id, false));
+        let given = given_away(&snapshot, &fenced(2, 1), &former);
+        assert_eq!(given.len(), 1, "no older entry keeps the work waiting");
+        assert_eq!((given[0].0.range_id, given[0].1), (child_id, true));
     }
 
     #[tokio::test]
