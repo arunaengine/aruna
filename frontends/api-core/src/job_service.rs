@@ -201,12 +201,12 @@ pub async fn cancel_owned_job(
 pub async fn cancel_job_routed(
     context: &DriverContext,
     runtime: &JobsRuntime,
-    user_id: UserId,
+    auth: &AuthContext,
     job_id: JobId,
     auth_token: Option<AuthToken>,
 ) -> Result<RoutedCancelOutcome, JobRouteError> {
     let cancel = CancelJobOperation::new(
-        user_id,
+        auth,
         job_id,
         auth_token,
         context.node_and_realm(),

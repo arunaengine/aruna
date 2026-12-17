@@ -304,7 +304,7 @@ pub async fn cancel_task(
     match cancel_job_routed(
         &state.get_ctx(),
         &state.jobs_runtime(),
-        caller.auth.user_id,
+        &caller.auth,
         job_id,
         forwarded,
     )

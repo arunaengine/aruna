@@ -835,7 +835,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Request cancellation of one owned job and return its current view. Cancellation is a request, not an immediate stop: an in-flight job moves to cancelling and reaches cancelled once the executor confirms. A job already in a terminal state comes back unchanged. Cancelling a workflow run's job on the node that coordinates the run also cancels the run and stops its child jobs; while a child job could not be stopped the call fails as unavailable, and repeating it retries the stops. Poll get_job for the settled state.",
+        description = "Request cancellation of one owned job and return its current view. Cancellation is a request, not an immediate stop: an in-flight job moves to cancelling and reaches cancelled once the executor confirms. A job already in a terminal state comes back unchanged. Cancelling a workflow run's job on the node that coordinates the run also cancels the run and stops its child jobs, and a caller who may not change the run is refused without any change; while a child job could not be stopped the call fails as unavailable, and repeating it retries the stops. Poll get_job for the settled state.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -859,7 +859,7 @@ impl McpServer {
         let outcome = cancel_job_routed(
             &self.state.get_ctx(),
             &self.state.jobs_runtime(),
-            auth.user_id,
+            &auth,
             job_id,
             crate::jobs::forwarded_job_auth(request_bearer(&parts)).map_err(server_error)?,
         )

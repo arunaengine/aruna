@@ -6,7 +6,6 @@
 use aruna_core::automation::keys::active_key;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
-use aruna_core::jobs::JobKind;
 use aruna_core::keyspaces::{
     APPLETS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, RUN_EVENT_KEYSPACE, RUN_LOG_KEYSPACE,
     WORKFLOW_CRATE_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
@@ -22,7 +21,6 @@ use aruna_core::structs::execution::workflow_run::{
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::types::{Key, KeySpace};
-use aruna_core::user::id::UserId;
 use tracing::warn;
 use ulid::Ulid;
 
@@ -34,11 +32,9 @@ use super::{
 };
 use crate::jobs::job::cancel::{CancelJobOutcome, CancelOwnedOperation, CancelReport};
 use crate::jobs::job::cancel::{RoutedCancelOperation, RoutedCancelOutcome};
-use crate::jobs::job::reads::JobReadError;
+use crate::jobs::job::reads::{JobReadError, OwnedJobOperation};
 use crate::jobs::lifecycle::cancel::CancelFamilyOperation;
 use crate::jobs::route::JobRouteError;
-use crate::jobs::store::mutation_error::JobMutationError;
-use crate::jobs::store::row_calls;
 use crate::workflows::{CatalogError, Need};
 
 /// Rows one delete page removes.
@@ -89,15 +85,12 @@ impl CancelRunOperation {
         }
     }
 
-    /// The run cancel a cancelled workflow run job calls for: as the run's creator, on the node
-    /// that holds the job and coordinates the run. Any other job has no run.
+    /// The run cancel a cancelled workflow run job calls for, as the run's creator on the node
+    /// that holds the job. It finishes a cancel that was authorized when it was requested.
     pub fn for_job(record: &JobRecord) -> Option<Self> {
-        let JobPayload::WorkflowRun(spec) = &record.payload else {
-            return None;
-        };
-        let auth = AuthContext::new(spec.created_by, spec.realm_id);
-        let serving = (record.owner_node_id, spec.realm_id);
-        Some(Self::new(&auth, spec.run_id, serving))
+        let (run_id, serving) = run_target(record)?;
+        let auth = AuthContext::new(record.created_by, serving.1);
+        Some(Self::new(&auth, run_id, serving))
     }
 
     fn children(&mut self, record: Box<WorkflowRunRecord>) -> CancelNext {
@@ -274,11 +267,11 @@ impl Operation for CancelRunOperation {
     }
 }
 
-/// Cancels a caller's job where it is answered for, as the jobs route does. The job of a workflow
-/// run this node holds then cancels its run as a run cancel does, so the run ends with its job.
+/// Cancels a caller's job as the jobs route does. The caller's own workflow run job held here is
+/// cancelled only when the caller may change the run, and its run is then cancelled with it.
 #[derive(Debug, PartialEq)]
 pub struct CancelJobOperation {
-    user_id: UserId,
+    auth: AuthContext,
     job_id: JobId,
     token: Option<AuthToken>,
     serving: Option<(NodeId, RealmId)>,
@@ -288,11 +281,15 @@ pub struct CancelJobOperation {
 
 #[derive(Debug, PartialEq)]
 enum JobStep {
+    Owned,
     Routed,
-    Record(Box<RoutedReport>),
+    Access(RunTarget),
+    Local(RunTarget),
     Run(Box<RoutedReport>),
 }
 
+/// A run, with the node that holds its job and the run's realm.
+type RunTarget = (Ulid, (NodeId, RealmId));
 type RoutedReport = CancelReport<RoutedCancelOutcome>;
 type JobNext = Result<Next<RoutedReport>, JobRouteError>;
 
@@ -301,41 +298,41 @@ impl Operation for CancelJobOperation {
     type Error = JobRouteError;
 
     fn first(&mut self) -> JobNext {
-        let token = self.token.take();
-        let routed =
-            RoutedCancelOperation::new(self.user_id, self.job_id, token, self.serving, self.now_ms);
-        Ok(Next::Call(IoCall::child(routed)))
+        let owned = OwnedJobOperation::new(self.auth.user_id, self.job_id);
+        Ok(Next::Call(IoCall::child(owned)))
     }
 
     fn next(&mut self, result: IoResult) -> JobNext {
         match std::mem::replace(&mut self.step, JobStep::Routed) {
-            JobStep::Routed => {
-                let report = result.child::<RoutedReport, JobRouteError>()??;
-                let run_job = matches!(
-                    &report.outcome,
-                    RoutedCancelOutcome::Requested(job) | RoutedCancelOutcome::AlreadyTerminal(job)
-                        if job.kind == JobKind::WorkflowRun
-                );
-                if !run_job {
-                    return Ok(Next::Done(report));
-                }
-                self.step = JobStep::Record(Box::new(report));
-                let read = row_calls::read_job_record(self.job_id);
-                Ok(Next::Call(IoCall::child(read)))
-            }
-            // A job held by another node has its run there; this node does not cancel that run.
-            JobStep::Record(report) => {
-                let record = result
-                    .child::<Option<JobRecord>, JobMutationError>()?
-                    .map_err(|error| JobRouteError::Unavailable(error.to_string()))?;
-                let Some(cancel) = record.as_ref().and_then(CancelRunOperation::for_job) else {
-                    return Ok(Next::Done(*report));
+            // A run job is cancelled where it is held, whatever node its id names.
+            JobStep::Owned => {
+                let owned = result.child::<Option<JobRecord>, JobReadError>()?;
+                let owned = owned.map_err(|error| JobRouteError::Unavailable(error.0))?;
+                let Some(target) = owned.as_ref().and_then(run_target) else {
+                    return self.route();
                 };
-                self.step = JobStep::Run(report);
+                self.step = JobStep::Access(target);
+                let access = RunAccessOperation::new(&self.auth, target.0, Need::Write);
+                Ok(Next::Call(IoCall::child(access)))
+            }
+            JobStep::Routed => Ok(Next::Done(result.child::<RoutedReport, JobRouteError>()??)),
+            // A caller who may not change the run is refused before anything changes.
+            JobStep::Access(target) => {
+                access_of(result).map_err(refused_run)?;
+                self.step = JobStep::Local(target);
+                let cancel = CancelOwnedOperation::new(self.auth.user_id, self.job_id, self.now_ms);
                 Ok(Next::Call(IoCall::child(cancel)))
             }
-            // A run that ended, is gone or is refused to its creator is left as it is. A child
-            // that was not stopped answers unavailable, so a repeated cancel stops it again.
+            JobStep::Local((run_id, serving)) => {
+                let report = result.child::<CancelReport<CancelJobOutcome>, JobReadError>()?;
+                let report = report.map_err(|error| JobRouteError::Unavailable(error.0))?;
+                let (outcome, running) = (report.outcome.into(), report.running);
+                self.step = JobStep::Run(Box::new(CancelReport { outcome, running }));
+                let cancel = CancelRunOperation::new(&self.auth, run_id, serving);
+                Ok(Next::Call(IoCall::child(cancel)))
+            }
+            // A run that ended or is coordinated elsewhere is left as it is. A child that was
+            // not stopped answers unavailable, so a repeated cancel stops it again.
             JobStep::Run(report) => match result.child::<WorkflowRunRecord, CatalogError>()? {
                 Err(error) if !CancelRunOperation::expected_error(&error) => {
                     Err(JobRouteError::Unavailable(error.to_string()))
@@ -352,20 +349,28 @@ impl Operation for CancelJobOperation {
 
 impl CancelJobOperation {
     pub fn new(
-        user_id: UserId,
+        auth: &AuthContext,
         job_id: JobId,
         token: Option<AuthToken>,
         serving: Option<(NodeId, RealmId)>,
         now_ms: u64,
     ) -> Self {
         Self {
-            user_id,
+            auth: auth.clone(),
             job_id,
             token,
             serving,
             now_ms,
-            step: JobStep::Routed,
+            step: JobStep::Owned,
         }
+    }
+
+    fn route(&mut self) -> JobNext {
+        self.step = JobStep::Routed;
+        let (user_id, token) = (self.auth.user_id, self.token.take());
+        let routed =
+            RoutedCancelOperation::new(user_id, self.job_id, token, self.serving, self.now_ms);
+        Ok(Next::Call(IoCall::child(routed)))
     }
 }
 
@@ -472,5 +477,22 @@ impl Operation for DeleteRunOperation {
             error,
             CatalogError::NotFound | CatalogError::Forbidden | CatalogError::Conflict(_)
         )
+    }
+}
+
+/// The run a workflow run job drives, with the node that holds the job and the run's realm.
+fn run_target(record: &JobRecord) -> Option<RunTarget> {
+    let JobPayload::WorkflowRun(spec) = &record.payload else {
+        return None;
+    };
+    Some((spec.run_id, (record.owner_node_id, spec.realm_id)))
+}
+
+/// A run the caller may not read answers as a missing job, one it may not change as forbidden.
+fn refused_run(error: CatalogError) -> JobRouteError {
+    match error {
+        CatalogError::NotFound => JobRouteError::NotFound,
+        CatalogError::Forbidden => JobRouteError::Forbidden,
+        error => JobRouteError::Unavailable(error.to_string()),
     }
 }

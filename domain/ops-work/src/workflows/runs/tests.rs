@@ -1204,14 +1204,19 @@ async fn cancels_for_job() {
 
 // A cancel of a queued run's job through the jobs route ends the run cancelled and stops the
 // child job of its task, as a run cancel does. A device run's child is a local job read back here.
+// A caller whose session a policy refuses the run write is refused, and nothing changes.
 #[tokio::test]
 async fn cancels_through_job() {
     use super::cancel::CancelJobOperation;
     use crate::jobs::job::cancel::RoutedCancelOutcome;
+    use crate::jobs::route::JobRouteError;
     use crate::jobs::store::row_calls::{insert_job, read_job_record};
+    use aruna_core::request_policy::{PolicyKind, RequestPolicy};
     use aruna_core::structs::execution::job::identity::JobState;
     use aruna_core::structs::execution::job::input::JobPayload;
     use aruna_core::structs::execution::job::local::JobRecord;
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+    use aruna_runner::testing::read_value;
 
     let runs = runs().await;
     let context = &runs.fixture.context;
@@ -1241,8 +1246,49 @@ async fn cancels_through_job() {
     task.child_job_id = Some(child_id);
     let change = ChangeRunOperation::new(record.run_id, vec![RunChange::Task(Box::new(task))]);
     drive(change, context).await.unwrap();
+    let key = record.realm_id.as_bytes().to_vec();
+    let store = &context.storage_handle;
+    let row = read_value(store, REALM_CONFIG_KEYSPACE, key.clone()).await;
+    let mut config = RealmConfigDocument::from_bytes(&row.unwrap()).unwrap();
+    config.request_policies.push(RequestPolicy {
+        policy_id: Ulid::from_bytes([12; 16]),
+        name: "no assistant workflow writes".into(),
+        kind: PolicyKind::Deny,
+        when: None,
+        expression: "permission == 'write' && request.session.kind == 'assistant'".into(),
+        enabled: true,
+    });
+    let actor = Actor {
+        node_id: runs.fixture.node,
+        user_id: alice,
+        realm_id: record.realm_id,
+    };
+    let bytes = config.to_bytes(&actor).unwrap();
+    write(context, REALM_CONFIG_KEYSPACE, key, bytes).await;
+    let caller = |kind| {
+        let mut auth = runs.fixture.alice.clone();
+        auth.session = Some(SessionRef {
+            sid: "session".into(),
+            kind,
+            name: None,
+            via: None,
+        });
+        auth
+    };
 
-    let cancel = CancelJobOperation::new(alice, parent, None, None, 5);
+    let refused = CancelJobOperation::new(&caller(SessionKind::Assistant), parent, None, None, 5);
+    let answer = drive(refused, context).await;
+    assert_eq!(answer, Err(JobRouteError::Forbidden));
+    let kept = drive(read_job_record(parent), context).await.unwrap();
+    let kept = kept.expect("the run's job");
+    assert!(
+        kept.state == JobState::Queued && !kept.cancel_requested,
+        "{kept:?}"
+    );
+    let run = stored_run(&runs, record.run_id).await;
+    assert_eq!(run.state, record.state);
+
+    let cancel = CancelJobOperation::new(&caller(SessionKind::Portal), parent, None, None, 5);
     let report = drive(cancel, context).await.unwrap();
     let RoutedCancelOutcome::Requested(job) = &report.outcome else {
         panic!("the job cancel is recorded: {report:?}");
