@@ -1176,7 +1176,10 @@ impl MigrateVersionOperation {
         let key = ManagedCopyKey::new(self.version_key.clone(), old.backend.clone());
         let reads = vec![
             (MANAGED_COPY_KEYSPACE, key.to_bytes()?.into()),
-            (BLOB_LOCATIONS_KEYSPACE, old.location_key()?.to_bytes().into()),
+            (
+                BLOB_LOCATIONS_KEYSPACE,
+                old.location_key()?.to_bytes().into(),
+            ),
         ];
         self.call(MigrateState::CheckCopy, IoCall::Read(reads))
     }
@@ -1187,7 +1190,11 @@ impl MigrateVersionOperation {
     fn handle_copy(&mut self, values: Vec<Option<Value>>) -> Turn {
         let mut values = values.into_iter();
         let (copy, stored) = (values.next().flatten(), values.next().flatten());
-        self.copy = Some(check_old_copy(copy.as_deref(), stored.as_deref(), self.old.as_ref())?);
+        self.copy = Some(check_old_copy(
+            copy.as_deref(),
+            stored.as_deref(),
+            self.old.as_ref(),
+        )?);
         self.read_target()
     }
 

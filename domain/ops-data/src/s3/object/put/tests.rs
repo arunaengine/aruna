@@ -677,7 +677,10 @@ fn marker_written_first() {
     assert_eq!(read_spaces(&turn), [BLOB_LOCATIONS_KEYSPACE]);
     let stored = hashed(test_location(UserId::default()));
     let turn = parent.next(values(vec![Some(stored.to_bytes().unwrap().into())]));
-    assert!(matches!(asked(&turn).as_blob(), Some(BlobEffect::StatCopy { .. })));
+    assert!(matches!(
+        asked(&turn).as_blob(),
+        Some(BlobEffect::StatCopy { .. })
+    ));
     let turn = parent.next(event(Event::blob(BlobEvent::CopyStat { exists: false })));
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
     assert_eq!(parent.marker_copy, None);
@@ -2173,7 +2176,10 @@ fn table_retry_replays() {
     let Ok(Next::Then { output, .. }) = repair.next(IoResult::Done) else {
         panic!("expected the head as the answer");
     };
-    assert_eq!((output.version_id, output.location), (head, repair.output.unwrap()));
+    assert_eq!(
+        (output.version_id, output.location),
+        (head, repair.output.unwrap())
+    );
     let refused = child(config()).liveness_read(live([8; 32]));
     assert_eq!(refused.err(), Some(PutObjectError::ObjectExists));
     // A retry that also names an ETag to match is refused, even with the same bytes.

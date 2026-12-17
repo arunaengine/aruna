@@ -138,7 +138,9 @@ pub fn check_old_copy(
     // A repaired internal copy keeps the registrations of older versions under its location key.
     let named = match old.is_external() || old.format.bucket_key().is_some() {
         true => copy.location.same_object(old),
-        false => old.location_key().is_ok_and(|key| copy.location.location_key() == Ok(key)),
+        false => old
+            .location_key()
+            .is_ok_and(|key| copy.location.location_key() == Ok(key)),
     };
     if !named {
         return Err(ManagedCopyError::Mismatched);

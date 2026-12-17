@@ -448,7 +448,9 @@ fn repaired_copy_moves() {
     // read with them names it; a linked copy still needs its exact path.
     for linked in [false, true] {
         let mut copy = record(ManagedCopyState::Registered);
-        copy.location.hashes.insert("blake3".to_string(), vec![7u8; 32]);
+        copy.location
+            .hashes
+            .insert("blake3".to_string(), vec![7u8; 32]);
         if linked {
             copy.location.backend = BackendRef::Group(Ulid::from_bytes([6u8; 16]));
             copy.location.storage_bucket = String::new();

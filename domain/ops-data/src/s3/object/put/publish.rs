@@ -1096,9 +1096,9 @@ impl PutObjectOperation {
         let stored = stored.map(|value| BackendLocation::from_bytes(value.as_ref()));
         // A confirmed copy or this transaction's own bytes are shared, else the row is rewritten.
         let own = self.get_output().filter(|_| self.new_blob || self.replaced);
-        let shared = stored.transpose()?.filter(|stored| {
-            [self.marker_copy.as_ref(), own].contains(&Some(stored))
-        });
+        let shared = stored
+            .transpose()?
+            .filter(|stored| [self.marker_copy.as_ref(), own].contains(&Some(stored)));
         let output = shared.unwrap_or_else(|| written.clone());
         let mut rows = Vec::new();
         if output == written {
