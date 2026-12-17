@@ -3,17 +3,21 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::families::exact;
 use super::row_note;
+use super::session_refs::{self, Layout};
 use crate::explorer::ExplorerError;
-use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::{UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE};
-use aruna_core::structs::storage::blob::{BackendLocation, BlobCleanupWork};
+use aruna_core::structs::storage::blob::BlobCleanupWork;
 use aruna_core::structs::storage::multipart::{MultipartPart, MultipartPartKey, MultipartUpload};
 use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
-use serde::Deserialize;
 use std::collections::BTreeSet;
-use std::time::SystemTime;
 use ulid::Ulid;
+
+/// Upload records before the seal plan of encrypted uploads, and before the provider upload.
+const UPLOAD_LAYOUTS: [Layout; 2] = [&[("MultipartUpload", 15)], &[("MultipartUpload", 14)]];
+/// Part records before the sealed piece, and before the provider ETag.
+const PART_LAYOUTS: [Layout; 2] = [&[("MultipartPart", 4)], &[("MultipartPart", 3)]];
 
 /// Upload and part rows to remove, and a delete row per stored part blob: the reconcile rows
 /// that once named those blobs may have drained already.
@@ -24,29 +28,26 @@ pub(super) struct UploadCleanup {
     pub(super) blob_deletes: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
-/// A part record from before parts kept their provider ETag.
-#[derive(Deserialize)]
-struct LegacyPart {
-    _part_number: u16,
-    location: BackendLocation,
-    _created_at: SystemTime,
+/// A part in the current or an older layout, and whether it is the current one. Every byte must
+/// be used, or a torn current part would pass for an older one.
+fn known_part(value: &[u8]) -> Option<(bool, MultipartPart)> {
+    if let Some(part) = exact::<MultipartPart>(value) {
+        return Some((true, part));
+    }
+    let older = PART_LAYOUTS
+        .into_iter()
+        .find_map(|layout| session_refs::decode::<MultipartPart>(value, layout).ok());
+    older.map(|part| (false, part))
 }
 
-/// The part's own blob; an in-place part has none, its provider upload held the bytes. A part
-/// of neither the current nor the legacy layout answers the current decode error.
-fn part_blob(value: &[u8]) -> Result<Option<BackendLocation>, ConversionError> {
-    let location = match MultipartPart::from_bytes(value) {
-        Ok(part) => part.location,
-        Err(error) => match postcard::from_bytes::<LegacyPart>(value) {
-            Ok(legacy) => legacy.location,
-            Err(_) => return Err(error),
-        },
-    };
-    Ok((!location.partial).then_some(location))
+/// Whether `value` is an upload record of an older layout, which is stale.
+fn older_upload(value: &[u8]) -> bool {
+    let decodes = |layout| session_refs::decode::<MultipartUpload>(value, layout).is_ok();
+    UPLOAD_LAYOUTS.into_iter().any(decodes)
 }
 
-/// An upload row that does not decode goes to `unknown` and keeps its parts, and so does a part
-/// row that does not decode; no blob of either is queued.
+/// An upload or part row of no known layout goes to `unknown` and stays, and so do the parts of
+/// such an upload; no blob of either is queued.
 pub(super) fn stale_uploads(
     db: &OptimisticTxDatabase,
     uploads: &OptimisticTxKeyspace,
@@ -69,6 +70,7 @@ pub(super) fn stale_uploads(
                 live.insert(upload.upload_id);
             }
             Ok(_) => cleanup.uploads.push(key.to_vec()),
+            Err(_) if older_upload(&value) => cleanup.uploads.push(key.to_vec()),
             Err(error) => {
                 unknown.push(row_note(UPLOAD_KEYSPACE, &key, error));
                 unread.insert(key.to_vec());
@@ -77,17 +79,17 @@ pub(super) fn stale_uploads(
     }
     for entry in read.iter(parts) {
         let (key, value) = entry.into_inner()?;
-        let (part, blob) = match (MultipartPartKey::from_bytes(&key), part_blob(&value)) {
-            (Ok(part), Ok(blob)) => (part, blob),
-            (Err(error), _) | (_, Err(error)) => {
-                unknown.push(row_note(UPLOAD_PART_KEYSPACE, &key, error));
-                continue;
-            }
+        let known = exact::<MultipartPartKey>(&key).zip(known_part(&value));
+        let Some((part_key, (current, part))) = known else {
+            unknown.push(row_note(UPLOAD_PART_KEYSPACE, &key, "no known layout"));
+            continue;
         };
-        let owned = MultipartPart::from_bytes(&value).is_ok() && live.contains(&part.upload_id);
-        if !owned && !unread.contains(part.upload_id.to_bytes().as_slice()) {
+        let owned = current && live.contains(&part_key.upload_id);
+        if !owned && !unread.contains(part_key.upload_id.to_bytes().as_slice()) {
             cleanup.parts.push(key.to_vec());
-            if let Some(location) = blob {
+            // An in-place part has no blob of its own: its provider upload held the bytes.
+            if !part.location.partial {
+                let location = part.location;
                 let row = BlobCleanupWork::DeleteBlob { location }
                     .to_bytes()
                     .map_err(|error| ExplorerError::Decode(error.to_string()))?;
@@ -105,23 +107,142 @@ mod tests {
     use super::super::migrate_output;
     use super::super::tests::{read, write};
     use aruna_core::keyspaces::{BLOB_CLEANUP_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE};
+    use aruna_core::structs::identity::node_layout::LAYOUT_NUMBER;
     use aruna_core::structs::storage::blob::{BackendLocation, BackendRef, BlobCleanupWork};
     use aruna_core::structs::storage::format::StoredFormat;
     use aruna_core::structs::storage::multipart::{
-        MultipartPartKey, MultipartUpload, MultipartUploadStatus,
+        MultipartPart, MultipartPartKey, MultipartUpload, MultipartUploadStatus,
     };
     use aruna_core::user::id::UserId;
     use std::collections::HashMap;
+    use std::path::Path;
     use std::time::SystemTime;
     use ulid::Ulid;
 
-    // Rows that do not decode stay and are listed, and so do the parts of an unreadable upload;
+    // Rows of no known layout stay and are listed, and so do the parts of an unreadable upload;
     // only the part of an absent upload goes, with its blob queued.
     #[test]
     fn keeps_unreadable_uploads() {
         let (live, old, gone) = (Ulid::from(1), Ulid::from(2), Ulid::from(6));
-        let upload = MultipartUpload {
-            upload_id: live,
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let path = temp.path().join("db");
+        let database = path.to_str().expect("path");
+        write(
+            &path,
+            UPLOAD_KEYSPACE,
+            vec![
+                (&live.to_bytes(), upload(live).to_bytes().expect("encodes")),
+                (&old.to_bytes(), vec![1, 2, 3]),
+            ],
+        );
+        let (live_part, old_part) = (part_key(live, 1), part_key(old, 1));
+        let (torn_part, gone_part) = (part_key(live, 2), part_key(gone, 1));
+        // A bad tag where the provider ETag starts, which a decoder that skips bytes would miss.
+        let mut torn = legacy(blob("_parts/live/00002"));
+        torn.push(5);
+        write(
+            &path,
+            UPLOAD_PART_KEYSPACE,
+            vec![
+                (&live_part, vec![4, 5]),
+                (&torn_part, torn),
+                (&old_part, legacy(blob("_parts/old/00001"))),
+                (&gone_part, legacy(blob("_parts/gone/00001"))),
+            ],
+        );
+
+        let output = migrate_output(database).expect("migration runs");
+
+        let listed = |name: &str, key: &[u8]| {
+            let note = format!("{name}/{}:", hex::encode(key));
+            (output.unknown_rows.iter()).any(|row| row.starts_with(&note))
+        };
+        assert!(listed(UPLOAD_KEYSPACE, old.to_bytes().as_slice()));
+        assert!(listed(UPLOAD_PART_KEYSPACE, live_part.as_slice()));
+        assert!(listed(UPLOAD_PART_KEYSPACE, torn_part.as_slice()));
+        assert_eq!(output.unknown_rows.len(), 3);
+        assert_eq!(output.layout_after, output.layout_before);
+        assert_eq!((output.uploads_scanned, output.uploads_deleted), (2, 0));
+        assert_eq!(read(&path, UPLOAD_KEYSPACE).len(), 2);
+        let parts = read(&path, UPLOAD_PART_KEYSPACE);
+        assert_eq!((parts.len(), output.upload_parts_deleted), (3, 1));
+        assert!(!parts.contains_key(&gone_part));
+        // The absent upload's part blob is queued even if its reconcile row drained long ago.
+        assert_eq!(output.upload_blobs_queued, 1);
+        let location = blob("_parts/gone/00001");
+        assert_eq!(queued(&path), [BlobCleanupWork::DeleteBlob { location }]);
+        let again = migrate_output(database).expect("migration repeats");
+        assert_eq!(
+            (
+                again.uploads_deleted,
+                again.upload_parts_deleted,
+                again.upload_blobs_queued
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(again.unknown_rows, output.unknown_rows);
+    }
+
+    // Uploads before the seal plan or the provider upload and parts before the sealed piece or
+    // the provider ETag are stale: they go with their blobs, and the run takes the new number.
+    #[test]
+    fn deletes_older_uploads() {
+        let (before_seal, before_provider) = (Ulid::from(7), Ulid::from(8));
+        // Each field a layout lacks is a trailing `None` here, one zero byte.
+        let older = |mut bytes: Vec<u8>, lacking: usize| {
+            bytes.truncate(bytes.len() - lacking);
+            bytes
+        };
+        let encoded = |upload_id| upload(upload_id).to_bytes().expect("encodes");
+        let seal_row = older(encoded(before_seal), 1);
+        let provider_row = older(encoded(before_provider), 2);
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let path = temp.path().join("db");
+        write(
+            &path,
+            UPLOAD_KEYSPACE,
+            vec![
+                (&before_seal.to_bytes(), seal_row),
+                (&before_provider.to_bytes(), provider_row),
+            ],
+        );
+        let part = MultipartPart {
+            part_number: 1,
+            location: blob("_parts/seal/00001"),
+            created_at: SystemTime::UNIX_EPOCH,
+            backend_etag: Some("etag".to_string()),
+            piece: None,
+        };
+        let etag_part = older(part.to_bytes().expect("encodes"), 1);
+        let old_part = legacy(blob("_parts/old/00001"));
+        write(
+            &path,
+            UPLOAD_PART_KEYSPACE,
+            vec![
+                (&part_key(before_seal, 1), etag_part),
+                (&part_key(before_provider, 1), old_part),
+            ],
+        );
+
+        let output = migrate_output(path.to_str().expect("path")).expect("migration runs");
+
+        assert!(output.unknown_rows.is_empty(), "{:?}", output.unknown_rows);
+        assert_eq!(output.layout_after, Some(LAYOUT_NUMBER));
+        assert_eq!(
+            (output.uploads_deleted, output.upload_parts_deleted),
+            (2, 2)
+        );
+        assert!(read(&path, UPLOAD_KEYSPACE).is_empty());
+        assert!(read(&path, UPLOAD_PART_KEYSPACE).is_empty());
+        // The part before the sealed piece kept its provider ETag and still names its blob.
+        let (blobs, location) = (queued(&path), part.location);
+        assert!(blobs.contains(&BlobCleanupWork::DeleteBlob { location }));
+        assert_eq!(blobs.len(), 2);
+    }
+
+    fn upload(upload_id: Ulid) -> MultipartUpload {
+        MultipartUpload {
+            upload_id,
             backend: BackendRef::node_default(),
             storage_class: None,
             bucket: "bucket".to_string(),
@@ -137,26 +258,16 @@ mod tests {
             completing_since_ms: None,
             backend_upload: None,
             encryption: None,
-        };
-        let temp = tempfile::tempdir().expect("temporary directory");
-        let path = temp.path().join("db");
-        let database = path.to_str().expect("path");
-        write(
-            &path,
-            UPLOAD_KEYSPACE,
-            vec![
-                (&live.to_bytes(), upload.to_bytes().expect("encodes")),
-                (&old.to_bytes(), vec![1, 2, 3]),
-            ],
-        );
-        let part_key = |upload_id, number| {
-            MultipartPartKey::new(upload_id, number)
-                .to_bytes()
-                .expect("encodes")
-        };
-        let (live_part, old_part) = (part_key(live, 1), part_key(old, 1));
-        let gone_part = part_key(gone, 1);
-        let blob = |backend_path: &str| BackendLocation {
+        }
+    }
+
+    fn part_key(upload_id: Ulid, number: u16) -> Vec<u8> {
+        let key = MultipartPartKey::new(upload_id, number);
+        key.to_bytes().expect("encodes")
+    }
+
+    fn blob(backend_path: &str) -> BackendLocation {
+        BackendLocation {
             backend: BackendRef::node_default(),
             storage_class: None,
             root: "/data".to_string(),
@@ -170,53 +281,17 @@ mod tests {
             partial: false,
             blob_size: 4,
             hashes: HashMap::new(),
-        };
-        // The layout before parts kept their provider ETag.
-        let legacy = |location: BackendLocation| {
-            postcard::to_allocvec(&(1u16, location, SystemTime::UNIX_EPOCH)).expect("encodes")
-        };
-        write(
-            &path,
-            UPLOAD_PART_KEYSPACE,
-            vec![
-                (&live_part, vec![4, 5]),
-                (&old_part, legacy(blob("_parts/old/00001"))),
-                (&gone_part, legacy(blob("_parts/gone/00001"))),
-            ],
-        );
+        }
+    }
 
-        let output = migrate_output(database).expect("migration runs");
+    /// A part as stored before parts kept their provider ETag.
+    fn legacy(location: BackendLocation) -> Vec<u8> {
+        postcard::to_allocvec(&(1u16, location, SystemTime::UNIX_EPOCH)).expect("encodes")
+    }
 
-        let listed = |name: &str, key: &[u8]| {
-            let note = format!("{name}/{}:", hex::encode(key));
-            (output.unknown_rows.iter()).any(|row| row.starts_with(&note))
-        };
-        assert!(listed(UPLOAD_KEYSPACE, old.to_bytes().as_slice()));
-        assert!(listed(UPLOAD_PART_KEYSPACE, live_part.as_slice()));
-        assert_eq!(output.unknown_rows.len(), 2);
-        assert_eq!(output.layout_after, output.layout_before);
-        assert_eq!((output.uploads_scanned, output.uploads_deleted), (2, 0));
-        assert_eq!(read(&path, UPLOAD_KEYSPACE).len(), 2);
-        let parts = read(&path, UPLOAD_PART_KEYSPACE);
-        assert_eq!((parts.len(), output.upload_parts_deleted), (2, 1));
-        assert!(!parts.contains_key(&gone_part));
-        // The absent upload's part blob is queued even if its reconcile row drained long ago.
-        assert_eq!(output.upload_blobs_queued, 1);
-        let queued: Vec<_> = read(&path, BLOB_CLEANUP_KEYSPACE)
-            .into_values()
-            .map(|value| BlobCleanupWork::from_bytes(&value).expect("row decodes"))
-            .collect();
-        let location = blob("_parts/gone/00001");
-        assert_eq!(queued, [BlobCleanupWork::DeleteBlob { location }]);
-        let again = migrate_output(database).expect("migration repeats");
-        assert_eq!(
-            (
-                again.uploads_deleted,
-                again.upload_parts_deleted,
-                again.upload_blobs_queued
-            ),
-            (0, 0, 0)
-        );
-        assert_eq!(again.unknown_rows, output.unknown_rows);
+    fn queued(path: &Path) -> Vec<BlobCleanupWork> {
+        let rows = read(path, BLOB_CLEANUP_KEYSPACE).into_values();
+        let decode = |value: Vec<u8>| BlobCleanupWork::from_bytes(&value).expect("row decodes");
+        rows.map(decode).collect()
     }
 }

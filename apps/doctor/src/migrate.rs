@@ -205,9 +205,9 @@ pub struct MigrateOutput {
     /// S3 sessions in an older format are deleted; their holders mint new ones.
     pub sessions_scanned: usize,
     pub sessions_deleted: usize,
-    /// Multipart uploads stored under another id are deleted, and so are parts of absent uploads
-    /// or the replaced part layout. Rows that do not decode stay and are listed as unknown; the
-    /// parts of an upload that does not decode stay with it.
+    /// Multipart uploads of an older layout or under another id are deleted, and so are parts of
+    /// absent uploads or of an older layout. Rows of no known layout stay and are listed as
+    /// unknown, and so do the parts of such an upload.
     pub uploads_scanned: usize,
     pub uploads_deleted: usize,
     pub upload_parts_deleted: usize,
