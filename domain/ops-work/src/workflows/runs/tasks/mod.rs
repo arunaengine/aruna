@@ -826,6 +826,11 @@ impl RunTaskOperation {
     fn polled_local(&mut self, job_id: JobId, result: IoResult) -> TaskNext {
         let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
             Ok(Some(record)) => record,
+            // `placed` is set once the record was read, so a missing record was removed since.
+            Ok(None) if self.placed.is_some() => {
+                let gone = "the local child job's record is gone; its outcome is unknown";
+                return self.refuse(gone.into(), true);
+            }
             Ok(None) => return self.wait(job_id),
             Err(error) => {
                 warn!(%error, run = %self.run.run_id, "a local child job could not be read; waiting");
@@ -839,6 +844,11 @@ impl RunTaskOperation {
             run_area: false,
         });
         match record.state {
+            // Spent attempts leave the child undecided, and nothing here runs it again.
+            JobState::Indeterminate if record.locally_exhausted => {
+                let spent = "the local child job spent its attempts; its outcome is unknown";
+                self.refuse(spent.into(), true)
+            }
             JobState::Queued
             | JobState::Claimed
             | JobState::Preparing
