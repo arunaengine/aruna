@@ -1132,7 +1132,10 @@ fn finalize_owes_copy() {
         let report = report.ok_or_else(|| CatalogError::Unavailable("no placement".into()));
         let owed = finalize.next(IoResult::Child(ChildOutcome::new(report)));
         match missed {
-            None => assert!(matches!(owed, Err(CatalogError::Unavailable(_))), "{owed:?}"),
+            None => assert!(
+                matches!(owed, Err(CatalogError::Unavailable(_))),
+                "{owed:?}"
+            ),
             Some(missed) if missed.is_empty() => assert_eq!(owed.unwrap(), Next::Done(())),
             Some(_) => {
                 let value = ByteView::from(encode_owed(&away));
@@ -1176,17 +1179,15 @@ fn resends_owed_copies() {
         };
         IoResult::Child(ChildOutcome::new(Ok::<_, CatalogError>(report)))
     };
-    let failed = |error: CatalogError| {
-        IoResult::Child(ChildOutcome::new(Err::<SendReport, _>(error)))
-    };
+    let failed =
+        |error: CatalogError| IoResult::Child(ChildOutcome::new(Err::<SendReport, _>(error)));
     let kept = |run: Ulid, peers| {
         let row = (RUN_DELIVERY_KEYSPACE, run_key(run), owed(peers));
         Next::Call(IoCall::Write(vec![row]))
     };
     let gone = |run: Ulid| Next::Call(IoCall::Delete(vec![(RUN_DELIVERY_KEYSPACE, run_key(run))]));
-    let child = |next: Result<Next<()>, CatalogError>| {
-        matches!(next, Ok(Next::Call(IoCall::Child(_))))
-    };
+    let child =
+        |next: Result<Next<()>, CatalogError>| matches!(next, Ok(Next::Call(IoCall::Child(_))));
     let mut resend = ResendOwedOperation::new(local);
     assert!(matches!(
         resend.first(),
@@ -1256,5 +1257,8 @@ fn drops_departed_peer() {
         shard_overrides: Vec::new(),
     });
     let unresolved = configured(vec![holder], &config);
-    assert!(matches!(unresolved, Err(CatalogError::Unavailable(_))), "{unresolved:?}");
+    assert!(
+        matches!(unresolved, Err(CatalogError::Unavailable(_))),
+        "{unresolved:?}"
+    );
 }

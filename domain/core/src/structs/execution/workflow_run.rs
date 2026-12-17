@@ -750,7 +750,10 @@ mod tests {
         assert_eq!(decode_owed(&bytes).unwrap(), peers);
         let (low, high) = bytes.split_at(32);
         assert!(decode_owed(&[]).is_err(), "an empty row");
-        assert!(decode_owed(&[high, low].concat()).is_err(), "a descending row");
+        assert!(
+            decode_owed(&[high, low].concat()).is_err(),
+            "a descending row"
+        );
         assert!(decode_owed(&[low, low].concat()).is_err(), "a repeated id");
     }
 

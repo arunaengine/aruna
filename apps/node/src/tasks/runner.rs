@@ -331,7 +331,8 @@ pub(crate) async fn run_job(
     let import_cleanup = matches!(
         &record.payload,
         JobPayload::ImportRoCrate(_) | JobPayload::StoragePurgeFiles(_)
-    ) || (record.has_run && matches!(record.payload, JobPayload::WorkflowRun(_)));
+    ) || (record.has_run
+        && matches!(record.payload, JobPayload::WorkflowRun(_)));
 
     if record.cancel_requested && !import_cleanup {
         run_cleanup(&record.payload);
