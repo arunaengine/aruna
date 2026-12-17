@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::config::{DiscoveryMethod, NetConfig, RelayMethod};
-use crate::streams::{BiStream, RecvStream, SendStream, StreamCancellation};
+use crate::streams::{BiStream, RecvStream, SendStream, StreamCancellation, sent_stream};
 use crate::{InboundEventHandler, NetHandle};
 use aruna_core::alpn::Alpn;
 use aruna_core::id::NodeId;
@@ -220,6 +220,23 @@ async fn oversized_request_rejected() {
 
     client.shutdown().await;
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn request_limit_exact() {
+    let limit = MAX_REQUEST_SIZE as u32;
+    let mut over = sent_stream(&(limit + 1).to_be_bytes()).await;
+    assert_eq!(
+        read_frame::<ShardTransportMessage>(&mut over, MAX_REQUEST_SIZE).await,
+        Err("shard frame exceeds maximum size".to_string())
+    );
+    // A body of the full size is read; its unknown variant then fails to decode.
+    let body = [0xffu8; MAX_REQUEST_SIZE];
+    let mut at = sent_stream(&[&limit.to_be_bytes()[..], &body[..]].concat()).await;
+    let error = read_frame::<ShardTransportMessage>(&mut at, MAX_REQUEST_SIZE)
+        .await
+        .unwrap_err();
+    assert_ne!(error, "shard frame exceeds maximum size");
 }
 
 #[tokio::test]

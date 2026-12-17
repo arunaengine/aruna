@@ -177,6 +177,9 @@ impl FilehandleKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock::{mutation, seeded};
+    use proptest::collection::vec;
+    use proptest::prelude::*;
 
     fn export(persistent: bool) -> MountExport {
         MountExport {
@@ -236,5 +239,35 @@ mod tests {
             key.open(&mounts).map(|handle| handle.kind),
             Ok(FilehandleKind::Mounts)
         );
+    }
+
+    proptest! {
+        #![proptest_config(seeded(256))]
+
+        // Sealed handles open to the same handle. Any change to one, and any other byte
+        // string, is BADHANDLE without a panic.
+        #[test]
+        fn handles_round_trip(
+            fields in (1u8..=4, any::<u16>(), any::<u128>(), any::<u64>(), any::<u128>()),
+            change in mutation(),
+            raw in vec(any::<u8>(), 0..80),
+        ) {
+            let key = FilehandleKey::derive(&[7; 32]).expect("key");
+            let (kind, flags, mount, object_id, incarnation) = fields;
+            let handle = Filehandle {
+                kind: FilehandleKind::from_byte(kind).expect("a handle kind"),
+                flags,
+                mount_id: Ulid(mount),
+                object_id,
+                incarnation,
+            };
+            let sealed = key.seal(&handle);
+            prop_assert_eq!(key.open(&sealed), Ok(handle));
+            let changed = change.apply(&sealed);
+            if changed[..] != sealed[..] {
+                prop_assert_eq!(key.open(&changed), Err(NfsStat4::BadHandle));
+            }
+            prop_assert_eq!(key.open(&raw), Err(NfsStat4::BadHandle));
+        }
     }
 }

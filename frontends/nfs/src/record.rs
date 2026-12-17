@@ -71,6 +71,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock::{mutation, seeded};
+    use futures_util::FutureExt;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
 
     #[tokio::test]
     async fn joins_fragments() {
@@ -108,5 +112,68 @@ mod tests {
         write_record(&mut output, b"xyz").await.expect("write");
         assert_eq!(&output[..4], &(LAST_FRAGMENT | 3).to_be_bytes());
         assert_eq!(&output[4..], b"xyz");
+    }
+
+    /// `payload` as fragments of at most `size` bytes, the last one marked.
+    fn fragments(payload: &[u8], size: usize) -> Vec<u8> {
+        let chunks: Vec<&[u8]> = if payload.is_empty() {
+            vec![payload]
+        } else {
+            payload.chunks(size).collect()
+        };
+        let mut out = Vec::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let last = if index + 1 == chunks.len() {
+                LAST_FRAGMENT
+            } else {
+                0
+            };
+            out.extend_from_slice(&(last | chunk.len() as u32).to_be_bytes());
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    proptest! {
+        #![proptest_config(seeded(256))]
+
+        // Fragmented records read back whole. Changed marks or arbitrary bytes never panic,
+        // and an accepted record never exceeds the limit.
+        #[test]
+        fn records_bounded(
+            payload in vec(any::<u8>(), 0..96),
+            size in 1usize..40,
+            limit in 0usize..128,
+            change in mutation(),
+            raw in vec(any::<u8>(), 0..64),
+        ) {
+            let framed = fragments(&payload, size);
+            let mut input = &framed[..];
+            let read = read_record(&mut input, 128).now_or_never().expect("a slice never pends");
+            let record = read.ok().flatten();
+            prop_assert_eq!(record.as_deref(), Some(&payload[..]));
+            for bytes in [change.apply(&framed).to_vec(), raw] {
+                let mut input = &bytes[..];
+                let read = read_record(&mut input, limit).now_or_never();
+                if let Some(Ok(Some(record))) = read {
+                    prop_assert!(record.len() <= limit);
+                }
+            }
+        }
+
+        // A fragment mark longer than the room left under the limit is refused from the mark
+        // alone, before any of its bytes is buffered.
+        #[test]
+        fn marks_past_limit(
+            limit in 0usize..4096,
+            extra in 1u32..0x7fff_0000,
+            last in any::<bool>(),
+        ) {
+            let length = (limit as u32).saturating_add(extra).min(!LAST_FRAGMENT);
+            let mark = if last { LAST_FRAGMENT | length } else { length };
+            let mut input = &mark.to_be_bytes()[..];
+            let read = read_record(&mut input, limit).now_or_never().expect("a slice never pends");
+            prop_assert!(matches!(read, Err(RecordError::TooLarge { .. })), "{:?}", read);
+        }
     }
 }

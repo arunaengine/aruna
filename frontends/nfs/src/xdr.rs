@@ -202,6 +202,9 @@ impl XdrWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock::seeded;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
 
     #[test]
     fn opaque_roundtrip_pads() {
@@ -253,5 +256,79 @@ mod tests {
             XdrReader::new(Bytes::from_static(&[0, 0])).u32(),
             Err(XdrError::Truncated)
         );
+    }
+
+    proptest! {
+        #![proptest_config(seeded(512))]
+
+        // Any bytes read as any list of items never panic, and each accepted item re-encodes
+        // to exactly the bytes it consumed, so the encoding is canonical.
+        #[test]
+        fn reads_canonical(
+            bytes in vec(prop_oneof![Just(0u8), any::<u8>()], 0..96),
+            kinds in vec(0u8..8, 1..12),
+            limit in 0usize..64,
+        ) {
+            let total = bytes.len();
+            let mut reader = XdrReader::new(Bytes::from(bytes.clone()));
+            for kind in kinds {
+                let start = total - reader.remaining();
+                let mut writer = XdrWriter::new();
+                let accepted = match kind {
+                    0 => reader.u32().map(|value| writer.put_u32(value)),
+                    1 => reader.u64().map(|value| writer.put_u64(value)),
+                    2 => reader.i64().map(|value| writer.put_i64(value)),
+                    3 => reader.bool().map(|value| writer.put_bool(value)),
+                    4 => reader.opaque(limit).map(|value| writer.put_opaque(&value)),
+                    5 => reader.string(limit).map(|value| writer.put_string(&value)),
+                    6 => reader.fixed(limit).map(|value| writer.put_fixed(&value)),
+                    _ => reader.count(limit).map(|value| writer.put_u32(value as u32)),
+                };
+                if accepted.is_err() {
+                    break;
+                }
+                prop_assert_eq!(writer.as_slice(), &bytes[start..total - reader.remaining()]);
+            }
+        }
+
+        // A declared opaque length or array count above its limit or the bytes present is
+        // refused before anything is read or allocated.
+        #[test]
+        fn declared_lengths_bounded(
+            declared in prop_oneof![0u32..80, any::<u32>()],
+            present in vec(prop_oneof![Just(0u8), any::<u8>()], 0..64),
+            limit in 0usize..128,
+        ) {
+            let mut writer = XdrWriter::new();
+            writer.put_u32(declared);
+            writer.put_raw(&present);
+            let bytes = writer.into_bytes();
+            let length = declared as usize;
+            let opaque = XdrReader::new(bytes.clone()).opaque(limit);
+            if length > limit {
+                prop_assert_eq!(opaque, Err(XdrError::TooLong { length, limit }));
+            } else if length + padding(length) > present.len() {
+                prop_assert_eq!(opaque, Err(XdrError::Truncated));
+            } else if let Ok(data) = opaque {
+                prop_assert_eq!(&data[..], &present[..length]);
+            }
+            let count = XdrReader::new(bytes).count(limit);
+            let fits = length <= limit && length <= present.len() / 4;
+            prop_assert_eq!(count.ok(), fits.then_some(length));
+        }
+
+        // A fixed length up to usize::MAX, padding included, never wraps: it reads or is
+        // refused as truncated or badly padded.
+        #[test]
+        fn fixed_never_wraps(
+            length in prop_oneof![0usize..64, (usize::MAX - 8)..=usize::MAX],
+            bytes in vec(prop_oneof![Just(0u8), any::<u8>()], 0..64),
+        ) {
+            let result = XdrReader::new(Bytes::from(bytes.clone())).fixed(length);
+            let fits = length
+                .checked_add(padding(length))
+                .is_some_and(|total| total <= bytes.len());
+            prop_assert_eq!(result != Err(XdrError::Truncated), fits);
+        }
     }
 }

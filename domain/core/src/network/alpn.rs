@@ -217,4 +217,36 @@ mod tests {
             assert_eq!(alpn.to_string().as_bytes(), alpn.as_bytes());
         }
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 512,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(0xa1b2_2026),
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        #[test]
+        fn decodes_known_only(bytes in alpn_bytes()) {
+            let expected = Alpn::ALL.into_iter().find(|alpn| alpn.as_bytes() == bytes.as_slice());
+            proptest::prop_assert_eq!(Alpn::from_bytes(&bytes), expected);
+        }
+    }
+
+    // Edited known names reach the near misses that uniform bytes never produce.
+    fn alpn_bytes() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
+        use proptest::prelude::*;
+        prop_oneof![
+            proptest::collection::vec(any::<u8>(), 0..24),
+            (0..Alpn::ALL.len(), 0u8..4, any::<usize>(), any::<u8>()).prop_map(
+                |(index, kind, at, value)| {
+                    let known = Alpn::ALL[index].as_bytes();
+                    match kind {
+                        3 => known.to_vec(),
+                        _ => crate::testing::mutated(known, kind, at, value),
+                    }
+                }
+            ),
+        ]
+    }
 }

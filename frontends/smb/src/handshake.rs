@@ -4,8 +4,11 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use subtle::ConstantTimeEq;
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::backend::{Credential, SmbBackend};
@@ -30,6 +33,15 @@ const SIGNING_CONTEXT: u16 = 0x0008;
 const SESSION_ENCRYPT: u16 = 0x0004;
 const SESSION_BINDING: u8 = 0x01;
 const SALT_SIZE: usize = 32;
+/// Unfinished session setups one connection may hold. A host with many users sets up all their
+/// sessions over one connection, and each setup holds up to 128 KiB of peer bytes (a mechanism
+/// list and an NTLM NEGOTIATE) until it completes, fails or expires.
+pub(crate) const HANDSHAKE_LIMIT: usize = 16;
+/// Sessions one connection may hold, ready or in setup. A multiuser mount or a terminal server
+/// sets up one per user over one connection, which stays far below this.
+pub(crate) const SESSION_LIMIT: usize = 1_024;
+/// How long a session setup may stay unfinished; NTLM needs two round trips well inside it.
+pub(crate) const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The algorithm list of a negotiate context; preauthentication lists follow a salt length.
 fn algorithm_list(data: &[u8], salted: bool) -> Option<Vec<u16>> {
@@ -169,7 +181,12 @@ impl<B: SmbBackend> Connection<B> {
                 .limits
                 .check_handshake(self.peer)
                 .map_err(|_| Fatal("handshake rate limit"))?;
-            self.new_session()?
+            // Only a new setup needs a slot, so a slow setup on a quiet connection survives.
+            self.expire_handshakes();
+            let Some(session_id) = self.new_session()? else {
+                return Ok(Reply::fail(status::INSUFFICIENT_RESOURCES));
+            };
+            session_id
         } else {
             element.header.session_id
         };
@@ -192,7 +209,8 @@ impl<B: SmbBackend> Connection<B> {
             Ok(reply) => reply,
             Err(code) => {
                 tracing::debug!(code, "SMB session setup refused");
-                self.state.lock().remove_session(session_id);
+                let opens = self.state.lock().remove_session(session_id);
+                self.close_all(opens).await;
                 Reply::fail(code)
             }
         };
@@ -200,16 +218,39 @@ impl<B: SmbBackend> Connection<B> {
         Ok(reply)
     }
 
-    fn new_session(&self) -> Result<u64, Fatal> {
+    /// A new session in handshake, or `None` while HANDSHAKE_LIMIT setups are unfinished or the
+    /// connection holds SESSION_LIMIT sessions even after one expired session gave its place.
+    fn new_session(&self) -> Result<Option<u64>, Fatal> {
+        let started = Instant::now();
         loop {
             let id = u64::from_le_bytes(random_bytes()?);
             let mut state = self.state.lock();
+            let unfinished = state
+                .sessions
+                .values()
+                .filter(|session| matches!(session.stage, Stage::Handshake(_)))
+                .count();
+            if unfinished < HANDSHAKE_LIMIT && state.sessions.len() >= SESSION_LIMIT {
+                state.reclaim_expired();
+            }
+            if unfinished >= HANDSHAKE_LIMIT || state.sessions.len() >= SESSION_LIMIT {
+                return Ok(None);
+            }
             if id != 0 && id != u64::MAX && !state.sessions.contains_key(&id) {
                 let preauth = state.preauth.clone();
-                state.sessions.insert(id, Session::new(preauth));
-                return Ok(id);
+                state.sessions.insert(id, Session::new(preauth, started));
+                return Ok(Some(id));
             }
         }
+    }
+
+    /// Drops the session setups that stayed unfinished for HANDSHAKE_DEADLINE or longer.
+    fn expire_handshakes(&self) {
+        let now = Instant::now();
+        self.state.lock().sessions.retain(|_, session| {
+            !matches!(session.stage, Stage::Handshake(_))
+                || now.saturating_duration_since(session.started) < HANDSHAKE_DEADLINE
+        });
     }
 
     async fn authenticate(
@@ -412,6 +453,7 @@ impl<B: SmbBackend> Connection<B> {
                 expired: false,
             }));
         }
+        self.logged_in.store(true, Ordering::Release);
         let security = match mechanism {
             Some(Mechanism::Spnego { .. }) => spnego::encode_response(
                 Some(spnego::ACCEPT_COMPLETED),

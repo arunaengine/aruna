@@ -577,7 +577,10 @@ impl Operation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock::seeded;
     use crate::xdr::XdrWriter;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
 
     #[test]
     fn unknown_opcode_illegal() {
@@ -624,5 +627,27 @@ mod tests {
                 cache: true,
             })
         );
+    }
+
+    proptest! {
+        #![proptest_config(seeded(1024))]
+
+        // Every operation number decodes arguments of small or arbitrary words, cut at any
+        // byte, to an operation or a status without a panic.
+        #[test]
+        fn decoders_never_panic(
+            code in prop_oneof![0u32..=72, Just(10_044), any::<u32>()],
+            words in vec(prop_oneof![0u32..8, any::<u32>()], 0..40),
+            cut in any::<prop::sample::Index>(),
+        ) {
+            let mut writer = XdrWriter::new();
+            for word in &words {
+                writer.put_u32(*word);
+            }
+            let bytes = writer.into_bytes();
+            let _ = decode(code, &mut XdrReader::new(bytes.clone()));
+            let end = cut.index(bytes.len() + 1);
+            let _ = decode(code, &mut XdrReader::new(bytes.slice(..end)));
+        }
     }
 }

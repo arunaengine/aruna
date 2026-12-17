@@ -85,7 +85,11 @@ impl Default for RateLimits {
 
 fn quota(per_minute: u32, burst: u32) -> Quota {
     let rate = NonZeroU32::new(per_minute).unwrap_or(NonZeroU32::MIN);
-    let burst = NonZeroU32::new(burst).unwrap_or(NonZeroU32::MIN);
+    // governor multiplies the refill interval by the burst in u64 nanoseconds, so a larger burst
+    // overflows; half the range leaves room for the clock reading added to the product.
+    let interval = 60_000_000_000 / u64::from(rate.get());
+    let most = u32::try_from(u64::MAX / 2 / interval).unwrap_or(u32::MAX);
+    let burst = NonZeroU32::new(burst.min(most)).unwrap_or(NonZeroU32::MIN);
     Quota::per_minute(rate).allow_burst(burst)
 }
 

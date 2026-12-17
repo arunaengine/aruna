@@ -3,7 +3,10 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::wire::{FLAG_RESPONSE, Header};
+use crate::testing::{mutation, seeded};
+use crate::wire::{FLAG_RESPONSE, Header, TRANSFORM_ID};
+use proptest::collection::vec;
+use proptest::prelude::*;
 
 fn hex(text: &str) -> Vec<u8> {
     (0..text.len())
@@ -189,6 +192,23 @@ fn transform_rejects_layout() {
     assert!(unseal(Cipher::Aes128Gcm, &key, &packet[..40]).is_err());
 }
 
+// A changed transform Reserved field is refused: the tag covers the header as received.
+#[test]
+fn reserved_bytes_authenticated() {
+    let key = Zeroizing::new(vec![3u8; 16]);
+    let mut sealer = Sealer::new(Cipher::Aes128Gcm, key.clone());
+    let mut packet = sealer.seal(5, &sample_message(0, 8)).expect("seal");
+    assert_eq!(
+        unseal(Cipher::Aes128Gcm, &key, &packet),
+        Ok(sample_message(0, 8))
+    );
+    packet[40] ^= 0x01;
+    assert_eq!(
+        unseal(Cipher::Aes128Gcm, &key, &packet),
+        Err(CryptoError::Open)
+    );
+}
+
 #[test]
 fn nonce_counter_stops() {
     let key = Zeroizing::new(vec![2u8; 16]);
@@ -209,4 +229,47 @@ fn ccm_is_refused() {
         Some(Cipher::Aes128Gcm)
     );
     assert_eq!(Signing::from_code(SIGNING_HMAC), None);
+}
+
+proptest! {
+    #![proptest_config(seeded(128))]
+
+    // Arbitrary packets, with or without the transform identifier, are refused.
+    #[test]
+    fn unseal_refuses_garbage(mut packet in vec(any::<u8>(), 0..160), framed in any::<bool>()) {
+        if framed && packet.len() >= 4 {
+            packet[..4].copy_from_slice(&TRANSFORM_ID);
+        }
+        prop_assert!(unseal(Cipher::Aes128Gcm, &[9u8; 16], &packet).is_err());
+    }
+
+    // Any change to a sealed message, its transform header included, is refused.
+    #[test]
+    fn tampered_transform_refused(change in mutation(), wide in any::<bool>()) {
+        let (cipher, size) = if wide {
+            (Cipher::Aes256Gcm, 32)
+        } else {
+            (Cipher::Aes128Gcm, 16)
+        };
+        let key = Zeroizing::new(vec![0x5cu8; size]);
+        let mut sealer = Sealer::new(cipher, key.clone());
+        let packet = sealer.seal(7, &sample_message(0, 8)).expect("seal");
+        let changed = change.apply(&packet, &[(36, 4), (42, 2)]);
+        if changed != packet {
+            prop_assert!(unseal(cipher, &key, &changed).is_err(), "{:?} accepted", change);
+        }
+    }
+
+    // Any change to a signed message, its signature included, fails verification.
+    #[test]
+    fn tampered_signature_refused(change in mutation(), gmac in any::<bool>()) {
+        let algorithm = if gmac { Signing::AesGmac } else { Signing::AesCmac };
+        let key = [0x66u8; 16];
+        let mut message = sample_message(FLAG_RESPONSE, 1);
+        sign(algorithm, &key, &mut message).expect("sign");
+        let changed = change.apply(&message, &[(20, 4)]);
+        if changed != message {
+            prop_assert_eq!(verify(algorithm, &key, &changed), Ok(false));
+        }
+    }
 }

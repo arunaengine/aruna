@@ -432,6 +432,13 @@ fn decode_digest(algorithm: ChecksumAlgorithm, value: &str) -> S3Result<Vec<u8>>
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> S3Result<Option<&'a str>> {
+    // `get` reads only the first value, so a repeated header would leave the others unchecked.
+    if headers.get_all(name).iter().nth(1).is_some() {
+        return Err(s3_error!(
+            InvalidRequest,
+            "Repeated checksum header: {name}"
+        ));
+    }
     headers
         .get(name)
         .map(|value| {
@@ -474,10 +481,12 @@ pub fn checksum_mismatch_error() -> S3Error {
 #[cfg(test)]
 mod tests {
     use super::{
-        ApplyChecksums, CHECKSUM_CRC32, CHECKSUM_MODE, CHECKSUM_TYPE, CONTENT_MD5,
-        ChecksumSelection, SDK_CHECKSUM_ALGORITHM, checksum_mode_enabled, encode_checksums,
-        parse_completion_checksum, parse_upload_checksum, validate_delete_checksum,
-        validate_part_count, validate_trailer_headers, verify_trailer_stream,
+        ApplyChecksums, CHECKSUM_ALGORITHM, CHECKSUM_CRC32, CHECKSUM_CRC32C, CHECKSUM_CRC64NVME,
+        CHECKSUM_MODE, CHECKSUM_SHA1, CHECKSUM_SHA256, CHECKSUM_TYPE, CONTENT_MD5,
+        ChecksumSelection, SDK_CHECKSUM_ALGORITHM, checksum_mode_enabled, decode_digest,
+        encode_checksums, parse_completion_checksum, parse_declared_algorithm,
+        parse_upload_checksum, split_part_count, validate_delete_checksum, validate_part_count,
+        validate_trailer_headers, verify_trailer_stream,
     };
     use aruna_core::structs::checksum::Hasher;
     use aruna_core::structs::checksum::{ChecksumAlgorithm, HASH_CRC32};
@@ -741,5 +750,242 @@ mod tests {
         let err = parse_upload_checksum(&headers, None).unwrap_err();
 
         assert_eq!(err.code().as_str(), "InvalidRequest");
+    }
+
+    /// The headers a body digest can travel in, with their algorithms.
+    const CHECKSUM_HEADERS: [(&str, ChecksumAlgorithm); 6] = [
+        (CONTENT_MD5, ChecksumAlgorithm::Md5),
+        (CHECKSUM_CRC32, ChecksumAlgorithm::Crc32),
+        (CHECKSUM_CRC32C, ChecksumAlgorithm::Crc32c),
+        (CHECKSUM_CRC64NVME, ChecksumAlgorithm::Crc64Nvme),
+        (CHECKSUM_SHA1, ChecksumAlgorithm::Sha1),
+        (CHECKSUM_SHA256, ChecksumAlgorithm::Sha256),
+    ];
+
+    fn digest_of(body: &[u8], algorithm: ChecksumAlgorithm) -> Vec<u8> {
+        Hasher::new_with_bytes(body).to_map()[algorithm.hash_key()].clone()
+    }
+
+    // A repeated checksum header is refused even when its first value is the right digest.
+    #[test]
+    fn repeated_header_refused() {
+        let body = b"delete these objects";
+        let mut headers = HeaderMap::new();
+        let right = STANDARD.encode(digest_of(body, ChecksumAlgorithm::Crc32));
+        headers.append(CHECKSUM_CRC32, right.parse().unwrap());
+        headers.append(CHECKSUM_CRC32, "AAAAAA==".parse().unwrap());
+        let error = validate_delete_checksum(&headers, body).unwrap_err();
+        assert_eq!(error.code().as_str(), "InvalidRequest");
+    }
+
+    proptest::proptest! {
+        #![proptest_config(crate::tests::seeded(256))]
+
+        // A right digest of the body passes and any other digest of the right length is
+        // BadDigest, for every algorithm, Content-MD5 included.
+        #[test]
+        fn delete_checksum_exact(
+            body in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..256),
+            choice in 0usize..6,
+            at in proptest::prelude::any::<proptest::sample::Index>(),
+            mask in 1u8..=u8::MAX,
+            wrong in proptest::prelude::any::<bool>(),
+        ) {
+            let (name, algorithm) = CHECKSUM_HEADERS[choice];
+            let mut digest = digest_of(&body, algorithm);
+            if wrong {
+                let index = at.index(digest.len());
+                digest[index] ^= mask;
+            }
+            let mut headers = HeaderMap::new();
+            headers.insert(name, STANDARD.encode(&digest).parse().unwrap());
+            let result = validate_delete_checksum(&headers, &body);
+            if wrong {
+                let error = result.unwrap_err();
+                proptest::prop_assert_eq!(error.code().as_str(), "BadDigest");
+            } else {
+                proptest::prop_assert!(result.is_ok());
+            }
+        }
+
+        // A repeated checksum header is InvalidRequest, whichever of its two values is right.
+        #[test]
+        fn repeated_checksum_refused(
+            body in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..64),
+            choice in 0usize..6,
+            right_first in proptest::prelude::any::<bool>(),
+        ) {
+            let (name, algorithm) = CHECKSUM_HEADERS[choice];
+            let right = digest_of(&body, algorithm);
+            let mut other = right.clone();
+            other[0] ^= 0x01;
+            let (first, second) = if right_first { (right, other) } else { (other, right) };
+            let mut headers = HeaderMap::new();
+            headers.append(name, STANDARD.encode(first).parse().unwrap());
+            headers.append(name, STANDARD.encode(second).parse().unwrap());
+            let error = validate_delete_checksum(&headers, &body).unwrap_err();
+            proptest::prop_assert_eq!(error.code().as_str(), "InvalidRequest");
+        }
+
+        // A digest decodes only from the canonical base64 of the algorithm's length: an edited
+        // value decodes back to that canonical form or is InvalidRequest or InvalidDigest.
+        #[test]
+        fn digests_canonical(
+            choice in 0usize..6,
+            raw in proptest::collection::vec(proptest::prelude::any::<u8>(), 40),
+            exact in proptest::prelude::any::<bool>(),
+            other in 0usize..40,
+            kind in 0u8..5,
+            at in proptest::prelude::any::<proptest::sample::Index>(),
+            fill in proptest::sample::select(vec!['=', 'A', '/', '+', '-', '_', ' ']),
+        ) {
+            let algorithm = CHECKSUM_HEADERS[choice].1;
+            let length = if exact { algorithm.digest_len() } else { other };
+            let digest = raw[..length].to_vec();
+            let encoded = STANDARD.encode(&digest);
+            match decode_digest(algorithm, &encoded) {
+                Ok(decoded) => proptest::prop_assert_eq!(&decoded, &digest),
+                Err(error) => {
+                    proptest::prop_assert_ne!(length, algorithm.digest_len());
+                    proptest::prop_assert_eq!(error.code().as_str(), "InvalidDigest");
+                }
+            }
+            let mut chars: Vec<char> = encoded.chars().collect();
+            match kind {
+                0 if !chars.is_empty() => {
+                    let index = at.index(chars.len());
+                    chars[index] = fill;
+                }
+                1 if !chars.is_empty() => chars.truncate(at.index(chars.len())),
+                2 => chars.push(fill),
+                3 => chars.retain(|character| *character != '='),
+                _ => chars.insert(at.index(chars.len() + 1), fill),
+            }
+            let edited: String = chars.into_iter().collect();
+            match decode_digest(algorithm, &edited) {
+                Ok(decoded) => {
+                    proptest::prop_assert_eq!(decoded.len(), algorithm.digest_len());
+                    proptest::prop_assert_eq!(STANDARD.encode(&decoded), edited);
+                }
+                Err(error) => {
+                    let code = error.code().as_str();
+                    proptest::prop_assert!(code == "InvalidRequest" || code == "InvalidDigest");
+                }
+            }
+        }
+
+        // Only the exact upper-case algorithm names are declared; another case or any other
+        // name is InvalidRequest, in either algorithm header.
+        #[test]
+        fn algorithm_names_exact(
+            choice in 0usize..5,
+            lower in proptest::prelude::any::<u16>(),
+            unknown in "[A-Za-z0-9]{0,10}",
+            sdk in proptest::prelude::any::<bool>(),
+        ) {
+            let algorithms = [
+                ChecksumAlgorithm::Crc32,
+                ChecksumAlgorithm::Crc32c,
+                ChecksumAlgorithm::Crc64Nvme,
+                ChecksumAlgorithm::Sha1,
+                ChecksumAlgorithm::Sha256,
+            ];
+            let algorithm = algorithms[choice];
+            let exact = algorithm.s3_name();
+            let name: String = exact
+                .chars()
+                .enumerate()
+                .map(|(index, character)| {
+                    if lower & (1 << (index % 16)) != 0 {
+                        character.to_ascii_lowercase()
+                    } else {
+                        character
+                    }
+                })
+                .collect();
+            let header = if sdk { SDK_CHECKSUM_ALGORITHM } else { CHECKSUM_ALGORITHM };
+            let listed = algorithms.into_iter().find(|candidate| candidate.s3_name() == unknown);
+            let cases = [
+                (name.as_str(), (name == exact).then_some(algorithm)),
+                (unknown.as_str(), listed),
+            ];
+            for (value, expected) in cases {
+                let mut headers = HeaderMap::new();
+                headers.insert(header, value.parse().unwrap());
+                let result = parse_declared_algorithm(&headers);
+                match expected {
+                    Some(algorithm) => {
+                        proptest::prop_assert_eq!(result.ok(), Some(Some(algorithm)));
+                    }
+                    None => {
+                        let code = result.err().map(|error| error.code().as_str().to_string());
+                        proptest::prop_assert_eq!(code.as_deref(), Some("InvalidRequest"));
+                    }
+                }
+            }
+        }
+
+        // A trailer carrying only another algorithm than the declared one is refused, and the
+        // declared trailer passes only with the right digest.
+        #[test]
+        fn trailer_algorithm_bound(
+            body in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..128),
+            declared in 1usize..6,
+            other in 1usize..6,
+            wrong in proptest::prelude::any::<bool>(),
+        ) {
+            let mut hasher = Hasher::new();
+            hasher.update(&body);
+            let hashes = hasher.to_map();
+            let (declared_name, declared_algorithm) = CHECKSUM_HEADERS[declared];
+            let (other_name, other_algorithm) = CHECKSUM_HEADERS[other];
+            let mut trailers = HeaderMap::new();
+            let other_digest = STANDARD.encode(digest_of(&body, other_algorithm));
+            trailers.insert(other_name, other_digest.parse().unwrap());
+            let alone = validate_trailer_headers(declared_algorithm, false, &trailers, &hashes);
+            if declared == other {
+                proptest::prop_assert!(alone.is_ok());
+            } else {
+                let error = alone.unwrap_err();
+                proptest::prop_assert_eq!(error.code().as_str(), "InvalidRequest");
+                let mut digest = digest_of(&body, declared_algorithm);
+                if wrong {
+                    digest[0] ^= 0x01;
+                }
+                trailers.insert(declared_name, STANDARD.encode(&digest).parse().unwrap());
+                let result =
+                    validate_trailer_headers(declared_algorithm, false, &trailers, &hashes);
+                if wrong {
+                    let error = result.unwrap_err();
+                    proptest::prop_assert_eq!(error.code().as_str(), "BadDigest");
+                } else {
+                    proptest::prop_assert!(result.is_ok());
+                }
+            }
+        }
+
+        // A composite part count is the digits after the last '-': it parses to its value, and
+        // an empty or overflowing count is InvalidDigest.
+        #[test]
+        fn part_counts_bounded(
+            digest in "[A-Za-z0-9+/=-]{0,12}",
+            count in "[0-9]{0,24}",
+            raw in ".{0,24}",
+        ) {
+            let _ = split_part_count(ChecksumAlgorithm::Crc32, &raw);
+            let value = format!("{digest}-{count}");
+            let split = split_part_count(ChecksumAlgorithm::Crc32, &value);
+            match count.parse::<usize>() {
+                Ok(expected) => {
+                    let (rest, parsed) = split.unwrap();
+                    proptest::prop_assert_eq!(rest, digest.as_str());
+                    proptest::prop_assert_eq!(parsed, Some(expected));
+                }
+                Err(_) => {
+                    let error = split.unwrap_err();
+                    proptest::prop_assert_eq!(error.code().as_str(), "InvalidDigest");
+                }
+            }
+        }
     }
 }
