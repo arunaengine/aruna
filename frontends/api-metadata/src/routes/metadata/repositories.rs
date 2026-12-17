@@ -29,7 +29,7 @@ use utoipa::ToSchema;
 
 use crate::auth::RealmAuth;
 use crate::auth::parse_group_id;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::metadata::ensure_metadata_scope;
 use crate::server::state::ServerState;
 
@@ -139,7 +139,7 @@ pub struct RepositoryList {
             "community": "aruna", "has_secret_config": true,
             "created_at": "2026-09-23T10:00:00+00:00", "updated_at": "2026-09-23T10:00:00+00:00"
         })),
-        (status = 400, description = "Invalid group id, name, endpoint or configuration", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or an invalid group id, name, endpoint or configuration", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's metadata path", body = ErrorResponse),
         (status = 409, description = "The group is being deleted", body = ErrorResponse)
     ),
@@ -149,7 +149,7 @@ pub async fn create_repository(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(group_id): Path<String>,
-    Json(request): Json<RepositoryRequest>,
+    JsonBody(request): JsonBody<RepositoryRequest>,
 ) -> ServerResult<(StatusCode, Json<RepositoryResponse>)> {
     let group_id = parse_group_id(&group_id)?;
     ensure_metadata_scope(&state, &auth, group_id, Permission::WRITE).await?;
@@ -293,7 +293,7 @@ pub async fn get_repository(
             "community": "aruna", "has_secret_config": true,
             "created_at": "2026-09-23T10:00:00+00:00", "updated_at": "2026-09-23T11:00:00+00:00"
         })),
-        (status = 400, description = "Invalid id or configuration, or an endpoint change that keeps the token", body = ErrorResponse),
+        (status = 400, description = "Malformed body, an invalid id or configuration, or an endpoint change that keeps the token", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's metadata path", body = ErrorResponse),
         (status = 404, description = "No such connector in this group", body = ErrorResponse),
         (status = 409, description = "The group is being deleted", body = ErrorResponse)
@@ -304,7 +304,7 @@ pub async fn replace_repository(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path((group_id, connector_id)): Path<(String, String)>,
-    Json(request): Json<RepositoryRequest>,
+    JsonBody(request): JsonBody<RepositoryRequest>,
 ) -> ServerResult<Json<RepositoryResponse>> {
     let group_id = parse_group_id(&group_id)?;
     let connector_id = parse_connector(&connector_id)?;

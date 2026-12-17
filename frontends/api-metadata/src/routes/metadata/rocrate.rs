@@ -585,7 +585,7 @@ as none."#,
                 )
             )
         ),
-        (status = 400, description = "Malformed body, a document id that is not a structured metadata id, a message over 4096 bytes or with control characters other than line breaks and tabs, a non-object RO-Crate, a Profile root (prof:Profile) for a document outside profiles/, or RO-Crate validation violations, which are listed in the error body", body = ErrorResponse),
+        (status = 400, description = "Malformed body, a missing `rocrate` field, a document id that is not a structured metadata id, a message over 4096 bytes or with control characters other than line breaks and tabs, a non-object RO-Crate, a Profile root (prof:Profile) for a document outside profiles/, or RO-Crate validation violations, which are listed in the error body", body = ErrorResponse),
         (status = 401, description = "Missing or invalid bearer token, or a holder rejected the forwarded credential", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document", body = ErrorResponse),
         (status = 404, description = "No holder knows this document", body = ErrorResponse),
@@ -599,7 +599,7 @@ pub async fn replace_metadata_rocrate(
     RealmAuth(auth): RealmAuth,
     Extension(bearer_token): Extension<Option<ValidatedBearer>>,
     Path(document_id): Path<String>,
-    Json(request): Json<ReplaceRoCrateRequest>,
+    JsonBody(request): JsonBody<ReplaceRoCrateRequest>,
 ) -> ServerResult<(StatusCode, Json<MetadataDocumentSummary>)> {
     let document_id = parse_document_id(&document_id)?;
     let message = commit_message(request.message)?;
@@ -719,7 +719,7 @@ pub async fn add_data_entity(
     RealmAuth(auth): RealmAuth,
     Extension(bearer_token): Extension<Option<ValidatedBearer>>,
     Path(document_id): Path<String>,
-    Json(entity): Json<Value>,
+    JsonBody(entity): JsonBody<Value>,
 ) -> ServerResult<(StatusCode, Json<MetadataDocumentSummary>)> {
     let document_id = parse_document_id(&document_id)?;
     ensure_readable_files(&state, &auth, &crate_entities(&entity)).await?;
@@ -931,7 +931,7 @@ pub async fn add_contextual_entity(
     RealmAuth(auth): RealmAuth,
     Extension(bearer_token): Extension<Option<ValidatedBearer>>,
     Path(document_id): Path<String>,
-    Json(entity): Json<Value>,
+    JsonBody(entity): JsonBody<Value>,
 ) -> ServerResult<(StatusCode, Json<MetadataDocumentSummary>)> {
     let document_id = parse_document_id(&document_id)?;
     ensure_readable_files(&state, &auth, &crate_entities(&entity)).await?;

@@ -229,7 +229,7 @@ async fn public_routes_work() {
         RealmAuth(test.auth.clone()),
         Extension(None),
         Path(document_id.clone()),
-        Json(ReplaceRoCrateRequest {
+        JsonBody(ReplaceRoCrateRequest {
             rocrate: serde_json::from_str(&paged_jsonld).unwrap(),
             public: Some(true),
             expected_revision: None,
@@ -413,7 +413,7 @@ async fn public_routes_work() {
         Extension(None),
         Extension(None),
         Path(document_id.clone()),
-        Json(SparqlQueryRequest {
+        JsonBody(SparqlQueryRequest {
             query: "ASK WHERE { ?s <http://schema.org/name> \"Public Dataset\" }".to_string(),
             mode: None,
             allow_partial: true,
@@ -695,7 +695,7 @@ async fn rocrate_routes_work() {
         RealmAuth(test.auth.clone()),
         Extension(None),
         Path(document_id.clone()),
-        Json(json!({
+        JsonBody(json!({
             "@id": "#person-ada",
             "@type": "Person",
             "name": "Ada Lovelace"
@@ -709,7 +709,7 @@ async fn rocrate_routes_work() {
         RealmAuth(test.auth.clone()),
         Extension(None),
         Path(document_id.clone()),
-        Json(json!({
+        JsonBody(json!({
             "@id": "./data/run-42.raw",
             "@type": "File",
             "name": "run-42.raw",
@@ -752,7 +752,7 @@ async fn data_entity_removal() {
         RealmAuth(test.auth.clone()),
         Extension(None),
         Path(document_id.clone()),
-        Json(json!({"@id": "./data/run-42.raw", "@type": "File", "name": "run-42.raw"})),
+        JsonBody(json!({"@id": "./data/run-42.raw", "@type": "File", "name": "run-42.raw"})),
     )
     .await
     .unwrap();
@@ -818,7 +818,7 @@ async fn stale_removal_conflicts() {
         RealmAuth(test.auth.clone()),
         Extension(None),
         Path(document_id.clone()),
-        Json(json!({"@id": "./data/gone.raw", "@type": "File", "name": "gone.raw"})),
+        JsonBody(json!({"@id": "./data/gone.raw", "@type": "File", "name": "gone.raw"})),
     )
     .await
     .unwrap();
@@ -1199,7 +1199,7 @@ async fn missing_query_notfound() {
         Extension(None),
         Extension(None),
         Path(Ulid::generate().to_string()),
-        Json(SparqlQueryRequest {
+        JsonBody(SparqlQueryRequest {
             query: "ASK WHERE { ?s ?p ?o }".to_string(),
             mode: None,
             allow_partial: true,
@@ -1256,7 +1256,7 @@ async fn preview_refuses_stranger() {
     let result = preview_profile_validation(
         State(test.state.clone()),
         RealmAuth(stranger),
-        Json(ProfilePreviewRequest {
+        JsonBody(ProfilePreviewRequest {
             rocrate: draft_crate(),
             group_id: Some(test.group_id.to_string()),
             public: false,
@@ -1274,7 +1274,7 @@ async fn preview_admits_member() {
     let (status, Json(preview)) = preview_profile_validation(
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
-        Json(ProfilePreviewRequest {
+        JsonBody(ProfilePreviewRequest {
             rocrate: draft_crate(),
             group_id: Some(test.group_id.to_string()),
             public: false,
@@ -1385,7 +1385,7 @@ async fn preview_lists_restricted() {
     let (_, Json(preview)) = preview_profile_validation(
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
-        Json(ProfilePreviewRequest {
+        JsonBody(ProfilePreviewRequest {
             rocrate,
             group_id: Some(test.group_id.to_string()),
             public: true,
@@ -1424,7 +1424,7 @@ async fn preview_skips_readable() {
     let (_, Json(preview)) = preview_profile_validation(
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
-        Json(ProfilePreviewRequest {
+        JsonBody(ProfilePreviewRequest {
             rocrate,
             group_id: Some(test.group_id.to_string()),
             public: true,
@@ -1445,7 +1445,7 @@ async fn preview_skips_private() {
     let (_, Json(preview)) = preview_profile_validation(
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
-        Json(ProfilePreviewRequest {
+        JsonBody(ProfilePreviewRequest {
             rocrate,
             group_id: Some(test.group_id.to_string()),
             public: false,
@@ -1621,7 +1621,7 @@ async fn replacement_summary_withheld() {
         RealmAuth(test.auth.clone()),
         Extension(None),
         Path(document_id),
-        Json(ReplaceRoCrateRequest {
+        JsonBody(ReplaceRoCrateRequest {
             rocrate: serde_json::from_str(&rocrate).unwrap(),
             public: Some(true),
             expected_revision: None,
@@ -1821,7 +1821,7 @@ async fn local_partition_executes() {
         State(test.state.clone()),
         Extension(None),
         Extension(None),
-        Json(SparqlQueryRequest {
+        JsonBody(SparqlQueryRequest {
             query: "SELECT DISTINCT ?name WHERE { ?s <http://schema.org/name> ?name } LIMIT 10"
                 .to_string(),
             mode: Some(MetadataQueryMode::Distributed),
@@ -1876,7 +1876,7 @@ async fn query_applies_visibility() {
             State(test.state.clone()),
             Extension(auth),
             Extension(None),
-            Json(SparqlQueryRequest {
+            JsonBody(SparqlQueryRequest {
                 query: "SELECT ?name WHERE { ?s <http://schema.org/name> ?name }".to_string(),
                 mode: Some(MetadataQueryMode::Local),
                 allow_partial: true,
@@ -2231,7 +2231,7 @@ async fn page_size_clamped() {
         RealmAuth(test.auth.clone()),
         Extension(None),
         Path(document_id.clone()),
-        Json(ReplaceRoCrateRequest {
+        JsonBody(ReplaceRoCrateRequest {
             rocrate: serde_json::from_str(&rocrate).unwrap(),
             public: Some(true),
             expected_revision: None,
@@ -2509,7 +2509,7 @@ async fn preflight_route(
         State(test.state.clone()),
         RealmAuth(crate::auth::require_realm_auth(&test.state, auth)?),
         Extension(None),
-        Json(PreflightBody {
+        JsonBody(PreflightBody {
             target,
             mode: Some(mode),
             allow_partial,
@@ -3768,4 +3768,44 @@ async fn body_errors_documented() {
 
     let response = send("/metadata", "text/plain", scaffold).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
+#[tokio::test]
+async fn missing_field_rejected() {
+    // A body without a required field answers 400 with an ErrorResponse that names the field.
+    use crate::auth::ValidatedBearer;
+    use crate::error::ErrorResponse;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+
+    let test = setup_state().await;
+    let (router, _) = super::router().split_for_parts();
+    let router = router
+        .layer(Extension(Some(test.auth.clone())))
+        .layer(Extension(Option::<ValidatedBearer>::None))
+        .with_state(test.state.clone());
+    let document = format!("/metadata/{}", Ulid::generate());
+    let bodies = [
+        ("PUT", format!("{document}/rocrate"), json!({ "public": true }), "rocrate"),
+        ("POST", format!("{document}/sparql/query"), json!({ "mode": "local" }), "query"),
+        ("POST", "/metadata/sparql/query".to_string(), json!({}), "query"),
+    ];
+    for (method, uri, body, field) in bodies {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let error: ErrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            error.error.contains(&format!("missing field `{field}`")),
+            "{uri}: {}",
+            error.error
+        );
+    }
 }

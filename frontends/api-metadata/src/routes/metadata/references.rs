@@ -5,7 +5,7 @@
 use crate::auth::RealmAuth;
 use crate::auth::ValidatedBearer;
 use crate::error::ServerError;
-use crate::error::{ErrorResponse, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerResult};
 use crate::metadata::model::{
     ExcludedFormResponse, MetadataReferencesParams, MetadataReferencesResponse, PreflightBody,
     PreflightCoverageResponse, PreflightFreshnessResponse, PreflightLocationResponse,
@@ -234,7 +234,7 @@ pub async fn metadata_reference_preflight(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Extension(bearer_token): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<PreflightBody>,
+    JsonBody(request): JsonBody<PreflightBody>,
 ) -> ServerResult<(StatusCode, Json<PreflightResponse>)> {
     let target = match request.target {
         PreflightTargetBody::ContentW3ids {
