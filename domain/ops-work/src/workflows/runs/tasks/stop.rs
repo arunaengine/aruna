@@ -71,6 +71,10 @@ impl StopTasksOperation {
                     "the child task could not be cancelled",
                 )),
                 Some(name) => HostRpcResult::TaskCancelled { name },
+                // The coordinator then keeps the run cancelling until a repeat stops them all.
+                None if self.failed => HostRpcResult::Failed(ContractError::internal(
+                    "a child task could not be stopped",
+                )),
                 None => HostRpcResult::StopOrphans { stopped },
             };
             if calls.is_empty() {

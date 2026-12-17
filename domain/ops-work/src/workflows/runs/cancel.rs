@@ -58,6 +58,10 @@ pub struct CancelRunOperation {
     serving: (NodeId, RealmId),
     now_ms: u64,
     running: Vec<JobId>,
+    /// The run's job ended, so the run ends cancelled once every child was stopped.
+    ended: bool,
+    /// A child job that was not stopped; the cancel then answers unavailable.
+    failed: bool,
     step: CancelStep,
 }
 
@@ -71,6 +75,8 @@ impl CancelRunOperation {
             serving,
             now_ms: 0,
             running: Vec::new(),
+            ended: false,
+            failed: false,
             step: CancelStep::Access,
         }
     }
@@ -94,6 +100,20 @@ impl CancelRunOperation {
 
     fn next_child(&mut self, record: Box<WorkflowRunRecord>, mut jobs: Vec<JobId>) -> CancelNext {
         let Some(job_id) = jobs.pop() else {
+            // The run stays cancelling, so a repeated cancel only stops the children again.
+            if self.failed {
+                return Err(CatalogError::Unavailable(
+                    "a child job was not stopped; repeat the cancel".into(),
+                ));
+            }
+            if std::mem::take(&mut self.ended) {
+                let change = RunChange::State {
+                    state: RunState::Cancelled,
+                    error: Some("cancelled before it started".into()),
+                };
+                self.step = CancelStep::Stopped(record);
+                return Ok(Next::Call(change_call(self.run_id, vec![change])));
+            }
             let mut calls: Vec<IoCall> = self.running.drain(..).map(cancel_job_call).collect();
             calls.push(wake_call(self.run_id));
             return Ok(Next::Then {
@@ -190,19 +210,12 @@ impl Operation for CancelRunOperation {
                     }
                     CancelJobOutcome::NotFound => true,
                 };
-                if !ended || !self.running.is_empty() {
-                    return self.children(record);
-                }
-                let change = RunChange::State {
-                    state: RunState::Cancelled,
-                    error: Some("cancelled before it started".into()),
-                };
-                self.step = CancelStep::Stopped(record);
-                Ok(Next::Call(change_call(self.run_id, vec![change])))
+                self.ended = ended && self.running.is_empty();
+                self.children(record)
             }
             CancelStep::Stopped(_) => {
                 let record = Box::new(changed(result)?);
-                self.children(record)
+                self.next_child(record, Vec::new())
             }
             CancelStep::Tasks(record) => {
                 let jobs = (tasks_answer(result)?.into_iter())
@@ -215,6 +228,7 @@ impl Operation for CancelRunOperation {
                 match result.child::<Option<()>, JobRouteError>()? {
                     Ok(_) => {}
                     Err(error) => {
+                        self.failed = true;
                         warn!(%error, run = %self.run_id, "a child job was not cancelled")
                     }
                 }
@@ -224,6 +238,7 @@ impl Operation for CancelRunOperation {
                 match result.child::<CancelReport<CancelJobOutcome>, JobReadError>()? {
                     Ok(report) => self.running.extend(report.running),
                     Err(error) => {
+                        self.failed = true;
                         warn!(%error, run = %self.run_id, "a local child job was not cancelled")
                     }
                 }
