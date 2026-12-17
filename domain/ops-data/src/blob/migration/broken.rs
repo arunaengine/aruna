@@ -5,12 +5,13 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::{
     BLOB_HEAD_KEYSPACE, BROKEN_VERSION_KEYSPACE, CHECK_QUEUE_KEYSPACE, STORAGE_CHECK_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::read_row;
+use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BlobHeadKey, CurrentVersionPointer, VersionKey};
 use aruna_core::structs::storage::broken::{BrokenVersion, StorageCheck};
 use aruna_core::types::{Key, Value};
@@ -18,6 +19,7 @@ use aruna_core::types::{Key, Value};
 use super::check::{CheckOutcome, CheckVersionError, CheckVersionOperation};
 use super::drain::{BUCKET_PAGE, MIGRATION_CONTINUE, MIGRATION_PAGE};
 use super::shared::MigrationError;
+use crate::replication::managed_read::LocalUserOperation;
 
 type Turn<T> = Result<Next<T>, MigrationError>;
 
@@ -31,12 +33,16 @@ pub struct ProcessChecksOperation {
     step: ChecksStep,
     buckets: VecDeque<Key>,
     next: Option<Duration>,
+    /// The realm this node serves, whose config tells whether it is a User node.
+    realm: Option<RealmId>,
+    device: Option<bool>,
 }
 
 #[derive(Debug, PartialEq)]
 enum ChecksStep {
     Queue,
     Record(String),
+    Role(String, StorageCheck),
     Page,
 }
 
@@ -62,12 +68,14 @@ impl Operation for ProcessChecksOperation {
                 self.next_bucket()
             }
             ChecksStep::Record(bucket) => match decode_check(result.value()?)? {
-                Some(record) if record.finished_at_ms.is_none() => {
-                    let page = CheckPageOperation::new(bucket, record);
-                    Ok(Next::Call(IoCall::child(page)))
-                }
+                Some(record) if record.finished_at_ms.is_none() => self.check_page(bucket, record),
                 _ => self.next_bucket(),
             },
+            ChecksStep::Role(bucket, record) => {
+                // A role that cannot be read counts as a server's, as for a routed read.
+                self.device = Some(result.child::<bool, IoError>()?.unwrap_or(false));
+                self.check_page(bucket, record)
+            }
             ChecksStep::Page => {
                 if result.child::<bool, MigrationError>()?? {
                     self.next = Some(MIGRATION_CONTINUE);
@@ -79,11 +87,13 @@ impl Operation for ProcessChecksOperation {
 }
 
 impl ProcessChecksOperation {
-    pub fn new() -> Self {
+    pub fn new(realm: Option<RealmId>) -> Self {
         Self {
             step: ChecksStep::Queue,
             buckets: VecDeque::new(),
             next: None,
+            realm,
+            device: None,
         }
     }
 
@@ -96,11 +106,26 @@ impl ProcessChecksOperation {
         self.step = ChecksStep::Record(bucket);
         Ok(Next::Call(read))
     }
+
+    /// Checks one page of `bucket` once this node's role is known.
+    fn check_page(&mut self, bucket: String, record: StorageCheck) -> Turn<Option<Duration>> {
+        let device = match (self.device, self.realm) {
+            (Some(device), _) => device,
+            (None, None) => false,
+            (None, Some(realm)) => {
+                self.step = ChecksStep::Role(bucket, record);
+                let role = LocalUserOperation::new(realm);
+                return Ok(Next::Call(IoCall::child(role)));
+            }
+        };
+        let page = CheckPageOperation::new(bucket, record, device);
+        Ok(Next::Call(IoCall::child(page)))
+    }
 }
 
 impl Default for ProcessChecksOperation {
     fn default() -> Self {
-        Self::new()
+        Self::new(None)
     }
 }
 
@@ -206,6 +231,7 @@ struct CheckPageOperation {
     step: PageStep,
     heads: VecDeque<(Key, Value)>,
     more: bool,
+    device: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -262,7 +288,7 @@ impl Operation for CheckPageOperation {
 }
 
 impl CheckPageOperation {
-    fn new(bucket: String, record: StorageCheck) -> Self {
+    fn new(bucket: String, record: StorageCheck, device: bool) -> Self {
         Self {
             bucket,
             record,
@@ -270,6 +296,7 @@ impl CheckPageOperation {
             step: PageStep::Heads,
             heads: VecDeque::new(),
             more: false,
+            device,
         }
     }
 
@@ -288,6 +315,10 @@ impl CheckPageOperation {
         let version = VersionKey::new(head.bucket, head.key, pointer.version_id);
         self.step = PageStep::Version;
         let check = CheckVersionOperation::new(version, self.now_ms);
+        let check = match self.device {
+            true => check.for_device(),
+            false => check,
+        };
         Ok(Next::Call(IoCall::child(check)))
     }
 }
@@ -413,7 +444,7 @@ mod tests {
 
     #[test]
     fn empty_queue_ends() {
-        let mut checks = ProcessChecksOperation::new();
+        let mut checks = ProcessChecksOperation::new(None);
         assert!(matches!(
             checks.first(),
             Ok(Next::Call(IoCall::Page { .. }))
@@ -423,7 +454,7 @@ mod tests {
 
     #[test]
     fn finished_check_skipped() {
-        let mut checks = ProcessChecksOperation::new();
+        let mut checks = ProcessChecksOperation::new(None);
         checks.first().unwrap();
         let row = (Key::from(b"bucket".to_vec()), Value::from(Vec::new()));
         let page = IoResult::Page {
@@ -439,8 +470,30 @@ mod tests {
     }
 
     #[test]
+    fn device_role_asked() {
+        // The role is read before the first page, and the page then checks as a device does.
+        let realm = RealmId::from_bytes([3; 32]);
+        let mut checks = ProcessChecksOperation::new(Some(realm));
+        checks.first().unwrap();
+        let row = (Key::from(b"bucket".to_vec()), Value::from(Vec::new()));
+        let page = IoResult::Page {
+            rows: vec![row],
+            next: None,
+        };
+        assert!(matches!(checks.next(page), Ok(Next::Call(IoCall::Read(_)))));
+        let record = StorageCheck::new(1);
+        let value = Value::from(record.to_bytes().unwrap());
+        let turn = checks.next(IoResult::Values(vec![Some(value)]));
+        let role = LocalUserOperation::new(realm);
+        assert_eq!(turn, Ok(Next::Call(IoCall::child(role))));
+        let device = IoResult::Child(ChildOutcome::new(Ok::<bool, IoError>(true)));
+        let page = CheckPageOperation::new("bucket".to_string(), record, true);
+        assert_eq!(checks.next(device), Ok(Next::Call(IoCall::child(page))));
+    }
+
+    #[test]
     fn last_page_finishes() {
-        let mut page = CheckPageOperation::new("bucket".to_string(), StorageCheck::new(1));
+        let mut page = CheckPageOperation::new("bucket".to_string(), StorageCheck::new(1), false);
         page.stamp(9);
         page.first().unwrap();
         let turn = page.next(empty_page());

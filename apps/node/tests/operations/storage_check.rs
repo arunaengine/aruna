@@ -10,13 +10,16 @@ use crate::blob_node::{
     BUCKET, TestContext, blob_files, put, read, realm_id, run, seed_config, setup_context, version,
     write_value,
 };
+use aruna_core::effects::StorageEffect;
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, GROUP_KEYSPACE,
-    MANAGED_COPY_KEYSPACE,
+    MANAGED_COPY_KEYSPACE, REALM_CONFIG_KEYSPACE,
 };
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
-use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmId};
+use aruna_core::structs::identity::realm::{
+    RealmAuthorizationDocument, RealmConfigDocument, RealmId, RealmNodeKind,
+};
 use aruna_core::structs::storage::blob::{
     BackendLocation, ManagedCopyRecord, ManagedCopyState, VersionKey,
 };
@@ -55,11 +58,7 @@ async fn start_check(context: &TestContext) {
 /// creator's auth.
 async fn seed_owner(context: &TestContext) -> AuthContext {
     let storage = &context.driver.storage_handle;
-    let actor = Actor {
-        node_id: iroh::SecretKey::from_bytes(&[8u8; 32]).public(),
-        user_id: context.user_id,
-        realm_id: realm_id(),
-    };
+    let actor = owner(context);
     seed_config(storage, &actor).await.unwrap();
     let (group_id, realm) = (context.group_id, actor.realm_id);
     let realm_doc = RealmAuthorizationDocument::default_realm_doc(realm);
@@ -87,6 +86,43 @@ async fn seed_owner(context: &TestContext) -> AuthContext {
         path_restrictions: None,
         session: None,
     }
+}
+
+/// The bucket's creator, acting on the fixture's server node.
+fn owner(context: &TestContext) -> Actor {
+    Actor {
+        node_id: iroh::SecretKey::from_bytes(&[8u8; 32]).public(),
+        user_id: context.user_id,
+        realm_id: realm_id(),
+    }
+}
+
+/// Records this node in the realm config as a device of the bucket's creator.
+async fn seed_device(context: &TestContext) {
+    let actor = owner(context);
+    let node = context.driver.net_handle.as_ref().unwrap().node_id();
+    let mut config = RealmConfigDocument::new(actor.realm_id, Vec::new(), 3);
+    config.seed_default_placement();
+    config.ensure_node(actor.node_id, RealmNodeKind::Server);
+    config.ensure_node(node, RealmNodeKind::User { owner: actor.user_id });
+    config.seed_job_control(actor.node_id, 0);
+    let key = actor.realm_id.as_bytes().to_vec();
+    let value = config.to_bytes(&actor).unwrap();
+    let storage = &context.driver.storage_handle;
+    write_value(storage, REALM_CONFIG_KEYSPACE, key, value)
+        .await
+        .unwrap();
+}
+
+/// Drops the location row of a version, as a device holds records without local bytes.
+async fn drop_location(context: &TestContext, key: &str, version_id: Ulid) {
+    let version = version(context, key, version_id).await;
+    let delete = StorageEffect::Delete {
+        key_space: BLOB_LOCATIONS_KEYSPACE,
+        key: version.location_key().unwrap().to_bytes().into(),
+        txn_id: None,
+    };
+    context.driver.storage_handle.send_storage_effect(delete).await;
 }
 
 /// Registers `second-copy` beside the stored file of a version as another local copy of it.
@@ -273,6 +309,46 @@ async fn second_copy_kept() {
     let kept = VersionKey::new(BUCKET, "genes/b.faa.gz", lost);
     let kept = read(&context, BLOB_VERSIONS_KEYSPACE, kept.to_bytes().unwrap()).await;
     assert!(kept.is_some(), "the version stays for its second copy");
+}
+
+#[tokio::test]
+async fn device_keeps_versions() {
+    // A device holds versions a realm holder may serve; its cleanup deletes none of them.
+    let context = setup_context().await;
+    let remote = put(&context, "genes/a.faa.gz", b"held by a holder").await;
+    let lost = put(&context, "genes/b.faa.gz", b"lost local copy").await;
+    drop_location(&context, "genes/a.faa.gz", remote).await;
+    lose_blob(&context, "genes/b.faa.gz", lost).await;
+    // The check ran before this node was recorded as a device, so it found both.
+    start_check(&context).await;
+    assert!(run(&context).await.is_none());
+    let (rows, _) = drive(ListBrokenOperation::new(BUCKET, None, 10), &context.driver)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+
+    let auth = seed_owner(&context).await;
+    seed_device(&context).await;
+    let cleaned = drive(
+        CleanBrokenOperation::new(&template(&context), &auth, None, (10, 100)),
+        &context.driver,
+    )
+    .await
+    .unwrap();
+    let expected = Cleaned {
+        kept: 1,
+        ..Cleaned::default()
+    };
+    assert_eq!(cleaned, expected);
+    for (key, id) in [("genes/a.faa.gz", remote), ("genes/b.faa.gz", lost)] {
+        let row = VersionKey::new(BUCKET, key, id).to_bytes().unwrap();
+        assert!(read(&context, BLOB_VERSIONS_KEYSPACE, row).await.is_some());
+    }
+    // A device's version without local bytes is no finding; the lost local file stays listed.
+    let (rows, _) = drive(ListBrokenOperation::new(BUCKET, None, 10), &context.driver)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
 }
 
 #[tokio::test]

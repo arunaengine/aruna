@@ -38,7 +38,8 @@ enum CheckState {
 pub enum CheckOutcome {
     Healthy,
     Broken(BrokenReason),
-    /// Nothing stored to check: no version, no copy, or an unfinished copy.
+    /// Nothing stored to check: no version, no copy, an unfinished copy, or on a User node no
+    /// local copy.
     Skipped,
 }
 
@@ -75,6 +76,8 @@ pub struct CheckVersionOperation {
     version: Option<BlobVersion>,
     location: Option<BackendLocation>,
     outcome: Option<CheckOutcome>,
+    /// A User node holds version records whose bytes a realm holder may serve.
+    device: bool,
 }
 
 impl CheckVersionOperation {
@@ -86,7 +89,14 @@ impl CheckVersionOperation {
             version: None,
             location: None,
             outcome: None,
+            device: false,
         }
+    }
+
+    /// Checks on a User node, where a version without a local copy is no finding.
+    pub fn for_device(mut self) -> Self {
+        self.device = true;
+        self
     }
 
     /// Writes or clears the broken row, then ends with `outcome`.
@@ -128,7 +138,11 @@ impl CheckVersionOperation {
 
     fn handle_location(&mut self, value: Option<&[u8]>) -> Step {
         let Some(location) = value.map(BackendLocation::from_bytes).transpose()? else {
-            return self.record(CheckOutcome::Broken(BrokenReason::MissingRecord));
+            let outcome = match self.device {
+                true => CheckOutcome::Skipped,
+                false => CheckOutcome::Broken(BrokenReason::MissingRecord),
+            };
+            return self.record(outcome);
         };
         if location.staging || location.partial {
             return self.record(CheckOutcome::Skipped);
@@ -363,6 +377,18 @@ mod tests {
             operation.next(answer),
             Err(CheckVersionError::Blob(_))
         ));
+    }
+
+    #[test]
+    fn device_copy_skipped() {
+        // A device's version without a local location row is no finding; its row is cleared.
+        let key = VersionKey::new("b", "k", Ulid::from_bytes([2; 16]));
+        let mut operation = CheckVersionOperation::new(key, 9).for_device();
+        let _ = operation.first();
+        let stored = version(BackendRef::node_default()).to_bytes().unwrap();
+        let _ = operation.next(read(Some(stored)));
+        let turn = operation.next(read(None));
+        assert_eq!(recorded(operation, turn), (CheckOutcome::Skipped, false));
     }
 
     #[test]

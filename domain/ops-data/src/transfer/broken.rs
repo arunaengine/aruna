@@ -1,12 +1,12 @@
-//! Deletes the broken versions a storage check recorded, each only while its copy is still
-//! broken, no other registered copy may serve it, its record is unchanged and no release pins it.
+//! Deletes the broken versions a storage check recorded while each is still broken, has no other
+//! registered copy, is unchanged and pinned by no release; a User node deletes none.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::VecDeque;
 
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     BLOB_LOCATIONS_KEYSPACE, BROKEN_VERSION_KEYSPACE, MANAGED_COPY_KEYSPACE,
@@ -32,6 +32,7 @@ use crate::blob::import_rows::{ImportRowsError, SecondCopiesOperation, SecondCop
 use crate::blob::migration::broken::{broken_page, broken_rows};
 use crate::blob::migration::check::{CheckOutcome, CheckVersionError, CheckVersionOperation};
 use crate::blob::migration::shared::{MigrationError, routing_call, routing_result};
+use crate::replication::managed_read::LocalUserOperation;
 use crate::s3::object::delete::{
     DeleteObjectError, DeleteObjectInput, DeleteObjectOperation, DeleteObjectResult,
 };
@@ -44,9 +45,9 @@ type Turn<T> = Result<Next<T>, MigrationError>;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Cleaned {
     pub deleted: u64,
-    /// Recorded versions that changed since the check, that another registered copy may serve,
-    /// that a release pins, whose storage could not answer again, or whose delete failed; their
-    /// rows stay.
+    /// Recorded versions that changed since the check, that another registered copy or a realm
+    /// holder may serve, that a release pins, whose storage could not answer again, or whose
+    /// delete failed; their rows stay.
     pub kept: u64,
     /// The kept versions a release pins.
     pub pinned: u64,
@@ -73,6 +74,8 @@ pub struct CleanBrokenOperation {
     now_ms: u64,
     /// The node's routing, which names the import rules whose files may hold another copy.
     routing: NodeRouting,
+    /// Whether this node is a User node, read once before the first check.
+    device: Option<bool>,
     /// The bucket's record, read once before the first release check.
     info: Option<BucketInfo>,
     step: CleanStep,
@@ -88,6 +91,7 @@ pub struct CleanBrokenOperation {
 enum CleanStep {
     Page,
     Authorize(VersionKey, BrokenVersion),
+    Role(VersionKey, BrokenVersion),
     /// Checks the copy again as the storage check does; the check writes or clears its row.
     Recheck(VersionKey, BrokenVersion),
     Copies(VersionKey, BrokenVersion),
@@ -136,6 +140,11 @@ impl Operation for CleanBrokenOperation {
                 }
                 Err(error) => Err(MigrationError::failed(error)),
             },
+            CleanStep::Role(key, row) => {
+                let device = result.child::<bool, IoError>()?;
+                self.device = Some(device.map_err(MigrationError::failed)?);
+                self.recheck(key, row)
+            }
             CleanStep::Recheck(key, row) => self.rechecked(key, row, result.child()?),
             CleanStep::Copies(key, row) => self.copies_checked(key, row, result.child()?),
             CleanStep::Bucket(key, row) => {
@@ -176,6 +185,7 @@ impl CleanBrokenOperation {
             scan,
             now_ms: 0,
             routing: NodeRouting::default(),
+            device: None,
             info: None,
             step: CleanStep::Page,
             rows: VecDeque::new(),
@@ -244,7 +254,16 @@ impl CleanBrokenOperation {
     }
 
     fn recheck(&mut self, key: VersionKey, row: BrokenVersion) -> Turn<Cleaned> {
+        let Some(device) = self.device else {
+            let role = LocalUserOperation::new(self.scope.realm_id);
+            self.step = CleanStep::Role(key, row);
+            return Ok(Next::Call(IoCall::child(role)));
+        };
         let check = CheckVersionOperation::new(key.clone(), self.now_ms);
+        let check = match device {
+            true => check.for_device(),
+            false => check,
+        };
         self.step = CleanStep::Recheck(key, row);
         Ok(Next::Call(IoCall::child(check)))
     }
@@ -257,6 +276,8 @@ impl CleanBrokenOperation {
         checked: Result<CheckOutcome, CheckVersionError>,
     ) -> Turn<Cleaned> {
         match checked {
+            // A realm holder may serve a device's version, and only a routed read could tell.
+            Ok(CheckOutcome::Broken(_)) if self.device == Some(true) => self.cleaned.kept += 1,
             Ok(CheckOutcome::Broken(_)) => return self.other_copies(key, row),
             Ok(CheckOutcome::Healthy) => self.cleaned.healed += 1,
             Ok(CheckOutcome::Skipped) => {}
@@ -556,8 +577,8 @@ mod tests {
         }
     }
 
-    /// A cleaner that read one recorded row, may delete it and now checks its copy again.
-    fn rechecking(reason: BrokenReason) -> (CleanBrokenOperation, VersionKey) {
+    /// A cleaner that read one recorded row, may delete it and now asks for the node's role.
+    fn authorized(reason: BrokenReason) -> (CleanBrokenOperation, VersionKey) {
         let mut clean = cleaner(10, 5);
         let key = VersionKey::new("bucket", "genes/a.faa", Ulid::from_bytes([7; 16]));
         let version = BlobVersion::materialized(
@@ -581,6 +602,14 @@ mod tests {
         let turn = clean.next(IoResult::Page { rows, next: None });
         assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
         let turn = clean.next(answer::<(), AuthorizeError>(Ok(())));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        (clean, key)
+    }
+
+    /// The same cleaner on a server node, now checking the copy again.
+    fn rechecking(reason: BrokenReason) -> (CleanBrokenOperation, VersionKey) {
+        let (mut clean, key) = authorized(reason);
+        let turn = clean.next(answer::<_, IoError>(Ok(false)));
         assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
         (clean, key)
     }
@@ -704,6 +733,22 @@ mod tests {
         };
         let failed = answer::<CheckOutcome, _>(Err(error));
         assert_eq!(clean.next(failed), Ok(Next::Done(expected)));
+    }
+
+    #[test]
+    fn device_broken_kept() {
+        // On a device a realm holder may serve the version, so nothing is deleted.
+        let (mut clean, key) = authorized(BrokenReason::MissingBlob);
+        let turn = clean.next(answer::<_, IoError>(Ok(true)));
+        let check = CheckVersionOperation::new(key, 0).for_device();
+        assert_eq!(turn, Ok(Next::Call(IoCall::child(check))));
+        let broken = Ok(CheckOutcome::Broken(BrokenReason::MissingBlob));
+        let turn = clean.next(answer::<_, CheckVersionError>(broken));
+        let expected = Cleaned {
+            kept: 1,
+            ..Cleaned::default()
+        };
+        assert_eq!(turn, Ok(Next::Done(expected)));
     }
 
     #[test]

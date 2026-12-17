@@ -122,9 +122,9 @@ pub struct BucketCleanupResponse {
     pub bucket: String,
     /// Broken versions deleted by this request.
     pub deleted: u64,
-    /// Recorded versions that changed since the check, that another registered copy may serve,
-    /// that a release pins, whose storage could not answer again, or that could not be deleted;
-    /// they stay listed.
+    /// Recorded versions that changed since the check, that another registered copy or a realm
+    /// holder may serve, that a release pins, whose storage could not answer again, or that
+    /// could not be deleted; they stay listed.
     pub kept: u64,
     /// The kept versions a release pins; delete the release crate version first.
     pub pinned: u64,
@@ -176,6 +176,8 @@ async fn ensure_bucket(
   copy (`missing_record`), its group storage was removed (`storage_removed`), or the storage has
   no file at its path (`missing_blob`). A disabled storage still serves its copies, so its files
   are checked like any other.
+- On a User node (a device) a version without a local copy is not broken: a realm holder may
+  serve it.
 - The list is kept until the next check or a cleanup. A storage move also records a version it
   cannot read because its copy is broken.
 - Only versions that are still the current version of their key are listed, and only for
@@ -396,6 +398,8 @@ on the owning group's admin path, as for the bucket's storage settings.
   stays listed and counts in `kept`.
 - A version with another registered copy is not deleted: a local copy of the version, or a file
   a linked storage import registered for it. It stays listed and counts in `kept`.
+- A User node (a device) deletes no version: a realm holder may serve it. Its broken files stay
+  listed and count in `kept`.
 - Only versions whose record did not change since the check are deleted, decided in the delete's
   own transaction. Others stay recorded until the next check. A version already deleted
   otherwise only loses its record and does not count in `deleted`.
