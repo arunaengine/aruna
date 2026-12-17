@@ -58,7 +58,7 @@ enum CancelPhase {
 
 /// Cancels a task's family for its install account: published here when this node holds the
 /// family, else asked of the holders in order; this node's own runs of it stop at once.
-/// Answers whether a holder accepted the cancel.
+/// Answers whether a holder accepted the cancel; a local stop that failed is an error.
 #[derive(Debug, PartialEq)]
 pub struct CancelTask {
     config: Arc<RealmConfigDocument>,
@@ -155,7 +155,7 @@ impl Operation for CancelTask {
                 }
             }
             CancelPhase::Local => {
-                let _ = result.child::<(), IoError>()?;
+                result.child::<(), IoError>()??;
                 Ok(Next::Done(self.accepted))
             }
         }
