@@ -15,7 +15,7 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::broken::{BrokenReason, BrokenVersion};
 use aruna_core::structs::storage::format::EncodingClass;
-use aruna_ops_data::blob::migration::broken::CleanBrokenOperation;
+use aruna_ops_data::transfer::broken::CleanBrokenOperation;
 use aruna_runner::driver::drive;
 use axum::extract::{Path, Query, State};
 use std::time::SystemTime;
