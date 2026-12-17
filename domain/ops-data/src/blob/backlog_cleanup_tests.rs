@@ -698,3 +698,77 @@ fn due_receipts_dropped() {
     };
     assert!(matches!(sweep.next(IoResult::Done), Ok(Next::Done(done)) if done == outcome));
 }
+
+#[test]
+fn sweep_reaches_later() {
+    // A full page of uploads whose abort keeps failing does not end the pass before the next page.
+    use super::SweepUploadsOperation;
+    use crate::s3::multipart::abort::AbortUploadError;
+    use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+    use aruna_core::operation::Operation;
+    use aruna_core::types::{Key, Value};
+    let BlobCleanupWork::DeleteBlob { location } =
+        BlobCleanupWork::from_bytes(&delete_work()).unwrap()
+    else {
+        unreachable!()
+    };
+    // An `Aborting` record is stale at any time.
+    let row = |seed: usize| {
+        let upload_id = Ulid::from_parts(seed as u64, 1);
+        let record = MultipartUpload {
+            upload_id,
+            backend: location.backend.clone(),
+            storage_class: None,
+            bucket: "bucket".to_string(),
+            key: format!("object-{seed}"),
+            group_id: Ulid::from_parts(0, 2),
+            created_by: location.created_by,
+            created_at: SystemTime::UNIX_EPOCH,
+            status: MultipartUploadStatus::Aborting,
+            checksum_hint: None,
+            metadata: HashMap::new(),
+            placement_policies: Vec::new(),
+            subject_generation: 0,
+            completing_since_ms: None,
+            backend_upload: None,
+            encryption: None,
+        };
+        let key = Key::from(upload_id.to_bytes().to_vec());
+        (key, Value::from(record.to_bytes().unwrap()))
+    };
+    let failed = || {
+        let error: Result<(), _> = Err(AbortUploadError::AbortUploadFailed);
+        IoResult::Child(ChildOutcome::new(error))
+    };
+    let uploads: Vec<_> = (0..=CLEANUP_PAGE_SIZE).map(row).collect();
+    let (page, later) = uploads.split_at(CLEANUP_PAGE_SIZE);
+    let cursor = page.last().map(|(key, _)| key.clone());
+    let mut sweep = SweepUploadsOperation::new(100);
+    sweep.first().unwrap();
+    let mut turn = sweep.next(IoResult::Page {
+        rows: page.to_vec(),
+        next: cursor.clone(),
+    });
+    for _ in 0..CLEANUP_PAGE_SIZE {
+        assert!(
+            matches!(turn, Ok(Next::Call(IoCall::Child(_)))),
+            "every stale upload is tried"
+        );
+        turn = sweep.next(failed());
+    }
+    let Ok(Next::Call(IoCall::Page { space, after, .. })) = turn else {
+        panic!("the next upload page")
+    };
+    assert_eq!((space, after), (UPLOAD_KEYSPACE, cursor));
+    let turn = sweep.next(IoResult::Page {
+        rows: later.to_vec(),
+        next: None,
+    });
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    let aborting = sweep.aborting.as_ref().map(|(upload_id, _)| *upload_id);
+    assert_eq!(
+        aborting,
+        Some(Ulid::from_parts(CLEANUP_PAGE_SIZE as u64, 1))
+    );
+    assert_eq!(sweep.outcome.failed, CLEANUP_PAGE_SIZE);
+}
