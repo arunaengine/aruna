@@ -606,6 +606,8 @@ impl RunTaskOperation {
         };
         let mut node = self.node.clone();
         node.now_ms = self.now_ms.max(node.now_ms);
+        // The run's creator, session included, is the submitter whose session the child keeps.
+        let writer = Some(OutputWriter::submitter(creator_auth(&self.run)));
         // Without a caller's token only a holder admits the child, so it takes a family this node
         // holds, if any, and this node admits, polls and cancels it itself.
         let submit = SubmitExternalOperation::new(submission, Some(node))
@@ -613,6 +615,7 @@ impl RunTaskOperation {
             .with_path_restrictions(self.run.path_restrictions.clone())
             .with_disabled(self.disabled.clone())
             .disallow_encrypted(!self.run.protected)
+            .with_writer(writer)
             .local_family(true);
         self.step = TaskStep::Submit;
         Ok(Next::Call(IoCall::child(submit)))

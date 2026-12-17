@@ -8,6 +8,7 @@ use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
+use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::execution::job::input::ExecutionSpec;
 use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
@@ -66,14 +67,16 @@ pub fn send_task_job(
         submission.targets == [node.local] && family_view(config, identity)?.holds(node.local);
     if here {
         return Ok(IoCall::child(
-            node.admission(request, identity, config, ids)?,
+            node.admission(request, identity, config, ids, None)?,
         ));
     }
     let holders = (submission.targets.iter())
         .copied()
         .filter(|target| *target != node.local)
         .collect();
-    let forward = ForwardSubmissionOperation::new(request, identity, holders, Some(token));
+    // A plugin task has no transport caller, so its holder judges it as a plain request.
+    let rest = PolicyRequestExtras::rest().operation;
+    let forward = ForwardSubmissionOperation::new(request, identity, holders, Some(token), &rest);
     Ok(IoCall::child(forward))
 }
 

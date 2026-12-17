@@ -12,6 +12,9 @@ use aruna_core::events::{DhtEvent, Event, NetEvent, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::id::{DhtKeyId, NodeId, TopicId};
 use aruna_core::keys::realm_presence_key;
+use aruna_core::metadata::protocol::{
+    MetadataTransportMessage, encode_message, metadata_body_limit, request_shape,
+};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::info::{ConnectionAddressStatus, NetState, PeerConnectionStatus};
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
@@ -602,6 +605,66 @@ async fn loopback_stream_bounds() -> Result<(), Box<dyn std::error::Error>> {
 
     handle.shutdown().await;
     Ok(())
+}
+
+// A Profile export body within the request's bound is read; one byte past it fails the read.
+#[tokio::test]
+async fn export_body_capped() -> Result<(), Box<dyn std::error::Error>> {
+    let (handle, _dir) = local_handle().await?;
+    let (handler, mut stream_rx) = forwarding_handler();
+    handle.set_inbound_handler(handler);
+    let request = MetadataTransportMessage::ForwardExportProfile {
+        config_digest: [0; 32],
+        profile_id: Ulid::nil(),
+        expected_revision: Ulid::nil(),
+        metadata_bytes: 0,
+    };
+    let (frame, shape) = (encode_message(&request)?, request_shape(&request));
+    let peer = handle.node_id();
+
+    let body = b"abc".to_vec();
+    let ask = handle.frame_request(peer, Alpn::Metadata, &frame, &shape);
+    let (asked, answered) = tokio::join!(ask, answer_export(&mut stream_rx, &body));
+    let reply = answered?;
+    let answer = asked.map_err(|error| error.message)?;
+    assert_eq!(answer, [reply, body].concat());
+
+    let body = vec![0u8; usize::try_from(metadata_body_limit(0))? + 1];
+    let ask = handle.frame_request(peer, Alpn::Metadata, &frame, &shape);
+    let (asked, answered) = tokio::join!(ask, answer_export(&mut stream_rx, &body));
+    answered?;
+    let refused = asked.expect_err("a body past the request's bound must fail the read");
+    assert!(refused.sent && refused.peer_fault, "{refused:?}");
+
+    handle.shutdown().await;
+    Ok(())
+}
+
+/// Answers one forwarded export with `body`, as a holder does, and returns the answer frame.
+async fn answer_export(
+    stream_rx: &mut mpsc::UnboundedReceiver<(Alpn, BiStream, NodeId)>,
+    body: &[u8],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let (_, mut inbound, _) = tokio::time::timeout(NETWORK_HANG_CAP, stream_rx.recv())
+        .await?
+        .ok_or("loopback stream must reach the handler")?;
+    let mut head = [0u8; 5];
+    inbound.1.read_exact(&mut head).await?;
+    let length = u32::from_be_bytes([head[1], head[2], head[3], head[4]]);
+    let mut frame = vec![0u8; usize::try_from(length)?];
+    inbound.1.read_exact(&mut frame).await?;
+    let result = Ok(u64::try_from(body.len())?);
+    let reply = encode_message(&MetadataTransportMessage::ForwardedExport { result })?;
+    inbound.0.write_all(&[head[0]]).await?;
+    inbound
+        .0
+        .write_all(&u32::try_from(reply.len())?.to_be_bytes())
+        .await?;
+    inbound.0.write_all(&reply).await?;
+    // The asker stops reading at its bound, which may break this write.
+    let _ = inbound.0.write_all(body).await;
+    let _ = inbound.0.finish();
+    Ok(reply)
 }
 
 #[tokio::test]

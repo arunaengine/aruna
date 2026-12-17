@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::id::NodeId;
 use crate::structs::execution::job::family::SubmissionId;
-use crate::structs::identity::auth::PathRestriction;
+use crate::structs::identity::auth::{PathRestriction, SessionRef};
 use crate::structs::identity::realm::RealmId;
 use crate::structs::storage::replication::VersionedObjectArn;
 use crate::user::id::UserId;
@@ -59,6 +59,8 @@ pub struct ReadGrant {
     pub operations: Vec<String>,
     /// Unix seconds after which the grant is void.
     pub expires_at: u64,
+    /// The caller's session the issuer read with, so every granted read sees the same one.
+    pub session: Option<SessionRef>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -227,6 +229,7 @@ mod tests {
             scope: scope(holder.public()),
             operations: vec!["s3.GetObject".to_string()],
             expires_at: 1_000,
+            session: None,
         }
         .sign(holder)
         .unwrap()

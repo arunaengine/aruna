@@ -495,6 +495,15 @@ async fn completion_persists_parts() {
     .unwrap();
     assert_eq!(object_part_2.size, part2.len() as u64);
 
+    let version = VersionKey::new("bucket-a", "big.bin", complete.version_id);
+    let owner = MultipartObjectKey::owner(version).to_bytes().unwrap();
+    let storage = &context.driver.storage_handle;
+    let owner = read_value(storage, OBJECT_METADATA_KEYSPACE, owner).await;
+    assert!(
+        owner.is_some_and(|value| value.is_empty()),
+        "missing owner row"
+    );
+
     let Event::Storage(StorageEvent::ReadResult {
         value: Some(dht_value),
         ..

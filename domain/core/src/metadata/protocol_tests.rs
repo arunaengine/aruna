@@ -155,6 +155,7 @@ fn tokenless_profile_export() {
         config_digest: [0; 32],
         profile_id: Ulid::nil(),
         expected_revision: Ulid::nil(),
+        metadata_bytes: 1024,
     })
     .unwrap();
     let fields = value
@@ -165,6 +166,24 @@ fn tokenless_profile_export() {
 
     assert!(!fields.contains_key("auth_token"));
     assert!(!fields.contains_key("auth_context"));
+}
+
+#[test]
+fn profile_export_roundtrips() {
+    // The asker's bound travels with the request and caps the body the asker reads.
+    let message = MetadataTransportMessage::ForwardExportProfile {
+        config_digest: [2; 32],
+        profile_id: Ulid::from_bytes([5u8; 16]),
+        expected_revision: Ulid::from_bytes([6u8; 16]),
+        metadata_bytes: 4096,
+    };
+    let bytes = postcard::to_allocvec(&message).unwrap();
+
+    assert_eq!(decode_message(&bytes).unwrap(), message);
+    assert_eq!(
+        request_shape(&message).body_cap,
+        Some(metadata_body_limit(4096))
+    );
 }
 
 #[test]

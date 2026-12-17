@@ -6,16 +6,21 @@ use super::create::CreateRelationshipOperation;
 use super::delete::DeleteRelationshipOperation;
 use super::get::GetRelationshipOperation;
 use super::list::ListRelationshipsOperation;
+use super::remove::RemoveOutgoingOperation;
 use super::store::StoreRelationshipOperation;
 use super::*;
 use crate::replication::mirror_repair::record::MirrorRecordOperation;
-use aruna_core::calls::{IoResult, Next};
+use aruna_core::calls::{ChildOutcome, IoResult, Next};
+use aruna_core::effects::StorageEffect;
+use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::mirror_repair::SyncMirrorIntent;
 use aruna_core::structs::storage::replication::ArunaArn;
-use aruna_core::structs::sync_relationship::{SyncMode, SyncState, SyncStatusSnapshot};
+use aruna_core::structs::sync_relationship::{
+    SyncMode, SyncState, SyncStatusSnapshot, sync_state_key,
+};
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive, drive_retry};
 use aruna_storage::storage::memory::MemoryStorage;
@@ -233,6 +238,69 @@ async fn create_is_atomic() {
     }
 }
 
+// Removing an outgoing relationship clears its reference fingerprints over more than one page
+// and keeps those of another relationship.
+#[tokio::test]
+async fn removal_clears_fingerprints() {
+    let (_tempdir, context) = test_context();
+    let first = relationship(1, "source-a", "target-a");
+    let second = relationship(2, "source-a", "target-b");
+    let outgoing = SyncRelationshipDirection::Outgoing;
+    let store = StoreRelationshipOperation::new(first.clone(), outgoing);
+    drive(store, &context).await.unwrap();
+    let key = |id: Ulid, version: u8| {
+        let version_id = Ulid::from_bytes([version; 16]);
+        ByteView::from(sync_state_key(id, "s", "k", version_id).unwrap())
+    };
+    let mut keys: Vec<Key> = (0..=RELATIONSHIP_PAGE_SIZE as u8)
+        .map(|version| key(first.id, version))
+        .collect();
+    keys.push(key(second.id, 0));
+    let value = ByteView::from(vec![1u8; 32]);
+    let writes = (keys.iter())
+        .map(|key| (SYNC_REFERENCE_KEYSPACE, key.clone(), value.clone()))
+        .collect();
+    let storage = &context.storage_handle;
+    let written = storage
+        .send_storage_effect(StorageEffect::BatchWrite {
+            writes,
+            txn_id: None,
+        })
+        .await;
+    assert!(matches!(
+        written,
+        Event::Storage(StorageEvent::BatchWriteResult { .. })
+    ));
+
+    let remove = RemoveOutgoingOperation::new(first.clone());
+    drive(remove, &context).await.unwrap();
+
+    let reads = (keys.iter())
+        .map(|key| (SYNC_REFERENCE_KEYSPACE, key.clone()))
+        .collect();
+    let read = storage
+        .send_storage_effect(StorageEffect::BatchRead {
+            reads,
+            txn_id: None,
+        })
+        .await;
+    let Event::Storage(StorageEvent::BatchReadResult { values }) = read else {
+        panic!("unexpected read event: {read:?}");
+    };
+    let kept: Vec<bool> = values.iter().map(|(_, value)| value.is_some()).collect();
+    assert_eq!(kept.iter().filter(|kept| **kept).count(), 1);
+    assert_eq!(
+        kept.last(),
+        Some(&true),
+        "the other relationship keeps its row"
+    );
+    let get = GetRelationshipOperation::new(first.id, outgoing);
+    assert_eq!(
+        drive(get, &context).await,
+        Err(SyncRelationshipError::NotFound)
+    );
+}
+
 /// The page call the operations should make, built here independently of `pages`.
 pub(super) fn page_call(
     direction: SyncRelationshipDirection,
@@ -272,6 +340,16 @@ fn writes_and_deletes() {
     assert_eq!(
         delete.first(),
         Ok(Next::Call(delete_call(incoming, &record).unwrap()))
+    );
+    assert_eq!(delete.next(IoResult::Done), Ok(Next::Done(())));
+    // An outgoing record goes only after the child that clears its fingerprints.
+    let outgoing = SyncRelationshipDirection::Outgoing;
+    let mut delete = DeleteRelationshipOperation::new(record.clone(), outgoing);
+    assert!(matches!(delete.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let cleared = ChildOutcome::new(Ok::<(), SyncRelationshipError>(()));
+    assert_eq!(
+        delete.next(IoResult::Child(cleared)),
+        Ok(Next::Call(delete_call(outgoing, &record).unwrap()))
     );
     assert_eq!(delete.next(IoResult::Done), Ok(Next::Done(())));
 }

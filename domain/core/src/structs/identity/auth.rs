@@ -48,7 +48,9 @@ impl fmt::Display for Permission {
 pub struct Role {
     pub role_id: RoleId,
     pub name: String,
+    #[serde(serialize_with = "crate::ordered::map")]
     pub permissions: HashMap<String, Permission>,
+    #[serde(serialize_with = "crate::ordered::set")]
     pub assigned_users: HashSet<UserId>,
 }
 
@@ -131,6 +133,19 @@ pub struct SessionRef {
     pub name: Option<String>,
     /// Linked login of another realm; login history and revocation only, never permissions.
     pub via: Option<UserId>,
+}
+
+impl SessionRef {
+    /// Only the id and kind, which request policies read: a job or a run keeps no display name
+    /// and no linked login.
+    pub fn id_and_kind(&self) -> Self {
+        Self {
+            sid: self.sid.clone(),
+            kind: self.kind,
+            name: None,
+            via: None,
+        }
+    }
 }
 
 /// Path restriction for token scope.

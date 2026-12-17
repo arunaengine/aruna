@@ -2,17 +2,22 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::calls::{IoResult, Next};
+use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::operation::Operation;
 use aruna_core::structs::sync_relationship::SyncRelationship;
 
-use super::{SyncRelationshipDirection, SyncRelationshipError, delete_call};
+use super::{
+    ClearFingerprintsOperation, SyncRelationshipDirection, SyncRelationshipError, delete_call,
+    record_step,
+};
 
-/// Deletes the record of a valid `relationship`.
+/// Deletes the record of a valid `relationship`; an outgoing one loses its fingerprints first.
 #[derive(Debug, PartialEq)]
 pub struct DeleteRelationshipOperation {
     relationship: SyncRelationship,
     direction: SyncRelationshipDirection,
+    /// The delete of an outgoing record, held while its fingerprints are cleared.
+    record: Option<IoCall>,
 }
 
 impl DeleteRelationshipOperation {
@@ -20,6 +25,7 @@ impl DeleteRelationshipOperation {
         Self {
             relationship,
             direction,
+            record: None,
         }
     }
 }
@@ -29,11 +35,16 @@ impl Operation for DeleteRelationshipOperation {
     type Error = SyncRelationshipError;
 
     fn first(&mut self) -> Result<Next<()>, SyncRelationshipError> {
-        Ok(Next::Call(delete_call(self.direction, &self.relationship)?))
+        let call = delete_call(self.direction, &self.relationship)?;
+        if self.direction == SyncRelationshipDirection::Incoming {
+            return Ok(Next::Call(call));
+        }
+        self.record = Some(call);
+        let clear = ClearFingerprintsOperation::new(self.relationship.id);
+        Ok(Next::Call(IoCall::child(clear)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, SyncRelationshipError> {
-        result.done()?;
-        Ok(Next::Done(()))
+        record_step(&mut self.record, result)
     }
 }

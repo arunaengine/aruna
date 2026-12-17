@@ -21,8 +21,8 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::abe::ObjectEnvelope;
 use aruna_core::structs::storage::blob::{
-    BackendLocation, BlobVersion, BlobVersionState, CurrentVersionPointer, VersionKey,
-    bucket_permission_path, object_permission_path,
+    BackendLocation, BlobLocationKey, BlobVersion, BlobVersionState, CurrentVersionPointer,
+    VersionKey, bucket_permission_path, object_permission_path,
 };
 use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::delivery::AdmissionError;
@@ -208,6 +208,8 @@ pub struct IncomingVersionOperation {
     quota_gate: Option<QuotaGate>,
     usage_update: Option<UsageCounterUpdate>,
     existing_blob_location: Option<BackendLocation>,
+    /// The location key whose copy the backend just reported missing; it is not asked again.
+    missing_key: Option<BlobLocationKey>,
     replaced_version: Option<BlobVersion>,
     /// Whether the row this version id already had at the destination is a delete marker;
     /// `None` without such a row. The write replaces it.
@@ -287,9 +289,11 @@ impl Operation for IncomingVersionOperation {
             State::LoadDestinationRouting => self.accept_routing_loaded(result.event()?),
             State::ReadExistingVersion => self.accept_existing_version(result.value()?),
             State::ReadReplacedBlob => self.accept_replaced_blob(result.value()?),
+            State::StatReplacedCopy => self.accept_replaced_stat(result.event()?),
             State::ReadQuotaConfig => self.accept_quota_config(result.value()?),
             State::EnforceQuota => self.accept_quota_probe(result.child::<bool, QuotaGateError>()?),
             State::ReadExistingBlob => self.accept_existing_blob(result.value()?),
+            State::StatExistingCopy => self.accept_existing_stat(result.event()?),
             State::ReadAbe => self.accept_abe(result.values()?),
             State::CreateEnvelope => self.accept_envelope(result.event()?),
             State::PolicyGate => {
@@ -311,6 +315,7 @@ impl Operation for IncomingVersionOperation {
             State::VerifyReplaced => self.accept_replaced_version(result.value()?),
             State::ReadReplacedEnvelope => self.accept_replaced_envelope(result.values()?),
             State::ReadReplacedRows => self.accept_replaced_rows(result.values()?),
+            State::ReadReplacedOwners => self.accept_replaced_owners(result.page()?.0),
             State::ReadReplacedMetadata => self.accept_metadata_iterated(result.page()?),
             State::DeleteReplacedMetadata => {
                 result.done()?;
@@ -318,7 +323,6 @@ impl Operation for IncomingVersionOperation {
             }
             State::WriteReclaimCandidate => {
                 result.done()?;
-                self.replaced_version = None;
                 self.write_hash_lookup()
             }
             State::FenceBackend => self.accept_backend_fence(result.value()?),
@@ -461,6 +465,7 @@ impl IncomingVersionOperation {
             quota_gate: None,
             usage_update: None,
             existing_blob_location: None,
+            missing_key: None,
             replaced_version: None,
             existing_marker: None,
             advance_version_exists: false,
@@ -629,9 +634,11 @@ impl IncomingVersionOperation {
             IncomingVersionState::LoadDestinationRouting => "LoadDestinationRouting",
             IncomingVersionState::ReadExistingVersion => "ReadExistingVersion",
             IncomingVersionState::ReadReplacedBlob => "ReadReplacedBlob",
+            IncomingVersionState::StatReplacedCopy => "StatReplacedCopy",
             IncomingVersionState::ReadQuotaConfig => "ReadQuotaConfig",
             IncomingVersionState::EnforceQuota => "EnforceQuota",
             IncomingVersionState::ReadExistingBlob => "ReadExistingBlob",
+            IncomingVersionState::StatExistingCopy => "StatExistingCopy",
             IncomingVersionState::ReadAbe => "ReadAbe",
             IncomingVersionState::CreateEnvelope => "CreateEnvelope",
             IncomingVersionState::PolicyGate => "PolicyGate",
@@ -646,6 +653,7 @@ impl IncomingVersionOperation {
             IncomingVersionState::VerifyReplaced => "VerifyReplaced",
             IncomingVersionState::ReadReplacedEnvelope => "ReadReplacedEnvelope",
             IncomingVersionState::ReadReplacedRows => "ReadReplacedRows",
+            IncomingVersionState::ReadReplacedOwners => "ReadReplacedOwners",
             IncomingVersionState::ReadReplacedMetadata => "ReadReplacedMetadata",
             IncomingVersionState::DeleteReplacedMetadata => "DeleteReplacedMetadata",
             IncomingVersionState::WriteReclaimCandidate => "WriteReclaimCandidate",
@@ -1139,10 +1147,14 @@ enum IncomingVersionState {
     /// Reads the claimed content hash of a pending version with the same id.
     ReadExistingClaim,
     ReadReplacedBlob,
+    /// Asks the backend whether the copy of a version with the same content is still there.
+    StatReplacedCopy,
     ReadQuotaConfig,
     /// Waits for the child that sums the group's usage in one read snapshot.
     EnforceQuota,
     ReadExistingBlob,
+    /// Asks the backend whether the copy the location row names is still there.
+    StatExistingCopy,
     /// Reads the admitted ABE parameters and epoch of an encrypting destination.
     ReadAbe,
     CreateEnvelope,
@@ -1161,6 +1173,8 @@ enum IncomingVersionState {
     VerifyReplaced,
     ReadReplacedEnvelope,
     ReadReplacedRows,
+    /// Reads the owners of the replaced version's multipart summary and parts.
+    ReadReplacedOwners,
     ReadReplacedMetadata,
     DeleteReplacedMetadata,
     WriteReclaimCandidate,

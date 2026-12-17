@@ -602,6 +602,7 @@ async fn publishes_local_workflow() -> TestResult<()> {
         limits: None,
         automation: None,
         applet: None,
+        session: None,
     };
     device
         .context

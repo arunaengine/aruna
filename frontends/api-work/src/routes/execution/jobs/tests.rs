@@ -150,6 +150,7 @@ fn family_report_fixture() -> FamilyReport {
             input_pages: None,
             output_policies: Vec::new(),
             placement: PlacementRef::NIL,
+            session: None,
         },
         submission_id,
         request_digest: [7u8; 32],

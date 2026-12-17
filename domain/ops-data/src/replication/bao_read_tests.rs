@@ -742,6 +742,70 @@ fn folds_read_check() {
     assert!(!decide(None));
 }
 
+#[test]
+fn session_decides_read() {
+    // A rule that requires a portal session admits a request that carries one and refuses
+    // a request without a session.
+    use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+    use aruna_core::structs::identity::auth::{Actor, Permission, Role, SessionKind, SessionRef};
+    use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+    use aruna_core::structs::identity::realm::RealmAuthorizationDocument;
+    use aruna_core::structs::storage::blob::object_permission_path;
+
+    let (realm, local, peer) = (test_realm(), node_from_seed(1), node_from_seed(2));
+    let (group_id, nil) = (Ulid::from(8u128), UserId::nil(realm));
+    let path = object_permission_path(realm, group_id, local, "bucket", "path/file.txt");
+    let actor = Actor {
+        node_id: local,
+        user_id: nil,
+        realm_id: realm,
+    };
+    let group = GroupAuthorizationDocument::default_group_doc(nil, realm, group_id);
+    let mut roles = GroupAuthorizationDocument::default_group_doc(nil, realm, group_id);
+    let role_id = Ulid::from(9u128);
+    let role = Role {
+        role_id,
+        name: "public".to_string(),
+        permissions: HashMap::from([(format!("/{realm}/g/{group_id}/**"), Permission::READ)]),
+        assigned_users: HashSet::from([nil]),
+    };
+    roles.roles.insert(role_id, role);
+    let mut config = RealmConfigDocument::default_for_realm(realm, Vec::new());
+    config.request_policies = vec![RequestPolicy {
+        policy_id: Ulid::from(3u128),
+        name: "portal-reads".to_string(),
+        kind: PolicyKind::Require,
+        when: None,
+        expression: "request.session.kind == 'portal'".to_string(),
+        enabled: true,
+    }];
+    let realm_roles = RealmAuthorizationDocument::default_realm_doc(realm);
+    let session = SessionRef {
+        sid: "portal-session".to_string(),
+        kind: SessionKind::Portal,
+        name: None,
+        via: None,
+    };
+    for (kept, allowed) in [(Some(session), true), (None, false)] {
+        let mut request = read_request(local, [4u8; 32]);
+        request.auth_context.session = kept;
+        let mut operation =
+            IncomingBaoOperation::new(peer, local, realm, Ulid::from(9u128), request)
+                .with_snapshot();
+        let turn = operation.start_policy(group_id, path.clone(), super::PolicyNext::Exact);
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
+        let values = [
+            Some(postcard::to_allocvec(&config).unwrap()),
+            Some(group.to_bytes(&actor).unwrap()),
+            Some(realm_roles.to_bytes(&actor).unwrap()),
+            Some(roles.to_bytes(&actor).unwrap()),
+        ];
+        let values = values.into_iter().map(|row| row.map(Into::into)).collect();
+        operation.next(IoResult::Values(values)).unwrap();
+        assert_eq!(operation.policy_allowed, allowed);
+    }
+}
+
 fn device_realm_value(peer: aruna_core::id::NodeId, owner: UserId) -> byteview::ByteView {
     let mut config = RealmConfigDocument::default_for_realm(test_realm(), Vec::new());
     config.ensure_node(peer, RealmNodeKind::User { owner });

@@ -270,6 +270,7 @@ impl Env {
             limits: None,
             automation: origin,
             applet: None,
+            session: None,
         }
     }
 

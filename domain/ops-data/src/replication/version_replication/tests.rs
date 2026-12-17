@@ -30,6 +30,7 @@ fn asked<T: std::fmt::Debug, E: std::fmt::Debug>(turn: &Result<Next<T>, E>) -> &
     }
 }
 
+use super::fingerprint::reference_fingerprint;
 use super::scope::{MAX_SCOPE_VERSIONS, ReplicateScopeState, SavedPlace, ScopeResume};
 use super::sync::{SyncTransferContext, target_key};
 use super::{
@@ -43,7 +44,8 @@ use aruna_core::effects::{BlobEffect, Effect, StagingSourceEffect, StorageEffect
 use aruna_core::errors::{BlobError, SourceResolutionError, StagingSourceError};
 use aruna_core::events::{BlobEvent, Event, StagingSourceEvent, StorageEvent, SubOperationEvent};
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, BLOB_HEAD_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    AUTH_KEYSPACE, BLOB_HEAD_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE,
+    OBJECT_METADATA_KEYSPACE, REALM_CONFIG_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::replication_protocol::{VersionReplicationMessage, VersionReplicationRequest};
@@ -1396,6 +1398,19 @@ fn preserves_reference_source() {
     let effects = op.next(row(Some(
         reference_blob_version().to_bytes().unwrap().into(),
     )));
+    // A preserved reference carries the multipart summary and parts it shares.
+    assert!(matches!(
+        &effects,
+        Ok(Next::Call(IoCall::Read(reads))) if reads[0].0 == OBJECT_METADATA_KEYSPACE
+    ));
+    let summary = MultipartObjectSummary {
+        checksum_type: MultipartChecksumType::Composite,
+        part_count: 1,
+        composite_hashes: HashMap::new(),
+    };
+    op.next(row(Some(summary.to_bytes().unwrap().into())))
+        .unwrap();
+    let effects = op.next(page(vec![multipart_part_entry(version_id, 1)], None));
     assert!(matches!(
         &effects,
         Ok(Next::Call(IoCall::Read(reads))) if reads[0].0 == BLOB_HEAD_KEYSPACE
@@ -1412,6 +1427,11 @@ fn preserves_reference_source() {
 
     let manifest = op.manifest.expect("manifest built");
     assert!(manifest.blob.is_none());
+    assert!(
+        manifest
+            .multipart
+            .is_some_and(|multipart| multipart.parts.len() == 1)
+    );
     assert_eq!(manifest.reference_metadata, Some(cached_metadata));
     assert_eq!(
         manifest.source.expect("reference binding").descriptor.kind,
@@ -1442,6 +1462,7 @@ fn publication_keeps_source() {
         reference_blob_version().to_bytes().unwrap().into(),
     )))
     .unwrap();
+    op.next(row(None)).unwrap();
     op.next(row(None)).unwrap();
     let manifest = op.manifest.expect("manifest built");
     assert_eq!(manifest.distribution, Some(publication));
@@ -1494,6 +1515,7 @@ fn page_matches_single() {
     op.first().unwrap();
     op.next(row(Some(version.to_bytes().unwrap().into())))
         .unwrap();
+    op.next(row(None)).unwrap();
     op.next(row(Some(head.to_bytes().unwrap().into()))).unwrap();
     let single = op.manifest.expect("manifest built");
     let job = BlobJobRecord::new(input, Some(false), 0, Ulid::generate());
@@ -1637,6 +1659,54 @@ fn read_drift_skips() {
     );
 }
 
+// A delivery row with an unchanged fingerprint ends live replication, while a backfill goes on
+// to materialize the reference and ask the target, which may have lost its copy.
+#[test]
+fn backfill_asks_target() {
+    let delivered = |mode| {
+        let mut sync = reference_sync();
+        sync.reference_intent = false;
+        let request = request_with_mode(Ulid::generate(), mode);
+        let mut op = ReplicateObjectOperation::new(request).with_sync(sync);
+        op.first().unwrap();
+        op.next(row(Some(
+            reference_blob_version().to_bytes().unwrap().into(),
+        )))
+        .unwrap();
+        let access = ResolvedSourceAccess::OpenDal {
+            kind: SourceConnectorKind::Http,
+            config: HashMap::new(),
+            path: "ref/file.txt".to_string(),
+            version: None,
+        };
+        op.next(event_result(Event::SubOperation(
+            SubOperationEvent::VersionAccessResolved {
+                result: Box::new(Ok(access)),
+            },
+        )))
+        .unwrap();
+        op.next(plain_settings()).unwrap();
+        let metadata = reference_cached_metadata();
+        let handling = ReferenceHandling::Materialize;
+        let fingerprint = reference_fingerprint(&metadata, handling).unwrap();
+        let state = op.next(event_result(Event::staging(
+            StagingSourceEvent::HeadResult { metadata },
+        )));
+        assert!(matches!(&state, Ok(Next::Call(IoCall::Read(_)))));
+        op.next(row(Some(fingerprint.to_vec().into())))
+    };
+
+    assert_eq!(
+        delivered(ReplicationMode::Live),
+        Ok(Next::Done(ReplicationSuboperationResult::Skipped))
+    );
+    // The routing load that leads to reading the source and negotiating with the target.
+    assert!(matches!(
+        delivered(ReplicationMode::OnDemand),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+}
+
 // A source without validators is still materialized when recorded digests check the write.
 #[test]
 fn unknown_digest_matches() {
@@ -1777,7 +1847,7 @@ fn reference_materializes_first() {
     }));
     assert!(matches!(
         &effects,
-        Ok(Next::Call(IoCall::Read(reads))) if reads[0].0 == BLOB_HEAD_KEYSPACE
+        Ok(Next::Call(IoCall::Read(reads))) if reads[0].0 == OBJECT_METADATA_KEYSPACE
     ));
     assert!(matches!(
         op.replication_version.as_ref(),
@@ -1921,6 +1991,7 @@ fn reference_cleans_blob() {
         location: temp_location.clone(),
     }))
     .unwrap();
+    op.next(row(None)).unwrap();
     op.next(row(None)).unwrap();
     op.next(blob(BlobEvent::ConnectionEstablished {
         stream_id: Ulid::generate(),

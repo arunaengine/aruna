@@ -724,17 +724,18 @@ The node checks the storage layout number right after it opens its database, bef
 configuration and before any background work starts. If the number is missing or older than the
 release expects, the node does not start until `migrate` has run. It exits with code 81 and a
 message like this one, which a node prints on its first start after an upgrade from a release
-without layout numbers:
+with layout 1:
 
 ```text
-The database at /data has no storage layout number: a release from before layout numbers wrote it.
-This release expects layout 1. Run `aruna-doctor migrate /data` with this release, then start the
-node again. If migrate fails or lists unknown rows, keep this release stopped, restore the backup
-taken before the upgrade, start the previous release on it and report the listed rows.
+The database at /data holds storage layout 1, and this release expects layout 2. Run
+`aruna-doctor migrate /data` with this release, then start the node again. If migrate fails or
+lists unknown rows, keep this release stopped, restore the backup taken before the upgrade, start
+the previous release on it and report the listed rows.
 ```
 
-For older data with a number the message names both numbers, for example "holds storage layout 1,
-and this release expects layout 2". A database with a higher number than the release expects is
+For data of a release from before layout numbers the message says that the database has no
+storage layout number and names the one the release expects. A database with a higher number
+than the release expects is
 refused with the same exit code; start the newer release that wrote it. Exit code 81 means one of
 these two refusals, so a supervisor can tell "run `migrate`" apart from a crash (exit code 1). A
 new, empty database gets its number on the first start. A database that holds rows but neither a
@@ -749,6 +750,104 @@ of another layout in the same way as the node. They work only on a node that has
 they refuse a folder without a node database, such as an empty one, and write nothing there. Check
 `DATABASE_DIR` when they report that no node database was found. `topic purge`,
 `metadata repair-cursor` and `reclaim seed` refuse a database that a newer release wrote.
+
+#### Upgrading to storage layout 2
+
+Layout 2 stores the submitter's session with every job: its id and kind, nothing secret. The job
+spec, the local job record and each read grant of an input keep it, so a request policy that reads
+`request.session` gives the input reads of a run the same verdict at submission, at staging and on
+the node that serves a granted read. That session counts for the whole run, also when it ends
+before the run does. Roles and policies are checked again at run time as before.
+
+All nodes of a realm take this release together. The job control, metadata and native read
+protocols changed their versions (`aruna/job-control/3`, `aruna/metadata/3`, `aruna/native/2`).
+A node of an older release and a node of this release refuse each other on these protocols, so
+they exchange no jobs, no metadata requests and no granted reads. Update Aruna Desktop and
+`aruna-cli` to this release too.
+
+The upgrade deletes every compute job family submitted before it with its jobs (see below), and
+no node adopts an attempt on an outside executor (Docker, Apptainer, Kubernetes or Slurm) whose job
+is gone. A node that stops leaves such attempts running for the node to adopt after its restart.
+So before you stop the nodes of the old release:
+
+1. Drain the compute plane of every node with `POST /api/v1/compute/drain` and
+   `{"draining": true}`. A draining node takes no new work, but draining alone leaves every
+   admitted, queued and running execution running.
+2. Let the running attempts finish, or have their submitters cancel their jobs with
+   `POST /api/v1/compute/jobs/{job_id}/cancel`.
+3. Check on each backend that no attempt of the node still runs and that its cleanup finished.
+   Apptainer and Slurm keep the files of an attempt in `attempts/<name>/workspace`, and the
+   staged inputs of a start that failed in `attempts/<name>.<generation>.tmp`, below the
+   backend's state root until the cleanup removes them.
+4. Stop every node of the realm, run `migrate` on each one, start them, and undrain each node with
+   `{"draining": false}`.
+
+`migrate` checks the last step. When a job it would delete still has an attempt on an outside
+executor that has not finished, or a cleanup of one that has not run, failed or was cancelled, it
+lists each one with its job on this node, the job it was submitted as when the node holds its
+receipt, its state, executor, backend and handle, for Slurm the job name (the handle and `-e` with
+the attempt epoch), and for Apptainer and Slurm its workspace and staging folders. It then stops
+before it changes anything, and the database keeps its layout number, so the new release keeps
+refusing it. Start the previous release on the same data again, do the steps above, then stop
+the nodes and run `migrate` again. Work that ends with the node process does not count. A
+cleanup that failed or was cancelled does not run again: remove its attempt on the backend by
+hand, then run `migrate` with `--abandon-attempts`.
+
+To go on anyway, run `migrate` with `--abandon-attempts`. It then runs as without the check and
+lists the attempts it left behind in `abandoned_attempts`. Nothing adopts them afterwards:
+containers, pods and Slurm jobs run on until they end or their scheduler stops them, their
+outputs are never collected, and Apptainer and Slurm keep the plaintext inputs and outputs of each
+attempt in its `workspace` folder and its `.tmp` staging folders until you remove them.
+
+On each node, `migrate` does this at this upgrade:
+
+- Local job records, workflow runs and plugin task rows gain an empty session, also in the read
+  grants they hold. Nothing else in them changes.
+- Every job family whose signed spec the node holds is deleted, because the node that signed the
+  spec cannot sign it again. That removes the family's records, its pending and conflicting
+  records, outbox rows, witness deadlines and plan explains, the input pages only it names, and
+  its local job, cleanup and run crate job records with their index rows and reservations. The
+  family's aliases stay beside a finished prune tombstone. The output counts this in
+  `old_families_deleted`, `old_runs_deleted`, `families_tombstoned` and `run_crates_kept`.
+
+Users lose at this upgrade:
+
+- The status and history of every compute job of a deleted family, finished or not, with its
+  cleanup and run crate jobs. Its submitter reads the job as pruned until the tombstone expires,
+  anyone else reads that it was not found.
+- Every compute job of a deleted family that had not finished. It does not resume after the
+  upgrade, so submit it again. Other jobs, such as imports, exports, copies and staging, belong to
+  no job family. They stay, so do not submit them again.
+- Plugin tasks that were running or still being sent. `migrate` settles each one as unknown and
+  counts it in `tasks_settled`, so its install can start new tasks.
+
+What stays:
+
+- Every object a job wrote, and the run crate documents of finished runs.
+- Workflow runs keep everything they stored, with their outputs; their task jobs read as pruned.
+  A run started before the upgrade holds no session, so its tasks read without one, as before. A
+  resume or repeat of such a run reuses the old read grants of its remote inputs only when its
+  caller has no session, as applet and automation accounts have none. Those grants no longer
+  verify, so the remote inputs are refused until the grants expire, after at most seven days. A
+  caller with a session never gets the old grants: with a bearer token its remote inputs are
+  resolved again with new grants, without one they are refused. A new run is not affected.
+
+#### Upgrading to storage layout 3
+
+Layout 3 adds two kinds of stored rows and changes no existing one. Stop the node, run `migrate`
+and start it again. No user data is deleted, and the step can be run again.
+
+- Linked files (files in an outside storage that Aruna imports by reference) get a stored proof of
+  their bytes in the new keyspace `file_proofs`: an ETag where the storage answers conditional
+  reads, block hashes otherwise. A storage with version ids needs none. `migrate` only creates the
+  keyspace. A file imported before the upgrade gets its proof at its first read, which hashes the
+  whole file once and so takes about as long as an import of it.
+- A linked file that was changed outside Aruna is refused under its old version id: S3, REST and
+  DRS answer 412, the file servers an I/O error. Import the file again to read its new bytes.
+- Each multipart version gets an owner row beside its part data, so two copies of one version on a
+  node keep their part data when one of them is deleted. `migrate` writes the owner rows and
+  counts them in `multipart_owners_written`. Part data that no version names is left in place and
+  counted in `ownerless_summaries`.
 
 #### A migrate that does not finish
 

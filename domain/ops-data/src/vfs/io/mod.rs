@@ -23,6 +23,7 @@ use super::{CHUNK_BYTES, VfsError, unexpected, vfs_call, vfs_event};
 use crate::s3::object::get::{GetObjectError, GetObjectInput, GetObjectOperation, GetObjectResult};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect};
+use aruna_core::errors::BlobError;
 use aruna_core::events::BlobEvent;
 use aruna_core::operation::Operation;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
@@ -50,6 +51,8 @@ pub(crate) fn read_error(error: GetObjectError) -> VfsError {
         GetObjectError::GovernedUnavailable | GetObjectError::HolderAccessDenied => {
             VfsError::Denied
         }
+        // A linked file with other bytes than the version stays so; no retry clears it.
+        error @ GetObjectError::FileChanged => VfsError::Storage(error.to_string()),
         // A quarantined copy fails closed inside the read; its refusal names it.
         other => match other.to_string() {
             text if text.to_ascii_lowercase().contains("quarantin") => VfsError::Quarantined,
@@ -102,8 +105,13 @@ pub(crate) fn collect_call(result: IoResult, length: u64) -> Result<Option<IoCal
 
 /// The bytes a `CollectStream` answered.
 pub(crate) fn collected(result: IoResult) -> Result<Vec<u8>, VfsError> {
+    // A collected stream keeps only its error's text; a changed linked file still fails for good.
+    let changed = BlobError::FileChanged.to_string();
     match result.blob()? {
         BlobEvent::StreamCollected { bytes: Ok(bytes) } => Ok(bytes),
+        BlobEvent::StreamCollected { bytes: Err(reason) } if reason == changed => {
+            Err(read_error(GetObjectError::FileChanged))
+        }
         BlobEvent::StreamCollected { bytes: Err(reason) } => Err(VfsError::Unavailable(reason)),
         BlobEvent::StreamTooLarge { .. } => Err(VfsError::Conflict),
         other => Err(VfsError::Unavailable(format!(

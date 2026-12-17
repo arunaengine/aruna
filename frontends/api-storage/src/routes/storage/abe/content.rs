@@ -42,7 +42,7 @@ fn read_error(error: GetObjectError) -> ServerError {
         error @ GetObjectError::ReferenceAdvanceExhausted => {
             ServerError::Conflict(error.to_string())
         }
-        error @ GetObjectError::ReferenceChecksumMismatch => {
+        error @ (GetObjectError::ReferenceChecksumMismatch | GetObjectError::FileChanged) => {
             ServerError::PreconditionFailed(error.to_string())
         }
         _ => ServerError::ServiceUnavailable,
@@ -67,7 +67,7 @@ fn read_error(error: GetObjectError) -> ServerError {
         (status = 400, body = ErrorResponse, description = "Invalid encoding or range syntax"),
         (status = 403, body = ErrorResponse, description = "READ refused or wrong object key"), (status = 404, body = ErrorResponse, description = "Version missing"),
         (status = 409, body = ErrorResponse, description = "Envelope pending, stale version, or a reference version its source no longer serves"),
-        (status = 412, body = ErrorResponse, description = "The reference source no longer matches its recorded checksum"), (status = 416, body = ErrorResponse, description = "Range not satisfiable"),
+        (status = 412, body = ErrorResponse, description = "The reference source no longer matches its recorded checksum, or a linked file changed outside Aruna"), (status = 416, body = ErrorResponse, description = "Range not satisfiable"),
         (status = 423, body = ErrorResponse, description = "Locked, object key required"),
         (status = 503, body = ErrorResponse, description = "Download or storage unavailable, or no holder of the key's range answered")), security(("bearer_auth" = [])))]
 pub async fn content(

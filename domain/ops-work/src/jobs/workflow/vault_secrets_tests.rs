@@ -225,6 +225,7 @@ async fn releases_workflow_secrets() {
         limits: None,
         automation: None,
         applet: None,
+        session: None,
     };
     ctx.storage_handle
         .send_storage_effect(StorageEffect::Write {

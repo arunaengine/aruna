@@ -170,6 +170,7 @@ mod tests {
                 scope,
                 operations: vec![READ_OPERATION.to_string()],
                 expires_at: 100,
+                session: None,
             },
             signature: iroh::SecretKey::from_bytes(&[2; 32]).sign(b"grant"),
         }

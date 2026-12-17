@@ -67,8 +67,8 @@ pub use network::{
 };
 pub use realm::{federation, handoff, link, onboarding, transfer};
 pub use storage::{
-    blob_paths, blob_records, bucket_read, cursor, key_index, live_version, persistence, row_plan,
-    rows, staging_checkpoint, storage_entries, storage_read,
+    blob_paths, blob_records, bucket_read, cursor, key_index, live_version, ordered, persistence,
+    row_plan, rows, staging_checkpoint, storage_entries, storage_read,
 };
 pub use sync::{
     deferred_topics, device_wipe, document, document_apply, heartbeat, notification_routing,

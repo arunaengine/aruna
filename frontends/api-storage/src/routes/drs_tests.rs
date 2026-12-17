@@ -641,6 +641,7 @@ fn maps_reference_errors() {
             GetObjectError::ReferenceAdvanceExhausted,
             StatusCode::CONFLICT,
         ),
+        (GetObjectError::FileChanged, StatusCode::PRECONDITION_FAILED),
         (GetObjectError::NoSuchKey, StatusCode::NOT_FOUND),
         (
             GetObjectError::GetObjectFailed,

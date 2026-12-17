@@ -618,7 +618,11 @@ impl ReplicateObjectOperation {
         };
         if self.preserve_reference {
             self.replication_version = Some(version);
-            return self.read_current_lookup();
+            // A reference advance carries no multipart metadata; any other copy shares it.
+            if self.reference_advance.is_some() {
+                return self.read_current_lookup();
+            }
+            return self.read_multipart_summary();
         }
         let source = source.clone();
 
@@ -780,7 +784,8 @@ impl ReplicateObjectOperation {
             .as_ref()
             .zip(fingerprint.as_ref())
             .is_some_and(|(value, fingerprint)| value.as_ref() == fingerprint);
-        if unchanged {
+        // A backfill asks the target anyway: the row cannot tell whether its copy still exists.
+        if unchanged && self.request.mode == ReplicationMode::Live {
             return self.skip_version();
         }
         if self.preserve_reference {
@@ -1009,7 +1014,7 @@ impl ReplicateObjectOperation {
                     source: Some(source),
                     metadata,
                 });
-                self.read_current_lookup()
+                self.read_multipart_summary()
             }
             Ok(BlobEvent::Error(BlobError::WriteCleanup { location, .. })) => {
                 self.cleanup_reference_blob = Some(location);

@@ -6,9 +6,14 @@ use super::*;
 use crate::metadata::api::MetadataApiError;
 use crate::tests::calls::{caller_of, child, node, runs_child};
 use aruna_core::bucket_read::GetBucketError;
+use aruna_core::metadata::api::{ExportMetadataResult, MetadataRawView};
 use aruna_core::metadata::protocol::MetadataPathCandidate;
+use aruna_core::metadata::{MaterializationState, MetadataRawRevision};
 use aruna_core::structs::identity::auth::AuthContext;
-use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
+use aruna_core::structs::placement::record::{METADATA_HANDLE, PlacementRef};
+use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_core::structured_id::{BucketId, MetaResourceId, PlacementHandle, StructuredId};
 use aruna_ops_identity::document_repository::GetConfigError;
 
 fn local() -> ServeNode {
@@ -184,11 +189,99 @@ fn export_needs_digest() {
     let ask = ExportAsk::Profile {
         profile_id: ulid::Ulid::from_bytes([5u8; 16]),
         expected_revision: ulid::Ulid::from_bytes([6u8; 16]),
+        metadata_bytes: 1024,
     };
     let mut export = ExportServeOperation::new((node(2), local()), digest(1), ask);
     assert!(runs_child(export.first()));
     assert_eq!(
         export.next(child(config(2))),
+        Ok(Next::Done((
+            MetadataTransportMessage::ForwardedExport {
+                result: Err(MetadataReadError::Unavailable)
+            },
+            None
+        )))
+    );
+}
+
+fn profile_export(jsonld: &str) -> ExportMetadataResult {
+    let (profile, revision) = (profile_id(), ulid::Ulid::from_parts(9, 9));
+    let record = MetadataRegistryRecord {
+        realm_id: RealmId([1u8; 32]),
+        group_id: ulid::Ulid::from_parts(2, 2),
+        document_id: profile,
+        document_path: "profiles/example".to_string(),
+        graph_iri: MetadataRegistryRecord::graph_iri_for(profile),
+        public: true,
+        permission_path: String::new(),
+        placement: PlacementRef::NIL,
+        holder_node_ids: Vec::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        establishing_event_id: revision,
+        last_event_id: revision,
+    };
+    let raw = MetadataRawView {
+        revision: MetadataRawRevision {
+            jsonld: jsonld.to_string(),
+            winning_event_id: revision,
+            context_digest: [1; 32],
+            dataset_digest: None,
+            merged: None,
+        },
+        projection_state: MaterializationState::Materialized,
+        projected_event_id: Some(revision),
+    };
+    ExportMetadataResult::Raw {
+        record,
+        raw,
+        dataset_digest: None,
+    }
+}
+
+fn profile_id() -> ulid::Ulid {
+    let handle = PlacementHandle::new(METADATA_HANDLE).unwrap();
+    let id = MetaResourceId::from_parts(1, handle, BucketId::new(1).unwrap(), 1).unwrap();
+    id.as_ulid()
+}
+
+#[test]
+fn profile_export_bounded() {
+    // The holder serves a Profile within the asker's bound when it is below its own limit, and
+    // refuses a larger one as it refuses a document export.
+    let mut holders = RealmConfigDocument::default_for_realm(RealmId([1u8; 32]), Vec::new());
+    holders.seed_default_placement();
+    for seed in [1, 2] {
+        holders.ensure_node(node(seed), RealmNodeKind::Server);
+    }
+    let serve = |jsonld: &str| {
+        let ask = ExportAsk::Profile {
+            profile_id: profile_id(),
+            expected_revision: ulid::Ulid::from_parts(9, 9),
+            metadata_bytes: 8,
+        };
+        let digest = holders.digest().unwrap();
+        let mut export = ExportServeOperation::new((node(2), local()), digest, ask);
+        assert!(runs_child(export.first()));
+        let config: Result<RealmConfigDocument, GetConfigError> = Ok(holders.clone());
+        assert!(runs_child(export.next(child(config))));
+        let served: Result<ExportMetadataResult, MetadataReadError> = Ok(profile_export(jsonld));
+        export.next(child(served))
+    };
+
+    let within = profile_export("{}");
+    let body = postcard::to_allocvec(&within).unwrap();
+    assert_eq!(
+        serve("{}"),
+        Ok(Next::Done((
+            MetadataTransportMessage::ForwardedExport {
+                result: Ok(body.len() as u64)
+            },
+            Some(body)
+        )))
+    );
+    assert_eq!(
+        serve("{\"@graph\": []}"),
         Ok(Next::Done((
             MetadataTransportMessage::ForwardedExport {
                 result: Err(MetadataReadError::Unavailable)

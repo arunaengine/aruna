@@ -129,7 +129,7 @@ fn stored_value(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::migrate_output;
     use super::super::tests::{node_state, read, write};
     use super::*;
@@ -143,7 +143,7 @@ mod tests {
     }
 
     /// The keyspace names, sorted, so a run that created an empty keyspace shows.
-    fn keyspace_names(path: &Path) -> Vec<String> {
+    pub(crate) fn keyspace_names(path: &Path) -> Vec<String> {
         let db = OptimisticTxDatabase::builder(path).open().unwrap();
         let mut names: Vec<String> = db
             .list_keyspace_names()
@@ -318,7 +318,7 @@ mod tests {
         let before = all_rows(&path);
         let names = keyspace_names(&path);
 
-        let error = migrate_stores(path.to_str().unwrap(), None).unwrap_err();
+        let error = migrate_stores(path.to_str().unwrap(), None, false).unwrap_err();
 
         assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
         assert_eq!(all_rows(&path), before);

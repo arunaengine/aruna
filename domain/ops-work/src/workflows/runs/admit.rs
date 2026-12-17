@@ -27,7 +27,7 @@ use aruna_core::structs::execution::workflow_run::{
     RunKeyRecord, RunLimits, RunOutput, RunState, WorkflowRunRecord, WorkflowRunSpec,
     WorkflowSecretBinding, WorkflowSecretScope, event_key, run_key, run_key_row,
 };
-use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::identity::auth::{AuthContext, Permission, SessionRef};
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
@@ -1135,6 +1135,7 @@ impl StartRunOperation {
             limits: self.limits,
             automation: self.automation.clone(),
             applet: self.applet.clone(),
+            session: self.auth.session.as_ref().map(SessionRef::id_and_kind),
         };
         let key = request.idempotency_key.as_ref().map(|key| {
             let row = self.key_row(key);
@@ -1255,6 +1256,12 @@ impl StartRunOperation {
                     .is_none_or(|g| g.grant.expires_at > now_secs)
             });
         }
+        // A grant names the session it was issued to; a caller in another session is resolved
+        // again, and its start never falls back to that grant.
+        let session = self.auth.session.as_ref().map(SessionRef::id_and_kind);
+        self.captured.retain(|entry| {
+            (entry.captured.grant.as_ref()).is_none_or(|signed| signed.grant.session == session)
+        });
         for root in &self.directory_roots {
             if let Some(node) = root.source_node_id.filter(|n| *n != local) {
                 if !cfg
@@ -1897,3 +1904,7 @@ enum ReconcileStep {
     Attach,
     Rollback,
 }
+
+#[cfg(test)]
+#[path = "admit_tests.rs"]
+mod tests;

@@ -17,7 +17,7 @@ use aruna_core::structs::execution::job::input::{
     ExecutionSpec, InputMode, InputSource, JobPayload, OutputDestination, WORKFLOW_RUN_TAG,
 };
 use aruna_core::structs::execution::job::local::{JobRecord, LocalAdmission, WorkspaceMode};
-use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::identity::auth::{AuthContext, SessionRef};
 use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::blob::BucketInfo;
@@ -357,6 +357,8 @@ impl LocalRunOperation {
         let config = &self.config;
         let mut spec = config.spec.clone();
         pin_outputs(&mut spec, config.node_id);
+        let session = (self.writer.as_ref()).and_then(|writer| writer.auth.session.as_ref());
+        let session = session.map(SessionRef::id_and_kind);
         let submit = SubmitExecutionOperation::new(ExecutionSubmission {
             spec,
             created_by: config.owner,
@@ -369,7 +371,8 @@ impl LocalRunOperation {
             serving: self.serving,
             now_ms: self.now_ms,
             local_admission: self.admission.clone(),
-        });
+        })
+        .with_session(session);
         self.step = RunStep::Submit;
         Ok(Next::Call(IoCall::child(submit)))
     }

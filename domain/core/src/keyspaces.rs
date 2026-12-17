@@ -367,6 +367,9 @@ pub const BACKEND_IMPORT_KEYSPACE: &str = "backend_imports";
 pub const IMPORTED_OBJECT_KEYSPACE: &str = "backend_import_objects";
 /// The backend version id of bytes at a path of a tenant's folders, keyed by location ulid.
 pub const BACKEND_VERSION_KEYSPACE: &str = "backend_versions";
+/// What proves the bytes at a path of a tenant's folders without a backend version, keyed by
+/// location ulid and page.
+pub const FILE_PROOF_KEYSPACE: &str = "file_proofs";
 /// What a write to an import folder will be, recorded before its bytes, keyed like its row.
 pub const IMPORT_INTENT_KEYSPACE: &str = "backend_import_intents";
 /// Earlier write patterns of an import rule that may still name its files, keyed by import id.
@@ -863,6 +866,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     BACKEND_IMPORT_KEYSPACE,
     IMPORTED_OBJECT_KEYSPACE,
     BACKEND_VERSION_KEYSPACE,
+    FILE_PROOF_KEYSPACE,
     IMPORT_INTENT_KEYSPACE,
     IMPORT_PATTERN_KEYSPACE,
     IMPORT_REMOVAL_KEYSPACE,

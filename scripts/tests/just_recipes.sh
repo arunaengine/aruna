@@ -146,7 +146,7 @@ run_recipe() {
     ARUNA_TEST_DEPLOY_ARUNA_BIN="${STUB_NODE_BIN:-$STUB_DIR/aruna}" \
     ARUNA_TEST_DEPLOY_DOCTOR_BIN="$STUB_DIR/aruna-doctor" \
     ARUNA_TEST_DEPLOY_BASE_PORT="${ARUNA_TEST_DEPLOY_BASE_PORT:-$BASE_PORT}" \
-    ARUNA_TEST_DEPLOY_READY_TIMEOUT_SECS=1 \
+    ARUNA_TEST_DEPLOY_READY_TIMEOUT_SECS="${RECIPE_READY_TIMEOUT:-1}" \
     just "$@" 2>&1
 }
 
@@ -423,7 +423,8 @@ test_readiness_contract() {
     "http://127.0.0.1:$ops_port/readyz"
   check_lacks "cluster readiness never waits on swagger" "$output" "swagger-ui"
 
-  output="$(run_recipe local-cluster nodes=1)"
+  # The stub needs a moment to exit, so the wait must outlast it to see the exit.
+  output="$(RECIPE_READY_TIMEOUT=30 run_recipe local-cluster nodes=1)"
   check_has "a dead node fails with its log path" "$output" "exited before it became ready"
 
   printf 'OPS_SOCKET_ADDRESS=127.0.0.1:13002\nSOCKET_ADDRESS=127.0.0.1:13000\n' \

@@ -19,6 +19,7 @@ pub enum StagingStrategy {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PortableSourceDescriptor {
     pub kind: SourceConnectorKind,
+    #[serde(serialize_with = "crate::ordered::map")]
     pub public_config: HashMap<String, String>,
     pub source_path: String,
     pub version_selector: Option<String>,

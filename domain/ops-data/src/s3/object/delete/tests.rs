@@ -2230,3 +2230,51 @@ fn table_deletes_classed() {
     let accepted = operation.next(read(Some(version.to_bytes().unwrap().into())));
     assert!(accepted.is_ok(), "{accepted:?}");
 }
+
+// Another version with the same id on this node keeps the summary and parts; the last removes them.
+#[test]
+fn shared_parts_kept() {
+    let version_id = Ulid::from_parts(7, 7);
+    let own = VersionKey::new("bucket", "sealed", version_id);
+    let own = MultipartObjectKey::owner(own).to_bytes().unwrap();
+    let other = VersionKey::new("copy", "sealed", version_id);
+    let other = MultipartObjectKey::owner(other).to_bytes().unwrap();
+    let owners = |rows: Vec<(Key, Value)>| IoResult::Page { rows, next: None };
+    let page = |prefix: Vec<u8>, limit| IoCall::Page {
+        space: OBJECT_METADATA_KEYSPACE,
+        prefix: prefix.into(),
+        after: None,
+        limit,
+    };
+    let owner_scan = page(MultipartObjectKey::owner_prefix(version_id).unwrap(), 1);
+
+    let mut kept = delete_pending(Ulid::nil(), version_id);
+    let version = VersionKey::new("bucket", "sealed", version_id);
+    let rows = vec![
+        (
+            BLOB_VERSIONS_KEYSPACE,
+            Key::from(version.to_bytes().unwrap()),
+        ),
+        (OBJECT_METADATA_KEYSPACE, Key::from(own)),
+    ];
+    assert_eq!(call(kept.delete_version_record()), IoCall::Delete(rows));
+    // With no managed copies left, the owner scan follows.
+    kept.remove_managed_copies().unwrap();
+    assert_eq!(call(kept.next(owners(Vec::new()))), owner_scan);
+    let others = owners(vec![(other.into(), Value::from(Vec::new()))]);
+    let after = call(kept.next(others));
+    assert!(
+        !matches!(after, IoCall::Delete(_)),
+        "the other owner keeps the rows"
+    );
+    assert_ne!(kept.state, DeleteObjectState::DeleteMultipartSummary);
+
+    let mut last = delete_pending(Ulid::nil(), version_id);
+    last.multipart_released().unwrap();
+    let summary = MultipartObjectKey::summary(version_id).to_bytes().unwrap();
+    let removed = call(last.next(owners(Vec::new())));
+    let row = (OBJECT_METADATA_KEYSPACE, Key::from(summary));
+    assert_eq!(removed, IoCall::Delete(vec![row]));
+    let parts = page(MultipartObjectKey::part_prefix(version_id).unwrap(), 10_000);
+    assert_eq!(call(last.next(IoResult::Done)), parts);
+}

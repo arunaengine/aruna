@@ -1060,3 +1060,27 @@ async fn binds_replica_owner() {
     .await;
     assert_eq!(err, Err(CatalogError::Forbidden));
 }
+
+// The run's session survives its stored encoding and the frame that copies the run to a holder.
+#[test]
+fn copies_keep_session() {
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+
+    let mut record = super::super::tests::sample_run();
+    record.session = Some(SessionRef {
+        sid: "portal-session".into(),
+        kind: SessionKind::Portal,
+        name: None,
+        via: None,
+    });
+    let stored = WorkflowRunRecord::from_bytes(&record.to_bytes().unwrap()).unwrap();
+    assert_eq!(stored, record);
+    let local = (record.node_id, record.realm_id);
+    let send = ReplicateLogOperation::new(record.run_id, local, 0);
+    let frames = send.frames(&record, &pages(1), None).unwrap();
+    let MetadataTransportMessage::StoreRunLog { run, .. } = decode_message(&frames[0]).unwrap()
+    else {
+        panic!("a store request");
+    };
+    assert_eq!(run.session, record.session);
+}

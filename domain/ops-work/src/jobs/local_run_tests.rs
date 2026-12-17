@@ -890,3 +890,38 @@ async fn runs_without_bucket() {
     };
     assert_eq!(version_id.as_deref(), Some(version.to_string().as_str()));
 }
+
+#[tokio::test]
+async fn keeps_owner_session() {
+    // The job keeps the owner's session for the reads of its inputs, with only its id and kind.
+    use aruna_core::structs::identity::auth::SessionKind;
+
+    let ctx = device_ctx();
+    let local = node(1);
+    let caller = owner(2);
+    let config = realm_config(local, RealmNodeKind::User { owner: caller });
+    write_config(&ctx, &config, local).await;
+    let mut auth = AuthContext::new(caller, REALM);
+    auth.session = Some(SessionRef {
+        sid: "portal-session".to_string(),
+        kind: SessionKind::Portal,
+        name: Some("Owner".to_string()),
+        via: Some(owner(3)),
+    });
+    let writer = Some(OutputWriter::submitter(auth));
+    let run = LocalRunOperation::new(run_config(local, caller), ctx.node_and_realm());
+    drive(run.with_writer(writer), &ctx)
+        .await
+        .expect("the owner's run is accepted");
+
+    let (records, _) = drive(ListJobsOperation::new(caller, None, 8, |_| true), &ctx)
+        .await
+        .unwrap();
+    let kept = SessionRef {
+        sid: "portal-session".to_string(),
+        kind: SessionKind::Portal,
+        name: None,
+        via: None,
+    };
+    assert_eq!(records[0].session, Some(kept));
+}

@@ -389,10 +389,10 @@ impl RecoverOperation {
             keep_row: self.alias().is_some(),
             copy_index: None,
         };
-        let (location, version, _) = self.hashed.clone().ok_or_else(Self::lost)?;
+        let (location, version, _, proof) = self.hashed.clone().ok_or_else(Self::lost)?;
         let size = location.blob_size;
         let committed = self.committed.clone().ok_or_else(Self::lost)?;
-        let file = (location, version);
+        let file = (location, version, proof);
         let put = put_operation((&self.job, &run), key, file, committed, fence);
         self.step = Step::Put { keep_head, size };
         match put {

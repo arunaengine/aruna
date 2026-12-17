@@ -255,10 +255,12 @@ impl Operation for ServeRequestOperation {
                 config_digest,
                 profile_id,
                 expected_revision,
+                metadata_bytes,
             } => {
                 let ask = ExportAsk::Profile {
                     profile_id,
                     expected_revision,
+                    metadata_bytes,
                 };
                 self.export(config_digest, ask)
             }

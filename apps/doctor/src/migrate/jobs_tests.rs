@@ -200,10 +200,11 @@ fn rewrites_legacy_exports() {
 }
 
 /// `bytes` with the one occurrence of `from` replaced by `to`.
-/// `record` as releases before the local admission stored it: without that last field.
+/// `record` as releases before the local admission stored it: without that field and the
+/// session, its last fields.
 fn unadmitted(record: &JobRecord) -> Vec<u8> {
     let bytes = record.to_bytes().unwrap();
-    bytes[..bytes.len() - 1].to_vec()
+    bytes[..bytes.len() - 2].to_vec()
 }
 
 fn splice(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
@@ -439,4 +440,188 @@ fn rewrites_later_kinds() {
     let again = migrate_output(path.to_str().unwrap()).unwrap();
     assert_eq!(again.jobs_rewritten, 0);
     assert_eq!(read(&path, JOB_KEYSPACE), jobs);
+}
+
+// A job of layout 1 and the read grant of its input gain an empty session; the rest keeps its
+// bytes, the plan digest included, and a second run changes nothing.
+#[test]
+fn sessionless_jobs_rewritten() {
+    use crate::migrate::tests::strip;
+    use aruna_core::structs::execution::job::family::SubmissionId;
+    use aruna_core::structs::storage::read_grant::{GrantScope, READ_OPERATION, ReadGrant};
+    use aruna_core::structs::storage::replication::VersionedObjectArn;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let holder = iroh::SecretKey::from_bytes(&[9u8; 32]);
+    let node = iroh::SecretKey::from_bytes(&[8u8; 32]).public();
+    let group = Ulid::from_bytes([7u8; 16]);
+    let version = Ulid::from_bytes([6u8; 16]);
+    let grant = ReadGrant {
+        realm_id: REALM,
+        issuer: holder.public(),
+        submission_id: SubmissionId([5u8; 32]),
+        user_id: UserId::nil(REALM),
+        restrictions: None,
+        scope: GrantScope::Version(VersionedObjectArn {
+            realm_id: REALM,
+            node_id: holder.public(),
+            bucket: "data".to_string(),
+            key: "table.csv".to_string(),
+            version,
+        }),
+        operations: vec![READ_OPERATION.to_string()],
+        expires_at: 99,
+        session: None,
+    };
+    let input = CapturedInput {
+        destination_key: "inputs/table.csv".to_string(),
+        source_node_id: holder.public(),
+        version_id: version,
+        content: InputContent::Blake3([5u8; 32]),
+        bytes: 42,
+        policies: Vec::new(),
+        source_group_id: group,
+        public: false,
+        link: None,
+        source_pin: None,
+        served_by: None,
+        database: None,
+        releases: Vec::new(),
+        releases_complete: false,
+        grant: Some(grant.clone().sign(&holder).unwrap()),
+    };
+    let job_id = JobId::from_bytes([3u8; 16]);
+    let payload = JobPayload::Execution(execution(group));
+    let mut record = JobRecord::new(job_id, payload, UserId::nil(REALM), node, 5, 5, None);
+    record.captured_inputs = vec![input];
+    // Layout 1 stored no session in the record or in its grants, each one's last field.
+    let bytes = record.to_bytes().unwrap();
+    let grant_bytes = postcard::to_allocvec(&grant).unwrap();
+    let stored = strip(&bytes[..bytes.len() - 1], &grant_bytes, 1);
+    write(&path, JOB_KEYSPACE, vec![(&job_record_key(job_id), stored)]);
+
+    let output = migrate_output(path.to_str().unwrap()).unwrap();
+
+    assert_eq!((output.jobs_scanned, output.jobs_rewritten), (1, 1));
+    let jobs = read(&path, JOB_KEYSPACE);
+    let migrated = JobRecord::from_bytes(&jobs[job_record_key(job_id).as_ref()]).unwrap();
+    assert_eq!(migrated, record);
+    let again = migrate_output(path.to_str().unwrap()).unwrap();
+    assert_eq!(again.jobs_rewritten, 0);
+    assert_eq!(read(&path, JOB_KEYSPACE), jobs);
+}
+
+/// The one hash a fixture location holds before [`with_hashes`] splices in the seven.
+const MARKER: &str = "splice-marker";
+
+/// An export artifact whose location holds only the marker hash.
+fn artifact() -> aruna_core::structs::execution::job::input::ArtifactRef {
+    use aruna_core::structs::execution::job::input::ArtifactRef;
+    use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
+    use aruna_core::structs::storage::format::StoredFormat;
+
+    ArtifactRef {
+        location: BackendLocation {
+            backend: BackendRef::node_default(),
+            storage_class: Some("STANDARD".to_string()),
+            root: "/data".to_string(),
+            storage_bucket: "aruna".to_string(),
+            backend_path: "exports/crate.zip".to_string(),
+            ulid: Ulid::from_bytes([6u8; 16]),
+            format: StoredFormat::default(),
+            created_by: UserId::nil(REALM),
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            staging: false,
+            partial: false,
+            blob_size: 4_096,
+            hashes: std::collections::HashMap::from([(MARKER.to_string(), vec![0xab; 3])]),
+        },
+        blake3: [1u8; 32],
+        size: 4_096,
+        expires_at_ms: 9_000,
+    }
+}
+
+/// `row` with the marker hash replaced by the seven hashes a normal write stores, in a fixed
+/// order; a map encodes them again in an order of its own.
+fn with_hashes(row: &[u8]) -> Vec<u8> {
+    use aruna_core::structs::checksum::{
+        HASH_BLAKE3, HASH_CRC32, HASH_CRC32C, HASH_CRC64NVME, HASH_MD5, HASH_SHA1, HASH_SHA256,
+    };
+
+    // A slice encodes with its length, as a map does; an array would not.
+    let marker = postcard::to_allocvec(&[(MARKER, vec![0xabu8; 3])][..]).unwrap();
+    let seven = [
+        (HASH_BLAKE3, vec![1u8; 32]),
+        (HASH_CRC32, vec![2; 4]),
+        (HASH_CRC32C, vec![3; 4]),
+        (HASH_CRC64NVME, vec![4; 8]),
+        (HASH_SHA1, vec![5; 20]),
+        (HASH_SHA256, vec![6; 32]),
+        (HASH_MD5, vec![7; 16]),
+    ];
+    splice(row, &marker, &postcard::to_allocvec(&seven[..]).unwrap())
+}
+
+#[test]
+fn keeps_hashed_locations() {
+    // Rows whose location keeps the seven hashes in an order a map need not repeat read whole:
+    // current ones stay, the cleanup row gains its flag, nothing is unknown, a rerun changes none.
+    use aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE;
+    use aruna_core::structs::storage::blob::{BlobCleanupWork, WriteOwner};
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let export_id = JobId::from_bytes([1u8; 16]);
+    let mut record = export_job(export_id);
+    let Some(JobResultPayload::ExportRoCrate(result)) = &mut record.result else {
+        panic!("an export job holds an export result");
+    };
+    result.artifact = Some(artifact());
+    let job = with_hashes(&record.to_bytes().unwrap());
+    // The artifact is the checkpoint's last field, empty by default.
+    let empty = postcard::to_allocvec(&ExportCheckpoint::default()).unwrap();
+    let filled = postcard::to_allocvec(&Some(artifact())).unwrap();
+    let state = with_hashes(&[&empty[..empty.len() - 1], filled.as_slice()].concat());
+    let owner = WriteOwner::Blob {
+        blake3: [4u8; 32],
+        realm_id: REALM,
+        ttl_ms: 9,
+        announce: true,
+    };
+    let location = artifact().location;
+    let work = BlobCleanupWork::ReconcileWrite { location, owner };
+    let work = with_hashes(&work.to_bytes().unwrap());
+    // Before the announced flag a cleanup row ended with the field before it.
+    let old_work = work[..work.len() - 1].to_vec();
+    write(
+        &path,
+        JOB_KEYSPACE,
+        vec![(&job_record_key(export_id), job.clone())],
+    );
+    write(
+        &path,
+        JOB_STATE_KEYSPACE,
+        vec![(&export_id.to_bytes(), state.clone())],
+    );
+    write(&path, BLOB_CLEANUP_KEYSPACE, vec![(b"work", old_work)]);
+    let rows = || {
+        let keyspaces = [JOB_KEYSPACE, JOB_STATE_KEYSPACE, BLOB_CLEANUP_KEYSPACE];
+        keyspaces.map(|name| read(&path, name))
+    };
+
+    let first = migrate_output(path.to_str().unwrap()).unwrap();
+    let after = rows();
+    let second = migrate_output(path.to_str().unwrap()).unwrap();
+
+    assert_eq!(
+        (first.unknown_rows.len(), second.unknown_rows.len()),
+        (0, 0)
+    );
+    assert_eq!((first.jobs_rewritten, first.checkpoints_rewritten), (0, 0));
+    assert_eq!(after[0][job_record_key(export_id).as_ref()], job);
+    assert_eq!(after[1][export_id.to_bytes().as_slice()], state);
+    assert_eq!(after[2][b"work".as_slice()], work);
+    assert_eq!(rows(), after);
 }

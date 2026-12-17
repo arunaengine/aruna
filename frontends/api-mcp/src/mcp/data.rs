@@ -1248,7 +1248,8 @@ pub(super) fn map_get_error(error: GetObjectError) -> CallToolResult {
         error @ (GetObjectError::ReferenceSourceChanged
         | GetObjectError::ReferenceChecksumMismatch
         | GetObjectError::ReferenceAdvanceExhausted
-        | GetObjectError::SpoolBudgetExhausted) => {
+        | GetObjectError::SpoolBudgetExhausted
+        | GetObjectError::FileChanged) => {
             server_error(crate::error::ServerError::Conflict(error.to_string()))
         }
         GetObjectError::GovernedUnavailable => server_error(crate::error::ServerError::Forbidden),

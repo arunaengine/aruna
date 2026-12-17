@@ -900,6 +900,7 @@ fn follows_child_here() {
     };
     let submit = SubmitExternalOperation::new(submission, Some(ingress()))
         .disallow_encrypted(true)
+        .with_writer(Some(OutputWriter::submitter(creator_auth(&run))))
         .local_family(true);
     let submitted = task.next(IoResult::Values(vec![None]));
     assert_eq!(submitted, Ok(Next::Call(IoCall::child(submit))));
@@ -928,4 +929,67 @@ fn follows_child_here() {
     let cancel = CancelFamilyOperation::new(&creator_auth(&run), job_id, None, Some(serving), 0);
     let tasks = child(Ok::<_, CatalogError>(vec![stored]));
     assert_eq!(stop.next(tasks), Ok(Next::Call(IoCall::child(cancel))));
+}
+
+// A task submits its child as the run's creator, session included: the realm path names that
+// writer, whose session the admitted spec keeps, and the local path hands it to the device run.
+#[test]
+fn child_keeps_session() {
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+
+    let mut run = sample_run();
+    run.session = Some(SessionRef {
+        sid: "portal-session".into(),
+        kind: SessionKind::Portal,
+        name: None,
+        via: None,
+    });
+    let writer = OutputWriter::submitter(creator_auth(&run));
+    assert_eq!(writer.auth.session, run.session);
+    for local_only in [false, true] {
+        run.local_only = local_only;
+        let mut start = start_task();
+        start.direct_inputs.clear();
+        start.staged_files.clear();
+        let key = task_key_of(&start.task_key_seed);
+        let spec = task_spec(&run, &start, &key).expect("child spec");
+        let keyed = child_key(run.run_id, &key, task_number(&start), start.attempt);
+        let child = match local_only {
+            false => {
+                let submission = ExternalSubmission {
+                    spec,
+                    created_by: run.created_by,
+                    scope: SubmissionScope::Keyed(keyed),
+                    workspace_mode: WorkspaceMode::None,
+                    workspace_bucket: None,
+                    retention_ms: RETENTION_MS,
+                    auth_token: None,
+                };
+                let submit = SubmitExternalOperation::new(submission, Some(ingress()))
+                    .with_precaptured(run.captured_remote.clone())
+                    .with_path_restrictions(run.path_restrictions.clone())
+                    .with_disabled(BTreeSet::new())
+                    .disallow_encrypted(!run.protected)
+                    .with_writer(Some(writer.clone()))
+                    .local_family(true);
+                IoCall::child(submit)
+            }
+            true => {
+                let config = LocalExecutionConfig {
+                    spec,
+                    owner: run.created_by,
+                    node_id: run.node_id,
+                    idempotency_key: Some(keyed),
+                    workspace_mode: WorkspaceMode::None,
+                    retention_ms: RETENTION_MS,
+                };
+                let local = LocalRunOperation::new(config, None)
+                    .with_disabled(BTreeSet::new())
+                    .with_writer(Some(writer.clone()));
+                IoCall::child(local)
+            }
+        };
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start));
+        assert_eq!(task.submit(), Ok(Next::Call(child)), "local {local_only}");
+    }
 }

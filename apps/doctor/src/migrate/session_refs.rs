@@ -18,6 +18,10 @@ pub(super) const SESSION_REF: &str = "SessionRef";
 /// variant, which has no serde name; a listed struct lacks its later fields.
 pub(super) type Layout = &'static [(&'static str, usize)];
 
+/// Job records, job specs and read grants as layout 1 stored them, before the submitter's session.
+pub(super) const LAYOUT_ONE: Layout =
+    &[("JobRecord", 29), ("LogicalJobSpec", 19), ("ReadGrant", 8)];
+
 /// Decodes `bytes` as `T` with every struct `layout` names stored with only its first fields.
 /// All bytes must be used.
 pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8], layout: Layout) -> postcard::Result<T> {

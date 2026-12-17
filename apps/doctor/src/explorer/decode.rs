@@ -622,6 +622,7 @@ fn decode_object_metadata(key: &[u8], value: &[u8]) -> DecodedValue {
                 DecodedValue::MultipartObjectPart { data }
             })
         }
+        Ok(MultipartObjectKey::Owner { .. }) => raw_value(value, None),
         Err(error) => raw_value(value, Some(error.to_string())),
     }
 }

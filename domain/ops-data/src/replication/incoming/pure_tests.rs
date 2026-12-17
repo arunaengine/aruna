@@ -41,7 +41,7 @@ use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::{QuotaConfig, RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobCleanupWork, BlobLocationKey, BlobVersion, BlobVersionState,
-    BucketInfo, CurrentVersionPointer, HashIndex, WriteOwner,
+    BucketInfo, CurrentVersionPointer, HashIndex, VersionKey, WriteOwner,
 };
 use aruna_core::structs::storage::cleanup::ReclaimCandidateKey;
 use aruna_core::structs::storage::multipart::MultipartObjectKey;
@@ -331,6 +331,9 @@ async fn refused_copy_absent() {
                 effects = target.step(Event::SubOperation(SubOperationEvent::GroupRoutingLoaded {
                     result: Box::new(Ok(GroupRoutingInputs::default())),
                 }));
+            }
+            [effect] if matches!(effect.as_blob(), Some(BlobEffect::StatCopy { .. })) => {
+                effects = target.step(Event::blob(BlobEvent::CopyStat { exists: true }));
             }
             _ => break,
         }
@@ -791,7 +794,14 @@ fn existing_version_skips() {
         manifest.created_by,
         None,
     );
-    let effects = op.next(row(Some(version.to_bytes().unwrap().into())));
+    op.next(row(Some(version.to_bytes().unwrap().into())))
+        .unwrap();
+    let effects = op.next(row(Some(make_location().to_bytes().unwrap().into())));
+    assert!(matches!(
+        asked(&effects).as_blob(),
+        Some(BlobEffect::StatCopy { .. })
+    ));
+    let effects = op.next(blob(BlobEvent::CopyStat { exists: true }));
     assert_eq!(op.state, IncomingVersionState::SendNegotiation);
     assert!(matches!(
         message_from_effect(asked(&effects)),
@@ -799,6 +809,68 @@ fn existing_version_skips() {
             ReplicationNegotiationResult::AlreadyReplicatedVersion
         )
     ));
+}
+
+#[test]
+fn missing_key_skipped() {
+    // A routed key whose copy was just reported missing is not looked up again.
+    let (mut op, effects) = probe_backend(Vec::new(), GroupRoutingInputs::default());
+    op.missing_key = Some(BlobLocationKey::from_bytes(&probed_key(&effects)).unwrap());
+    let effects = op.read_existing_blob();
+    assert!(matches!(
+        message_from_effect(asked(&effects)),
+        VersionReplicationMessage::VersionNegotiationResponse(
+            ReplicationNegotiationResult::NeedBlobVersion
+        )
+    ));
+}
+
+#[test]
+fn missing_copy_transfers() {
+    // A version and a location row whose file is gone hold no copy, so the bytes are asked for.
+    let manifest = make_manifest(ReplicationItemKind::Materialized);
+    let mut op = IncomingVersionOperation::new(
+        Ulid::from_parts(6, 7),
+        iroh::SecretKey::from_bytes(&[67; 32]).public(),
+        test_realm_id(),
+        manifest.clone(),
+    );
+    let _effects = advance_version_lookup(&mut op, test_group_id());
+    // Off the routed backend, so the routed key is looked up after the version's key.
+    let version = BlobVersion::materialized(
+        manifest.blob.as_ref().unwrap().hash,
+        BackendRef::Node("old".to_string()),
+        EncodingClass::Raw,
+        manifest.created_at,
+        manifest.created_by,
+        None,
+    );
+    op.next(row(Some(version.to_bytes().unwrap().into())))
+        .unwrap();
+    for state in [
+        IncomingVersionState::StatReplacedCopy,
+        IncomingVersionState::StatExistingCopy,
+    ] {
+        let effects = op.next(row(Some(make_location().to_bytes().unwrap().into())));
+        assert_eq!(op.state, state);
+        assert!(matches!(
+            asked(&effects).as_blob(),
+            Some(BlobEffect::StatCopy { .. })
+        ));
+        let effects = op.next(blob(BlobEvent::CopyStat { exists: false }));
+        if state == IncomingVersionState::StatReplacedCopy {
+            assert_eq!(op.state, IncomingVersionState::ReadQuotaConfig);
+            op.next(row(None)).unwrap();
+            continue;
+        }
+        assert_eq!(op.existing_blob_location, None);
+        assert!(matches!(
+            message_from_effect(asked(&effects)),
+            VersionReplicationMessage::VersionNegotiationResponse(
+                ReplicationNegotiationResult::NeedBlobVersion
+            )
+        ));
+    }
 }
 
 #[test]
@@ -1313,6 +1385,12 @@ fn replacement_cleans_metadata() {
         &effects,
         Ok(Next::Call(IoCall::Page { space, .. })) if *space == OBJECT_METADATA_KEYSPACE
     ));
+    let effects = op.next(page(Vec::new(), None));
+    assert_eq!(op.state, IncomingVersionState::ReadReplacedMetadata);
+    assert!(matches!(
+        &effects,
+        Ok(Next::Call(IoCall::Page { space, .. })) if *space == OBJECT_METADATA_KEYSPACE
+    ));
 
     let part_key = MultipartObjectKey::part(version_id, 3).to_bytes().unwrap();
     let effects = op.next(page(
@@ -1347,6 +1425,47 @@ fn replacement_cleans_metadata() {
         &effects,
         Ok(Next::Call(IoCall::Read(reads))) if reads[0].0 == BLOB_HEAD_KEYSPACE
     ));
+}
+
+// A version with the same id in another bucket keeps the summary and parts a replacement shares.
+#[test]
+fn replacement_keeps_shared() {
+    let manifest = make_manifest(ReplicationItemKind::Materialized);
+    let version_id = manifest.version_id;
+    let owner = |bucket: &str| {
+        let version = VersionKey::new(bucket, &manifest.key, version_id);
+        MultipartObjectKey::owner(version).to_bytes().unwrap()
+    };
+    let (own, other) = (owner(manifest.bucket.as_str()), owner("copy"));
+    let mut op = IncomingVersionOperation::new(
+        Ulid::from_parts(14, 14),
+        iroh::SecretKey::from_bytes(&[71; 32]).public(),
+        test_realm_id(),
+        manifest,
+    );
+    op.destination_group_id = Some(test_group_id());
+    op.replaced_version = Some(BlobVersion::materialized(
+        [9u8; 32],
+        BackendRef::node_default(),
+        EncodingClass::Raw,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1600000060),
+        test_user_id(),
+        None,
+    ));
+
+    op.read_replaced_metadata().unwrap();
+    let owners = vec![
+        (own.clone().into(), Value::from(Vec::new())),
+        (other.into(), Value::from(Vec::new())),
+    ];
+    let Ok(Next::Call(IoCall::Delete(deletes))) = op.next(page(owners, None)) else {
+        panic!("expected the replacement delete without the shared rows")
+    };
+    let metadata: Vec<_> = (deletes.iter())
+        .filter(|(key_space, _)| *key_space == OBJECT_METADATA_KEYSPACE)
+        .map(|(_, key)| key.as_ref().to_vec())
+        .collect();
+    assert_eq!(metadata, vec![own]);
 }
 
 #[test]
@@ -1783,7 +1902,9 @@ fn full_backend_dedupes() {
 
     let _effects = advance_version_lookup(&mut op, group_id);
     advance_blob_lookup(&mut op).unwrap();
-    let effects = op.next(row(Some(existing.to_bytes().unwrap().into())));
+    op.next(row(Some(existing.to_bytes().unwrap().into())))
+        .unwrap();
+    let effects = op.next(blob(BlobEvent::CopyStat { exists: true }));
 
     assert_eq!(op.state, IncomingVersionState::SendNegotiation);
     assert!(matches!(
@@ -2364,6 +2485,7 @@ fn metadata_waits_approval() {
     let (mut op, _) = probe_backend(Vec::new(), GroupRoutingInputs::default());
     op.next(row(Some(make_location().to_bytes().unwrap().into())))
         .unwrap();
+    op.next(blob(BlobEvent::CopyStat { exists: true })).unwrap();
     let stream_id = op.stream_id;
     let effects = op.next(blob(BlobEvent::MessageSent { stream_id }));
     assert!(matches!(
@@ -2471,6 +2593,7 @@ fn keeps_loaded_inputs() {
 
     op.next(row(Some(location.to_bytes().unwrap().into())))
         .unwrap();
+    op.next(blob(BlobEvent::CopyStat { exists: true })).unwrap();
 
     assert_eq!(
         op.negotiation_result,
@@ -3519,6 +3642,7 @@ fn reclaim_uses_enqueue() {
     ));
 
     op.read_replaced_metadata().unwrap();
+    op.next(page(Vec::new(), None)).unwrap();
     let part_key = MultipartObjectKey::part(version_id, 3).to_bytes().unwrap();
     op.next(page(vec![(part_key.into(), vec![1u8].into())], None))
         .unwrap();
@@ -4024,6 +4148,8 @@ fn replacement_drops_envelope() {
         Some(vec![2; 9].into()),
     ]))
     .unwrap();
+    assert_eq!(op.state, IncomingVersionState::ReadReplacedOwners);
+    op.next(page(Vec::new(), None)).unwrap();
     assert_eq!(op.state, IncomingVersionState::ReadReplacedMetadata);
     let effects = op.next(page(Vec::new(), None));
     let Ok(Next::Call(IoCall::Delete(deletes))) = &effects else {

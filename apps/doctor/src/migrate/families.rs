@@ -8,12 +8,13 @@ use super::jobs::LegacyInput;
 use super::prune_index::family_of;
 use super::session_refs;
 use super::tombstones::{Remains, Stated};
-use super::{Rewrites, decode_error, rewritten};
+use super::{Rewrites, decode_error, existing, rewritten};
 use crate::explorer::ExplorerError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    FAMILY_ALIAS_KEYSPACE, FAMILY_RECORD_KEYSPACE, JOB_ENTRY_KEYSPACE, JOB_KEYSPACE,
-    JOB_RESERVATION_KEYSPACE, RUN_CRATE_KEYSPACE,
+    DEDUP_INDEX_KEYSPACE, FAMILY_ALIAS_KEYSPACE, FAMILY_CONFLICT_KEYSPACE, FAMILY_PENDING_KEYSPACE,
+    FAMILY_RECORD_KEYSPACE, JOB_ENTRY_KEYSPACE, JOB_KEYSPACE, JOB_RESERVATION_KEYSPACE,
+    RUN_CRATE_KEYSPACE,
 };
 use aruna_core::structs::execution::job::family::{
     EffectiveResources, JobAdmissionRecord, JobFamilyId, JobFamilyRecord, JobRecordEnvelope,
@@ -22,12 +23,12 @@ use aruna_core::structs::execution::job::family::{
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::{ExecutionSpec, JobPayload};
 use aruna_core::structs::execution::job::local::{
-    JobRecord, RunCrateStatus, cleanup_job_id, job_entry_prefix,
+    JobRecord, RunCrateStatus, cleanup_job_id, job_entry_prefix, parse_dedup_value,
 };
 use aruna_core::structs::execution::job::record_rows::{
     ConflictRecord, PendingNeed, PendingRecord,
 };
-use aruna_core::structs::execution::job::rows::prune_delete_entries;
+use aruna_core::structs::execution::job::rows::{dedup_index_key, prune_delete_entries};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -47,13 +48,16 @@ const LAUNCH: u8 = 3;
 const RECEIPT: u8 = 4;
 
 /// A row of a family keyspace: an envelope first, then fields alpha.134 stored the same way.
+/// `Legacy` is the row's shape before the bounded result tails of updates.
 pub(super) trait Held: Serialize + DeserializeOwned {
     type Tail: Serialize + DeserializeOwned;
+    type Legacy: Serialize + DeserializeOwned;
     fn envelope(&self) -> &JobRecordEnvelope;
 }
 
 impl Held for JobRecordEnvelope {
     type Tail = ();
+    type Legacy = super::LegacyEnvelope;
     fn envelope(&self) -> &JobRecordEnvelope {
         self
     }
@@ -61,6 +65,7 @@ impl Held for JobRecordEnvelope {
 
 impl Held for PendingRecord {
     type Tail = (PendingNeed, u64, u32);
+    type Legacy = super::LegacyPending;
     fn envelope(&self) -> &JobRecordEnvelope {
         &self.envelope
     }
@@ -68,6 +73,7 @@ impl Held for PendingRecord {
 
 impl Held for ConflictRecord {
     type Tail = ([u8; 32], u64, Option<NodeId>);
+    type Legacy = super::LegacyConflict;
     fn envelope(&self) -> &JobRecordEnvelope {
         &self.envelope
     }
@@ -96,6 +102,8 @@ pub(super) struct Removal {
     families: BTreeSet<[u8; 64]>,
     jobs: BTreeSet<JobId>,
     executions: BTreeSet<Ulid>,
+    /// The submitted job of each physical job a receipt names.
+    submitted: BTreeMap<JobId, JobId>,
     /// What each removed family with records leaves, as a finished prune leaves it.
     remains: BTreeMap<[u8; 64], Remains>,
     /// Stored keys to delete, by keyspace.
@@ -104,14 +112,17 @@ pub(super) struct Removal {
     pub(super) run_crates: usize,
 }
 
-/// The spec and launch rows of one family keyspace; every current row adds its evidence.
+/// The spec and launch rows of family keyspace `name`; every current row adds its evidence.
 pub(super) fn scan<T: Held>(
     db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    name: &str,
     evidence: &mut Evidence,
 ) -> Result<Vec<Candidate>, ExplorerError> {
     let mut candidates = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    let Some(keyspace) = existing(db, name)? else {
+        return Ok(candidates);
+    };
+    for entry in db.read_tx().iter(&keyspace) {
         let (key, value) = entry.into_inner()?;
         let current = exact::<T>(&value).map(|held| held.envelope().clone());
         if let Some(envelope) = &current {
@@ -187,7 +198,9 @@ impl Removal {
         if self.is_empty() {
             return Ok(());
         }
-        let keyspace = db.keyspace(name, KeyspaceCreateOptions::default)?;
+        let Some(keyspace) = existing(db, name)? else {
+            return Ok(());
+        };
         for entry in db.read_tx().iter(&keyspace) {
             let (key, value) = entry.into_inner()?;
             let family = key.get(offset..offset + 64);
@@ -195,6 +208,10 @@ impl Removal {
             let Some(family) = family.filter(|family| self.families.contains(family)) else {
                 continue;
             };
+            // A row is deleted only once it reads in a known shape, as every other row is.
+            if !removable(name, &value) {
+                return Err(decode_error(name, &key, "matches no known shape"));
+            }
             match name {
                 FAMILY_ALIAS_KEYSPACE if self.alias_job(&key, &family) => continue,
                 FAMILY_RECORD_KEYSPACE => {
@@ -255,6 +272,7 @@ impl Removal {
                     self.add_stored(db, name, &key)?;
                 }
             }
+            self.add_dedup(db, &record)?;
             let entries = db.keyspace(JOB_ENTRY_KEYSPACE, KeyspaceCreateOptions::default)?;
             for entry in db
                 .read_tx()
@@ -303,6 +321,16 @@ impl Removal {
         self.rows.get(name).is_some_and(|keys| keys.contains(key))
     }
 
+    /// Whether this removal deletes job `job_id`, as a job of a removed family.
+    pub(super) fn deletes(&self, job_id: JobId) -> bool {
+        self.jobs.contains(&job_id)
+    }
+
+    /// The job that physical job `job_id` was submitted as, when a removed receipt names it.
+    pub(super) fn submitted(&self, job_id: JobId) -> Option<JobId> {
+        self.submitted.get(&job_id).copied()
+    }
+
     /// Deleted rows by keyspace.
     pub(super) fn counts(&self) -> BTreeMap<String, usize> {
         self.rows
@@ -336,6 +364,27 @@ impl Removal {
         Ok(())
     }
 
+    /// Adds the dedup row of `record` while it still names that job. A finished job gave it up
+    /// already, an unfinished cleanup or run crate job still holds it.
+    fn add_dedup(
+        &mut self,
+        db: &OptimisticTxDatabase,
+        record: &JobRecord,
+    ) -> Result<(), ExplorerError> {
+        let Some(dedup_key) = &record.dedup_key else {
+            return Ok(());
+        };
+        let key = dedup_index_key(record.created_by, dedup_key);
+        let keyspace = db.keyspace(DEDUP_INDEX_KEYSPACE, KeyspaceCreateOptions::default)?;
+        let Some(value) = db.read_tx().get(&keyspace, key.as_ref())? else {
+            return Ok(());
+        };
+        if parse_dedup_value(&value).is_ok_and(|(job_id, _)| job_id == record.job_id) {
+            self.add(DEDUP_INDEX_KEYSPACE, &key);
+        }
+        Ok(())
+    }
+
     /// The rows a finished prune at `now_ms` leaves of each removed family with records.
     pub(super) fn tombstones(&self, now_ms: u64) -> Result<Vec<TombstoneRows>, ExplorerError> {
         (self.remains.iter())
@@ -360,9 +409,10 @@ impl Removal {
 
     /// Claims name a logical job; receipts name the physical job and execution on this node.
     fn record_jobs(&mut self, value: &[u8]) {
-        if let Some((physical_job_id, execution_id)) = compute::receipt_jobs(value) {
+        if let Some((physical_job_id, execution_id, job_id)) = compute::receipt_jobs(value) {
             self.jobs.insert(physical_job_id);
             self.executions.insert(execution_id);
+            self.submitted.insert(physical_job_id, job_id);
             return;
         }
         let Ok(envelope) = postcard::from_bytes::<JobRecordEnvelope>(value) else {
@@ -375,10 +425,31 @@ impl Removal {
             JobFamilyRecord::Receipt(receipt) => {
                 self.jobs.insert(receipt.physical_job_id);
                 self.executions.insert(receipt.execution_id);
+                self.submitted
+                    .insert(receipt.physical_job_id, receipt.job_id);
             }
             _ => {}
         }
     }
+}
+
+/// Whether a row of family keyspace `name` reads in a layout this migration knows: the current
+/// one, the legacy one it rewrites, or one whose families it deletes. Other keyspaces hold no
+/// record envelope.
+fn removable(name: &str, value: &[u8]) -> bool {
+    match name {
+        FAMILY_RECORD_KEYSPACE => known::<JobRecordEnvelope>(value),
+        FAMILY_PENDING_KEYSPACE => known::<PendingRecord>(value),
+        FAMILY_CONFLICT_KEYSPACE => known::<ConflictRecord>(value),
+        _ => true,
+    }
+}
+
+fn known<T: Held>(value: &[u8]) -> bool {
+    exact::<T>(value).is_some()
+        || exact::<T::Legacy>(value).is_some()
+        || compute::known_record::<T::Tail>(value)
+        || old_envelope::<(OldEnvelope, T::Tail)>(value).is_some()
 }
 
 /// Whether a run crate status names a crate document that was or may have been written.
@@ -469,11 +540,10 @@ impl Candidate {
     }
 }
 
-/// `T` read from `value` when it encodes back to the same bytes.
-pub(super) fn exact<T: Serialize + DeserializeOwned>(value: &[u8]) -> Option<T> {
-    let decoded = postcard::from_bytes::<T>(value).ok()?;
-    let bytes = postcard::to_allocvec(&decoded).ok()?;
-    (bytes == value).then_some(decoded)
+/// `T` read from `value` with every byte used. Encoding it again proves nothing more and fails
+/// on a valid row: a map field comes out in another order.
+pub(super) fn exact<T: DeserializeOwned>(value: &[u8]) -> Option<T> {
+    session_refs::decode::<T>(value, &[]).ok()
 }
 
 /// `PlannedInput` as alpha.134 stored it, before the content identity.

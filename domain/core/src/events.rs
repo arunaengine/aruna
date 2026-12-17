@@ -536,11 +536,13 @@ pub enum BlobEvent {
         next: Option<String>,
     },
     /// `version` names the bytes read on a backend that keeps versions; `etag` is the
-    /// backend's ETag of the bytes read, when it reports one.
+    /// backend's ETag of the bytes read, when it reports one. `blocks` are the BLAKE3 hashes of
+    /// each proof block, made where reads cannot be held to the ETag.
     ExternalHashed {
         location: BackendLocation,
         version: Option<String>,
         etag: Option<String>,
+        blocks: Option<Vec<[u8; 32]>>,
     },
     /// Whether a file is at the path, and its version id on a backend that keeps versions.
     PlainStat {
