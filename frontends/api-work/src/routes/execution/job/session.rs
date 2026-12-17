@@ -48,7 +48,7 @@ use utoipa_axum::routes;
 
 use crate::auth::UnrestrictedAuth;
 use crate::auth::{blob_permission_path, ensure_permission};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::jobs::{JobStatusResponse, job_status_response};
 use crate::jobs::{owned_session_job, session_call};
 use crate::lookup::bucket_info;
@@ -399,7 +399,7 @@ like cancel.
     request_body(content = SubmitCellRequest, example = json!({"cell_id": "cell-1", "code": "print('hello')"})),
     responses(
         (status = 202, description = "The cell was queued", body = SubmitCellResponse, example = json!({"cell_id": "cell-1", "position": 1})),
-        (status = 400, description = "An invalid cell id or oversized code", body = ErrorResponse),
+        (status = 400, description = "Malformed body, an invalid cell id or oversized code", body = ErrorResponse),
         (status = 403, description = "The token is path-restricted or belongs to another realm", body = ErrorResponse),
         (status = 404, description = "No such session job, or it was submitted by somebody else", body = ErrorResponse),
         (status = 409, description = "The session is not ready, or that cell is busy", body = ErrorResponse),
@@ -412,7 +412,7 @@ pub async fn submit_cell(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(job_id): Path<String>,
-    Json(request): Json<SubmitCellRequest>,
+    JsonBody(request): JsonBody<SubmitCellRequest>,
 ) -> ServerResult<Response> {
     let (record, physical_job_id) = owned_session_job(&state, &auth, &job_id)
         .await
@@ -566,7 +566,7 @@ like cancel, and each source additionally needs the caller's read permission on 
             "pending": [{"dest_key": "data/genomes/ref.fna", "job_id": "01JJCPYJB00123456789ABCDEF", "source_node_id": "node-1"}],
             "failed": []
         })),
-        (status = 400, description = "An invalid destination key, too many items, or a source on another node", body = ErrorResponse),
+        (status = 400, description = "Malformed body, an invalid destination key, too many items, or a source on another node", body = ErrorResponse),
         (status = 403, description = "The token is path-restricted, the caller may not read a source, or a source's placement policy does not allow the session's execution site", body = ErrorResponse),
         (status = 404, description = "No such session job, or it was submitted by somebody else", body = ErrorResponse),
         (status = 409, description = "The session has ended", body = ErrorResponse),
@@ -578,7 +578,7 @@ pub async fn stage_inputs(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(job_id): Path<String>,
-    Json(request): Json<SessionInputsRequest>,
+    JsonBody(request): JsonBody<SessionInputsRequest>,
 ) -> ServerResult<Response> {
     let (record, physical_job_id) = owned_session_job(&state, &auth, &job_id)
         .await

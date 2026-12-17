@@ -370,13 +370,12 @@ async fn read_jobs(storage: &StorageHandle) -> Vec<(Vec<u8>, BlobJobRecord)> {
         })
         .await
     {
+        // A row that does not decode stays queued; only readable jobs are returned.
         Event::Storage(StorageEvent::IterResult { values, .. }) => values
             .into_iter()
-            .map(|(key, value)| {
-                (
-                    key.to_vec(),
-                    BlobJobRecord::from_bytes(&value).expect("replication job decodes"),
-                )
+            .filter_map(|(key, value)| {
+                let job = BlobJobRecord::from_bytes(&value).ok()?;
+                Some((key.to_vec(), job))
             })
             .collect(),
         other => panic!("unexpected storage event: {other:?}"),
@@ -2521,7 +2520,7 @@ async fn relationship_reads_batch() {
 }
 
 #[tokio::test]
-async fn deletes_corrupt_job() {
+async fn keeps_corrupt_job() {
     let storage = MemoryStorage::open();
     write_corrupt_job(&storage, "000-corrupt-blob-job").await;
     let context = DriverContext {
@@ -2542,9 +2541,9 @@ async fn deletes_corrupt_job() {
         .expect("corrupt-only drain succeeds");
 
     assert_eq!(result.processed, 0);
-    assert!(!result.has_more_due);
+    assert!(!result.has_more_due, "a kept row is no work");
     assert!(result.next_due_after.is_none());
-    assert!(!blob_jobs_exist(&storage).await.unwrap());
+    assert!(blob_jobs_exist(&storage).await.unwrap(), "the row stays");
 }
 
 #[tokio::test]
@@ -2579,7 +2578,7 @@ async fn corrupt_precedes_valid() {
 }
 
 #[tokio::test]
-async fn deletes_corrupt_obligation() {
+async fn keeps_corrupt_obligation() {
     let storage = MemoryStorage::open();
     write_corrupt_obligation(&storage, "000-corrupt-live-obligation").await;
     let context = DriverContext {
@@ -2600,13 +2599,15 @@ async fn deletes_corrupt_obligation() {
         .expect("corrupt-only live drain succeeds");
 
     assert_eq!(result.processed, 0);
-    assert!(!result.has_more_due);
+    assert!(!result.has_more_due, "a kept row is no work");
     assert!(result.next_due_after.is_none());
-    assert!(!blob_jobs_exist(&storage).await.unwrap());
+    assert!(blob_jobs_exist(&storage).await.unwrap(), "the row stays");
 }
 
+/// A full page of rows that do not decode is read past in the same pass, the rows stay, and a
+/// pass that finds nothing else to do reports no more work.
 #[tokio::test]
-async fn deletes_corrupt_obligations() {
+async fn passes_corrupt_page() {
     let storage = MemoryStorage::open();
     let version_id = Ulid::from_parts(5, 5);
     write_bucket(&storage, "bucket").await;
@@ -2633,19 +2634,31 @@ async fn deletes_corrupt_obligations() {
 
     let first = process_blob_batch(&context)
         .await
-        .expect("corrupt live page drain succeeds");
+        .expect("valid live obligation drains behind the corrupt page");
 
-    assert_eq!(first.processed, 0);
-    assert!(first.has_more_due);
-    assert_eq!(read_obligations(&storage).await.len(), 1);
+    assert_eq!(first.processed, 2);
+    assert_eq!(first.failed, 2);
+    let limit = OBLIGATION_BATCH_SIZE + 1;
+    let (kept, _) = aruna_storage::scan::iter_prefix_page(
+        &storage,
+        REPLICATION_OBLIGATION_KEYSPACE,
+        None,
+        None,
+        limit,
+        None,
+    )
+    .await
+    .expect("obligations read");
+    assert_eq!(
+        kept.len(),
+        OBLIGATION_BATCH_SIZE,
+        "only the corrupt rows stay"
+    );
 
-    let second = process_blob_batch(&context)
+    let idle = process_live_obligations(&context)
         .await
-        .expect("valid live obligation drains after corrupt page");
-
-    assert_eq!(second.processed, 2);
-    assert_eq!(second.failed, 2);
-    assert!(read_obligations(&storage).await.is_empty());
+        .expect("a pass over corrupt rows runs");
+    assert!(!idle.has_more, "a complete scan without work backs off");
 }
 
 /// Writes one obligation per key of `keys` in one batch.
@@ -3251,4 +3264,24 @@ fn job_stats_pages() {
     wrong.first().unwrap();
     assert!(wrong.next(IoResult::Done).is_err());
     assert!(wrong.abort().is_empty());
+}
+
+#[test]
+fn stats_skip_unreadable() {
+    // An unreadable job of another relationship is skipped; one of the asked relationship
+    // still fails, so the relationship never reads as caught up.
+    let asked = Ulid::from_parts(7, 7);
+    let stats = |relationship_id| {
+        let mut record = BlobJobRecord::new(on_demand_input(), None, 1, Ulid::generate());
+        record.relationship_id = relationship_id;
+        let rows = vec![(blob_job_key(&record).unwrap(), Value::from(vec![0xff]))];
+        let mut operation = JobStatsOperation::new(asked);
+        operation.first().unwrap();
+        operation.next(IoResult::Page { rows, next: None })
+    };
+    assert_eq!(
+        stats(Some(Ulid::from_parts(8, 8))),
+        Ok(Next::Done((0, None)))
+    );
+    assert!(stats(Some(asked)).is_err());
 }

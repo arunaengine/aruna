@@ -258,7 +258,7 @@ A kind without imports, a doi or url on a kind without search, or keep_updated o
             "status_url": "https://node.example/api/v1/compute/jobs/01ARZ3NDEKTSV4RRFFQ69G5FAX",
             "report_url": "https://node.example/api/v1/compute/jobs/01ARZ3NDEKTSV4RRFFQ69G5FAX/report"
         })),
-        (status = 400, description = "Invalid transfer request or record name, or no record with this DOI", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid transfer request or record name, or no record with this DOI", body = ErrorResponse),
         (status = 403, description = "Connector or destination access denied", body = ErrorResponse),
         (status = 404, description = "Destination or repository connector not found", body = ErrorResponse),
         (status = 409, description = "Job conflict or quota refusal", body = ErrorResponse),
@@ -268,7 +268,7 @@ A kind without imports, a doi or url on a kind without search, or keep_updated o
 pub async fn import_record(
     state: State<Arc<ServerState>>,
     auth: UnrestrictedAuth,
-    Json(request): Json<RepositoryImportRequest>,
+    JsonBody(request): JsonBody<RepositoryImportRequest>,
 ) -> ServerResult<(StatusCode, Json<SubmitImportResponse>)> {
     use aruna_ops_work::jobs::repository::TransferError;
     use aruna_ops_work::jobs::repository::invenio::query::{
@@ -326,7 +326,7 @@ pub async fn import_record(
     super::rocrate_import::submit_import(
         state,
         auth,
-        Json(SubmitImportRequest {
+        JsonBody(SubmitImportRequest {
             source: ImportSourceRequest::Repository {
                 group_id: request.group_id,
                 connector_id: request.connector_id,
@@ -386,7 +386,7 @@ Incomplete files, conflicting revisions or rejected metadata fail the job. An am
             "report_url": "https://node.example/api/v1/compute/jobs/01ARZ3NDEKTSV4RRFFQ69G5FAX/report",
             "artifact_url": "https://node.example/api/v1/compute/jobs/01ARZ3NDEKTSV4RRFFQ69G5FAX/artifacts/rocrate"
         })),
-        (status = 400, description = "Missing personal repository token, invalid metadata or draft identifier, a repository kind that cannot publish (code not_supported), or unmet repository requirements (code requirements_unmet with findings)", body = ErrorResponse),
+        (status = 400, description = "Malformed body, missing personal repository token, invalid metadata or draft identifier, a repository kind that cannot publish (code not_supported), or unmet repository requirements (code requirements_unmet with findings)", body = ErrorResponse),
         (status = 403, description = "Crate or connector access denied", body = ErrorResponse),
         (status = 404, description = "Crate or connector not found", body = ErrorResponse),
         (status = 409, description = "Job conflict or quota refusal", body = ErrorResponse),
@@ -397,7 +397,7 @@ pub async fn export_record(
     state: State<Arc<ServerState>>,
     auth: UnrestrictedAuth,
     path: Path<String>,
-    Json(request): Json<SubmitRepositoryExport>,
+    JsonBody(request): JsonBody<SubmitRepositoryExport>,
 ) -> ServerResult<(StatusCode, Json<SubmitExportResponse>)> {
     super::metadata::rocrate::submit_rocrate_export(
         state,

@@ -30,7 +30,7 @@ async fn connector_crud_redacts() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Path(test.group_id.to_string()),
-        Json(CreateConnectorRequest {
+        JsonBody(CreateConnectorRequest {
             name: "refdata".to_string(),
             kind: ApiConnectorKind::S3,
             public_config: HashMap::from([
@@ -67,7 +67,7 @@ async fn connector_crud_redacts() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Path(test.group_id.to_string()),
-        Json(CreateConnectorRequest {
+        JsonBody(CreateConnectorRequest {
             name: "Archive".into(),
             kind: ApiConnectorKind::S3,
             public_config: HashMap::from([
@@ -112,7 +112,7 @@ async fn connector_crud_redacts() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Path((test.group_id.to_string(), created.connector_id.clone())),
-        Json(ReplaceConnectorRequest {
+        JsonBody(ReplaceConnectorRequest {
             name: "refdata-updated".to_string(),
             kind: ApiConnectorKind::S3,
             public_config: HashMap::from([
@@ -156,7 +156,7 @@ async fn connectors_require_permission() {
         State(test.state),
         RealmAuth(test.other_auth),
         Path(test.group_id.to_string()),
-        Json(CreateConnectorRequest {
+        JsonBody(CreateConnectorRequest {
             name: "forbidden".to_string(),
             kind: ApiConnectorKind::Http,
             public_config: HashMap::from([(
@@ -180,7 +180,7 @@ async fn check_requires_permission() {
         State(test.state),
         RealmAuth(test.other_auth),
         Path(test.group_id.to_string()),
-        Json(SourceConnectorRequest {
+        JsonBody(SourceConnectorRequest {
             name: "source".to_string(),
             kind: ApiConnectorKind::Http,
             public_config: HashMap::from([(
@@ -203,7 +203,7 @@ async fn check_returns_failure() {
         State(test.state),
         RealmAuth(test.auth),
         Path(test.group_id.to_string()),
-        Json(SourceConnectorRequest {
+        JsonBody(SourceConnectorRequest {
             name: "source".to_string(),
             kind: ApiConnectorKind::Http,
             public_config: HashMap::from([(
@@ -254,7 +254,7 @@ async fn stored_check_resolves() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Path(test.group_id.to_string()),
-        Json(CreateConnectorRequest {
+        JsonBody(CreateConnectorRequest {
             name: "stored-source".to_string(),
             kind: ApiConnectorKind::S3,
             public_config: HashMap::from([

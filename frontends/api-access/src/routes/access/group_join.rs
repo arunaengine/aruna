@@ -4,7 +4,7 @@
 
 use crate::auth::UnrestrictedAuth;
 use crate::auth::ensure_permission;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::access::groups::KeyRequestFailure;
 use crate::routes::storage::abe::records::MemberKeyRequests;
 use crate::server::state::ServerState;
@@ -101,14 +101,14 @@ pub struct JoinDecisionResponse {
     params(("id" = Ulid, Path, description = "Group id")),
     request_body(content = CreateJoinRequest, example = json!({"message": "I would like to collaborate."})),
     responses((status = 201, body = JoinResponse, description = "Pending request", example = json!({"request_id":"01JABCDEF0123456789ABCDEFG","group_id":"01JABCDEF0123456789ABCDEFG","user_id":"01JABCDEF0123456789ABCDEFG@YXJ1bmEtZXhhbXBsZS1yZWFsbS0wMDAwMDAwMDAwMDA","message":null,"status":"pending","decided_by":null,"decision_reason":null,"created_at":"2026-09-08T00:00:00+00:00","decided_at":null})),
-        (status = 400, body = ErrorResponse, description = "Invalid message or id"),
+        (status = 400, body = ErrorResponse, description = "Malformed body, invalid message or id"),
         (status = 403, body = ErrorResponse, description = "Restricted token or policy denial"), (status = 404, body = ErrorResponse, description = "Group not found"),
         (status = 409, body = ErrorResponse, description = "Already a member, concurrent change, or device node")), security(("bearer_auth" = [])))]
 async fn submit_join(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(group_id): Path<Ulid>,
-    Json(input): Json<CreateJoinRequest>,
+    JsonBody(input): JsonBody<CreateJoinRequest>,
 ) -> ServerResult<(StatusCode, Json<JoinResponse>)> {
     authorize_join(&state, &auth, Some(group_id), Permission::WRITE).await?;
     Ok((
@@ -197,12 +197,12 @@ Realm and group request policies may deny.
     params(("id" = Ulid, Path, description = "Group id"), ("request_id" = Ulid, Path, description = "Membership request id")),
     request_body(content = DecideJoinRequest, example = json!({"approve":true,"role_ids":[]})),
     responses((status = 200, body = JoinDecisionResponse, description = "Saved decision", example = json!({"request":{"request_id":"01JABCDEF0123456789ABCDEFG","group_id":"01JABCDEF0123456789ABCDEFG","user_id":"01JABCDEF0123456789ABCDEFG@YXJ1bmEtZXhhbXBsZS1yZWFsbS0wMDAwMDAwMDAwMDA","message":null,"status":"approved","decided_by":"01JABCDEF0123456789ABCDEFG@YXJ1bmEtZXhhbXBsZS1yZWFsbS0wMDAwMDAwMDAwMDA","decision_reason":null,"created_at":"2026-09-08T00:00:00+00:00","decided_at":"2026-09-08T01:00:00+00:00"},"key_requests":[],"key_requests_complete":true,"key_requests_failed":[]})),
-        (status = 400, body = ErrorResponse, description = "Invalid roles or reason"), (status = 403, body = ErrorResponse, description = "Membership administration required"), (status = 404, body = ErrorResponse, description = "Request not found"), (status = 409, body = ErrorResponse, description = "Different terminal decision, concurrent change, or device node")), security(("bearer_auth" = [])))]
+        (status = 400, body = ErrorResponse, description = "Malformed body, invalid roles or reason"), (status = 403, body = ErrorResponse, description = "Membership administration required"), (status = 404, body = ErrorResponse, description = "Request not found"), (status = 409, body = ErrorResponse, description = "Different terminal decision, concurrent change, or device node")), security(("bearer_auth" = [])))]
 async fn decide_join(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path((group_id, request_id)): Path<(Ulid, Ulid)>,
-    Json(input): Json<DecideJoinRequest>,
+    JsonBody(input): JsonBody<DecideJoinRequest>,
 ) -> ServerResult<Json<JoinDecisionResponse>> {
     ensure_permission(
         &state,

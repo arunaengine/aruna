@@ -274,11 +274,13 @@ impl Operation for ObjectAccessOperation {
             );
             return Ok(Next::Call(IoCall::child(check)));
         };
+        // Policy state that could not be read is a fault to retry, not a refusal.
         match result.child::<(), AuthorizeError>()? {
             Ok(()) => Ok(Next::Done(info)),
-            Err(AuthorizeError::PermissionDenied | AuthorizeError::Policy(_)) => {
-                Err(CatalogError::Forbidden)
-            }
+            Err(
+                AuthorizeError::PermissionDenied
+                | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. }),
+            ) => Err(CatalogError::Forbidden),
             Err(error) => Err(CatalogError::Storage(error.to_string())),
         }
     }

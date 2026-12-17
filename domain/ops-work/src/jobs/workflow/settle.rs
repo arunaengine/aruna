@@ -149,6 +149,8 @@ pub struct EndRunOperation {
     ending: Option<RunEnding>,
     /// What the log says when the terminal write fails.
     failure: &'static str,
+    /// The note a success keeps, such as logs it could not collect.
+    note: Option<String>,
     scope: SettleScope,
     step: EndStep,
 }
@@ -165,9 +167,15 @@ impl EndRunOperation {
             token,
             ending: Some(ending),
             failure,
+            note: None,
             scope,
             step: EndStep::Write,
         }
+    }
+
+    pub fn with_note(mut self, note: Option<String>) -> Self {
+        self.note = note;
+        self
     }
 
     fn write(&mut self, progress: Option<JobProgress>) -> Result<Next<()>, IoError> {
@@ -186,6 +194,7 @@ impl EndRunOperation {
                     result,
                     progress,
                     now_ms,
+                    note: self.note.take(),
                 };
                 IoCall::child(complete_cancelled(job_id, token, success))
             }

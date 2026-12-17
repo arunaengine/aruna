@@ -159,6 +159,41 @@ fn empty_range_clears() {
     );
 }
 
+// The version a key's head names is purged after the key's older versions in the page.
+#[test]
+fn current_version_last() {
+    use aruna_core::structs::storage::distribution::OriginalEpoch;
+    use aruna_core::structs::storage::distribution::inventory::version_position;
+    let set_id = target().binding.set_id;
+    let (newer, older) = (Ulid::from_bytes([5; 16]), Ulid::from_bytes([4; 16]));
+    let entry = VersionEntry::default();
+    let head = HeadEntry {
+        version_id: newer,
+        epoch: OriginalEpoch(1),
+        generation: 2,
+        version: entry,
+    };
+    let version = |generation, version_id| {
+        let row = version_position(set_id, "k", OriginalEpoch(1), generation, version_id);
+        (row, Value::from(entry.to_bytes().unwrap()))
+    };
+    let head_row = Value::from(head.to_bytes().unwrap());
+    let rows = vec![
+        (head_position(set_id, "k"), head_row),
+        version(2, newer),
+        version(1, older),
+    ];
+    let mut purge = PurgeKeysOperation::new(target(), rows);
+    let first = delete_version(&target(), "k".to_string(), older, true);
+    assert_eq!(purge.first(), Ok(Next::Call(first)));
+    let missing = Err(DeleteObjectError::NoSuchVersion);
+    let gone = child::<DeleteObjectResult, DeleteObjectError>(missing);
+    let next = purge.next(gone);
+    assert!(is_child(next), "the older version's attachment goes next");
+    let last = delete_version(&target(), "k".to_string(), newer, true);
+    assert_eq!(purge.next(ok_step()), Ok(Next::Call(last)));
+}
+
 // A failed bucket read fails the purge; a missing bucket does not.
 #[test]
 fn bucket_failure_fails() {

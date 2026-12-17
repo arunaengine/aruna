@@ -341,7 +341,8 @@ pub async fn list_runs(
 - 400 for a `workflow_url` that names no version, a `workflow_attachment`, a missing `group_id`,
   or any request `POST /compute/workflow-runs` refuses with 400.
 - 403 and 404 as for `POST /compute/workflow-runs`.
-- 409 when the output is a table bucket of the group."#,
+- 409 when the output is a table bucket of the group.
+- 503 when this realm server holds no job family shard, so it cannot admit the run's tasks."#,
     request_body(content = WesRunRequest, description = "The run request, as form fields or as one JSON object", example = json!({
         "workflow_url": "01K8W1B3D5F7H9KMQ1S3V5X7Z2/versions/1",
         "workflow_params": {"message": "Hola"}, "workflow_type": "CWL",
@@ -365,6 +366,10 @@ pub async fn list_runs(
         (status = 409, description = "The output is a table bucket", body = WesErrorBody, example = json!({
             "msg": "results is a table bucket; its tables change through the Iceberg catalog",
             "status_code": 409
+        })),
+        (status = 503, description = "This node holds no job family shard", body = WesErrorBody, example = json!({
+            "msg": "this node holds no job family shard; start the run on another realm server",
+            "status_code": 503
         }))
     ),
     security(("bearer_auth" = []))
@@ -487,7 +492,11 @@ pub async fn run_status(
 
 **Behavior**
 - The run turns `CANCELING` and then `CANCELED` once its tasks stopped; an ended run stays as it
-  is."#,
+  is.
+
+**Errors**
+- 503 when a child job could not be stopped; the run stays `CANCELING`, and a repeated cancel
+  stops the children again."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
     responses(
         (status = 200, description = "The cancel was asked for", body = WesRunId, example = json!({
@@ -498,6 +507,9 @@ pub async fn run_status(
         })),
         (status = 404, description = "Unknown, or not visible to the caller", body = WesErrorBody, example = json!({
             "msg": "Not found", "status_code": 404
+        })),
+        (status = 503, description = "A child job was not stopped", body = WesErrorBody, example = json!({
+            "msg": "a child job was not stopped; repeat the cancel", "status_code": 503
         }))
     ),
     security(("bearer_auth" = []))

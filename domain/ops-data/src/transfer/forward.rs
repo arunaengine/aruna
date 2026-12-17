@@ -29,6 +29,7 @@ use ulid::Ulid;
 
 use crate::distribution::admit::{AdmitConfig, AdmitError, AdmitOperation};
 use crate::distribution::publish::PublishError;
+use crate::distribution::split::lineage;
 use crate::s3::bucket::create::{CreateBucketError, CreateBucketOperation};
 use crate::s3::bucket::delete::{DeleteBucketError, DeleteBucketOperation};
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
@@ -372,6 +373,9 @@ impl AdmitMemberOperation {
                 .filter(|fill| fill.member_id == self.member_id && !fill.admitted)
                 .cloned()
                 .collect(),
+            ancestors: (snapshot.held_ranges(self.member_id).into_iter())
+                .map(|range| (range.range_id, lineage(Some(snapshot), range).split_off(1)))
+                .collect(),
         };
         self.step = AdmitStep::Admit;
         Ok(Next::Call(IoCall::child(AdmitOperation::new(admit))))
@@ -388,11 +392,14 @@ impl AdmitMemberOperation {
                 | AdmitError::InsufficientCapacity { .. }
                 | AdmitError::SizeUnknown(_)
         );
+        // A refusal with a reason tells the administrator what the retry waits for.
         let refusal = match error {
             AdmitError::BindingChanged(_)
             | AdmitError::CapacityUnknown
             | AdmitError::InsufficientCapacity { .. }
-            | AdmitError::SizeUnknown(_) => SyncRefusal::Invalid(error.to_string()),
+            | AdmitError::SizeUnknown(_)
+            | AdmitError::Reclaiming(_)
+            | AdmitError::Retired(_) => SyncRefusal::Invalid(error.to_string()),
             _ => SyncRefusal::Unavailable,
         };
         if !capacity_refused || self.member()?.incarnation.is_some() {

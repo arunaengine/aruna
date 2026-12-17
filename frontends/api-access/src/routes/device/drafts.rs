@@ -17,7 +17,7 @@ use utoipa_axum::routes;
 
 use crate::auth::OwnerAuth;
 use crate::auth::{ValidatedBearer, parse_group_id};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::metadata::model::{ProfilePreviewRequest, ProfilePreviewResponse};
 use crate::metadata::{ensure_metadata_scope, forwarded_auth_token};
 use crate::server::state::ServerState;
@@ -193,7 +193,7 @@ for.
                 "status": "pending",
                 "attempts": 0
             })),
-        (status = 400, description = "Malformed group id, blank path or a non-object payload", body = ErrorResponse),
+        (status = 400, description = "Malformed body, malformed group id, blank path or a non-object payload", body = ErrorResponse),
         (status = 403, description = "The caller is not the user this device is enrolled for, or READ is denied on the named group's metadata", body = ErrorResponse),
         (status = 404, description = "This node is not a user node and serves no device plane", body = ErrorResponse),
         (status = 409, description = "The device already holds the maximum number of queued drafts", body = ErrorResponse),
@@ -205,7 +205,7 @@ async fn queue_draft(
     State(state): State<Arc<ServerState>>,
     OwnerAuth(auth): OwnerAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<QueueDraftRequest>,
+    JsonBody(request): JsonBody<QueueDraftRequest>,
 ) -> ServerResult<(StatusCode, Json<DeviceDraft>)> {
     let issued_at = token_issued_at(forwarded_auth_token(bearer)?.as_ref());
     let group_id = parse_group_id(&request.group_id)?;
@@ -407,7 +407,7 @@ for.
                 "completeness": "complete",
                 "structural_violations": []
             })),
-        (status = 400, description = "The payload is not a JSON-LD object", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or the payload is not a JSON-LD object", body = ErrorResponse),
         (status = 404, description = "This node is not a user node and serves no device plane", body = ErrorResponse),
         crate::openapi::DeviceErrors
     ),
@@ -416,7 +416,7 @@ for.
 async fn preview_draft(
     State(state): State<Arc<ServerState>>,
     OwnerAuth(auth): OwnerAuth,
-    Json(request): Json<ProfilePreviewRequest>,
+    JsonBody(request): JsonBody<ProfilePreviewRequest>,
 ) -> ServerResult<(StatusCode, Json<ProfilePreviewResponse>)> {
     let group_id = request
         .group_id

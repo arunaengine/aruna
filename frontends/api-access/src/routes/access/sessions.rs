@@ -5,7 +5,7 @@
 use crate::auth::ValidatedBearer;
 pub use crate::auth::{CreateSessionResponse, unix_rfc3339};
 use crate::auth::{RealmAuth, UnrestrictedAuth};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::access::credentials::{
     CreatePathRestriction, build_credential_restrictions, serialize_restrictions,
 };
@@ -154,7 +154,7 @@ fn session_summary(session: UserSession, current_sid: Option<&str>) -> SessionSu
                 "token": "EXAMPLE-SESSION-TOKEN-PLACEHOLDER",
                 "expires_at": "2026-04-09T12:00:00Z"
             })),
-        (status = 400, description = "Unknown session kind, a lifetime outside the allowed range, a malformed restriction, or restrictions without a read or write scope", body = ErrorResponse),
+        (status = 400, description = "Malformed body, unknown session kind, a lifetime outside the allowed range, a malformed restriction, or restrictions without a read or write scope", body = ErrorResponse),
         (status = 403, description = "A requested scope exceeds the caller's access, the user is deactivated, the caller holds a federated session, or the token belongs to another realm", body = ErrorResponse),
         (status = 409, description = "The caller already holds 256 active sessions", body = ErrorResponse)
     ),
@@ -164,7 +164,7 @@ pub async fn create_session(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<CreateSessionRequest>,
+    JsonBody(request): JsonBody<CreateSessionRequest>,
 ) -> ServerResult<(StatusCode, Json<CreateSessionResponse>)> {
     let bearer = bearer.ok_or(ServerError::Unauthorized)?;
     let kind = parse_session_kind(&request.kind)?;
@@ -324,7 +324,7 @@ mod tests {
             State(state),
             RealmAuth(auth),
             Extension(Some(ValidatedBearer::new_for_test("parent"))),
-            Json(CreateSessionRequest {
+            JsonBody(CreateSessionRequest {
                 kind: "unknown".to_string(),
                 label: None,
                 expires_in_seconds: None,
@@ -349,7 +349,7 @@ mod tests {
             State(state.clone()),
             RealmAuth(auth),
             Extension(Some(ValidatedBearer::new_for_test("parent"))),
-            Json(CreateSessionRequest {
+            JsonBody(CreateSessionRequest {
                 kind: "portal".to_string(),
                 label: None,
                 expires_in_seconds: None,
@@ -402,7 +402,7 @@ mod tests {
             State(state.clone()),
             RealmAuth(auth),
             Extension(Some(ValidatedBearer::new_for_test("parent"))),
-            Json(CreateSessionRequest {
+            JsonBody(CreateSessionRequest {
                 kind: "api".to_string(),
                 label: None,
                 expires_in_seconds: Some(600),
@@ -550,7 +550,7 @@ mod tests {
             State(state.clone()),
             RealmAuth(auth.clone()),
             Extension(Some(ValidatedBearer::new_for_test("parent"))),
-            Json(CreateSessionRequest {
+            JsonBody(CreateSessionRequest {
                 kind: "assistant".to_string(),
                 label: None,
                 expires_in_seconds: Some(600),
@@ -580,7 +580,7 @@ mod tests {
             State(state.clone()),
             RealmAuth(auth.clone()),
             Extension(Some(ValidatedBearer::new_for_test("parent"))),
-            Json(CreateSessionRequest {
+            JsonBody(CreateSessionRequest {
                 kind: "api".to_string(),
                 label: None,
                 expires_in_seconds: Some(600),

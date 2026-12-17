@@ -8,6 +8,7 @@ pub mod bucket_read;
 pub mod cursor;
 pub mod key_index;
 pub mod live_version;
+pub mod ordered;
 pub mod persistence;
 pub mod row_plan;
 pub mod rows;

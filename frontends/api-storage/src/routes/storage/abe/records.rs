@@ -5,7 +5,7 @@
 use super::{abe_error, drive_key, key_error, parameter_view};
 use crate::auth::RealmAuth;
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::abe::AbeError;
@@ -144,7 +144,7 @@ impl MemberKeyRequests {
     request_body(content = RequestBody, example = json!({"scope":{"kind":"subtree","value":"foo/"}})),
     responses((status = 200, body = RecordView, description = "Node-issued grant", example = json!({"fields":{},"record":"AA==","aad":"AA=="})),
         (status = 202, body = RecordView, description = "Open request, waiting for an issuer or vault key", example = json!({"fields":{},"record":"AA==","aad":null})),
-        (status = 400, body = ErrorResponse, description = "Invalid scope"),
+        (status = 400, body = ErrorResponse, description = "Malformed body, or invalid scope"),
         (status = 403, body = ErrorResponse, description = "READ refused"), (status = 404, body = ErrorResponse, description = "Bucket missing"),
         (status = 409, body = ErrorResponse, description = "Stale request"), (status = 413, body = ErrorResponse, description = "Request limit"),
         (status = 422, body = ErrorResponse, description = "Scope or CEL policy cannot be compiled"),
@@ -153,7 +153,7 @@ pub async fn request_key(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(bucket): Path<String>,
-    Json(body): Json<RequestBody>,
+    JsonBody(body): JsonBody<RequestBody>,
 ) -> ServerResult<(StatusCode, Json<RecordView>)> {
     let scope = match body.scope {
         ScopeView::Exact(v) => KeyScope::Exact(v),
@@ -230,7 +230,7 @@ pub async fn open_requests(
     params(("bucket" = String, Path, description = "Node-local S3 bucket name"),("request_id" = String, Path, description = "Key request ULID")),
     request_body(content = GrantBody, example = json!({"context":"AA==","enc":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","ciphertext":"AAAAAAAAAAAAAAAAAAAAAA=="})),
     responses((status = 200, body = RecordView, description = "Admitted grant", example = json!({"fields":{},"record":"AA==","aad":"AA=="})),
-        (status = 400, body = ErrorResponse, description = "Invalid encoding"),
+        (status = 400, body = ErrorResponse, description = "Malformed body, or invalid encoding"),
         (status = 403, body = ErrorResponse, description = "Caller is no current issuer"), (status = 404, body = ErrorResponse, description = "Request missing"),
         (status = 409, body = ErrorResponse, description = "Stale binding"), (status = 413, body = ErrorResponse, description = "Grant too large or grant limit"),
         (status = 422, body = ErrorResponse, description = "Scope or CEL policy cannot be compiled"),
@@ -239,7 +239,7 @@ pub async fn publish_grant(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path((bucket, request)): Path<(String, String)>,
-    Json(body): Json<GrantBody>,
+    JsonBody(body): JsonBody<GrantBody>,
 ) -> ServerResult<Json<RecordView>> {
     if body.context.len() > 128 * 1024 || body.ciphertext.len() > 128 * 1024 {
         return Err(ServerError::PayloadTooLarge("grant limit".into()));
@@ -345,7 +345,7 @@ pub async fn raise_epoch(
     params(("bucket" = String, Path, description = "Node-local S3 bucket name")),
     request_body(content = RekeyBody, example = json!({"prefix":"foo/"})),
     responses((status = 200, body = RekeyView, description = "Pass progress", example = json!({"prefix":"foo/","epoch":3,"rekeyed":64,"done":false})),
-        (status = 400, body = ErrorResponse, description = "Prefix is not empty and does not end in a slash"),
+        (status = 400, body = ErrorResponse, description = "Malformed body, or prefix is not empty and does not end in a slash"),
         (status = 403, body = ErrorResponse, description = "Caller is no current key holder"),
         (status = 404, body = ErrorResponse, description = "Bucket missing or not encrypted"),
         (status = 409, body = ErrorResponse, description = "Another prefix is being re-keyed, a version is still pending, or the bucket key is locked here"),
@@ -355,7 +355,7 @@ pub async fn rekey_subtree(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(bucket): Path<String>,
-    Json(body): Json<RekeyBody>,
+    JsonBody(body): JsonBody<RekeyBody>,
 ) -> ServerResult<Json<RekeyView>> {
     let scope = KeyScope::Subtree(body.prefix.clone());
     scope.validate().map_err(|_| ServerError::BadRequest)?;

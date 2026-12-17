@@ -179,6 +179,7 @@ pub struct GroupStorage {
     pub group_id: GroupId,
     pub name: String,
     pub kind: GroupBackendKind,
+    #[serde(serialize_with = "crate::ordered::map")]
     pub public_config: HashMap<String, String>,
     pub created_at: SystemTime,
     pub updated_at: SystemTime,
@@ -297,6 +298,7 @@ impl GroupStorage {
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GroupStorageSecret {
     pub backend_id: Ulid,
+    #[serde(serialize_with = "crate::ordered::map")]
     pub secret_config: HashMap<String, String>,
     pub updated_at: SystemTime,
 }

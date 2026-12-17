@@ -149,19 +149,28 @@ enum LoadStep {
     Pages { total: u32, next: u32 },
 }
 
-/// Every page of a run's log, in order, read directly by head and page numbers so non-log rows
-/// under the run prefix (such as directory manifests or replica staging) are never scanned.
+/// Every page of a run's log, or a range of them, in order, read directly by head and page
+/// numbers so non-log rows under the run prefix (such as directory manifests or replica staging)
+/// are never scanned.
 #[derive(Debug, PartialEq)]
 pub struct LoadLogOperation {
     run_id: Ulid,
+    /// The first page read, and the page the read stops before; the log's end when `None`.
+    range: (u32, Option<u32>),
     pages: Vec<RunLogPage>,
     step: LoadStep,
 }
 
 impl LoadLogOperation {
     pub fn new(run_id: Ulid) -> Self {
+        Self::from_page(run_id, 0, None)
+    }
+
+    /// The pages from `first` on, before `end` when it is given.
+    pub fn from_page(run_id: Ulid, first: u32, end: Option<u32>) -> Self {
         Self {
             run_id,
+            range: (first, end),
             pages: Vec::new(),
             step: LoadStep::Head,
         }
@@ -198,10 +207,12 @@ impl Operation for LoadLogOperation {
                     .map(|value| LogHead::from_bytes(&value))
                     .transpose()?;
                 let total = head.map_or(0, |head| head.pages);
-                if total == 0 {
+                let first = self.range.0;
+                let end = self.range.1.map_or(total, |end| end.min(total));
+                if first >= end {
                     return Ok(Next::Done(Vec::new()));
                 }
-                Ok(self.read_batch(total, 0))
+                Ok(self.read_batch(end, first))
             }
             LoadStep::Pages { total, next } => {
                 for value in result.values()?.into_iter().flatten() {

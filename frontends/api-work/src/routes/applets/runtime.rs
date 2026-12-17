@@ -31,7 +31,7 @@ use utoipa_axum::routes;
 
 use super::edge::{edge_auth, previewer, visitor};
 use super::{applet_error, applet_id};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::jobs::rfc3339;
 use crate::routes::git::git_node;
 use crate::server::state::ServerState;
@@ -289,6 +289,7 @@ pub async fn upload(
         example = json!({"sample": "soil-07", "depth_cm": 20})),
     responses(
         (status = 201, description = "The stored submission", body = HandInBody),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 401, description = "No valid edge key, or neither visitor nor allowed guest", body = ErrorResponse),
         (status = 403, description = "No submission folder, no approved account, or no access", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
@@ -299,7 +300,7 @@ pub async fn submit(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(form): Json<serde_json::Value>,
+    JsonBody(form): JsonBody<serde_json::Value>,
 ) -> ServerResult<(StatusCode, Json<HandInBody>)> {
     let caller = caller(&state, &headers, &id).await?;
     let files = submission_files(&caller.applet, &form)?;
@@ -384,18 +385,19 @@ pub async fn list_runs(
     request_body = RunRequestBody,
     responses(
         (status = 202, description = "The started run", body = RunBody),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 401, description = "No valid edge key, or neither visitor nor allowed guest", body = ErrorResponse),
         (status = 403, description = "No granted workflow, another visitor's input, no sandbox, or no access", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
         (status = 409, description = "No submission folder, a table bucket as the submission folder, or a tool grant", body = ErrorResponse),
-        (status = 503, description = "The applet is paused", body = ErrorResponse)
+        (status = 503, description = "The applet is paused, or this node cannot admit the run's tasks", body = ErrorResponse)
     )
 )]
 pub async fn start_run(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(body): Json<RunRequestBody>,
+    JsonBody(body): JsonBody<RunRequestBody>,
 ) -> ServerResult<(StatusCode, Json<RunBody>)> {
     let caller = caller(&state, &headers, &id).await?;
     run_allowed(&state, &caller.applet, caller.visit.guest).await?;
@@ -802,5 +804,8 @@ mod tests {
             applet_error(AppletError::NotFound),
             ServerError::NotFound
         ));
+        // A node that cannot admit the run says why, as a 503.
+        let reason = applet_error(AppletError::Unavailable("busy".into()));
+        assert!(matches!(reason, ServerError::ServiceUnavailableReason(text) if text == "busy"));
     }
 }

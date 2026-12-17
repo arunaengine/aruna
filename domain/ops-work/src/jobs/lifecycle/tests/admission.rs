@@ -5,7 +5,10 @@
 use aruna_core::effects::{JobRecordFrame, StorageEffect};
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
-use aruna_core::keyspaces::{ADMISSION_QUOTA_KEYSPACE, FAMILY_OUTBOX_KEYSPACE};
+use aruna_core::keyspaces::{
+    ADMISSION_QUOTA_KEYSPACE, DEADLINE_INDEX_KEYSPACE, FAMILY_OUTBOX_KEYSPACE,
+    WITNESS_DEADLINE_KEYSPACE,
+};
 use aruna_core::structs::execution::job::family::{
     JobFamilyRecord, LogicalJobSpec, SubmissionClaim,
 };
@@ -14,6 +17,7 @@ use aruna_core::structs::execution::job::input::{
     CapturedInput, InputMode, InputSelection, InputSource,
 };
 use aruna_core::structs::execution::job::local::WorkspaceMode;
+use aruna_core::structs::execution::job::record_rows::from_bytes;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_p2p::NetHandle;
@@ -27,6 +31,7 @@ use crate::jobs::lifecycle::admit::{
     AdmissionCandidate, AdmitSubmissionConfig, AdmitSubmissionOperation,
 };
 use crate::jobs::lifecycle::alias::AliasFamilyOperation;
+use crate::jobs::lifecycle::witness::arm::{WitnessDeadline, deadline_key};
 use crate::tests::records::{Family, REALM, context, node, payload, secret, user};
 use aruna_core::job_request::{
     SubmissionRequest, SubmissionScope, SubmitJobError, store_workspace,
@@ -154,6 +159,26 @@ async fn admits_local_claim() {
     .await
     .expect("outbox scan");
     assert_eq!(queued.len(), 2);
+}
+
+#[tokio::test]
+async fn commits_first_deadline() {
+    // The admission transaction holds the first witness deadline, due at once, so the accepted
+    // family is scheduled even when no arm runs after the commit.
+    let family = Family::new([1u8; 32]);
+    let (_dir, ctx) = context(&family.config, family.holder.public()).await;
+
+    admit(&ctx, &family, family.job_id).await.expect("admitted");
+
+    let scan = |space| iter_prefix_page(&ctx.storage_handle, space, None, None, 8, None);
+    let (index, _) = scan(DEADLINE_INDEX_KEYSPACE).await.expect("index scan");
+    let (rows, _) = scan(WITNESS_DEADLINE_KEYSPACE).await.expect("row scan");
+    assert_eq!(index.len(), 1);
+    let first = from_bytes::<WitnessDeadline>(&index[0].1).expect("deadline decodes");
+    assert_eq!(first.rank, 0);
+    assert!(first.due_at_ms >= 3_000);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, deadline_key(&family.family(), first.due_at_ms));
 }
 
 #[tokio::test]

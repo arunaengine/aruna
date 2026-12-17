@@ -276,7 +276,7 @@ async fn federated_keys_checked() {
         State(fixture.state.clone()),
         UnrestrictedAuth(fixture.owner.clone()),
         Path(BUCKET.to_string()),
-        Json(GrantRequest {
+        JsonBody(GrantRequest {
             user_id: foreign.to_string(),
         }),
     )
@@ -287,7 +287,7 @@ async fn federated_keys_checked() {
         State(fixture.state.clone()),
         UnrestrictedAuth(fixture.owner.clone()),
         Path(BUCKET.to_string()),
-        Json(GrantRequest {
+        JsonBody(GrantRequest {
             user_id: UserId::nil(RealmId([9; 32])).to_string(),
         }),
     )
@@ -301,7 +301,7 @@ async fn federated_keys_checked() {
         State(fixture.state.clone()),
         UnrestrictedAuth(stranger),
         Path(BUCKET.to_string()),
-        Json(ExtendRequest {
+        JsonBody(ExtendRequest {
             generation: 1,
             session_id: Ulid::generate().to_string(),
             duration_ms: None,

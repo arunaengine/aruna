@@ -4,7 +4,7 @@
 
 use crate::auth::RealmAuth;
 use crate::auth::ValidatedBearer;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::routes::relay::{RestRead, holder_json, missed_json, query_path};
 use crate::server::state::ServerState;
@@ -278,7 +278,7 @@ the whole bucket when it is not.
                 "target_node_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978"
             })
         ),
-        (status = 400, description = "Malformed destination node id or version id, or a version_id sent without a path", body = ErrorResponse),
+        (status = 400, description = "Malformed body, malformed destination node id or version id, or a version_id sent without a path", body = ErrorResponse),
         (
             status = 403,
             description = "Token belongs to another realm, the caller lacks WRITE on the bucket or object, or `not_holder` when `plaintext` is set and the caller is no current key holder of the encrypted source bucket",
@@ -292,7 +292,7 @@ the whole bucket when it is not.
 pub async fn replicate_blob(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<ReplicateBlobRequest>,
+    JsonBody(request): JsonBody<ReplicateBlobRequest>,
 ) -> ServerResult<(StatusCode, Json<ReplicateBlobResponse>)> {
     let bucket_info = bucket_info(&state, &request.bucket).await?;
 

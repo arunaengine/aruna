@@ -20,7 +20,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::emails::settings_node;
 use crate::server::state::ServerState;
 
@@ -132,7 +132,7 @@ the caller.
             "created_at_ms": 1762160400000u64,
             "secret": "<hex signing secret>"
         })),
-        (status = 400, description = "Not an http or https URL, a URL with credentials, or longer than 2048 bytes", body = ErrorResponse),
+        (status = 400, description = "Malformed body, not an http or https URL, a URL with credentials, or longer than 2048 bytes", body = ErrorResponse),
         (status = 403, description = "A path-restricted token", body = ErrorResponse),
         (status = 409, description = "This node is a user device", body = ErrorResponse),
         (status = 503, description = "The realm configuration cannot be read now; retry", body = ErrorResponse)
@@ -142,7 +142,7 @@ the caller.
 pub async fn set_webhook(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(request): Json<WebhookRequest>,
+    JsonBody(request): JsonBody<WebhookRequest>,
 ) -> ServerResult<Json<WebhookResponse>> {
     settings_node(&state, &auth).await?;
     let secret = SecretBytes::new(rand::random::<[u8; 32]>().to_vec());

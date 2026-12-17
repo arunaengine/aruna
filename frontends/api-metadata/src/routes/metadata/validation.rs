@@ -5,7 +5,7 @@
 use crate::auth::RealmAuth;
 use crate::auth::{ValidatedBearer, parse_group_id};
 use crate::error::ServerError;
-use crate::error::{ErrorResponse, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerResult};
 use crate::metadata::model::{
     ProfileCapabilitiesResponse, ProfilePreviewRequest, ProfilePreviewResponse,
     ProfileValidationResponse,
@@ -198,7 +198,7 @@ metadata path, because the group's own Profiles resolve for it.
 pub async fn preview_profile_validation(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<ProfilePreviewRequest>,
+    JsonBody(request): JsonBody<ProfilePreviewRequest>,
 ) -> ServerResult<(StatusCode, Json<ProfilePreviewResponse>)> {
     let group_id = request
         .group_id

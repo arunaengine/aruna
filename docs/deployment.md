@@ -579,7 +579,9 @@ curl -sf -H "Authorization: Bearer $OIDC_TOKEN" \
 ### Live database backups (no downtime)
 
 A complete backup covers three things: the database snapshot (`aruna-doctor backup`), the stored
-file bytes (`CONTENT_DIR` plus any external S3 backends), and `/srv/aruna/config`.
+file bytes (`CONTENT_DIR` plus any external S3 backends), and `/srv/aruna/config`. It holds the job
+records but not the executors' own state, so drain compute and let running jobs finish before a
+backup that you will restore on another host.
 
 While the node is running, `aruna-doctor backup` connects to `<DATABASE_DIR>/backup.sock` (Unix
 only), writes an atomic snapshot across all Fjall stores and Git repos, verifies its BLAKE3
@@ -674,10 +676,23 @@ restored `.env`.
      /run/aruna-doctor restore /srv/aruna/backups/aruna-<timestamp>.bundle /srv/aruna/data-restored
    ```
 
+   The restore raises the heartbeat floor to a value from the wall clock, so peers accept the
+   restored node's heartbeats again; that value is safe when the host clock is about right.
+
 3. Move `/srv/aruna/data-restored` into `/srv/aruna/data` (keeping the old directory aside until
    verified) and start the node with `docker compose up -d`.
 4. On boot, Aruna runs a backing-file check across every bucket. Call
    `GET /api/v1/data/buckets/{bucket}/storage/check` to confirm nothing is missing.
+5. A restored node launches and resubmits no compute: it keeps its start fence, advertises compute
+   as draining and logs a warning at each start. An executor may have run a job after the backup,
+   so its submitters first cancel each job that must not run again with
+   `POST /api/v1/compute/jobs/{job_id}/cancel` and confirm it; the fence stays while that is open.
+   A workflow run is cancelled as a run, with `POST /api/v1/compute/workflow-runs/{run_id}/cancel`
+   on this node: a cancel of its job alone leaves the run and its child jobs active. Repeat the
+   call while the run shows `cancelling`, and confirm that the run and its children have ended.
+   Then an operator with WRITE on the realm configuration sends `POST /api/v1/compute/drain` with
+   `{"draining": false}`. The fence lifts at the node's next successful catch-up with its
+   management peers.
 
 ### Upgrading to a new pinned release
 
@@ -750,6 +765,9 @@ of another layout in the same way as the node. They work only on a node that has
 they refuse a folder without a node database, such as an empty one, and write nothing there. Check
 `DATABASE_DIR` when they report that no node database was found. `topic purge`,
 `metadata repair-cursor` and `reclaim seed` refuse a database that a newer release wrote.
+`heartbeat repair-floor` refuses it too; it replaces an unreadable heartbeat floor row, which stops
+the node's heartbeats, with a value from the wall clock that is safe when the host clock is about
+right.
 
 #### Upgrading to storage layout 2
 
@@ -964,7 +982,17 @@ external S3 bucket or folder in both directions: import runs index pre-existing 
 land under their own names, and Aruna never deletes files from the external bucket. Two linked rules
 cannot overlap inside the same bucket or reuse the default rule's bucket, and external storage paths
 are capped at 1024 bytes. Running `/data/buckets/{bucket}/storage/check` flags entries whose backing
-file disappeared, and cleanup removes those dangling entries.
+file disappeared, and cleanup removes those dangling entries. Cleanup checks each file again first
+with an existence request that reads no bytes, except for a version without a location record or
+whose storage record is gone: such a version stays broken from the records alone. It keeps files
+found at their place again, release crates and the versions they pin, every version on a User node
+or on a node the realm config does not list, and every version for which the node records another
+place for its bytes: another registered copy (a local copy, or a file a linked import registered for
+the version under a path its rule gives the key, a tagged copy included), the file it was imported
+from, or another version of the key with the same content. Two such versions keep each other even
+when both files are lost; remove one on purpose with an S3 delete that names its version id. The
+same bytes under another key are not looked for, and a key inside a folder of a discovery mapping
+keeps its versions.
 
 ### Referenced files vs. snapshots
 

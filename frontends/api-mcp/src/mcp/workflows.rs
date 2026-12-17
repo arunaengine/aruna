@@ -5,7 +5,7 @@
 
 use super::{JsonPayload, McpServer, bad_request, internal_error, request_auth, tool_extras};
 use crate::auth::RealmAuth;
-use crate::error::ServerResult;
+use crate::error::{JsonBody, ServerResult};
 use crate::routes::execution::workflow::run_wire::TaskLogQuery;
 use crate::routes::execution::workflow::wire::WorkflowQuery;
 use crate::routes::execution::workflow::{plan, registry, reports, runs, tasks, tools, versions};
@@ -205,7 +205,7 @@ impl McpServer {
             .await?;
         let body = body_of(input.body)?;
         payload(
-            registry::validate_workflow(self.handler_state(), RealmAuth(auth), axum::Json(body))
+            registry::validate_workflow(self.handler_state(), RealmAuth(auth), JsonBody(body))
                 .await,
         )
     }
@@ -233,7 +233,7 @@ impl McpServer {
                 self.handler_state(),
                 RealmAuth(auth),
                 bearer,
-                axum::Json(body),
+                JsonBody(body),
             )
             .await,
         )
@@ -263,7 +263,7 @@ impl McpServer {
             RealmAuth(auth),
             bearer,
             headers,
-            axum::Json(body),
+            JsonBody(body),
         );
         payload(started.await.map(|(_, body)| body))
     }
@@ -408,7 +408,7 @@ impl McpServer {
         let auth = self
             .checked(&parts, "create_workflow", &input, Permission::WRITE)
             .await?;
-        let body = axum::Json(body_of(input.body)?);
+        let body = JsonBody(body_of(input.body)?);
         let created = registry::create_workflow(self.handler_state(), RealmAuth(auth), body);
         payload(created.await.map(|(_, body)| body))
     }
@@ -434,14 +434,14 @@ impl McpServer {
                 Permission::WRITE,
             )
             .await?;
-        let body = axum::Json(body_of(input.body)?);
+        let body = JsonBody(body_of(input.body)?);
         let path = Path(input.workflow_id);
         let created = versions::create_version(self.handler_state(), RealmAuth(auth), path, body);
         payload(created.await.map(|(_, body)| body))
     }
 
     #[tool(
-        description = "Resume an ended workflow run whose coordinator node became unreachable: a new run of the same lineage starts on this node and reuses the cached results of finished tasks. Only the run's owner or a realm admin may resume it. Answers the new queued run; follow it with get_workflow_run.",
+        description = "Resume an ended workflow run whose coordinator node became unreachable: a new run of the same lineage starts on this node and reuses the cached results of finished tasks. Only the run's owner or a realm admin may resume it, and not while its coordinator node still sends fresh heartbeats or this node started less than three minutes ago. A resume after a real coordinator loss can run tasks again that the lost coordinator had started. Answers the new queued run; follow it with get_workflow_run.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

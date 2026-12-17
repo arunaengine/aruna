@@ -77,7 +77,7 @@ async fn create(
             &node.state,
             Some(auth.clone()),
         )?),
-        Json(request),
+        JsonBody(request),
     )
     .await
     .map(|(_, Json(details))| details)
@@ -123,7 +123,7 @@ async fn download(node: &Node, visit: &str, name: &str) -> ServerResult<(String,
     let Json(ticket) = create_ticket(
         State(node.state.clone()),
         share_headers(visit),
-        Json(request),
+        JsonBody(request),
     )
     .await?;
     let ticket = ticket.path.split_once("ticket=").unwrap().1.to_string();
@@ -575,7 +575,7 @@ async fn visit_ends_ticket() {
     let Json(ticket) = create_ticket(
         State(node.state.clone()),
         share_headers(&short_visit),
-        Json(TicketRequest {
+        JsonBody(TicketRequest {
             name: "a.txt".into(),
         }),
     )

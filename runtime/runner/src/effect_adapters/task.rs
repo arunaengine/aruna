@@ -254,12 +254,15 @@ fn next_admission() -> u64 {
     ((entropy ^ (entropy >> 64)) as u64).max(NO_ADMISSION + 1)
 }
 
-/// Whether a change arms an audit record retry, which runs from memory when storage cannot
-/// persist it; a failed cancellation of that retry is reported like any other.
+/// Whether a change arms an audit record retry or a witness drain wake, which run from memory
+/// when storage cannot persist them; a failed cancellation is reported like any other.
 fn kept_in_memory(effect: &TaskEffect) -> bool {
     match effect {
         TaskEffect::ResetTimer { key, .. } | TaskEffect::ShortenTimer { key, .. } => {
-            matches!(key, TaskKey::RecordAudit { .. })
+            matches!(
+                key,
+                TaskKey::RecordAudit { .. } | TaskKey::DrainWitnessQueue
+            )
         }
         _ => false,
     }
@@ -313,6 +316,11 @@ mod pure_tests {
             after: std::time::Duration::ZERO,
         };
         assert!(kept_in_memory(&reset));
+        let wake = TaskEffect::ShortenTimer {
+            key: aruna_core::task::TaskKey::DrainWitnessQueue,
+            after: std::time::Duration::ZERO,
+        };
+        assert!(kept_in_memory(&wake));
         assert!(!kept_in_memory(&TaskEffect::CancelTimer { key }));
     }
 

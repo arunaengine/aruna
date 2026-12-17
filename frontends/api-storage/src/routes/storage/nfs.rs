@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::structs::checksum::Hasher;
@@ -229,14 +229,14 @@ pub struct StageDelete {
             "fingerprints": ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"],
             "allowed_networks": ["10.0.0.0/8"], "worker_pool": false,
             "created_at_ms": 1764000000000u64, "revoked_at_ms": null})),
-        (status = 400, body = ErrorResponse, description = "Malformed key, fingerprint, proof or network"),
+        (status = 400, body = ErrorResponse, description = "Malformed body, malformed key, fingerprint, proof or network"),
         (status = 403, body = ErrorResponse, description = "The proof does not verify or names no listed key"),
         (status = 503, body = ErrorResponse, description = "Storage unavailable")),
     security(("bearer_auth" = [])))]
 pub async fn enroll_host(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(request): Json<HostEnrollRequest>,
+    JsonBody(request): JsonBody<HostEnrollRequest>,
 ) -> ServerResult<(StatusCode, Json<HostView>)> {
     let fingerprints = parse_fingerprints(&request.fingerprints)?;
     let proven = proven_key(&auth.user_id, &request.key)?;
@@ -330,7 +330,7 @@ pub async fn get_host(
             "fingerprints": ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"],
             "allowed_networks": ["10.0.0.0/8"], "worker_pool": false,
             "created_at_ms": 1764000000000u64, "revoked_at_ms": null})),
-        (status = 400, body = ErrorResponse, description = "Malformed id, key, fingerprint or proof"),
+        (status = 400, body = ErrorResponse, description = "Malformed body, malformed id, key, fingerprint or proof"),
         (status = 403, body = ErrorResponse, description = "Another owner's host, or the proof does not verify"),
         (status = 404, body = ErrorResponse, description = "No such live host"),
         (status = 409, body = ErrorResponse, description = "A concurrent change conflicted"),
@@ -340,7 +340,7 @@ pub async fn rotate_host(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(host_id): Path<String>,
-    Json(request): Json<HostRotateRequest>,
+    JsonBody(request): JsonBody<HostRotateRequest>,
 ) -> ServerResult<Json<HostView>> {
     let host_id = parse_id(&host_id)?;
     let fingerprints = parse_fingerprints(&request.fingerprints)?;
@@ -405,7 +405,7 @@ LIST on the bucket or folder, checked like the S3 request.
             "read_only": false, "allowed_networks": ["10.0.0.0/8"],
             "display_uid": 1000, "display_gid": 1000, "mode": 493,
             "created_at_ms": 1764000000000u64})),
-        (status = 400, body = ErrorResponse, description = "Malformed id, prefix, network or mode"),
+        (status = 400, body = ErrorResponse, description = "Malformed body, malformed id, prefix, network or mode"),
         (status = 403, body = ErrorResponse, description = "Key, group or host not the caller's, or LIST refused"),
         (status = 404, body = ErrorResponse, description = "No such bucket or live host"),
         (status = 409, body = ErrorResponse, description = "A concurrent change conflicted"),
@@ -415,7 +415,7 @@ LIST on the bucket or folder, checked like the S3 request.
 pub async fn create_mount(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(request): Json<MountCreateRequest>,
+    JsonBody(request): JsonBody<MountCreateRequest>,
 ) -> ServerResult<(StatusCode, Json<MountView>)> {
     if request.mode > 0o7777 {
         return Err(ServerError::BadRequestReason(
@@ -635,7 +635,7 @@ local S3 keys with COPY access on the bucket and PUT on the destination key.
         "destination_key": "recovered/raw/run-1.csv"})),
     responses((status = 200, body = StagePublished, description = "The published version", example = json!({
             "version_id": "01KAV9FT01123456789ABCDEFP", "key": "recovered/raw/run-1.csv"})),
-        (status = 400, body = ErrorResponse, description = "Malformed id or destination key"),
+        (status = 400, body = ErrorResponse, description = "Malformed body, malformed id or destination key"),
         (status = 403, body = ErrorResponse, description = "Not the caller's key, no bucket admin, or PUT refused"),
         (status = 404, body = ErrorResponse, description = "No such bucket or retained stage"),
         (status = 409, body = ErrorResponse, description = "The stage generation or destination head changed"),
@@ -647,7 +647,7 @@ pub async fn publish_stage(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path((bucket, stage_id)): Path<(String, String)>,
-    Json(request): Json<StagePublishRequest>,
+    JsonBody(request): JsonBody<StagePublishRequest>,
 ) -> ServerResult<Json<StagePublished>> {
     let stage_id = parse_id(&stage_id)?;
     let expected_head = request.expected_head.as_deref().map(parse_id).transpose()?;

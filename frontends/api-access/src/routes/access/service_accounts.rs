@@ -4,7 +4,7 @@
 
 use crate::auth::UnrestrictedAuth;
 use crate::auth::parse_group_id;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::access::credentials::{
     CreatePathRestriction, CreateS3Response, authorize_credential_issuance,
     build_credential_restrictions, credential_expiry, serialize_restrictions,
@@ -118,7 +118,7 @@ fn account_response(user: User) -> ServiceAccountResponse {
                 "name": "Nightly import",
                 "active": true
             })),
-        (status = 400, description = "The group id or the name is invalid", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the group id or the name is invalid", body = ErrorResponse),
         (status = 403, description = "The token is path-restricted or from another realm, the caller is a service account, or the caller is no group administrator", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -127,7 +127,7 @@ async fn create_account(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(group_id): Path<String>,
-    Json(request): Json<CreateServiceRequest>,
+    JsonBody(request): JsonBody<CreateServiceRequest>,
 ) -> ServerResult<(StatusCode, Json<ServiceAccountResponse>)> {
     let group_id = parse_group_id(&group_id)?;
     let user = drive(
@@ -233,7 +233,7 @@ async fn list_accounts(
                 "token": "EXAMPLE-SESSION-TOKEN-PLACEHOLDER",
                 "expires_at": "2026-04-09T12:00:00Z"
             })),
-        (status = 400, description = "Invalid ids, lifetime or restrictions", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid ids, lifetime or restrictions", body = ErrorResponse),
         (status = 403, description = "The caller may not administer the group's service accounts, or a scope exceeds the service account's access", body = ErrorResponse),
         (status = 404, description = "The group owns no service account with that id", body = ErrorResponse),
         (status = 409, description = "The service account is deactivated, or holds 256 active sessions", body = ErrorResponse)
@@ -244,7 +244,7 @@ async fn create_token(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path((group_id, account_id)): Path<(String, String)>,
-    Json(request): Json<ServiceTokenRequest>,
+    JsonBody(request): JsonBody<ServiceTokenRequest>,
 ) -> ServerResult<(StatusCode, Json<CreateSessionResponse>)> {
     let group_id = parse_group_id(&group_id)?;
     let account_id = UserId::from_string(&account_id).map_err(|_| ServerError::BadRequest)?;
@@ -348,7 +348,7 @@ async fn create_token(
                 "access_key_id": "01JAKEY0123456789ABCDEFGHJ",
                 "access_secret": "<one-time-secret-shown-only-in-this-response>"
             })),
-        (status = 400, description = "Invalid ids, lifetime or restrictions", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid ids, lifetime or restrictions", body = ErrorResponse),
         (status = 403, description = "The caller may not administer the group's service accounts, the account has no usable access to the group's data, or a restriction exceeds it", body = ErrorResponse),
         (status = 404, description = "The group owns no service account with that id", body = ErrorResponse),
         (status = 409, description = "The service account is deactivated, acts for a plugin install, or holds 16 active credentials", body = ErrorResponse)
@@ -359,7 +359,7 @@ async fn create_credential(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path((group_id, account_id)): Path<(String, String)>,
-    Json(request): Json<ServiceCredentialRequest>,
+    JsonBody(request): JsonBody<ServiceCredentialRequest>,
 ) -> ServerResult<(StatusCode, Json<CreateS3Response>)> {
     let group_id = parse_group_id(&group_id)?;
     let account_id = UserId::from_string(&account_id).map_err(|_| ServerError::BadRequest)?;

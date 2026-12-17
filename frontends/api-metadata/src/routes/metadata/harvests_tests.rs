@@ -85,7 +85,7 @@ async fn connector(setup: &Setup, kind: ApiRepositoryKind) -> String {
         State(setup.state.clone()),
         RealmAuth(setup.owner.clone()),
         Path(setup.group_id.to_string()),
-        Json(RepositoryRequest {
+        JsonBody(RepositoryRequest {
             name: "zenodo".into(),
             kind,
             endpoint: endpoint.into(),
@@ -118,7 +118,7 @@ async fn submit(
         State(setup.state.clone()),
         UnrestrictedAuth(auth),
         Path((setup.group_id.to_string(), connector_id.to_string())),
-        Json(body),
+        JsonBody(body),
     )
     .await
     .map(|(status, Json(response))| {

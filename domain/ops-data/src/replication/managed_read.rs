@@ -11,7 +11,7 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::rows::read_row;
-use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
 
 use super::bao_read::{BaoReadError, BaoReadOperation, BaoReadOutput};
@@ -186,11 +186,58 @@ pub(super) fn device_answer(
 /// handle is none; a caller treats a failed read as no as well.
 #[derive(Debug, PartialEq)]
 pub struct LocalUserOperation {
+    role: LocalRoleOperation,
+}
+
+impl Operation for LocalUserOperation {
+    type Output = bool;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<bool>, IoError> {
+        Ok(user_answer(self.role.first()?))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
+        Ok(user_answer(self.role.next(result)?))
+    }
+}
+
+impl LocalUserOperation {
+    pub fn new(realm_id: RealmId) -> Self {
+        Self {
+            role: LocalRoleOperation::new(realm_id),
+        }
+    }
+}
+
+/// This node's kind in the realm config; `None` when it cannot be told: without a net handle,
+/// without a readable config, or when the config does not list the node.
+#[derive(Debug, PartialEq)]
+pub struct LocalRoleOperation {
     realm_id: RealmId,
     node: Option<NodeId>,
 }
 
-impl LocalUserOperation {
+impl Operation for LocalRoleOperation {
+    type Output = Option<RealmNodeKind>;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<Option<RealmNodeKind>>, IoError> {
+        Ok(Next::Call(Effect::Net(NetEffect::LocalNode).into()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<RealmNodeKind>>, IoError> {
+        let Some(node) = self.node else {
+            return self.node_known(result.event()?);
+        };
+        let document = result.value()?;
+        let document = document.and_then(|value| RealmConfigDocument::from_bytes(&value).ok());
+        let kind = document.and_then(|document| node_kind(&document, node));
+        Ok(Next::Done(kind))
+    }
+}
+
+impl LocalRoleOperation {
     pub fn new(realm_id: RealmId) -> Self {
         Self {
             realm_id,
@@ -198,14 +245,14 @@ impl LocalUserOperation {
         }
     }
 
-    fn node_known(&mut self, event: Event) -> Result<Next<bool>, IoError> {
+    fn node_known(&mut self, event: Event) -> Result<Next<Option<RealmNodeKind>>, IoError> {
         match event {
             Event::Net(NetEvent::LocalNode(Some(node))) => {
                 self.node = Some(node);
                 let key = self.realm_id.as_bytes().to_vec();
                 Ok(Next::Call(read_row(REALM_CONFIG_KEYSPACE, key)))
             }
-            Event::Net(NetEvent::LocalNode(None)) => Ok(Next::Done(false)),
+            Event::Net(NetEvent::LocalNode(None)) => Ok(Next::Done(None)),
             other => Err(IoError::Unexpected {
                 expected: "NetEvent::LocalNode",
                 got: other.label(),
@@ -214,26 +261,17 @@ impl LocalUserOperation {
     }
 }
 
-impl Operation for LocalUserOperation {
-    type Output = bool;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<bool>, IoError> {
-        Ok(Next::Call(Effect::Net(NetEffect::LocalNode).into()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
-        let Some(node) = self.node else {
-            return self.node_known(result.event()?);
-        };
-        let document = result.value()?;
-        let document = document.map(|value| RealmConfigDocument::from_bytes(&value));
-        let is_user = document.is_some_and(|document| {
-            document.is_ok_and(|document| {
-                node_kind(&document, node).is_some_and(|kind| kind.owner().is_some())
-            })
-        });
-        Ok(Next::Done(is_user))
+/// A role answer as whether it names an owner-bound User node.
+fn user_answer(next: Next<Option<RealmNodeKind>>) -> Next<bool> {
+    let is_user = |kind: Option<RealmNodeKind>| kind.is_some_and(|kind| kind.owner().is_some());
+    match next {
+        Next::Call(call) => Next::Call(call),
+        Next::Done(kind) => Next::Done(is_user(kind)),
+        Next::Wait => Next::Wait,
+        Next::Then { output, calls } => Next::Then {
+            output: is_user(output),
+            calls,
+        },
     }
 }
 
@@ -456,6 +494,28 @@ mod tests {
         let value = document.to_bytes(&actor).unwrap().into();
         let turn = operation.next(IoResult::Values(vec![Some(value)]));
         assert_eq!(turn, Ok(Next::Done(false)));
+    }
+
+    #[test]
+    fn listed_role_known() {
+        // A listed node's kind is known; an unlisted node's is not, unlike the answer above.
+        let actor = aruna_core::structs::identity::auth::Actor {
+            node_id: node(),
+            user_id: UserId::nil(realm()),
+            realm_id: realm(),
+        };
+        let unlisted = RealmConfigDocument::new(realm(), Vec::new(), 1);
+        let mut listed = unlisted.clone();
+        listed.ensure_node(node(), RealmNodeKind::Server);
+        for (document, kind) in [(listed, Some(RealmNodeKind::Server)), (unlisted, None)] {
+            let mut operation = LocalRoleOperation::new(realm());
+            operation.first().unwrap();
+            let read = operation.next(net(NetEvent::LocalNode(Some(node()))));
+            assert!(matches!(read, Ok(Next::Call(IoCall::Read(_)))));
+            let value = document.to_bytes(&actor).unwrap().into();
+            let turn = operation.next(IoResult::Values(vec![Some(value)]));
+            assert_eq!(turn, Ok(Next::Done(kind)));
+        }
     }
 
     #[test]

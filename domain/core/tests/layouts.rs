@@ -25,7 +25,7 @@ use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, encode_floor};
 use aruna_core::onboarding::OnboardingPhase;
 use aruna_core::reducer::AdminDocumentState;
 use aruna_core::storage_entries::{reducer_state_entry, registry_write_entries};
-use aruna_core::structs::checksum::{HASH_CRC32, HASH_MD5};
+use aruna_core::structs::checksum::{HASH_CRC32, HASH_MD5, HASH_SHA256};
 use aruna_core::structs::identity::auth::{
     Actor, AuthContext, PathRestriction, Permission, Role, SessionKind,
 };
@@ -475,12 +475,18 @@ fn upload_rows() -> Vec<Sample> {
     let summary = MultipartObjectSummary {
         checksum_type: MultipartChecksumType::Composite,
         part_count: 2,
-        composite_hashes: HashMap::from([(HASH_CRC32.to_string(), vec![1, 2, 3, 4])]),
+        composite_hashes: HashMap::from([
+            (HASH_CRC32.to_string(), vec![1, 2, 3, 4]),
+            (HASH_SHA256.to_string(), vec![0x5a; 32]),
+        ]),
     };
     let part = MultipartObjectPart {
         part_number: 2,
         size: 5 << 20,
-        hashes: HashMap::from([(HASH_MD5.to_string(), vec![0x99; 16])]),
+        hashes: HashMap::from([
+            (HASH_MD5.to_string(), vec![0x99; 16]),
+            (HASH_SHA256.to_string(), vec![0x5b; 32]),
+        ]),
     };
     let upload = MultipartUpload {
         upload_id: UPLOAD,
@@ -2020,7 +2026,10 @@ fn location() -> BackendLocation {
         staging: false,
         partial: true,
         blob_size: 1_024,
-        hashes: HashMap::from([(HASH_MD5.to_string(), vec![0xaa; 16])]),
+        hashes: HashMap::from([
+            (HASH_MD5.to_string(), vec![0xaa; 16]),
+            (HASH_SHA256.to_string(), vec![0x5c; 32]),
+        ]),
     }
 }
 

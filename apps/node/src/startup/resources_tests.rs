@@ -504,3 +504,22 @@ async fn incomplete_boot_resumes() {
     ));
     assert_eq!(config.node_state, generated);
 }
+
+// A storage that never answers times the raise out on every try; a refusal is not tried again.
+#[tokio::test(start_paused = true)]
+async fn fence_retries_timeouts() {
+    let node_id = iroh::SecretKey::from_bytes(&[2u8; 32]).public();
+    let realm_id = RealmId::from_bytes([8u8; 32]);
+    let (silent, _receivers) = StorageHandle::new();
+    let context = DriverContext::storage_only(silent.clone());
+    let raised = raise_fence(&context, node_id, realm_id).await;
+    assert_eq!(raised, Err(IoError::Storage(StorageError::Timeout)));
+    assert_eq!(silent.in_flight(), 3, "each try queued its first read");
+
+    let (closed, receivers) = StorageHandle::new();
+    drop(receivers);
+    let context = DriverContext::storage_only(closed.clone());
+    let raised = raise_fence(&context, node_id, realm_id).await;
+    assert_eq!(raised, Err(IoError::Storage(StorageError::ChannelClosed)));
+    assert_eq!(closed.get_errors(), 1, "only the first try ran");
+}

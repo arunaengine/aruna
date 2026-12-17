@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::{RealmAuth, ensure_permission};
-use crate::error::{ServerError, ServerResult};
+use crate::error::{JsonBody, ServerError, ServerResult};
 use crate::lookup::actor;
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::Permission;
@@ -245,7 +245,7 @@ management node serves the call and every other node relays it to one.
                 "count_replicas": false
             })
         ),
-        (status = 400, description = "A percentage outside its allowed range, a duplicate or malformed override, an id that is not a ULID or user identifier, or a zero device cap or device limit", body = crate::error::ErrorResponse),
+        (status = 400, description = "Malformed body, a percentage outside its allowed range, a duplicate or malformed override, an id that is not a ULID or user identifier, or a zero device cap or device limit", body = crate::error::ErrorResponse),
         (status = 403, description = "Caller is not a realm config admin", body = crate::error::ErrorResponse),
         (status = 404, description = "This node holds no configuration document for its realm", body = crate::error::ErrorResponse),
         (status = 409, description = "Another update of the realm configuration won the race; the caller may retry with the same body", body = crate::error::ErrorResponse),
@@ -256,7 +256,7 @@ management node serves the call and every other node relays it to one.
 pub async fn set_realm_quota(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<RealmQuotaConfig>,
+    JsonBody(request): JsonBody<RealmQuotaConfig>,
 ) -> ServerResult<(StatusCode, Json<RealmQuotaConfig>)> {
     // Request policies live at this boundary; the operation only checks roles.
     ensure_permission(

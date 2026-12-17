@@ -146,6 +146,9 @@ pub enum HoldScope {
     /// The applied sync drain of this node, so the timer, inbound and outbox runs never take one
     /// row, or the order head of one document, at once.
     AppliedDrain,
+    /// The admissions and reclaims of one distributed set on this node, so a range is never
+    /// purged while the member takes it back.
+    DistributionSet(ulid::Ulid),
 }
 
 /// How the runner groups an operation's storage calls.

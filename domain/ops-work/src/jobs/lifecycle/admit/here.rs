@@ -28,7 +28,7 @@ use tracing::{debug, warn};
 
 use super::super::LifecycleError;
 use super::super::outbox::schedule_outbox_drain;
-use super::super::witness::arm::ArmFamilyOperation;
+use super::super::witness::arm::{ArmFamilyOperation, schedule_witness_drain};
 use super::{
     AdmissionCandidate, AdmitSubmissionConfig, AdmitSubmissionOperation, AdmittedSubmission,
 };
@@ -361,12 +361,16 @@ impl AdmitHereOperation {
 
     fn accept(&self, admitted: AdmittedSubmission, state: LogicalJobState) -> AdmitNext {
         let admission = &self.admission;
-        let arm = ArmFamilyOperation::new(
-            admission.identity.family(),
-            admission.local,
-            admission.config.realm_id,
-            admission.now_ms,
-        );
+        // A fresh admission committed its first deadline with the claim; a replay arms again.
+        let witness = match admitted.created {
+            true => IoCall::Effect(Box::new(schedule_witness_drain(Duration::ZERO))),
+            false => IoCall::child(ArmFamilyOperation::new(
+                admission.identity.family(),
+                admission.local,
+                admission.config.realm_id,
+                admission.now_ms,
+            )),
+        };
         Ok(Next::Then {
             output: AcceptedSubmission {
                 job_id: admitted.job_id,
@@ -375,7 +379,7 @@ impl AdmitHereOperation {
                 state,
             },
             calls: vec![
-                IoCall::child(arm),
+                witness,
                 IoCall::Effect(Box::new(schedule_outbox_drain(Duration::ZERO))),
             ],
         })
@@ -588,8 +592,8 @@ mod tests {
         operation
     }
 
-    // A fresh admission is queued and arms its family and the outbox after the commit; a replay
-    // reports the state this holder observes.
+    // A fresh admission is queued and wakes the witness drain and the outbox after the commit; a
+    // replay arms its family again and reports the state this holder observes.
     #[test]
     fn accepts_with_state() {
         let family = Family::new([2u8; 32]);
@@ -601,22 +605,26 @@ mod tests {
             (output.created, output.state),
             (true, LogicalJobState::Queued)
         );
-        assert!(matches!(
-            calls.as_slice(),
-            [IoCall::Child(_), IoCall::Effect(_)]
-        ));
+        let [IoCall::Effect(witness), IoCall::Effect(_)] = calls.as_slice() else {
+            panic!("a fresh admission wakes both drains");
+        };
+        assert_eq!(**witness, schedule_witness_drain(Duration::ZERO));
 
         let mut replay = at_admit(&family);
         replay.next(admitted(&family, false)).expect("state child");
         let state = Ok::<_, IoError>(LogicalJobState::Running);
         let answer = IoResult::Child(ChildOutcome::new(state));
-        let Ok(Next::Then { output, .. }) = replay.next(answer) else {
+        let Ok(Next::Then { output, calls }) = replay.next(answer) else {
             panic!("a replay is accepted");
         };
         assert_eq!(
             (output.created, output.state),
             (false, LogicalJobState::Running)
         );
+        assert!(matches!(
+            calls.as_slice(),
+            [IoCall::Child(_), IoCall::Effect(_)]
+        ));
     }
 
     // A lost admission decides again after a backoff until the attempts run out.

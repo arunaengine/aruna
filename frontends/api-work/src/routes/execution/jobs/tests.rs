@@ -7,7 +7,7 @@ use super::status::node_url;
 use super::*;
 use crate::auth::{UnrestrictedAuth, ValidatedBearer};
 use crate::download::range_request;
-use crate::error::ServerError;
+use crate::error::{JsonBody, ServerError};
 use crate::jobs::{
     JobRequestError, MAX_OUTPUT_PREFIXES, bind_output_routes, family_response, forwarded_job_auth,
     job_status_response, job_urls, mount_permission_path, native_input, native_outputs,
@@ -1137,7 +1137,7 @@ async fn local_needs_device() {
         State(state),
         Extension(auth_for(user(2))),
         Extension(None),
-        Json(local_request()),
+        JsonBody(local_request()),
     )
     .await;
 
@@ -1156,7 +1156,7 @@ async fn device_checks_group() {
             State(state.clone()),
             Extension(auth_for(user(2))),
             Extension(None),
-            Json(SubmitExecutionRequest {
+            JsonBody(SubmitExecutionRequest {
                 target,
                 ..local_request()
             }),
@@ -1184,7 +1184,7 @@ async fn refuses_plugin_tags() {
         State(state),
         Extension(auth_for(user(2))),
         Extension(None),
-        Json(request),
+        JsonBody(request),
     )
     .await;
 
@@ -1211,7 +1211,7 @@ async fn refuses_workflow_tags() {
         State(state),
         Extension(auth_for(user(2))),
         Extension(None),
-        Json(request),
+        JsonBody(request),
     )
     .await;
 
@@ -1254,7 +1254,7 @@ async fn local_checks_outputs() {
             State(state.clone()),
             Extension(Some(owner.clone())),
             Extension(None),
-            Json(request),
+            JsonBody(request),
         )
         .await;
         let status = result.err().map(|error| error.status_code());
@@ -1271,7 +1271,7 @@ async fn local_refuses_stranger() {
         State(state),
         Extension(auth_for(user(3))),
         Extension(None),
-        Json(local_request()),
+        JsonBody(local_request()),
     )
     .await;
 
@@ -1329,7 +1329,7 @@ async fn rejects_huge_ram() {
             State(state.clone()),
             Extension(auth_for(user(2))),
             Extension(None),
-            Json(request),
+            JsonBody(request),
         )
         .await;
         assert!(

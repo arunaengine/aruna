@@ -6,7 +6,7 @@
 use super::imports::{admin_of_group, existing_rule};
 use crate::auth::RealmAuth;
 use crate::auth::ValidatedBearer;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
@@ -252,7 +252,7 @@ including request policies. Tokens with path restrictions are refused.
                 {"from": "b.faa.gz", "to": "proteins/b.faa.gz", "conflict": "the key `proteins/b.faa.gz` already exists"}
             ]
         })),
-        (status = 400, description = "Invalid pattern, target, folder, limit or cursor", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid pattern, target, folder, limit or cursor", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group admin path or the bucket, or a restricted token", body = ErrorResponse),
         (status = 404, description = "No such rule in this group on this node", body = ErrorResponse),
         (status = 409, description = "Too many keys in a row are hidden from the caller", body = ErrorResponse)
@@ -263,7 +263,7 @@ pub async fn preview_move(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path((group_id, import_id)): Path<(String, String)>,
-    Json(request): Json<MovePreviewRequest>,
+    JsonBody(request): JsonBody<MovePreviewRequest>,
 ) -> ServerResult<Json<MovePreview>> {
     let (rule, auth, access) = caller(&state, auth, (&group_id, &import_id)).await?;
     let plan = plan(&rule, request.request)?;
@@ -321,7 +321,7 @@ the job ends as aborted.
             "kind": "move", "state": "running", "done": 0, "skipped": 0, "failed": 0,
             "total": 300000, "counted": true, "started_at_ms": 1790000000000_u64, "controls": true
         })),
-        (status = 400, description = "Invalid pattern, target or folder", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid pattern, target or folder", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group admin path or the bucket, or a restricted token", body = ErrorResponse),
         (status = 404, description = "No such rule in this group on this node", body = ErrorResponse),
         (status = 409, description = "`job_running`: another job of the bucket runs", body = ErrorResponse)
@@ -333,7 +333,7 @@ pub async fn start_move(
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path((group_id, import_id)): Path<(String, String)>,
-    Json(request): Json<MoveRequest>,
+    JsonBody(request): JsonBody<MoveRequest>,
 ) -> ServerResult<(StatusCode, Json<OrganizeJob>)> {
     let (rule, auth, access) = caller(&state, auth, (&group_id, &import_id)).await?;
     let plan = plan(&rule, request)?;
@@ -380,7 +380,7 @@ pub async fn start_move(
                 "removed": [{"path": "raw/01JA7Q3K2M4N5P6Q7R8S9T0V1W_a.faa.gz", "bytes": 1048576}]
             }]
         })),
-        (status = 400, description = "Invalid limit or cursor", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid limit or cursor", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group admin path or the bucket, or a restricted token", body = ErrorResponse),
         (status = 404, description = "No such rule in this group on this node", body = ErrorResponse)
     ),
@@ -390,7 +390,7 @@ pub async fn preview_duplicates(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path((group_id, import_id)): Path<(String, String)>,
-    Json(page): Json<PageRequest>,
+    JsonBody(page): JsonBody<PageRequest>,
 ) -> ServerResult<Json<DuplicatePreview>> {
     let (rule, _, access) = caller(&state, auth, (&group_id, &import_id)).await?;
     let (after, limit) = page_of(&page)?;

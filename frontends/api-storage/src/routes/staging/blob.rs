@@ -7,7 +7,7 @@ use crate::auth::{
     RealmAuth, ValidatedBearer, blob_permission_path, ensure_permission, parse_connector_id,
     parse_group_id,
 };
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::routes::relay::{relay_json, rest_target};
 use crate::server::state::ServerState;
@@ -115,7 +115,7 @@ connector's source path, both checked against the concrete path rather than a pr
                 "last_modified": "2026-04-09T14:23:11.123+00:00"
             })
         ),
-        (status = 400, description = "The group or connector id does not parse, or the source path is empty, absolute or contains a `.` or `..` segment", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the group or connector id does not parse, or the source path is empty, absolute or contains a `.` or `..` segment", body = ErrorResponse),
         (status = 403, description = "Token from another realm, no WRITE on the target key or READ on the source path, or the snapshot would exceed the group's quota ceiling", body = ErrorResponse),
         (status = 404, description = "The bucket is unknown to this node or belongs to another group, the connector does not exist, or the source object is absent", body = ErrorResponse),
         (status = 501, description = "The `sync` strategy is declared but not implemented", body = ErrorResponse),
@@ -129,7 +129,7 @@ pub async fn stage_blob(
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     headers: axum::http::HeaderMap,
-    Json(request): Json<StageRequest>,
+    JsonBody(request): JsonBody<StageRequest>,
 ) -> ServerResult<(StatusCode, Json<StageResponse>)> {
     // A member that does not coordinate the key's range relays the write with the bearer.
     if let StageRequest::Snapshot(target) | StageRequest::Reference(target) = &request {

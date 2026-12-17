@@ -4,7 +4,7 @@
 
 use crate::auth::UnrestrictedAuth;
 use crate::auth::{ValidatedBearer, ensure_permission_with};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::jobs::{decode_cursor, encode_cursor};
 use crate::routes::inventory::InventoryQuery;
 use crate::routes::notification_calls::{
@@ -466,7 +466,7 @@ path-restricted token is refused.
                 "marked": 3
             })
         ),
-        (status = 400, description = "An id is not a ULID, or more than 512 ids were supplied", body = ErrorResponse),
+        (status = 400, description = "Malformed body, an id is not a ULID, or more than 512 ids were supplied", body = ErrorResponse),
         (status = 401, description = "Missing, malformed or expired bearer token", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm or carries path restrictions", body = ErrorResponse),
         (status = 502, description = "The inbox holder was reached but did not answer; the caller may retry", body = ErrorResponse),
@@ -477,7 +477,7 @@ path-restricted token is refused.
 pub async fn mark_read(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(request): Json<MarkReadRequest>,
+    JsonBody(request): JsonBody<MarkReadRequest>,
 ) -> ServerResult<(StatusCode, Json<MarkReadResponse>)> {
     if request.ids.len() > MARK_MAX_IDS {
         return Err(ServerError::BadRequest);
@@ -630,7 +630,7 @@ permission path, evaluated against the caller's current grants at creation time.
                 "authorized": true
             })
         ),
-        (status = 400, description = "Invalid or non-canonical path prefix, prefix longer than 1024 bytes, empty event list, or invalid event name", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid or non-canonical path prefix, prefix longer than 1024 bytes, empty event list, or invalid event name", body = ErrorResponse),
         (status = 401, description = "Missing, malformed or expired bearer token", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, carries path restrictions, or the caller may not read the watched prefix; an unreadable and a missing resource are deliberately indistinguishable", body = ErrorResponse),
         (status = 409, description = "The caller already holds the maximum of 50 watches", body = ErrorResponse),
@@ -643,7 +643,7 @@ pub async fn create_watch(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Extension(_bearer_token): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<CreateWatchRequest>,
+    JsonBody(request): JsonBody<CreateWatchRequest>,
 ) -> ServerResult<(StatusCode, Json<WatchResponse>)> {
     if request.path_prefix.is_empty()
         || request.path_prefix.starts_with('/')

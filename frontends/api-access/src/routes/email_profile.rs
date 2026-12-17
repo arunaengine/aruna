@@ -25,7 +25,7 @@ use utoipa_axum::routes;
 
 use crate::auth::UnrestrictedAuth;
 use crate::auth::ensure_permission;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::actor;
 use crate::server::state::ServerState;
 
@@ -205,7 +205,7 @@ management node serves the call and every other node relays it to one.
     responses(
         (status = 200, description = "The stored profile, without the password", body = EmailProfileView,
             example = json!({"host": "smtp.example.org", "port": 587, "tls": "starttls", "username": "aruna", "from": "Aruna <aruna@example.org>", "has_password": true, "revision": "01JBX7Y3S5M3Q8Y1V9K2T4R6P0", "changed_by": "01JBX7Y3S5M3Q8Y1V9K2T4R6P1@realm", "changed_at_ms": 1762160400000u64})),
-        (status = 400, description = "Invalid host or sender, a password without username, or a changed username or mail server without password", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid host or sender, a password without username, or a changed username or mail server without password", body = ErrorResponse),
         (status = 403, description = "Caller is not a realm config admin", body = ErrorResponse),
         (status = 404, description = "This node holds no configuration document for its realm", body = ErrorResponse),
         (status = 409, description = "Another update of the realm configuration won the race; retry", body = ErrorResponse),
@@ -217,7 +217,7 @@ management node serves the call and every other node relays it to one.
 pub async fn set_email_profile(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(request): Json<EmailProfileRequest>,
+    JsonBody(request): JsonBody<EmailProfileRequest>,
 ) -> ServerResult<Json<EmailProfileView>> {
     let settings = SmtpSettings {
         host: request.host.trim().to_string(),

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{JsonPayload, McpServer, request_auth, server_error};
 use crate::auth::{RealmAuth, UnrestrictedAuth};
+use crate::error::JsonBody;
 use crate::routes::applets::{builds, lifecycle, node, records, source, wire};
 use aruna_core::structs::identity::auth::Permission;
 
@@ -139,7 +140,7 @@ async fn applet_state(
     let state = State(server.state.clone());
     let auth = UnrestrictedAuth(auth);
     let path = Path(input.applet_id);
-    let body = axum::Json(body);
+    let body = JsonBody(body);
     let applet = match pause {
         true => lifecycle::pause(state, auth, path, body).await,
         false => lifecycle::resume(state, auth, path, body).await,
@@ -169,7 +170,7 @@ impl McpServer {
         let created = records::create_applet(
             State(self.state.clone()),
             UnrestrictedAuth(auth.clone()),
-            axum::Json(request),
+            JsonBody(request),
         )
         .await
         .map_err(server_error)?;
@@ -276,7 +277,7 @@ impl McpServer {
             State(self.state.clone()),
             UnrestrictedAuth(auth),
             Path(input.applet_id),
-            axum::Json(body),
+            JsonBody(body),
         )
         .await
         .map_err(server_error)?;
@@ -301,7 +302,7 @@ impl McpServer {
             State(self.state.clone()),
             UnrestrictedAuth(auth),
             Path(input.applet_id),
-            axum::Json(body),
+            JsonBody(body),
         )
         .await
         .map_err(server_error)?;
@@ -328,7 +329,7 @@ impl McpServer {
             UnrestrictedAuth(auth),
             axum::Extension(bearer),
             Path(input.applet_id),
-            axum::Json(body),
+            JsonBody(body),
         )
         .await
         .map_err(server_error)?;
@@ -368,7 +369,7 @@ impl McpServer {
                 State(self.state.clone()),
                 UnrestrictedAuth(auth.clone()),
                 Path(input.applet_id.clone()),
-                axum::Json(body),
+                JsonBody(body),
             )
             .await;
             match captured {
@@ -448,7 +449,7 @@ impl McpServer {
             State(self.state.clone()),
             UnrestrictedAuth(auth),
             Path(input.applet_id),
-            axum::Json(body),
+            JsonBody(body),
         )
         .await
         .map_err(server_error)?;

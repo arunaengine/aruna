@@ -866,7 +866,7 @@ fn classifies_submit_refusals() {
             let label = format!("{refusal:?}, local {local_only}");
             let outcome = match refused_step(local_only, refusal) {
                 TaskStep::Adopted(_) => Adopt,
-                TaskStep::Queued => Wait,
+                TaskStep::Queued | TaskStep::Quota => Wait,
                 TaskStep::Finished(finished) if finished.retryable => Retry,
                 TaskStep::Finished(_) => Final,
                 other => panic!("{label}: unexpected step {other:?}"),
@@ -877,11 +877,151 @@ fn classifies_submit_refusals() {
     }
 }
 
+// A child that asks for more than one job may ever use ends the task on both paths at once, for
+// good and with the limit in its reason, where a group quota only makes the realm path wait.
+#[test]
+fn refuses_job_quota() {
+    use aruna_core::compute::quota::{QuotaDenied, QuotaDimension, QuotaScope};
+
+    let denied = QuotaDenied {
+        scope: QuotaScope::Job,
+        dimension: QuotaDimension::CpuCores,
+        observed: 0,
+        requested: 8,
+        limit: 4,
+    };
+    let text =
+        "compute quota denied: Job CpuCores quota exceeded: 8 requested, 0 in use, 4 allowed";
+    for local_only in [false, true] {
+        let refusal = SubmitJobError::QuotaDenied(denied);
+        let TaskStep::Finished(finished) = refused_step(local_only, refusal) else {
+            panic!("a job quota ends the task, local {local_only}");
+        };
+        assert_eq!(finished.error.as_deref(), Some(text));
+        assert!(!finished.retryable, "final, local {local_only}");
+    }
+}
+
+// A child refused for its group's quota reads the members' heartbeats after the wait and is sent
+// again with the fresh ones, so a peer whose job ended no longer holds the task back.
+#[test]
+fn refreshes_peer_demand() {
+    use crate::jobs::demand::merge_view;
+    use aruna_core::compute::quota::{
+        ComputeDemandSnapshot, ComputeQuota, DemandFamily, DemandGroup, admits,
+    };
+    use aruna_core::heartbeat::{HeldHeartbeat, HolderFacts, NodeHeartbeat};
+    use aruna_core::structs::execution::job::family::{EffectiveResources, SubmissionId};
+    use aruna_core::structs::identity::realm::RealmNodeKind;
+    use aruna_core::structs::storage::node_info::NodeUtilization;
+
+    let (run, peer) = (sample_run(), node(2));
+    let resources = EffectiveResources {
+        cpu_cores: 1,
+        ram_bytes: 0,
+        disk_bytes: 0,
+        max_walltime_ms: 1,
+        preemptible: false,
+        gpus: 0,
+    };
+    let held = |families: Vec<DemandFamily>| HeldHeartbeat {
+        node_id: peer,
+        heartbeat: NodeHeartbeat {
+            realm_id: ingress().realm_id,
+            epoch: Default::default(),
+            sequence: 1,
+            utilization: NodeUtilization {
+                storage_bytes_used: 0,
+                documents_held: None,
+                load_permille: None,
+                heartbeat_at_ms: 0,
+                download_slots: None,
+                storage_capacity_bytes: None,
+            },
+            availability: Vec::new(),
+            reservation: Default::default(),
+            demand: ComputeDemandSnapshot {
+                groups: vec![DemandGroup {
+                    group_id: run.group_id,
+                    families,
+                    truncated: false,
+                }],
+                ..Default::default()
+            },
+            jobs: None,
+        },
+        age_ms: 0,
+        received_at_ms: 0,
+    };
+    let busy = held(vec![DemandFamily {
+        submission_id: SubmissionId([1; 32]),
+        request_digest: [2; 32],
+        resources,
+    }]);
+    let idle = held(Vec::new());
+    let mut config = RealmConfigDocument::new(ingress().realm_id, Vec::new(), 5);
+    config.ensure_node(ingress().local, RealmNodeKind::Server);
+    config.ensure_node(peer, RealmNodeKind::Server);
+    let members = config.sync_eligible_nodes().expect("realm members");
+    // The group may hold one job: the peer's job fills it, and the task's child needs the slot.
+    let quota = ComputeQuota {
+        max_jobs: Some(1),
+        ..ComputeQuota::default()
+    };
+    let judge = |fresh: &BTreeMap<NodeId, HeldHeartbeat>| {
+        let local = ComputeDemandSnapshot::default();
+        let (view, truncated) = merge_view(local, &members, ingress().local, fresh, &run.group_id);
+        assert!(!truncated, "every member has a fresh heartbeat");
+        admits(&view, &quota, &resources)
+    };
+
+    let first = IngressNode {
+        fresh: BTreeMap::from([(peer, busy)]),
+        ..ingress()
+    };
+    let denied = judge(&first.fresh).unwrap_err();
+    let mut task = RunTaskOperation::new(run.clone(), first, Box::new(start_task()));
+    task.stamp(5);
+    task.step = TaskStep::Submit;
+    let refusal = Err::<AcceptedSubmission, _>(SubmitJobError::from(denied));
+    let refused = task.next(child(refusal));
+    assert!(
+        matches!(refused, Ok(Next::Call(IoCall::Delay(_)))),
+        "{refused:?}"
+    );
+    let read = GetConfigOperation::new(ingress().realm_id);
+    let woke = task.next(IoResult::Woke);
+    assert_eq!(woke, Ok(Next::Call(IoCall::child(read))));
+    let ask = HeartbeatEffect::Holders {
+        holders: members.clone(),
+        now_ms: 5,
+    };
+    let heartbeats = IoCall::net(NetEffect::Heartbeat(Box::new(ask)));
+    let asked = task.next(child(Ok::<_, GetConfigError>(config)));
+    assert_eq!(asked, Ok(Next::Call(heartbeats)));
+    let facts = HolderFacts {
+        local: ingress().local,
+        realm_id: ingress().realm_id,
+        held: vec![idle.clone()],
+        avoided: Vec::new(),
+    };
+    let holders = HeartbeatEvent::Holders(Box::new(facts));
+    let event = Event::Net(NetEvent::Heartbeat(holders));
+    let resent = task.next(IoResult::Event(Box::new(event)));
+    assert!(
+        matches!(resent, Ok(Next::Call(IoCall::Read(_)))),
+        "{resent:?}"
+    );
+    assert_eq!(task.node.fresh, BTreeMap::from([(peer, idle)]));
+    assert_eq!(judge(&task.node.fresh), Ok(()));
+}
+
 // A task submits its child into a family this coordinator holds, whatever family the child's own
 // key falls into, then polls the child in its own projection and cancels it as the run's creator.
 #[test]
 fn follows_child_here() {
     use crate::jobs::lifecycle::cancel::CancelFamilyOperation;
+    use aruna_core::metadata::AuthToken;
     use aruna_core::structs::execution::job::family::SubmissionId;
 
     let (run, start) = (sample_run(), start_task());
@@ -926,9 +1066,253 @@ fn follows_child_here() {
     let serving = (run.node_id, run.realm_id);
     let mut stop = StopTasksOperation::new(run.clone(), serving, Some(start.name.clone()));
     assert!(matches!(stop.first(), Ok(Next::Call(IoCall::Child(_)))));
-    let cancel = CancelFamilyOperation::new(&creator_auth(&run), job_id, None, Some(serving), 0);
+    let auth = creator_auth(&run);
+    let token = Some(AuthToken::internal(auth.clone()));
+    let cancel = CancelFamilyOperation::new(&auth, job_id, token, Some(serving), 0);
     let tasks = child(Ok::<_, CatalogError>(vec![stored]));
     assert_eq!(stop.next(tasks), Ok(Next::Call(IoCall::child(cancel))));
+}
+
+// A coordinator that no longer holds its child's family pulls the family's records from the
+// holders before each wait, and reads the child's end from them as a holder reads its own.
+#[test]
+fn follows_remote_child() {
+    use crate::jobs::records::project::ProjectedFamily;
+
+    let fixture = Family::new([1; 32]);
+    let run = sample_run();
+    let outside = IngressNode {
+        local: node(9),
+        ..ingress()
+    };
+    let mut task = RunTaskOperation::new(run.clone(), outside, Box::new(start_task()));
+    task.stamp(5);
+    assert!(matches!(task.first(), Ok(Next::Call(IoCall::Read(_)))));
+    let job_id = JobId::from_bytes([9; 16]);
+    let mut stored = task_record(&run, &start_task(), &task.task_key, RunState::Running);
+    stored.child_job_id = Some(job_id);
+    let row = stored.to_bytes().expect("a task row");
+    let read = || FamilyProjectionOperation::new(job_id, 5).for_reader(run.created_by);
+    let poll = task.next(IoResult::Values(vec![Some(row.into())]));
+    assert_eq!(poll, Ok(Next::Call(IoCall::child(read()))));
+    let view = |state: LogicalJobState| {
+        let mut current = projection(&fixture, node(4), Vec::new());
+        current.state = state;
+        let projected = ProjectedFamily {
+            family: fixture.family(),
+            revision: 0,
+            projection: Some(current),
+            truncated: false,
+            cached: false,
+        };
+        child(Ok::<_, JobRouteError>(Some((projected, fixture.spec()))))
+    };
+
+    let holders = task.next(view(LogicalJobState::Queued));
+    let config = GetConfigOperation::new(ingress().realm_id);
+    assert_eq!(holders, Ok(Next::Call(IoCall::child(config))));
+    let ids = (fixture.submission_id, Some(fixture.request_digest));
+    let pull = PullFamilyOperation::new(&fixture.config, node(9), ids, 5, 0).expect("a pull");
+    let pulled = task.next(child(Ok::<_, GetConfigError>(fixture.config.clone())));
+    assert_eq!(pulled, Ok(Next::Call(IoCall::child(pull))));
+    let waited = task.next(child(Ok::<(), IoError>(())));
+    assert_eq!(waited, Ok(Next::Call(IoCall::Delay(POLL_DELAY))));
+    let polled = task.next(IoResult::Woke);
+    assert_eq!(polled, Ok(Next::Call(IoCall::child(read()))));
+    let ended = task.next(view(LogicalJobState::Succeeded));
+    assert!(
+        matches!(ended, Ok(Next::Call(IoCall::Child(_)))),
+        "{ended:?}"
+    );
+    assert!(matches!(task.step, TaskStep::Control(_)), "{:?}", task.step);
+}
+
+// A device task waits while its local child is queued. A child that spent its attempts without a
+// verdict, or whose record is gone, also one adopted after a restart, ends the task failed with an
+// unknown outcome.
+#[test]
+fn fails_undecided_child() {
+    use crate::jobs::store::row_calls::read_job_record;
+    use aruna_core::structs::execution::job::input::JobPayload;
+
+    let mut run = sample_run();
+    run.local_only = true;
+    let job_id = JobId::from_bytes([9; 16]);
+    let spec = task_spec(&run, &start_task(), "key").expect("child spec");
+    let payload = JobPayload::Execution(spec);
+    let queued = JobRecord::new(job_id, payload, run.created_by, run.node_id, 1, 1, None);
+    let mut spent = queued.clone();
+    spent.state = JobState::Indeterminate;
+    spent.locally_exhausted = true;
+    let row = |record: Option<&JobRecord>| child(Ok::<_, JobMutationError>(record.cloned()));
+    let read = || -> TaskNext { Ok(Next::Call(IoCall::child(read_job_record(job_id)))) };
+
+    for (last, reason) in [(Some(&spent), "spent"), (None, "gone")] {
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start_task()));
+        assert_eq!(task.poll(job_id), read());
+        let waiting = task.next(row(Some(&queued)));
+        assert_eq!(waiting, Ok(Next::Call(IoCall::Delay(POLL_DELAY))));
+        assert_eq!(task.next(IoResult::Woke), read());
+        let ended = task.next(row(last));
+        assert!(
+            matches!(ended, Ok(Next::Call(IoCall::Child(_)))),
+            "{ended:?}"
+        );
+        let TaskStep::Finished(finished) = &task.step else {
+            panic!("the task ends: {:?}", task.step);
+        };
+        let error = finished.error.as_deref().unwrap_or_default();
+        assert!(error.contains(reason), "{error}");
+        assert!(error.ends_with("its outcome is unknown"), "{error}");
+        assert!(finished.retryable && finished.exit_code.is_none());
+    }
+
+    let mut adopted = RunTaskOperation::new(run.clone(), ingress(), Box::new(start_task()));
+    assert!(matches!(adopted.first(), Ok(Next::Call(IoCall::Read(_)))));
+    let mut stored = task_record(&run, &start_task(), &adopted.task_key, RunState::Running);
+    stored.child_job_id = Some(job_id);
+    let stored = stored.to_bytes().expect("a task row");
+    let polled = adopted.next(IoResult::Values(vec![Some(stored.into())]));
+    assert_eq!(polled, read());
+    let ended = adopted.next(row(None));
+    assert!(
+        matches!(ended, Ok(Next::Call(IoCall::Child(_)))),
+        "{ended:?}"
+    );
+    let TaskStep::Finished(finished) = &adopted.step else {
+        panic!("the adopted task ends: {:?}", adopted.step);
+    };
+    let error = finished.error.as_deref().unwrap_or_default();
+    assert!(error.contains("gone"), "{error}");
+}
+
+// A stop of a child whose family this coordinator no longer holds finds the alias in the pulled
+// records and forwards the cancel, in the run creator's name, to a holder of the family.
+#[test]
+fn stop_reaches_holders() {
+    use crate::jobs::lifecycle::cancel::{CancelFamilyOperation, PublishCancelOperation};
+    use crate::jobs::records::project::ProjectedFamily;
+    use crate::jobs::route::JobRouteOperation;
+    use crate::tests::records::REALM;
+    use aruna_core::jobs::JobRequest;
+    use aruna_core::metadata::AuthToken;
+    use aruna_core::structs::execution::job::family::CancelAuthority;
+
+    let fixture = Family::new([1; 32]);
+    let mut run = sample_run();
+    run.created_by = fixture.spec().created_by;
+    let auth = creator_auth(&run);
+    let serving = Some((node(9), REALM));
+    let mut cancel = CancelFamilyOperation::new(&auth, fixture.job_id, None, serving, 5);
+    assert!(matches!(cancel.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let alias = child(Ok::<_, JobRouteError>(Some(fixture.family())));
+    assert!(matches!(
+        cancel.next(alias),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let mut running = projection(&fixture, node(4), Vec::new());
+    running.state = LogicalJobState::Running;
+    let projected = ProjectedFamily {
+        family: fixture.family(),
+        revision: 0,
+        projection: Some(running),
+        truncated: false,
+        cached: false,
+    };
+    let view = child(Ok::<_, JobRouteError>(Some((projected, fixture.spec()))));
+    let authority = CancelAuthority::Submitter;
+    let publishing = || PublishCancelOperation::new(fixture.spec(), &auth, authority, serving, 5);
+    assert_eq!(
+        cancel.next(view),
+        Ok(Next::Call(IoCall::child(publishing())))
+    );
+
+    let mut publish = publishing();
+    assert!(matches!(publish.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let request = JobRequest::Cancel {
+        auth_token: AuthToken::internal(auth.clone()),
+        job_id: fixture.job_id,
+    };
+    let holder = fixture.view().holders()[0];
+    let route = JobRouteOperation::new(REALM, node(9), fixture.job_id, Some(request))
+        .with_responder(Some(holder));
+    let config = child(Ok::<_, GetConfigError>(fixture.config.clone()));
+    assert_eq!(publish.next(config), Ok(Next::Call(IoCall::child(route))));
+}
+
+// A bulk stop asks the executors of a child, even one of a cancelled task, to stop as the run's
+// creator, so an executor that holds no shard of the family stops its run as well.
+#[test]
+fn stop_reaches_executor() {
+    use crate::jobs::lifecycle::cancel::CancelFamilyOperation;
+    use crate::jobs::records::project::ProjectedFamily;
+    use crate::jobs::route::JobRouteOperation;
+    use aruna_core::jobs::JobRequest;
+    use aruna_core::metadata::AuthToken;
+
+    let fixture = Family::new([1; 32]);
+    let mut run = sample_run();
+    run.created_by = fixture.spec().created_by;
+    let start = start_task();
+    let key = task_key_of(&start.task_key_seed);
+    let mut stored = task_record(&run, &start, &key, RunState::Cancelled);
+    stored.child_job_id = Some(fixture.job_id);
+    let serving = (run.node_id, run.realm_id);
+    let mut stop = StopTasksOperation::new(run.clone(), serving, None);
+    assert!(matches!(stop.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let auth = creator_auth(&run);
+    let token = AuthToken::internal(auth.clone());
+    let family_cancel =
+        || CancelFamilyOperation::new(&auth, fixture.job_id, Some(token.clone()), Some(serving), 0);
+    let tasks = child(Ok::<_, CatalogError>(vec![stored]));
+    assert_eq!(
+        stop.next(tasks),
+        Ok(Next::Call(IoCall::child(family_cancel())))
+    );
+    // A pruned child counts as stopped in a bulk stop.
+    let pruned = child(Err::<Option<()>, _>(JobRouteError::Pruned));
+    let stopped = vec![start.name.clone()];
+    assert_eq!(
+        stop.next(pruned),
+        Ok(Next::Done(HostRpcResult::StopOrphans { stopped }))
+    );
+
+    let mut cancel = family_cancel();
+    assert!(matches!(cancel.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let alias = child(Ok::<_, JobRouteError>(Some(fixture.family())));
+    assert!(matches!(
+        cancel.next(alias),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let executor = node(9);
+    let mut running = projection(&fixture, executor, Vec::new());
+    running.state = LogicalJobState::Running;
+    running.executions[0].state = PhysicalExecutionState::Running;
+    let projected = ProjectedFamily {
+        family: fixture.family(),
+        revision: 0,
+        projection: Some(running),
+        truncated: false,
+        cached: false,
+    };
+    let view = child(Ok::<_, JobRouteError>(Some((projected, fixture.spec()))));
+    assert!(matches!(
+        cancel.next(view),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let published = child(Ok::<(), JobRouteError>(()));
+    assert!(matches!(
+        cancel.next(published),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let request = JobRequest::Cancel {
+        auth_token: token.clone(),
+        job_id: fixture.job_id,
+    };
+    let route = JobRouteOperation::new(run.realm_id, run.node_id, fixture.job_id, Some(request))
+        .with_responder(Some(executor));
+    let flagged = child(Ok::<(), IoError>(()));
+    assert_eq!(cancel.next(flagged), Ok(Next::Call(IoCall::child(route))));
 }
 
 // A task submits its child as the run's creator, session included: the realm path names that

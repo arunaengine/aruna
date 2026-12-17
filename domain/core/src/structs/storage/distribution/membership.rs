@@ -9,6 +9,7 @@ use ulid::Ulid;
 
 use super::snapshot::{DistributionSnapshot, RangeFill, Tombstone};
 use super::{DataStrategy, DistributionMember, MemberState, SetPhase};
+use crate::keyspaces::{CATCH_UP_KEYSPACE, DISTRIBUTION_LIFECYCLE_KEYSPACE};
 use crate::structs::identity::realm::RealmId;
 use crate::structs::storage::distribution::statement::{Statement, StatementKind};
 use crate::structs::storage::distribution::validate::DistributionError;
@@ -301,6 +302,22 @@ impl DistributionSnapshot {
             || members
                 .into_iter()
                 .any(|member| member.state == MemberState::Leaving)
+    }
+
+    /// The marker rows nodes find this record's open work through: catch-up while a coordinator
+    /// walks a member, lifecycle while a node acts on its own. Each holds the revision number, so
+    /// a pass that settles the marker of an older revision keeps the newer one.
+    pub fn markers(&self) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
+        let key = self.set_id().to_bytes().to_vec();
+        let tag = self.number.to_be_bytes().to_vec();
+        let mut markers = Vec::new();
+        if self.bootstrap_open() {
+            markers.push((CATCH_UP_KEYSPACE, key.clone(), tag.clone()));
+        }
+        if self.lifecycle_open() {
+            markers.push((DISTRIBUTION_LIFECYCLE_KEYSPACE, key, tag));
+        }
+        markers
     }
 
     /// Whether the set deleted or released this member incarnation.

@@ -46,6 +46,16 @@ fn holder_publishes_here() {
 }
 
 #[test]
+fn failed_stop_passed() {
+    // An accepted cancel whose local stop failed is not acknowledged, so the pass repeats it.
+    let family = Family::new([4; 32]);
+    let mut cancel = cancel(&family, node(9));
+    cancel.accepted = true;
+    let failed = child_result(Err::<(), _>(IoError::Unfinished));
+    assert_eq!(cancel.next(failed), Err(IoError::Unfinished));
+}
+
+#[test]
 fn removal_needs_settled() {
     let mut removing = install();
     removing.state = InstallState::Removing;

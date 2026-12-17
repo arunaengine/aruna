@@ -3,9 +3,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use aruna_core::heartbeat::MAX_HEARTBEAT_AGE;
 use aruna_core::secrets::SecretName;
 use aruna_core::structs::execution::workflow_run::{
     RunOutput, RunState, WorkflowRunRecord, WorkflowSecretBinding, WorkflowSecretScope,
@@ -32,7 +33,7 @@ use super::run_wire::{
 use super::wire::WorkflowGraphBody;
 use super::{catalog_error, limit, ulid};
 use crate::auth::RealmAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 
 /// The header that makes a repeated start answer the run it started.
@@ -177,14 +178,21 @@ fn noted(body: &mut WorkflowRunBody, note: Option<&str>) {
     body.notice = note.map(str::to_owned);
 }
 
-/// A run the caller just changed, which needed WRITE on its group.
+/// A run the caller just changed, which needed WRITE on its group and is this node's own.
 fn written(record: &WorkflowRunRecord, here: aruna_core::id::NodeId) -> WorkflowRunBody {
     let mut body = WorkflowRunBody {
         writable: Some(true),
         ..WorkflowRunBody::from(record)
     };
-    noted(&mut body, replica_note(record, here));
+    noted(&mut body, replica_note(record, here, None));
     body
+}
+
+/// The nodes that sent this node a fresh heartbeat; `None` until it has been up for one
+/// heartbeat window, as a heartbeat not received yet proves nothing.
+fn heard_nodes(state: &ServerState) -> Option<BTreeSet<aruna_core::id::NodeId>> {
+    let fresh = state.get_ctx().fresh_heartbeats().into_keys().collect();
+    (state.uptime() >= MAX_HEARTBEAT_AGE).then_some(fresh)
 }
 
 fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
@@ -235,7 +243,8 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
   bucket, or a placement on another node.
 - 403 without WRITE on the group's workflows or on the output, or without READ on an input.
 - 404 when the group or the version is not visible to the caller.
-- 409 with `table_bucket` when the output is a table bucket of the group."#,
+- 409 with `table_bucket` when the output is a table bucket of the group.
+- 503 when this realm server holds no job family shard, so it cannot admit the run's tasks."#,
     params(("Idempotency-Key" = Option<String>, Header, description = "Starts the run once; 1 to 256 bytes")),
     request_body(content = WorkflowRunRequest, example = json!({
         "group_id": "01JABCDEF0123456789ABCDEFG", "workflow_id": "01K8W1B3D5F7H9KMQ1S3V5X7Z2",
@@ -256,7 +265,8 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
         (status = 400, description = "An invalid request", body = ErrorResponse),
         (status = 403, description = "A missing permission", body = ErrorResponse),
         (status = 404, description = "The group or version is not visible", body = ErrorResponse),
-        (status = 409, description = "The key started another run, or the output is a table bucket", body = ErrorResponse)
+        (status = 409, description = "The key started another run, or the output is a table bucket", body = ErrorResponse),
+        (status = 503, description = "This node holds no job family shard", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -267,7 +277,7 @@ pub async fn start_run(
         Option<crate::auth::ValidatedBearer>,
     >,
     headers: HeaderMap,
-    Json(request): Json<WorkflowRunRequest>,
+    JsonBody(request): JsonBody<WorkflowRunRequest>,
 ) -> ServerResult<(StatusCode, Json<WorkflowRunBody>)> {
     let token = crate::jobs::forwarded_job_auth(bearer)?;
     let request = run_request(&state, request, idempotency_key(&headers)?)?;
@@ -345,13 +355,13 @@ pub async fn list_runs(
         .transpose()?;
     let list = ListRunsOperation::new(&auth, filter, after, limit(query.limit));
     let page = drive(list, &state.get_ctx()).await.map_err(catalog_error)?;
-    let here = state.get_node_id();
+    let (here, heard) = (state.get_node_id(), heard_nodes(&state));
     Ok(Json(WorkflowRunPage {
         items: (page.items.iter())
             .map(|record| {
                 let mut body = WorkflowRunBody::from(record);
                 body.writable = Some(page.writable.contains(&record.group_id));
-                noted(&mut body, replica_note(record, here));
+                noted(&mut body, replica_note(record, here, heard.as_ref()));
                 body
             })
             .collect(),
@@ -405,7 +415,8 @@ pub async fn get_run(
 ) -> ServerResult<Json<RunSnapshotBody>> {
     let read = RunSnapshotOperation::new(&auth, run_id(&run)?);
     let snapshot = drive(read, &state.get_ctx()).await.map_err(catalog_error)?;
-    let note = replica_note(&snapshot.record, state.get_node_id());
+    let heard = heard_nodes(&state);
+    let note = replica_note(&snapshot.record, state.get_node_id(), heard.as_ref());
     let mut body: RunSnapshotBody = snapshot.into();
     noted(&mut body.run, note);
     Ok(Json(body))
@@ -532,7 +543,9 @@ pub async fn run_origin(
 
 **Errors**
 - 404 for an unknown run or one the caller cannot read.
-- 409 when the run already ended."#,
+- 409 when the run already ended.
+- 503 when a child job could not be stopped; the run stays `cancelling`, and a repeated cancel
+  stops the children again."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
     responses(
         (status = 202, description = "The run as it stands", body = WorkflowRunBody, example = json!({
@@ -546,7 +559,8 @@ pub async fn run_origin(
         })),
         (status = 403, description = "No WRITE on the group's workflows", body = ErrorResponse),
         (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse),
-        (status = 409, description = "The run already ended", body = ErrorResponse)
+        (status = 409, description = "The run already ended", body = ErrorResponse),
+        (status = 503, description = "A child job was not stopped", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -589,18 +603,25 @@ pub(super) async fn cancel(
   instead of run again.
 - Admission checks the same rights as a new start.
 
-- A node that holds a copy of a run another node coordinates shows it with the error
-  `coordinator node unreachable` while it has not ended. Its owner or a realm admin may
-  resume it there; nothing takes the run over on its own, and its output bucket must exist on
-  this node.
+- A node that holds a copy of a run another node coordinates shows it with the notice
+  `coordinator node unreachable` while it has not ended and that node sends no fresh
+  heartbeat. Its owner or a realm admin may resume it there; nothing takes the run over on its
+  own, and its output bucket must exist on this node.
+- For three minutes after this node starts it has no heartbeat evidence yet: it shows no such
+  notice and resumes no copy of a run that has not ended.
+- A resume after a real coordinator loss can run tasks again that the lost coordinator had
+  started.
 
 **Errors**
 - 400 when the saved output bucket is missing or belongs to another group.
 - 403 when another node coordinates the run and the caller is neither its owner nor a realm
   admin.
 - 404 for an unknown run or one the caller cannot read.
-- 409 while the run is queued, planning, running or cancelling on this node, or with
-  `table_bucket` when the saved output is a table bucket."#,
+- 409 while the run is queued, planning, running or cancelling on this node, while the node
+  that coordinates it still sends fresh heartbeats or this node started less than three
+  minutes ago (the message names that node), or with `table_bucket` when the saved output is a
+  table bucket.
+- 503 when this realm server holds no job family shard, so it cannot admit the run's tasks."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
     responses(
         (status = 202, description = "The new run, queued", body = WorkflowRunBody, example = json!({
@@ -615,7 +636,8 @@ pub(super) async fn cancel(
         (status = 400, description = "The saved output bucket is missing or of another group", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's workflows", body = ErrorResponse),
         (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse),
-        (status = 409, description = "The run has not ended, or its output is a table bucket", body = ErrorResponse)
+        (status = 409, description = "The run has not ended, or its output is a table bucket", body = ErrorResponse),
+        (status = 503, description = "This node holds no job family shard", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -650,7 +672,8 @@ pub async fn resume_run(
 - 400 when the saved output bucket is missing or belongs to another group.
 - 404 for an unknown run or one the caller cannot read.
 - 409 while the run is queued, planning, running or cancelling, or with `table_bucket` when the
-  saved output is a table bucket."#,
+  saved output is a table bucket.
+- 503 when this realm server holds no job family shard, so it cannot admit the run's tasks."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
     responses(
         (status = 202, description = "The new run, queued", body = WorkflowRunBody, example = json!({
@@ -665,7 +688,8 @@ pub async fn resume_run(
         (status = 400, description = "The saved output bucket is missing or of another group", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's workflows", body = ErrorResponse),
         (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse),
-        (status = 409, description = "The run has not ended, or its output is a table bucket", body = ErrorResponse)
+        (status = 409, description = "The run has not ended, or its output is a table bucket", body = ErrorResponse),
+        (status = 503, description = "This node holds no job family shard", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -692,6 +716,7 @@ async fn follow(
     let node = (state.get_node_id(), state.get_realm_id());
     let follow = FollowRunOperation::new(auth, node, run, how)
         .with_token(token)
+        .with_heard(heard_nodes(state))
         .with_disabled_features(state.disabled_features());
     let record = drive(follow, &state.get_ctx())
         .await

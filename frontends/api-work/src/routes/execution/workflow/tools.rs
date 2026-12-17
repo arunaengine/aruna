@@ -25,7 +25,7 @@ use super::wire::{
 };
 use super::{catalog_error, git_input, limit, ulid, version_number};
 use crate::auth::RealmAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 
 /// Suggestions of one request when the caller names no limit.
@@ -127,7 +127,7 @@ pub async fn list_tools(
             "inputs": [{"name": "text", "kind": "file"}], "outputs": [{"name": "reversed", "kind": "file"}],
             "parameters": null, "operations": []
         })),
-        (status = 400, description = "A definition without id, version or title, or a malformed group id", body = ErrorResponse),
+        (status = 400, description = "Malformed body, a definition without id, version or title, or a malformed group id", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's workflows", body = ErrorResponse),
         (status = 409, description = "The group holds this tool version already", body = ErrorResponse)
     ),
@@ -136,7 +136,7 @@ pub async fn list_tools(
 pub async fn create_tool(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<CreateToolRequest>,
+    JsonBody(request): JsonBody<CreateToolRequest>,
 ) -> ServerResult<(StatusCode, Json<ToolSummary>)> {
     let group_id = ulid(&request.group_id, "group_id")?;
     let create = CreateToolOperation::new(&auth, group_id, request.definition)
@@ -257,7 +257,7 @@ pub async fn delete_tool(
                 "outputs": [{"name": "reversed", "kind": "file"}], "parameters": null, "operations": []}],
             "diagnostics": [{"severity": "info", "message": "one tool found"}]
         })),
-        (status = 400, description = "A malformed id, invalid files, or an invalid or egress-blocked Git source", body = ErrorResponse),
+        (status = 400, description = "Malformed body, a malformed id, invalid files, or an invalid or egress-blocked Git source", body = ErrorResponse),
         (status = 403, description = "No READ, or for `save` no WRITE, on the group's workflows", body = ErrorResponse),
         (status = 404, description = "The workflow version is unknown or not visible", body = ErrorResponse),
         (status = 503, description = "No workflow coordinator answered, or the Git remote is unreachable", body = ErrorResponse)
@@ -267,7 +267,7 @@ pub async fn delete_tool(
 pub async fn extract_tools(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<ExtractRequest>,
+    JsonBody(request): JsonBody<ExtractRequest>,
 ) -> ServerResult<Json<ExtractResponse>> {
     let group_id = ulid(&request.group_id, "group_id")?;
     let source = match request.source {
@@ -333,7 +333,7 @@ pub async fn extract_tools(
                     "image": null, "workflow": false, "inputs": [{"name": "text", "kind": "file"}],
                     "outputs": [{"name": "reversed", "kind": "file"}], "parameters": null, "operations": []}}]
         })),
-        (status = 400, description = "A malformed group id or port", body = ErrorResponse),
+        (status = 400, description = "Malformed body, a malformed group id or port", body = ErrorResponse),
         (status = 403, description = "No READ on the group's workflows", body = ErrorResponse),
         (status = 503, description = "No workflow coordinator answered", body = ErrorResponse)
     ),
@@ -342,7 +342,7 @@ pub async fn extract_tools(
 pub async fn suggest_tools(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<SuggestRequest>,
+    JsonBody(request): JsonBody<SuggestRequest>,
 ) -> ServerResult<Json<SuggestResponse>> {
     let group_id = request
         .group_id

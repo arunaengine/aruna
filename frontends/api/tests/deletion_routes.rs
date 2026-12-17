@@ -11,7 +11,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use crate::shared::write_value;
 use aruna_api::auth::RealmAuth;
-use aruna_api::error::ServerError;
+use aruna_api::error::{JsonBody, ServerError};
 use aruna_api::routes::storage::deletion::{
     DeleteImpactRequest, DeletionPreflightRequest, PurgeScopeRequest, SubmitPurgeRequest,
     delete_preview, deletion_preflight, submit_purge,
@@ -242,7 +242,7 @@ async fn preflight_counts_versions() {
         State(fixture.state.clone()),
         RealmAuth(fixture.auth.clone()),
         Extension(None),
-        Json(DeletionPreflightRequest {
+        JsonBody(DeletionPreflightRequest {
             scope: PurgeScopeRequest::File {
                 bucket: "data".to_string(),
                 key: "reads/file.fastq".to_string(),
@@ -269,7 +269,7 @@ async fn preflight_counts_versions() {
         State(fixture.state.clone()),
         RealmAuth(fixture.auth.clone()),
         Extension(None),
-        Json(DeletionPreflightRequest {
+        JsonBody(DeletionPreflightRequest {
             scope: PurgeScopeRequest::Bucket {
                 bucket: "data".to_string(),
             },
@@ -301,7 +301,7 @@ async fn submission_is_idempotent() {
     let (status, Json(first)) = submit_purge(
         State(fixture.state.clone()),
         RealmAuth(fixture.auth.clone()),
-        Json(request.clone()),
+        JsonBody(request.clone()),
     )
     .await
     .unwrap();
@@ -312,10 +312,13 @@ async fn submission_is_idempotent() {
         format!("https://node.test/api/v1/compute/jobs/{}", first.job_id)
     );
 
-    let (status, Json(replayed)) =
-        submit_purge(State(fixture.state), RealmAuth(fixture.auth), Json(request))
-            .await
-            .unwrap();
+    let (status, Json(replayed)) = submit_purge(
+        State(fixture.state),
+        RealmAuth(fixture.auth),
+        JsonBody(request),
+    )
+    .await
+    .unwrap();
     assert_eq!(status, StatusCode::OK);
     assert!(!replayed.created);
     assert_eq!(replayed.job_id, first.job_id);
@@ -336,15 +339,19 @@ async fn storage_files_confirmed() {
     let auth = || RealmAuth(fixture.auth.clone());
     // The bucket's storage files go only with the bucket name typed back.
     for confirm in [None, Some("other")] {
-        let refused = submit_purge(state(), auth(), Json(request(confirm))).await;
+        let refused = submit_purge(state(), auth(), JsonBody(request(confirm))).await;
         assert!(matches!(refused, Err(ServerError::BadRequestMessage(_))));
     }
     // A token limited to some paths may not delete files other keys could read.
     let mut restricted = fixture.auth.clone();
     restricted.path_restrictions = Some(Vec::new());
-    let refused = submit_purge(state(), RealmAuth(restricted), Json(request(Some("data"))));
+    let refused = submit_purge(
+        state(),
+        RealmAuth(restricted),
+        JsonBody(request(Some("data"))),
+    );
     assert!(matches!(refused.await, Err(ServerError::Forbidden)));
-    let (status, _) = submit_purge(state(), auth(), Json(request(Some("data"))))
+    let (status, _) = submit_purge(state(), auth(), JsonBody(request(Some("data"))))
         .await
         .unwrap();
     assert_eq!(status, StatusCode::CREATED);
@@ -417,7 +424,7 @@ async fn previews_storage_files() {
     let state = || State(fixture.state.clone());
     let auth = || RealmAuth(fixture.auth.clone());
     let bucket = || axum::extract::Path("data".to_string());
-    let Json(first) = delete_preview(state(), auth(), bucket(), Json(request(None)))
+    let Json(first) = delete_preview(state(), auth(), bucket(), JsonBody(request(None)))
         .await
         .unwrap();
     assert_eq!((first.files, first.versions, first.complete), (2, 2, true));
@@ -427,7 +434,7 @@ async fn previews_storage_files() {
     let file = first.items[0].storage_file.as_ref().unwrap();
     assert_eq!(file.path, "raw/linked/a.faa.gz");
     assert!(file.kept.is_some());
-    let Json(second) = delete_preview(state(), auth(), bucket(), Json(request(first.next)))
+    let Json(second) = delete_preview(state(), auth(), bucket(), JsonBody(request(first.next)))
         .await
         .unwrap();
     assert_eq!(second.items[0].key, "linked/b.faa.gz");
@@ -438,7 +445,7 @@ async fn previews_storage_files() {
         limit: Some(10),
         ..request(None)
     };
-    let Json(only) = delete_preview(state(), auth(), bucket(), Json(filtered))
+    let Json(only) = delete_preview(state(), auth(), bucket(), JsonBody(filtered))
         .await
         .unwrap();
     let keys: Vec<_> = only.items.iter().map(|item| item.key.as_str()).collect();
@@ -463,7 +470,7 @@ async fn previews_storage_files() {
         limit: Some(10),
         ..request(None)
     };
-    let Json(seen) = delete_preview(state(), RealmAuth(limited), bucket(), Json(whole))
+    let Json(seen) = delete_preview(state(), RealmAuth(limited), bucket(), JsonBody(whole))
         .await
         .unwrap();
     let keys: Vec<_> = seen.items.iter().map(|item| item.key.as_str()).collect();
@@ -473,7 +480,7 @@ async fn previews_storage_files() {
         kind: "everything".to_string(),
         ..request(None)
     };
-    let refused = delete_preview(state(), auth(), bucket(), Json(bad)).await;
+    let refused = delete_preview(state(), auth(), bucket(), JsonBody(bad)).await;
     assert!(matches!(refused, Err(ServerError::BadRequest)));
 }
 
@@ -518,7 +525,7 @@ async fn bounds_filtered_preview() {
         State(fixture.state.clone()),
         RealmAuth(fixture.auth.clone()),
         axum::extract::Path("data".to_string()),
-        Json(request),
+        JsonBody(request),
     )
     .await
     .unwrap();
@@ -541,7 +548,9 @@ async fn shows_purge_pause() {
     };
     let state = || State(fixture.state.clone());
     let auth = || RealmAuth(fixture.auth.clone());
-    let (_, Json(job)) = submit_purge(state(), auth(), Json(request)).await.unwrap();
+    let (_, Json(job)) = submit_purge(state(), auth(), JsonBody(request))
+        .await
+        .unwrap();
     let path = |action: &str| axum::extract::Path((job.job_id.clone(), action.to_string()));
     // A restricted token steers no purge of storage files.
     let mut restricted = fixture.auth.clone();

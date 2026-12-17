@@ -9,8 +9,8 @@ use aruna_core::user::id::UserId;
 
 const PASSWORD: &str = "canary-route-77";
 
-fn body(password: Option<&str>) -> Json<EmailProfileRequest> {
-    Json(EmailProfileRequest {
+fn body(password: Option<&str>) -> JsonBody<EmailProfileRequest> {
+    JsonBody(EmailProfileRequest {
         host: "smtp.example.org".to_string(),
         port: Some(587),
         tls: TlsMode::Starttls,
@@ -67,7 +67,7 @@ async fn admin_sets_profile() {
     assert_eq!(full.profile, Some(stored));
     assert!(!serde_json::to_string(&full).unwrap().contains(PASSWORD));
 
-    let renamed = Json(EmailProfileRequest {
+    let renamed = JsonBody(EmailProfileRequest {
         username: Some("other".to_string()),
         ..body(None).0
     });
@@ -80,7 +80,7 @@ async fn admin_sets_profile() {
         refused.await,
         Err(ServerError::BadRequestReason(_))
     ));
-    let bad_sender = Json(EmailProfileRequest {
+    let bad_sender = JsonBody(EmailProfileRequest {
         from: "not an address".to_string(),
         ..body(None).0
     });

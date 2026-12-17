@@ -67,6 +67,7 @@ pub(crate) fn applet_error(error: AppletError) -> ServerError {
         AppletError::Elsewhere(node) => ServerError::Conflict(format!(
             "the applet is hosted on node {node}; send changes there"
         )),
+        AppletError::Unavailable(reason) => ServerError::ServiceUnavailableReason(reason),
         AppletError::Storage(reason) => ServerError::InternalError(reason.into()),
     }
 }
@@ -190,6 +191,7 @@ fn limit(asked: Option<usize>) -> usize {
 mod tests {
     use super::*;
     use crate::auth::UnrestrictedAuth;
+    use crate::error::JsonBody;
     use crate::tests::realms::admin_state;
     use aruna_core::applet::record::{Access, Applet, Embedding, Grants, Lifecycle};
     use aruna_core::applet::settings::{AppletSettings, DEFAULT_ORIGINS, HostingSettings};
@@ -199,7 +201,6 @@ mod tests {
     use aruna_core::structs::identity::features::FeatureMode;
     use aruna_core::structs::identity::realm::OidcProviderConfig;
     use aruna_ops_work::applets::create::{CreateAppletOperation, Hosting, NewApplet};
-    use axum::Json;
     use axum::extract::{Path, Query, State};
     use axum::http::{HeaderMap, HeaderValue};
 
@@ -387,7 +388,7 @@ mod tests {
             State(state),
             UnrestrictedAuth(auth),
             Path(created.applet_id.to_string()),
-            Json(source::CommitRequest {
+            JsonBody(source::CommitRequest {
                 base: "deadbeef".into(),
                 message: "edit".into(),
                 files: Default::default(),

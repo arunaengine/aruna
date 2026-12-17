@@ -21,7 +21,7 @@ use utoipa_axum::routes;
 
 use crate::auth::RealmAuth;
 use crate::auth::ensure_permission;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::actor;
 use crate::server::state::ServerState;
 
@@ -95,7 +95,7 @@ management node serves the call and every other node relays it to one.
     responses(
         (status = 200, description = "The stored feature defaults", body = PortalFeatures,
             example = json!({"features": {"compute": false}})),
-        (status = 400, description = "Too many features or a malformed feature name", body = ErrorResponse),
+        (status = 400, description = "Malformed body, too many features or a malformed feature name", body = ErrorResponse),
         (status = 403, description = "Caller is not a realm config admin", body = ErrorResponse),
         (status = 404, description = "This node holds no configuration document for its realm", body = ErrorResponse),
         (status = 409, description = "Another update of the realm configuration won the race; retry", body = ErrorResponse),
@@ -106,7 +106,7 @@ management node serves the call and every other node relays it to one.
 pub async fn set_portal_features(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<PortalFeatures>,
+    JsonBody(request): JsonBody<PortalFeatures>,
 ) -> ServerResult<Json<PortalFeatures>> {
     // Request policies live at this boundary; the operation only checks roles.
     ensure_permission(

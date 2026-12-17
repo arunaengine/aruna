@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::access::sessions::unix_rfc3339;
 use crate::routes::inventory::InventoryQuery;
 use crate::server::state::ServerState;
@@ -191,7 +191,7 @@ refused. Chats are self-scoped, so a caller writes only their own.
                 "bytes": 12345,
                 "revision": 7
             })),
-        (status = 400, description = "Invalid chat id, title or subject", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid chat id, title or subject", body = ErrorResponse),
         (status = 403, description = "The token belongs to another realm or carries path restrictions", body = ErrorResponse),
         (status = 409, description = "The chat changed in another browser", body = ErrorResponse),
         (status = 410, description = "The chat was deleted", body = ErrorResponse),
@@ -203,7 +203,7 @@ pub async fn put_chat(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(request): Json<SaveChatRequest>,
+    JsonBody(request): JsonBody<SaveChatRequest>,
 ) -> ServerResult<(StatusCode, Json<ChatHeadResponse>)> {
     let id = check_chat_id(id)?;
     let title = check_title(&request.title)?;
@@ -365,7 +365,7 @@ refused. Chats are self-scoped, so a caller writes only their own.
                 "bytes": 13456,
                 "revision": 8
             })),
-        (status = 400, description = "Invalid chat id or seq", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid chat id or seq", body = ErrorResponse),
         (status = 403, description = "The token belongs to another realm or carries path restrictions", body = ErrorResponse),
         (status = 404, description = "No such chat for this user", body = ErrorResponse),
         (status = 409, description = "The seq is neither the next one nor the tail, or the revision is not the head's; the message names the current next_seq", body = ErrorResponse),
@@ -378,7 +378,7 @@ pub async fn put_turn(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path((id, seq)): Path<(String, u32)>,
-    Json(request): Json<SaveTurnRequest>,
+    JsonBody(request): JsonBody<SaveTurnRequest>,
 ) -> ServerResult<(StatusCode, Json<ChatHeadResponse>)> {
     let id = check_chat_id(id)?;
     let head = drive(

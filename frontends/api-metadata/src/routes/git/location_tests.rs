@@ -84,7 +84,7 @@ async fn choose(
         State(test.state.clone()),
         RealmAuth(auth.clone()),
         Path(id),
-        Json(request),
+        JsonBody(request),
     )
     .await
     .map(|Json(location)| location)
@@ -145,5 +145,36 @@ async fn create_chooses_location() {
             prefix: "created/".to_string(),
             default: false,
         }
+    );
+}
+
+#[tokio::test]
+async fn missing_field_rejected() {
+    // A location body without the required `prefix` answers 400 with an ErrorResponse naming it.
+    use crate::error::ErrorResponse;
+    use crate::tests::metadata_state::setup_state;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode, header};
+    use tower::ServiceExt;
+
+    let test = setup_state().await;
+    let (router, _) = crate::routes::git::router().split_for_parts();
+    let router = router
+        .layer(Extension(Some(test.auth.clone())))
+        .with_state(test.state.clone());
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!("/metadata/{}/storage-location", Ulid::generate()))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"bucket": "lab-data"}"#))
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let error: ErrorResponse = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        error.error.contains("missing field `prefix`"),
+        "{}",
+        error.error
     );
 }

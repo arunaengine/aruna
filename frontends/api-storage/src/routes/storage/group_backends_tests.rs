@@ -8,7 +8,7 @@ use super::{
     list_group_backends, list_import_roots,
 };
 use crate::auth::RealmAuth;
-use crate::error::ServerError;
+use crate::error::{JsonBody, ServerError};
 use crate::routes::inventory::InventoryQuery;
 use crate::tests::storage_routing::setup_state;
 use aruna_core::structs::storage::backends::ImportRoot;
@@ -143,7 +143,7 @@ async fn rejects_unknown_kind() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Path(test.group_id.to_string()),
-        Json(CreateBackendRequest {
+        JsonBody(CreateBackendRequest {
             name: "tenant".to_string(),
             kind: "webdav".to_string(),
             public_config: HashMap::new(),
@@ -243,7 +243,7 @@ async fn refuses_unoffered_root() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Path(test.group_id.to_string()),
-        Json(CreateBackendRequest {
+        JsonBody(CreateBackendRequest {
             name: "share".to_string(),
             kind: "fs".to_string(),
             public_config: HashMap::from([("root".to_string(), "projects".to_string())]),

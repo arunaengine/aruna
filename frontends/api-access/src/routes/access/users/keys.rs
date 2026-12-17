@@ -7,7 +7,7 @@ use super::vault::{append, read};
 use crate::auth::RealmAuth;
 use crate::auth::UnrestrictedAuth;
 use crate::auth::ValidatedBearer;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::metadata::forwarded_auth_token;
 use crate::routes::access::sessions::unix_rfc3339;
 use crate::server::state::ServerState;
@@ -117,7 +117,7 @@ refused. A caller publishes only their own keys.
                 "has_recovery": true,
                 "created_at": "2026-10-01T12:30:00Z"
             })),
-        (status = 400, description = "The key id or public key is malformed", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the key id or public key is malformed", body = ErrorResponse),
         (status = 403, description = "The token belongs to another realm or carries path restrictions", body = ErrorResponse),
         (status = 409, description = "The user has published the most key records allowed", body = ErrorResponse),
         (status = 503, description = "No vault holder accepted the record", body = ErrorResponse)
@@ -128,7 +128,7 @@ pub async fn publish_key(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Extension(bearer_token): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<PublishKeyRequest>,
+    JsonBody(request): JsonBody<PublishKeyRequest>,
 ) -> ServerResult<(StatusCode, Json<UserKeyResponse>)> {
     if request.key_id.is_empty() || request.key_id.len() > KEY_ID_BYTES {
         return Err(ServerError::BadRequestReason(
@@ -231,7 +231,7 @@ mod tests {
                 State(state.clone()),
                 UnrestrictedAuth(auth.clone()),
                 Extension(None),
-                Json(PublishKeyRequest {
+                JsonBody(PublishKeyRequest {
                     key_id: key_id.to_string(),
                     public_key,
                     has_recovery: true,

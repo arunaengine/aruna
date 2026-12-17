@@ -15,7 +15,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::auth::OwnerAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_ops_data::device::replica::{ReplicaOrigin, ReplicaRecord};
 use aruna_ops_data::device::replica_store::{cache_budget, cache_usage, list_replicas};
@@ -177,7 +177,7 @@ for.
                 "localClockSize": 1,
                 "realmClockSize": 1
             })),
-        (status = 400, description = "The document id is not a ULID, or a holder refused the document", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the document id is not a ULID, or a holder refused the document", body = ErrorResponse),
         (status = 403, description = "The caller is not the user this device is enrolled for", body = ErrorResponse),
         (status = 404, description = "No such document, or this node is not a user node", body = ErrorResponse),
         (status = 409, description = "The document has unpublished edits", body = ErrorResponse),
@@ -189,7 +189,7 @@ async fn set_selection(
     State(state): State<Arc<ServerState>>,
     _: OwnerAuth,
     Path(document_id): Path<String>,
-    Json(request): Json<SelectDocumentRequest>,
+    JsonBody(request): JsonBody<SelectDocumentRequest>,
 ) -> ServerResult<Json<DeviceDocument>> {
     let document_id = Ulid::from_str(&document_id).map_err(|_| ServerError::BadRequest)?;
     let context = state.get_ctx();

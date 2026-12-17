@@ -10,7 +10,7 @@ use crate::auth::{
     RealmAuth, ValidatedBearer, blob_permission_path, ensure_permission, parse_connector_id,
     parse_group_id,
 };
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::job_service::submit_staging_job;
 use crate::lookup::bucket_info;
 use crate::routes::management_relay::RELAY_HOP_HEADER;
@@ -201,7 +201,7 @@ Nothing is authorized later while the job runs.
                 "job_id": "01JJOB0123456789ABCDEFGHJ"
             })
         ),
-        (status = 400, description = "The group or connector id does not parse, `node_id` names another node, a source path, prefix or checksum manifest name is not confined, a target key is blank, neither items nor prefixes nor a table were given, or the table descriptor is invalid", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the group or connector id does not parse, `node_id` names another node, a source path, prefix or checksum manifest name is not confined, a target key is blank, neither items nor prefixes nor a table were given, or the table descriptor is invalid", body = ErrorResponse),
         (status = 403, description = "Token from another realm, or no READ on a source path or the table, or no WRITE on a target key or the table's destination bucket", body = ErrorResponse),
         (status = 404, description = "The bucket is unknown to this node or belongs to another group, a source path does not exist, or the connector is not registered on this node (code `connector_not_found`)", body = ErrorResponse),
         (status = 501, description = "The `sync` strategy is declared but not implemented", body = ErrorResponse),
@@ -214,7 +214,7 @@ pub async fn submit_staging(
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     headers: axum::http::HeaderMap,
-    Json(request): Json<StageBatchRequest>,
+    JsonBody(request): JsonBody<StageBatchRequest>,
 ) -> ServerResult<(StatusCode, Json<SubmitStagingResponse>)> {
     let relayed = StageBatchRequest {
         node_id: None,

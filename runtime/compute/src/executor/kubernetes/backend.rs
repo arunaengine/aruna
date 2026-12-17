@@ -22,9 +22,9 @@ use super::manifest::{
 };
 use super::status::{job_status, task_started};
 use super::{
-    KubernetesBackend, cas_patch, delete_named, job_epoch, job_generation, job_state, job_uid,
-    job_workspace, kube_error, logs_name, session, validate_epoch, validate_job, validate_marker,
-    validate_name, validate_output, validate_spec,
+    KubernetesBackend, UNREAD_KEY, cas_patch, delete_named, job_epoch, job_generation, job_state,
+    job_uid, job_workspace, kube_error, logs_name, session, validate_epoch, validate_job,
+    validate_marker, validate_name, validate_output, validate_spec,
 };
 use crate::executor::logs::BoundedTail;
 use crate::executor::staging::{StageLayout, StagePlan};
@@ -322,14 +322,19 @@ impl ExecutorBackend for KubernetesBackend {
         context: &FenceContext,
         limits: &LogLimits,
     ) -> Result<LogTails, BackendError> {
-        let stored = self
+        let mut stored = self
             .markers()
             .get_opt(&logs_name(&context.attempt.external_name()))
             .await
             .map_err(kube_error)?
             .and_then(|marker| marker.data)
-            .and_then(|mut data| data.remove("stdout"));
-        let bytes = if let Some(stored) = stored {
+            .unwrap_or_default();
+        // A read that failed before the pods went is reported, never answered as empty logs.
+        if let Some(reason) = stored.remove(UNREAD_KEY) {
+            let message = format!("task logs were not saved: {reason}");
+            return Err(BackendError::Unavailable(message));
+        }
+        let bytes = if let Some(stored) = stored.remove("stdout") {
             stored.into_bytes()
         } else {
             let pods = self.task_pods(context).await?;

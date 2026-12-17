@@ -48,7 +48,7 @@ use aruna_runner::driver::drive;
 
 use crate::auth::UnrestrictedAuth;
 use crate::auth::{ValidatedBearer, ensure_permission};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::metadata::forwarded_auth_token;
 use crate::server::state::ServerState;
 
@@ -246,7 +246,7 @@ async fn resolve_pid(
     ),
     responses(
         (status = 204, description = "The withdrawal is durable on the PID authority"),
-        (status = 400, description = "Malformed id, unsupported provider, wrong confirmation, or invalid reason", body = ErrorResponse),
+        (status = 400, description = "Malformed body, malformed id, unsupported provider, wrong confirmation, or invalid reason", body = ErrorResponse),
         (status = 403, description = "Caller lacks WRITE on the realm PID administration path", body = ErrorResponse),
         (status = 404, description = "No identifier is registered for this document", body = ErrorResponse),
         (status = 503, description = "The PID authority is unreachable; retryable", body = ErrorResponse)
@@ -258,7 +258,7 @@ async fn withdraw_pid(
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Extension(bearer_token): Extension<Option<ValidatedBearer>>,
     Path(document_id): Path<String>,
-    Json(request): Json<WithdrawPersistentRequest>,
+    JsonBody(request): JsonBody<WithdrawPersistentRequest>,
 ) -> ServerResult<StatusCode> {
     let document_id = Ulid::from_string(&document_id).map_err(|_| ServerError::BadRequest)?;
     let reason = validated_withdrawal_reason(&request)?;

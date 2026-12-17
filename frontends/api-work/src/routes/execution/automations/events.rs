@@ -23,7 +23,7 @@ use super::run_wire::{
 };
 use super::{auto_error, param_id, path_id};
 use crate::auth::{RealmAuth, UnrestrictedAuth};
-use crate::error::{ErrorResponse, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerResult};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -47,7 +47,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     request_body = StartRequest,
     responses(
         (status = 202, description = "Started firing", body = FiringBody),
-        (status = 400, description = "Automation has no manual trigger", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or automation has no manual trigger", body = ErrorResponse),
         (status = 403, description = "Permission denied or feature disabled", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse),
         (
@@ -101,7 +101,7 @@ pub async fn start_automation(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<StartRequest>,
+    JsonBody(body): JsonBody<StartRequest>,
 ) -> ServerResult<Response> {
     let id = path_id(&id)?;
     let values = body
@@ -271,7 +271,7 @@ pub async fn list_events(
             "reason": null,
             "conditions_checked": []
         }])),
-        (status = 400, description = "Invalid event ids", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or invalid event ids", body = ErrorResponse),
         (status = 403, description = "Permission denied or feature disabled", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse),
         (status = 409, description = "Automation not active or kept event no longer eligible", body = ErrorResponse),
@@ -284,7 +284,7 @@ pub async fn start_events(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<StartEventsRequest>,
+    JsonBody(body): JsonBody<StartEventsRequest>,
 ) -> ServerResult<(StatusCode, Json<Vec<FiringBody>>)> {
     let id = path_id(&id)?;
     let event_ids = body

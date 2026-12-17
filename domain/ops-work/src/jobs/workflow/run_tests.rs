@@ -389,7 +389,8 @@ fn unresolved_backend_settles() {
     assert_eq!(run.next(reply), Ok(failure(error, false)));
 }
 
-// A device job rechecks its admission before it resolves; a refusal settles before submit.
+// A device job rechecks its admission past the start fence and before it resolves; a refusal
+// settles before submit.
 #[test]
 fn device_rechecks_first() {
     let mut device = claimed();
@@ -400,15 +401,16 @@ fn device_rechecks_first() {
         home_digest: [0; 32],
         subject: None,
     });
+    let open = || IoResult::Values(vec![None]);
     let mut run = run_of(device.clone());
     let recheck = RecheckAdmission::of_job(&device, token(), Arc::new(spec())).unwrap();
-    assert_eq!(run.first(), Ok(Next::Call(IoCall::child(recheck))));
+    assert_eq!(run.first(), Ok(Next::Call(fence_read())));
+    assert_eq!(run.next(open()), Ok(Next::Call(IoCall::child(recheck))));
     let passed = run.next(child(Ok::<(), JobError>(())));
-    assert_eq!(passed, Ok(Next::Call(fence_read())));
-    let open = run.next(IoResult::Values(vec![None]));
-    assert_eq!(open, Ok(Next::Call(IoCall::child(resolve()))));
+    assert_eq!(passed, Ok(Next::Call(IoCall::child(resolve()))));
     let mut refused = run_of(device);
     refused.first().unwrap();
+    refused.next(open()).unwrap();
     let error = JobError::retryable("compute backend docker is not available here");
     let reply = child(Err::<(), _>(error.clone()));
     assert_eq!(refused.next(reply), Ok(failure(error, false)));

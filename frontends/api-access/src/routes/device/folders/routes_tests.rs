@@ -283,7 +283,7 @@ async fn binds_bad_input() {
     let bad_group = bind_synced_folder(
         State(fixture.state.clone()),
         OwnerAuth(owner_auth(&fixture)),
-        Json(request("nope", &node)),
+        JsonBody(request("nope", &node)),
     )
     .await
     .unwrap_err();
@@ -293,7 +293,7 @@ async fn binds_bad_input() {
     let bad_node = bind_synced_folder(
         State(fixture.state.clone()),
         OwnerAuth(owner_auth(&fixture)),
-        Json(request(&group, "not-a-node")),
+        JsonBody(request(&group, "not-a-node")),
     )
     .await
     .unwrap_err();
@@ -424,7 +424,7 @@ async fn toggles_deletes() {
         State(fixture.state.clone()),
         OwnerAuth(owner_auth(&fixture)),
         Path(id.to_string()),
-        Json(UpdateFolderRequest {
+        JsonBody(UpdateFolderRequest {
             propagate_deletes: false,
         }),
     )
@@ -441,7 +441,7 @@ async fn toggles_deletes() {
         State(fixture.state.clone()),
         OwnerAuth(owner_auth(&fixture)),
         Path(download.to_string()),
-        Json(UpdateFolderRequest {
+        JsonBody(UpdateFolderRequest {
             propagate_deletes: true,
         }),
     )
@@ -650,7 +650,7 @@ async fn refuses_missing_root() {
         let bind = bind_synced_folder(
             State(fixture.state.clone()),
             OwnerAuth(owner_auth(&fixture)),
-            Json(BindFolderRequest {
+            JsonBody(BindFolderRequest {
                 root: root.clone(),
                 group_id: Ulid::from_bytes([10u8; 16]).to_string(),
                 remote_node_id: iroh::SecretKey::from_bytes(&[5u8; 32]).public().to_string(),
@@ -691,7 +691,7 @@ async fn bucket_bad_input() {
         create_device_bucket(
             State(fixture.state.clone()),
             OwnerAuth(auth),
-            Json(CreateBucketRequest {
+            JsonBody(CreateBucketRequest {
                 name: name.to_string(),
                 group_id: group.to_string(),
                 node_id: node.to_string(),
@@ -803,7 +803,7 @@ async fn entry_action_guard() {
         State(fixture.state.clone()),
         OwnerAuth(owner_auth(&fixture)),
         Path(("bad".to_string(), "notes.txt".to_string())),
-        Json(request(EntryAction::Resolve, None)),
+        JsonBody(request(EntryAction::Resolve, None)),
     )
     .await
     .unwrap_err();
@@ -814,7 +814,7 @@ async fn entry_action_guard() {
         State(fixture.state.clone()),
         OwnerAuth(owner_auth(&fixture)),
         Path((id.to_string(), "notes.txt".to_string())),
-        Json(request(EntryAction::ReplaceLocal, None)),
+        JsonBody(request(EntryAction::ReplaceLocal, None)),
     )
     .await
     .unwrap_err();
@@ -829,7 +829,7 @@ async fn entry_action_guard() {
         State(fixture.state.clone()),
         OwnerAuth(owner_auth(&fixture)),
         Path((id.to_string(), "notes.txt".to_string())),
-        Json(request(EntryAction::ReplaceLocal, Some(expected))),
+        JsonBody(request(EntryAction::ReplaceLocal, Some(expected))),
     )
     .await
     .unwrap_err();
@@ -848,7 +848,7 @@ async fn folder_action_guard() {
         State(fixture.state.clone()),
         OwnerAuth(owner_auth(&fixture)),
         Path("bad".to_string()),
-        Json(request(
+        JsonBody(request(
             EntryAction::ReplaceLocal,
             ActionScopeName::AllPending,
             "data",
@@ -863,7 +863,7 @@ async fn folder_action_guard() {
         State(fixture.state.clone()),
         OwnerAuth(owner_auth(&fixture)),
         Path(id.to_string()),
-        Json(request(
+        JsonBody(request(
             EntryAction::KeepLocal,
             ActionScopeName::AllPending,
             "data",
@@ -877,7 +877,7 @@ async fn folder_action_guard() {
         State(fixture.state.clone()),
         OwnerAuth(owner_auth(&fixture)),
         Path(id.to_string()),
-        Json(request(
+        JsonBody(request(
             EntryAction::ReplaceLocal,
             ActionScopeName::Entry,
             "data",
@@ -891,7 +891,7 @@ async fn folder_action_guard() {
         State(fixture.state.clone()),
         OwnerAuth(owner_auth(&fixture)),
         Path(id.to_string()),
-        Json(request(
+        JsonBody(request(
             EntryAction::ReplaceLocal,
             ActionScopeName::AllPending,
             "data",
@@ -916,7 +916,7 @@ async fn folder_action_guard() {
         State(fixture.state.clone()),
         OwnerAuth(owner_auth(&fixture)),
         Path(id.to_string()),
-        Json(request(
+        JsonBody(request(
             EntryAction::ReplaceLocal,
             ActionScopeName::AllPending,
             "wrong",

@@ -4,7 +4,7 @@
 
 use crate::auth::RealmAuth;
 use crate::auth::{ensure_permission, parse_group_id};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::actor;
 use crate::routes::access::groups::refuse_group_edit;
 use crate::server::state::ServerState;
@@ -306,7 +306,7 @@ node serves it, and every other node relays the call to one.
                 "set_hash": "beef76d4eb9ae51b89f1c27e62159a872a97c26c104ce407023bafa148821158"
             })
         ),
-        (status = 400, description = "Unknown policy kind, malformed policy or hash, or a set that breaks the size or compile limits", body = ErrorResponse),
+        (status = 400, description = "Malformed body, unknown policy kind, malformed policy or hash, or a set that breaks the size or compile limits", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or the caller may not write the realm configuration", body = ErrorResponse),
         (status = 404, description = "This node holds no configuration document for its realm", body = ErrorResponse),
         (status = 409, description = "The stored set no longer matches `expected_hash` and nothing was written; re-read the set and retry", body = ErrorResponse),
@@ -318,7 +318,7 @@ node serves it, and every other node relays the call to one.
 pub async fn set_realm_policies(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<SetPoliciesRequest>,
+    JsonBody(request): JsonBody<SetPoliciesRequest>,
 ) -> ServerResult<(StatusCode, Json<PoliciesResponse>)> {
     // Request policies live at this boundary; the operation only checks roles.
     ensure_permission(
@@ -478,7 +478,7 @@ pub async fn get_group_policies(
                 "set_hash": "beef76d4eb9ae51b89f1c27e62159a872a97c26c104ce407023bafa148821158"
             })
         ),
-        (status = 400, description = "Malformed group id, unknown policy kind, malformed hash, or a set that breaks the size or compile limits", body = ErrorResponse),
+        (status = 400, description = "Malformed body, malformed group id, unknown policy kind, malformed hash, or a set that breaks the size or compile limits", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or the caller may not write this group's configuration", body = ErrorResponse),
         (status = 404, description = "This node holds no authorization document for the group", body = ErrorResponse),
         (status = 409, description = "The stored set no longer matches `expected_hash` and nothing was written, or this node is a device where group changes are made through the realm", body = ErrorResponse),
@@ -490,7 +490,7 @@ pub async fn set_group_policies(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(group_id): Path<String>,
-    Json(request): Json<SetPoliciesRequest>,
+    JsonBody(request): JsonBody<SetPoliciesRequest>,
 ) -> ServerResult<(StatusCode, Json<PoliciesResponse>)> {
     let group_id = parse_group_id(&group_id)?;
     refuse_group_edit(&state).await?;
@@ -656,6 +656,7 @@ compiling caller-supplied expressions to policy authors.
                 "unknown_functions": []
             })
         ),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or the caller may not read the realm configuration", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -663,7 +664,7 @@ compiling caller-supplied expressions to policy authors.
 pub async fn validate_policy(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<ValidatePolicyRequest>,
+    JsonBody(request): JsonBody<ValidatePolicyRequest>,
 ) -> ServerResult<(StatusCode, Json<ValidatePolicyResponse>)> {
     // Validation compiles caller-supplied CEL; restrict it to policy authors.
     require_config_read(&state, &auth).await?;
@@ -746,7 +747,7 @@ as if it were read directly.
                 ]
             })
         ),
-        (status = 400, description = "Malformed group id, unknown scope or policy kind, or candidate policies that break the size or compile limits", body = ErrorResponse),
+        (status = 400, description = "Malformed body, malformed group id, unknown scope or policy kind, or candidate policies that break the size or compile limits", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or the caller may not read the realm configuration or administer the named group", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -754,7 +755,7 @@ as if it were read directly.
 pub async fn dry_run_policy(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<DryRunRequest>,
+    JsonBody(request): JsonBody<DryRunRequest>,
 ) -> ServerResult<(StatusCode, Json<DryRunResponse>)> {
     // Dry runs compile caller-supplied CEL; restrict them to policy authors.
     match request.group_id.as_deref() {

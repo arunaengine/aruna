@@ -183,7 +183,7 @@ async fn create_credential(
         State(state.clone()),
         TokenAuth(auth.clone()),
         Extension(Some(crate::auth::ValidatedBearer::new_for_test("bearer"))),
-        Json(CreateS3Request {
+        JsonBody(CreateS3Request {
             group_id: group_id.to_string(),
             expires_in_seconds: None,
             path_restrictions,

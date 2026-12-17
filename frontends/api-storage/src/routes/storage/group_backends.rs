@@ -4,7 +4,7 @@
 
 use crate::auth::RealmAuth;
 use crate::auth::parse_group_id;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::inventory::InventoryQuery;
 use crate::routes::storage::routing::ensure_group_admin;
 use crate::server::state::ServerState;
@@ -298,7 +298,7 @@ group's data, so the group write rights that suffice for objects are not enough.
         ),
         (
             status = 400,
-            description = "Invalid group id, unknown kind, rejected configuration or cleanup policy, or a failed probe, including when the store was merely unreachable",
+            description = "Malformed body, invalid group id, unknown kind, rejected configuration or cleanup policy, or a failed probe, including when the store was merely unreachable",
             body = ErrorResponse
         ),
         (
@@ -313,7 +313,7 @@ pub async fn create_group_backend(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(group_id): Path<String>,
-    Json(request): Json<CreateBackendRequest>,
+    JsonBody(request): JsonBody<CreateBackendRequest>,
 ) -> ServerResult<(StatusCode, Json<GroupBackendResponse>)> {
     let (group_id, auth) = admin_of_group(&state, auth, &group_id).await?;
     let kind = GroupBackendKind::from_str(&request.kind)
@@ -614,7 +614,7 @@ pub async fn get_group_backend(
         ),
         (
             status = 400,
-            description = "An id is not a ULID, the configuration or cleanup policy failed validation, the request would move the backend to another store, or the probe failed, including when the store was merely unreachable",
+            description = "Malformed body, an id is not a ULID, the configuration or cleanup policy failed validation, the request would move the backend to another store, or the probe failed, including when the store was merely unreachable",
             body = ErrorResponse
         ),
         (
@@ -634,7 +634,7 @@ pub async fn replace_group_backend(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path((group_id, backend_id)): Path<(String, String)>,
-    Json(request): Json<CreateBackendRequest>,
+    JsonBody(request): JsonBody<CreateBackendRequest>,
 ) -> ServerResult<Json<GroupBackendResponse>> {
     let (group_id, auth) = admin_of_group(&state, auth, &group_id).await?;
     let backend_id = Ulid::from_str(&backend_id).map_err(|_| ServerError::BadRequest)?;
