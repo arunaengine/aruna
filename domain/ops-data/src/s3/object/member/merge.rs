@@ -939,6 +939,8 @@ pub struct RemoteUpload {
     pub upload_id: Option<String>,
     pub initiated: Option<String>,
     pub initiator: Option<String>,
+    pub checksum_algorithm: Option<String>,
+    pub checksum_type: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1063,6 +1065,8 @@ impl MarkerSource for UploadSource {
                     upload_id: xml_field(entry, "UploadId"),
                     initiated: xml_field(entry, "Initiated"),
                     initiator: xml_field(entry, "ID"),
+                    checksum_algorithm: xml_field(entry, "ChecksumAlgorithm"),
+                    checksum_type: xml_field(entry, "ChecksumType"),
                 })
             })
             .collect();

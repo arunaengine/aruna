@@ -87,6 +87,8 @@ pub(crate) struct MockState {
     pub cancelled: Vec<u64>,
     pub page_size: usize,
     pub fail_close: bool,
+    /// A list cursor whose page fails with a temporary backend error.
+    pub failing_page: Option<String>,
     pub adopted: Vec<u64>,
     /// A path whose lookup and close wait for `gate` after notifying `reached`.
     pub gated: Option<String>,
@@ -134,6 +136,7 @@ impl MockBackend {
                 cancelled: Vec::new(),
                 page_size: 100,
                 fail_close: false,
+                failing_page: None,
                 adopted: Vec::new(),
                 gated: None,
             }),
@@ -493,6 +496,9 @@ impl SmbBackend for MockBackend {
     ) -> Result<ListPage, BackendError> {
         let mut state = self.state.lock();
         let path = Self::handle_path(&state, handle)?;
+        if cursor.is_some() && cursor == state.failing_page {
+            return Err(BackendError::Busy);
+        }
         let prefix = if path.is_empty() {
             String::new()
         } else {

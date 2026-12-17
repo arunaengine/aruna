@@ -5,7 +5,7 @@
 use super::*;
 use crate::auth::RealmAuth;
 use crate::auth::extract;
-use crate::error::ServerError;
+use crate::error::{JsonBody, ServerError};
 use crate::metadata::model::{
     CreateMetadataRequest, CreateScaffoldRequest, MetadataQueryMode, ReplaceRoCrateRequest,
 };
@@ -273,7 +273,7 @@ async fn create_doc(fx: &Fixture, group_id: Ulid, path: &str, name: &str) -> Str
         State(fx.state.clone()),
         RealmAuth(fx.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: group_id.to_string(),
             path: path.to_string(),
             name: name.to_string(),

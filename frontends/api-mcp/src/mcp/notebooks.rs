@@ -69,6 +69,10 @@ pub struct NotebooksOutput {
     pub notebooks: Vec<NotebookOutput>,
     /// Pass it as `cursor` to search on; absent once every bucket was searched.
     pub next_cursor: Option<String>,
+    /// Key ranges a copy listed because their coordinator could not answer; notebooks written
+    /// there recently may be missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_ranges: Vec<String>,
 }
 
 /// Where a notebook search stopped: a page of buckets, a bucket in it and a key in that bucket.
@@ -138,7 +142,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Find Jupyter notebooks (keys ending in .ipynb) in one bucket, or in every bucket the caller may read, optionally under a key prefix. Each hit carries bucket, key, version_id, size, last_modified and node_id; read one with read_object, or open it in a session started with start_session. One call searches a bounded number of keys; pass the answer's next_cursor as cursor to search on until it is absent.",
+        description = "Find Jupyter notebooks (keys ending in .ipynb) in one bucket, or in every bucket the caller may read, optionally under a key prefix. Each hit carries bucket, key, version_id, size, last_modified and node_id; read one with read_object, or open it in a session started with start_session. stale_ranges names key ranges a copy listed while their coordinator could not answer, so recent notebooks there may be missing. One call searches a bounded number of keys; pass the answer's next_cursor as cursor to search on until it is absent.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -160,13 +164,14 @@ impl McpServer {
                 .map_err(|_| bad_request("cursor must be a next_cursor of list_notebooks"))?,
             None => ScanPosition::default(),
         };
-        let mut notebooks = Vec::new();
+        let (mut notebooks, mut stale_ranges) = (Vec::new(), Vec::new());
         for _ in 0..SCAN_PAGES {
             let Some((bucket, node_id)) = self.scan_bucket(&parts, &input, &mut position).await?
             else {
                 return Ok(Json(NotebooksOutput {
                     notebooks,
                     next_cursor: None,
+                    stale_ranges,
                 }));
             };
             let listing = ListObjectsInput {
@@ -188,6 +193,11 @@ impl McpServer {
                     node_id: page.node_id.clone(),
                 })
             }));
+            for range in page.stale_ranges {
+                if !stale_ranges.contains(&range) {
+                    stale_ranges.push(range);
+                }
+            }
             match page.next_cursor {
                 Some(next) => position.objects = Some(next),
                 None => position.index += 1,
@@ -197,6 +207,7 @@ impl McpServer {
         Ok(Json(NotebooksOutput {
             notebooks,
             next_cursor: Some(next_cursor),
+            stale_ranges,
         }))
     }
 }

@@ -2,14 +2,13 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{
-    UserDeviceResponse, enrollment_status, evict_device, list_user_devices, revoke_user_device,
-};
+use super::{UserDeviceResponse, evict_device, list_user_devices, revoke_user_device};
 use crate::auth::UnrestrictedAuth;
 use crate::auth::extract;
 use crate::error::ServerError;
 use crate::routes::access::admin_tokens::revoke_user_tokens;
 use crate::routes::access::users::status::{AccountStatusRequest, put_status};
+use crate::routes::onboarding::enrollment_status;
 use crate::server::state::ServerState;
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
@@ -527,12 +526,12 @@ async fn admin_spares_management() {
     ));
 }
 
-// An unclaimed enrollment past its expiry is dead: reporting it as pending
-// would show an enrollment in flight that can never complete.
+// An unclaimed enrollment past its expiry second is dead, while within that second the secret
+// can still be redeemed, so it is still pending.
 #[test]
 fn reports_expired_enrollment() {
     assert_eq!(enrollment_status(false, 100, 99), "pending");
-    assert_eq!(enrollment_status(false, 100, 100), "expired");
+    assert_eq!(enrollment_status(false, 100, 100), "pending");
     assert_eq!(enrollment_status(false, 100, 101), "expired");
     assert_eq!(enrollment_status(true, 100, 101), "claimed");
 }

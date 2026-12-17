@@ -282,6 +282,7 @@ pub async fn create_table_bucket(
             }],
             "next_cursor": null
         })),
+        (status = 400, description = "The cursor is not one a previous page returned", body = ErrorResponse),
         (status = 403, description = "No READ on the group's data path", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))

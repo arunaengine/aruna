@@ -7,6 +7,8 @@ use crate::mcp::caller;
 use crate::mcp::data::ListObjectsInput;
 use crate::routes::storage::writes::{WriteObjectInput, store_text};
 use crate::tests::distributed::{BUCKET, Node, node_state};
+use aruna_core::structs::storage::listing::ListVersionsItem;
+use aruna_ops_data::s3::object::versions::{ListVersionsInput, ListVersionsOperation};
 
 async fn seed(node: &Node, key: &str) {
     let info = crate::lookup::bucket_info(&node.state, BUCKET)
@@ -39,6 +41,21 @@ async fn keys(server: &McpServer, node: &Node) -> Vec<String> {
         .into_iter()
         .map(|object| object.key)
         .collect()
+}
+
+/// Every version of the keys under `prefix`, delete markers included.
+async fn versions(node: &Node, prefix: &str) -> Vec<ListVersionsItem> {
+    let input = ListVersionsInput {
+        bucket: BUCKET.to_string(),
+        prefix: Some(prefix.to_string()),
+        delimiter: None,
+        key_marker: None,
+        version_id_marker: None,
+        max_keys: None,
+    };
+    let context = node.state.get_ctx();
+    let listed = drive(ListVersionsOperation::new(input), &context).await;
+    listed.unwrap().items
 }
 
 fn copy_input(source: &str, dest: &str) -> CopyInput {
@@ -85,4 +102,60 @@ async fn object_tools_apply() {
     assert!(refused.await.is_err());
     let missing = server.copy_object(owner(), Parameters(copy_input("none.md", "x.md")));
     assert!(missing.await.is_err());
+}
+
+// A move onto its own key is refused before the copy, so the object keeps its only version.
+#[tokio::test]
+async fn self_move_refused() {
+    let node = node_state().await;
+    seed(&node, "same.md").await;
+    let server = McpServer::new(node.state.clone());
+    let before = versions(&node, "same.md").await;
+    assert!(matches!(
+        before.as_slice(),
+        [ListVersionsItem::Version {
+            is_latest: true,
+            ..
+        }]
+    ));
+
+    let input = Parameters(copy_input("same.md", "same.md"));
+    let moved = server.move_object(Extension(caller(&node.owner)), input);
+    let body = crate::mcp::refused(moved.await).structured_content.unwrap();
+    assert_eq!(body["code"], "Bad request");
+    assert_eq!(versions(&node, "same.md").await, before);
+    assert_eq!(keys(&server, &node).await, ["same.md"]);
+}
+
+// A source that got a newer version after the copy read it keeps that version as its head, and
+// the conflict names the copy, which stays too.
+#[tokio::test]
+async fn changed_source_kept() {
+    let node = node_state().await;
+    seed(&node, "source.md").await;
+    let server = McpServer::new(node.state.clone());
+    let info = crate::lookup::bucket_info(&node.state, BUCKET)
+        .await
+        .unwrap();
+    let first = versions(&node, "source.md").await;
+    let [ListVersionsItem::Version { version_id, .. }] = first.as_slice() else {
+        panic!("the seeded source has one version");
+    };
+    let input = copy_input("source.md", "dest.md");
+    let copied = server.copy_here(&node.owner, &input, (&info, &info)).await;
+    let copied = copied.unwrap();
+    assert_eq!(copied.source_version_id, Some(version_id.to_string()));
+    seed(&node, "source.md").await;
+    let newer = versions(&node, "source.md").await;
+    assert_eq!(newer.len(), 2);
+
+    let place = (&info, BUCKET, "source.md");
+    let kept = server.delete_source(&node.owner, place, &copied).await;
+    let body = crate::mcp::refused(kept).structured_content.unwrap();
+    assert_eq!(body["code"], "Conflict");
+    let message = body["error"].as_str().unwrap();
+    assert!(message.contains("source changed"), "{message}");
+    assert!(message.contains(&copied.version_id), "{message}");
+    assert_eq!(versions(&node, "source.md").await, newer);
+    assert_eq!(keys(&server, &node).await, ["dest.md", "source.md"]);
 }

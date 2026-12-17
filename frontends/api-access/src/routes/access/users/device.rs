@@ -4,7 +4,7 @@
 
 use crate::auth::UnrestrictedAuth;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
-use crate::routes::onboarding::authorize_onboarding_admin;
+use crate::routes::onboarding::{authorize_onboarding_admin, enrollment_status};
 use crate::server::state::ServerState;
 use aruna_core::errors::StorageError;
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
@@ -270,17 +270,6 @@ async fn secrets_where(
             Some(next) => after = Some(next),
             None => return Ok(kept),
         }
-    }
-}
-
-/// What an outstanding enrollment reads as. An unclaimed secret past its expiry
-/// is dead whether or not a later request has pruned it, so it must never be
-/// reported as an enrollment still in flight.
-fn enrollment_status(claimed: bool, expires_at: u64, now: u64) -> &'static str {
-    match (claimed, expires_at <= now) {
-        (true, _) => "claimed",
-        (false, true) => "expired",
-        (false, false) => "pending",
     }
 }
 

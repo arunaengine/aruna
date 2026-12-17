@@ -790,9 +790,14 @@ impl<B: SmbBackend> Connection<B> {
             }
         };
         let limit = request.output_limit.min(self.shared.config.max_transact) as usize;
+        let mut next = listing.clone();
         let result = self
-            .fill_listing(&open, &mut listing, request.class, request.flags, limit)
+            .fill_listing(&open, &mut next, request.class, request.flags, limit)
             .await;
+        // A failed request delivers none of its buffered names, so the handle keeps its old state.
+        if result.is_ok() {
+            listing = next;
+        }
         let returned_before = listing.returned;
         {
             let mut state = self.state.lock();
