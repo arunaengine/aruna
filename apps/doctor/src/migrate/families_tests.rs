@@ -860,6 +860,40 @@ fn deletes_granted_pages() {
 }
 
 #[test]
+fn notes_longer_pages() {
+    // A page with one byte more than its shape, under the key of the page's own bytes, matches no
+    // known shape, in the current shape as in the layout 1 one: it is noted and kept.
+    use aruna_core::keyspaces::INPUT_PAGE_KEYSPACE;
+    use aruna_core::structs::execution::job::pages::{InputPage, PageEntries};
+    use aruna_ops_work::jobs::records::pages::page_key;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    layout_one(&path);
+    let launch = InputPage {
+        index: 0,
+        entries: PageEntries::Launch(Vec::new()),
+        next: None,
+    };
+    let current_key = page_key(&KEPT.submission_id, &launch.digest().unwrap()).to_vec();
+    let current = [postcard::to_allocvec(&launch).unwrap(), vec![0]].concat();
+    let (old, old_digest) = granted_page(3, None);
+    let old_key = page_key(&KEPT.submission_id, &old_digest).to_vec();
+    let old = [old, vec![0]].concat();
+    let left = BTreeMap::from([(current_key, current), (old_key, old)]);
+    let pages = left
+        .iter()
+        .map(|(key, value)| (key.as_slice(), value.clone()));
+    write(&path, INPUT_PAGE_KEYSPACE, pages.collect());
+
+    let output = migrate_output(path.to_str().unwrap()).unwrap();
+
+    assert_eq!(output.unknown_rows.len(), 2, "{:?}", output.unknown_rows);
+    assert_eq!(output.layout_after, Some(1));
+    assert_eq!(read(&path, INPUT_PAGE_KEYSPACE), left);
+}
+
+#[test]
 fn refuses_broken_siblings() {
     // A row of a removed family is deleted only once it reads in a known shape. A truncated
     // claim beside a layout 1 spec stops the run before any write, also on a second run.
