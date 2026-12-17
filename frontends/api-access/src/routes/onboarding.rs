@@ -594,6 +594,7 @@ node serves it, and every other node relays the call to one.
                 ]
             })
         ),
+        (status = 400, description = "The cursor is not one a previous page returned", body = crate::error::ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or the caller lacks WRITE on the realm's onboarding admin path", body = crate::error::ErrorResponse),
         (status = 503, description = "Called on a node that is not a management node and no management node was reachable; code `no_management_node`", body = crate::error::ErrorResponse)
     ),

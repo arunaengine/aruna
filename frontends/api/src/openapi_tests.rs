@@ -1180,6 +1180,20 @@ fn documents_oai_contract() {
 }
 
 #[test]
+fn documents_cursor_refusals() {
+    // Both listings refuse a cursor they did not hand out with 400 and an ErrorResponse.
+    let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    for path in [
+        "/data/groups/{group_id}/table-buckets",
+        "/access/onboarding/secrets",
+    ] {
+        let refused = &doc["paths"][path]["get"]["responses"]["400"];
+        let schema = &refused["content"]["application/json"]["schema"]["$ref"];
+        assert_eq!(schema, &json!("#/components/schemas/ErrorResponse"), "{path}");
+    }
+}
+
+#[test]
 fn documents_pid_contract() {
     // The landing route is public and redirects; withdrawal answers 204.
     let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
