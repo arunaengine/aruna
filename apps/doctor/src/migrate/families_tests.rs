@@ -1124,11 +1124,11 @@ fn passes_finished_attempts() {
     assert!(read(&path, JOB_KEYSPACE).is_empty());
 }
 
-/// Stores the cleanup in `state` that the settled job `physical` owes for its Slurm attempt.
-fn store_cleanup(path: &Path, physical: JobId, state: JobState) {
+/// Stores the cleanup in `state` that the settled job `physical` owes for its attempt of `kind`.
+fn store_cleanup(path: &Path, physical: JobId, state: JobState, kind: &str) {
     let cleanup = JobPayload::TerminalCleanup {
         for_job: physical,
-        attempt: Some(intent("slurm")),
+        attempt: Some(intent(kind)),
         access_key: "workspace-key".to_string(),
     };
     let node = secret().public();
@@ -1142,7 +1142,7 @@ fn store_cleanup(path: &Path, physical: JobId, state: JobState) {
 /// failed too, as when the executor refused the removal. Returns the logical and physical job.
 fn failed_cleanup(path: &Path) -> (JobId, JobId) {
     let (logical, physical) = attempt_family(path, JobState::Failed, false);
-    store_cleanup(path, physical, JobState::Failed);
+    store_cleanup(path, physical, JobState::Failed, "slurm");
     (logical, physical)
 }
 
@@ -1185,29 +1185,35 @@ fn abandons_failed_cleanup() {
     assert!(read(&path, JOB_KEYSPACE).is_empty());
 }
 
-#[test]
-fn passes_tombstoned_cleanup() {
-    // A failed cleanup whose attempt control row holds the tombstone removed the attempt before
-    // it failed, so nothing is left behind and the run goes on without the switch.
-    use crate::migrate::migrate_checked;
+/// Stores the tombstone of the attempt of `physical` at epoch 1 in its attempt control row.
+fn store_tombstone(path: &Path, physical: JobId) {
     use aruna_core::keyspaces::ATTEMPT_CONTROL_KEYSPACE;
     use aruna_core::structs::execution::job::local::{AttemptControl, attempt_control_key};
 
-    let temp = tempdir().unwrap();
-    let path = temp.path().join("db");
-    let (_, physical) = failed_cleanup(&path);
     let control = AttemptControl {
         attempt_epoch: 1,
         execution_id: Ulid::from_bytes([23u8; 16]),
         controller_generation: 2,
         bound_token: None,
-        tombstone_ref: Some("slurm-attempt-e1".to_string()),
+        tombstone_ref: Some("attempt-tombstone".to_string()),
         output_commits: Vec::new(),
         output_record: None,
     };
     let key = attempt_control_key(physical, 1);
     let rows = vec![(key.as_slice(), control.to_bytes().unwrap())];
-    write(&path, ATTEMPT_CONTROL_KEYSPACE, rows);
+    write(path, ATTEMPT_CONTROL_KEYSPACE, rows);
+}
+
+#[test]
+fn passes_tombstoned_cleanup() {
+    // A failed Slurm cleanup whose attempt control row holds the tombstone removed the attempt
+    // folder before it failed, so nothing is left behind and the run goes on without the switch.
+    use crate::migrate::migrate_checked;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let (_, physical) = failed_cleanup(&path);
+    store_tombstone(&path, physical);
 
     let output = migrate_checked(path.to_str().unwrap()).unwrap();
 
@@ -1225,7 +1231,7 @@ fn exhausted(path: &Path, cleanup: JobState) -> (JobId, JobId) {
     (record.state, record.attempt_intent) = (JobState::Indeterminate, Some(intent("slurm")));
     record.locally_exhausted = true;
     store_sessionless(path, &record);
-    store_cleanup(path, physical, cleanup);
+    store_cleanup(path, physical, cleanup, "slurm");
     (logical, physical)
 }
 
@@ -1262,6 +1268,64 @@ fn passes_cleaned_attempt() {
     let output = migrate_checked(path.to_str().unwrap()).unwrap();
 
     assert!(output.abandoned_attempts.is_empty());
+    assert_eq!(output.old_families_deleted, 1);
+    assert!(read(&path, JOB_KEYSPACE).is_empty());
+}
+
+/// The old family of [`attempt_family`] whose execution failed for good on Kubernetes: submission
+/// recovery recorded the attempt's tombstone and settled it, and its cleanup is still queued.
+fn kubernetes_cleanup(path: &Path) -> (JobId, JobId) {
+    let (logical, physical) = attempt_family(path, JobState::Failed, false);
+    let payload = JobPayload::Execution(execution());
+    let node = secret().public();
+    let mut record = JobRecord::new(physical, payload, user(), node, 1_000, 1_000, None);
+    (record.state, record.attempt_intent) = (JobState::Failed, Some(intent("kubernetes")));
+    store_sessionless(path, &record);
+    store_tombstone(path, physical);
+    store_cleanup(path, physical, JobState::Queued, "kubernetes");
+    (logical, physical)
+}
+
+#[test]
+fn refuses_kubernetes_cleanup() {
+    // A Kubernetes tombstone only marks the Job, so the queued cleanup still owes the Job and its
+    // volume claim: the attempt stops the run without the switch.
+    use crate::migrate::migrate_checked;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let (logical, physical) = kubernetes_cleanup(&path);
+    let before = snapshot(&path);
+
+    let error = migrate_checked(path.to_str().unwrap()).unwrap_err();
+
+    let ExplorerError::Refused(text) = error else {
+        panic!("the migration refuses: {error}");
+    };
+    let owed = format!(
+        "job {physical} (cleanup owed), submitted as job {logical}: kubernetes executor of \
+         backend lab, handle kubernetes-attempt, attempt epoch 1\n"
+    );
+    assert!(text.starts_with("1 job attempts"), "{text}");
+    assert!(text.contains(&owed), "{text}");
+    assert_eq!(snapshot(&path), before);
+}
+
+#[test]
+fn abandons_kubernetes_cleanup() {
+    // With the switch the run deletes the family with both jobs and lists the attempt.
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let (_, physical) = kubernetes_cleanup(&path);
+
+    let output = migrate_output(path.to_str().unwrap()).unwrap();
+
+    let [line] = output.abandoned_attempts.as_slice() else {
+        panic!("one attempt is listed: {:?}", output.abandoned_attempts);
+    };
+    let head = format!("job {physical} (cleanup owed)");
+    assert!(line.starts_with(&head), "{line}");
+    assert!(line.contains("kubernetes executor"), "{line}");
     assert_eq!(output.old_families_deleted, 1);
     assert!(read(&path, JOB_KEYSPACE).is_empty());
 }

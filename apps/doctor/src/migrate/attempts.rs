@@ -17,9 +17,13 @@ use super::families::Removal;
 use super::{compute, existing, jobs};
 use crate::explorer::ExplorerError;
 
+/// The executors whose tombstone removes the attempt itself: Docker the container, Apptainer and
+/// Slurm the attempt folder. A Kubernetes tombstone only marks the Job; its cleanup deletes it.
+const REMOVING_EXECUTORS: [&str; 3] = ["docker", "apptainer", "slurm"];
+
 /// One line per attempt that a job of `removal` holds on an outside executor and that has not
 /// finished: an execution that ran or may run there, or, once it settled, the cleanup it owes
-/// while that did not succeed and left no tombstone. Each job and attempt epoch is listed once.
+/// until it succeeded or a tombstone removed the attempt. Each attempt epoch is listed once.
 pub(super) fn left_behind(
     db: &OptimisticTxDatabase,
     removal: &Removal,
@@ -52,7 +56,8 @@ pub(super) fn left_behind(
                 },
                 _,
             ) if removal.deletes(*for_job) && record.state != JobState::Succeeded => {
-                if tombstoned(db, *for_job, intent.attempt_epoch)? {
+                let removes = REMOVING_EXECUTORS.contains(&intent.executor_kind.as_str());
+                if removes && tombstoned(db, *for_job, intent.attempt_epoch)? {
                     continue;
                 }
                 let state = match record.state.is_terminal() {
