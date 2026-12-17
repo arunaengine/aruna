@@ -68,12 +68,16 @@ impl InfoTimerOperation {
         TimerPlan::keep(Some(INFO_PUBLISH_INTERVAL), memory)
     }
 
-    /// Writes the floor one block above the stored one and starts right above it. An unreadable
-    /// floor counts as zero, as a missing one does.
+    /// Writes the floor one block above the stored one and starts right above it. Only a missing
+    /// floor counts as zero; a malformed one fails the run before anything is written or sent.
     fn raise(&mut self, stored: Option<Value>) -> Result<Next<TimerPlan>, IoError> {
-        let floor = (stored.and_then(|bytes| <[u8; 8]>::try_from(bytes.as_ref()).ok()))
-            .map_or(0, u64::from_be_bytes)
-            .saturating_add(SEQUENCE_BLOCK);
+        let stored = match stored.map(|row| <[u8; 8]>::try_from(row.as_ref())) {
+            None => 0,
+            Some(Ok(bytes)) => u64::from_be_bytes(bytes),
+            // Read as zero, it would restart below the blocks that peers may hold already.
+            Some(Err(_)) => return Err(IoError::Codec("malformed heartbeat floor".into())),
+        };
+        let floor = stored.saturating_add(SEQUENCE_BLOCK);
         self.sequence = floor.saturating_add(1);
         self.step = Step::Raise;
         let (space, key) = floor_row();
@@ -218,6 +222,22 @@ mod tests {
         let held = heartbeat(third);
         assert!(held.order() > long_run.order());
         assert!(before.order() < held.order() && heartbeat(first).order() < held.order());
+    }
+
+    // A present floor of another length fails the run, so nothing is written or sent.
+    #[test]
+    fn rejects_malformed_floor() {
+        let node_id = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let input = TimerInput::new(1_000, None);
+        for length in [0, 7, 9] {
+            let mut run = InfoTimerOperation::new(node_id, RealmId::from_bytes([2; 32]), &input);
+            assert!(matches!(run.first(), Ok(Next::Call(IoCall::Read(_)))));
+            let stored = Some(Value::from(vec![0u8; length]));
+            assert!(matches!(
+                run.next(IoResult::Values(vec![stored])),
+                Err(IoError::Codec(_))
+            ));
+        }
     }
 
     // A failed publish still plans the next heartbeat, which goes on from this run's sequence.
