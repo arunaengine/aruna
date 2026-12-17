@@ -87,6 +87,14 @@ pub(super) fn termination_detail(state: &ContainerStateTerminated) -> Option<Str
     Some(tail_str(&detail, MAX_TERMINATION_DETAIL).to_string())
 }
 
+/// The Pod the Job created last; ties on the creation second fall to the larger name.
+pub(super) fn newest_pod(pods: &[Pod]) -> Option<&Pod> {
+    pods.iter().max_by_key(|&pod| {
+        let created = pod.metadata.creation_timestamp.as_ref().map(|time| time.0);
+        (created, pod.metadata.name.as_deref())
+    })
+}
+
 /// Why the platform and not the task ended the Pod: a platform Pod reason, or the
 /// `DisruptionTarget` condition of a preemption, an eviction, a taint or a Pod garbage collection.
 pub(super) fn disruption_reason(pod: &Pod) -> Option<String> {

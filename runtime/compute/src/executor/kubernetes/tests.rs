@@ -1597,12 +1597,35 @@ fn ended_pod(code: i32, reason: &str, fields: Value) -> Value {
     pod
 }
 
-async fn ended_status(job: Value, pod: Value) -> AttemptStatus {
+/// `pod` under its own `name`, created at `created`.
+fn dated_pod(mut pod: Value, name: &str, created: &str) -> Value {
+    pod["metadata"]["name"] = json!(name);
+    pod["metadata"]["creationTimestamp"] = json!(created);
+    pod
+}
+
+fn both_orders(first: &Value, second: &Value) -> [Vec<Value>; 2] {
+    [
+        vec![first.clone(), second.clone()],
+        vec![second.clone(), first.clone()],
+    ]
+}
+
+fn scheduler_preemption() -> Value {
+    json!({
+        "conditions": [{
+            "type": "DisruptionTarget", "status": "True", "reason": "PreemptionByScheduler",
+            "message": "default-scheduler: preempting to accommodate a higher priority pod"
+        }]
+    })
+}
+
+async fn ended_status(job: Value, pods: Vec<Value>) -> AttemptStatus {
     let client = fake_client(move |method, path| match (method, path) {
         ("GET", "/apis/batch/v1/namespaces/compute/jobs/aruna-job-a1") => (200, job.clone()),
         ("GET", "/api/v1/namespaces/compute/pods") => (
             200,
-            json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":[pod.clone()]}),
+            json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":pods.clone()}),
         ),
         _ => (404, status_json(404)),
     });
@@ -1634,7 +1657,7 @@ async fn evicted_pod_retryable() {
         }]
     });
 
-    let status = ended_status(failed_job(), ended_pod(137, "Error", fields)).await;
+    let status = ended_status(failed_job(), vec![ended_pod(137, "Error", fields)]).await;
 
     let reason = system_reason(status);
     assert!(reason.contains("TerminationByKubelet"), "{reason}");
@@ -1649,7 +1672,7 @@ async fn storage_eviction_permanent() {
         "message": "Usage of EmptyDir volume \"scratch\" exceeds the limit \"4Gi\". "
     });
 
-    let status = ended_status(failed_job(), ended_pod(137, "Error", fields)).await;
+    let status = ended_status(failed_job(), vec![ended_pod(137, "Error", fields)]).await;
 
     assert_eq!(status.phase, AttemptPhase::Exited { code: 137 });
 }
@@ -1662,7 +1685,7 @@ async fn preempted_pod_retryable() {
         "message": "Preempted in order to admit critical pod"
     });
 
-    let status = ended_status(failed_job(), ended_pod(137, "Error", fields)).await;
+    let status = ended_status(failed_job(), vec![ended_pod(137, "Error", fields)]).await;
 
     assert!(system_reason(status).contains("Preempting"));
 }
@@ -1670,33 +1693,49 @@ async fn preempted_pod_retryable() {
 #[tokio::test]
 async fn disruption_condition_retryable() {
     // Scheduler preemption, API eviction, taints and Pod garbage collection set only the condition.
-    let fields = json!({
-        "conditions": [{
-            "type": "DisruptionTarget", "status": "True", "reason": "PreemptionByScheduler",
-            "message": "default-scheduler: preempting to accommodate a higher priority pod"
-        }]
-    });
+    let pod = ended_pod(143, "Error", scheduler_preemption());
 
-    let status = ended_status(failed_job(), ended_pod(143, "Error", fields)).await;
+    let status = ended_status(failed_job(), vec![pod]).await;
 
     let reason = system_reason(status);
     assert!(reason.contains("PreemptionByScheduler"), "{reason}");
 }
 
 #[tokio::test]
+async fn newest_pod_decides() {
+    // Exit code and disruption come from the Pod the Job created last, in either list order.
+    let preempted = ended_pod(143, "Error", scheduler_preemption());
+    let failed = ended_pod(1, "Error", json!({}));
+
+    let older = dated_pod(preempted.clone(), "task-a", POD_START);
+    let newer = dated_pod(failed.clone(), "task-b", POD_END);
+    for pods in both_orders(&older, &newer) {
+        let status = ended_status(failed_job(), pods).await;
+        assert_eq!(status.phase, AttemptPhase::Exited { code: 1 });
+    }
+
+    let older = dated_pod(failed, "task-a", POD_START);
+    let newer = dated_pod(preempted, "task-b", POD_END);
+    for pods in both_orders(&older, &newer) {
+        let status = ended_status(failed_job(), pods).await;
+        assert!(system_reason(status).contains("PreemptionByScheduler"));
+    }
+}
+
+#[tokio::test]
 async fn task_exit_permanent() {
     // The task's own nonzero exit, also a kill at its own memory limit, stays its failure.
-    let status = ended_status(failed_job(), ended_pod(1, "Error", json!({}))).await;
+    let status = ended_status(failed_job(), vec![ended_pod(1, "Error", json!({}))]).await;
     assert_eq!(status.phase, AttemptPhase::Exited { code: 1 });
 
-    let status = ended_status(failed_job(), ended_pod(137, "OOMKilled", json!({}))).await;
+    let status = ended_status(failed_job(), vec![ended_pod(137, "OOMKilled", json!({}))]).await;
     assert_eq!(status.phase, AttemptPhase::Exited { code: 137 });
     assert_eq!(status.detail.as_deref(), Some("OOMKilled"));
 }
 
 #[tokio::test]
 async fn success_ignores_disruption() {
-    // A disruption the Pod outlived leaves its success authoritative.
+    // A completed Job stays a success beside an older disrupted Pod and under an unused condition.
     let mut job = job_json("running");
     job["status"] = json!({
         "startTime": POD_START, "completionTime": POD_END,
@@ -1707,10 +1746,14 @@ async fn success_ignores_disruption() {
             "type": "DisruptionTarget", "status": "True", "reason": "EvictionByEvictionAPI"
         }]
     });
+    let preempted = ended_pod(143, "Error", scheduler_preemption());
+    let older = dated_pod(preempted, "task-a", POD_START);
+    let newer = dated_pod(ended_pod(0, "Completed", fields), "task-b", POD_END);
 
-    let status = ended_status(job, ended_pod(0, "Completed", fields)).await;
-
-    assert_eq!(status.phase, AttemptPhase::Exited { code: 0 });
+    for pods in both_orders(&older, &newer) {
+        let status = ended_status(job.clone(), pods).await;
+        assert_eq!(status.phase, AttemptPhase::Exited { code: 0 });
+    }
 }
 
 #[tokio::test]
