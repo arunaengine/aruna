@@ -13,7 +13,7 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::metadata::model::{RepositoryExportRequest, SubmitExportRequest, SubmitExportResponse};
 use crate::server::state::ServerState;
 
@@ -403,7 +403,7 @@ pub async fn export_record(
         state,
         auth,
         path,
-        Json(SubmitExportRequest {
+        JsonBody(SubmitExportRequest {
             destination: Some(request.repository),
             idempotency_key: request.idempotency_key,
         }),

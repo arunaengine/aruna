@@ -8,12 +8,11 @@ use crate::auth::UnrestrictedAuth;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Role, SessionKind};
-use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
+use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::realm::RealmAuthorizationDocument;
 use aruna_core::structs::identity::user::User;
 use aruna_core::user::id::UserId;
-use aruna_ops_identity::document_repository::{GetGroupConfig, GetGroupOperation};
-use aruna_ops_identity::groups::list_groups::ListGroupOperation;
+use aruna_ops_identity::groups::list_groups::MemberGroupsOperation;
 use aruna_ops_identity::realm::read_authorization::ReadAuthorizationOperation;
 use aruna_ops_identity::users::read_document::{ReadUserError, ReadUserOperation};
 use aruna_ops_identity::users::update_user::{UpdateUserInput, UpdateUserOperation};
@@ -441,27 +440,17 @@ async fn collect_group_memberships(
     state: &ServerState,
     user_id: UserId,
 ) -> ServerResult<Vec<UserGroupResponse>> {
-    let groups = drive(ListGroupOperation::new(), &state.get_ctx())
+    let groups = drive(MemberGroupsOperation::new(user_id), &state.get_ctx())
         .await
         .map_err(|error| ServerError::InternalError(error.into()))?;
-    let mut memberships = Vec::new();
-    for Group { group_id, .. } in groups {
-        let (group, auth_doc) = drive(
-            GetGroupOperation::new(GetGroupConfig { group_id }),
-            &state.get_ctx(),
-        )
-        .await
-        .map_err(|error| ServerError::InternalError(error.into()))?;
-        let roles = collect_group_roles(auth_doc, user_id);
-        if roles.is_empty() {
-            continue;
-        }
-        memberships.push(UserGroupResponse {
+    let memberships = groups
+        .into_iter()
+        .map(|(group, auth_doc)| UserGroupResponse {
             group_id: group.group_id.to_string(),
             display_name: group.display_name,
-            roles,
-        });
-    }
+            roles: collect_group_roles(auth_doc, user_id),
+        })
+        .collect();
     Ok(memberships)
 }
 

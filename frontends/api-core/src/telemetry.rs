@@ -107,11 +107,7 @@ impl Drop for RequestCancelGuard {
     }
 }
 
-pub async fn request_tracing_middleware(
-    State(state): State<Arc<ServerState>>,
-    request: Request,
-    next: Next,
-) -> Response {
+pub async fn request_tracing_middleware(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(str::to_string);
@@ -142,22 +138,6 @@ pub async fn request_tracing_middleware(
     let route_key = format!("{method} {metric_op}");
     let streaming = is_streaming_route(&metric_op);
     HTTP_LATENCY.record(&route_key, elapsed, Instant::now());
-    let metrics = state.metrics();
-    metrics
-        .http_requests
-        .get_or_create(&RequestLabels {
-            interface: "rest",
-            method: method_label(method.as_str()),
-            code: status_code,
-        })
-        .inc();
-    metrics
-        .http_request_duration
-        .get_or_create(&RouteLabels {
-            interface: "rest",
-            op: metric_op,
-        })
-        .observe(elapsed.as_secs_f64());
     if is_slow_request(elapsed, slow_request_threshold()) && !streaming {
         let _guard = span.enter();
         warn!(
@@ -171,6 +151,39 @@ pub async fn request_tracing_middleware(
             "Slow HTTP request"
         );
     }
+    response
+}
+
+/// Counts every final answer once. As the outermost layer it also sees the answers of the
+/// address limiter, CORS, redirects and the request deadline, which the tracing layer misses.
+pub async fn request_metrics_middleware(
+    State(state): State<Arc<ServerState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let method = method_label(request.method().as_str());
+    let op = request.extensions().get::<MatchedPath>().map_or_else(
+        || "unmatched".to_string(),
+        |matched| matched.as_str().to_string(),
+    );
+    let started = Instant::now();
+    let response = next.run(request).await;
+    let metrics = state.metrics();
+    metrics
+        .http_requests
+        .get_or_create(&RequestLabels {
+            interface: "rest",
+            method,
+            code: response.status().as_u16(),
+        })
+        .inc();
+    metrics
+        .http_request_duration
+        .get_or_create(&RouteLabels {
+            interface: "rest",
+            op,
+        })
+        .observe(started.elapsed().as_secs_f64());
     response
 }
 

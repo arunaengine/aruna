@@ -4,7 +4,7 @@
 
 use crate::auth::{RealmAuth, UnrestrictedAuth};
 use crate::auth::{ValidatedBearer, ensure_permission_with};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::job_service::submit_export_job;
 use crate::jobs::job_urls;
 use crate::lookup::actor;
@@ -374,7 +374,7 @@ pub async fn submit_rocrate_export(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(document_id): Path<String>,
-    Json(request): Json<SubmitExportRequest>,
+    JsonBody(request): JsonBody<SubmitExportRequest>,
 ) -> ServerResult<(StatusCode, Json<SubmitExportResponse>)> {
     let document_id = parse_document_id(&document_id)?;
     let record = load_document_record(&state, document_id).await?;

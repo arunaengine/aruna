@@ -8,10 +8,8 @@ use super::{
 };
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::identity::auth::{AuthContext, Permission, Role};
-use aruna_core::structs::identity::group::Group;
 use aruna_ops_data::metadata::stats::GroupPurposeOperation;
-use aruna_ops_identity::document_repository::{GetGroupConfig, GetGroupOperation};
-use aruna_ops_identity::groups::list_groups::ListGroupOperation;
+use aruna_ops_identity::groups::list_groups::MemberGroupsOperation;
 use aruna_ops_identity::realm::read_authorization::ReadAuthorizationOperation;
 use aruna_ops_identity::users::read_document::{ReadUserError, ReadUserOperation};
 use aruna_runner::driver::drive;
@@ -345,26 +343,21 @@ pub(crate) async fn member_groups(
     server: &McpServer,
     auth: &AuthContext,
 ) -> Result<Vec<MemberGroup>, CallToolResult> {
-    let groups = drive(ListGroupOperation::new(), &server.state.get_ctx())
-        .await
-        .map_err(internal_error)?;
+    let groups = drive(
+        MemberGroupsOperation::new(auth.user_id),
+        &server.state.get_ctx(),
+    )
+    .await
+    .map_err(internal_error)?;
     let mut memberships = Vec::new();
-    for Group { group_id, .. } in groups {
-        let (group, authorization) = drive(
-            GetGroupOperation::new(GetGroupConfig { group_id }),
-            &server.state.get_ctx(),
-        )
-        .await
-        .map_err(internal_error)?;
+    for (group, authorization) in groups {
+        let group_id = group.group_id;
         let mut roles = authorization
             .roles
             .into_values()
             .filter(|role| role.assigned_users.contains(&auth.user_id))
             .map(map_role)
             .collect::<Vec<_>>();
-        if roles.is_empty() {
-            continue;
-        }
         roles.sort_by(|left, right| left.role_id.cmp(&right.role_id));
         memberships.push(MemberGroup {
             group_id,

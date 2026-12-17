@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::RealmAuth;
+use crate::error::JsonBody;
 use crate::metadata::model::{CreateMetadataRequest, CreateRoCrateRequest};
 use crate::routes::metadata::documents::create_metadata_document;
 use crate::tests::distributed::{bucket_info, write};
@@ -77,7 +78,7 @@ async fn store_document(
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::RoCrate(CreateRoCrateRequest {
+        JsonBody(CreateMetadataRequest::RoCrate(CreateRoCrateRequest {
             group_id: test.group_id.to_string(),
             path: path.to_string(),
             public,
