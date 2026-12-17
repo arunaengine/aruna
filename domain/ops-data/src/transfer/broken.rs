@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::errors::StorageError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BROKEN_VERSION_KEYSPACE,
@@ -14,7 +15,7 @@ use aruna_core::keyspaces::{
     MANAGED_COPY_KEYSPACE,
 };
 use aruna_core::managed_copy::{COPY_PAGE_LIMIT, version_scope};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::rows::{PrefixPages, read_row};
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
@@ -52,6 +53,7 @@ use crate::transfer::release::BucketScope;
 const VERSION_PAGE: usize = 256;
 
 type Turn<T> = Result<Next<T>, MigrationError>;
+type DeleteTurn = Result<Next<Option<DeleteObjectResult>>, DeleteObjectError>;
 
 /// What one cleanup request did.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -415,13 +417,16 @@ impl CleanBrokenOperation {
         };
         let mut delete = DeleteObjectOperation::new(input)
             .with_restrictions(scope.restrictions.clone())
-            .with_expected(row.version);
+            .with_expected(row.version.clone());
         // A release published since the pin check fails the delete in its own transaction.
         if !guards.is_empty() {
             delete = delete.with_fence(guards, Vec::new());
         }
+        let rules = self.rules.clone();
+        let rules = rules.ok_or_else(|| MigrationError::failed("the import rules were not read"))?;
+        let copies = OtherCopiesOperation::new(&key, &row.version, rules);
         self.step = CleanStep::Delete(key);
-        Ok(Next::Call(IoCall::child(delete)))
+        Ok(Next::Call(IoCall::child(GuardedDeleteOperation::new(copies, delete))))
     }
 
     fn handled_row(&mut self, key: &VersionKey) -> Turn<Cleaned> {
@@ -434,11 +439,16 @@ impl CleanBrokenOperation {
     fn deleted(
         &mut self,
         key: VersionKey,
-        outcome: Result<DeleteObjectResult, DeleteObjectError>,
+        outcome: Result<Option<DeleteObjectResult>, DeleteObjectError>,
     ) -> Turn<Cleaned> {
         let deleted = match outcome {
-            Ok(_) => true,
+            Ok(Some(_)) => true,
             Err(DeleteObjectError::NoSuchVersion) => false,
+            // Another place for the bytes was recorded after the first lookup.
+            Ok(None) => {
+                self.cleaned.kept += 1;
+                return self.handled_row(&key);
+            }
             Err(error) => {
                 if error != DeleteObjectError::VersionChanged {
                     tracing::warn!(bucket = %key.bucket, %error, "Failed to delete a broken version");
@@ -715,6 +725,95 @@ impl OtherCopiesOperation {
     }
 }
 
+/// Looks for another place of a version's bytes again and deletes the version in one write
+/// transaction, so a place an import records meanwhile is either seen or fails the commit.
+/// Its output is `None` when such a place is recorded, and nothing is deleted then.
+#[derive(Debug, PartialEq)]
+struct GuardedDeleteOperation {
+    copies: OtherCopiesOperation,
+    delete: DeleteObjectOperation,
+    deleting: bool,
+}
+
+impl Operation for GuardedDeleteOperation {
+    type Output = Option<DeleteObjectResult>;
+    type Error = DeleteObjectError;
+
+    fn first(&mut self) -> DeleteTurn {
+        let turn = self.copies.first().map_err(lookup_failed)?;
+        self.looked(turn)
+    }
+
+    fn next(&mut self, result: IoResult) -> DeleteTurn {
+        if self.deleting {
+            return Ok(with_result(self.delete.next(result)?));
+        }
+        let turn = self.copies.next(result).map_err(lookup_failed)?;
+        self.looked(turn)
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        self.delete.abort()
+    }
+
+    fn rolled_back(&mut self) {
+        self.delete.rolled_back();
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.delete.stamp(now_ms);
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.delete.seed(entropy);
+    }
+}
+
+impl GuardedDeleteOperation {
+    fn new(copies: OtherCopiesOperation, delete: DeleteObjectOperation) -> Self {
+        Self {
+            copies,
+            delete,
+            deleting: false,
+        }
+    }
+
+    /// Starts the delete once the lookup recorded no other place.
+    fn looked(&mut self, turn: Next<bool>) -> DeleteTurn {
+        match turn {
+            Next::Call(call) => Ok(Next::Call(call)),
+            Next::Done(true) => Ok(Next::Done(None)),
+            Next::Done(false) => {
+                self.deleting = true;
+                Ok(with_result(self.delete.first()?))
+            }
+            Next::Wait | Next::Then { .. } => Err(DeleteObjectError::InvalidOperationState),
+        }
+    }
+}
+
+/// The delete's turn with its result as the guarded delete's output, keeping its later calls.
+fn with_result(turn: Next<DeleteObjectResult>) -> Next<Option<DeleteObjectResult>> {
+    match turn {
+        Next::Call(call) => Next::Call(call),
+        Next::Wait => Next::Wait,
+        Next::Done(output) => Next::Done(Some(output)),
+        Next::Then { output, calls } => Next::Then {
+            output: Some(output),
+            calls,
+        },
+    }
+}
+
+/// A lookup that fails fails the delete, so the version stays.
+fn lookup_failed(error: MigrationError) -> DeleteObjectError {
+    StorageError::ReadError(error.to_string()).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -928,6 +1027,11 @@ mod tests {
 
     /// Answers the page of the version's local registrations at `places`.
     fn managed(copies: &mut OtherCopiesOperation, places: Vec<BackendLocation>) -> Turn<bool> {
+        copies.next(registered(places))
+    }
+
+    /// The page of the version's local registrations at `places`.
+    fn registered(places: Vec<BackendLocation>) -> IoResult {
         let key = version_key(7);
         let node = iroh::SecretKey::from_bytes(&[6; 32]).public();
         let rows = (places.into_iter())
@@ -939,7 +1043,7 @@ mod tests {
                 (Key::from(row), Value::from(record.to_bytes().unwrap()))
             })
             .collect();
-        copies.next(IoResult::Page { rows, next: None })
+        IoResult::Page { rows, next: None }
     }
 
     /// Answers the linked copy lookup with `files` registered for the version.
@@ -1291,7 +1395,7 @@ mod tests {
             version_id: key.version_id,
             delete_marker: false,
         };
-        let turn = clean.next(answer::<_, DeleteObjectError>(Ok(deleted)));
+        let turn = clean.next(answer::<_, DeleteObjectError>(Ok(Some(deleted))));
         assert!(matches!(turn, Ok(Next::Call(IoCall::Delete(_)))));
         let expected = Cleaned {
             deleted: 1,
@@ -1342,17 +1446,49 @@ mod tests {
             version_id: Some(key.version_id),
             ..template()
         };
+        let version = broken_row(BrokenReason::MissingBlob).version;
         let delete = DeleteObjectOperation::new(input)
             .with_restrictions(None)
-            .with_expected(broken_row(BrokenReason::MissingBlob).version)
+            .with_expected(version.clone())
             .with_fence(guards, Vec::new());
-        assert_eq!(turn, Ok(Next::Call(IoCall::child(delete))));
-        let refused = answer::<DeleteObjectResult, _>(Err(DeleteObjectError::FenceTaken));
+        let copies = OtherCopiesOperation::new(&key, &version, vec![import_rule()]);
+        let guarded = GuardedDeleteOperation::new(copies, delete);
+        assert_eq!(turn, Ok(Next::Call(IoCall::child(guarded))));
+        let refused = answer::<Option<DeleteObjectResult>, _>(Err(DeleteObjectError::FenceTaken));
         let expected = Cleaned {
             kept: 1,
             ..Cleaned::default()
         };
         assert_eq!(clean.next(refused), Ok(Next::Done(expected)));
+    }
+
+    #[test]
+    fn late_copy_kept() {
+        // The first lookup found no other place; an import registered a copy before the delete.
+        let (mut clean, _) = pin_checking(BrokenReason::MissingBlob);
+        let turn = clean.next(answer::<ReleaseGuards, PinnedError>(Ok(Vec::new())));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        // The delete's transaction looks again, finds the registration and deletes nothing.
+        let own = location(&tagged(1), 1);
+        let mut archived = own.clone();
+        archived.backend = BackendRef::Node("archive".to_string());
+        let version = linked_version(4, None);
+        let copies = OtherCopiesOperation::new(&version_key(7), &version, vec![import_rule()]);
+        let delete = DeleteObjectOperation::new(template());
+        let mut guarded = GuardedDeleteOperation::new(copies, delete);
+        assert_eq!(guarded.transaction(), TransactionMode::Write);
+        assert!(matches!(guarded.first(), Ok(Next::Call(IoCall::Read(_)))));
+        let own_row = Value::from(own.to_bytes().unwrap());
+        let turn = guarded.next(IoResult::Values(vec![Some(own_row)]));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Page { .. }))));
+        let found = guarded.next(registered(vec![own, archived]));
+        assert_eq!(found, Ok(Next::Done(None)));
+        let kept = answer::<Option<DeleteObjectResult>, DeleteObjectError>(Ok(None));
+        let expected = Cleaned {
+            kept: 1,
+            ..Cleaned::default()
+        };
+        assert_eq!(clean.next(kept), Ok(Next::Done(expected)));
     }
 
     #[test]
@@ -1366,7 +1502,7 @@ mod tests {
             version_id: key.version_id,
             delete_marker: false,
         };
-        let turn = clean.next(answer::<_, DeleteObjectError>(Ok(deleted)));
+        let turn = clean.next(answer::<_, DeleteObjectError>(Ok(Some(deleted))));
         let row = Key::from(key.to_bytes().unwrap());
         let cleared = IoCall::Delete(vec![(BROKEN_VERSION_KEYSPACE, row)]);
         assert_eq!(turn, Ok(Next::Call(cleared)));

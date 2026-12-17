@@ -411,7 +411,8 @@ on the owning group's admin path, as for the bucket's storage settings.
   well. A key inside a folder of a discovery mapping keeps its versions, because its files may
   have any path. Without a record of its copy (`missing_record`) any registration keeps it, its
   own included. The cleanup asks no storage about these places, and a lookup that fails keeps the
-  version.
+  version. The lookup runs again in the delete's own transaction, so a place an import records
+  meanwhile keeps the version too.
 - So two versions of a key with the same content keep each other even when both files are lost;
   delete such a version on purpose with an S3 `DeleteObject` that names its version id. The same
   bytes under another key are not looked for.
