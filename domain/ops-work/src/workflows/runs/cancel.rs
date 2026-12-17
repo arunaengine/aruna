@@ -44,7 +44,7 @@ enum CancelStep {
     Reconcile,
     Reread,
     Parent(Box<WorkflowRunRecord>),
-    Stopped(Box<WorkflowRunRecord>),
+    Stopped,
     Tasks(Box<WorkflowRunRecord>),
     Child(Box<WorkflowRunRecord>, Vec<JobId>),
     LocalChild(Box<WorkflowRunRecord>, Vec<JobId>),
@@ -112,7 +112,7 @@ impl CancelRunOperation {
                     state: RunState::Cancelled,
                     error: Some("cancelled before it started".into()),
                 };
-                self.step = CancelStep::Stopped(record);
+                self.step = CancelStep::Stopped;
                 return Ok(Next::Call(change_call(self.run_id, vec![change])));
             }
             let mut calls: Vec<IoCall> = self.running.drain(..).map(cancel_job_call).collect();
@@ -212,20 +212,22 @@ impl Operation for CancelRunOperation {
                 self.ended = ended && self.running.is_empty();
                 self.children(record)
             }
-            CancelStep::Stopped(_) => {
+            CancelStep::Stopped => {
                 let record = Box::new(changed(result)?);
                 self.next_child(record, Vec::new())
             }
             CancelStep::Tasks(record) => {
+                // A cancelled task keeps its child when the task's own stop did not reach it.
                 let jobs = (tasks_answer(result)?.into_iter())
-                    .filter(|task| !task.state.is_terminal())
+                    .filter(|task| !task.state.is_terminal() || task.state == RunState::Cancelled)
                     .filter_map(|task: WorkflowTaskRecord| task.child_job_id)
                     .collect();
                 self.next_child(record, jobs)
             }
             CancelStep::Child(record, jobs) => {
                 match result.child::<Option<()>, JobRouteError>()? {
-                    Ok(_) => {}
+                    // A pruned child ended long before its family was removed.
+                    Ok(_) | Err(JobRouteError::Pruned) => {}
                     Err(error) => {
                         self.failed = true;
                         warn!(%error, run = %self.run_id, "a child job was not cancelled")
