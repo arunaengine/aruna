@@ -1637,8 +1637,21 @@ async fn evicted_pod_retryable() {
     let status = ended_status(failed_job(), ended_pod(137, "Error", fields)).await;
 
     let reason = system_reason(status);
-    assert!(reason.contains("Evicted"), "{reason}");
+    assert!(reason.contains("TerminationByKubelet"), "{reason}");
     assert!(reason.contains("low on resource"), "{reason}");
+}
+
+#[tokio::test]
+async fn storage_eviction_permanent() {
+    // The kubelet also evicts a Pod over its own storage limit, without the disruption condition.
+    let fields = json!({
+        "reason": "Evicted",
+        "message": "Usage of EmptyDir volume \"scratch\" exceeds the limit \"4Gi\". "
+    });
+
+    let status = ended_status(failed_job(), ended_pod(137, "Error", fields)).await;
+
+    assert_eq!(status.phase, AttemptPhase::Exited { code: 137 });
 }
 
 #[tokio::test]

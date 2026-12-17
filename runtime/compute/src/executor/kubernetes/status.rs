@@ -14,14 +14,10 @@ use kube::ResourceExt;
 
 use super::{MAX_TERMINATION_DETAIL, job_state};
 
-/// Pod reasons of an eviction, a kubelet preemption, a node shutdown and a lost node.
-const PLATFORM_REASONS: [&str; 5] = [
-    "Evicted",
-    "Preempting",
-    "Terminated",
-    "NodeShutdown",
-    "NodeLost",
-];
+/// Pod reasons of a kubelet preemption, a node shutdown and a lost node. `Evicted` alone is no
+/// such reason: the kubelet also evicts a Pod over its own storage limit, and marks only a node
+/// pressure eviction with the `DisruptionTarget` condition.
+const PLATFORM_REASONS: [&str; 4] = ["Preempting", "Terminated", "NodeShutdown", "NodeLost"];
 
 pub(super) fn job_status(job: &Job) -> AttemptStatus {
     let phase = if job_state(job) == Some("cancelled") {
