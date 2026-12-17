@@ -122,9 +122,9 @@ pub struct BucketCleanupResponse {
     pub bucket: String,
     /// Broken versions deleted by this request.
     pub deleted: u64,
-    /// Recorded versions that changed since the check, whose bytes another copy or a realm
-    /// holder may still hold, that a release pins, whose storage could not answer again, or that
-    /// could not be deleted; they stay listed.
+    /// Recorded versions that changed since the check, for which this node records another
+    /// place for their bytes, that a realm holder may serve, that a release pins, whose storage
+    /// could not answer again, or that could not be deleted; they stay listed.
     pub kept: u64,
     /// The kept versions this cleanup confirmed a release holds: release crates and versions the
     /// release check found pinned. A version kept earlier, on a device or for another copy, is
@@ -401,14 +401,15 @@ on the owning group's admin path, as for the bucket's storage settings.
 - Each file is first checked again, as the check does, which updates its record. A file that its
   storage has at its place again is not deleted and leaves the list (`healed`); the existence
   request reads no bytes. A file whose storage cannot answer stays listed and counts in `kept`.
-- A version with another copy is not deleted and counts in `kept`. A local copy registered on
-  another place keeps it as registered; without a record of its copy (`missing_record`) any
-  registration does, its own included, since no check saw that file gone.
-- Other places keep it once an existence request finds them, or when one cannot tell: a file a
-  linked storage import registered for the version (also on a disabled storage), a linked file
-  with its bytes on the same storage that another version of the key reads, and the file each
-  such version was imported from, unless its import record now names another version. A place on
-  a storage whose record is gone counts as gone; when every place is gone the version may go.
+- A version is not deleted while this node records another place for its bytes; it stays listed
+  and counts in `kept`. Such a place is a copy registered elsewhere (a local copy, or a file a
+  linked storage import registered for it, also on a disabled storage), the file it was imported
+  from when that is not its lost file, or another version of the same key with the same content.
+  Without a record of its copy (`missing_record`) any registration keeps it, its own included.
+  The cleanup asks no storage about these places, and a lookup that fails keeps the version.
+- So two versions of a key with the same content keep each other even when both files are lost;
+  delete such a version on purpose with an S3 `DeleteObject` that names its version id. The same
+  bytes under another key are not looked for.
 - A User node (a device) deletes no version: a realm holder may serve it. Its broken files stay
   listed and count in `kept`. A node the realm config does not list, or whose config is missing
   or unreadable, deletes none either and answers with `role_unknown` set; a storage error while
@@ -421,8 +422,8 @@ on the owning group's admin path, as for the bucket's storage settings.
   earlier, on a device or for another copy, is not checked. A release published meanwhile fails
   the delete in its own transaction.
 - A release crate is not deleted either, so the release check of its members does not depend on
-  the order of the files. It stays listed and counts in `kept` and `pinned`; delete it with an
-  explicit permanent delete of its version.
+  the order of the files. It stays listed and counts in `kept`, and in `pinned` when nothing kept
+  it earlier; delete it with an explicit permanent delete of its version.
 - A deleted current version makes the key show its previous version, if one exists.
 - One request handles up to 1000 recorded versions after `after`; pass `next` to go on. It
   reads at most 10000 recorded files and answers 503 if it may delete none of them."#,

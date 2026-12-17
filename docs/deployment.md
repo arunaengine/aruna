@@ -866,9 +866,12 @@ land under their own names, and Aruna never deletes files from the external buck
 cannot overlap inside the same bucket or reuse the default rule's bucket, and external storage paths
 are capped at 1024 bytes. Running `/data/buckets/{bucket}/storage/check` flags entries whose backing
 file disappeared, and cleanup removes those dangling entries. Cleanup checks each file again first
-with an existence request that reads no bytes. It keeps files found at their place again, versions
-whose bytes another place may still hold, release crates and the versions they pin, and every
-version on a User node or on a node the realm config does not list.
+with an existence request that reads no bytes. It keeps files found at their place again, release
+crates and the versions they pin, every version on a User node or on a node the realm config does
+not list, and every version for which the node records another place for its bytes: another
+registered copy, the file it was imported from, or another version of the key with the same
+content. Two such versions keep each other even when both files are lost; remove one on purpose
+with an S3 delete that names its version id. The same bytes under another key are not looked for.
 
 ### Referenced files vs. snapshots
 
