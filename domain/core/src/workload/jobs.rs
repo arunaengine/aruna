@@ -502,6 +502,11 @@ pub enum SubmissionRefusal {
         reason: String,
     },
     Unavailable,
+    /// A bucket the run writes is a table bucket of the run's group; appended last so the
+    /// variants before it keep their encoding.
+    TableBucket {
+        bucket: String,
+    },
 }
 
 /// What a node a plugin task's submission was sent to answers after its admission deadline.

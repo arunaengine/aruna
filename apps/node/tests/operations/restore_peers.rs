@@ -407,6 +407,9 @@ async fn heal_rotation() {
             .expect("local topic lookup")
     );
 
+    // These runs do real network and storage work. Paused time would jump past their hang
+    // limits while that work is under way, so the clock runs until they are done.
+    tokio::time::resume();
     mesh_nodes(&local, &blocked).await;
     // Every configured peer restores because only the designated minter creates shared topics.
     let restore = RestoreTopicsOperation::new(blocked.net.node_id(), realm_id);
@@ -417,6 +420,7 @@ async fn heal_rotation() {
     drive(reconcile, &blocked.context)
         .await
         .expect("reconcile runs");
+    tokio::time::pause();
     wait_state(&status, RecoveryState::Converged).await;
     assert_eq!(status.snapshot().state, RecoveryState::Converged);
     assert_eq!(status.snapshot().topics_remaining, 0);
