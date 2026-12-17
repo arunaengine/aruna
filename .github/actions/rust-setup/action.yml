@@ -35,9 +35,10 @@ runs:
       shell: bash
       run: |
         # A package index that failed to load leaves mold unknown, so each try loads it again.
+        # Another repository of the runner image may fail the update; only the install decides.
         for attempt in 1 2 3 4 5; do
-          if sudo apt-get update -qq &&
-            sudo apt-get install -y -qq --no-install-recommends mold; then
+          sudo apt-get update -qq || echo "the package index update reported an error" >&2
+          if sudo apt-get install -y -qq --no-install-recommends mold; then
             exit 0
           fi
           echo "mold install attempt ${attempt} failed" >&2
