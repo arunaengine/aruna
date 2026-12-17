@@ -573,3 +573,87 @@ async fn rename_keeps_pinned() {
     let Json(moved) = rename("other/", "moved/", "other/c.fasta").await.unwrap();
     assert_eq!(moved.items[0].to, "moved/c.fasta");
 }
+
+/// The stored row of `key` in `key_space`.
+async fn stored(node: &Node, key_space: &'static str, key: &[u8]) -> Option<Vec<u8>> {
+    use aruna_core::events::{Event, StorageEvent};
+    let context = node.state.get_ctx();
+    let read = StorageEffect::Read {
+        key_space,
+        key: key.to_vec().into(),
+        txn_id: None,
+    };
+    let event = context.storage_handle.send_storage_effect(read).await;
+    let Event::Storage(StorageEvent::ReadResult { value, .. }) = event else {
+        panic!("unexpected storage event {event:?}")
+    };
+    value.map(|value| value.to_vec())
+}
+
+/// Drops the location row of the current version of `key` and records it broken, as a check
+/// does; returns its version key.
+async fn lose_record(node: &Node, key: &str) -> Vec<u8> {
+    use aruna_core::keyspaces::{
+        BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BROKEN_VERSION_KEYSPACE,
+    };
+    use aruna_core::structs::storage::blob::{BlobVersion, VersionKey};
+    use aruna_core::structs::storage::broken::{BrokenReason, BrokenVersion};
+
+    let version_id = origin(node, key).await.version_id.parse().unwrap();
+    let version_key = VersionKey::new(BUCKET, key, version_id);
+    let row_key = version_key.to_bytes().unwrap();
+    let value = stored(node, BLOB_VERSIONS_KEYSPACE, &row_key).await;
+    let version = BlobVersion::from_bytes(&value.unwrap()).unwrap();
+    let context = node.state.get_ctx();
+    let delete = StorageEffect::Delete {
+        key_space: BLOB_LOCATIONS_KEYSPACE,
+        key: version.location_key().unwrap().to_bytes().into(),
+        txn_id: None,
+    };
+    context.storage_handle.send_storage_effect(delete).await;
+    let row = BrokenVersion {
+        reason: BrokenReason::MissingRecord,
+        version,
+        found_at_ms: 1,
+    };
+    let write = StorageEffect::Write {
+        key_space: BROKEN_VERSION_KEYSPACE,
+        key: row_key.clone().into(),
+        value: row.to_bytes().unwrap().into(),
+        txn_id: None,
+    };
+    context.storage_handle.send_storage_effect(write).await;
+    row_key
+}
+
+#[tokio::test]
+async fn cleanup_keeps_pinned() {
+    // A broken version a release pins stays listed; one no release pins is deleted.
+    use crate::routes::storage::checks::{CleanupQuery, clean_bucket_check};
+    use aruna_core::keyspaces::{BLOB_VERSIONS_KEYSPACE, BROKEN_VERSION_KEYSPACE};
+
+    let node = node_state().await;
+    store(&node, "db/a.fasta", ">a").await;
+    store(&node, "other/c.fasta", ">c").await;
+    let doi = "https://doi.org/10.5281/zenodo.1";
+    publish(&node, &node.owner, request(doi)).await.unwrap();
+    let pinned = lose_record(&node, "db/a.fasta").await;
+    let free = lose_record(&node, "other/c.fasta").await;
+
+    let Json(cleaned) = clean_bucket_check(
+        State(node.state.clone()),
+        RealmAuth(node.owner.clone()),
+        Path(BUCKET.to_string()),
+        Query(CleanupQuery::default()),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!((cleaned.deleted, cleaned.kept, cleaned.pinned), (1, 1, 1));
+    let version = stored(&node, BLOB_VERSIONS_KEYSPACE, &pinned).await;
+    assert!(version.is_some(), "the pinned version stays");
+    let listed = stored(&node, BROKEN_VERSION_KEYSPACE, &pinned).await;
+    assert!(listed.is_some(), "the pinned version stays listed");
+    let deleted = stored(&node, BLOB_VERSIONS_KEYSPACE, &free).await;
+    assert!(deleted.is_none(), "the version no release pins is deleted");
+}

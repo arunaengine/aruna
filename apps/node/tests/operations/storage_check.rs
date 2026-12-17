@@ -1,12 +1,21 @@
-//! A storage check finds current versions whose copy cannot be served, resumes from stored
-//! progress, and its cleanup deletes only versions unchanged since the check.
+//! A storage check finds current versions whose copy cannot be served and resumes from stored
+//! progress; its cleanup deletes only versions still broken and unchanged since the check.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use crate::blob_node::{BUCKET, TestContext, blob_files, put, read, run, setup_context, version};
-use aruna_core::keyspaces::{BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE};
-use aruna_core::structs::identity::auth::AuthContext;
-use aruna_core::structs::identity::realm::RealmId;
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use crate::blob_node::{
+    BUCKET, TestContext, blob_files, put, read, realm_id, run, seed_config, setup_context, version,
+    write_value,
+};
+use aruna_core::keyspaces::{
+    AUTH_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, GROUP_KEYSPACE,
+};
+use aruna_core::structs::identity::auth::{Actor, AuthContext};
+use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
+use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmId};
 use aruna_core::structs::storage::blob::{BackendLocation, VersionKey};
 use aruna_core::structs::storage::broken::BrokenReason;
 use aruna_core::structs::storage::format::Compression;
@@ -15,12 +24,12 @@ use aruna_ops_data::s3::bucket::compression::PutCompressionOperation;
 use aruna_ops_data::s3::bucket::storage_check::StartCheckOperation;
 use aruna_ops_data::s3::bucket::storage_move::StartMoveOperation;
 use aruna_ops_data::s3::object::delete::DeleteObjectInput;
-use aruna_ops_data::transfer::broken::CleanBrokenOperation;
+use aruna_ops_data::transfer::broken::{CleanBrokenOperation, Cleaned};
 use aruna_runner::driver::drive;
 use ulid::Ulid;
 
-/// Deletes the stored file of a version from the backend.
-async fn lose_blob(context: &TestContext, key: &str, version_id: Ulid) {
+/// Deletes the stored file of a version from the backend; returns its path and bytes.
+async fn lose_blob(context: &TestContext, key: &str, version_id: Ulid) -> (PathBuf, Vec<u8>) {
     let version = version(context, key, version_id).await;
     let row = version.location_key().unwrap().to_bytes();
     let row = read(context, BLOB_LOCATIONS_KEYSPACE, row).await.unwrap();
@@ -29,12 +38,45 @@ async fn lose_blob(context: &TestContext, key: &str, version_id: Ulid) {
     let file = (files.into_iter())
         .find(|file| file.to_string_lossy().ends_with(&location.backend_path))
         .expect("the stored file");
-    std::fs::remove_file(file).unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    (file, bytes)
 }
 
 async fn start_check(context: &TestContext) {
     let operation = StartCheckOperation::new(BUCKET.to_string(), context.group_id, 1);
     drive(operation, &context.driver).await.unwrap();
+}
+
+/// Makes the bucket's creator the admin of its group, so a cleanup may delete.
+async fn seed_owner(context: &TestContext) {
+    let storage = &context.driver.storage_handle;
+    let actor = Actor {
+        node_id: iroh::SecretKey::from_bytes(&[8u8; 32]).public(),
+        user_id: context.user_id,
+        realm_id: realm_id(),
+    };
+    seed_config(storage, &actor).await.unwrap();
+    let (group_id, realm) = (context.group_id, actor.realm_id);
+    let realm_doc = RealmAuthorizationDocument::default_realm_doc(realm);
+    let rules = GroupAuthorizationDocument::default_group_doc(actor.user_id, realm, group_id);
+    let group = Group {
+        display_name: "lab".to_string(),
+        group_id,
+        realm_id: realm,
+        roles: HashSet::new(),
+        owner: actor.user_id,
+    };
+    let (realm_key, group_key) = (realm.as_bytes().to_vec(), group_id.to_bytes().to_vec());
+    let rows = [
+        (AUTH_KEYSPACE, realm_key, realm_doc.to_bytes(&actor)),
+        (AUTH_KEYSPACE, group_key.clone(), rules.to_bytes(&actor)),
+        (GROUP_KEYSPACE, group_key, group.to_bytes(&actor)),
+    ];
+    for (space, key, value) in rows {
+        let value = value.unwrap();
+        write_value(storage, space, key, value).await.unwrap();
+    }
 }
 
 fn template(context: &TestContext) -> DeleteObjectInput {
@@ -129,6 +171,53 @@ async fn cleans_broken_files() {
         let key = VersionKey::new(BUCKET, key, id).to_bytes().unwrap();
         assert!(read(&context, BLOB_VERSIONS_KEYSPACE, key).await.is_some());
     }
+}
+
+#[tokio::test]
+async fn cleanup_rechecks_copies() {
+    // A file restored after the check stays; a file still lost is deleted.
+    let context = setup_context().await;
+    let restored = put(&context, "genes/a.faa.gz", b"restored research data").await;
+    let lost = put(&context, "genes/b.faa.gz", b"lost research data").await;
+    let (file, bytes) = lose_blob(&context, "genes/a.faa.gz", restored).await;
+    lose_blob(&context, "genes/b.faa.gz", lost).await;
+    start_check(&context).await;
+    assert!(run(&context).await.is_none());
+    let (rows, _) = drive(ListBrokenOperation::new(BUCKET, None, 10), &context.driver)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+
+    std::fs::write(&file, bytes).unwrap();
+    seed_owner(&context).await;
+    let auth = AuthContext {
+        user_id: context.user_id,
+        realm_id: realm_id(),
+        path_restrictions: None,
+        session: None,
+    };
+    let cleaned = drive(
+        CleanBrokenOperation::new(&template(&context), &auth, None, (10, 100)),
+        &context.driver,
+    )
+    .await
+    .unwrap();
+    let expected = Cleaned {
+        deleted: 1,
+        healed: 1,
+        ..Cleaned::default()
+    };
+    assert_eq!(cleaned, expected);
+    let (rows, _) = drive(ListBrokenOperation::new(BUCKET, None, 10), &context.driver)
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+    let kept = VersionKey::new(BUCKET, "genes/a.faa.gz", restored);
+    let kept = read(&context, BLOB_VERSIONS_KEYSPACE, kept.to_bytes().unwrap()).await;
+    assert!(kept.is_some(), "the restored version stays");
+    let gone = VersionKey::new(BUCKET, "genes/b.faa.gz", lost);
+    let gone = read(&context, BLOB_VERSIONS_KEYSPACE, gone.to_bytes().unwrap()).await;
+    assert!(gone.is_none(), "the lost version is deleted");
 }
 
 #[tokio::test]
