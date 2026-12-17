@@ -18,7 +18,7 @@ use aruna_core::keyspaces::{
 use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BucketInfo, incarnation};
-use aruna_core::structs::storage::distribution::accounting::account_key;
+use aruna_core::structs::storage::distribution::accounting::{RangeAccount, account_key};
 use aruna_core::structs::storage::distribution::capacity::{
     MemberNeed, MemberReservation, RangeSize, member_need,
 };
@@ -36,6 +36,7 @@ use thiserror::Error;
 use ulid::Ulid;
 
 use super::inventory::open_ranges;
+use super::split::{accounting_settled, lineage};
 
 /// Reservation rows read per page; a node holds one per member and one per held range.
 const RESERVATION_PAGE: usize = 256;
@@ -91,8 +92,9 @@ pub enum AdmitError {
     )]
     SizeUnknown(Ulid),
     #[error(
-        "the member's admission of range {0} waits: this node may still reclaim the range, or its \
-         own record does not show the new copy yet; retry the set's admission route shortly"
+        "the member's admission of range {0} waits: this node still reclaims or splits the range \
+         locally, or its own record does not show the new copy yet; retry the set's admission \
+         route shortly"
     )]
     Reclaiming(Ulid),
 }
@@ -117,12 +119,15 @@ pub struct AdmitOperation {
     held: u64,
     /// Bucket and reserved bytes of every member this node admitted, by set.
     reserved: BTreeMap<Ulid, (Option<String>, u64)>,
+    /// The missing ranges with the ranges they were split from, whose accounts are read first.
+    lineages: Vec<(Ulid, Vec<Ulid>)>,
 }
 
 /// What the pending call of an admission answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AdmitState {
     Read,
+    Lineage,
     Reservations,
     Usage,
     Write,
@@ -147,6 +152,7 @@ impl Operation for AdmitOperation {
     fn next(&mut self, result: IoResult) -> AdmitNext {
         match self.state {
             AdmitState::Read => self.plan(result.values()?),
+            AdmitState::Lineage => self.lineage_read(result.values()?),
             AdmitState::Reservations => {
                 let (rows, next) = result.page()?;
                 self.add_reservations(rows, next)
@@ -185,6 +191,7 @@ impl AdmitOperation {
             grown: Vec::new(),
             held: 0,
             reserved: BTreeMap::new(),
+            lineages: Vec::new(),
         }
     }
 
@@ -266,7 +273,9 @@ impl AdmitOperation {
             return self.sign(claim);
         }
         let needed = [missing.as_slice(), grown.as_slice()].concat();
-        if let Some(range_id) = self.reclaimed(record, fence, &needed)? {
+        let view = record.as_deref().map(DistributionView::from_bytes);
+        let view = view.transpose()?;
+        if let Some(range_id) = self.reclaimed(view.as_ref(), fence, &needed)? {
             return Err(AdmitError::Reclaiming(range_id));
         }
         if rebuilding {
@@ -276,11 +285,48 @@ impl AdmitOperation {
         self.need = member_need(config.member_id, config.strategy, &needed, &config.sizes)
             .map_err(AdmitError::SizeUnknown)?;
         self.grown = grown.iter().map(|range| range.range_id).collect();
-        self.missing = missing;
         self.pending = Some(claim);
-        match config.capacity {
+        // A missing range opens only once no range it was split from waits for its split here.
+        let snapshot = view.as_ref().map(|view| &view.head.snapshot);
+        self.lineages = (missing.iter())
+            .map(|range| (range.range_id, lineage(snapshot, range).split_off(1)))
+            .filter(|(_, ancestors)| !ancestors.is_empty())
+            .collect();
+        self.missing = missing;
+        if self.lineages.is_empty() {
+            return self.reserve();
+        }
+        let set_id = self.config.set_id;
+        let reads = (self.lineages.iter())
+            .flat_map(|(_, ancestors)| ancestors.iter())
+            .map(|id| (RANGE_ACCOUNT_KEYSPACE, Key::from(account_key(set_id, *id))))
+            .collect();
+        self.call(AdmitState::Lineage, IoCall::Read(reads))
+    }
+
+    /// Refuses a missing range while an ancestor account here is not split yet: the later local
+    /// split would recount the versions the range took meanwhile.
+    fn lineage_read(&mut self, values: Vec<Option<Value>>) -> AdmitNext {
+        let mut values = values.into_iter();
+        for (range_id, ancestors) in std::mem::take(&mut self.lineages) {
+            let mut accounts = vec![None];
+            for _ in &ancestors {
+                let value = values.next().flatten();
+                accounts.push(value.as_deref().map(RangeAccount::from_bytes).transpose()?);
+            }
+            if !accounting_settled(&accounts) {
+                return Err(AdmitError::Reclaiming(range_id));
+            }
+        }
+        self.reserve()
+    }
+
+    /// Reserves what the member needs where the node's capacity is known, then writes.
+    fn reserve(&mut self) -> AdmitNext {
+        let all = self.config.coverage == MetadataCoverage::All;
+        match self.config.capacity {
             Some(_) => self.reservations(None),
-            None if config.coverage == MetadataCoverage::All => Err(AdmitError::CapacityUnknown),
+            None if all => Err(AdmitError::CapacityUnknown),
             None => self.write(),
         }
     }
@@ -290,7 +336,7 @@ impl AdmitOperation {
     /// the very fill of a returning copy. Read in the transaction, a newer record conflicts it.
     fn reclaimed(
         &self,
-        record: Option<Value>,
+        record: Option<&DistributionView>,
         fence: Option<Value>,
         ranges: &[KeyRange],
     ) -> Result<Option<Ulid>, AdmitError> {
@@ -299,8 +345,7 @@ impl AdmitOperation {
             return Ok(None);
         }
         let first = ranges.first().map(|range| range.range_id);
-        let record = record.as_deref().map(DistributionView::from_bytes);
-        let Some(record) = record.transpose()?.filter(|view| !view.conflicted()) else {
+        let Some(record) = record.filter(|view| !view.conflicted()) else {
             return Ok(first);
         };
         let (member_id, snapshot) = (self.config.member_id, &record.head.snapshot);

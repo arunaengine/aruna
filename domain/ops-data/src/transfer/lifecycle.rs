@@ -51,6 +51,7 @@ use crate::distribution::imports::{
     FencedImportsOperation, FetchImportsOperation, ImportError, KeepResumeOperation,
 };
 use crate::distribution::roots::{RootsCheckOperation, RootsError, RootsOutcome, Sweep};
+use crate::distribution::split::{accounting_settled, lineage};
 use crate::distribution::submit::{StateOperation, Stated};
 use crate::replication::members::{OwesFanoutOperation, RecordError};
 use crate::s3::bucket::delete::{DeleteBucketError, DeleteBucketOperation};
@@ -1223,10 +1224,11 @@ impl Operation for ReclaimOperation {
                     .map(|value| value.as_deref().map(RangeAccount::from_bytes).transpose())
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(failed)?;
-                if purgeable(&accounts) {
+                if accounting_settled(&accounts) {
                     return self.purge(&range);
                 }
-                // A split child waits until this node's accounting activated it and its sibling.
+                // A split child waits until this node's accounting activated it and its sibling:
+                // a purge before that would delete an account the sibling still needs.
                 self.left = Left::Waiting;
                 if let Some(ranges) = self.ranges.as_mut() {
                     ranges.pop_front();
@@ -1593,33 +1595,11 @@ fn given_away<'a>(
 
 /// Reads the local accounts of `range` and of each range it was split from, nearest first.
 fn lineage_accounts(snapshot: &DistributionSnapshot, range: &KeyRange) -> IoCall {
-    let mut ids = vec![range.range_id];
-    let mut next = range.lineage;
-    while let Some(id) = next.filter(|id| !ids.contains(id)) {
-        ids.push(id);
-        next = snapshot
-            .retired_range(id)
-            .and_then(|retired| retired.lineage);
-    }
     let set_id = snapshot.set_id();
-    let reads = (ids.into_iter())
+    let reads = (lineage(Some(snapshot), range).into_iter())
         .map(|id| (RANGE_ACCOUNT_KEYSPACE, Key::from(account_key(set_id, id))))
         .collect();
     IoCall::Read(reads)
-}
-
-/// Whether this node's accounting lets a reclaim purge a range, from the accounts of the range
-/// and its ancestors: its own is active and not rebuilt, or it has none and every ancestor is
-/// split here or gone. A purge before that would delete an account a sibling still needs.
-fn purgeable(accounts: &[Option<RangeAccount>]) -> bool {
-    let Some((own, ancestors)) = accounts.split_first() else {
-        return false;
-    };
-    let retired = |account: &RangeAccount| matches!(account.charge, Charge::Retired { .. });
-    match own {
-        Some(account) => account.is_complete(),
-        None => ancestors.iter().flatten().all(retired),
-    }
 }
 
 /// Whether `binding` names a former member of this node that a join replaced.
