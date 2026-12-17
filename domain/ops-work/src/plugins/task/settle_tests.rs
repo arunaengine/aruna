@@ -171,18 +171,24 @@ fn sent(targets: Vec<NodeId>) -> TaskRow {
     }
 }
 
-/// A settle of `row` at `now_ms` that just read `task`; the install is active unless `state`.
-fn settle(
-    row: WorkRow,
-    task: Option<TaskRow>,
-    (now_ms, state): (u64, InstallState),
-) -> (SettleTask, SettleNext) {
+/// A settle of `row` at `now_ms`; the install is active unless `state`.
+fn settle_at(row: WorkRow, (now_ms, state): (u64, InstallState)) -> SettleTask {
     let mut config = RealmConfigDocument::default_for_realm(RealmId([3; 32]), Vec::new());
     let mut install = install();
     install.state = state;
     config.installs.push(install.clone());
     let mut settle = SettleTask::new(Arc::new(config), node(1), (install.install_id, row));
     settle.stamp(now_ms);
+    settle
+}
+
+/// A settle of `row` at `now_ms` that just read `task`; the install is active unless `state`.
+fn settle(
+    row: WorkRow,
+    task: Option<TaskRow>,
+    (now_ms, state): (u64, InstallState),
+) -> (SettleTask, SettleNext) {
+    let mut settle = settle_at(row, (now_ms, state));
     assert!(matches!(settle.first(), Ok(Next::Call(IoCall::Read(_)))));
     let task = task.map(|task| encode(&task).unwrap());
     let next = settle.next(values_result(vec![task]));
@@ -196,8 +202,9 @@ fn page(rows: Vec<(Key, Value)>) -> IoResult {
 #[test]
 fn decides_from_rows() {
     let active = InstallState::Active;
-    // A settled row stays while its install is kept, and goes with a removed one.
-    let (_, kept) = settle(row(WorkState::Settled), None, (5, active));
+    // A settled row is decided before any task row is read: it stays while its install is kept,
+    // and goes with a removed one.
+    let kept = settle_at(row(WorkState::Settled), (5, active)).first();
     assert_eq!(
         kept,
         Ok(Next::Done(Settled {
@@ -205,8 +212,8 @@ fn decides_from_rows() {
             followup: Followup::Nothing
         }))
     );
-    let (settle_removed, next) = settle(row(WorkState::Settled), None, (5, InstallState::Removing));
-    assert!(is_child(&next));
+    let mut settle_removed = settle_at(row(WorkState::Settled), (5, InstallState::Removing));
+    assert!(is_child(&settle_removed.first()));
     assert_eq!(settle_removed.phase, SettlePhase::Change);
     // An unsent reservation goes once no call can still be running.
     let (_, fresh) = settle(row(WorkState::Reserved), None, (5, active));

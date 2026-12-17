@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+use aruna_core::effects::{Effect, NetEffect};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{RUN_LOG_KEYSPACE, WORKFLOW_SOURCE_KEYSPACE, WORKFLOW_TOOL_KEYSPACE};
 use aruna_core::metadata::protocol::{MetadataReadError, MetadataTransportMessage, decode_message};
@@ -13,9 +14,12 @@ use aruna_core::structs::execution::workflow::{
     version_key,
 };
 use aruna_core::structs::execution::workflow_run::{
-    ChunkKind, ReplicatedWorkflow, RunState, WorkflowRunRecord, encode_page, head_key,
+    ChunkKind, LogHead, ReplicatedWorkflow, RunState, WorkflowRunRecord, encode_page, head_key,
+    page_key,
 };
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
+use aruna_ops_identity::document_repository::GetConfigError;
 use aruna_runner::driver::drive;
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage};
 use serde_json::json;
@@ -26,6 +30,7 @@ use super::super::log::{LineageLogOperation, LoadLogOperation};
 use super::super::tests::runs;
 use super::write::WriteStep;
 use super::*;
+use crate::tests::peers::peer_answer;
 use crate::workflows::{Access, CatalogError};
 
 fn pages(changes: u64) -> Vec<RunLogPage> {
@@ -112,6 +117,97 @@ fn frames_log_pages() {
     let peer = aruna_ops_identity::testing::node(9);
     let mut store = StoreReplicaOperation::new(peer, local, Box::new(record), 0, Vec::new(), None);
     assert_eq!(store.first(), Err(MetadataReadError::Forbidden));
+}
+
+// A later pass reads only the log pages from its start page on. A holder that lacks the earlier
+// pages makes it read those too, and that holder gets every page from page 0.
+#[test]
+fn reads_log_tail() {
+    let record = super::super::tests::sample_run();
+    let (run_id, local) = (record.run_id, (record.node_id, record.realm_id));
+    let mut config = RealmConfigDocument::new(record.realm_id, Vec::new(), 3);
+    let others = [1, 2].map(aruna_ops_identity::testing::node);
+    for node_id in others.into_iter().chain([record.node_id]) {
+        config.ensure_node(node_id, RealmNodeKind::Server);
+    }
+    config.seed_default_placement();
+    let holders = record_holders(&config, record.group_id, record.node_id);
+    assert!(!holders.is_empty(), "the run group has other holders");
+    let pages = pages(9);
+    let child =
+        |result: Result<Vec<RunLogPage>, CatalogError>| IoResult::Child(ChildOutcome::new(result));
+    let mut send = ReplicateLogOperation::new(run_id, local, 3);
+    send.first().unwrap();
+    let stored = IoResult::Values(vec![Some(record.to_bytes().unwrap().into())]);
+    assert!(matches!(
+        send.next(stored),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let configured = IoResult::Child(ChildOutcome::new(Ok::<_, GetConfigError>(config)));
+    let tail = LoadLogOperation::from_page(run_id, 3, None);
+    assert_eq!(send.next(configured), Ok(Next::Call(IoCall::child(tail))));
+    let mut next = send.next(child(Ok(pages[3..].to_vec())));
+    for (index, holder) in holders.iter().enumerate() {
+        let (peer, first_page, sent) = store_request(next);
+        assert_eq!((peer, first_page, sent), (*holder, 3, encoded(&pages[3..])));
+        let result = match index {
+            0 => Err(MetadataReadError::NotFound),
+            _ => Ok(5),
+        };
+        next = send.next(peer_answer(
+            peer,
+            &MetadataTransportMessage::RunLogStored { result },
+        ));
+    }
+    let prefix = LoadLogOperation::from_page(run_id, 0, Some(3));
+    assert_eq!(next, Ok(Next::Call(IoCall::child(prefix))));
+    let workflow = send.next(child(Ok(pages[..3].to_vec())));
+    assert!(matches!(workflow, Ok(Next::Call(IoCall::Read(_)))));
+    let full = store_request(send.next(IoResult::Values(vec![None, None, None])));
+    assert_eq!(full, (holders[0], 0, encoded(&pages)));
+    let stored = MetadataTransportMessage::RunLogStored { result: Ok(5) };
+    assert_eq!(
+        send.next(peer_answer(holders[0], &stored)),
+        Ok(Next::Done(4))
+    );
+}
+
+// A range read takes the head first, then only the pages of its range that the head names.
+#[test]
+fn reads_page_range() {
+    let run_id = Ulid::from_bytes([3; 16]);
+    let head = LogHead {
+        pages: 5,
+        ..LogHead::default()
+    };
+    for (first, end, read) in [(3, None, 3..5), (0, Some(3), 0..3), (0, Some(9), 0..5)] {
+        let mut load = LoadLogOperation::from_page(run_id, first, end);
+        load.first().unwrap();
+        let stored = IoResult::Values(vec![Some(head.to_bytes().unwrap().into())]);
+        let keys = read.map(|page| (RUN_LOG_KEYSPACE, page_key(run_id, page)));
+        assert_eq!(
+            load.next(stored),
+            Ok(Next::Call(IoCall::Read(keys.collect())))
+        );
+    }
+}
+
+/// The holder, first page and encoded pages of the store request in `next`.
+fn store_request(next: Result<Next<u32>, CatalogError>) -> (NodeId, u32, Vec<Vec<u8>>) {
+    let Ok(Next::Call(IoCall::Effect(effect))) = next else {
+        panic!("a peer request");
+    };
+    let Effect::Net(NetEffect::MetadataRequest(request)) = *effect else {
+        panic!("a metadata request");
+    };
+    let message = decode_message(&request.frame).unwrap();
+    let MetadataTransportMessage::StoreRunLog {
+        first_page, pages, ..
+    } = message
+    else {
+        panic!("a store request");
+    };
+    (request.peer, first_page, pages)
 }
 
 // A holder keeps the copy and its pages; when the run's node is gone, the owner resumes the
