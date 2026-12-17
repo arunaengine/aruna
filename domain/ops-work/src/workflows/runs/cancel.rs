@@ -298,9 +298,10 @@ pub struct CancelJobOperation {
 enum JobStep {
     Owned,
     Routed,
-    Access(RunTarget),
-    Local(RunTarget),
-    Run(Box<RoutedReport>),
+    /// The run to cancel, and whether its job had not ended when the cancel arrived.
+    Access(RunTarget, bool),
+    Run(bool),
+    Local(bool),
 }
 
 /// A run, with the node that holds its job and the run's realm.
@@ -326,34 +327,44 @@ impl Operation for CancelJobOperation {
                 let Some(target) = owned.as_ref().and_then(run_target) else {
                     return self.route();
                 };
-                self.step = JobStep::Access(target);
+                let live = owned.is_some_and(|job| !job.state.is_terminal());
+                self.step = JobStep::Access(target, live);
                 let access = RunAccessOperation::new(&self.auth, target.0, Need::Write);
                 Ok(Next::Call(IoCall::child(access)))
             }
             JobStep::Routed => Ok(Next::Done(result.child::<RoutedReport, JobRouteError>()??)),
-            // A caller who may not change the run is refused before anything changes.
-            JobStep::Access(target) => {
+            // A caller who may not change the run is refused before anything changes. The run is
+            // cancelled first, so a job cancelled here always belongs to a cancelling run.
+            JobStep::Access((run_id, serving), live) => {
                 access_of(result).map_err(refused_run)?;
-                self.step = JobStep::Local(target);
-                let cancel = CancelOwnedOperation::new(self.auth.user_id, self.job_id, self.now_ms);
-                Ok(Next::Call(IoCall::child(cancel)))
-            }
-            JobStep::Local((run_id, serving)) => {
-                let report = result.child::<CancelReport<CancelJobOutcome>, JobReadError>()?;
-                let report = report.map_err(|error| JobRouteError::Unavailable(error.0))?;
-                let (outcome, running) = (report.outcome.into(), report.running);
-                self.step = JobStep::Run(Box::new(CancelReport { outcome, running }));
+                self.step = JobStep::Run(live);
                 let cancel = CancelRunOperation::new(&self.auth, run_id, serving);
                 Ok(Next::Call(IoCall::child(cancel)))
             }
-            // A run that ended or is coordinated elsewhere is left as it is. A child that was
-            // not stopped answers unavailable, so a repeated cancel stops it again.
-            JobStep::Run(report) => match result.child::<WorkflowRunRecord, CatalogError>()? {
-                Err(error) if !CancelRunOperation::expected_error(&error) => {
-                    Err(JobRouteError::Unavailable(error.to_string()))
+            // A run that ended or is coordinated elsewhere is left as it is. Any other failure
+            // answers unavailable before the job changes, so a repeated cancel finishes it.
+            JobStep::Run(live) => {
+                match result.child::<WorkflowRunRecord, CatalogError>()? {
+                    Ok(_) | Err(CatalogError::Conflict(_)) => {}
+                    Err(error) => return Err(JobRouteError::Unavailable(error.to_string())),
                 }
-                _ => Ok(Next::Done(*report)),
-            },
+                self.step = JobStep::Local(live);
+                let cancel = CancelOwnedOperation::new(self.auth.user_id, self.job_id, self.now_ms);
+                Ok(Next::Call(IoCall::child(cancel)))
+            }
+            JobStep::Local(live) => {
+                let report = result.child::<CancelReport<CancelJobOutcome>, JobReadError>()?;
+                let report = report.map_err(|error| JobRouteError::Unavailable(error.0))?;
+                // The run cancel may have ended the job already; this cancel still asked for it.
+                let outcome = match report.outcome.into() {
+                    RoutedCancelOutcome::AlreadyTerminal(job) if live => {
+                        RoutedCancelOutcome::Requested(job)
+                    }
+                    outcome => outcome,
+                };
+                let running = report.running;
+                Ok(Next::Done(CancelReport { outcome, running }))
+            }
         }
     }
 
