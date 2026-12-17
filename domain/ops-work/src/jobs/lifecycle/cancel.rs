@@ -55,6 +55,8 @@ pub struct CancelFamilyOperation {
     peer: Option<NodeId>,
     now_ms: u64,
     step: CancelStep,
+    /// Why this node's runs were not stopped; answered once the remote stops were asked.
+    local_failure: Option<IoError>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -111,7 +113,9 @@ impl Operation for CancelFamilyOperation {
                 self.stop_local(target)
             }
             CancelStep::Local(projection) => {
-                let _ = result.child::<(), IoError>()?;
+                if let Err(error) = result.child::<(), IoError>()? {
+                    self.local_failure = Some(error);
+                }
                 let mut executors: Vec<NodeId> = projection
                     .executions
                     .iter()
@@ -147,6 +151,7 @@ impl CancelFamilyOperation {
             peer: None,
             now_ms,
             step: CancelStep::Alias,
+            local_failure: None,
         }
     }
 
@@ -209,12 +214,12 @@ impl CancelFamilyOperation {
 
     fn stop_next(&mut self, mut executors: Vec<NodeId>) -> CancelNext {
         let (Some(token), Some((local, realm_id))) = (self.token.clone(), self.serving) else {
-            return Ok(Next::Done(Some(())));
+            return self.finish();
         };
         // A local execution has no network cancel: the local runs were flagged already.
         let Some(executor) = executors.pop().filter(|executor| *executor != local) else {
             return match executors.is_empty() {
-                true => Ok(Next::Done(Some(()))),
+                true => self.finish(),
                 false => self.stop_next(executors),
             };
         };
@@ -226,6 +231,15 @@ impl CancelFamilyOperation {
             .with_responder(Some(executor));
         self.step = CancelStep::Stop(executors);
         Ok(Next::Call(IoCall::child(route)))
+    }
+
+    /// The cancel is recorded. Runs this node could not stop answer unavailable, so the caller
+    /// repeats the cancel and only the stops run again.
+    fn finish(&mut self) -> CancelNext {
+        match self.local_failure.take() {
+            Some(error) => Err(unavailable(format!("local runs were not stopped: {error}"))),
+            None => Ok(Next::Done(Some(()))),
+        }
     }
 }
 
@@ -744,6 +758,9 @@ mod tests {
     use crate::jobs::records::reduce::reduce_family;
     use crate::tests::records::{Family, REALM, node};
     use aruna_core::calls::ChildOutcome;
+    use aruna_core::structs::execution::job::family::{
+        ExecutionRole, PhysicalExecutionState, ProjectedExecution,
+    };
     use aruna_core::structs::execution::job::local::JobRecord;
     use aruna_core::task::TaskKey;
     use ulid::Ulid;
@@ -1070,6 +1087,44 @@ mod tests {
         assert_eq!(
             cancel.next(child(Ok::<_, JobRouteError>(read))),
             Ok(Next::Call(stop))
+        );
+    }
+
+    // A failed local stop still asks the remote executor, then answers unavailable.
+    #[test]
+    fn local_failure_unavailable() {
+        let family = Family::new([1; 32]);
+        let auth = AuthContext::anonymous(REALM);
+        let token = AuthToken::internal(auth.clone());
+        let bearer = Some(token.clone());
+        let mut cancel = CancelFamilyOperation::new(&auth, job(), bearer, serving(), 5);
+        let mut projection = projected(&family).projection.expect("the family projects");
+        projection.executions.push(ProjectedExecution {
+            execution_id: Ulid::nil(),
+            executor_node_id: node(9),
+            state: PhysicalExecutionState::Running,
+            role: ExecutionRole::Redundant,
+            started_at_ms: None,
+            observed_at_ms: None,
+            result: None,
+        });
+        cancel.step = CancelStep::Local(Box::new(projection));
+        let request = JobRequest::Cancel {
+            auth_token: token,
+            job_id: job(),
+        };
+        let route = JobRouteOperation::new(REALM, node(1), job(), Some(request));
+        let remote = IoCall::child(route.with_responder(Some(node(9))));
+        let failed = IoError::Storage(StorageError::WriteError("lost".to_string()));
+        assert_eq!(
+            cancel.next(child(Err::<(), _>(failed))),
+            Ok(Next::Call(remote))
+        );
+        let down = Err::<JobRouteOutcome, _>(JobRouteError::Unavailable("down".to_string()));
+        let answered = cancel.next(child(down));
+        assert!(
+            matches!(answered, Err(JobRouteError::Unavailable(_))),
+            "{answered:?}"
         );
     }
 
