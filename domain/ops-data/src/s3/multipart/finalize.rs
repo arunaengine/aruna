@@ -205,7 +205,7 @@ impl CompleteUploadOperation {
         // Only the copy the backend confirmed before this transaction replaces the composed
         // object; a row that names any other copy is rewritten to name it.
         self.replaced = existing.as_ref().is_some_and(|existing| {
-            existing != &composed
+            *existing != composed
                 && !composed.is_external()
                 && self.stored_copy.as_ref() != Some(existing)
         });
