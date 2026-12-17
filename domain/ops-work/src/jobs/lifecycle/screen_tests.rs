@@ -34,7 +34,7 @@ fn tags(spec: &mut ExecutionSpec, install: &str, work: &str) {
 }
 
 /// A spec with one output, as every plugin task has.
-fn with_output() -> ExecutionSpec {
+pub(crate) fn with_output() -> ExecutionSpec {
     let mut spec = payload();
     spec.file_outputs.push(OutputSelection {
         container_path: "/out/".to_string(),

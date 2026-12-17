@@ -323,7 +323,7 @@ async fn attach_file(fx: &Fixture, document_id: &str, name: &str) {
         RealmAuth(fx.auth.clone()),
         Extension(None),
         Path(document_id.to_string()),
-        Json(ReplaceRoCrateRequest {
+        JsonBody(ReplaceRoCrateRequest {
             rocrate,
             public: Some(true),
             expected_revision: None,

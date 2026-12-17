@@ -83,7 +83,7 @@ async fn create(setup: &Setup) -> RepositoryResponse {
         State(setup.state.clone()),
         RealmAuth(setup.owner.clone()),
         Path(setup.group_id.to_string()),
-        Json(request(Some(token))),
+        JsonBody(request(Some(token))),
     )
     .await
     .unwrap()
@@ -119,7 +119,7 @@ async fn crud_hides_secret() {
         State(setup.state.clone()),
         RealmAuth(setup.owner.clone()),
         Path(path.clone()),
-        Json(RepositoryRequest {
+        JsonBody(RepositoryRequest {
             community: None,
             ..request(None)
         }),
@@ -133,7 +133,7 @@ async fn crud_hides_secret() {
         State(setup.state.clone()),
         RealmAuth(setup.owner.clone()),
         Path(path.clone()),
-        Json(request(Some(HashMap::new()))),
+        JsonBody(request(Some(HashMap::new()))),
     )
     .await
     .unwrap();
@@ -195,7 +195,7 @@ async fn rejects_invalid_config() {
             State(setup.state.clone()),
             RealmAuth(setup.owner.clone()),
             Path(setup.group_id.to_string()),
-            Json(body),
+            JsonBody(body),
         )
         .await;
         assert!(matches!(result, Err(ServerError::BadRequestReason(_))));
