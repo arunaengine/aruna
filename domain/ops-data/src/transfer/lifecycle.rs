@@ -2449,6 +2449,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn newer_marker_survives() {
+        // A pass settles the lifecycle marker it read. A newer revision that sync installed
+        // meanwhile tags its own marker, which the settle leaves for the next pass.
+        use crate::distribution::test_store::{context, get, open};
+        use aruna_core::calls::ChildOutcome;
+        let lifecycle = |head: &DistributionSnapshot| {
+            let markers = head.markers().into_iter();
+            let mut rows = markers.filter(|(space, ..)| *space == DISTRIBUTION_LIFECYCLE_KEYSPACE);
+            rows.next().map(|(_, key, tag)| (key, tag)).unwrap()
+        };
+        let (mut head, _) = record(true);
+        head.config.members[1].state = MemberState::Leaving;
+        let (key, seen) = lifecycle(&head);
+        let local = secret(1).public();
+        let mut pass = TendLifecycleOperation::new(realm(), local, LifecycleCursors::default());
+        assert!(matches!(pass.first(), Ok(Next::Call(_))));
+        let rows = vec![(Key::from(key.clone()), Value::from(seen.clone()))];
+        let work = pass.next(IoResult::Page { rows, next: None });
+        assert!(matches!(work, Ok(Next::Call(IoCall::Child(_)))));
+        let settled = Worked {
+            left: Left::Settled,
+            budget: PURGE_PAGES,
+            sweeps: Vec::new(),
+        };
+        let answer = IoResult::Child(ChildOutcome::new(Ok::<_, PurgeError>(settled)));
+        let space = DISTRIBUTION_LIFECYCLE_KEYSPACE;
+        let settle = SettleMarkerOperation::new(space, key.clone(), seen.clone());
+        assert_eq!(pass.next(answer), Ok(Next::Call(IoCall::child(settle))));
+        // Sync installs the next revision, which still has lifecycle work, before the settle.
+        head.number += 1;
+        let (_, newer) = lifecycle(&head);
+        let (_dir, handle) = open();
+        aruna_runner::testing::write_value(&handle, space, key.clone(), newer.clone()).await;
+        let settle = SettleMarkerOperation::new(space, key.clone(), seen);
+        drive(settle, &context(&handle)).await.unwrap();
+        let stored = get(&handle, space, key).await;
+        assert_eq!(stored, Some(newer), "the newer marker stays");
+    }
+
+    #[tokio::test]
     async fn settling_keeps_newer() {
         // A marker rewritten by a newer record after the pass read it stays.
         let (_dir, storage_handle) = crate::distribution::test_store::open();

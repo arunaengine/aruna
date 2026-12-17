@@ -18,9 +18,8 @@ use crate::config_authority::AdminEventValidation;
 use crate::document::DocumentTarget;
 use crate::id::NodeId;
 use crate::keyspaces::{
-    CATCH_UP_KEYSPACE, DISTRIBUTION_KEYSPACE, DISTRIBUTION_LIFECYCLE_KEYSPACE,
-    DISTRIBUTION_PARKED_KEYSPACE, DISTRIBUTION_PUBLISHER_KEYSPACE, NODE_STATS_KEYSPACE,
-    PARKED_INDEX_KEYSPACE, S3_BUCKET_KEYSPACE,
+    DISTRIBUTION_KEYSPACE, DISTRIBUTION_PARKED_KEYSPACE, DISTRIBUTION_PUBLISHER_KEYSPACE,
+    NODE_STATS_KEYSPACE, PARKED_INDEX_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
 use crate::reducer::paths::config_node_path;
 use crate::reducer::{AdminApplyStatus, AdminDocumentState};
@@ -424,18 +423,10 @@ fn set_writes(rows: &mut PlanRows, set_id: Ulid, fold: &SetFold) -> Step<Vec<Row
     let head = view.snapshot();
     let revision = postcard::to_allocvec(&head.revision()).map_err(invalid)?;
     let set_key = || Key::from(set_id.to_bytes().to_vec());
-    // Coordinators find the sets whose catching-up members or new copies they walk here.
-    let catch_up = head
-        .bootstrap_open()
-        .then(|| (CATCH_UP_KEYSPACE, set_key(), Value::from(Vec::new())));
-    // Nodes find the sets whose transfers, deletion or departures they act on through this row.
-    let lifecycle = head.lifecycle_open().then(|| {
-        (
-            DISTRIBUTION_LIFECYCLE_KEYSPACE,
-            set_key(),
-            Value::from(Vec::new()),
-        )
-    });
+    // Coordinators find the members they walk, and nodes their transfers, deletion or departures,
+    // through markers tagged with the revision as the publisher tags them.
+    let markers = (head.markers().into_iter())
+        .map(|(space, key, tag)| (space, Key::from(key), Value::from(tag)));
     // A member's replica share may shrink with the record: the gate stops deducting it now.
     let bucket = rows
         .read(S3_BUCKET_KEYSPACE, head.config.bucket.as_bytes().to_vec())?
@@ -465,8 +456,7 @@ fn set_writes(rows: &mut PlanRows, set_id: Ulid, fold: &SetFold) -> Step<Vec<Row
         (DISTRIBUTION_KEYSPACE, set_key(), bytes.into()),
     ]
     .into_iter()
-    .chain(catch_up)
-    .chain(lifecycle)
+    .chain(markers)
     .chain(share)
     .collect())
 }

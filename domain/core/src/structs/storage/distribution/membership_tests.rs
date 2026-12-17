@@ -220,3 +220,30 @@ fn epoch_covers_ranges() {
     head.config.ranges[0].epoch = 4;
     assert_eq!(head.max_epoch(), 4);
 }
+
+#[test]
+fn markers_carry_revision() {
+    // The catch-up and lifecycle markers hold the revision number, as the publisher writes them,
+    // so a newer revision's marker differs from the one a running pass read.
+    use crate::keyspaces::{CATCH_UP_KEYSPACE, DISTRIBUTION_LIFECYCLE_KEYSPACE};
+    let mut head = active();
+    assert!(head.markers().is_empty(), "a settled record needs no marker");
+    head.config.members[1].state = MemberState::Leaving;
+    head.lifecycle.fills.push(RangeFill {
+        fill_id: Ulid::from_bytes([40; 16]),
+        range_id: head.config.ranges[0].range_id,
+        member_id: member_id(2),
+        admitted: true,
+    });
+    let key = head.set_id().to_bytes().to_vec();
+    let tag = head.number.to_be_bytes().to_vec();
+    let expected = vec![
+        (CATCH_UP_KEYSPACE, key.clone(), tag.clone()),
+        (DISTRIBUTION_LIFECYCLE_KEYSPACE, key, tag),
+    ];
+    assert_eq!(head.markers(), expected);
+    let older = head.markers();
+    head.number += 1;
+    let newer = head.markers();
+    assert_ne!(newer, older, "the next revision tags its markers anew");
+}
