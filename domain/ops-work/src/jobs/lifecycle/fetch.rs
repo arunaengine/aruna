@@ -32,7 +32,7 @@ pub(crate) type FetchedFamily = (Option<NodeId>, Vec<JobRecordFrame>);
 
 /// Asks the holders in order for one page of a family, or of the submission without a digest.
 /// The first page ends it; a holder that refuses or fails is passed over until the deadline.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct FetchFamilyOperation {
     holders: Vec<NodeId>,
     frame: Option<Vec<u8>>,
@@ -153,7 +153,7 @@ impl Operation for FetchFamilyOperation {
 /// does not hold the family reads it locally. A failed fetch or append keeps what is here.
 #[derive(Debug, PartialEq)]
 pub(crate) struct PullFamilyOperation {
-    fetch: FetchFamilyOperation,
+    fetch: Option<FetchFamilyOperation>,
     realm_id: RealmId,
     local: NodeId,
     now_ms: u64,
@@ -172,7 +172,10 @@ impl Operation for PullFamilyOperation {
     }
 
     fn first(&mut self) -> PullNext {
-        Ok(Next::Call(IoCall::child(self.fetch.clone())))
+        Ok(match self.fetch.take() {
+            Some(fetch) => Next::Call(IoCall::child(fetch)),
+            None => Next::Done(()),
+        })
     }
 
     fn next(&mut self, result: IoResult) -> PullNext {
@@ -212,7 +215,7 @@ impl PullFamilyOperation {
         holders.rotate_left(turn.checked_rem(holders.len()).unwrap_or(0));
         holders.truncate(MAX_RECORD_HOLDERS);
         Some(Self {
-            fetch: FetchFamilyOperation::new(placement, holders, family, ASK_DEADLINE),
+            fetch: Some(FetchFamilyOperation::new(placement, holders, family, ASK_DEADLINE)),
             realm_id: config.realm_id,
             local,
             now_ms,
