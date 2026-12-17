@@ -469,7 +469,7 @@ mod mint {
 mod runs {
     use super::super::{BulkRunRequest, BulkRunResponse, run_bucket_placement};
     use crate::auth::{RealmAuth, ValidatedBearer};
-    use crate::error::ServerError;
+    use crate::error::{JsonBody, ServerError};
     use crate::tests::distributed::{
         BUCKET, CLOSED_API, Node, PEER, advertise, distribute, mock_peer, node_id, node_state,
         publish_api, replicate,
