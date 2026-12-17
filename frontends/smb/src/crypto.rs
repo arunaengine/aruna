@@ -280,7 +280,9 @@ pub fn unseal(cipher: Cipher, key: &[u8], packet: &[u8]) -> Result<Vec<u8>, Cryp
     if header.message_size as usize != payload.len() || payload.len() < HEADER_SIZE {
         return Err(CryptoError::Transform("original message size"));
     }
-    let associated = header.associated();
+    // The received bytes after the signature are authenticated, Reserved included, so a
+    // changed field that decoding skips is refused.
+    let associated = &packet[20..TRANSFORM_SIZE];
     let mut buffer = payload.to_vec();
     let mut short = [0u8; 12];
     short.copy_from_slice(&header.nonce[..12]);
@@ -288,7 +290,7 @@ pub fn unseal(cipher: Cipher, key: &[u8], packet: &[u8]) -> Result<Vec<u8>, Cryp
         cipher,
         key,
         short,
-        &associated,
+        associated,
         &mut buffer,
         header.signature,
     )?;

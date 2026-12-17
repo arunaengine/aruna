@@ -4,7 +4,10 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::testing::{AuthOptions, ntlm_authenticate, ntlm_negotiate};
+use crate::testing::{AuthOptions, mutation, ntlm_authenticate, ntlm_negotiate, seeded};
+use proptest::collection::vec;
+use proptest::prelude::*;
+use proptest::sample::Index;
 
 fn hex(text: &str) -> Vec<u8> {
     (0..text.len())
@@ -291,4 +294,65 @@ fn mechanism_mic_directions() {
         .client_mic(0, &list)
         .expect("mic");
     assert_ne!(other, from_client);
+}
+
+/// The Len, MaxLen and Offset fields of the six AUTHENTICATE payload descriptors.
+fn descriptors() -> Vec<(usize, usize)> {
+    [12, 20, 28, 36, 44, 52]
+        .into_iter()
+        .flat_map(|at| [(at, 2), (at + 2, 2), (at + 4, 4)])
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(seeded(256))]
+
+    // Arbitrary NEGOTIATE, AUTHENTICATE and AV pair bytes, behind a valid signature and type
+    // or not, decode to a value or an NtlmError.
+    #[test]
+    fn messages_never_panic(bytes in vec(any::<u8>(), 0..160), kind in 1u32..=3) {
+        let mut framed = SIGNATURE.to_vec();
+        framed.extend_from_slice(&kind.to_le_bytes());
+        framed.extend_from_slice(&bytes);
+        for input in [&bytes, &framed] {
+            let _ = parse_authenticate(input);
+            let _ = av_pairs(input);
+            let _ = Challenge::answer(input, [1; 8], 0, &names());
+        }
+    }
+
+    // One change to a valid AUTHENTICATE with a MIC fails to parse or to verify, as the MIC
+    // covers every byte, the length and offset fields included.
+    #[test]
+    fn tampered_authenticate_refused(change in mutation()) {
+        let challenge = answered();
+        let (bytes, _) = ntlm_authenticate(
+            &challenge.negotiate,
+            challenge.message(),
+            options("secret", true),
+        );
+        let changed = change.apply(&bytes, &descriptors());
+        if changed != bytes {
+            let verified = parse_authenticate(&changed)
+                .and_then(|auth| challenge.verify(&auth, "secret", MicPolicy::Require));
+            prop_assert!(verified.is_err(), "{:?} verified", change);
+        }
+    }
+
+    // Encoded AV pairs decode to the same list, and every truncated list is refused.
+    #[test]
+    fn pairs_round_trip(
+        pairs in vec((1..=u16::MAX, vec(any::<u8>(), 0..24)), 0..6),
+        cut in any::<Index>(),
+    ) {
+        let mut encoded = Vec::new();
+        for (id, value) in &pairs {
+            push_pair(&mut encoded, *id, value);
+        }
+        push_pair(&mut encoded, AV_END, &[]);
+        let expected: Vec<(u16, &[u8])> =
+            pairs.iter().map(|(id, value)| (*id, value.as_slice())).collect();
+        prop_assert_eq!(av_pairs(&encoded), Ok(expected));
+        prop_assert!(av_pairs(&encoded[..cut.index(encoded.len())]).is_err());
+    }
 }

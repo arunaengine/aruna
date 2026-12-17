@@ -12,13 +12,20 @@ use crate::access::{
 use crate::info::security as parts;
 use crate::info::volume;
 use crate::testing::{
-    Response, TestClient, directory_body, flush_body, logged_in, query_body, read_body,
-    rename_buffer, set_body, write_body,
+    Harness, Response, TestClient, close_body, create_body, directory_body, flush_body, ioctl_body,
+    lock_body, logged_in, query_body, read_body, rename_buffer, runtime, seeded, set_body,
+    write_body,
 };
-use crate::wire::utf16_bytes;
+use crate::wire::{join_compound, split_compound, utf16_bytes};
+use proptest::collection::vec;
+use proptest::prelude::*;
+use proptest::sample::Index;
+use proptest::test_runner::{TestCaseError, TestRunner};
+use std::cell::RefCell;
 
 const OPEN: u32 = 1;
 const CREATE: u32 = 2;
+const OVERWRITE: u32 = 4;
 const LIMIT: u32 = 65_536;
 const READER: Rights = Rights {
     read: true,
@@ -245,6 +252,31 @@ async fn write_charge_checked() {
         .await;
     assert_eq!(charged.status(), status::SUCCESS);
     assert_eq!(written(&charged), 70_000);
+}
+
+// The first login lifts the frame limit of the connection: a WRITE of the largest size the
+// server offers arrives in one frame and is written whole.
+#[tokio::test]
+async fn full_write_admitted() {
+    // A long interim delay keeps a slow machine from answering STATUS_PENDING first.
+    let config = crate::server::SmbConfig {
+        interim_delay: std::time::Duration::from_secs(600),
+        ..crate::server::SmbConfig::default()
+    };
+    let size = config.max_write;
+    let backend = crate::testing::MockBackend::new();
+    let (mut client, _harness) =
+        crate::testing::start(backend.clone(), config, crate::testing::test_limits());
+    client.login().await;
+    backend.put("big.bin", ObjectKind::File, b"");
+    let writer = open(&mut client, "big.bin", FILE_WRITE_DATA).await;
+    let charge = u16::try_from(size.div_ceil(LIMIT)).expect("a charge fits");
+    let payload = vec![7u8; size as usize];
+    let response = client
+        .call_charged(Command::Write, charge, &write_body(writer, 0, &payload))
+        .await;
+    assert_eq!(response.status(), status::SUCCESS);
+    assert_eq!(written(&response), size);
 }
 
 #[tokio::test]
@@ -749,4 +781,420 @@ async fn close_failure_retains() {
     assert_eq!(disc.status(), status::SUCCESS);
     assert_eq!(backend.state.lock().adopted.len(), 1);
     let _ = second;
+}
+
+/// Offsets and lengths around zero, i64::MAX and u64::MAX.
+fn edge_u64() -> impl Strategy<Value = u64> {
+    let signed = i64::MAX as u64;
+    prop_oneof![
+        0u64..64,
+        (signed - 64)..=(signed + 64),
+        (u64::MAX - 64)..=u64::MAX,
+        any::<u64>(),
+    ]
+}
+
+/// A logged-in client holding a ten-byte file opened with `desired`, for property runs.
+fn opened(
+    runtime: &tokio::runtime::Runtime,
+    desired: u32,
+) -> (RefCell<TestClient>, Harness, FileId) {
+    let (mut client, harness, backend) = runtime.block_on(logged_in());
+    backend.put("p.bin", ObjectKind::File, b"0123456789");
+    let file = runtime.block_on(open(&mut client, "p.bin", desired));
+    (RefCell::new(client), harness, file)
+}
+
+// READ, LOCK and WRITE ranges are refused exactly when they wrap or end past i64::MAX, for
+// any offset and length a peer sends.
+#[test]
+fn ranges_never_wrap() {
+    let runtime = runtime();
+    let (client, _harness, file) = opened(&runtime, FILE_READ_DATA | FILE_WRITE_DATA);
+    let read = (edge_u64(), 0u32..=LIMIT);
+    let lock = (edge_u64(), edge_u64());
+    let write_range = (0u8..4, 0u64..64, vec(any::<u8>(), 0..16));
+    let mut runner = TestRunner::new(seeded(64));
+    let outcome = runner.run(&(read, lock, write_range), |(read, lock, write_range)| {
+        let mut client = client.borrow_mut();
+        runtime.block_on(async {
+            let signed = i64::MAX as u64;
+            let (offset, length) = read;
+            let response = client
+                .call(Command::Read, &read_body(file, offset, length))
+                .await;
+            let fits = offset
+                .checked_add(u64::from(length))
+                .is_some_and(|end| end <= signed);
+            prop_assert_eq!(response.status() == status::INVALID_PARAMETER, !fits);
+            let (start, span) = lock;
+            let wraps = span > 0 && start.checked_add(span - 1).is_none();
+            let range = [(start, span, LOCK_EXCLUSIVE | LOCK_IMMEDIATE)];
+            let response = client.call(Command::Lock, &lock_body(file, &range)).await;
+            prop_assert_eq!(response.status() == status::INVALID_LOCK_RANGE, wraps);
+            if response.status() == status::SUCCESS {
+                let range = [(start, span, LOCK_UNLOCK)];
+                let response = client.call(Command::Lock, &lock_body(file, &range)).await;
+                prop_assert_eq!(response.status(), status::SUCCESS);
+            }
+            // The in-memory backend grows the file to the offset, so accepted writes stay small.
+            let (kind, small, data) = write_range;
+            let length = data.len() as u64;
+            let offset = match kind {
+                0 => small,
+                1 => (signed - length).saturating_add(small % 16 + 1),
+                2 => u64::MAX - small,
+                _ => signed + 1 + small,
+            };
+            let fits =
+                offset == END_OFFSET || offset.checked_add(length).is_some_and(|end| end <= signed);
+            let response = write(&mut client, file, offset, &data).await;
+            prop_assert_eq!(response.status() == status::INVALID_PARAMETER, !fits);
+            Ok::<(), TestCaseError>(())
+        })
+    });
+    if let Err(error) = outcome {
+        panic!("{error}");
+    }
+}
+
+// SET_INFO buffers of any length answer a status; one shorter than its class needs is
+// INFO_LENGTH_MISMATCH.
+#[test]
+fn set_buffers_bounded() {
+    let runtime = runtime();
+    let desired = FILE_READ_DATA | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | DELETE;
+    let (client, _harness, file) = opened(&runtime, desired);
+    let minimums = vec![
+        (class::BASIC, 36),
+        (class::END_OF_FILE, 8),
+        (class::ALLOCATION, 8),
+        (class::DISPOSITION, 1),
+        (class::DISPOSITION_EX, 4),
+    ];
+    let cases = (
+        prop::sample::select(minimums),
+        vec(any::<u8>(), 0..48),
+        any::<bool>(),
+    );
+    let mut runner = TestRunner::new(seeded(64));
+    let outcome = runner.run(&cases, |((file_class, minimum), mut buffer, small)| {
+        // The in-memory backend resizes the file to a new end, so only small or refused ends run.
+        if matches!(file_class, class::END_OF_FILE | class::ALLOCATION) && buffer.len() >= 8 {
+            let low = u64::from(buffer[0]);
+            let end = if small { low } else { u64::MAX - low };
+            buffer[..8].copy_from_slice(&end.to_le_bytes());
+        }
+        let mut client = client.borrow_mut();
+        runtime.block_on(async {
+            let response = set(&mut client, file_class, file, &buffer).await;
+            let short = buffer.len() < minimum;
+            prop_assert_eq!(response.status() == status::INFO_LENGTH_MISMATCH, short);
+            Ok::<(), TestCaseError>(())
+        })
+    });
+    if let Err(error) = outcome {
+        panic!("{error}");
+    }
+}
+
+// FSCTL_VALIDATE_NEGOTIATE_INFO echoes the negotiated values when the client's view of
+// NEGOTIATE matches, and closes the connection without an answer when it differs.
+#[tokio::test]
+async fn validate_negotiate_checked() {
+    let (mut client, harness, _backend) = logged_in().await;
+    let dialects = [0x0202u16, 0x0210, 0x0300, 0x0302, 0x0311];
+    let mut input = 0x7fu32.to_le_bytes().to_vec();
+    input.extend_from_slice(&[0x11; 16]);
+    input.extend_from_slice(&1u16.to_le_bytes());
+    input.extend_from_slice(&(dialects.len() as u16).to_le_bytes());
+    for dialect in dialects {
+        input.extend_from_slice(&dialect.to_le_bytes());
+    }
+    let body = ioctl_body(VALIDATE_NEGOTIATE, &input);
+    let response = client.call(Command::Ioctl, &body).await;
+    assert_eq!(response.status(), status::SUCCESS);
+    let output = &response.body()[48..72];
+    let capabilities = crate::handshake::SERVER_CAPABILITIES.to_le_bytes();
+    assert_eq!(&output[..4], &capabilities);
+    assert_eq!(
+        &output[20..22],
+        &crate::handshake::SECURITY_MODE.to_le_bytes()
+    );
+    assert_eq!(&output[22..], &crate::handshake::DIALECT.to_le_bytes());
+    input[0] ^= 0x01;
+    let header = client.header(Command::Ioctl, 1);
+    let mismatch = TestClient::message(&header, &ioctl_body(VALIDATE_NEGOTIATE, &input));
+    client.send_sealed(&mismatch).await;
+    let end = crate::wire::read_frame(&mut client.stream, crate::wire::TRANSPORT_LIMIT).await;
+    assert_eq!(
+        end,
+        Ok(None),
+        "a different view closes the connection cleanly"
+    );
+    harness
+        .task
+        .await
+        .expect("the connection task ends without a panic");
+}
+
+// A connection holds OPEN_LIMIT opens: one more is refused before the backend looks it up, and
+// a close makes room again.
+#[tokio::test]
+async fn opens_capped() {
+    let (mut client, _harness, backend) = logged_in().await;
+    backend.put("file", ObjectKind::File, b"data");
+    let mut last = None;
+    for _ in 0..crate::session::OPEN_LIMIT {
+        last = Some(open(&mut client, "file", FILE_READ_DATA).await);
+    }
+    let calls = backend.state.lock().calls.len();
+    // The parent is missing, so a backend lookup would answer PATH_NOT_FOUND.
+    let over = client
+        .create("missing\\file", FILE_READ_DATA, OPEN, 0)
+        .await;
+    assert_eq!(over.status(), status::TOO_MANY_FILES);
+    assert_eq!(backend.state.lock().calls.len(), calls, "no backend call");
+    let closed = client.close(last.expect("an open")).await;
+    assert_eq!(closed.status(), status::SUCCESS);
+    open(&mut client, "file", FILE_READ_DATA).await;
+}
+
+/// The status of every element of a compound response.
+fn compound_statuses(response: &Response) -> Vec<u32> {
+    split_compound(&response.raw)
+        .expect("compound splits")
+        .iter()
+        .map(|part| Header::decode(part).expect("header").status)
+        .collect()
+}
+
+// A CREATE takes its place under OPEN_LIMIT before any backend call: while one waits in the
+// backend for the last place, another is refused and leaves its file as it was.
+#[tokio::test]
+async fn create_reserves_place() {
+    let (mut client, _harness, backend) = logged_in().await;
+    backend.put("file", ObjectKind::File, b"data");
+    backend.put("slow", ObjectKind::File, b"slow");
+    backend.put("kept", ObjectKind::File, b"kept");
+    for _ in 1..crate::session::OPEN_LIMIT {
+        open(&mut client, "file", FILE_READ_DATA).await;
+    }
+    backend.state.lock().gated = Some("slow".to_owned());
+    let header = client.header(Command::Create, 1);
+    let body = create_body("slow", FILE_WRITE_DATA, OVERWRITE, 0);
+    let create = TestClient::message(&header, &body);
+    let mut header = client.header(Command::Lock, 1);
+    header.flags |= crate::wire::FLAG_RELATED;
+    let range = [(0, 1, LOCK_EXCLUSIVE | LOCK_IMMEDIATE)];
+    let lock = TestClient::message(&header, &lock_body(RELATED_FILE, &range));
+    // A LOCK in the compound makes the server run it on its own task.
+    let compound = join_compound(vec![create, lock]);
+    client.send_sealed(&compound).await;
+    backend.reached.notified().await;
+    let calls = backend.state.lock().calls.len();
+    let over = client.create("kept", FILE_WRITE_DATA, OVERWRITE, 0).await;
+    assert_eq!(over.status(), status::TOO_MANY_FILES);
+    assert_eq!(backend.state.lock().calls.len(), calls, "no backend call");
+    assert_eq!(
+        backend.data("kept"),
+        Some(b"kept".to_vec()),
+        "a refused CREATE truncates nothing"
+    );
+    backend.state.lock().gated = None;
+    backend.gate.notify_one();
+    let response = client.receive().await.expect("compound response");
+    assert_eq!(
+        compound_statuses(&response),
+        vec![status::SUCCESS, status::SUCCESS]
+    );
+    assert_eq!(backend.data("slow"), Some(Vec::new()));
+}
+
+// A CLOSE keeps its place until the backend answers, and a failed close whose handle the backend
+// still holds keeps it for good; only a completed close frees it.
+#[tokio::test]
+async fn close_keeps_place() {
+    let (mut client, _harness, backend) = logged_in().await;
+    backend.put("file", ObjectKind::File, b"data");
+    backend.put("slow", ObjectKind::File, b"slow");
+    backend.put("kept", ObjectKind::File, b"kept");
+    let file = open(&mut client, "file", FILE_READ_DATA).await;
+    for _ in 2..crate::session::OPEN_LIMIT {
+        open(&mut client, "file", FILE_READ_DATA).await;
+    }
+    let slow = open(&mut client, "slow", FILE_READ_DATA).await;
+    {
+        let mut state = backend.state.lock();
+        state.fail_close = true;
+        state.gated = Some("slow".to_owned());
+    }
+    let header = client.header(Command::Lock, 1);
+    let range = [(0, 1, LOCK_EXCLUSIVE | LOCK_IMMEDIATE)];
+    let lock = TestClient::message(&header, &lock_body(file, &range));
+    let header = client.header(Command::Close, 1);
+    let close = TestClient::message(&header, &close_body(slow, 0));
+    // A LOCK in the compound makes the server run it on its own task.
+    let compound = join_compound(vec![lock, close]);
+    client.send_sealed(&compound).await;
+    backend.reached.notified().await;
+    let over = client.create("kept", FILE_WRITE_DATA, OVERWRITE, 0).await;
+    assert_eq!(
+        over.status(),
+        status::TOO_MANY_FILES,
+        "a closing open holds its place"
+    );
+    assert_eq!(backend.data("kept"), Some(b"kept".to_vec()));
+    backend.state.lock().gated = None;
+    backend.gate.notify_one();
+    let response = client.receive().await.expect("compound response");
+    assert_eq!(
+        compound_statuses(&response),
+        vec![status::SUCCESS, status::INTERNAL_ERROR]
+    );
+    let still = client.create("kept", FILE_WRITE_DATA, OVERWRITE, 0).await;
+    assert_eq!(
+        still.status(),
+        status::TOO_MANY_FILES,
+        "a retained open keeps its place"
+    );
+    backend.state.lock().fail_close = false;
+    assert_eq!(client.close(slow).await.status(), status::SUCCESS);
+    open(&mut client, "kept", FILE_WRITE_DATA).await;
+}
+
+// A TREE_DISCONNECT keeps the place of each open it closes until the backend has closed it, so a
+// CREATE on another tree meanwhile is refused before the backend sees it.
+#[tokio::test]
+async fn disconnect_keeps_places() {
+    let (mut client, _harness, backend) = logged_in().await;
+    backend.put("file", ObjectKind::File, b"data");
+    backend.put("slow", ObjectKind::File, b"slow");
+    backend.put("kept", ObjectKind::File, b"kept");
+    let home = client.tree_id;
+    open(&mut client, "slow", FILE_READ_DATA).await;
+    let other = client.connect(crate::testing::BUCKET).await;
+    assert_eq!(other.status(), status::SUCCESS);
+    client.tree_id = other.header.tree_id;
+    let file = open(&mut client, "file", FILE_READ_DATA).await;
+    for _ in 2..crate::session::OPEN_LIMIT {
+        open(&mut client, "file", FILE_READ_DATA).await;
+    }
+    backend.state.lock().gated = Some("slow".to_owned());
+    let header = client.header(Command::Lock, 1);
+    let range = [(0, 1, LOCK_EXCLUSIVE | LOCK_IMMEDIATE)];
+    let lock = TestClient::message(&header, &lock_body(file, &range));
+    let mut header = client.header(Command::TreeDisconnect, 1);
+    header.tree_id = home;
+    let disconnect = TestClient::message(&header, &messages::empty_body());
+    // A LOCK in the compound makes the server run it on its own task.
+    let compound = join_compound(vec![lock, disconnect]);
+    client.send_sealed(&compound).await;
+    backend.reached.notified().await;
+    let calls = backend.state.lock().calls.len();
+    let over = client.create("kept", FILE_WRITE_DATA, OVERWRITE, 0).await;
+    assert_eq!(
+        over.status(),
+        status::TOO_MANY_FILES,
+        "a closing open holds its place"
+    );
+    assert_eq!(backend.state.lock().calls.len(), calls, "no backend call");
+    backend.state.lock().gated = None;
+    backend.gate.notify_one();
+    let response = client.receive().await.expect("compound response");
+    assert_eq!(
+        compound_statuses(&response),
+        vec![status::SUCCESS, status::SUCCESS]
+    );
+    open(&mut client, "kept", FILE_WRITE_DATA).await;
+}
+
+// A session holds TREE_LIMIT trees: one more is refused before the backend sees the share, and
+// a disconnect makes room again.
+#[tokio::test]
+async fn trees_capped() {
+    let (mut client, _harness, _backend) = logged_in().await;
+    let home = client.tree_id;
+    let mut trees = Vec::new();
+    for _ in 1..crate::session::TREE_LIMIT {
+        let tree = client.connect(crate::testing::BUCKET).await;
+        assert_eq!(tree.status(), status::SUCCESS);
+        trees.push(tree.header.tree_id);
+    }
+    // The backend would answer BAD_NETWORK_NAME for a bucket that does not exist.
+    let over = client.connect("missing").await;
+    assert_eq!(over.status(), status::REQUEST_NOT_ACCEPTED);
+    client.tree_id = trees[0];
+    let gone = client
+        .call(Command::TreeDisconnect, &messages::empty_body())
+        .await;
+    assert_eq!(gone.status(), status::SUCCESS);
+    client.tree_id = home;
+    let again = client.connect(crate::testing::BUCKET).await;
+    assert_eq!(
+        again.status(),
+        status::SUCCESS,
+        "a disconnect frees its place"
+    );
+}
+
+/// One step of a client that keeps files and trees open the way clients do.
+#[derive(Clone, Debug)]
+enum Usage {
+    Open,
+    Close(Index),
+    Connect,
+    Disconnect(Index),
+}
+
+// A client that opens, closes, connects and disconnects in any order is served on every step
+// while it holds fewer opens and trees than the limits.
+#[test]
+fn opens_trees_served() {
+    let runtime = runtime();
+    let usage = prop_oneof![
+        Just(Usage::Open),
+        any::<Index>().prop_map(Usage::Close),
+        Just(Usage::Connect),
+        any::<Index>().prop_map(Usage::Disconnect),
+    ];
+    let mut runner = TestRunner::new(seeded(16));
+    let outcome = runner.run(&vec(usage, 1..48), |steps| {
+        runtime.block_on(async {
+            let (mut client, _harness, backend) = logged_in().await;
+            backend.put("file", ObjectKind::File, b"data");
+            let home = client.tree_id;
+            let (mut files, mut trees) = (Vec::new(), Vec::new());
+            for step in steps {
+                match step {
+                    Usage::Open => {
+                        let answer = client.create("file", FILE_READ_DATA, OPEN, 0).await;
+                        prop_assert_eq!(answer.status(), status::SUCCESS);
+                        files.push(answer.file_id());
+                    }
+                    Usage::Close(pick) if !files.is_empty() => {
+                        let file = files.swap_remove(pick.index(files.len()));
+                        prop_assert_eq!(client.close(file).await.status(), status::SUCCESS);
+                    }
+                    Usage::Connect => {
+                        let answer = client.connect(crate::testing::BUCKET).await;
+                        prop_assert_eq!(answer.status(), status::SUCCESS);
+                        trees.push(answer.header.tree_id);
+                    }
+                    Usage::Disconnect(pick) if !trees.is_empty() => {
+                        client.tree_id = trees.swap_remove(pick.index(trees.len()));
+                        let empty = messages::empty_body();
+                        let answer = client.call(Command::TreeDisconnect, &empty).await;
+                        client.tree_id = home;
+                        prop_assert_eq!(answer.status(), status::SUCCESS);
+                    }
+                    Usage::Close(_) | Usage::Disconnect(_) => {}
+                }
+            }
+            Ok::<(), TestCaseError>(())
+        })
+    });
+    if let Err(error) = outcome {
+        panic!("{error}");
+    }
 }

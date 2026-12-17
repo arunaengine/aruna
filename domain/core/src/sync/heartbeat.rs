@@ -376,6 +376,41 @@ mod tests {
         assert!(heartbeat(4).order() > heartbeat(3).order());
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 256,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(0x4ea7_2026),
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        #[test]
+        fn edited_heartbeat_checked(
+            sequence in proptest::prelude::any::<u64>(),
+            edit in proptest::prelude::any::<(u8, usize, u8)>(),
+        ) {
+            let beat = heartbeat(sequence);
+            let bytes = beat.to_bytes().unwrap();
+            let edited = crate::testing::mutated(&bytes, edit.0, edit.1, edit.2);
+            match NodeHeartbeat::from_bytes(&edited) {
+                // Only a cut right before `jobs` reads as a sender that predates it.
+                Ok(decoded) if edited.len() < bytes.len() => {
+                    proptest::prop_assert_eq!(decoded, NodeHeartbeat { jobs: None, ..beat });
+                }
+                Ok(decoded) if edited.len() > bytes.len() => {
+                    proptest::prop_assert_eq!(decoded, beat);
+                }
+                Ok(decoded) => {
+                    let encoded = decoded.to_bytes().unwrap();
+                    // Padding a cut `jobs` adds one byte; padded varints only shrink.
+                    proptest::prop_assert!(encoded.len() <= edited.len() + 1);
+                    proptest::prop_assert_eq!(NodeHeartbeat::from_bytes(&encoded), Ok(decoded));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
     #[test]
     fn rejects_unordered_names() {
         let mut beat = heartbeat(1);

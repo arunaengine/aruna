@@ -491,3 +491,209 @@ async fn wrong_node_rejects() {
     };
     assert_eq!(error.code(), &s3s::S3ErrorCode::InvalidAccessKeyId);
 }
+
+/// One credential part a request may carry, so properties can mix credential forms freely.
+#[derive(Clone, Debug)]
+enum Part {
+    QueryToken(String),
+    HeaderToken(String),
+    /// Presigned SigV4 query parameters for the access key.
+    Presigned(String),
+    /// SigV2 query parameters for the access key.
+    Legacy(String),
+    /// A SigV4 Authorization header for the access key, signing the token header or not.
+    Signed(String, bool),
+    /// A SigV2 Authorization header for the access key.
+    Version2(String),
+}
+
+fn access_key() -> impl proptest::strategy::Strategy<Value = String> {
+    use proptest::prelude::*;
+    prop_oneof![
+        Just("ASIA01JD8Z5Q4N0000000000000000".to_string()),
+        Just("AKIALONGLIVEDKEY0001".to_string()),
+        "[A-Z0-9]{4,24}",
+    ]
+}
+
+fn credential_part() -> impl proptest::strategy::Strategy<Value = Part> {
+    use proptest::prelude::*;
+    let token = "[0-9a-f]{8,64}";
+    prop_oneof![
+        token.prop_map(Part::QueryToken),
+        token.prop_map(Part::HeaderToken),
+        access_key().prop_map(Part::Presigned),
+        access_key().prop_map(Part::Legacy),
+        (access_key(), any::<bool>()).prop_map(|(key, signs)| Part::Signed(key, signs)),
+        access_key().prop_map(Part::Version2),
+    ]
+}
+
+/// The headers and URI of a request carrying `parts` in order.
+fn credential_request(parts: &[Part]) -> (HeaderMap, Uri) {
+    let mut headers = HeaderMap::new();
+    let mut query = Vec::new();
+    let signature = "0".repeat(64);
+    for part in parts {
+        match part {
+            Part::QueryToken(token) => query.push(format!("X-Amz-Security-Token={token}")),
+            Part::HeaderToken(token) => {
+                headers.append(TOKEN_HEADER, http::HeaderValue::from_str(token).unwrap());
+            }
+            Part::Presigned(key) => {
+                query.push("X-Amz-Algorithm=AWS4-HMAC-SHA256".to_string());
+                query.push(format!(
+                    "X-Amz-Credential={key}%2F20261005%2Fus-east-1%2Fs3%2Faws4_request"
+                ));
+                query.push(format!("X-Amz-Signature={signature}"));
+            }
+            Part::Legacy(key) => {
+                query.push(format!("AWSAccessKeyId={key}"));
+                query.push("Signature=c2lnbmF0dXJl".to_string());
+            }
+            Part::Signed(key, signs) => {
+                let names = if *signs {
+                    "host;x-amz-date;x-amz-security-token"
+                } else {
+                    "host;x-amz-date"
+                };
+                let value = format!(
+                    "AWS4-HMAC-SHA256 Credential={key}/20261005/us-east-1/s3/aws4_request, \
+                     SignedHeaders={names}, Signature={signature}"
+                );
+                let value = http::HeaderValue::from_str(&value).unwrap();
+                headers.append(http::header::AUTHORIZATION, value);
+            }
+            Part::Version2(key) => {
+                let value =
+                    http::HeaderValue::from_str(&format!("AWS {key}:c2lnbmF0dXJl")).unwrap();
+                headers.append(http::header::AUTHORIZATION, value);
+            }
+        }
+    }
+    let uri = if query.is_empty() {
+        "/bucket/key".to_string()
+    } else {
+        format!("/bucket/key?{}", query.join("&"))
+    };
+    (headers, uri.parse().unwrap())
+}
+
+proptest::proptest! {
+    #![proptest_config(crate::tests::seeded(512))]
+
+    // Credential forms never mix: a query token beside a header token or SigV2 parameters is
+    // refused, and a request both guards admit is served by exactly the one token it carries.
+    #[test]
+    fn credential_forms_exclusive(
+        parts in proptest::collection::vec(credential_part(), 0..5),
+    ) {
+        let (headers, uri) = credential_request(&parts);
+        let refused = query_token_refused(&headers, &uri) || header_token_refused(&headers, &uri);
+        let query_tokens: Vec<&String> = parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::QueryToken(token) => Some(token),
+                _ => None,
+            })
+            .collect();
+        let header_tokens: Vec<&String> = parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::HeaderToken(token) => Some(token),
+                _ => None,
+            })
+            .collect();
+        let legacy = parts.iter().any(|part| matches!(part, Part::Legacy(_)));
+        if !query_tokens.is_empty() && (!header_tokens.is_empty() || legacy) {
+            proptest::prop_assert!(refused, "mixed credential forms admitted");
+        }
+        let tokens: Vec<&String> = query_tokens.iter().chain(&header_tokens).copied().collect();
+        if !refused && !tokens.is_empty() {
+            proptest::prop_assert_eq!(tokens.len(), 1);
+            let expected = S3Session::hash_token(tokens[0]);
+            proptest::prop_assert_eq!(request_token(&headers, &uri), Some(expected));
+        }
+        if !refused && !query_tokens.is_empty() {
+            let session = parts.iter().any(|part| {
+                matches!(part, Part::Presigned(key) | Part::Signed(key, _)
+                    if S3Session::is_session_key(key))
+            });
+            proptest::prop_assert!(session, "a query token admitted without a session key");
+        }
+    }
+
+    // No token or object key text appears in an error built while checking it, up to the
+    // token and key decoders, nor in the formatted headers once they are hidden for logging.
+    #[test]
+    fn credentials_never_shown(token in "[0-9a-f]{63}[g-z]", key in "[A-Za-z0-9+/]{43}") {
+        let mut headers = HeaderMap::new();
+        for _ in 0..2 {
+            headers.append(TOKEN_HEADER, http::HeaderValue::from_str(&token).unwrap());
+        }
+        headers.append(OBJECT_KEY_HEADER, http::HeaderValue::from_str(&key).unwrap());
+        let uri: Uri = format!("/bucket/key?X-Amz-Security-Token={token}").parse().unwrap();
+        let mut signed = HeaderMap::new();
+        signed.insert(TOKEN_HEADER, http::HeaderValue::from_str(&token).unwrap());
+        signed.insert(OBJECT_KEY_HEADER, http::HeaderValue::from_str(&key).unwrap());
+        let authorization = format!(
+            "AWS4-HMAC-SHA256 Credential=AKIALONGLIVEDKEY0001/20261005/us-east-1/s3/aws4_request, \
+             SignedHeaders=host;x-amz-date;{TOKEN_HEADER};{OBJECT_KEY_HEADER}, Signature={}",
+            "0a".repeat(32)
+        );
+        signed.insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_str(&authorization).unwrap(),
+        );
+        let plain: Uri = "/bucket/key".parse().unwrap();
+        let errors = [
+            request_token_hash(&headers, &uri).err(),
+            credential_token(&headers, &uri, "TOKENKEY").err(),
+            request_object_key(&headers, &uri, "PutObject").err(),
+            credential_token(&signed, &plain, "TOKENKEY").err(),
+            request_object_key(&signed, &plain, "GetObject").err(),
+        ];
+        for error in errors {
+            let text = format!("{:?}", error.expect("each check refuses this request"));
+            proptest::prop_assert!(!text.contains(&token) && !text.contains(&key), "{}", text);
+        }
+        hide_tokens(&mut headers);
+        let shown = format!("{headers:?}");
+        proptest::prop_assert!(!shown.contains(&token) && !shown.contains(&key), "{}", shown);
+    }
+
+    // A strict SigV4 Authorization value yields exactly its SignedHeaders list; any changed
+    // or cut value yields nothing or a list of header names only.
+    #[test]
+    fn signed_names_strict(
+        names in "[a-z0-9-]{1,12}(;[a-z0-9-]{1,12}){0,4}",
+        key in "[A-Z0-9]{4,20}",
+        at in proptest::prelude::any::<proptest::sample::Index>(),
+        byte in proptest::prelude::any::<u8>(),
+        cut in proptest::prelude::any::<proptest::sample::Index>(),
+    ) {
+        let value = format!(
+            "AWS4-HMAC-SHA256 Credential={key}/20261005/us-east-1/s3/aws4_request, \
+             SignedHeaders={names}, Signature={}",
+            "0a".repeat(32)
+        );
+        proptest::prop_assert_eq!(signed_names(&value), Some(names.as_str()));
+        let mut chars: Vec<char> = value.chars().collect();
+        let index = at.index(chars.len());
+        chars[index] = char::from(byte);
+        let changed: String = chars.into_iter().collect();
+        for candidate in [changed.as_str(), &value[..cut.index(value.len())]] {
+            if let Some(list) = signed_names(candidate) {
+                let header_name = |name: &str| {
+                    !name.is_empty()
+                        && name.bytes().all(|b| {
+                            b.is_ascii_lowercase()
+                                || b.is_ascii_digit()
+                                || b"!#$%&'*+-.^_`|~".contains(&b)
+                        })
+                };
+                proptest::prop_assert!(list.split(';').all(header_name), "{}", candidate);
+            }
+        }
+    }
+}

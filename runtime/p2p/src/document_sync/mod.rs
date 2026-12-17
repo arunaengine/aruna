@@ -387,6 +387,10 @@ impl InboundSyncBudget {
     // Reserves declared frame bytes against the per-peer and global ceilings
     // before the payload is allocated; false leaves both counters untouched.
     fn reserve_bytes(&self, peer: PeerId, bytes: usize) -> bool {
+        // An empty frame reserves nothing, so it must not leave a per-peer entry behind.
+        if bytes == 0 {
+            return true;
+        }
         let mut state = self.state.lock();
         let held = state.per_peer_bytes.get(&peer).copied().unwrap_or(0);
         if state.global_bytes.saturating_add(bytes) > INBOUND_GLOBAL_BYTES

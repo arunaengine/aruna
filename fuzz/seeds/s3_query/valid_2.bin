@@ -1,0 +1,3 @@
+/bucket/key?AWSAccessKeyId=ASIAFUZZ&Signature=abc
+x-amz-security-token: token
+

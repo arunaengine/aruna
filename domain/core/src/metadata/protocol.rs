@@ -1043,9 +1043,12 @@ pub fn metadata_request(peer: NodeId, frame: Vec<u8>, timeout: Duration) -> Meta
 }
 
 /// Decodes the answer a peer request read. An export header is followed by its body, which is
-/// read back into one export answer.
+/// read back into one export answer; an export answer the peer sent itself is refused.
 pub fn decode_answer(bytes: &[u8]) -> Result<MetadataTransportMessage, String> {
     let answer = decode_message(bytes).map_err(|error| error.to_string())?;
+    if matches!(answer, MetadataTransportMessage::ExportAnswer { .. }) {
+        return Err("metadata export answer is not a wire message".to_string());
+    }
     let MetadataTransportMessage::ForwardedExport { result } = answer else {
         return Ok(answer);
     };

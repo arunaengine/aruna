@@ -1,0 +1,87 @@
+# Fuzz workflow: builds every cargo fuzz target and runs each for five minutes, weekly.
+# Copyright (c) 2026 The Aruna Contributors
+# SPDX-License-Identifier: MIT or Apache-2.0
+
+name: Fuzz
+
+on:
+  schedule:
+    # Mondays at 03:17 UTC.
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  fuzz:
+    name: Fuzz targets
+    runs-on: ubuntu-24.04
+    # Hang cap for the fuzz build of every area and one five-minute run per target, 21 targets;
+    # not a performance budget.
+    timeout-minutes: 180
+    env:
+      # The cache keys and cleans by the active compiler, which must be the nightly cargo fuzz uses.
+      RUSTUP_TOOLCHAIN: nightly-2026-12-14
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install nightly Rust
+        uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master
+        with:
+          toolchain: nightly-2026-12-14
+
+      # The fuzz crate is a workspace of its own, so the cache needs its target directory.
+      - name: Set up Rust
+        uses: ./.github/actions/rust-setup
+        with:
+          shared-key: fuzz
+          workspaces: fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+
+      # cargo fuzz turns on overflow checks unless -O is given; the flag keeps them if that changes.
+      # Run takes the same flag, so it reuses this build.
+      - name: Build the fuzz targets
+        run: cargo +nightly-2026-12-14 fuzz build --debug-assertions
+
+      # Every target runs even after another one fails; the step then fails at the end.
+      # A failing or empty target list fails the step instead of running nothing.
+      - name: Run the fuzz targets
+        run: |
+          targets=$(cargo +nightly-2026-12-14 fuzz list)
+          if [ -z "$targets" ]; then
+            echo "::error::cargo fuzz list found no targets"
+            exit 1
+          fi
+          failed=0
+          for target in $targets; do
+            mkdir -p "fuzz/corpus/$target"
+            seeds=()
+            if [ -d "fuzz/seeds/$target" ]; then
+              seeds=("fuzz/seeds/$target")
+            fi
+            cargo +nightly-2026-12-14 fuzz run --debug-assertions "$target" \
+              "fuzz/corpus/$target" "${seeds[@]}" -- -max_total_time=300 || failed=1
+          done
+          exit "$failed"
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 30
