@@ -298,6 +298,7 @@ async fn split_parent_waits() {
     child.lineage = Some(parent);
     let mut config = config();
     (config.ranges, config.sizes) = (vec![child.clone()], vec![empty(child.range_id)]);
+    config.ancestors = vec![(child.range_id, vec![parent])];
     let account = |charge| {
         let (lower, upper, rebuild) = (String::new(), None, None);
         let account = RangeAccount {

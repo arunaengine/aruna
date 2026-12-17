@@ -23,9 +23,7 @@ use aruna_core::structs::storage::distribution::capacity::{
     MemberNeed, MemberReservation, RangeSize, member_need,
 };
 use aruna_core::structs::storage::distribution::fence::LocalFence;
-use aruna_core::structs::storage::distribution::snapshot::{
-    DistributionSnapshot, DistributionView, RangeFill,
-};
+use aruna_core::structs::storage::distribution::snapshot::{DistributionView, RangeFill};
 use aruna_core::structs::storage::distribution::statement::{
     SignedStatement, Statement, StatementClaim,
 };
@@ -38,7 +36,7 @@ use thiserror::Error;
 use ulid::Ulid;
 
 use super::inventory::open_ranges;
-use super::split::{accounting_settled, lineage};
+use super::split::accounting_settled;
 
 /// Reservation rows read per page; a node holds one per member and one per held range.
 const RESERVATION_PAGE: usize = 256;
@@ -63,8 +61,7 @@ pub struct AdmitConfig {
     pub capacity: Option<u64>,
     /// The member's new copies not admitted yet; the admission then states them instead.
     pub fills: Vec<RangeFill>,
-    /// Each range's ancestors as the verified admission snapshot names them, nearest first;
-    /// they add to those this node's own record names.
+    /// Each range's ancestors as the verified admission snapshot names them, nearest first.
     pub ancestors: Vec<(Ulid, Vec<Ulid>)>,
 }
 
@@ -305,9 +302,10 @@ impl AdmitOperation {
         self.grown = grown.iter().map(|range| range.range_id).collect();
         self.pending = Some(claim);
         // A missing range opens only once no range it was split from waits for its split here.
-        self.lineages = (missing.iter())
-            .map(|range| (range.range_id, self.ancestors(snapshot, range)))
-            .filter(|(_, ancestors)| !ancestors.is_empty())
+        let opens = |id: &Ulid| missing.iter().any(|range| range.range_id == *id);
+        self.lineages = (self.config.ancestors.iter())
+            .filter(|(id, ancestors)| opens(id) && !ancestors.is_empty())
+            .cloned()
             .collect();
         self.missing = missing;
         if self.lineages.is_empty() {
@@ -319,19 +317,6 @@ impl AdmitOperation {
             .map(|id| (RANGE_ACCOUNT_KEYSPACE, Key::from(account_key(set_id, *id))))
             .collect();
         self.call(AdmitState::Lineage, IoCall::Read(reads))
-    }
-
-    /// The ranges `range` was split from, from this node's record and the admission snapshot, so
-    /// a record that lags the admission still finds every ancestor account to check.
-    fn ancestors(&self, snapshot: Option<&DistributionSnapshot>, range: &KeyRange) -> Vec<Ulid> {
-        let mut ids = lineage(snapshot, range).split_off(1);
-        let named = (self.config.ancestors.iter()).find(|(id, _)| *id == range.range_id);
-        for id in named.into_iter().flat_map(|(_, ancestors)| ancestors) {
-            if !ids.contains(id) {
-                ids.push(*id);
-            }
-        }
-        ids
     }
 
     /// Refuses a missing range while an ancestor account here is not split yet: the later local
