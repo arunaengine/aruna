@@ -5,7 +5,7 @@
 use super::{GetUserResponse, PatchUserRequest};
 use crate::auth::TokenAuth;
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Role, SessionKind};
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
@@ -252,7 +252,7 @@ user document and takes no user id.
                 }
             })
         ),
-        (status = 400, description = "The name is out of range, an attribute key or value is rejected, or the user would hold more than 128 attributes", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the name is out of range, an attribute key or value is rejected, or the user would hold more than 128 attributes", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or is path-restricted", body = ErrorResponse),
         (status = 404, description = "This node holds no user document for the caller", body = ErrorResponse)
     ),
@@ -261,7 +261,7 @@ user document and takes no user id.
 pub(super) async fn patch_user_info(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(request): Json<PatchUserRequest>,
+    JsonBody(request): JsonBody<PatchUserRequest>,
 ) -> ServerResult<(StatusCode, Json<UserInfoResponse>)> {
     let realm_id = state.get_realm_id();
 

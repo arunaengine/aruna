@@ -11,7 +11,7 @@ use super::{
 use crate::auth::UnrestrictedAuth;
 use crate::auth::ValidatedBearer;
 use crate::auth::extract;
-use crate::error::{ServerError, ServerResult};
+use crate::error::{JsonBody, ServerError, ServerResult};
 use crate::routes::inventory::InventoryQuery;
 use crate::server::state::ServerState;
 use crate::tests::routes::{seed_realm_auth, test_state, test_storage};
@@ -265,7 +265,7 @@ async fn new_group(state: &Arc<ServerState>, user_id: UserId, name: &str) -> Ser
         State(state.clone()),
         UnrestrictedAuth(member_auth(user_id)),
         Extension(Some(ValidatedBearer::new_for_test("token"))),
-        Json(CreateGroupRequest {
+        JsonBody(CreateGroupRequest {
             name: name.to_string(),
         }),
     )
@@ -292,7 +292,7 @@ async fn device_refuses_add() {
         State(state.clone()),
         UnrestrictedAuth(member_auth(admin)),
         Path(Ulid::generate().to_string()),
-        Json(AddMemberRequest {
+        JsonBody(AddMemberRequest {
             user_id: admin.to_string(),
             role_ids: None,
         }),
@@ -313,7 +313,7 @@ async fn rename(
         State(state.clone()),
         UnrestrictedAuth(auth),
         Path(group_id.to_string()),
-        Json(UpdateGroupRequest {
+        JsonBody(UpdateGroupRequest {
             display_name: name.to_string(),
         }),
     )
@@ -484,7 +484,7 @@ async fn create_needs_token() {
         State(state.clone()),
         UnrestrictedAuth(member_auth(admin)),
         Extension(None),
-        Json(CreateGroupRequest {
+        JsonBody(CreateGroupRequest {
             name: "device".to_string(),
         }),
     )
@@ -1459,7 +1459,7 @@ async fn policy_denies_role() {
         State(state.clone()),
         UnrestrictedAuth(member_auth(owner)),
         Path(group_id.to_string()),
-        Json(super::CreateRoleRequest {
+        JsonBody(super::CreateRoleRequest {
             name: "readers".to_string(),
             permissions: HashMap::from([(
                 format!("/{realm_id}/g/{group_id}/data/**"),

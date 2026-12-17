@@ -5,7 +5,7 @@
 use super::{UserDeviceResponse, evict_device, list_user_devices, revoke_user_device};
 use crate::auth::UnrestrictedAuth;
 use crate::auth::extract;
-use crate::error::ServerError;
+use crate::error::{JsonBody, ServerError};
 use crate::routes::access::admin_tokens::revoke_user_tokens;
 use crate::routes::access::users::status::{AccountStatusRequest, put_status};
 use crate::routes::onboarding::enrollment_status;
@@ -586,7 +586,7 @@ async fn deactivation_removes_devices() {
             State(fixture.state.clone()),
             UnrestrictedAuth(auth(fixture.admin)),
             Path(fixture.owner.to_string()),
-            Json(AccountStatusRequest { active }),
+            JsonBody(AccountStatusRequest { active }),
         )
     };
     store_fence(&fixture, true).await;
@@ -662,7 +662,7 @@ async fn deviceless_secret_retired() {
         State(fixture.state.clone()),
         UnrestrictedAuth(auth(fixture.admin)),
         Path(deactivated.to_string()),
-        Json(AccountStatusRequest { active: false }),
+        JsonBody(AccountStatusRequest { active: false }),
     );
     assert_eq!(status.await.unwrap(), StatusCode::NO_CONTENT);
     assert!(!pending(&fixture.state, deactivated).await);
@@ -704,7 +704,7 @@ async fn server_node_relays() {
         State(state.clone()),
         UnrestrictedAuth(auth(fixture.admin)),
         Path(fixture.owner.to_string()),
-        Json(AccountStatusRequest { active: false }),
+        JsonBody(AccountStatusRequest { active: false }),
     );
     assert!(matches!(status.await, Err(ServerError::NoManagementNode)));
 }

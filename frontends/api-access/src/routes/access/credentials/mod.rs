@@ -5,7 +5,7 @@
 use crate::auth::TokenAuth;
 use crate::auth::UnrestrictedAuth;
 use crate::auth::ValidatedBearer;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::inventory::InventoryQuery;
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
@@ -409,7 +409,7 @@ to the group data root and can never widen them.
         ),
         (
             status = 400,
-            description = "The group id is not a ULID, the lifetime is below 60 seconds or a path-restricted bearer token ends within 60 seconds, a restriction is malformed or exceeds the count limit, too many encrypted buckets are named, `token_public_key` is missing or malformed, `bucket_not_encrypted` when a named bucket does not encrypt, or `bucket_outside_group` when it belongs to another group",
+            description = "Malformed body, the group id is not a ULID, the lifetime is below 60 seconds or a path-restricted bearer token ends within 60 seconds, a restriction is malformed or exceeds the count limit, too many encrypted buckets are named, `token_public_key` is missing or malformed, `bucket_not_encrypted` when a named bucket does not encrypt, or `bucket_outside_group` when it belongs to another group",
             body = ErrorResponse,
             example = json!({"error": "bucket research-raw is not encrypted", "code": "bucket_not_encrypted"})
         ),
@@ -428,7 +428,7 @@ pub async fn create_s3_credentials(
     State(state): State<Arc<ServerState>>,
     TokenAuth(auth): TokenAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<CreateS3Request>,
+    JsonBody(request): JsonBody<CreateS3Request>,
 ) -> ServerResult<(StatusCode, Json<CreateS3Response>)> {
     let bearer = bearer.ok_or(ServerError::Unauthorized)?;
     let realm_id = state.get_realm_id();

@@ -4,7 +4,7 @@
 
 use crate::auth::RealmAuth;
 use crate::auth::{ValidatedBearer, claims_for_revocation, ensure_permission};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::user_origin;
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_secs;
@@ -19,7 +19,7 @@ use aruna_ops_identity::forward::token::ForwardRevokeOperation;
 use aruna_runner::driver::drive;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::{Extension, Json};
+use axum::Extension;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use utoipa::ToSchema;
@@ -77,7 +77,7 @@ pub async fn revoke_token(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Extension(bearer_token): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<RevokeTokenRequest>,
+    JsonBody(request): JsonBody<RevokeTokenRequest>,
 ) -> ServerResult<StatusCode> {
     let ctx = state.get_ctx();
     let user_origin = user_origin(&state).await?;
@@ -283,7 +283,7 @@ mod tests {
                 State(state.clone()),
                 RealmAuth(caller(realm_id, user_id).expect("a signed-in caller")),
                 Extension(None),
-                Json(RevokeTokenRequest {
+                JsonBody(RevokeTokenRequest {
                     token: token.clone(),
                 }),
             )
@@ -306,7 +306,7 @@ mod tests {
             State(state.clone()),
             RealmAuth(caller(realm_id, user_id).expect("a signed-in caller")),
             Extension(None),
-            Json(RevokeTokenRequest {
+            JsonBody(RevokeTokenRequest {
                 token: token.clone(),
             }),
         )
@@ -430,7 +430,7 @@ mod tests {
             State(state.clone()),
             RealmAuth(caller(realm_id, stranger).expect("a signed-in caller")),
             Extension(None),
-            Json(RevokeTokenRequest {
+            JsonBody(RevokeTokenRequest {
                 token: token.clone(),
             }),
         )
@@ -464,7 +464,7 @@ mod tests {
             State(state.clone()),
             RealmAuth(delegate),
             Extension(None),
-            Json(RevokeTokenRequest {
+            JsonBody(RevokeTokenRequest {
                 token: token.clone(),
             }),
         )
@@ -487,7 +487,7 @@ mod tests {
             State(state.clone()),
             RealmAuth(caller(realm_id, admin).expect("a signed-in caller")),
             Extension(None),
-            Json(RevokeTokenRequest {
+            JsonBody(RevokeTokenRequest {
                 token: token.clone(),
             }),
         )
@@ -546,7 +546,7 @@ mod tests {
             State(state.clone()),
             RealmAuth(caller(realm_id, admin).expect("a signed-in caller")),
             Extension(None),
-            Json(RevokeTokenRequest {
+            JsonBody(RevokeTokenRequest {
                 token: foreign_token.clone(),
             }),
         )
@@ -568,7 +568,7 @@ mod tests {
             State(state.clone()),
             RealmAuth(caller(realm_id, user_id).expect("a signed-in caller")),
             Extension(None),
-            Json(RevokeTokenRequest {
+            JsonBody(RevokeTokenRequest {
                 token: token.clone(),
             }),
         )

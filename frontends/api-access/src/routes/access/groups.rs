@@ -6,7 +6,7 @@ use crate::auth::UnrestrictedAuth;
 use crate::auth::{
     ValidatedBearer, ensure_permission, permission_granted, require_unrestricted_auth,
 };
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::get_bucket_group;
 use crate::lookup::user_origin;
 use crate::metadata::model::StorageLocationRequest;
@@ -422,7 +422,7 @@ pub async fn create_group(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Extension(bearer_token): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<CreateGroupRequest>,
+    JsonBody(request): JsonBody<CreateGroupRequest>,
 ) -> ServerResult<(StatusCode, Json<CreateGroupResponse>)> {
     let realm_id = state.get_realm_id();
     let request_span = Span::current();
@@ -729,7 +729,7 @@ administrative path or on the realm group-administration path.
                 ]
             })
         ),
-        (status = 400, description = "The path segment is not a valid ULID, or the name is empty or longer than 256 characters", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the path segment is not a valid ULID, or the name is empty or longer than 256 characters", body = ErrorResponse),
         (status = 403, description = "Token is path-restricted or belongs to another realm, or the caller administers neither the group nor the realm's groups", body = ErrorResponse),
         (status = 404, description = "No such group on this node", body = ErrorResponse),
         (status = 409, description = "This node is a device, a concurrent write conflicted, or the group's bucket cut over; the latter two are retryable unchanged", body = ErrorResponse)
@@ -740,7 +740,7 @@ pub async fn update_group(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(group_id): Path<String>,
-    Json(request): Json<UpdateGroupRequest>,
+    JsonBody(request): JsonBody<UpdateGroupRequest>,
 ) -> ServerResult<(StatusCode, Json<GroupInfoResponse>)> {
     let group_id = parse_group_id(&group_id)?;
     refuse_group_edit(&state).await?;
@@ -867,7 +867,7 @@ prefix.
              "roles": [],
              "dataset_location": {"bucket": "lab-data", "prefix": "datasets/"}
          })),
-        (status = 400, description = "Invalid group id, bucket name or prefix, or a bucket of another group or missing on this node, with the reason in the message", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid group id, bucket name or prefix, or a bucket of another group or missing on this node, with the reason in the message", body = ErrorResponse),
         (status = 403, description = "Token is path-restricted or belongs to another realm, the caller administers neither the group nor the realm's groups, or WRITE is denied on the bucket", body = ErrorResponse),
         (status = 404, description = "No such group on this node", body = ErrorResponse),
         (status = 409, description = "This node is a device, a concurrent write conflicted, or the group's bucket cut over; the latter two are retryable unchanged", body = ErrorResponse),
@@ -879,7 +879,7 @@ pub async fn set_group_location(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(group_id): Path<String>,
-    Json(request): Json<GroupLocationRequest>,
+    JsonBody(request): JsonBody<GroupLocationRequest>,
 ) -> ServerResult<(StatusCode, Json<GroupInfoResponse>)> {
     let group_id = parse_group_id(&group_id)?;
     let location = request
@@ -1349,7 +1349,7 @@ administrative path for the user being added, so authority can be granted per me
                 "key_requests_failed": []
             })
         ),
-        (status = 400, description = "Malformed ids, a user id standing for everyone, or no default `user` role to fall back on", body = ErrorResponse),
+        (status = 400, description = "Malformed body, malformed ids, a user id standing for everyone, or no default `user` role to fall back on", body = ErrorResponse),
         (status = 403, description = "Token is path-restricted or belongs to another realm, or the caller lacks WRITE on the group's administrative path for this member", body = ErrorResponse),
         (status = 404, description = "No such group on this node, or one of the requested roles does not exist", body = ErrorResponse),
         (status = 409, description = "This node is a device; group changes are made through the realm", body = ErrorResponse)
@@ -1360,7 +1360,7 @@ pub async fn add_group_member(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(group_id): Path<String>,
-    Json(request): Json<AddMemberRequest>,
+    JsonBody(request): JsonBody<AddMemberRequest>,
 ) -> ServerResult<(StatusCode, Json<GroupRolesResponse>)> {
     let group_id = parse_group_id(&group_id)?;
     let user_id = parse_member_id(&request.user_id)?;
@@ -1618,7 +1618,7 @@ administrative path.
                 "key_requests_failed": []
             })
         ),
-        (status = 400, description = "Reserved or empty name, an unknown grant value, a permission path outside the group, a malformed assigned user, or a public role asking for more than `READ`", body = ErrorResponse),
+        (status = 400, description = "Malformed body, reserved or empty name, an unknown grant value, a permission path outside the group, a malformed assigned user, or a public role asking for more than `READ`", body = ErrorResponse),
         (status = 403, description = "Token is path-restricted or belongs to another realm, or the caller lacks WRITE on the group's administrative path", body = ErrorResponse),
         (status = 404, description = "No such group on this node", body = ErrorResponse),
         (status = 409, description = "This node is a device; group changes are made through the realm", body = ErrorResponse)
@@ -1629,7 +1629,7 @@ pub async fn create_group_role(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(group_id): Path<String>,
-    Json(request): Json<CreateRoleRequest>,
+    JsonBody(request): JsonBody<CreateRoleRequest>,
 ) -> ServerResult<(StatusCode, Json<CreatedRoleResponse>)> {
     let group_id = parse_group_id(&group_id)?;
     let realm_id = state.get_realm_id();
