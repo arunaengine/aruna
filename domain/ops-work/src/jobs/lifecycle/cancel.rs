@@ -12,7 +12,6 @@ use aruna_core::jobs::{JobEffect, JobEvent, JobRequest, JobResponse};
 use aruna_core::keyspaces::JOB_KEYSPACE;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
-use aruna_core::rows::values;
 use aruna_core::structs::execution::job::family::{
     CancelAuthority, ExecutionClaim, ExpiryReason, JobCancelRecord, JobFamilyId, JobFamilyRecord,
     JobProjection, JobRecordEnvelope, JobRecordKind, LogicalJobSpec,
@@ -701,8 +700,7 @@ impl Operation for FlagRunOperation {
                 }
             },
             FlagStep::Row => {
-                let [row] = values::<1>(result)?;
-                if row.is_none() {
+                if result.value()?.is_none() {
                     return Ok(Next::Done(false));
                 }
                 warn!(job_id = %physical, "Local execution row unreadable for a cancel");
