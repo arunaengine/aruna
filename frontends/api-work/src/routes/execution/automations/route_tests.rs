@@ -413,7 +413,7 @@ async fn triggers_and_save() {
     let h = Harness::new().await;
     h.set_features(true, true).await;
 
-    // Omitting required `zone` fails JSON deserialization (422); blank/unknown `zone` fails 400.
+    // A missing `zone` fails JSON deserialization and a blank or unknown one validation: both 400.
     for missing_zone in [
         json!({
             "triggers": [{"kind": "manual"}],
@@ -441,7 +441,7 @@ async fn triggers_and_save() {
                 Some(json!({"group_id": h.group.to_string(), "name": "bad", "spec": missing_zone})),
             )
             .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
     }
     for bad_zone in ["", "Mars/Olympus"] {
         let spec = json!({
