@@ -350,9 +350,7 @@ impl McpServer {
             )),
             _ => Err(explained(
                 ServerError::Conflict("source not deleted".to_string()),
-                format!(
-                    "{copy}, but the source key was not deleted; delete it with delete_object"
-                ),
+                format!("{copy}, but the source key was not deleted; delete it with delete_object"),
             )),
         }
     }

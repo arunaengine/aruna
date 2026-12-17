@@ -113,7 +113,10 @@ async fn self_move_refused() {
     let before = versions(&node, "same.md").await;
     assert!(matches!(
         before.as_slice(),
-        [ListVersionsItem::Version { is_latest: true, .. }]
+        [ListVersionsItem::Version {
+            is_latest: true,
+            ..
+        }]
     ));
 
     let input = Parameters(copy_input("same.md", "same.md"));
