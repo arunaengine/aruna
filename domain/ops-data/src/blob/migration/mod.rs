@@ -30,7 +30,7 @@ use aruna_core::keyspaces::{
     STORAGE_ROUTING_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::read_row;
+use aruna_core::rows::{read_row, values};
 use aruna_core::structs::checksum::HASH_MD5;
 use aruna_core::structs::storage::backend_import::{
     BackendImport, ImportedObject, PlainPath, WriteIntent, claim_key, import_key, intent_key,
@@ -56,7 +56,7 @@ use crate::s3::object::put::plain::{
     PlainRecord, intent_rows, owner_call, path_owned, same_name_path,
 };
 use crate::s3::usage::{StoredDelta, UsageCounterUpdate, UsageUpdateError};
-use aruna_core::managed_copy::ManagedCopyError;
+use aruna_core::managed_copy::{ManagedCopyError, check_old_copy};
 use aruna_core::structs::storage::cleanup::schedule_cleanup_effect;
 use aruna_ops_identity::groups::backends::{BackendFenceError, RecordReadError, backend_key};
 use aruna_ops_identity::groups::storage_routing::routing_key;
@@ -247,7 +247,7 @@ impl Operation for MigrateVersionOperation {
             MigrateState::ScanRules => self.handle_rules(result.page()?),
             MigrateState::FenceTarget => self.handle_fence(result.value()?),
             MigrateState::CheckVersion => self.handle_check(result.value()?),
-            MigrateState::CheckCopy => self.handle_copy(result.values()?),
+            MigrateState::CheckCopy => self.handle_copy(values::<2>(result)?),
             MigrateState::ReadTarget => self.handle_target(result.values()?),
             MigrateState::ReadPeerIntents => self.handle_peers(result.page()?.0),
             MigrateState::WriteRows => self.handle_rows(result),
@@ -1187,8 +1187,9 @@ impl MigrateVersionOperation {
     /// A governed version moves only while its registration names the old copy and may
     /// serve; the placement the gate admitted stays the same, since the backend does not change.
     /// A copy that cannot serve yet fails, so a retry pass moves it after revalidation.
-    fn handle_copy(&mut self, values: Vec<Option<Value>>) -> Turn {
-        self.copy = Some(shared::old_copy(values, self.old.as_ref())?);
+    fn handle_copy(&mut self, [copy, stored]: [Option<Value>; 2]) -> Turn {
+        let old = self.old.as_ref();
+        self.copy = Some(check_old_copy(copy.as_deref(), stored.as_deref(), old)?);
         self.read_target()
     }
 

@@ -525,7 +525,7 @@ fn unserveable_copy_fails() {
         .next(read_result(Some(version.to_bytes().unwrap())))
         .unwrap();
 
-    let turn = operation.next(read_result(None));
+    let turn = operation.next(IoResult::Values(vec![None, None]));
 
     assert_eq!(
         turn,

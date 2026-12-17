@@ -8,10 +8,8 @@ use std::fmt::Display;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE;
-use aruna_core::managed_copy::{ManagedCopyError, check_old_copy};
 use aruna_core::operation::Operation;
 use aruna_core::rows::read_row;
-use aruna_core::structs::storage::blob::{BackendLocation, ManagedCopyRecord};
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::routing::{NodeRouting, RoutingSnapshot};
 use aruna_core::types::Value;
@@ -106,16 +104,6 @@ impl Operation for EarlierPatternsOperation {
         }
         self.next_rule()
     }
-}
-
-/// The old copy's registration, checked against the location row read with it.
-pub(super) fn old_copy(
-    values: Vec<Option<Value>>,
-    old: Option<&BackendLocation>,
-) -> Result<ManagedCopyRecord, ManagedCopyError> {
-    let mut values = values.into_iter();
-    let (copy, stored) = (values.next().flatten(), values.next().flatten());
-    check_old_copy(copy.as_deref(), stored.as_deref(), old)
 }
 
 #[cfg(test)]

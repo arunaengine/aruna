@@ -15,9 +15,9 @@ use aruna_core::keyspaces::{
     BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE,
     MANAGED_COPY_KEYSPACE, TRANSITION_KEYSPACE,
 };
-use aruna_core::managed_copy::ManagedCopyError;
+use aruna_core::managed_copy::{ManagedCopyError, check_old_copy};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::{StagedCall, outside_answer, read_row};
+use aruna_core::rows::{StagedCall, outside_answer, read_row, values};
 use aruna_core::structs::identity::realm::{QuotaConfig, RealmId};
 use aruna_core::structs::storage::abe::{ObjectEnvelope, PendingCopy};
 use aruna_core::structs::storage::blob::{
@@ -159,7 +159,7 @@ impl Operation for RewriteVersionOperation {
             RewriteState::Rewrite => self.handle_rewritten(result.event()?),
             RewriteState::ReadSettings => self.handle_settings(keyed(&result.values()?)),
             RewriteState::CheckVersion => self.handle_check(result.value()?),
-            RewriteState::CheckCopy => self.handle_copy(result.values()?),
+            RewriteState::CheckCopy => self.handle_copy(values::<2>(result)?),
             RewriteState::ReadTarget => self.handle_target(result.value()?),
             RewriteState::WriteRows => {
                 result.done()?;
@@ -452,8 +452,9 @@ impl RewriteVersionOperation {
     }
 
     /// A governed version moves only while its registration names the old copy and may serve.
-    fn handle_copy(&mut self, values: Vec<Option<Value>>) -> Step {
-        self.copy = Some(super::shared::old_copy(values, self.old.as_ref())?);
+    fn handle_copy(&mut self, [copy, stored]: [Option<Value>; 2]) -> Step {
+        let old = self.old.as_ref();
+        self.copy = Some(check_old_copy(copy.as_deref(), stored.as_deref(), old)?);
         self.read_target()
     }
 
