@@ -19,7 +19,7 @@ use utoipa_axum::routes;
 use super::wire::{AutomationBody, SpecBody};
 use super::{auto_error, param_id};
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerResult};
 use crate::routes::execution::workflow::registry::created_body;
 use crate::routes::execution::workflow::source_input;
 use crate::routes::execution::workflow::wire::{
@@ -163,7 +163,7 @@ pub struct SaveBundleResponse {
     request_body = SaveBundleRequest,
     responses(
         (status = 200, description = "Saved workflow, version and automation", body = SaveBundleResponse),
-        (status = 400, description = "Invalid workflow source, DAG, condition or scope", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid workflow source, DAG, condition or scope", body = ErrorResponse),
         (status = 403, description = "Permission denied or feature disabled", body = ErrorResponse),
         (status = 404, description = "Referenced workflow or automation not found", body = ErrorResponse),
         (status = 409, description = "Revision conflict", body = ErrorResponse),
@@ -174,7 +174,7 @@ pub struct SaveBundleResponse {
 pub async fn save_bundle(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(body): Json<SaveBundleRequest>,
+    JsonBody(body): JsonBody<SaveBundleRequest>,
 ) -> ServerResult<Json<SaveBundleResponse>> {
     let group_id = param_id(&body.group_id, "group_id")?;
     let spec = body.automation.spec.to_domain()?;

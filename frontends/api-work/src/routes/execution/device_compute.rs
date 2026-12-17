@@ -25,7 +25,7 @@ use aruna_runner::driver::{DriverContext, drive};
 use ulid::Ulid;
 
 use crate::auth::OwnerAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -244,7 +244,7 @@ for.
                 }],
                 "run_crate": {"status": "written", "resource": "01JZ7Q3V4K8M2N6P0R5S9T1W3Y"}
             })),
-        (status = 400, description = "The node is no realm server, or the bucket does not exist there", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the node is no realm server, or the bucket does not exist there", body = ErrorResponse),
         (status = 403, description = "The caller is not the device owner, or the realm refused the owner's write", body = ErrorResponse),
         (status = 404, description = "No such local run, or this node is not a user node", body = ErrorResponse),
         (status = 409, description = "The run has not finished, two outputs share one key, or it is published to another target", body = ErrorResponse),
@@ -257,7 +257,7 @@ async fn publish_device_run(
     State(state): State<Arc<ServerState>>,
     OwnerAuth(auth): OwnerAuth,
     Path(job_id): Path<String>,
-    Json(request): Json<PublishRunRequest>,
+    JsonBody(request): JsonBody<PublishRunRequest>,
 ) -> ServerResult<Json<PublishRunResponse>> {
     let id = Ulid::from_str(&job_id).map_err(|_| ServerError::NotFound)?;
     let node_id = NodeId::from_str(&request.node_id)

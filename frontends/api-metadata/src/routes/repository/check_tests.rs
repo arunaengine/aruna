@@ -14,7 +14,7 @@ async fn check(linked: &Linked, request: CheckRequest) -> ServerResult<CheckResp
         State(linked.test.state.clone()),
         UnrestrictedAuth(linked.test.auth.clone()),
         Path(linked.document_id.clone()),
-        Json(request),
+        JsonBody(request),
     ))
     .await
     .map(|Json(checked)| checked)

@@ -31,7 +31,7 @@ use utoipa_axum::routes;
 use super::routing::ensure_group_admin;
 use crate::auth::RealmAuth;
 use crate::auth::{ValidatedBearer, ensure_permission, require_realm_auth};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::routes::storage::bucket::usage::range_sizes;
 use crate::server::state::ServerState;
@@ -188,6 +188,9 @@ pub struct RangeResponse {
 pub struct FillResponse {
     pub fill_id: String,
     pub member_id: String,
+    /// The member's node admitted the copy; until then the copy does not fill, and the set's
+    /// admission route asks that node again.
+    pub admitted: bool,
     /// Versions and delete markers copied so far; only the coordinator's node reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copied_versions: Option<u64>,
@@ -335,7 +338,7 @@ pub struct DeletionResponse {
     ),
     responses(
         (status = 201, description = "The set and each member's admission", body = AdmissionResponse, example = admission_example),
-        (status = 400, description = "Invalid layout, bucket name or node", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid layout, bucket name or node", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's admin path", body = ErrorResponse),
         (status = 409, description = "The publisher refused the change", body = ErrorResponse),
         (status = 503, description = "Configuration changes unavailable", body = ErrorResponse)
@@ -347,7 +350,7 @@ pub async fn create_distributed(
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path(group_id): Path<Ulid>,
-    Json(request): Json<CreateDistributedRequest>,
+    JsonBody(request): JsonBody<CreateDistributedRequest>,
 ) -> ServerResult<(StatusCode, Json<AdmissionResponse>)> {
     ensure_group_admin(&state, &auth, group_id).await?;
     let input = create_input(group_id, request)?;
@@ -636,6 +639,7 @@ pub(crate) fn status_response(status: DistributionStatus) -> DistributedResponse
                 .map(|fill| FillResponse {
                     fill_id: fill.fill_id.to_string(),
                     member_id: fill.member_id.to_string(),
+                    admitted: fill.admitted,
                     copied_versions: fill.progress.map(|progress| progress.versions),
                     copied_bytes: fill.progress.map(|progress| progress.bytes),
                     state: (fill.progress).map(|progress| match progress.walked {
@@ -864,6 +868,7 @@ const STATUS_EXAMPLE: &str = r#"{
         "filling": [{
             "fill_id": "01JMPRT6123456789ABCDEFGHJ",
             "member_id": "01JMPRT3123456789ABCDEFGHJ",
+            "admitted": true,
             "copied_versions": 120000,
             "copied_bytes": 52428800000,
             "state": "copying"

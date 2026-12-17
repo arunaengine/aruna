@@ -119,6 +119,22 @@ fn internal_tokens_refused() {
     assert!(bearer_only(&AuthToken::bearer("token").unwrap()));
 }
 
+// A copy the member's node cannot take back yet is refused with the range the retry waits for.
+#[test]
+fn reclaiming_names_range() {
+    let realm_id = RealmId::from_bytes([9; 32]);
+    let signed = SignedSnapshot::sign(snapshot(), realm_id, &secret(1)).unwrap();
+    let auth = AuthContext::anonymous(realm_id);
+    let member_id = Ulid::from_bytes([2; 16]);
+    let mut admit = AdmitMemberOperation::new((None, None), auth, signed, member_id, Vec::new());
+    let range_id = Ulid::from_bytes([7; 16]);
+    let refused = admit.admitted(Err(AdmitError::Reclaiming(range_id)));
+    let Err(SyncRefusal::Invalid(reason)) = refused else {
+        panic!("expected a refusal with its reason");
+    };
+    assert!(reason.contains(&range_id.to_string()), "{reason}");
+}
+
 // A refused member's bucket goes, but only while it is still that member's bucket.
 #[tokio::test]
 async fn removes_refused_member() {

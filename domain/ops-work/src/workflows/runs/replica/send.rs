@@ -53,6 +53,8 @@ pub struct ReplicateLogOperation {
     peers: Option<BTreeSet<NodeId>>,
     run: Option<WorkflowRunRecord>,
     log_pages: Vec<RunLogPage>,
+    /// The number of the first page in `log_pages`: a pass from a later page reads only its tail.
+    first_page: u32,
     workflow: Option<ReplicatedWorkflow>,
     sends: Vec<(NodeId, Vec<u8>)>,
     backfill: Vec<NodeId>,
@@ -72,6 +74,7 @@ enum SendStep {
     Workflow(Vec<NodeId>, bool),
     Tools(Vec<NodeId>, ReplicatedWorkflow, Option<String>, bool),
     Log(Vec<NodeId>),
+    Prefix,
     Send(NodeId),
 }
 
@@ -124,9 +127,9 @@ impl Operation for ReplicateLogOperation {
                     return self.read_workflow(holders, true);
                 }
                 self.step = SendStep::Log(holders);
-                Ok(Next::Call(IoCall::child(LoadLogOperation::new(
-                    self.run_id,
-                ))))
+                self.first_page = self.from_page;
+                let tail = LoadLogOperation::from_page(self.run_id, self.from_page, None);
+                Ok(Next::Call(IoCall::child(tail)))
             }
             SendStep::Workflow(holders, load_log) => {
                 let mut values = result.values()?.into_iter();
@@ -193,10 +196,25 @@ impl Operation for ReplicateLogOperation {
             }
             SendStep::Log(holders) => {
                 let pages = pages_answer(result)?;
-                self.pages = pages.len() as u32;
+                // No tail means the log is gone, so no page lies before it either.
+                if pages.is_empty() {
+                    self.first_page = 0;
+                }
+                self.pages = self.first_page.saturating_add(pages.len() as u32);
                 self.from_page = self.from_page.min(self.pages.saturating_sub(1));
                 self.log_pages = pages;
                 self.enqueue(self.from_page, holders, self.from_page == 0)
+            }
+            SendStep::Prefix => {
+                let (mut pages, first) = (pages_answer(result)?, self.first_page);
+                if pages.len() as u32 != first {
+                    let message = format!("the run log lacks pages before page {first}");
+                    return Err(CatalogError::Storage(message));
+                }
+                pages.append(&mut self.log_pages);
+                self.log_pages = pages;
+                self.first_page = 0;
+                self.send_next()
             }
             SendStep::Send(peer) => {
                 match peer_reply(peer, result)? {
@@ -235,6 +253,7 @@ impl ReplicateLogOperation {
             peers: None,
             run: None,
             log_pages: Vec::new(),
+            first_page: 0,
             workflow: None,
             sends: Vec::new(),
             backfill: Vec::new(),
@@ -572,7 +591,7 @@ impl ReplicateLogOperation {
         }
         let encoded: Vec<Vec<u8>> = pages
             .iter()
-            .skip(start_page as usize)
+            .skip(start_page.saturating_sub(self.first_page) as usize)
             .map(encode_page)
             .collect::<Result<_, _>>()?;
         let page_meta = |meta: &Option<ReplicatedWorkflow>| {
@@ -705,6 +724,12 @@ impl ReplicateLogOperation {
             return Ok(Next::Call(peer_call(node, frame, METADATA_IO_TIMEOUT * 2)));
         }
         if !self.backfill.is_empty() {
+            if self.first_page > 0 {
+                // A backfill sends from page 0, so the pages before the loaded tail come first.
+                self.step = SendStep::Prefix;
+                let prefix = LoadLogOperation::from_page(self.run_id, 0, Some(self.first_page));
+                return Ok(Next::Call(IoCall::child(prefix)));
+            }
             let peers = std::mem::take(&mut self.backfill);
             if self.workflow.is_some() {
                 return self.enqueue(0, peers, true);

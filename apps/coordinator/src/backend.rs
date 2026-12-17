@@ -241,7 +241,7 @@ impl CoordinatorBackend {
             let address = format!("{STAGING_SCHEME}{}/{index}", job.name);
             let receipt = storage::upload_file(&self.rpc, &source, &address)
                 .await
-                .map_err(|error| engine_error(format!("cannot stage {path}: {error}")))?;
+                .map_err(|error| stage_error(&path, error))?;
             staged.push(StagedFile {
                 path,
                 address: Some(receipt.address),
@@ -667,6 +667,20 @@ fn engine_error(message: String) -> ExecutorError {
     }
 }
 
+/// A staging refusal that another attempt would not change fails the task; a host fault is retried.
+fn stage_error(path: &str, error: ContractError) -> ExecutorError {
+    let message = format!("cannot stage {path}: {error}");
+    match error {
+        ContractError::Cancelled { .. } => ExecutorError::Cancelled,
+        ContractError::Invalid { .. } | ContractError::Internal { .. } => engine_error(message),
+        ContractError::Version { .. }
+        | ContractError::Workflow { .. }
+        | ContractError::Unsupported { .. }
+        | ContractError::NotFound { .. }
+        | ContractError::Denied { .. } => ExecutorError::Unsupported(message),
+    }
+}
+
 /// Whether `part` is a single normal path component on this OS (allows POSIX literal `\`).
 fn single_segment(part: &str) -> bool {
     let mut comps = Path::new(part).components();
@@ -858,5 +872,24 @@ mod tests {
         );
         assert_eq!(pinned_address("aruna://results/dir/a.txt", None), None);
         assert_eq!(pinned_address("aruna-staging://x/0", Some("v1")), None);
+    }
+
+    // A refusal the host would repeat fails the task; only a host fault is tried again.
+    #[test]
+    fn staging_refusal_final() {
+        let refused = ContractError::Unsupported {
+            message: "too large".into(),
+        };
+        let final_error = stage_error("a.bin", refused);
+        assert!(matches!(final_error, ExecutorError::Unsupported(_)));
+        let fault = stage_error("a.bin", ContractError::internal("down"));
+        assert!(matches!(fault, ExecutorError::Engine { .. }));
+        let stopped = ContractError::Cancelled {
+            reason: "stop".into(),
+        };
+        assert!(matches!(
+            stage_error("a.bin", stopped),
+            ExecutorError::Cancelled
+        ));
     }
 }

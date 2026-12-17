@@ -15,7 +15,7 @@ use utoipa_axum::routes;
 
 use crate::auth::OwnerAuth;
 use crate::auth::parse_group_id;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::id::NodeId;
 use aruna_core::structs::storage::group_backend::valid_bucket;
@@ -79,7 +79,7 @@ bind with `create_bucket`.
                 "node_id": "k5r2gmr7qeqfhqxhbpcpqoa2xhpqcrmr2vpxjqx3nvxfvbxvvrga",
                 "group_id": "01JGROUP0123456789ABCDEFGH"
             })),
-        (status = 400, description = "Malformed ids, an invalid bucket name, or a node that is not a realm server", body = ErrorResponse),
+        (status = 400, description = "Malformed body, malformed ids, an invalid bucket name, or a node that is not a realm server", body = ErrorResponse),
         (status = 403, description = "The caller is not this device's owner, or the realm node refuses the owner", body = ErrorResponse),
         (status = 404, description = "This node is not a user node and serves no device plane", body = ErrorResponse),
         (status = 409, description = "The node already holds a bucket of that name", body = ErrorResponse),
@@ -91,7 +91,7 @@ bind with `create_bucket`.
 pub(super) async fn create_device_bucket(
     State(state): State<Arc<ServerState>>,
     OwnerAuth(auth): OwnerAuth,
-    Json(request): Json<CreateBucketRequest>,
+    JsonBody(request): JsonBody<CreateBucketRequest>,
 ) -> ServerResult<(StatusCode, Json<CreatedBucket>)> {
     let group_id = parse_group_id(&request.group_id)?;
     let node_id = NodeId::from_str(&request.node_id)

@@ -28,7 +28,7 @@ use crate::auth::RealmAuth;
 use crate::auth::ValidatedBearer;
 use crate::download::rfc3339;
 use crate::download::{self, AdmissionError, DownloadPermit, PendingLink};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::rate_limit::LocalKey;
 use crate::routes::storage::objects::{bearer_access, page_node};
 use crate::server::state::ServerState;
@@ -138,7 +138,7 @@ READ on its prefix, as the object listing requires.
     })),
     responses(
         (status = 200, description = "The archive as an `application/zip` stream with an attachment `Content-Disposition` and `Cache-Control: no-store`"),
-        (status = 400, description = "An empty selection, an entry with both or neither of key and prefix, an invalid bucket name or version id", body = ErrorResponse),
+        (status = 400, description = "Malformed body, an empty selection, an entry with both or neither of key and prefix, an invalid bucket name or version id", body = ErrorResponse),
         (status = 503, description = "The node has no free download capacity right now", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -147,7 +147,7 @@ pub async fn download_selection(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<ArchiveRequest>,
+    JsonBody(request): JsonBody<ArchiveRequest>,
 ) -> ServerResult<Response> {
     let entries = selection(request)?;
     let permit = admitted(&state, auth.user_id)?;
@@ -178,7 +178,7 @@ pub async fn download_selection(
     })),
     responses(
         (status = 200, description = "The download URL path", body = LinkResponse, example = json!({"path": "/api/v1/data/archives/download?ticket=<single-use-ticket>", "expires_at": "2026-11-07T10:01:00Z"})),
-        (status = 400, description = "An empty selection, an entry with both or neither of key and prefix, an invalid bucket name or version id", body = ErrorResponse),
+        (status = 400, description = "Malformed body, an empty selection, an entry with both or neither of key and prefix, an invalid bucket name or version id", body = ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -186,7 +186,7 @@ pub async fn create_link(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<ArchiveRequest>,
+    JsonBody(request): JsonBody<ArchiveRequest>,
 ) -> ServerResult<Response> {
     let bearer = bearer.ok_or(ServerError::Unauthorized)?;
     let grant = token_grant(bearer.as_str()).map_err(|_| ServerError::Unauthorized)?;

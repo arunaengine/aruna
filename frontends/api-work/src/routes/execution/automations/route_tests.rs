@@ -413,7 +413,7 @@ async fn triggers_and_save() {
     let h = Harness::new().await;
     h.set_features(true, true).await;
 
-    // Omitting required `zone` fails JSON deserialization (422); blank/unknown `zone` fails 400.
+    // A missing `zone` fails JSON deserialization and a blank or unknown one validation: both 400.
     for missing_zone in [
         json!({
             "triggers": [{"kind": "manual"}],
@@ -441,7 +441,7 @@ async fn triggers_and_save() {
                 Some(json!({"group_id": h.group.to_string(), "name": "bad", "spec": missing_zone})),
             )
             .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
     }
     for bad_zone in ["", "Mars/Olympus"] {
         let spec = json!({
@@ -766,4 +766,21 @@ async fn triggers_and_save() {
         .and_then(|text| text.parse().ok())
         .expect("429 replay must return positive integer Retry-After");
     assert!(replay_retry >= 1);
+}
+
+#[tokio::test]
+async fn missing_field_rejected() {
+    // A create body without the required `name` answers 400 with an ErrorResponse that names it.
+    let h = Harness::new().await;
+    let body = json!({ "group_id": h.group.to_string(), "spec": h.base_spec() });
+    let (status, error) = h
+        .call(&h.owner, "POST", "/compute/automations", Some(body))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error: crate::error::ErrorResponse = serde_json::from_value(error).unwrap();
+    assert!(
+        error.error.contains("missing field `name`"),
+        "{}",
+        error.error
+    );
 }

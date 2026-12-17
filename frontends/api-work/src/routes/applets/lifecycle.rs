@@ -22,7 +22,7 @@ use super::wire::{
 };
 use super::{applet_error, applet_id, effective_hosting, require_feature, serving};
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::access::groups::ensure_group_admin;
 use crate::routes::execution::automations::auto_error;
 use crate::server::state::ServerState;
@@ -109,7 +109,7 @@ the applet's host node.
             "account": null, "created_by": "01K8W1A0000000000000000000",
             "created_at": "2026-11-24T08:00:00+00:00", "revision": 5
         })),
-        (status = 400, description = "A grant outside the group or an invalid origin", body = ErrorResponse),
+        (status = 400, description = "Malformed body, a grant outside the group or an invalid origin", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's data", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
         (status = 409, description = "A stale revision, an unknown version, the applet is taken down, is hosted elsewhere, or applets are off", body = ErrorResponse)
@@ -120,7 +120,7 @@ pub async fn request_approval(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<ApprovalRequestBody>,
+    JsonBody(body): JsonBody<ApprovalRequestBody>,
 ) -> ServerResult<Json<AppletBody>> {
     let applet = writable(&state, &auth, &id).await?;
     require_feature(&state, applet.group_id).await?;
@@ -177,7 +177,7 @@ pub async fn approve(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<VersionAction>,
+    JsonBody(body): JsonBody<VersionAction>,
 ) -> ServerResult<Json<AppletBody>> {
     let applet = applet_id(&id)?;
     let read = AppletAccessOperation::new(&auth, applet, Need::Publish);
@@ -221,7 +221,7 @@ pub async fn reject(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<RevisionBody>,
+    JsonBody(body): JsonBody<RevisionBody>,
 ) -> ServerResult<Json<AppletBody>> {
     let key = (applet_id(&id)?, body.expected_revision);
     change(&state, &auth, key, AppletChange::Reject).await
@@ -251,7 +251,7 @@ pub async fn rollback(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<VersionAction>,
+    JsonBody(body): JsonBody<VersionAction>,
 ) -> ServerResult<Json<AppletBody>> {
     let key = (applet_id(&id)?, body.expected_revision);
     change(
@@ -290,7 +290,7 @@ pub async fn pause(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<RevisionBody>,
+    JsonBody(body): JsonBody<RevisionBody>,
 ) -> ServerResult<Json<AppletBody>> {
     let key = (applet_id(&id)?, body.expected_revision);
     change(&state, &auth, key, AppletChange::Pause).await
@@ -321,7 +321,7 @@ pub async fn resume(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<RevisionBody>,
+    JsonBody(body): JsonBody<RevisionBody>,
 ) -> ServerResult<Json<AppletBody>> {
     let key = (applet_id(&id)?, body.expected_revision);
     change(&state, &auth, key, AppletChange::Resume).await
@@ -351,7 +351,7 @@ pub async fn takedown(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<TakedownRequest>,
+    JsonBody(body): JsonBody<TakedownRequest>,
 ) -> ServerResult<Json<AppletBody>> {
     let key = (applet_id(&id)?, body.expected_revision);
     change(
@@ -389,7 +389,7 @@ pub async fn set_embedding(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<EmbeddingRequest>,
+    JsonBody(body): JsonBody<EmbeddingRequest>,
 ) -> ServerResult<Json<AppletBody>> {
     let applet = writable(&state, &auth, &id).await?;
     if body.enabled && !effective_hosting(&state).await?.embedding {
@@ -437,7 +437,7 @@ pub async fn set_guests(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<GuestsRequest>,
+    JsonBody(body): JsonBody<GuestsRequest>,
 ) -> ServerResult<Json<AppletBody>> {
     let applet = writable(&state, &auth, &id).await?;
     ensure_group_admin(&state, &auth, applet.group_id).await?;
@@ -463,7 +463,7 @@ pub async fn set_guests(
     request_body = AppletAutomationsRequest,
     responses(
         (status = 200, description = "The changed applet", body = AppletBody),
-        (status = 400, description = "Invalid automation id or automation belongs to another group", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid automation id or automation belongs to another group", body = ErrorResponse),
         (status = 403, description = "Permission denied or feature disabled", body = ErrorResponse),
         (status = 404, description = "No such applet or automation", body = ErrorResponse),
         (status = 409, description = "Stale revision, applet taken down or outside input not approved", body = ErrorResponse)
@@ -474,7 +474,7 @@ pub async fn set_automations(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<AppletAutomationsRequest>,
+    JsonBody(body): JsonBody<AppletAutomationsRequest>,
 ) -> ServerResult<Json<AppletBody>> {
     let target = applet_id(&id)?;
     let ids = body

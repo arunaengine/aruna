@@ -84,7 +84,7 @@ async fn create(fixture: &Fixture, auth: &AuthContext) -> ServerResult<ServiceAc
         State(fixture.state.clone()),
         UnrestrictedAuth(auth.clone()),
         Path(fixture.group.clone()),
-        Json(CreateServiceRequest {
+        JsonBody(CreateServiceRequest {
             name: "Nightly import".to_string(),
         }),
     )
@@ -101,7 +101,7 @@ async fn token(
         State(fixture.state.clone()),
         UnrestrictedAuth(fixture.admin.clone()),
         Path((fixture.group.clone(), account.to_string())),
-        Json(ServiceTokenRequest {
+        JsonBody(ServiceTokenRequest {
             expires_in_seconds: Some(600),
             path_restrictions: scopes,
         }),
@@ -120,7 +120,7 @@ async fn credential(
         State(fixture.state.clone()),
         UnrestrictedAuth(caller.clone()),
         Path((fixture.group.clone(), account.to_string())),
-        Json(request),
+        JsonBody(request),
     )
     .await
     .map(|(_, Json(created))| created)

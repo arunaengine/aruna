@@ -26,7 +26,7 @@ use super::wire::{
 };
 use super::{catalog_error, limit, source_input, ulid, version_number};
 use crate::auth::RealmAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -125,7 +125,7 @@ pub async fn list_versions(
             "workflow_id": "01K8W1B3D5F7H9KMQ1S3V5X7Z2", "version": "2", "commit": null,
             "digest": "sha256:5f2b8c0a6e0d3f1b9c4d7e8a1b2c3d4e5f60718293a4b5c6d7e8f90123456789"
         })),
-        (status = 400, description = "An invalid source, or one of another language", body = ErrorResponse),
+        (status = 400, description = "Malformed body, an invalid source, or one of another language", body = ErrorResponse),
         (status = 403, description = "The caller sees the workflow but may not version it", body = ErrorResponse),
         (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse),
         (status = 503, description = "No workflow coordinator answered, or the Git remote is unreachable", body = ErrorResponse)
@@ -136,7 +136,7 @@ pub async fn create_version(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(workflow_id): Path<String>,
-    Json(request): Json<CreateVersionRequest>,
+    JsonBody(request): JsonBody<CreateVersionRequest>,
 ) -> ServerResult<(StatusCode, Json<WorkflowCreated>)> {
     let workflow_id = ulid(&workflow_id, "workflow_id")?;
     let source = source_input(request.source)?;
@@ -466,7 +466,7 @@ pub async fn get_tools(
             "ok": false,
             "diagnostics": [{"message": "message is required", "instance_path": "", "keyword": "required", "input": "message"}]
         })),
-        (status = 400, description = "The workflow id is not a ULID, or the form cannot be read", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the workflow id is not a ULID, or the form cannot be read", body = ErrorResponse),
         (status = 404, description = "Unknown version, or not visible to the caller", body = ErrorResponse),
         (status = 503, description = "No workflow coordinator answered", body = ErrorResponse)
     ),
@@ -476,7 +476,7 @@ pub async fn validate_values(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path((workflow_id, version)): Path<(String, String)>,
-    Json(request): Json<ValuesRequest>,
+    JsonBody(request): JsonBody<ValuesRequest>,
 ) -> ServerResult<Json<ValuesCheck>> {
     let workflow_id = ulid(&workflow_id, "workflow_id")?;
     let check = ValidateValuesOperation::new(

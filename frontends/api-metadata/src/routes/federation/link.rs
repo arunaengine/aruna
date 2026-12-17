@@ -6,7 +6,7 @@
 use crate::auth::RealmAuth;
 use crate::auth::ValidatedBearer;
 pub use crate::auth::{LinkedLoginsResponse, bearer_auth_time, linked_logins};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::actor;
 use crate::routes::federation::login::SECRET_LEN;
 use crate::server::state::ServerState;
@@ -100,7 +100,7 @@ A provider token without `auth_time` and child sessions give none and are refuse
     responses(
         (status = 200, description = "The signed link confirmation", body = serde_json::Value,
             example = json!({ "payload": { "realm_id": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31], "action": "Link", "local_user": { "user_ulid": "01JDNA0123456789ABCDEFGHJK", "realm_id": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] }, "foreign_user": { "user_ulid": "01JCNCTR0123456789ABCDEFGH", "realm_id": [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7] }, "foreign_issued_at": 1791000000, "issued_at": 1791000010, "expires_at": 1791000310, "confirmation_id": "01J11NK0123456789ABCDEFGHJ" }, "signer": "Realm", "signature": "<hex>" })),
-        (status = 400, description = "A malformed secret", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or a malformed secret", body = ErrorResponse),
         (status = 403, description = "A login is too old, of the wrong kind, of an inactive or service account, or a handoff is invalid, not bound to this attempt, or of a realm no longer admitted (code `link_refused`)", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -109,7 +109,7 @@ pub async fn create_confirmation(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<LinkConfirmationRequest>,
+    JsonBody(request): JsonBody<LinkConfirmationRequest>,
 ) -> ServerResult<Json<Signed<LinkConfirmation>>> {
     let auth_time = bearer_auth_time(&state, bearer).await?;
     let secret = hex::decode(&request.secret)
@@ -158,6 +158,7 @@ account the confirmation names.
     responses(
         (status = 200, description = "The account with its linked logins", body = LinkedLoginsResponse,
             example = json!({ "user_id": "<local user id>", "linked_logins": ["<user id of the other realm>"] })),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "The confirmation or a login was refused (code `link_refused`)", body = ErrorResponse),
         (status = 409, description = "The login belongs to another account, or the account links another login of that realm (code `link_conflict`)", body = ErrorResponse)
     ),
@@ -167,7 +168,7 @@ pub async fn create_link(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<LinkRequest>,
+    JsonBody(request): JsonBody<LinkRequest>,
 ) -> ServerResult<Json<LinkedLoginsResponse>> {
     let auth_time = bearer_auth_time(&state, bearer).await?;
     let seed = auth.user_id.to_bytes();

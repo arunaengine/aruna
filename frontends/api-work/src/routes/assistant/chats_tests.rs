@@ -16,16 +16,16 @@ use aruna_ops_work::assistant::ChatStoreError;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 
-fn head_request(title: &str, revision: Option<u64>) -> Json<SaveChatRequest> {
-    Json(SaveChatRequest {
+fn head_request(title: &str, revision: Option<u64>) -> JsonBody<SaveChatRequest> {
+    JsonBody(SaveChatRequest {
         title: title.to_string(),
         subject: None,
         revision,
     })
 }
 
-fn turn_request(payload: &str, revision: Option<u64>) -> Json<SaveTurnRequest> {
-    Json(SaveTurnRequest {
+fn turn_request(payload: &str, revision: Option<u64>) -> JsonBody<SaveTurnRequest> {
+    JsonBody(SaveTurnRequest {
         payload: payload.to_string(),
         revision,
     })
@@ -167,7 +167,7 @@ async fn rejects_bad_input() {
         State(state.clone()),
         UnrestrictedAuth(auth.clone()),
         Path("c-1".to_string()),
-        Json(SaveChatRequest {
+        JsonBody(SaveChatRequest {
             title: "Title".to_string(),
             subject: Some("s".repeat(201)),
             revision: None,

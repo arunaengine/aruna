@@ -283,31 +283,49 @@ impl PurgeKeysOperation {
 
     fn plan(&mut self) -> Result<(), PurgeError> {
         let set_id = self.target.binding.set_id;
+        // The version a key's head names goes after the key's older versions, so a purge cut
+        // short inside the page leaves the key its head and current version.
+        let mut named: Option<(String, Ulid)> = None;
+        let mut current: Vec<KeyStep> = Vec::new();
         for (row, value) in std::mem::take(&mut self.rows) {
             let position = Position::decode(&row).map_err(fault)?;
+            if named.as_ref().is_some_and(|(key, _)| *key != position.key) {
+                self.steps.extend(current.drain(..));
+                named = None;
+            }
             if let Entry::Head = position.entry {
                 let feed = head_position(set_id, &position.key).into();
                 self.deletes.push((SEARCH_FEED_KEYSPACE, feed));
+                let head = HeadEntry::from_bytes(&value).map_err(fault)?;
+                named = Some((position.key.clone(), head.version_id));
             }
             if let Entry::Version { version_id, .. } = position.entry {
-                self.steps.push_back(KeyStep::Version {
-                    key: position.key,
-                    version_id,
-                });
-                self.steps.push_back(KeyStep::Attachment(version_id));
+                let latest = named.as_ref().is_some_and(|(_, id)| *id == version_id);
+                let mut steps = vec![
+                    KeyStep::Version {
+                        key: position.key,
+                        version_id,
+                    },
+                    KeyStep::Attachment(version_id),
+                ];
                 let entry = VersionEntry::from_bytes(&value).map_err(fault)?;
                 if let Some(identity) = entry.identity {
-                    self.steps.push_back(KeyStep::Cached(identity));
+                    steps.push(KeyStep::Cached(identity));
                     let content = content_key(set_id, &identity, version_id).into();
                     self.deletes.push((CONTENT_INDEX_KEYSPACE, content));
                 }
                 let index = index_key(set_id, version_id).into();
                 self.deletes.push((VERSION_INDEX_KEYSPACE, index));
+                match latest {
+                    true => current.extend(steps),
+                    false => self.steps.extend(steps),
+                }
             }
             let inventory = Key::from(row.clone());
             self.deletes.push((INVENTORY_KEYSPACE, inventory));
             self.left.push(row);
         }
+        self.steps.extend(current);
         self.steps.push_back(KeyStep::Debit);
         Ok(())
     }
@@ -508,8 +526,8 @@ impl Operation for PurgeRangeOperation {
                 self.call(RangeState::Page, page)
             }
             RangeState::Page => {
-                let (rows, _) = result.page()?;
-                self.page_read(rows)
+                let (rows, next) = result.page()?;
+                self.page_read(rows, next.is_some())
             }
             RangeState::Aborted | RangeState::KeysPurged => {
                 step_done(result)?;
@@ -575,7 +593,8 @@ impl PurgeRangeOperation {
         self.call(RangeState::Written, write)
     }
 
-    fn page_read(&mut self, rows: Vec<(Key, Value)>) -> RangeNext {
+    /// Purges a page of rows; `cut` when rows may follow it in the range.
+    fn page_read(&mut self, rows: Vec<(Key, Value)>, cut: bool) -> RangeNext {
         let last = rows.last().map(|(key, _)| key.to_vec());
         let rows: Vec<(Vec<u8>, Value)> = (rows.into_iter())
             .map(|(key, value)| (key.to_vec(), value))
@@ -597,7 +616,25 @@ impl PurgeRangeOperation {
                 self.call(RangeState::Aborted, IoCall::child(abort))
             }
             (Some(last), true) => {
-                self.last = Some(last);
+                let held = match cut {
+                    true => held_rows(&rows)?,
+                    false => Vec::new(),
+                };
+                // A page of held rows alone is purged whole, so the purge always moves on.
+                let held = match held.len() < rows.len() {
+                    true => held,
+                    false => Vec::new(),
+                };
+                self.last = match held.first() {
+                    None => Some(last),
+                    Some(0) => self.cursor.after.clone(),
+                    // The rows before the held head are whole keys; the next page starts at it.
+                    Some(&head) => Some(rows[head - 1].0.clone()),
+                };
+                let rows = (rows.into_iter().enumerate())
+                    .filter(|(index, _)| !held.contains(index))
+                    .map(|(_, row)| row)
+                    .collect();
                 let purge = PurgeKeysOperation::new(self.target.clone(), rows);
                 self.call(RangeState::KeysPurged, IoCall::child(purge))
             }
@@ -1357,6 +1394,32 @@ impl AbortUploadsOperation {
 
 fn fault(error: impl std::fmt::Display) -> PurgeError {
     PurgeError(error.to_string())
+}
+
+/// The rows of a cut page that wait for a later page: the head of its last key and the version
+/// that head names, so a purge stopped between pages leaves the key with its current version.
+/// The key's older versions go first; the head goes with the page that holds its last version.
+fn held_rows(rows: &[(Vec<u8>, Value)]) -> Result<Vec<usize>, PurgeError> {
+    let Some((last, _)) = rows.last() else {
+        return Ok(Vec::new());
+    };
+    let key = Position::decode(last).map_err(fault)?.key;
+    let (mut held, mut named) = (Vec::new(), None);
+    for (index, (row, value)) in rows.iter().enumerate() {
+        let position = Position::decode(row).map_err(fault)?;
+        if position.key != key {
+            continue;
+        }
+        match position.entry {
+            Entry::Head => {
+                named = Some(HeadEntry::from_bytes(value).map_err(fault)?.version_id);
+                held.push(index);
+            }
+            Entry::Version { version_id, .. } if named == Some(version_id) => held.push(index),
+            Entry::Version { .. } | Entry::Upload(_) => {}
+        }
+    }
+    Ok(held)
 }
 
 fn delete_call(rows: Vec<(&'static str, Key)>) -> IoCall {

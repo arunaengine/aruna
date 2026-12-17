@@ -7,7 +7,7 @@ use super::{
     local_subject, named_refs,
 };
 use crate::auth::{RealmAuth, ValidatedBearer};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
@@ -130,7 +130,7 @@ operation.
             "cursor": "6b0d",
             "complete": false
         })),
-        (status = 400, description = "The operation id or cursor could not be parsed, or the captured default references a rule owned by another group", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the operation id or cursor could not be parsed, or the captured default references a rule owned by another group", body = ErrorResponse),
         (status = 403, description = "Token from another realm, or neither realm-configuration write nor admin write on the bucket's group", body = ErrorResponse),
         (status = 404, description = "No bucket of that name is known to this node", body = ErrorResponse),
         (status = 409, description = "The run was captured against a different bucket record, or the bucket now belongs to another group", body = ErrorResponse),
@@ -144,7 +144,7 @@ pub async fn run_bucket_placement(
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path(bucket): Path<String>,
     headers: axum::http::HeaderMap,
-    Json(request): Json<BulkRunRequest>,
+    JsonBody(request): JsonBody<BulkRunRequest>,
 ) -> ServerResult<Json<BulkRunResponse>> {
     ensure_placement_writer(&state, &auth, &bucket).await?;
     let info = bucket_info(&state, &bucket).await?;

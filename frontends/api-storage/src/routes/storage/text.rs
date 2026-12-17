@@ -18,7 +18,7 @@ use utoipa_axum::routes;
 
 use crate::auth::RealmAuth;
 use crate::auth::{ValidatedBearer, ensure_permission};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::routes::relay::{relay_json, rest_target};
 use crate::routes::storage::writes::{
@@ -65,7 +65,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
             "content_type": "text/markdown",
             "node_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978"
         })),
-        (status = 400, description = "The key is not a valid object key", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or the key is not a valid object key", body = ErrorResponse),
         (status = 403, description = "No WRITE on the object's path, or the bucket is a read-only offered directory", body = ErrorResponse),
         (status = 404, description = "No such bucket", body = ErrorResponse),
         (status = 413, description = "The text is larger than 1 MiB", body = ErrorResponse),
@@ -79,7 +79,7 @@ pub async fn write_text_object(
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     headers: HeaderMap,
     Path(bucket): Path<String>,
-    Json(request): Json<TextObjectRequest>,
+    JsonBody(request): JsonBody<TextObjectRequest>,
 ) -> ServerResult<Json<WriteObjectOutput>> {
     crate::object_key::validate_object_key(&request.key)
         .map_err(|_| ServerError::BadRequestReason("the key is not a valid object key".into()))?;

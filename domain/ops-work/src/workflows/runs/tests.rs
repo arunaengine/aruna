@@ -1148,6 +1148,172 @@ async fn cancels_children() {
     ));
 }
 
+// A delete leaves a run's job alone. Once that job is cancelled, it finishes only a run cancel
+// that was already given, which also stops the child job of its task.
+#[tokio::test]
+async fn cancels_for_job() {
+    use crate::jobs::job::cancel::CancelOwnedOperation;
+    use crate::jobs::job::delete::DeleteOwnedOperation;
+    use crate::jobs::store::RunDelete;
+    use crate::jobs::store::row_calls::{insert_job, read_job_record};
+    use aruna_core::structs::execution::job::identity::JobState;
+    use aruna_core::structs::execution::job::input::JobPayload;
+    use aruna_core::structs::execution::job::local::JobRecord;
+
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let alice = runs.fixture.alice.user_id;
+    let mut record = runs.started().await;
+    let parent = run_job(&runs, &record).await.expect("the run's job");
+    record = stored_run(&runs, record.run_id).await;
+    record.local_only = true;
+    write(
+        context,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(record.run_id).to_vec(),
+        record.to_bytes().unwrap(),
+    )
+    .await;
+    let child_id = JobId::from_bytes([7; 16]);
+    let probe = JobPayload::Probe {
+        steps: 1,
+        step_sleep_ms: 0,
+        fail_at: None,
+        panic_at: None,
+        cleanup_marker: None,
+    };
+    let local = JobRecord::new(child_id, probe, alice, runs.fixture.node, 1, 1, None);
+    drive(insert_job(&local), context).await.unwrap();
+    let mut task = changed_task(&record, RunState::Running);
+    task.child_job_id = Some(child_id);
+    let change = ChangeRunOperation::new(record.run_id, vec![RunChange::Task(Box::new(task))]);
+    drive(change, context).await.unwrap();
+    let delete = DeleteOwnedOperation::new(&runs.fixture.alice, parent, None, 5);
+    let kept = drive(delete, context).await.unwrap();
+    assert!(matches!(kept, RunDelete::Unfinished(_)), "{kept:?}");
+    let owned = CancelOwnedOperation::new(alice, parent, 5);
+    drive(owned, context).await.unwrap();
+    let job = drive(read_job_record(parent), context).await.unwrap();
+    let job = job.expect("the run's job");
+    assert_eq!(job.state, JobState::Cancelled);
+
+    let cancel = CancelRunOperation::for_job(&job).expect("a run");
+    let refused = drive(cancel, context).await;
+    assert!(matches!(refused, Err(CatalogError::Conflict(_))));
+    let state = RunChange::State {
+        state: RunState::Cancelling,
+        error: None,
+    };
+    let change = ChangeRunOperation::new(record.run_id, vec![state]);
+    drive(change, context).await.unwrap();
+    let cancel = CancelRunOperation::for_job(&job).expect("a run");
+    let ended = drive(cancel, context).await.unwrap();
+    assert_eq!(ended.state, RunState::Cancelled);
+    let stored = stored_run(&runs, record.run_id).await;
+    assert_eq!(stored.state, RunState::Cancelled);
+    let stopped = drive(read_job_record(child_id), context).await.unwrap();
+    assert_eq!(stopped.map(|job| job.state), Some(JobState::Cancelled));
+    assert_eq!(CancelRunOperation::for_job(&local), None);
+}
+
+// A cancel of a queued run's job through the jobs route ends the run cancelled and stops the
+// child job of its task, as a run cancel does. A device run's child is a local job read back here.
+// A caller whose session a policy refuses the run write is refused, and nothing changes.
+#[tokio::test]
+async fn cancels_through_job() {
+    use super::cancel::CancelJobOperation;
+    use crate::jobs::job::cancel::RoutedCancelOutcome;
+    use crate::jobs::route::JobRouteError;
+    use crate::jobs::store::row_calls::{insert_job, read_job_record};
+    use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+    use aruna_core::structs::execution::job::identity::JobState;
+    use aruna_core::structs::execution::job::input::JobPayload;
+    use aruna_core::structs::execution::job::local::JobRecord;
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+    use aruna_runner::testing::read_value;
+
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let alice = runs.fixture.alice.user_id;
+    let mut record = runs.started().await;
+    let parent = run_job(&runs, &record).await.expect("the run's job");
+    record = stored_run(&runs, record.run_id).await;
+    record.local_only = true;
+    write(
+        context,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(record.run_id).to_vec(),
+        record.to_bytes().unwrap(),
+    )
+    .await;
+    let child_id = JobId::from_bytes([7; 16]);
+    let probe = JobPayload::Probe {
+        steps: 1,
+        step_sleep_ms: 0,
+        fail_at: None,
+        panic_at: None,
+        cleanup_marker: None,
+    };
+    let local = JobRecord::new(child_id, probe, alice, runs.fixture.node, 1, 1, None);
+    drive(insert_job(&local), context).await.unwrap();
+    let mut task = changed_task(&record, RunState::Running);
+    task.child_job_id = Some(child_id);
+    let change = ChangeRunOperation::new(record.run_id, vec![RunChange::Task(Box::new(task))]);
+    drive(change, context).await.unwrap();
+    let key = record.realm_id.as_bytes().to_vec();
+    let store = &context.storage_handle;
+    let row = read_value(store, REALM_CONFIG_KEYSPACE, key.clone()).await;
+    let mut config = RealmConfigDocument::from_bytes(&row.unwrap()).unwrap();
+    config.request_policies.push(RequestPolicy {
+        policy_id: Ulid::from_bytes([12; 16]),
+        name: "no assistant workflow writes".into(),
+        kind: PolicyKind::Deny,
+        when: None,
+        expression: "permission == 'write' && request.session.kind == 'assistant'".into(),
+        enabled: true,
+    });
+    let actor = Actor {
+        node_id: runs.fixture.node,
+        user_id: alice,
+        realm_id: record.realm_id,
+    };
+    let bytes = config.to_bytes(&actor).unwrap();
+    write(context, REALM_CONFIG_KEYSPACE, key, bytes).await;
+    let caller = |kind| {
+        let mut auth = runs.fixture.alice.clone();
+        auth.session = Some(SessionRef {
+            sid: "session".into(),
+            kind,
+            name: None,
+            via: None,
+        });
+        auth
+    };
+
+    let refused = CancelJobOperation::new(&caller(SessionKind::Assistant), parent, None, None, 5);
+    let answer = drive(refused, context).await;
+    assert_eq!(answer, Err(JobRouteError::Forbidden));
+    let kept = drive(read_job_record(parent), context).await.unwrap();
+    let kept = kept.expect("the run's job");
+    assert!(
+        kept.state == JobState::Queued && !kept.cancel_requested,
+        "{kept:?}"
+    );
+    let run = stored_run(&runs, record.run_id).await;
+    assert_eq!(run.state, record.state);
+
+    let cancel = CancelJobOperation::new(&caller(SessionKind::Portal), parent, None, None, 5);
+    let report = drive(cancel, context).await.unwrap();
+    let RoutedCancelOutcome::Requested(job) = &report.outcome else {
+        panic!("the job cancel is recorded: {report:?}");
+    };
+    assert_eq!(job.state, JobState::Cancelled);
+    let run = stored_run(&runs, record.run_id).await;
+    assert_eq!(run.state, RunState::Cancelled);
+    let stopped = drive(read_job_record(child_id), context).await.unwrap();
+    assert_eq!(stopped.map(|job| job.state), Some(JobState::Cancelled));
+}
+
 // A child that was not stopped is kept through the other stops, which include a cancelled task's
 // child and skip a succeeded one: the cancel answers unavailable and leaves the run cancelling,
 // even when its job already ended, so a repeated cancel stops the children again.
@@ -4137,4 +4303,47 @@ async fn run_reads_session() {
         let refused = matches!(answer, HostRpcResult::Failed(_));
         assert!(if allowed { passed } else { refused }, "{answer:?}");
     }
+}
+
+// Policy state that cannot be read is a fault to retry; only a real denial refuses the object.
+#[test]
+fn policy_fault_retried() {
+    use super::data::ObjectAccessOperation;
+    use aruna_core::bucket_read::GetBucketError;
+    use aruna_core::structs::identity::auth::Permission;
+    use aruna_core::structs::storage::blob::BucketInfo;
+    use aruna_core::structs::storage::format::Compression;
+    use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
+
+    let record = sample_run();
+    let auth = super::creator_auth(&record);
+    let info = BucketInfo {
+        group_id: Ulid::from_bytes([3; 16]),
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: record.created_by,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Compression::Off,
+        distribution: None,
+    };
+    let checked = |verdict: AuthorizeError| {
+        let target = ("bucket", "key");
+        let mut access =
+            ObjectAccessOperation::new(&auth, record.node_id, target, Permission::WRITE);
+        access.first().unwrap();
+        let found = child(Ok::<_, GetBucketError>(info.clone()));
+        access.next(found).unwrap();
+        access.next(child(Err::<(), _>(verdict)))
+    };
+    let down = PolicyEnforcementError::Unavailable("down".into());
+    let fault = checked(AuthorizeError::Policy(down));
+    assert!(matches!(fault, Err(CatalogError::Storage(_))), "{fault:?}");
+    let denied = PolicyEnforcementError::Denied {
+        name: "rule".into(),
+        reason: "no".into(),
+    };
+    let refused = checked(AuthorizeError::Policy(denied));
+    assert_eq!(refused, Err(CatalogError::Forbidden));
 }

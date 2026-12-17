@@ -11,6 +11,7 @@ use ulid::Ulid;
 
 use super::*;
 use crate::auth::RealmAuth;
+use crate::error::JsonBody;
 use crate::lookup::bucket_info;
 use crate::routes::storage::writes::{WriteObjectInput, store_text};
 use crate::tests::distributed::{
@@ -310,7 +311,7 @@ async fn nests_release_crates() {
         Extension(Some(ValidatedBearer::new_for_test("caller-token"))),
         HeaderMap::new(),
         Path(BUCKET.to_string()),
-        Json(request),
+        JsonBody(request),
     )
     .await
     .unwrap();

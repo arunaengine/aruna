@@ -985,7 +985,17 @@ external S3 bucket or folder in both directions: import runs index pre-existing 
 land under their own names, and Aruna never deletes files from the external bucket. Two linked rules
 cannot overlap inside the same bucket or reuse the default rule's bucket, and external storage paths
 are capped at 1024 bytes. Running `/data/buckets/{bucket}/storage/check` flags entries whose backing
-file disappeared, and cleanup removes those dangling entries.
+file disappeared, and cleanup removes those dangling entries. Cleanup checks each file again first
+with an existence request that reads no bytes, except for a version without a location record or
+whose storage record is gone: such a version stays broken from the records alone. It keeps files
+found at their place again, release crates and the versions they pin, every version on a User node
+or on a node the realm config does not list, and every version for which the node records another
+place for its bytes: another registered copy (a local copy, or a file a linked import registered for
+the version under a path its rule gives the key, a tagged copy included), the file it was imported
+from, or another version of the key with the same content. Two such versions keep each other even
+when both files are lost; remove one on purpose with an S3 delete that names its version id. The
+same bytes under another key are not looked for, and a key inside a folder of a discovery mapping
+keeps its versions.
 
 ### Referenced files vs. snapshots
 

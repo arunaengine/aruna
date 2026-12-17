@@ -417,6 +417,8 @@ wait_metadata() {
   local deadline=$((SECONDS + METADATA_TIMEOUT_SECS))
   local answer left
   local last="the raw view of the metadata document $DOCUMENT_ID was not read"
+  # The last summary answer is kept, so a wait that ends between the two reads still names it.
+  local summary="the summary of the metadata document $DOCUMENT_ID was not read"
   while true; do
     left=$((deadline - SECONDS))
     ((left > 0)) || die "$last after ${METADATA_TIMEOUT_SECS}s"
@@ -425,10 +427,11 @@ wait_metadata() {
     case "$answer" in
       *"projection state materialized")
         left=$((deadline - SECONDS))
-        last="the summary of the metadata document $DOCUMENT_ID was not read"
+        last="$summary"
         ((left > 0)) || die "$last after ${METADATA_TIMEOUT_SECS}s"
         answer="$(metadata_answer "" "$left")"
-        last="the summary of the metadata document $DOCUMENT_ID still $answer"
+        summary="the summary of the metadata document $DOCUMENT_ID still $answer"
+        last="$summary"
         [[ "$answer" != "answers 200" ]] || return 0
         ;;
       *"projection state failed") die "the metadata document $DOCUMENT_ID failed to materialize" ;;

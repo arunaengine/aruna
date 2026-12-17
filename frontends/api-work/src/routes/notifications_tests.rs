@@ -323,7 +323,7 @@ async fn bad_ids_rejected() {
     let error = mark_read(
         State(state),
         UnrestrictedAuth(auth_for(user_id, realm_id)),
-        Json(MarkReadRequest {
+        JsonBody(MarkReadRequest {
             ids: vec!["not-a-ulid".to_string()],
             up_to_ms: None,
         }),
@@ -341,7 +341,7 @@ async fn excess_ids_rejected() {
     let error = mark_read(
         State(state),
         UnrestrictedAuth(auth_for(user_id, realm_id)),
-        Json(MarkReadRequest {
+        JsonBody(MarkReadRequest {
             ids: (0..=MARK_MAX_IDS)
                 .map(|_| Ulid::generate().to_string())
                 .collect(),
@@ -396,7 +396,7 @@ async fn local_path_serves() {
     let (_, marked) = mark_read(
         State(state.clone()),
         UnrestrictedAuth(auth_for(user_id, realm_id)),
-        Json(MarkReadRequest {
+        JsonBody(MarkReadRequest {
             ids,
             up_to_ms: None,
         }),
@@ -877,7 +877,7 @@ async fn local_watch_crud() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(user_id, realm_id)),
         bearer(),
-        Json(CreateWatchRequest {
+        JsonBody(CreateWatchRequest {
             path_prefix: path_prefix.clone(),
             events: vec!["data_uploaded".to_string()],
         }),
@@ -934,7 +934,7 @@ async fn lists_unauthorized_watch() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(reader, realm_id)),
         bearer(),
-        Json(CreateWatchRequest {
+        JsonBody(CreateWatchRequest {
             path_prefix: format!("meta/{group_id}/"),
             events: vec!["metadata_created".to_string()],
         }),
@@ -990,7 +990,7 @@ async fn policy_denies_watches() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(user_id, realm_id)),
         bearer(),
-        Json(request()),
+        JsonBody(request()),
     )
     .await
     .expect("a group reader may create a watch");
@@ -1015,7 +1015,7 @@ async fn policy_denies_watches() {
         State(state),
         UnrestrictedAuth(auth_for(user_id, realm_id)),
         bearer(),
-        Json(request()),
+        JsonBody(request()),
     )
     .await
     .expect_err("the realm policy must deny watch creation");
@@ -1040,7 +1040,7 @@ async fn watch_requires_read() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(unauthorized, realm_id)),
         bearer(),
-        Json(CreateWatchRequest {
+        JsonBody(CreateWatchRequest {
             path_prefix: path_prefix.clone(),
             events: vec!["metadata_created".to_string()],
         }),
@@ -1056,7 +1056,7 @@ async fn watch_requires_read() {
         State(state),
         UnrestrictedAuth(auth_for(authorized, realm_id)),
         bearer(),
-        Json(CreateWatchRequest {
+        JsonBody(CreateWatchRequest {
             path_prefix: path_prefix.clone(),
             events: vec!["metadata_created".to_string()],
         }),
@@ -1085,7 +1085,7 @@ async fn watch_uses_canonical() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(unauthorized, realm_id)),
         bearer(),
-        Json(CreateWatchRequest {
+        JsonBody(CreateWatchRequest {
             path_prefix: path_prefix.clone(),
             events: vec!["data_uploaded".to_string()],
         }),
@@ -1098,7 +1098,7 @@ async fn watch_uses_canonical() {
         State(state),
         UnrestrictedAuth(auth_for(authorized, realm_id)),
         bearer(),
-        Json(CreateWatchRequest {
+        JsonBody(CreateWatchRequest {
             path_prefix: path_prefix.clone(),
             events: vec!["data_uploaded".to_string()],
         }),
@@ -1127,7 +1127,7 @@ async fn cross_group_watch() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(watcher, realm_id)),
         bearer(),
-        Json(CreateWatchRequest {
+        JsonBody(CreateWatchRequest {
             path_prefix: watch_resource_path(
                 credential_group,
                 bucket_node,
@@ -1190,7 +1190,7 @@ async fn missing_group_forbidden() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(caller, realm_id)),
         bearer(),
-        Json(CreateWatchRequest {
+        JsonBody(CreateWatchRequest {
             path_prefix: format!("meta/{}/datasets", Ulid::generate()),
             events: vec!["metadata_created".to_string()],
         }),
@@ -1203,7 +1203,7 @@ async fn missing_group_forbidden() {
         State(state),
         UnrestrictedAuth(auth_for(caller, realm_id)),
         bearer(),
-        Json(CreateWatchRequest {
+        JsonBody(CreateWatchRequest {
             path_prefix: format!("meta/{existing_group}/datasets"),
             events: vec!["metadata_created".to_string()],
         }),
@@ -1227,7 +1227,7 @@ async fn mixed_events_rejected() {
         State(state),
         UnrestrictedAuth(auth_for(user_id, realm_id)),
         bearer(),
-        Json(CreateWatchRequest {
+        JsonBody(CreateWatchRequest {
             path_prefix,
             events,
         }),
@@ -1247,7 +1247,7 @@ async fn watch_validates_input() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(user_id, realm_id)),
         bearer(),
-        Json(CreateWatchRequest {
+        JsonBody(CreateWatchRequest {
             path_prefix: String::new(),
             events: vec!["metadata_created".to_string()],
         }),
@@ -1260,7 +1260,7 @@ async fn watch_validates_input() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(user_id, realm_id)),
         bearer(),
-        Json(CreateWatchRequest {
+        JsonBody(CreateWatchRequest {
             path_prefix: "/bucket".to_string(),
             events: vec!["metadata_created".to_string()],
         }),
@@ -1273,7 +1273,7 @@ async fn watch_validates_input() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(user_id, realm_id)),
         bearer(),
-        Json(CreateWatchRequest {
+        JsonBody(CreateWatchRequest {
             path_prefix: "bucket".to_string(),
             events: Vec::new(),
         }),
@@ -1286,7 +1286,7 @@ async fn watch_validates_input() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(user_id, realm_id)),
         bearer(),
-        Json(CreateWatchRequest {
+        JsonBody(CreateWatchRequest {
             path_prefix: "bucket".to_string(),
             events: vec!["not_an_event".to_string()],
         }),
@@ -1299,7 +1299,7 @@ async fn watch_validates_input() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(user_id, realm_id)),
         bearer(),
-        Json(CreateWatchRequest {
+        JsonBody(CreateWatchRequest {
             path_prefix: "reports".to_string(),
             events: vec!["data_uploaded".to_string()],
         }),
@@ -1313,7 +1313,7 @@ async fn watch_validates_input() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(user_id, realm_id)),
         bearer(),
-        Json(CreateWatchRequest {
+        JsonBody(CreateWatchRequest {
             path_prefix: format!("meta/{group_id}"),
             events: vec!["metadata_created".to_string()],
         }),
@@ -1326,7 +1326,7 @@ async fn watch_validates_input() {
         State(state),
         UnrestrictedAuth(auth_for(user_id, realm_id)),
         bearer(),
-        Json(CreateWatchRequest {
+        JsonBody(CreateWatchRequest {
             path_prefix: format!("meta/{group_id}/datasets/proteomics/"),
             events: vec!["metadata_created".to_string()],
         }),

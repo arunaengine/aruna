@@ -189,7 +189,7 @@ impl Operation for ProcessMigrationsOperation {
             }
             RunStep::Transitions => {
                 self.take_wait(result)?;
-                let checks = ProcessChecksOperation::new();
+                let checks = ProcessChecksOperation::new(self.serving.map(|(_, realm)| realm));
                 self.call(RunStep::Checks, IoCall::child(checks))
             }
             RunStep::Checks => {

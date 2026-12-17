@@ -14,9 +14,10 @@ use ulid::Ulid;
 use super::fixtures::{CANARY, auth, create, setup_state};
 use super::{group, node, realm, user, *};
 use crate::auth::UnrestrictedAuth;
+use crate::error::JsonBody;
 
-fn rotate() -> Json<RotateSecretRequest> {
-    Json(RotateSecretRequest {
+fn rotate() -> JsonBody<RotateSecretRequest> {
+    JsonBody(RotateSecretRequest {
         fields: [("token".to_string(), "canary-route-4e2".to_string())].into(),
     })
 }
@@ -157,7 +158,7 @@ async fn realm_secret_flow() {
         create("a"),
     );
     let (_, Json(created)) = created.await.unwrap();
-    let replace = Json(ReplaceSecretRequest {
+    let replace = JsonBody(ReplaceSecretRequest {
         description: "Renamed".to_string(),
         settings: BTreeMap::new(),
         uses: Vec::new(),

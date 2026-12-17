@@ -22,7 +22,7 @@ use super::catalog_error;
 use super::run_wire::WorkflowRunRequest;
 use super::runs::run_request;
 use crate::auth::{RealmAuth, ValidatedBearer};
-use crate::error::{ErrorResponse, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerResult};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -149,7 +149,7 @@ pub async fn plan_run(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<WorkflowRunRequest>,
+    JsonBody(request): JsonBody<WorkflowRunRequest>,
 ) -> ServerResult<Json<RunPlanBody>> {
     let token = crate::jobs::forwarded_job_auth(bearer)?;
     let request = run_request(&state, request, None)?;

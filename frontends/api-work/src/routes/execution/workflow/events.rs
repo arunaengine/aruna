@@ -56,8 +56,8 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
   step summary and `task` frames a task, as the other run routes return them.
 - `?after=<seq>` or the `Last-Event-ID` header continue after that event; the larger wins. The
   stored events after it are sent first, then each new one as the run stores it.
-- The stream ends cleanly once the run ended and every event was sent; a client reconnects only
-  while the run is active.
+- The stream ends cleanly once the run ended or turned `unknown` and every event was sent; a
+  client reconnects only while the run is active.
 - An idle stream sends a comment every 20 s."#,
     params(
         ("run_id" = String, Path, description = "Run id, as a 26-character ULID"),
@@ -116,7 +116,8 @@ struct Follow {
 impl Follow {
     fn take(&mut self, batch: EventBatch) {
         self.more = batch.more;
-        self.done = batch.record.state.is_terminal() && !batch.more;
+        // An unknown run stores no more events either, until someone resumes it.
+        self.done = !batch.record.state.is_active() && !batch.more;
         if let Some(last) = batch.events.last() {
             self.after = last.seq;
         }

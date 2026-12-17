@@ -15,7 +15,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::auth::RealmAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -164,13 +164,13 @@ pub struct ParserTestResponse {
                 "target": "key"
             }]
         })),
-        (status = 400, description = "Invalid rule", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or invalid rule", body = ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
 pub async fn test_rules(
     _: RealmAuth,
-    Json(request): Json<ParserTestRequest>,
+    JsonBody(request): JsonBody<ParserTestRequest>,
 ) -> ServerResult<Json<ParserTestResponse>> {
     let parser = CompiledParser::compile(&request.parser.into())
         .map_err(|error| ServerError::BadRequestReason(error.to_string()))?;

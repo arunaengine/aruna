@@ -10,8 +10,8 @@ use aruna_core::user::id::UserId;
 use axum::http::StatusCode;
 use ulid::Ulid;
 
-fn body() -> Json<PortalFeatures> {
-    Json(PortalFeatures {
+fn body() -> JsonBody<PortalFeatures> {
+    JsonBody(PortalFeatures {
         features: BTreeMap::from([("compute".to_string(), false)]),
     })
 }
@@ -68,7 +68,7 @@ async fn member_cannot_replace() {
 #[tokio::test]
 async fn rejects_invalid_name() {
     let (_dir, state, admin) = admin_state().await;
-    let invalid = Json(PortalFeatures {
+    let invalid = JsonBody(PortalFeatures {
         features: BTreeMap::from([("Compute".to_string(), false)]),
     });
     let error = set_portal_features(

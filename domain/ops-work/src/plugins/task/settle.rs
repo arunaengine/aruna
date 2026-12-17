@@ -112,6 +112,10 @@ impl Operation for SettleTask {
     }
 
     fn first(&mut self) -> SettleNext {
+        // A settled row is decided from the work row alone, so its task row is not read.
+        if self.row.state == WorkState::Settled {
+            return self.decide();
+        }
         let read = read_call(vec![task_place(self.install_id, self.row.work_id)]);
         Ok(Next::Call(read))
     }

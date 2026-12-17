@@ -42,7 +42,7 @@ use super::visit::{
     TicketResponse, VisitListQuery, VisitListing, authorize_object, head_version, list_below,
     sign_ticket, unavailable, visit_scope, visited_link,
 };
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::server::state::ServerState;
 
@@ -208,7 +208,7 @@ pub async fn list_part(
     request_body(content = DatasetTicketRequest, example = json!({"entity_id": "https://w3id.org/aruna/data/<blake3>"})),
     responses(
         (status = 200, description = "The download URL path", body = TicketResponse, example = json!({"path": "/api/v1/shares/download?ticket=<single-use-ticket>", "expires_at": "2026-10-31T10:01:00Z"})),
-        (status = 400, description = "Malformed name, or `not_dataset`", body = ErrorResponse),
+        (status = 400, description = "Malformed body, malformed name, or `not_dataset`", body = ErrorResponse),
         (status = 404, description = "`share_unavailable`, or the dataset names no such file here", body = ErrorResponse)
     ),
     security(("share_token" = []))
@@ -216,7 +216,7 @@ pub async fn list_part(
 pub async fn dataset_ticket(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(request): Json<DatasetTicketRequest>,
+    JsonBody(request): JsonBody<DatasetTicketRequest>,
 ) -> ServerResult<Json<TicketResponse>> {
     let (link, visit_end) = visited_link(&state, &headers).await?;
     let part = named_part(&state, &link, &request.entity_id).await?;

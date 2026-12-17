@@ -4,7 +4,7 @@
 
 use crate::auth::UnrestrictedAuth;
 use crate::auth::{ValidatedBearer, ensure_permission, ensure_permission_with};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::routes::storage::blobs::plaintext_holder;
 use crate::server::state::ServerState;
@@ -340,7 +340,7 @@ node checks WRITE on the target bucket before it accepts its half of the relatio
                 }
             })
         ),
-        (status = 400, description = "The endpoints are identical, a bucket name is empty or contains `/`, the bucket is a workspace bucket, the prefix is not a confined relative path, or the target node id does not parse", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the endpoints are identical, a bucket name is empty or contains `/`, the bucket is a workspace bucket, the prefix is not a confined relative path, or the target node id does not parse", body = ErrorResponse),
         (
             status = 403,
             description = "Token from another realm or path-restricted, no READ on the source bucket, the target node refused the mirror, `not_holder` when `plaintext` is set and the caller is no current key holder of the encrypted source bucket, or `plaintext_required` when the encrypted source would copy into a bucket of this node that does not encrypt",
@@ -366,7 +366,7 @@ pub async fn create_sync(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<CreateSyncRequest>,
+    JsonBody(request): JsonBody<CreateSyncRequest>,
 ) -> ServerResult<(StatusCode, Json<SyncRelationshipResponse>)> {
     let bearer = bearer.ok_or(ServerError::Unauthorized)?;
     validate_endpoint(&request.source.bucket, request.source.prefix.as_deref())?;
@@ -787,7 +787,7 @@ creator may change a relationship, and READ on the source bucket is checked as w
                 }
             })
         ),
-        (status = 400, description = "The path segment is not a valid relationship ULID, or the relationship is in reference mode and the request asked for anything other than preserve", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the path segment is not a valid relationship ULID, or the relationship is in reference mode and the request asked for anything other than preserve", body = ErrorResponse),
         (status = 403, description = "Token from another realm or path-restricted, the relationship was created by another user, or no READ on the source bucket", body = ErrorResponse),
         (status = 404, description = "This node holds no source-side relationship with that id, or the source bucket has gone", body = ErrorResponse),
         (status = 500, description = "The change could not be stored, or a resume stored the new state but failed to queue its catch-up backfill; that backfill is then queued with the run endpoint", body = ErrorResponse),
@@ -800,7 +800,7 @@ pub async fn update_sync(
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path(id): Path<String>,
-    Json(request): Json<UpdateSyncRequest>,
+    JsonBody(request): JsonBody<UpdateSyncRequest>,
 ) -> ServerResult<Json<SyncRelationshipResponse>> {
     let bearer = bearer.ok_or(ServerError::Unauthorized)?;
     let id = parse_id(&id)?;

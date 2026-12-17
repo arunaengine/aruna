@@ -10,7 +10,7 @@ use super::super::encryption::{
 };
 use super::super::routing::ensure_group_admin;
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
@@ -302,7 +302,7 @@ pub async fn unlock_bucket(
     ),
     responses(
         (status = 200, description = "The unlock state", body = UnlockView, example = json!({ "state": "unlocked", "lock_reason": null, "locked_at_ms": null, "session_id": "01JAMXR0C8M7T2D4WQ3V9KX6EZ", "unlocked_at_ms": 1790000000000_u64, "deadline_ms": 1790003600000_u64, "max_deadline_ms": 1790007200000_u64 })),
-        (status = 400, description = "`invalid_duration` or an invalid session id", body = ErrorResponse),
+        (status = 400, description = "Malformed body, `invalid_duration` or an invalid session id", body = ErrorResponse),
         (status = 403, description = "The caller holds no key of this bucket", body = ErrorResponse),
         (status = 404, description = "Bucket not found on this node", body = ErrorResponse),
         (status = 409, description = "`session_mismatch`, `bucket_locked` or `not_encrypted`", body = ErrorResponse)
@@ -313,7 +313,7 @@ pub async fn extend_unlock(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(bucket): Path<String>,
-    Json(request): Json<ExtendRequest>,
+    JsonBody(request): JsonBody<ExtendRequest>,
 ) -> ServerResult<Json<UnlockView>> {
     let session_id = parse_ulid(&request.session_id, "session_id")?;
     let group_id = bucket_info(&state, &bucket).await?.group_id;
@@ -458,7 +458,7 @@ group's admin path.
     request_body(content = GrantRequest, example = json!({ "user_id": "01JAMXS1P3T9V6Q8W2Y4Z7B5CD@realm" })),
     responses(
         (status = 200, description = "The new holder", body = HolderView, example = json!({ "user_id": "01JAMXS1P3T9V6Q8W2Y4Z7B5CD@realm", "name": null, "origin": "explicit", "state": "ready", "has_recovery": true, "granted_by": "01JAMXS1P3T9V6Q8W2Y4Z7B5CE@realm", "granted_at_ms": 1790000000000_u64 })),
-        (status = 400, description = "Invalid user id", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or invalid user id", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group admin path", body = ErrorResponse),
         (status = 404, description = "Bucket not found on this node", body = ErrorResponse),
         (status = 409, description = "`not_encrypted`", body = ErrorResponse)
@@ -469,7 +469,7 @@ pub async fn grant_holder(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(bucket): Path<String>,
-    Json(request): Json<GrantRequest>,
+    JsonBody(request): JsonBody<GrantRequest>,
 ) -> ServerResult<Json<HolderView>> {
     let user_id = parse_user(&request.user_id)?;
     // Anonymous identities of any realm never hold a key.
@@ -677,6 +677,7 @@ group's admin path.
     request_body(content = RotateRequest, example = json!({ "expected_generation": 1 })),
     responses(
         (status = 200, description = "The status after the rotation started", body = EncryptionStatus, example = json!({ "bucket": "research-raw", "mode": "node_managed", "bucket_id": "01JAMXQ7B1D7Q8E7Q2F3R8Z9KC", "storage_generation": 1, "key_generation": 1, "public_key": "qL3UuCZ0XkWbQZ2yZ8m1qL3UuCZ0XkWbQZ2yZ8m1qL0=", "fingerprint": "5d1c0a6f9e1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5", "cipher": "chacha20_poly1305", "block_keys": "content_derived", "max_unlock_ms": null, "unlock": { "state": "unlocked", "lock_reason": null, "locked_at_ms": null, "session_id": "01JAMXR0C8M7T2D4WQ3V9KX6EZ", "unlocked_at_ms": 1790000000000_u64, "deadline_ms": null, "max_deadline_ms": null }, "generations": [], "holders": { "ready": 2, "pending": 0, "missing_key": 0 }, "recovery": { "state": "met", "ready_holders": 2, "ready_with_recovery": 1 }, "transition": null, "abe": null, "caller": { "holder": true, "ready_copy": true, "admin": true } })),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group admin path", body = ErrorResponse),
         (status = 404, description = "Bucket not found on this node", body = ErrorResponse),
         (status = 409, description = "`stale_generation`, `bucket_locked`, `open_uploads`, `recovery_unmet` or `transition_running`", body = ErrorResponse)
@@ -687,7 +688,7 @@ pub async fn rotate_key(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(bucket): Path<String>,
-    Json(request): Json<RotateRequest>,
+    JsonBody(request): JsonBody<RotateRequest>,
 ) -> ServerResult<Json<EncryptionStatus>> {
     let group_id = bucket_info(&state, &bucket).await?.group_id;
     ensure_group_admin(&state, &auth, group_id).await?;

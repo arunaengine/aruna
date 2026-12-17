@@ -340,7 +340,7 @@ fn openapi_lists_objects() {
 mod mint {
     use super::super::{ObjectPlacementRequest, mint_object_placement};
     use crate::auth::{RealmAuth, ValidatedBearer};
-    use crate::error::ServerError;
+    use crate::error::{JsonBody, ServerError};
     use crate::lookup::bucket_info;
     use crate::routes::storage::writes::{WriteObjectInput, store_text};
     use crate::tests::distributed::{
@@ -352,7 +352,6 @@ mod mint {
     use aruna_core::structs::identity::auth::AuthContext;
     use aruna_core::structs::storage::blob::{BlobHeadKey, CurrentVersionPointer};
     use axum::Extension;
-    use axum::Json;
     use axum::extract::{Path, State};
     use axum::http::{HeaderMap, StatusCode};
     use ulid::Ulid;
@@ -378,7 +377,7 @@ mod mint {
             Extension(Some(ValidatedBearer::new_for_test("caller-token"))),
             HeaderMap::new(),
             Path(BUCKET.to_string()),
-            Json(request),
+            JsonBody(request),
         )
         .await?;
         Ok(minted.0)
@@ -470,13 +469,12 @@ mod mint {
 mod runs {
     use super::super::{BulkRunRequest, BulkRunResponse, run_bucket_placement};
     use crate::auth::{RealmAuth, ValidatedBearer};
-    use crate::error::ServerError;
+    use crate::error::{JsonBody, ServerError};
     use crate::tests::distributed::{
         BUCKET, CLOSED_API, Node, PEER, advertise, distribute, mock_peer, node_id, node_state,
         publish_api, replicate,
     };
     use axum::Extension;
-    use axum::Json;
     use axum::extract::{Path, State};
     use axum::http::{HeaderMap, StatusCode};
     use ulid::Ulid;
@@ -496,7 +494,7 @@ mod runs {
             Extension(Some(ValidatedBearer::new_for_test("caller-token"))),
             Path(BUCKET.to_string()),
             HeaderMap::new(),
-            Json(request),
+            JsonBody(request),
         )
         .await?;
         Ok(answer.0)

@@ -106,7 +106,7 @@ mod coverage {
             State(node.state.clone()),
             RealmAuth(auth.clone()),
             Extension(Some(ValidatedBearer::new_for_test("caller-token"))),
-            Json(request),
+            JsonBody(request),
         )
         .await?;
         Ok(answer)
@@ -152,7 +152,7 @@ mod coverage {
             State(node.state.clone()),
             RealmAuth(node.owner.clone()),
             axum::extract::Path(BUCKET.into()),
-            Json(DeleteImpactRequest {
+            JsonBody(DeleteImpactRequest {
                 kind: "bucket".into(),
                 key: String::new(),
                 limit: None,

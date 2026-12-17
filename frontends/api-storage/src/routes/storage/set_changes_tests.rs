@@ -29,7 +29,7 @@ async fn settings(
         RealmAuth(crate::auth::require_realm_auth(&node.state, auth.cloned())?),
         bearer(),
         Path((node.group_id, set_id)),
-        Json(request),
+        JsonBody(request),
     )
     .await
 }
@@ -130,7 +130,7 @@ async fn member_changes_refused() {
             RealmAuth(node.owner.clone()),
             bearer(),
             Path((node.group_id, set_id)),
-            Json(request),
+            JsonBody(request),
         )
     };
     let request = JoinRequest {
@@ -174,7 +174,7 @@ async fn transfers_refused() {
             RealmAuth(node.owner.clone()),
             bearer(),
             Path((node.group_id, set_id)),
-            Json(request),
+            JsonBody(request),
         )
     };
     let range = &snapshot.config.ranges[0];
@@ -231,7 +231,7 @@ async fn copy_waits_fill() {
             RealmAuth(auth.clone()),
             bearer(),
             Path((node.group_id, set_id)),
-            Json(request),
+            JsonBody(request),
         )
     };
     let (lower, peer) = (snapshot.config.ranges[0].range_id, peer_member(&snapshot));
@@ -269,7 +269,7 @@ async fn copy_waits_fill() {
         RealmAuth(node.owner.clone()),
         bearer(),
         Path((node.group_id, set_id)),
-        Json(TransferRequest {
+        JsonBody(TransferRequest {
             range_id: lower.to_string(),
             to: peer.to_string(),
             role: RoleName::Replica,
@@ -305,7 +305,7 @@ async fn split(
         RealmAuth(node.owner.clone()),
         bearer(),
         Path((node.group_id, set_id)),
-        Json(request),
+        JsonBody(request),
     )
     .await
     .map(|Json(answer)| answer)

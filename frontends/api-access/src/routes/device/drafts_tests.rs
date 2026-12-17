@@ -4,7 +4,7 @@
 
 use super::{DeviceDraft, preview_draft};
 use crate::auth::OwnerAuth;
-use crate::error::ServerError;
+use crate::error::{JsonBody, ServerError};
 use crate::metadata::model::ProfilePreviewRequest;
 use crate::server::state::ServerState;
 use aruna_core::effects::StorageEffect;
@@ -100,7 +100,7 @@ async fn preview_refuses_group() {
     let result = preview_draft(
         State(state),
         OwnerAuth(auth),
-        Json(ProfilePreviewRequest {
+        JsonBody(ProfilePreviewRequest {
             rocrate: serde_json::json!({
                 "@context": "https://w3id.org/ro/crate/1.2/context",
                 "@graph": []
@@ -119,7 +119,7 @@ async fn preview_marks_unchecked() {
     let (_dir, state, auth) = user_node().await;
     let file = format!("https://w3id.org/aruna/data/{}", "09".repeat(32));
     let (_, Json(preview)) = preview_draft(
-            State(state), OwnerAuth(auth), Json(ProfilePreviewRequest {
+            State(state), OwnerAuth(auth), JsonBody(ProfilePreviewRequest {
                 rocrate: serde_json::json!({
                     "@context": "https://w3id.org/ro/crate/1.3/context",
                     "@graph": [

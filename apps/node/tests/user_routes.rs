@@ -7,6 +7,7 @@ use aruna::inbound::{IncomingFixture, initialize_incoming_fixture};
 use aruna::tasks::incoming::restore::start_task_queues;
 use aruna_api::auth::{OidcValidator, handle_token};
 use aruna_api::auth::{RealmAuth, TokenAuth};
+use aruna_api::error::JsonBody;
 use aruna_api::routes::access::sessions::{CreateSessionRequest, CreateSessionResponse};
 use aruna_api::server::Server;
 use aruna_api::server::ServerConfig;
@@ -1332,7 +1333,7 @@ async fn policy_denies_update() {
         axum::extract::State(node.state.clone()),
         RealmAuth(admin.clone()),
         axum::extract::Path(target.id.clone()),
-        axum::Json(rename("FirstRename")),
+        JsonBody(rename("FirstRename")),
     )
     .await;
     assert!(matches!(allowed, Ok((StatusCode::OK, _))));
@@ -1343,7 +1344,7 @@ async fn policy_denies_update() {
         axum::extract::State(node.state.clone()),
         RealmAuth(admin.clone()),
         axum::extract::Path(target.id.clone()),
-        axum::Json(rename("SecondRename")),
+        JsonBody(rename("SecondRename")),
     )
     .await;
     assert!(matches!(

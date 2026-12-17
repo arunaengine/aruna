@@ -7,7 +7,7 @@ use super::{
     get_renames, list_group_imports, run_import, start_renames, update_import,
 };
 use crate::auth::RealmAuth;
-use crate::error::ServerError;
+use crate::error::{JsonBody, ServerError};
 use crate::tests::storage_routing::{TestState, setup_state};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
@@ -91,7 +91,7 @@ async fn requires_group_admin() {
     )
     .await;
     assert!(matches!(listed, Err(ServerError::Forbidden)));
-    let body = Json(request(&test, Ulid::generate(), ""));
+    let body = JsonBody(request(&test, Ulid::generate(), ""));
     let created = create_import(
         State(test.state.clone()),
         RealmAuth(other()),
@@ -107,7 +107,7 @@ async fn requires_group_admin() {
     )
     .await;
     assert!(matches!(read, Err(ServerError::Forbidden)));
-    let body = Json(UpdateImportRequest {
+    let body = JsonBody(UpdateImportRequest {
         schedule: None,
         write_pattern: None,
     });
@@ -137,7 +137,7 @@ async fn rejects_bad_input() {
     let auth = || test.auth.clone();
     let group = || Path(test.group_id.to_string());
 
-    let folder = Json(request(&test, backend_id, "raw"));
+    let folder = JsonBody(request(&test, backend_id, "raw"));
     let result = create_import(
         State(test.state.clone()),
         RealmAuth(auth()),
@@ -153,7 +153,7 @@ async fn rejects_bad_input() {
         State(test.state.clone()),
         RealmAuth(auth()),
         group(),
-        Json(scheduled),
+        JsonBody(scheduled),
     )
     .await;
     assert!(matches!(result, Err(ServerError::BadRequestMessage(_))));
@@ -164,7 +164,7 @@ async fn rejects_bad_input() {
         State(test.state.clone()),
         RealmAuth(auth()),
         group(),
-        Json(pattern),
+        JsonBody(pattern),
     )
     .await;
     assert!(matches!(result, Err(ServerError::BadRequestMessage(_))));
@@ -175,12 +175,12 @@ async fn rejects_bad_input() {
         State(test.state.clone()),
         RealmAuth(auth()),
         group(),
-        Json(reserved),
+        JsonBody(reserved),
     )
     .await;
     assert!(matches!(result, Err(ServerError::BadRequestMessage(_))));
 
-    let unknown = Json(request(&test, Ulid::generate(), "raw/"));
+    let unknown = JsonBody(request(&test, Ulid::generate(), "raw/"));
     let result = create_import(
         State(test.state.clone()),
         RealmAuth(auth()),
@@ -202,7 +202,7 @@ async fn manages_rule() {
     let auth = || test.auth.clone();
     let group = test.group_id.to_string();
 
-    let body = Json(request(&test, backend_id, "raw/"));
+    let body = JsonBody(request(&test, backend_id, "raw/"));
     let (status, Json(created)) = create_import(
         State(test.state.clone()),
         RealmAuth(auth()),
@@ -228,7 +228,7 @@ async fn manages_rule() {
 
     let rule = || Path((group.clone(), created.import_id.clone()));
     let body = |write_pattern: Option<&str>| {
-        Json(UpdateImportRequest {
+        JsonBody(UpdateImportRequest {
             schedule: Some("0 3 * * *".to_string()),
             write_pattern: write_pattern.map(str::to_string),
         })
@@ -335,7 +335,7 @@ async fn starts_renames() {
     let backend_id = register_backend(&test).await;
     let auth = || test.auth.clone();
     let group = test.group_id.to_string();
-    let body = Json(request(&test, backend_id, "raw/"));
+    let body = JsonBody(request(&test, backend_id, "raw/"));
     let (_, Json(created)) = create_import(
         State(test.state.clone()),
         RealmAuth(auth()),
@@ -434,7 +434,7 @@ async fn starts_renames() {
     .unwrap();
     assert!(found.progress.is_some());
     // A running rename keeps the pattern its files are read with.
-    let body = Json(UpdateImportRequest {
+    let body = JsonBody(UpdateImportRequest {
         schedule: None,
         write_pattern: Some("{dir}{id}_{name}".to_string()),
     });
@@ -458,7 +458,7 @@ async fn routes_new_uploads() {
         State(test.state.clone()),
         RealmAuth(auth()),
         group(),
-        Json(body),
+        JsonBody(body),
     )
     .await
     .unwrap();
@@ -483,7 +483,7 @@ async fn routes_new_uploads() {
         State(test.state.clone()),
         RealmAuth(auth()),
         group(),
-        Json(other),
+        JsonBody(other),
     )
     .await;
     assert!(matches!(result, Err(ServerError::Conflict(_))));
@@ -495,7 +495,7 @@ async fn routes_new_uploads() {
         State(test.state.clone()),
         RealmAuth(auth()),
         group(),
-        Json(plain),
+        JsonBody(plain),
     )
     .await
     .unwrap();

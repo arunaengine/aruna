@@ -36,7 +36,7 @@ use utoipa_axum::routes;
 
 use crate::auth::RealmAuth;
 use crate::auth::{ensure_permission, require_unrestricted_auth};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::actor;
 use crate::server::state::ServerState;
 
@@ -290,7 +290,7 @@ relays it to one.
     responses(
         (status = 200, description = "The summary of a preview", body = InstallSummary, example = json!(view_example()["summary"])),
         (status = 201, description = "The active install", body = InstallView, example = json!(view_example())),
-        (status = 400, description = "Invalid settings or grants, or the plugin cannot be installed yet", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid settings or grants, or the plugin cannot be installed yet", body = ErrorResponse),
         (status = 403, description = "Caller is not a group admin or lacks a granted right", body = ErrorResponse),
         (status = 404, description = "No published version matches", body = ErrorResponse),
         (status = 409, description = "The id belongs to another request, or a step failed", body = ErrorResponse),
@@ -303,7 +303,7 @@ pub async fn install(
     RealmAuth(auth): RealmAuth,
     Path(name): Path<String>,
     Query(query): Query<InstallQuery>,
-    Json(body): Json<InstallBody>,
+    JsonBody(body): JsonBody<InstallBody>,
 ) -> ServerResult<Response> {
     let group_id = parse_id(&body.group)?;
     ensure_admin(&state, &auth, group_id).await?;
@@ -731,7 +731,7 @@ mod tests {
         let (ctx, realm_id) = (state.get_ctx(), state.get_realm_id());
         // A session restricted to the group's administration passes the admin check only.
         let id = Path(install_id.to_string());
-        let body = Json(GrantsBody {
+        let body = JsonBody(GrantsBody {
             grants: BTreeMap::new(),
             expected_revision: None,
         });
@@ -778,7 +778,7 @@ mod tests {
             State(state.clone()),
             RealmAuth(admin.clone()),
             id,
-            Json(grants),
+            JsonBody(grants),
         );
         assert!(matches!(refused.await, Err(ServerError::Conflict(_))));
         let version = VersionBody {
@@ -787,7 +787,12 @@ mod tests {
             expected_revision: Some(before.revision + 1),
         };
         let id = Path(install_id.to_string());
-        let refused = put_version(State(state.clone()), RealmAuth(admin), id, Json(version));
+        let refused = put_version(
+            State(state.clone()),
+            RealmAuth(admin),
+            id,
+            JsonBody(version),
+        );
         assert!(matches!(refused.await, Err(ServerError::Conflict(_))));
         let after = read_config(&ctx, realm_id).await.unwrap();
         assert_eq!(after.installs, vec![before]);

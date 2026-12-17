@@ -8,7 +8,7 @@ use super::versions::{
     expected, failure, named_view, version_view,
 };
 use crate::auth::{RealmAuth, UnrestrictedAuth};
-use crate::error::{ServerError, ServerResult};
+use crate::error::{JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_ops_data::git::GitError;
 use aruna_ops_data::git::merge::{self, Merged};
@@ -102,7 +102,7 @@ pub async fn branches(
     params(("document_id" = String, Path, description = "Metadata document ID")),
     request_body = CreateBranch,
     responses((status = 201, description = "Branch created", body = NamedView),
-              (status = 400, description = "Invalid or reserved name"),
+              (status = 400, description = "Malformed body, invalid or reserved name"),
               (status = 403, description = "Access denied"),
               (status = 404, description = "Start version missing"),
               (status = 409, description = "The branch already exists")))]
@@ -110,7 +110,7 @@ pub async fn create_branch(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(id): Path<Ulid>,
-    Json(request): Json<CreateBranch>,
+    JsonBody(request): JsonBody<CreateBranch>,
 ) -> ServerResult<Response> {
     let name = format!("refs/heads/{}", request.name);
     let change = versions::change_ref(
@@ -183,7 +183,7 @@ pub async fn delete_branch(
            ("If-Match" = Option<String>, Header, description = "Expected head version")),
     request_body = EditDraft,
     responses((status = 200, description = "The branch's new head version", body = VersionView),
-              (status = 400, description = "Protected branch or metadata that cannot become an ARC"),
+              (status = 400, description = "Malformed body, protected branch or metadata that cannot become an ARC"),
               (status = 403, description = "Access denied"),
               (status = 404, description = "Branch missing"),
               (status = 409, description = "A changed file is locked by another user"),
@@ -193,7 +193,7 @@ pub async fn edit(
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path((id, name)): Path<(Ulid, String)>,
     headers: HeaderMap,
-    Json(request): Json<EditDraft>,
+    JsonBody(request): JsonBody<EditDraft>,
 ) -> ServerResult<Response> {
     if !request.rocrate.is_object() {
         return Err(ServerError::BadRequestMessage(
@@ -227,7 +227,7 @@ pub async fn edit(
            ("If-Match" = Option<String>, Header, description = "Expected head version of the target branch")),
     request_body = MergeBranch,
     responses((status = 200, description = "Merged", body = MergeView),
-              (status = 400, description = "Target is protected or merged metadata cannot become an ARC"),
+              (status = 400, description = "Malformed body, target is protected or merged metadata cannot become an ARC"),
               (status = 403, description = "Access denied"),
               (status = 404, description = "Branch missing"),
               (status = 409, description = "Conflicting properties or files", body = MergeConflictView),
@@ -237,7 +237,7 @@ pub async fn merge(
     RealmAuth(auth): RealmAuth,
     Path((id, name)): Path<(Ulid, String)>,
     headers: HeaderMap,
-    Json(request): Json<MergeBranch>,
+    JsonBody(request): JsonBody<MergeBranch>,
 ) -> ServerResult<Response> {
     let merge = merge::merge(
         &git_node(&state),
@@ -287,7 +287,7 @@ pub async fn tags(
     params(("document_id" = String, Path, description = "Metadata document ID")),
     request_body = CreateTag,
     responses((status = 201, description = "Tag created", body = NamedView),
-              (status = 400, description = "Invalid name"),
+              (status = 400, description = "Malformed body, or invalid name"),
               (status = 403, description = "Access denied"),
               (status = 404, description = "Version missing"),
               (status = 409, description = "The tag already exists")))]
@@ -295,7 +295,7 @@ pub async fn create_tag(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(id): Path<Ulid>,
-    Json(request): Json<CreateTag>,
+    JsonBody(request): JsonBody<CreateTag>,
 ) -> ServerResult<Response> {
     let change = versions::change_ref(
         &git_node(&state),

@@ -4,7 +4,7 @@
 
 use super::routing::ensure_group_admin;
 use crate::auth::RealmAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
@@ -261,7 +261,7 @@ pub async fn get_bucket_compression(
             body = BucketCompressionResponse,
             example = json!({ "bucket": "research-raw", "mode": "zstd", "level": 9 })
         ),
-        (status = 400, description = "Unknown mode, a level outside 1 to 22, or a level with `off`", body = ErrorResponse),
+        (status = 400, description = "Malformed body, unknown mode, a level outside 1 to 22, or a level with `off`", body = ErrorResponse),
         (status = 403, description = "Token from another realm, or no WRITE on the group admin path", body = ErrorResponse),
         (status = 404, description = "Bucket not found on this node, or no longer owned by the authorized group", body = ErrorResponse),
         (status = 409, description = "`transition_running`: an encryption transition of the bucket is unfinished; `bucket_busy`: the save kept conflicting with the running re-encoding", body = ErrorResponse)
@@ -272,7 +272,7 @@ pub async fn put_bucket_compression(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(bucket): Path<String>,
-    Json(request): Json<BucketCompressionRequest>,
+    JsonBody(request): JsonBody<BucketCompressionRequest>,
 ) -> ServerResult<Json<BucketCompressionResponse>> {
     let compression = Compression::try_from(request)?;
     let group_id = drive(GetBucketOperation::new(bucket.clone()), &state.get_ctx())

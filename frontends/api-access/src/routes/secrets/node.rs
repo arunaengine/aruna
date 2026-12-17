@@ -25,7 +25,7 @@ use super::{
     replace_change, rotate_change, stored_view, view,
 };
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -168,7 +168,7 @@ pub async fn get_node_secret(
     responses(
         (status = 201, description = "The stored secret, without field values", body = SecretView,
             example = json!(serde_json::from_str::<serde_json::Value>(SECRET_EXAMPLE).unwrap_or_default())),
-        (status = 400, description = "Invalid name, kind, fields, settings or use rules", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid name, kind, fields, settings or use rules", body = ErrorResponse),
         (status = 403, description = "A path-restricted token, or not a realm admin", body = ErrorResponse),
         (status = 409, description = "A secret with this name exists on this node", body = ErrorResponse)
     ),
@@ -177,7 +177,7 @@ pub async fn get_node_secret(
 pub async fn create_node_secret(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(request): Json<CreateSecretRequest>,
+    JsonBody(request): JsonBody<CreateSecretRequest>,
 ) -> ServerResult<(StatusCode, Json<SecretView>)> {
     let auth = manager(&state, auth).await?;
     let stored = change(&state, &auth, create_change(request)?).await?;
@@ -207,7 +207,7 @@ pub async fn create_node_secret(
     responses(
         (status = 200, description = "The changed secret", body = SecretView,
             example = json!(serde_json::from_str::<serde_json::Value>(SECRET_EXAMPLE).unwrap_or_default())),
-        (status = 400, description = "Invalid name, settings or use rules", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid name, settings or use rules", body = ErrorResponse),
         (status = 403, description = "A path-restricted token, or not a realm admin", body = ErrorResponse),
         (status = 404, description = "No secret with this name on this node", body = ErrorResponse),
         (status = 412, description = "The secret changed since the given revision", body = ErrorResponse)
@@ -219,7 +219,7 @@ pub async fn replace_node_secret(
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(name): Path<String>,
     headers: HeaderMap,
-    Json(request): Json<ReplaceSecretRequest>,
+    JsonBody(request): JsonBody<ReplaceSecretRequest>,
 ) -> ServerResult<Json<SecretView>> {
     let auth = manager(&state, auth).await?;
     let change_request = replace_change(parse_name(&name)?, request, expected(&headers)?);
@@ -248,7 +248,7 @@ pub async fn replace_node_secret(
     responses(
         (status = 200, description = "The rotated secret, without field values", body = SecretView,
             example = json!(serde_json::from_str::<serde_json::Value>(SECRET_EXAMPLE).unwrap_or_default())),
-        (status = 400, description = "Invalid name or fields", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid name or fields", body = ErrorResponse),
         (status = 403, description = "A path-restricted token, or not a realm admin", body = ErrorResponse),
         (status = 404, description = "No secret with this name on this node", body = ErrorResponse),
         (status = 412, description = "The secret changed since the given revision", body = ErrorResponse)
@@ -260,7 +260,7 @@ pub async fn rotate_node_secret(
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(name): Path<String>,
     headers: HeaderMap,
-    Json(request): Json<RotateSecretRequest>,
+    JsonBody(request): JsonBody<RotateSecretRequest>,
 ) -> ServerResult<Json<SecretView>> {
     let auth = manager(&state, auth).await?;
     let change_request = rotate_change(parse_name(&name)?, request, expected(&headers)?);

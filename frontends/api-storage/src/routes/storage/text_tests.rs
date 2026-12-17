@@ -31,7 +31,7 @@ async fn write(
         Extension(Some(ValidatedBearer::new_for_test("caller-token"))),
         HeaderMap::new(),
         Path(bucket.to_string()),
-        Json(body),
+        JsonBody(body),
     )
     .await
 }
@@ -148,7 +148,7 @@ async fn relay_failures_answer() {
         Extension(None),
         HeaderMap::new(),
         Path(BUCKET.to_string()),
-        Json(request("z.md")),
+        JsonBody(request("z.md")),
     )
     .await;
     assert!(matches!(tokenless, Err(ServerError::Unauthorized)));

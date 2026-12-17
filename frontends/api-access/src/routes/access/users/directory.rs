@@ -6,7 +6,7 @@ use super::{GetUserResponse, UpdateUserRequest};
 use crate::auth::ensure_permission;
 use crate::auth::{MIN_QUERY_CHARS, authorize_directory};
 use crate::auth::{RealmAuth, TokenAuth};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::{Actor, Permission};
 use aruna_core::user::id::UserId;
@@ -318,7 +318,7 @@ pub(super) async fn search_users(
                 }
             ])
         ),
-        (status = 400, description = "More than 100 user ids were sent, or an entry is not a user id", body = ErrorResponse),
+        (status = 400, description = "Malformed body, more than 100 user ids were sent, or an entry is not a user id", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or the token is path-restricted, or realm policy denies the read", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -326,7 +326,7 @@ pub(super) async fn search_users(
 pub(super) async fn resolve_users(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<ResolveUsersRequest>,
+    JsonBody(request): JsonBody<ResolveUsersRequest>,
 ) -> ServerResult<(StatusCode, Json<Vec<ResolveUserResult>>)> {
     let realm_id = state.get_realm_id();
     if request.user_ids.len() > MAX_USER_IDS {
@@ -510,7 +510,7 @@ path and additionally passes the realm request policies.
                 }
             })
         ),
-        (status = 400, description = "The id is not a user id, the name is out of range, or an attribute key or value is rejected", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the id is not a user id, the name is out of range, or an attribute key or value is rejected", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, a path-restricted token attempted a self-update, or the caller lacks WRITE on that user's administration path", body = ErrorResponse),
         (status = 404, description = "This node holds no user with that id", body = ErrorResponse)
     ),
@@ -520,7 +520,7 @@ pub async fn update_user(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(user_id): Path<String>,
-    Json(request): Json<UpdateUserRequest>,
+    JsonBody(request): JsonBody<UpdateUserRequest>,
 ) -> ServerResult<(StatusCode, Json<GetUserResponse>)> {
     let realm_id = state.get_realm_id();
 

@@ -12,10 +12,11 @@ use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{bucket_permission_path, object_permission_path};
 use aruna_core::structs::storage::broken::{BrokenReason, StorageCheck};
 use aruna_ops_data::blob::migration::broken::{
-    CleanBrokenOperation, IsCurrentOperation, ListBrokenOperation, ReadCheckOperation,
+    IsCurrentOperation, ListBrokenOperation, ReadCheckOperation,
 };
 use aruna_ops_data::s3::bucket::storage_check::{StartCheckError, StartCheckOperation};
 use aruna_ops_data::s3::object::delete::DeleteObjectInput;
+use aruna_ops_data::transfer::broken::CleanBrokenOperation;
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -79,7 +80,7 @@ impl From<StorageCheck> for CheckProgress {
 pub enum BrokenCause {
     /// Aruna has no record of the stored copy.
     MissingRecord,
-    /// The group storage holding the copy was removed or disabled.
+    /// The group storage holding the copy was removed.
     StorageRemoved,
     /// The storage has no file at the copy's path.
     MissingBlob,
@@ -121,10 +122,21 @@ pub struct BucketCleanupResponse {
     pub bucket: String,
     /// Broken versions deleted by this request.
     pub deleted: u64,
-    /// Recorded versions that changed since the check or could not be deleted; they stay listed.
+    /// Recorded versions that changed since the check, for which this node records another
+    /// place for their bytes, that a realm holder may serve, that a release pins, whose storage
+    /// could not answer again, or that could not be deleted; they stay listed.
     pub kept: u64,
+    /// The kept versions this cleanup confirmed a release holds: release crates and versions the
+    /// release check found pinned. A version kept earlier, on a device or for another copy, is
+    /// not checked and not counted here.
+    pub pinned: u64,
+    /// Recorded versions whose storage has a file at the copy's place again, found by an existence
+    /// request that reads no bytes; they leave the list and are not deleted.
+    pub healed: u64,
     /// Recorded versions the caller may not delete by object permission or policy; they stay.
     pub denied: u64,
+    /// This node's kind in the realm config could not be confirmed, so it deleted nothing.
+    pub role_unknown: bool,
     /// Pass as `after` to clean the next page; absent after the last page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
@@ -166,8 +178,11 @@ async fn ensure_bucket(
 
 **Behavior**
 - A file is broken when its current version cannot be served: Aruna has no record of the stored
-  copy (`missing_record`), its group storage was removed or disabled (`storage_removed`), or the
-  storage has no file at its path (`missing_blob`).
+  copy (`missing_record`), its group storage was removed (`storage_removed`), or the storage has
+  no file at its path (`missing_blob`). A disabled storage still serves its copies, so its files
+  are checked like any other.
+- On a User node (a device) a version without a local copy is not broken: a realm holder may
+  serve it.
 - The list is kept until the next check or a cleanup. A storage move also records a version it
   cannot read because its copy is broken.
 - Only versions that are still the current version of their key are listed, and only for
@@ -383,11 +398,43 @@ on the owning group's admin path, as for the bucket's storage settings.
 **Behavior**
 - Each file also needs WRITE on its own object path and must pass the request policies, as in an
   S3 `DeleteObjects`; denied files stay listed and count in `denied`.
+- Each file is first checked again, as the check does, which updates its record. A file that its
+  storage has at its place again is not deleted and leaves the list (`healed`); the existence
+  request reads no bytes. A file whose storage cannot answer stays listed and counts in `kept`.
+- A version is not deleted while this node records another place for its bytes; it stays listed
+  and counts in `kept`. Such a place is a local copy elsewhere, a file a linked storage import
+  registered for the version (also on a disabled storage), the file it was imported from when that
+  is not its lost file, or another version of the same key with the same content. Import
+  registrations are found among the import rows a key rename moved to the key, and among the rows
+  of the bucket's linked storages whose path starts with a path the rule gives the key: its
+  imported file, or a file of its current or an earlier write pattern, so a tagged copy counts as
+  well. A path comes from the key without the rule's key prefix, as for an upload, and from the
+  whole key, as for a file the import found.
+  A key inside a folder of a discovery mapping keeps its versions, because its files may
+  have any path. Without a record of its copy (`missing_record`) any registration keeps it, its
+  own included. The cleanup asks no storage about these places, and a lookup that fails keeps the
+  version. The lookup runs again in the delete's own transaction, so a place an import records
+  meanwhile keeps the version too.
+- So two versions of a key with the same content keep each other even when both files are lost;
+  delete such a version on purpose with an S3 `DeleteObject` that names its version id. The same
+  bytes under another key are not looked for.
+- A User node (a device) deletes no version: a realm holder may serve it. Its broken files stay
+  listed and count in `kept`. A node the realm config does not list, or whose config is missing
+  or unreadable, deletes none either and answers with `role_unknown` set; a storage error while
+  reading the config fails the request instead.
 - Only versions whose record did not change since the check are deleted, decided in the delete's
   own transaction. Others stay recorded until the next check. A version already deleted
   otherwise only loses its record and does not count in `deleted`.
+- A version a release pins is not deleted, as for an S3 `DeleteObject` of one version. It stays
+  listed and counts in `kept`, and in `pinned` when the release check ran for it; a version kept
+  earlier, on a device or for another copy, is not checked. A release published meanwhile fails
+  the delete in its own transaction.
+- A release crate is not deleted either, so the release check of its members does not depend on
+  the order of the files. It stays listed and counts in `kept`, and in `pinned` when nothing kept
+  it earlier; delete it with an explicit permanent delete of its version.
 - A deleted current version makes the key show its previous version, if one exists.
-- One request handles up to 1000 recorded versions after `after`; pass `next` to go on. It
+- One request handles up to 1000 recorded versions after `after`, and starts no further one after
+  about 30 seconds of work, so it answers inside the request deadline; pass `next` to go on. It
   reads at most 10000 recorded files and answers 503 if it may delete none of them."#,
     params(
         ("bucket" = String, Path, description = "Bucket name as used on the S3 surface, without a leading slash"),
@@ -398,7 +445,16 @@ on the owning group's admin path, as for the bucket's storage settings.
             status = 200,
             description = "What the request deleted",
             body = BucketCleanupResponse,
-            example = json!({ "bucket": "research-raw", "deleted": 2, "kept": 0, "denied": 0 })
+            example = json!({
+                "bucket": "research-raw",
+                "deleted": 2,
+                "kept": 1,
+                "pinned": 1,
+                "healed": 0,
+                "denied": 0,
+                "role_unknown": false,
+                "next": "0c72657365617263682d7261770e67656e65732f612e6661612e677a1a30314a4d5052543031323334353637383941424344454647484a"
+            })
         ),
         (status = 400, description = "Invalid `after`", body = ErrorResponse),
         (status = 403, description = "Token from another realm, or no WRITE on the bucket or the group admin path", body = ErrorResponse),
@@ -437,7 +493,10 @@ pub async fn clean_bucket_check(
         bucket,
         deleted: cleaned.deleted,
         kept: cleaned.kept,
+        pinned: cleaned.pinned,
+        healed: cleaned.healed,
         denied: cleaned.denied,
+        role_unknown: cleaned.role_unknown,
         next: cleaned.next.map(|key| hex::encode(key.as_ref() as &[u8])),
     }))
 }

@@ -56,8 +56,8 @@ async fn store_config(context: &aruna_runner::driver::DriverContext, actor: &Act
         .await;
 }
 
-fn request(address: &str) -> Json<EmailRequest> {
-    Json(EmailRequest {
+fn request(address: &str) -> JsonBody<EmailRequest> {
+    JsonBody(EmailRequest {
         address: address.to_string(),
         categories: BTreeSet::from(["share.upload".to_string()]),
     })

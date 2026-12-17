@@ -44,7 +44,7 @@ async fn admin_replaces_policy() {
     let Json(stored) = set_features(
         State(state.clone()),
         caller(&state, admin),
-        Json(policy(group)),
+        JsonBody(policy(group)),
     )
     .await
     .unwrap();
@@ -72,14 +72,18 @@ async fn stale_policy_conflicts() {
     let Json(saved) = set_features(
         State(state.clone()),
         caller(&state, admin),
-        Json(update.clone()),
+        JsonBody(update.clone()),
     )
     .await
     .unwrap();
     update.features.clear();
-    let error = set_features(State(state.clone()), caller(&state, admin), Json(update))
-        .await
-        .unwrap_err();
+    let error = set_features(
+        State(state.clone()),
+        caller(&state, admin),
+        JsonBody(update),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(error, ServerError::Conflict(_)));
     let Json(current) = get_features(State(state.clone()), caller(&state, admin))
         .await
@@ -99,7 +103,7 @@ async fn member_cannot_read() {
     let error = set_features(
         State(state.clone()),
         caller(&state, member),
-        Json(policy(Ulid::generate())),
+        JsonBody(policy(Ulid::generate())),
     )
     .await
     .unwrap_err();
@@ -112,7 +116,7 @@ async fn refuses_unknown_feature() {
     let mut body = policy(Ulid::generate());
     body.features
         .insert("compute".to_string(), FeatureSetting::ForcedOff);
-    let error = set_features(State(state.clone()), caller(&state, admin), Json(body))
+    let error = set_features(State(state.clone()), caller(&state, admin), JsonBody(body))
         .await
         .unwrap_err();
     assert!(matches!(error, ServerError::BadRequestReason(_)));
@@ -125,7 +129,7 @@ async fn effective_resolves_groups() {
     let Json(_) = set_features(
         State(state.clone()),
         caller(&state, admin),
-        Json(policy(group)),
+        JsonBody(policy(group)),
     )
     .await
     .unwrap();

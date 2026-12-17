@@ -56,7 +56,7 @@ use super::relay::{
 use super::{ShareModeBody, log_event, rfc3339};
 use crate::auth::ensure_permission_with;
 use crate::download::{self, AdmissionError};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::forwarded::client_ip;
 use crate::lookup::{ObjectOutput, bucket_info};
 use crate::rate_limit::LocalKey;
@@ -320,7 +320,7 @@ pub async fn list_files(
     request_body(content = TicketRequest, example = json!({"name": "results/table.csv"})),
     responses(
         (status = 200, description = "The download URL path", body = TicketResponse, example = json!({"path": "/api/v1/shares/download?ticket=<single-use-ticket>", "expires_at": "2026-10-31T10:01:00Z"})),
-        (status = 400, description = "Malformed name, or `dataset_link`", body = ErrorResponse),
+        (status = 400, description = "Malformed body, malformed name, or `dataset_link`", body = ErrorResponse),
         (status = 403, description = "`upload_only`", body = ErrorResponse),
         (status = 404, description = "`share_unavailable`, or no such file", body = ErrorResponse),
         (status = 503, description = "`range_unavailable`: the member holding the file cannot be reached", body = ErrorResponse)
@@ -330,7 +330,7 @@ pub async fn list_files(
 pub async fn create_ticket(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(request): Json<TicketRequest>,
+    JsonBody(request): JsonBody<TicketRequest>,
 ) -> ServerResult<Json<TicketResponse>> {
     let (link, visit_end) = visited_link(&state, &headers).await?;
     require_reads(&link)?;

@@ -33,7 +33,7 @@ use super::run_wire::{
 use super::wire::WorkflowGraphBody;
 use super::{catalog_error, limit, ulid};
 use crate::auth::RealmAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 
 /// The header that makes a repeated start answer the run it started.
@@ -277,7 +277,7 @@ pub async fn start_run(
         Option<crate::auth::ValidatedBearer>,
     >,
     headers: HeaderMap,
-    Json(request): Json<WorkflowRunRequest>,
+    JsonBody(request): JsonBody<WorkflowRunRequest>,
 ) -> ServerResult<(StatusCode, Json<WorkflowRunBody>)> {
     let token = crate::jobs::forwarded_job_auth(bearer)?;
     let request = run_request(&state, request, idempotency_key(&headers)?)?;

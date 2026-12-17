@@ -1127,6 +1127,65 @@ fn follows_remote_child() {
     assert!(matches!(task.step, TaskStep::Control(_)), "{:?}", task.step);
 }
 
+// A device task waits while its local child is queued. A child that spent its attempts without a
+// verdict, or whose record is gone, also one adopted after a restart, ends the task failed with an
+// unknown outcome.
+#[test]
+fn fails_undecided_child() {
+    use crate::jobs::store::row_calls::read_job_record;
+    use aruna_core::structs::execution::job::input::JobPayload;
+
+    let mut run = sample_run();
+    run.local_only = true;
+    let job_id = JobId::from_bytes([9; 16]);
+    let spec = task_spec(&run, &start_task(), "key").expect("child spec");
+    let payload = JobPayload::Execution(spec);
+    let queued = JobRecord::new(job_id, payload, run.created_by, run.node_id, 1, 1, None);
+    let mut spent = queued.clone();
+    spent.state = JobState::Indeterminate;
+    spent.locally_exhausted = true;
+    let row = |record: Option<&JobRecord>| child(Ok::<_, JobMutationError>(record.cloned()));
+    let read = || -> TaskNext { Ok(Next::Call(IoCall::child(read_job_record(job_id)))) };
+
+    for (last, reason) in [(Some(&spent), "spent"), (None, "gone")] {
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start_task()));
+        assert_eq!(task.poll(job_id), read());
+        let waiting = task.next(row(Some(&queued)));
+        assert_eq!(waiting, Ok(Next::Call(IoCall::Delay(POLL_DELAY))));
+        assert_eq!(task.next(IoResult::Woke), read());
+        let ended = task.next(row(last));
+        assert!(
+            matches!(ended, Ok(Next::Call(IoCall::Child(_)))),
+            "{ended:?}"
+        );
+        let TaskStep::Finished(finished) = &task.step else {
+            panic!("the task ends: {:?}", task.step);
+        };
+        let error = finished.error.as_deref().unwrap_or_default();
+        assert!(error.contains(reason), "{error}");
+        assert!(error.ends_with("its outcome is unknown"), "{error}");
+        assert!(finished.retryable && finished.exit_code.is_none());
+    }
+
+    let mut adopted = RunTaskOperation::new(run.clone(), ingress(), Box::new(start_task()));
+    assert!(matches!(adopted.first(), Ok(Next::Call(IoCall::Read(_)))));
+    let mut stored = task_record(&run, &start_task(), &adopted.task_key, RunState::Running);
+    stored.child_job_id = Some(job_id);
+    let stored = stored.to_bytes().expect("a task row");
+    let polled = adopted.next(IoResult::Values(vec![Some(stored.into())]));
+    assert_eq!(polled, read());
+    let ended = adopted.next(row(None));
+    assert!(
+        matches!(ended, Ok(Next::Call(IoCall::Child(_)))),
+        "{ended:?}"
+    );
+    let TaskStep::Finished(finished) = &adopted.step else {
+        panic!("the adopted task ends: {:?}", adopted.step);
+    };
+    let error = finished.error.as_deref().unwrap_or_default();
+    assert!(error.contains("gone"), "{error}");
+}
+
 // A stop of a child whose family this coordinator no longer holds finds the alias in the pulled
 // records and forwards the cancel, in the run creator's name, to a holder of the family.
 #[test]

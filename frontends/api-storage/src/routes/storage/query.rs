@@ -39,7 +39,7 @@ use utoipa_axum::routes;
 use aruna_ops_identity::auth::error::token_grant;
 
 use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::iceberg::sql_input;
 use crate::server::state::ServerState;
 
@@ -462,7 +462,7 @@ result key when the result is stored.
             "row_count": 1,
             "truncated": false
         })),
-        (status = 400, description = "The statement is not read-only, names an unknown table, or a source has no files", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the statement is not read-only, names an unknown table, or a source has no files", body = ErrorResponse),
         (status = 403, description = "An input or the result key is not allowed, or a bucket is vault locked", body = ErrorResponse),
         (status = 404, description = "No such bucket", body = ErrorResponse),
         (status = 412, description = "The result key has history, or the result expired before it was written", body = ErrorResponse),
@@ -477,7 +477,7 @@ pub async fn run_sql(
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path(bucket): Path<String>,
-    Json(request): Json<SqlRequest>,
+    JsonBody(request): JsonBody<SqlRequest>,
 ) -> ServerResult<Response> {
     Ok(
         match answer_sql(&state, &auth, bearer.as_ref(), &bucket, request).await? {

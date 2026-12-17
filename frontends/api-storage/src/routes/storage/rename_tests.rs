@@ -65,15 +65,15 @@ async fn object(test: &TestState, key: &str) -> Ulid {
     id
 }
 
-fn folders(from: &str, to: &str) -> Json<RenamePreviewRequest> {
-    Json(RenamePreviewRequest {
+fn folders(from: &str, to: &str) -> JsonBody<RenamePreviewRequest> {
+    JsonBody(RenamePreviewRequest {
         from: from.to_string(),
         to: to.to_string(),
     })
 }
 
-fn keys(from: &str, to: &str, keys: &[&str]) -> Json<RenameRequest> {
-    Json(RenameRequest {
+fn keys(from: &str, to: &str, keys: &[&str]) -> JsonBody<RenameRequest> {
+    JsonBody(RenameRequest {
         from: from.to_string(),
         to: to.to_string(),
         keys: keys.iter().map(ToString::to_string).collect(),
@@ -190,4 +190,34 @@ async fn renames_previewed_keys() {
     .await
     .unwrap();
     assert_eq!(after.items[0].from, "archive/x.csv");
+}
+
+#[tokio::test]
+async fn missing_field_rejected() {
+    // A rename body without the required `keys` answers 400 with an ErrorResponse that names it.
+    use axum::Extension;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+
+    let test = setup_state().await;
+    let (router, _) = super::router().split_for_parts();
+    let router = router
+        .layer(Extension(Some(test.auth.clone())))
+        .with_state(test.state.clone());
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/data/buckets/{}/storage/rename", test.bucket))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"from": "", "to": "archive/"}"#))
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let error: ErrorResponse = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        error.error.contains("missing field `keys`"),
+        "{}",
+        error.error
+    );
 }

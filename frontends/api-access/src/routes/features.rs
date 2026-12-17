@@ -21,7 +21,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::auth::{RealmAuth, ensure_permission};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::actor;
 use crate::server::state::ServerState;
 
@@ -151,7 +151,7 @@ management node serves the call and every other node relays it to one.
         (status = 200, description = "The stored feature policy", body = FeaturePolicy,
             example = json!({"revision": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262", "features": {"runs": {"mode": "scoped", "default": true,
                 "groups": {"01JABCDEF0123456789ABCDEFG": false}}, "shares": {"mode": "forced_off"}}})),
-        (status = 400, description = "An unknown feature key or a malformed group id", body = ErrorResponse),
+        (status = 400, description = "Malformed body, an unknown feature key or a malformed group id", body = ErrorResponse),
         (status = 403, description = "Caller is not a realm config admin", body = ErrorResponse),
         (status = 404, description = "This node holds no configuration document for its realm", body = ErrorResponse),
         (status = 409, description = "The expected policy revision is stale or a concurrent config write conflicted", body = ErrorResponse),
@@ -162,7 +162,7 @@ management node serves the call and every other node relays it to one.
 pub async fn set_features(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<PolicyUpdate>,
+    JsonBody(request): JsonBody<PolicyUpdate>,
 ) -> ServerResult<Json<FeaturePolicy>> {
     let admin = policy_admin_path(state.get_realm_id());
     ensure_permission(&state, &auth, admin, Permission::WRITE).await?;

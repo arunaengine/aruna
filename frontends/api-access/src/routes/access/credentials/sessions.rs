@@ -8,7 +8,7 @@ use super::{
 };
 use crate::auth::ValidatedBearer;
 use crate::auth::{RealmAuth, UnrestrictedAuth};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction};
 use aruna_core::structs::identity::s3_session::{S3Session, SESSION_ACCESS_PREFIX};
@@ -91,7 +91,7 @@ write scope on that group's data path. A read-only member receives a read-only s
                 }
             })
         ),
-        (status = 400, description = "group_id is not a ULID", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or group_id is not a ULID", body = ErrorResponse),
         (status = 401, description = "Missing or invalid bearer token, or one with no remaining lifetime", body = ErrorResponse),
         (status = 403, description = "The caller is not a member of the group, or its effective token restrictions leave no allowed scope on the group data path", body = ErrorResponse)
     ),
@@ -101,7 +101,7 @@ pub async fn create_s3_session(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<S3SessionRequest>,
+    JsonBody(request): JsonBody<S3SessionRequest>,
 ) -> ServerResult<(StatusCode, Json<SessionTokenResponse>)> {
     let bearer = bearer.ok_or(ServerError::Unauthorized)?;
     let group_id = request

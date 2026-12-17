@@ -345,7 +345,7 @@ async fn refuses_early_cells() {
         State(state),
         UnrestrictedAuth(auth_for(owner).expect("a signed-in caller")),
         Path(job_id.to_string()),
-        Json(SubmitCellRequest {
+        JsonBody(SubmitCellRequest {
             cell_id: "c1".to_string(),
             code: "1".to_string(),
         }),
@@ -364,7 +364,7 @@ async fn refuses_unregistered_cell() {
         State(state),
         UnrestrictedAuth(auth_for(owner).expect("a signed-in caller")),
         Path(job_id.to_string()),
-        Json(SubmitCellRequest {
+        JsonBody(SubmitCellRequest {
             cell_id: "c1".to_string(),
             code: "1".to_string(),
         }),
@@ -384,7 +384,7 @@ async fn limits_submit_burst() {
             State(state.clone()),
             UnrestrictedAuth(auth_for(owner).expect("a signed-in caller")),
             Path(job_id.to_string()),
-            Json(SubmitCellRequest {
+            JsonBody(SubmitCellRequest {
                 cell_id: format!("c{index}"),
                 code: "1".to_string(),
             }),
@@ -397,7 +397,7 @@ async fn limits_submit_burst() {
         State(state),
         UnrestrictedAuth(auth_for(owner).expect("a signed-in caller")),
         Path(job_id.to_string()),
-        Json(SubmitCellRequest {
+        JsonBody(SubmitCellRequest {
             cell_id: "late".to_string(),
             code: "1".to_string(),
         }),
@@ -417,7 +417,7 @@ async fn busy_cell_conflicts() {
             State(state.clone()),
             UnrestrictedAuth(auth_for(owner).expect("a signed-in caller")),
             Path(job_id.to_string()),
-            Json(SubmitCellRequest {
+            JsonBody(SubmitCellRequest {
                 cell_id: "c1".to_string(),
                 code: "1".to_string(),
             }),
@@ -807,7 +807,7 @@ async fn checks_keys_first() {
         State(state),
         UnrestrictedAuth(auth_for(owner).expect("a signed-in caller")),
         Path(job_id.to_string()),
-        Json(SessionInputsRequest {
+        JsonBody(SessionInputsRequest {
             items: vec![input("source", "data/a.txt"), input("source", "../escape")],
         }),
     )
@@ -830,7 +830,7 @@ async fn queues_reference_copy() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(owner).expect("a signed-in caller")),
         Path(job_id.to_string()),
-        Json(SessionInputsRequest {
+        JsonBody(SessionInputsRequest {
             items: vec![input("source", "data/genomes/ref.fna")],
         }),
     )
@@ -891,7 +891,7 @@ async fn link_crosses_groups() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(owner).expect("a signed-in caller")),
         Path(job_id.to_string()),
-        Json(SessionInputsRequest { items: vec![item] }),
+        JsonBody(SessionInputsRequest { items: vec![item] }),
     )
     .await
     .expect("the reference is linked");
@@ -938,7 +938,7 @@ async fn refuses_unreadable_source() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(owner).expect("a signed-in caller")),
         Path(job_id.to_string()),
-        Json(SessionInputsRequest {
+        JsonBody(SessionInputsRequest {
             items: vec![input("foreign", "data/ref.fna")],
         }),
     )
@@ -961,7 +961,7 @@ async fn keeps_refusal_reason() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(owner).expect("a signed-in caller")),
         Path(job_id.to_string()),
-        Json(SessionInputsRequest {
+        JsonBody(SessionInputsRequest {
             items: vec![input("missing", "data/a.txt")],
         }),
     )
@@ -1051,7 +1051,7 @@ async fn refuses_governed_source() {
         State(state.clone()),
         UnrestrictedAuth(auth_for(owner).expect("a signed-in caller")),
         Path(job_id.to_string()),
-        Json(SessionInputsRequest {
+        JsonBody(SessionInputsRequest {
             items: vec![input("source", "data/ref.fna")],
         }),
     )
@@ -1160,7 +1160,7 @@ async fn stage_governed(
         State(state.clone()),
         UnrestrictedAuth(auth_for(owner).expect("a signed-in caller")),
         Path(job_id.to_string()),
-        Json(SessionInputsRequest {
+        JsonBody(SessionInputsRequest {
             items: vec![input("source", "data/ref.fna")],
         }),
     )

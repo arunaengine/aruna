@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use crate::error::{ServerError, ServerResult};
+use crate::error::{JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_secs as now_timestamp;
 use aruna_core::id::NodeId;
@@ -257,7 +257,7 @@ node serves this route, and every other node relays the call to one.
                 ]
             })
         ),
-        (status = 400, description = "Malformed node id, key material or proof, or key material missing for the mode the secret was minted for", body = crate::error::ErrorResponse),
+        (status = 400, description = "Malformed body, malformed node id, key material or proof, or key material missing for the mode the secret was minted for", body = crate::error::ErrorResponse),
         (status = 401, description = "Unknown, expired, already claimed or non-matching onboarding secret, or a proof that does not verify; which of the two failed is deliberately not said", body = crate::error::ErrorResponse),
         (status = 403, description = "This node does not serve enrollment, or the secret was not minted for it", body = crate::error::ErrorResponse),
         (status = 409, description = "The device's owner is at the realm's device cap, or a concurrent enrollment won the transaction; retryable", body = crate::error::ErrorResponse),
@@ -267,7 +267,7 @@ node serves this route, and every other node relays the call to one.
 )]
 pub async fn bootstrap_onboarding(
     State(state): State<Arc<ServerState>>,
-    Json(request): Json<BootstrapOnboardingRequest>,
+    JsonBody(request): JsonBody<BootstrapOnboardingRequest>,
 ) -> ServerResult<(StatusCode, Json<BootstrapOnboardingResponse>)> {
     if !state.is_management_node() {
         return Err(ServerError::Forbidden);
@@ -462,7 +462,7 @@ unrestricted token. A management node serves the route, and every other node rel
                 "enroll_url": null
             })
         ),
-        (status = 400, description = "No seed URL was given and this node publishes no REST interface", body = crate::error::ErrorResponse),
+        (status = 400, description = "Malformed body, or no seed URL was given and this node publishes no REST interface", body = crate::error::ErrorResponse),
         (status = 403, description = "Token belongs to another realm or is path-restricted, the caller lacks WRITE on the realm's onboarding admin path, or a realm policy forbids device enrollment", body = crate::error::ErrorResponse),
         (status = 409, description = "The owner is at the realm's device cap, or a concurrent mint won the transaction; retryable", body = crate::error::ErrorResponse),
         (status = 502, description = "A relayed call failed after the management node may already have applied it; code `relay_failed`", body = crate::error::ErrorResponse),
@@ -473,7 +473,7 @@ unrestricted token. A management node serves the route, and every other node rel
 pub async fn create_onboarding_secret(
     State(state): State<Arc<ServerState>>,
     Extension(auth): Extension<Option<AuthContext>>,
-    Json(request): Json<CreateSecretRequest>,
+    JsonBody(request): JsonBody<CreateSecretRequest>,
 ) -> ServerResult<(StatusCode, Json<CreateSecretResponse>)> {
     let auth = match request.mode {
         RequestedOnboardingMode::User => {

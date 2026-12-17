@@ -33,7 +33,7 @@ use super::edge::{MAX_MANIFEST, read_bytes};
 use super::source::{ReleaseRequest, ReleasedVersion};
 use super::{applet_error, applet_id, require_feature};
 use crate::auth::{UnrestrictedAuth, ValidatedBearer};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::jobs::{JobRequestError, family_report, map_job_route, rfc3339, submit_with_writer};
 use crate::routes::git::git_node;
 use crate::server::state::ServerState;
@@ -121,7 +121,7 @@ applet bucket on the applet's host node and READ on its repository document.
     request_body = ReleaseRequest,
     responses(
         (status = 202, description = "The build started", body = DraftBody),
-        (status = 400, description = "An empty folder or too many bytes", body = ErrorResponse),
+        (status = 400, description = "Malformed body, an empty folder or too many bytes", body = ErrorResponse),
         (status = 403, description = "No WRITE on the held bucket", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
         (status = 409, description = "No room for a draft, no repository, taken down, hosted elsewhere, or applets are off", body = ErrorResponse),
@@ -134,7 +134,7 @@ pub async fn start_build(
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path(id): Path<String>,
-    Json(body): Json<ReleaseRequest>,
+    JsonBody(body): JsonBody<ReleaseRequest>,
 ) -> ServerResult<(StatusCode, Json<DraftBody>)> {
     let settings = building(&state)?.clone();
     let applet = writable(&state, &auth, &id).await?.applet_id;
@@ -242,6 +242,7 @@ applet bucket on the applet's host node.
     request_body = CaptureRequest,
     responses(
         (status = 200, description = "The captured draft", body = DraftBody),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "No WRITE on the held bucket", body = ErrorResponse),
         (status = 404, description = "No such applet or draft", body = ErrorResponse),
         (status = 409, description = "The build still runs or was captured already", body = ErrorResponse)
@@ -252,7 +253,7 @@ pub async fn capture_draft(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<CaptureRequest>,
+    JsonBody(body): JsonBody<CaptureRequest>,
 ) -> ServerResult<Json<DraftBody>> {
     let applet = writable(&state, &auth, &id).await?;
     let build = build_id(&body.build_id)?;

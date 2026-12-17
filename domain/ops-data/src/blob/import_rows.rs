@@ -99,10 +99,19 @@ pub struct SecondCopiesOperation {
 impl SecondCopiesOperation {
     pub fn new(
         routing: Option<&RoutingSnapshot>,
-        (bucket, key): (&str, &str),
+        place: (&str, &str),
         versions: &[Ulid],
     ) -> Result<Self, ConversionError> {
         let rules = routing.map_or(&[][..], |routing| routing.imports.as_slice());
+        Self::for_rules(rules, place, versions)
+    }
+
+    /// Looks under `rules`, such as all of a group's rules with those of a disabled storage.
+    pub fn for_rules(
+        rules: &[BackendImport],
+        (bucket, key): (&str, &str),
+        versions: &[Ulid],
+    ) -> Result<Self, ConversionError> {
         Ok(Self {
             key: key.to_string(),
             versions: versions.to_vec(),

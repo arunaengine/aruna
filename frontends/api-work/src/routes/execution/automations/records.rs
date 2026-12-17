@@ -23,7 +23,7 @@ use super::wire::{
 };
 use super::{auto_error, limit, param_id, path_id};
 use crate::auth::{RealmAuth, UnrestrictedAuth};
-use crate::error::{ErrorResponse, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerResult};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -99,7 +99,7 @@ pub async fn list_automations(
     request_body = CreateAutoRequest,
     responses(
         (status = 201, description = "Created draft automation", body = AutomationBody),
-        (status = 400, description = "Invalid DAG, trigger or scope", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid DAG, trigger or scope", body = ErrorResponse),
         (status = 403, description = "Permission denied or feature disabled", body = ErrorResponse),
         (status = 404, description = "Linked workflow not found", body = ErrorResponse),
         (status = 409, description = "Linked workflow is already paired with another automation", body = ErrorResponse)
@@ -109,7 +109,7 @@ pub async fn list_automations(
 pub async fn create_automation(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(body): Json<CreateAutoRequest>,
+    JsonBody(body): JsonBody<CreateAutoRequest>,
 ) -> ServerResult<(StatusCode, Json<AutomationBody>)> {
     let group_id = param_id(&body.group_id, "group_id")?;
     let workflow_id = body
@@ -174,7 +174,7 @@ pub async fn get_automation(
     request_body = UpdateAutoRequest,
     responses(
         (status = 200, description = "Updated automation (widening changes become pending)", body = AutomationBody),
-        (status = 400, description = "Invalid DAG, trigger or scope", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid DAG, trigger or scope", body = ErrorResponse),
         (status = 403, description = "Permission denied or feature disabled", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse),
         (status = 409, description = "Revision or workflow-link conflict", body = ErrorResponse)
@@ -185,7 +185,7 @@ pub async fn update_automation(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<UpdateAutoRequest>,
+    JsonBody(body): JsonBody<UpdateAutoRequest>,
 ) -> ServerResult<Json<AutomationBody>> {
     let id = path_id(&id)?;
     let spec = body

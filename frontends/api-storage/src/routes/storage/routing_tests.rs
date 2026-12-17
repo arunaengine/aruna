@@ -26,7 +26,7 @@ async fn bucket_rules_roundtrip() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Path(test.bucket.clone()),
-        Json(BucketRoutingRequest {
+        JsonBody(BucketRoutingRequest {
             rules: vec![class_rule("cold")],
         }),
     )
@@ -56,7 +56,7 @@ async fn rejects_operator_backend() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Path(test.bucket.clone()),
-        Json(BucketRoutingRequest {
+        JsonBody(BucketRoutingRequest {
             rules: vec![RoutingRuleRequest {
                 key_prefix: String::new(),
                 exact: false,
@@ -80,7 +80,7 @@ async fn rejects_non_admin() {
         State(test.state.clone()),
         RealmAuth(test.other_auth.clone()),
         Path(test.bucket.clone()),
-        Json(BucketRoutingRequest { rules: Vec::new() }),
+        JsonBody(BucketRoutingRequest { rules: Vec::new() }),
     )
     .await;
 
@@ -104,7 +104,7 @@ async fn group_default_roundtrip() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Path(test.group_id.to_string()),
-        Json(GroupRoutingRequest {
+        JsonBody(GroupRoutingRequest {
             bucket: None,
             bucket_template: None,
             default_target: Some(RoutingTargetRequest {
@@ -127,7 +127,7 @@ async fn group_default_roundtrip() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Path(test.group_id.to_string()),
-        Json(GroupRoutingRequest {
+        JsonBody(GroupRoutingRequest {
             bucket: None,
             bucket_template: None,
             default_target: None,
@@ -146,7 +146,7 @@ async fn rejects_invalid_class() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Path(test.group_id.to_string()),
-        Json(GroupRoutingRequest {
+        JsonBody(GroupRoutingRequest {
             bucket: None,
             bucket_template: None,
             default_target: Some(RoutingTargetRequest {
@@ -169,7 +169,7 @@ async fn bucket_needs_storage() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Path(test.group_id.to_string()),
-        Json(GroupRoutingRequest {
+        JsonBody(GroupRoutingRequest {
             bucket: Some("lab-default".to_string()),
             bucket_template: None,
             default_target: Some(RoutingTargetRequest {
@@ -187,7 +187,7 @@ async fn bucket_needs_storage() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Path(test.group_id.to_string()),
-        Json(GroupRoutingRequest {
+        JsonBody(GroupRoutingRequest {
             bucket: None,
             bucket_template: Some("aruna-{bucket}".to_string()),
             default_target: Some(RoutingTargetRequest {
@@ -210,7 +210,7 @@ async fn rejects_foreign_backend() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Path(test.bucket.clone()),
-        Json(BucketRoutingRequest {
+        JsonBody(BucketRoutingRequest {
             rules: vec![RoutingRuleRequest {
                 key_prefix: String::new(),
                 exact: false,

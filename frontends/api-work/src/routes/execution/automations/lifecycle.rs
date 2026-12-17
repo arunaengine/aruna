@@ -20,7 +20,7 @@ use utoipa_axum::routes;
 use super::wire::{AutomationBody, CheckBody, CheckRequest, DiffBody, RevisionBody, graph_body};
 use super::{auto_error, path_id};
 use crate::auth::{RealmAuth, UnrestrictedAuth};
-use crate::error::{ErrorResponse, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerResult};
 use crate::routes::execution::workflow::wire::WorkflowGraphBody;
 use crate::server::state::ServerState;
 
@@ -66,6 +66,7 @@ async fn apply_change(
     request_body = RevisionBody,
     responses(
         (status = 200, description = "Automation waiting for approval", body = AutomationBody),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "Permission denied or feature disabled", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse),
         (status = 409, description = "Revision conflict", body = ErrorResponse)
@@ -76,7 +77,7 @@ pub async fn request_approval(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<RevisionBody>,
+    JsonBody(body): JsonBody<RevisionBody>,
 ) -> ServerResult<Json<AutomationBody>> {
     apply_change(
         &state,
@@ -100,6 +101,7 @@ pub async fn request_approval(
     request_body = RevisionBody,
     responses(
         (status = 200, description = "Approved active automation", body = AutomationBody),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "Human group admin required or feature disabled", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse),
         (status = 409, description = "Revision conflict", body = ErrorResponse)
@@ -110,7 +112,7 @@ pub async fn approve_automation(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<RevisionBody>,
+    JsonBody(body): JsonBody<RevisionBody>,
 ) -> ServerResult<Json<AutomationBody>> {
     apply_change(
         &state,
@@ -134,6 +136,7 @@ pub async fn approve_automation(
     request_body = RevisionBody,
     responses(
         (status = 200, description = "Automation with pending change rejected", body = AutomationBody),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "Human group admin required", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse)
     ),
@@ -143,7 +146,7 @@ pub async fn reject_automation(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<RevisionBody>,
+    JsonBody(body): JsonBody<RevisionBody>,
 ) -> ServerResult<Json<AutomationBody>> {
     apply_change(
         &state,
@@ -167,6 +170,7 @@ pub async fn reject_automation(
     request_body = RevisionBody,
     responses(
         (status = 200, description = "Paused automation", body = AutomationBody),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "Permission denied", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse),
         (status = 409, description = "Not active or revision conflict", body = ErrorResponse)
@@ -177,7 +181,7 @@ pub async fn pause_automation(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<RevisionBody>,
+    JsonBody(body): JsonBody<RevisionBody>,
 ) -> ServerResult<Json<AutomationBody>> {
     apply_change(
         &state,
@@ -201,6 +205,7 @@ pub async fn pause_automation(
     request_body = RevisionBody,
     responses(
         (status = 200, description = "Active automation", body = AutomationBody),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "Permission denied or feature disabled", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse),
         (status = 409, description = "Not paused or revision conflict", body = ErrorResponse)
@@ -211,7 +216,7 @@ pub async fn resume_automation(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<RevisionBody>,
+    JsonBody(body): JsonBody<RevisionBody>,
 ) -> ServerResult<Json<AutomationBody>> {
     apply_change(
         &state,
@@ -261,6 +266,7 @@ pub async fn diff_automation(
     request_body = CheckRequest,
     responses(
         (status = 200, description = "Dry-run check diagnostics", body = CheckBody),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -269,7 +275,7 @@ pub async fn check_automation(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(id): Path<String>,
-    Json(body): Json<CheckRequest>,
+    JsonBody(body): JsonBody<CheckRequest>,
 ) -> ServerResult<Json<CheckBody>> {
     let id = path_id(&id)?;
     let op = CheckAutoOperation::new(&auth, id, state.get_node_id(), body.sample_values);

@@ -424,6 +424,7 @@ async fn admitted_set(
             sizes: with_unopened(&created, &[]),
             capacity: None,
             fills: Vec::new(),
+            ancestors: Vec::new(),
         };
         let statement = drive(AdmitOperation::new(admit), &node.context)
             .await

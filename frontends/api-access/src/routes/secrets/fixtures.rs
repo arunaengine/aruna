@@ -13,10 +13,10 @@ use aruna_ops_identity::realm::claim_admin::{ClaimInitialInput, ClaimInitialOper
 use aruna_ops_identity::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
 use aruna_runner::driver::drive;
 use aruna_runner::testing::test_context;
-use axum::Json;
 use tempfile::TempDir;
 use ulid::Ulid;
 
+use crate::error::JsonBody;
 use crate::routes::secrets::CreateSecretRequest;
 use crate::server::state::ServerState;
 use crate::tests::routes::{test_state, test_storage};
@@ -68,8 +68,8 @@ pub fn auth(state: &ServerState, user_id: UserId) -> AuthContext {
     }
 }
 
-pub fn create(name: &str) -> Json<CreateSecretRequest> {
-    Json(CreateSecretRequest {
+pub fn create(name: &str) -> JsonBody<CreateSecretRequest> {
+    JsonBody(CreateSecretRequest {
         name: name.to_string(),
         kind: "bearer".to_string(),
         description: "Catalog API".to_string(),

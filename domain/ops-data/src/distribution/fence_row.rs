@@ -4,9 +4,9 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
-use aruna_core::keyspaces::DISTRIBUTION_FENCE_KEYSPACE;
+use aruna_core::keyspaces::{DISTRIBUTION_FENCE_KEYSPACE, DISTRIBUTION_PURGE_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::structs::storage::distribution::fence::{LocalFence, RangeFence};
+use aruna_core::structs::storage::distribution::fence::{LocalFence, PurgeCursor, RangeFence};
 use aruna_core::types::Key;
 use thiserror::Error;
 use ulid::Ulid;
@@ -16,8 +16,9 @@ use ulid::Ulid;
 pub enum FenceChange {
     /// Closes the set to incoming publications.
     Close,
-    /// Fences every range for the deletion with this identity and closes the set.
-    Delete([u8; 32]),
+    /// Fences every range for the deletion with this identity and closes the set; the purges of
+    /// the named ranges start over, so none ends on progress of an earlier reclaim.
+    Delete([u8; 32], Vec<Ulid>),
     /// Fences one range and keeps how many byte copies it had then.
     Range { fence: RangeFence, copies: u32 },
     /// Closes the uploads of one fenced range.
@@ -29,7 +30,7 @@ impl FenceChange {
     fn apply(&self, local: &mut LocalFence) -> bool {
         match self {
             FenceChange::Close => !std::mem::replace(&mut local.closed, true),
-            FenceChange::Delete(identity) => {
+            FenceChange::Delete(identity, _) => {
                 let changed = local.deletion != Some(*identity) || !local.closed;
                 local.deletion = Some(*identity);
                 local.closed = true;
@@ -102,9 +103,21 @@ impl Operation for UpdateFenceOperation {
             return Ok(Next::Done(fence));
         }
         let value = fence.to_bytes().map_err(failed)?;
-        let row = (DISTRIBUTION_FENCE_KEYSPACE, self.key(), value.into());
+        let mut writes = vec![(DISTRIBUTION_FENCE_KEYSPACE, self.key(), value.into())];
+        // A range fenced for a new transfer is reclaimed from its start: the purge of an earlier
+        // transfer away does not cover what the member wrote since it took the range back.
+        let restarted = match &self.change {
+            FenceChange::Range { fence: range, .. } => vec![range.range_id],
+            FenceChange::Delete(_, ranges) => ranges.clone(),
+            FenceChange::Close | FenceChange::Uploads(_) => Vec::new(),
+        };
+        for range_id in restarted {
+            let cursor = PurgeCursor::key(self.set_id, range_id);
+            let reset = PurgeCursor::default().to_bytes().map_err(failed)?;
+            writes.push((DISTRIBUTION_PURGE_KEYSPACE, cursor.into(), reset.into()));
+        }
         self.written = Some(fence);
-        Ok(Next::Call(IoCall::Write(vec![row])))
+        Ok(Next::Call(IoCall::Write(writes)))
     }
 
     fn transaction(&self) -> TransactionMode {
@@ -115,6 +128,7 @@ impl Operation for UpdateFenceOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aruna_core::types::Value;
 
     fn read(value: Option<&LocalFence>) -> IoResult {
         IoResult::Values(vec![value.map(|fence| fence.to_bytes().unwrap().into())])
@@ -157,9 +171,61 @@ mod tests {
             closed: true,
             ..LocalFence::default()
         };
-        let mut update = UpdateFenceOperation::new(set(), FenceChange::Delete(identity));
+        let change = FenceChange::Delete(identity, vec![set()]);
+        let mut update = UpdateFenceOperation::new(set(), change);
         update.first().unwrap();
         assert_eq!(update.next(read(Some(&deleted))), Ok(Next::Done(deleted)));
+    }
+
+    // A range fenced anew resets its purge cursor in the fence's write; fencing it again for the
+    // same transfer writes nothing.
+    #[test]
+    fn range_resets_purge() {
+        let range_id = Ulid::from_bytes([2; 16]);
+        let range = RangeFence {
+            range_id,
+            transfer_id: Ulid::from_bytes([3; 16]),
+            epoch: 4,
+            since_ms: 0,
+            uploads_open: true,
+        };
+        let change = FenceChange::Range {
+            fence: range.clone(),
+            copies: 2,
+        };
+        let mut update = UpdateFenceOperation::new(set(), change.clone());
+        update.first().unwrap();
+        let Ok(Next::Call(IoCall::Write(writes))) = update.next(read(None)) else {
+            panic!("expected the fence write");
+        };
+        let cursor: Key = PurgeCursor::key(set(), range_id).into();
+        let reset = PurgeCursor::default().to_bytes().unwrap().into();
+        assert_eq!(writes[1], (DISTRIBUTION_PURGE_KEYSPACE, cursor, reset));
+        let Ok(Next::Done(fenced)) = update.next(IoResult::Done) else {
+            panic!("expected the fenced row");
+        };
+        assert_eq!(fenced.range(range_id), Some(&range));
+        let mut again = UpdateFenceOperation::new(set(), change);
+        again.first().unwrap();
+        assert_eq!(again.next(read(Some(&fenced))), Ok(Next::Done(fenced)));
+    }
+
+    // Fencing the set for its deletion restarts the purge of every named range once.
+    #[test]
+    fn delete_resets_purge() {
+        let ranges = vec![Ulid::from_bytes([2; 16]), Ulid::from_bytes([3; 16])];
+        let change = FenceChange::Delete([4; 32], ranges.clone());
+        let mut update = UpdateFenceOperation::new(set(), change);
+        update.first().unwrap();
+        let Ok(Next::Call(IoCall::Write(writes))) = update.next(read(None)) else {
+            panic!("expected the fence write");
+        };
+        let reset: Value = PurgeCursor::default().to_bytes().unwrap().into();
+        let cursors: Vec<_> = (ranges.iter())
+            .map(|range_id| Key::from(PurgeCursor::key(set(), *range_id)))
+            .map(|key| (DISTRIBUTION_PURGE_KEYSPACE, key, reset.clone()))
+            .collect();
+        assert_eq!(writes[1..], cursors[..]);
     }
 
     // The runner's conflict is a conflict to drive again; a failed decode is not.

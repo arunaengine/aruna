@@ -5,7 +5,7 @@
 
 use crate::auth::UnrestrictedAuth;
 use crate::cors::INTENT_HEADER;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 
 use crate::job_service::{read_artifact_routed, read_owned_job, submit_export_job};
 use crate::jobs::job_urls;
@@ -166,7 +166,7 @@ pub fn grant_refused(error: GrantError) -> ServerError {
                 "report_url": "https://a.example.org/api/v1/compute/jobs/01JJ0B0123456789ABCDEFGHJK/report",
                 "artifact_url": "https://a.example.org/api/v1/compute/jobs/01JJ0B0123456789ABCDEFGHJK/artifacts/rocrate"
             })),
-        (status = 400, description = "A malformed document id", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or a malformed document id", body = ErrorResponse),
         (status = 403, description = "The intent or descriptor was refused (code `transfer_rejected`), READ or a policy denied the export (code `export_denied`), or every copy of a selected file needs a bucket key the caller lacks (code `key_holder_required`)", body = ErrorResponse),
         (status = 404, description = "No such document on this node", body = ErrorResponse),
         (status = 409, description = "The caller's active RO-Crate job limit is reached", body = ErrorResponse),
@@ -177,7 +177,7 @@ pub fn grant_refused(error: GrantError) -> ServerError {
 pub async fn create_export(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(request): Json<FederatedExportRequest>,
+    JsonBody(request): JsonBody<FederatedExportRequest>,
 ) -> ServerResult<(StatusCode, Json<SubmitExportResponse>)> {
     let local = state.get_realm_id();
     check_remote(
@@ -414,6 +414,7 @@ that owns the job.
     responses(
         (status = 200, description = "The destination's upload answer, unverified", body = serde_json::Value,
             example = json!({ "upload_id": "01JABCDEF0123456789ABCDEFG", "blake3": "<hex>", "size": 2048, "expires_at": "2026-04-10T14:23:11.123+00:00", "owner_node_url": "https://b.example.org/api/v1" })),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "The intent was refused (code `transfer_rejected`) or the export is no longer allowed (code `export_denied`)", body = ErrorResponse),
         (status = 404, description = "No grant for an export of the caller on this node", body = ErrorResponse),
         (status = 410, description = "The grant was revoked (code `grant_revoked`)", body = ErrorResponse),
@@ -425,7 +426,7 @@ pub async fn push_export(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(job_id): Path<String>,
-    Json(request): Json<PushExportRequest>,
+    JsonBody(request): JsonBody<PushExportRequest>,
 ) -> ServerResult<Json<serde_json::Value>> {
     let (job_id, _) = owned_export(&state, &auth, &job_id).await?;
     let (local, now) = (state.get_realm_id(), unix_timestamp_secs());

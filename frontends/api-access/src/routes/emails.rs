@@ -21,7 +21,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -123,7 +123,7 @@ caller.
             "categories": ["group.membership", "share.upload"],
             "created_at_ms": 1762160400000u64
         })),
-        (status = 400, description = "No category, an unknown one, or an address that is not the caller's verified address", body = ErrorResponse),
+        (status = 400, description = "Malformed body, no category, an unknown one, or an address that is not the caller's verified address", body = ErrorResponse),
         (status = 403, description = "A path-restricted token", body = ErrorResponse),
         (status = 409, description = "The realm sends no email, or this node is a user device", body = ErrorResponse),
         (status = 503, description = "The realm configuration cannot be read now; retry", body = ErrorResponse)
@@ -133,7 +133,7 @@ caller.
 pub async fn set_email(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(request): Json<EmailRequest>,
+    JsonBody(request): JsonBody<EmailRequest>,
 ) -> ServerResult<Json<EmailResponse>> {
     settings_node(&state, &auth).await?;
     let opt_in = EmailOptIn::new(

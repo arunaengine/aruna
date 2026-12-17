@@ -155,6 +155,24 @@ async fn device_drain_publishes() -> Result<(), Box<dyn std::error::Error>> {
         DrainOutcome::Recheck
     );
 
+    // A forward whose outcome was ambiguous is retried after a backoff, so the draft may need
+    // more than one pass.
+    wait_for_convergence("the queued draft did not publish", || async {
+        drive(
+            drain_publish_queue(user_node.context.node_and_realm()),
+            &user_node.context,
+        )
+        .await
+        .expect("the drain runs");
+        let drained = drive(
+            InspectDraftOperation::new(entry.draft_id),
+            user_node.context.as_ref(),
+        )
+        .await?;
+        let pending = !matches!(drained.state, PublishState::Published { .. });
+        Ok::<usize, Box<dyn std::error::Error>>(usize::from(pending))
+    })
+    .await?;
     let drained = drive(
         InspectDraftOperation::new(entry.draft_id),
         user_node.context.as_ref(),

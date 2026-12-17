@@ -49,6 +49,7 @@ use aruna_ops_work::jobs::workflow::reconcile::{
 use aruna_ops_work::jobs::workflow::supervise::AbandonSessionOperation;
 use aruna_ops_work::jobs::{FLUSH_INTERVAL_MS, JOB_HEARTBEAT_MS, JOB_MAX_ATTEMPTS};
 use aruna_ops_work::workflows::runs::admit::{ReconcileRunOperation, ReconciledRun};
+use aruna_ops_work::workflows::runs::cancel::CancelRunOperation;
 use aruna_ops_work::workflows::runs::recover::UnattachedRunsOperation;
 use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_runner::effect_adapters::job::{JobHost, with_job_host};
@@ -334,7 +335,7 @@ pub(crate) async fn run_job(
 
     if record.cancel_requested && !import_cleanup {
         run_cleanup(&record.payload);
-        cancel_unstarted(&context, job_id, token).await;
+        cancel_unstarted(&context, &record, token).await;
         return;
     }
     if record.cancel_requested {
@@ -349,7 +350,7 @@ pub(crate) async fn run_job(
                     cancel.cancel();
                 } else {
                     run_cleanup(&record.payload);
-                    cancel_unstarted(&context, job_id, token).await;
+                    cancel_unstarted(&context, &record, token).await;
                     return;
                 }
             }
@@ -607,11 +608,21 @@ async fn recover_runs(context: &DriverContext, before_ms: u64, stopped: &impl Fn
     }
 }
 
-/// Writes `Cancelled` for a job that never ran its payload.
-async fn cancel_unstarted(context: &DriverContext, job_id: JobId, token: ulid::Ulid) {
+/// Writes `Cancelled` for a job that never ran its payload. A workflow run's job then finishes
+/// the cancel its run was given, so the run ends with its job and its children stop.
+async fn cancel_unstarted(context: &DriverContext, record: &JobRecord, token: ulid::Ulid) {
+    let job_id = record.job_id;
     let write = TerminalWrite::Cancel;
     let cancel = TerminalWriteOperation::new(job_id, token, write, unix_timestamp_millis());
-    log_terminal(&drive(cancel, context).await, job_id);
+    let written = drive(cancel, context).await;
+    log_terminal(&written, job_id);
+    if written.is_ok()
+        && let Some(run) = CancelRunOperation::for_job(record)
+        && let Err(error) = drive(run, context).await
+        && !CancelRunOperation::expected_error(&error)
+    {
+        warn!(job_id = %job_id, error = %error, "The run of a cancelled job was not cancelled");
+    }
 }
 
 async fn supervise(

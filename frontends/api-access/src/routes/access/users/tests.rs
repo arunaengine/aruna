@@ -83,6 +83,7 @@ async fn federated_profile_synthesized() {
 
 #[tokio::test]
 async fn registers_with_userinfo() {
+    use crate::error::JsonBody;
     use aruna_core::structs::identity::realm::OidcProviderConfig;
     use aruna_core::user::validation::{EMAIL_ATTRIBUTE, EMAIL_HASH_ATTRIBUTE, email_hash};
     use aruna_ops_identity::users::read_document::ReadUserOperation;
@@ -210,7 +211,7 @@ async fn registers_with_userinfo() {
     let (status, Json(created)) = super::registration::register_user(
         State(state.clone()),
         headers.clone(),
-        Json(RegisterUserRequest {
+        JsonBody(RegisterUserRequest {
             onboarding_secret: None,
             create_new: false,
             access_token: Some("oidc-access-token".to_string()),
@@ -240,7 +241,7 @@ async fn registers_with_userinfo() {
     let (again_status, Json(again)) = super::registration::register_user(
         State(state.clone()),
         headers,
-        Json(RegisterUserRequest {
+        JsonBody(RegisterUserRequest {
             onboarding_secret: None,
             create_new: false,
             access_token: None,
@@ -261,7 +262,7 @@ async fn registers_with_userinfo() {
     let (bare_status, Json(bare)) = super::registration::register_user(
         State(state),
         bare_headers,
-        Json(RegisterUserRequest {
+        JsonBody(RegisterUserRequest {
             onboarding_secret: None,
             create_new: false,
             access_token: None,
@@ -279,6 +280,7 @@ async fn registers_with_userinfo() {
 async fn admin_keeps_email() {
     // The initial administrator keeps the address the provider verified and can get emails.
     use crate::auth::{OidcIdentity, UnrestrictedAuth};
+    use crate::error::JsonBody;
     use crate::routes::emails::{EmailRequest, set_email};
     use aruna_core::document::DocumentTarget;
     use aruna_core::effects::{Effect, StorageEffect};
@@ -290,7 +292,6 @@ async fn admin_keeps_email() {
     use aruna_core::structs::identity::auth::AuthContext;
     use aruna_ops_identity::document_repository::GetConfigOperation;
     use aruna_ops_identity::onboarding::create_secret::{CreateSecretInput, CreateSecretOperation};
-    use axum::Json;
     use axum::response::IntoResponse;
 
     let (_dir, storage) = crate::tests::routes::test_storage();
@@ -393,7 +394,7 @@ async fn admin_keeps_email() {
         path_restrictions: None,
         session: None,
     };
-    let request = Json(EmailRequest {
+    let request = JsonBody(EmailRequest {
         address: "ada@example.org".to_string(),
         categories: ["share.upload".to_string()].into(),
     });

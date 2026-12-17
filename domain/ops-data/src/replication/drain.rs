@@ -909,11 +909,15 @@ impl ScanJobsOperation {
         while let Some((key, value)) = self.rows.pop_front() {
             let key = key.to_vec();
             self.last_key = Some(key.clone());
+            // An unreadable row stays, so the hand over check of its range fails on it; like a
+            // job not due, it is no work.
             let job = match BlobJobRecord::from_bytes(&value) {
                 Ok(job) => job,
                 Err(error) => {
-                    warn!(error = %error, key = ?key, "Deleting malformed blob replication job");
-                    return self.call(ScanStep::Dropped, Self::delete_call(key));
+                    let queue = REPLICATION_JOB_KEYSPACE;
+                    let key_bytes = key.len();
+                    warn!(%error, queue, key_bytes, "Keeping an unreadable blob replication job");
+                    continue;
                 }
             };
             let canonical = blob_job_key(&job)?.to_vec();

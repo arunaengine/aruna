@@ -5,7 +5,7 @@
 
 use crate::auth::UnrestrictedAuth;
 use crate::auth::ValidatedBearer;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::metadata::forwarded_auth_token;
 use crate::routes::access::sessions::unix_rfc3339;
 use crate::server::state::ServerState;
@@ -226,7 +226,7 @@ refused. The vault is self-scoped, so a caller writes only their own.
                     "updated_at": "2026-10-01T12:30:00Z"
                 }]
             })),
-        (status = 400, description = "A predecessor is not a revision id, or there are too many", body = ErrorResponse),
+        (status = 400, description = "Malformed body, a predecessor is not a revision id, or there are too many", body = ErrorResponse),
         (status = 403, description = "The token belongs to another realm or carries path restrictions", body = ErrorResponse),
         (status = 409, description = "The holder lost a concurrent write; retry", body = ErrorResponse),
         (status = 413, description = "The payload exceeds 64 KiB", body = ErrorResponse),
@@ -238,7 +238,7 @@ pub async fn put_vault(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Extension(bearer_token): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<SaveVaultRequest>,
+    JsonBody(request): JsonBody<SaveVaultRequest>,
 ) -> ServerResult<(StatusCode, Json<VaultResponse>)> {
     if request.payload.len() > MAX_VAULT_BYTES {
         return Err(ServerError::PayloadTooLarge(
@@ -389,7 +389,7 @@ pub(super) mod tests {
             State(state.clone()),
             UnrestrictedAuth(auth.clone()),
             Extension(None),
-            Json(request),
+            JsonBody(request),
         )
         .await
         .map(|(_, Json(vault))| vault.heads)
