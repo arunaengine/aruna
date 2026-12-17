@@ -51,6 +51,9 @@ use crate::transfer::release::BucketScope;
 
 /// Rows read per page while looking through the versions and import rows of one key.
 const VERSION_PAGE: usize = 256;
+/// Runner time after which a request starts no further row once it handled one and answers with
+/// its cursor; well inside the REST deadline, as the last row may still take a while.
+const WORK_BUDGET_MS: u64 = 30_000;
 
 type Turn<T> = Result<Next<T>, MigrationError>;
 type DeleteTurn = Result<Next<Option<DeleteObjectResult>>, DeleteObjectError>;
@@ -91,6 +94,7 @@ pub struct CleanBrokenOperation {
     limit: usize,
     scan: usize,
     now_ms: u64,
+    started_ms: u64,
     /// This node's role in the realm, read once before the first check.
     role: Option<NodeRole>,
     /// The group's import rules of the bucket, read once before the first copy lookup.
@@ -141,6 +145,7 @@ impl Operation for CleanBrokenOperation {
     }
 
     fn first(&mut self) -> Turn<Cleaned> {
+        self.started_ms = self.now_ms;
         self.read_page()
     }
 
@@ -214,6 +219,7 @@ impl CleanBrokenOperation {
             limit,
             scan,
             now_ms: 0,
+            started_ms: 0,
             role: None,
             rules: None,
             info: None,
@@ -253,7 +259,7 @@ impl CleanBrokenOperation {
                 None => self.finish(),
             };
         };
-        if self.handled == self.limit {
+        if self.handled == self.limit || self.spent() {
             self.cleaned.next = self.last.take();
             return self.finish();
         }
@@ -275,6 +281,11 @@ impl CleanBrokenOperation {
         );
         self.step = CleanStep::Authorize(key, row);
         Ok(Next::Call(IoCall::child(authorize)))
+    }
+
+    /// Whether the request handled a row and used up its time, so it answers with a cursor.
+    fn spent(&self) -> bool {
+        self.handled > 0 && self.now_ms.saturating_sub(self.started_ms) >= WORK_BUDGET_MS
     }
 
     fn recheck(&mut self, key: VersionKey, row: BrokenVersion) -> Turn<Cleaned> {
@@ -1115,6 +1126,48 @@ mod tests {
         let mut clean = cleaner(10, 5);
         assert!(matches!(clean.first(), Ok(Next::Call(IoCall::Page { .. }))));
         assert_eq!(clean.next(empty_page()), Ok(Next::Done(Cleaned::default())));
+    }
+
+    #[test]
+    fn budget_returns_cursor() {
+        // The first request handles one row and is out of time; the next one handles the rest.
+        let row = Value::from(broken_row(BrokenReason::MissingBlob).to_bytes().unwrap());
+        let second = VersionKey::new("bucket", "genes/b.faa", Ulid::from_bytes([8; 16]));
+        let all: Vec<(Key, Value)> = [version_key(7), second]
+            .iter()
+            .map(|key| (Key::from(key.to_bytes().unwrap()), row.clone()))
+            .collect();
+        let healthy = || answer::<_, CheckVersionError>(Ok(CheckOutcome::Healthy));
+        let mut clean = cleaner(10, 5);
+        clean.stamp(1_000);
+        clean.first().unwrap();
+        let rows = all.clone();
+        clean.next(IoResult::Page { rows, next: None }).unwrap();
+        clean.next(answer::<(), AuthorizeError>(Ok(()))).unwrap();
+        clean.next(role(Some(RealmNodeKind::Server))).unwrap();
+        clean.stamp(1_000 + WORK_BUDGET_MS);
+        let cursor = all[0].0.clone();
+        let expected = Cleaned {
+            healed: 1,
+            next: Some(cursor.clone()),
+            ..Cleaned::default()
+        };
+        assert_eq!(clean.next(healthy()), Ok(Next::Done(expected)));
+        let mut rest = cleaner(10, 5);
+        rest.after = Some(cursor.clone());
+        assert!(matches!(
+            rest.first(),
+            Ok(Next::Call(IoCall::Page { after: Some(from), .. })) if from == cursor
+        ));
+        let rows = all[1..].to_vec();
+        rest.next(IoResult::Page { rows, next: None }).unwrap();
+        rest.next(answer::<(), AuthorizeError>(Ok(()))).unwrap();
+        rest.next(role(Some(RealmNodeKind::Server))).unwrap();
+        let expected = Cleaned {
+            healed: 1,
+            ..Cleaned::default()
+        };
+        assert_eq!(rest.next(healthy()), Ok(Next::Done(expected)));
     }
 
     #[test]

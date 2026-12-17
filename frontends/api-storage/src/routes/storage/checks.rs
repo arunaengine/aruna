@@ -431,7 +431,8 @@ on the owning group's admin path, as for the bucket's storage settings.
   the order of the files. It stays listed and counts in `kept`, and in `pinned` when nothing kept
   it earlier; delete it with an explicit permanent delete of its version.
 - A deleted current version makes the key show its previous version, if one exists.
-- One request handles up to 1000 recorded versions after `after`; pass `next` to go on. It
+- One request handles up to 1000 recorded versions after `after`, and starts no further one after
+  about 30 seconds of work, so it answers inside the request deadline; pass `next` to go on. It
   reads at most 10000 recorded files and answers 503 if it may delete none of them."#,
     params(
         ("bucket" = String, Path, description = "Bucket name as used on the S3 surface, without a leading slash"),
@@ -449,7 +450,8 @@ on the owning group's admin path, as for the bucket's storage settings.
                 "pinned": 1,
                 "healed": 0,
                 "denied": 0,
-                "role_unknown": false
+                "role_unknown": false,
+                "next": "0c72657365617263682d7261770e67656e65732f612e6661612e677a1a30314a4d5052543031323334353637383941424344454647484a"
             })
         ),
         (status = 400, description = "Invalid `after`", body = ErrorResponse),
