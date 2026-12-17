@@ -2308,7 +2308,11 @@ mod tests {
             let mut away = self.record.clone();
             let mut third = away.member(member(2)).unwrap().clone();
             (third.member_id, third.node_id) = (member(3), secret(3).public());
+            third.intent = [3; 32];
             away.config.members.push(third);
+            // Member 3 holds its own signed admission, so the record passes validation.
+            let admit = Statement::admit(realm(), away.set_id(), member(3), 5, [3; 32]);
+            away.statements.push(admit.sign(&secret(3)));
             let lower = &mut away.config.ranges[0];
             (lower.coordinator, lower.epoch) = (member(2), 2);
             lower.replicas = vec![member(3)];
@@ -2332,6 +2336,7 @@ mod tests {
         async fn install(&self, snapshot: &DistributionSnapshot) {
             use aruna_core::keyspaces::DISTRIBUTION_KEYSPACE;
             use aruna_runner::testing::write_value;
+            snapshot.validate(realm()).expect("the record is valid");
             let head = SignedSnapshot::sign(snapshot.clone(), realm(), &secret(1)).unwrap();
             let view = DistributionView {
                 head,
@@ -2380,6 +2385,93 @@ mod tests {
             let reclaim = ReclaimOperation::new(scope, budget);
             drive(reclaim, &self.context).await.unwrap().left
         }
+    }
+
+    #[tokio::test]
+    async fn split_admission_counts() {
+        // An admission that names the children of a range this node has not split yet waits;
+        // after the local split it opens nothing, a version arriving during the child rebuilds
+        // counts once, and a fresh copy of the child reaches the watermark of its inherited epoch.
+        use crate::distribution::rebuild::{RebuildConfig, RebuildOperation, RebuildOutcome};
+        use crate::distribution::split::{SplitConfig, SplitOperation};
+        use crate::distribution::test_store::{account, apply, counters, write, write_change};
+        use crate::distribution::{inventory::InventoryUpdate, test_store::install};
+        use aruna_core::structs::storage::distribution::capacity::RangeSize;
+        let node = Returning::new().await;
+        node.install(&node.record).await;
+        let set_id = node.record.set_id();
+        let parent = node.record.config.ranges[0].clone();
+        install(&node.handle, set_id, &[parent.clone()]).await;
+        let mut first = write_change(set_id, "a", 1, 1);
+        first.added[0].epoch = OriginalEpoch(7);
+        assert!(apply(&node.handle, InventoryUpdate::new(first)).await.unwrap());
+        for (key, seed, size) in [("h", 2, 2), ("k", 3, 4)] {
+            assert!(apply(&node.handle, write(set_id, key, seed, size)).await.unwrap());
+        }
+        let (split, _) = crate::distribution::test_record::split_lower(1, "g");
+        let ranges: Vec<KeyRange> = (split.held_ranges(member(1)).into_iter()).cloned().collect();
+        let size = |range: &KeyRange| RangeSize {
+            range_id: range.range_id,
+            ..RangeSize::default()
+        };
+        let config = AdmitConfig {
+            sizes: ranges.iter().map(size).collect(),
+            ancestors: (ranges.iter())
+                .map(|range| (range.range_id, lineage(Some(&split), range).split_off(1)))
+                .collect(),
+            ranges: ranges.clone(),
+            ..node.admission.clone()
+        };
+        let retired = split.retired_range(parent.range_id).unwrap().clone();
+        let (left, right) = (retired.lower_id, retired.upper_id);
+        let waiting = admit_member(&node.handle, config.clone()).await;
+        assert_eq!(waiting, Err(AdmitError::Reclaiming(left)), "the parent is not split here");
+
+        let split_here = SplitOperation::new(SplitConfig {
+            set_id,
+            range_id: parent.range_id,
+            split_key: retired.split_key.clone(),
+            left,
+            right,
+        });
+        drive(split_here, &node.context).await.unwrap();
+        let before = account(&node.handle, set_id, right).await;
+        admit_member(&node.handle, config).await.unwrap();
+        assert_eq!(account(&node.handle, set_id, right).await, before, "nothing reopens");
+        assert!(apply(&node.handle, write(set_id, "j", 4, 8)).await.unwrap());
+
+        let rebuild = |range_id| {
+            let config = RebuildConfig {
+                set_id,
+                range_id,
+                page_rows: 2,
+                page_bytes: 1 << 20,
+                max_pages: 100,
+                group_id: None,
+            };
+            drive(RebuildOperation::new(config), &node.context)
+        };
+        assert_eq!(rebuild(left).await, Ok(RebuildOutcome::Waiting));
+        assert_eq!(rebuild(right).await, Ok(RebuildOutcome::Done));
+        let child = account(&node.handle, set_id, right).await.unwrap();
+        let Charge::Active(generation) = child.charge else {
+            panic!("the child is active");
+        };
+        let held = counters(&node.handle, generation_key(set_id, right, generation)).await;
+        assert_eq!((held.versions, held.logical_bytes), (3, 14), "each version counts once");
+        assert_eq!(held.max_epoch, OriginalEpoch(7), "the child inherits the parent's epoch");
+        let fresh = RangeCounters {
+            versions: 3,
+            logical_bytes: 14,
+            max_epoch: OriginalEpoch(1),
+            ..RangeCounters::default()
+        };
+        let watermark = Watermark {
+            versions: held.versions,
+            delete_markers: held.delete_markers,
+            max_epoch: held.max_epoch.0,
+        };
+        assert!(watermark.reached_by(&fresh), "a fresh copy of the child can take over");
     }
 
     /// Runs an admission on `handle`; node 1 signs its statement.
