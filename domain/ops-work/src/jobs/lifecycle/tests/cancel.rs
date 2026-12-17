@@ -6,12 +6,11 @@ use std::sync::Arc;
 
 use aruna_core::effects::{JobRecordFrame, LaunchFrame};
 use aruna_core::errors::StorageError;
-use aruna_core::keyspaces::{JOB_KEYSPACE, JOB_RESERVATION_KEYSPACE};
+use aruna_core::keyspaces::JOB_RESERVATION_KEYSPACE;
 use aruna_core::structs::execution::job::family::{
     JobFamilyRecord, JobRecordKind, PhysicalExecutionState,
 };
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
-use aruna_core::structs::execution::job::local::job_record_key;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::user::id::UserId;
 
@@ -25,7 +24,6 @@ use crate::jobs::records::family::LoadFamilyOperation;
 use crate::tests::records::{Family, REALM, serve_job_record, user};
 use aruna_core::metadata::protocol::MetadataTransportMessage;
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_runner::testing::{read_value, write_value};
 use aruna_test_harness::jobs::read_job_record;
 
 fn auth(user_id: UserId) -> AuthContext {
@@ -96,26 +94,27 @@ async fn repeated_cancel_quiet() {
 
 /// Delivers a signed cancel record the way replication does.
 async fn admit_cancel(ctx: &Arc<DriverContext>, family: &Family) {
-    let reply = serve_job_record(ctx, family.holder.public(), cancel_message(family)).await;
-
-    assert!(matches!(
-        reply,
-        MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) }
-    ));
-}
-
-/// The signed cancel record as a holder forwards it.
-fn cancel_message(family: &Family) -> MetadataTransportMessage {
     let record = JobRecordFrame::new(family.sign(
         &family.holder,
         JobFamilyRecord::Cancel(family.cancel(&family.spec())),
     ))
     .expect("bounded record");
-    MetadataTransportMessage::ForwardJobRecord {
-        placement: family.placement,
-        attached: Vec::new(),
-        record: Box::new(record),
-    }
+
+    let reply = serve_job_record(
+        ctx,
+        family.holder.public(),
+        MetadataTransportMessage::ForwardJobRecord {
+            placement: family.placement,
+            attached: Vec::new(),
+            record: Box::new(record),
+        },
+    )
+    .await;
+
+    assert!(matches!(
+        reply,
+        MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) }
+    ));
 }
 
 #[tokio::test]
@@ -153,30 +152,6 @@ async fn admitted_cancel_stops() {
 
     admit_cancel(&ctx, &family).await;
 
-    assert!(flagged(&ctx).await);
-}
-
-#[tokio::test]
-async fn malformed_row_unacknowledged() {
-    // A local row that does not decode may still describe a running job, so the cancel is not
-    // acknowledged and the row is kept; once it reads again, the retried delivery flags it.
-    let family = Family::new([51u8; 32]);
-    let (_dir, ctx) = node_context(&family, &family.target).await;
-    let receipt = seed_family(&ctx, &family).await;
-    let stored = reserve_execution(&ctx, &family, &receipt).await;
-    let key = job_record_key(physical());
-    let malformed = vec![0xff_u8; 3];
-    write_value(&ctx.storage_handle, JOB_KEYSPACE, key.clone(), malformed).await;
-    let ctx = Arc::new(ctx);
-
-    let reply = serve_job_record(&ctx, family.holder.public(), cancel_message(&family)).await;
-
-    assert_eq!(reply, MetadataTransportMessage::ForwardedWriteUnavailable);
-    let kept = read_value(&ctx.storage_handle, JOB_KEYSPACE, key.to_vec()).await;
-    assert_eq!(kept.as_deref(), Some(&[0xff_u8; 3][..]));
-    let row = stored.to_bytes().expect("job row encodes");
-    write_value(&ctx.storage_handle, JOB_KEYSPACE, key, row).await;
-    admit_cancel(&ctx, &family).await;
     assert!(flagged(&ctx).await);
 }
 

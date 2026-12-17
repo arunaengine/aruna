@@ -600,20 +600,6 @@ pub enum CancelRequestOutcome {
 /// is terminalized right here: it owns no side effects to clean up, and leaving it for the
 /// drain would strand it `Queued` for as long as the executor stays at capacity.
 pub fn set_cancel_requested(job_id: JobId, now_ms: u64) -> StoreCall<CancelRequestOutcome> {
-    flag_cancel(job_id, now_ms, false)
-}
-
-/// [`set_cancel_requested`] for a run that a family cancel stops: a stored row that does not
-/// decode fails instead of reading as missing, since it may still describe a running job.
-pub fn cancel_family_run(job_id: JobId, now_ms: u64) -> StoreCall<CancelRequestOutcome> {
-    flag_cancel(job_id, now_ms, true)
-}
-
-fn flag_cancel(
-    job_id: JobId,
-    now_ms: u64,
-    malformed_fails: bool,
-) -> StoreCall<CancelRequestOutcome> {
     let mutate = move |record: &mut JobRecord| {
         let cancel = |record: &mut JobRecord| {
             record.cancel_requested = true;
@@ -658,21 +644,15 @@ fn flag_cancel(
         record.updated_at_ms = now_ms;
         Ok(JobMutation::Persist)
     };
-    let build = move || {
-        let change = ChangeJobOperation::new(job_id, mutate.clone());
-        change.fail_malformed(malformed_fails)
-    };
-    let map = |(record, persisted): (JobRecord, bool)| {
-        let outcome = if persisted && record.state == JobState::Cancelled {
+    change_mapped(job_id, mutate, |record, persisted| {
+        if persisted && record.state == JobState::Cancelled {
             CancelRequestOutcome::Cancelled(record)
         } else if record.is_settled() {
             CancelRequestOutcome::AlreadyTerminal(record)
         } else {
             CancelRequestOutcome::Flagged(record)
-        };
-        Ok(outcome)
-    };
-    StoreCall::of(build, map, JOB_EXHAUSTED)
+        }
+    })
 }
 
 /// Write-ahead one VersionId per output destination in the attempt-control transaction that
