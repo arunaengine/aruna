@@ -164,6 +164,7 @@ impl SettleReceiptOperation {
             result,
             progress: record.progress.clone(),
             now_ms: self.now_ms,
+            note: None,
         };
         let complete = complete_cancelled(job_id, token, success);
         self.call(ReceiptStep::Complete, IoCall::child(complete))

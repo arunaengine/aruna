@@ -5,7 +5,8 @@
 
 use aruna_core::jobs::{JobKind, JobStatusView};
 use aruna_core::structs::execution::job::family::{
-    JobProjection, LogicalJobSpec, LogicalJobState, PhysicalExecutionState, ResultMessage,
+    JobProjection, LogicalJobSpec, LogicalJobState, PhysicalExecutionState, ProjectedExecution,
+    ResultMessage,
 };
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::local::{
@@ -77,11 +78,7 @@ pub(crate) fn status_view(
             .then(|| terminal.and_then(|execution| execution.observed_at_ms))
             .flatten(),
         progress: JobProgress::new("phases"),
-        last_error: terminal
-            .filter(|execution| execution.state == PhysicalExecutionState::Failed)
-            .and_then(|execution| execution.result.as_ref())
-            .and_then(|result| result.message.as_ref())
-            .map(|message| JobError::permanent(message.as_str())),
+        last_error: terminal.and_then(terminal_error),
         result: result_view(projection, workspace_bucket.clone()),
         workspace_bucket,
         workspace_mode: mode,
@@ -131,6 +128,17 @@ fn result_view(projection: &JobProjection, bucket: Option<String>) -> Option<ser
     )
 }
 
+/// The error a terminal execution reports: the reason of a signed permanent failure, or the note
+/// a success carries, such as logs it could not collect, which is no verdict on the job.
+fn terminal_error(execution: &ProjectedExecution) -> Option<JobError> {
+    let message = execution.result.as_ref()?.message.as_ref()?.as_str();
+    match execution.state {
+        PhysicalExecutionState::Failed => Some(JobError::permanent(message)),
+        PhysicalExecutionState::Succeeded => Some(JobError::retryable(message)),
+        _ => None,
+    }
+}
+
 /// A missing tail reads as an empty stream, which is what a run with no output
 /// produced anyway.
 fn tail_text(tail: Option<&ResultMessage>) -> String {
@@ -153,7 +161,9 @@ fn local_state(state: LogicalJobState) -> JobState {
 
 #[cfg(test)]
 mod pure_tests {
-    use aruna_core::structs::execution::job::family::{JobFamilyId, SubmissionId};
+    use aruna_core::structs::execution::job::family::{
+        ExecutionRole, JobFamilyId, PhysicalExecutionResult, SubmissionId,
+    };
 
     use super::*;
 
@@ -179,5 +189,36 @@ mod pure_tests {
             decidable(&projected(true)),
             Err(JobRouteError::Unavailable(TRUNCATED.to_string()))
         );
+    }
+
+    fn ended(state: PhysicalExecutionState, message: &str) -> ProjectedExecution {
+        let result = PhysicalExecutionResult {
+            exit_code: Some(0),
+            output_digest: None,
+            message: ResultMessage::new(message.to_string()).ok(),
+            stdout: None,
+            stderr: None,
+        };
+        ProjectedExecution {
+            execution_id: ulid::Ulid::from_parts(1, 1),
+            executor_node_id: crate::tests::records::node(1),
+            state,
+            role: ExecutionRole::Canonical,
+            started_at_ms: None,
+            observed_at_ms: Some(5),
+            result: Some(result),
+        }
+    }
+
+    #[test]
+    fn success_note_retryable() {
+        // A success reports its note as no verdict; only a signed failure reports a verdict.
+        let note = ended(PhysicalExecutionState::Succeeded, "logs not collected: down");
+        let note = terminal_error(&note);
+        assert_eq!(note, Some(JobError::retryable("logs not collected: down")));
+        let failure = terminal_error(&ended(PhysicalExecutionState::Failed, "exit 3"));
+        assert_eq!(failure, Some(JobError::permanent("exit 3")));
+        let lost = terminal_error(&ended(PhysicalExecutionState::Error, "lost"));
+        assert_eq!(lost, None);
     }
 }

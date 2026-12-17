@@ -144,6 +144,7 @@ fn clean_exit_completes() {
         result: digested(Some(0)),
         progress: record().progress,
         now_ms: NOW,
+        note: None,
     };
     let write = complete_execution(job(), token(), success);
     assert_eq!(
@@ -270,14 +271,12 @@ fn log_wait(millis: u64) -> Next<()> {
     Next::Call(IoCall::Delay(Duration::from_millis(millis)))
 }
 
-/// `result` with the note of logs that could not be collected in both tails.
-fn noted(mut result: JobResultPayload) -> JobResultPayload {
-    let note = "[logs not collected: backend api error: no log endpoint]";
-    if let JobResultPayload::Execution { stdout, stderr, .. } = &mut result {
-        *stdout = note.to_string();
-        *stderr = note.to_string();
-    }
-    result
+/// The note of a run whose logs could not be read, beside its result.
+const NOTE: &str = "logs not collected: backend api error: no log endpoint";
+
+fn noted_end(ending: RunEnding) -> Next<()> {
+    let end = EndRunOperation::new(job(), token(), ending, scope().settle(NOW));
+    Next::Call(IoCall::child(end.with_note(Some(NOTE.to_string()))))
 }
 
 /// A finalization of exit `code` that has just asked for the logs.
@@ -324,8 +323,22 @@ fn logs_retried_once() {
     );
 }
 
-// Logs that stay unreadable never park a clean exit: its success is written and announced,
-// with a note in place of both log tails.
+// A log read answered with anything but logs or a missing backend is refused.
+#[test]
+fn stray_answer_refused() {
+    let mut finalize = reading_logs(0);
+    let stray = compute(ComputeAnswer::Stopped);
+    assert!(matches!(
+        finalize.next(stray),
+        Err(IoError::Unexpected { .. })
+    ));
+    let mut finalize = reading_logs(0);
+    let absent = compute(ComputeAnswer::NoCompute);
+    assert_eq!(finalize.next(absent), Ok(log_wait(500)));
+}
+
+// Logs that stay unreadable never park a clean exit: its success is written with empty
+// streams and announced, and the note travels beside the result.
 #[test]
 fn unread_logs_noted() {
     let mut finalize = reading_logs(0);
@@ -333,12 +346,13 @@ fn unread_logs_noted() {
     assert!(is_child(&finalize.next(job_read(record()))));
     let digest = child(Ok::<_, JobError>([5u8; 32]));
     assert_eq!(finalize.next(digest), Ok(read_job()));
-    let kept = noted(digested(Some(0)));
-    assert_eq!(finalize.step, Step::Progress(Box::new(kept.clone())));
+    assert_eq!(finalize.step, Step::Progress(Box::new(digested(Some(0)))));
+    assert_eq!(finalize.success_note().as_deref(), Some(NOTE));
     let success = RunSuccess {
-        result: kept,
+        result: digested(Some(0)),
         progress: record().progress,
         now_ms: NOW,
+        note: Some(NOTE.to_string()),
     };
     let write = complete_execution(job(), token(), success);
     assert_eq!(
@@ -353,6 +367,19 @@ fn unread_logs_noted() {
     );
 }
 
+// A permanent nonzero exit whose logs cannot be read keeps its exit code and failure, with the
+// note after the failure and empty streams.
+#[test]
+fn failed_exit_noted() {
+    let mut finalize = reading_logs(3);
+    let error = JobError::permanent(format!("container exited with code 3; {NOTE}"));
+    let ending = RunEnding::Fail {
+        error,
+        result: result(Some(3)),
+    };
+    assert_eq!(fail_reads(&mut finalize), Ok(ended(ending)));
+}
+
 // A permanent backend failure stays failed when its logs cannot be read.
 #[test]
 fn failure_keeps_verdict() {
@@ -361,13 +388,46 @@ fn failure_keeps_verdict() {
     };
     let (mut finalize, next) = judged(Ok(status(phase)));
     assert_eq!(next, fetch_logs());
-    let error = JobError::permanent("backend failure: oom");
-    let kept = noted(result(None));
+    let error = JobError::permanent(format!("backend failure: oom; {NOTE}"));
     let ending = RunEnding::Fail {
         error,
-        result: kept,
+        result: result(None),
     };
     assert_eq!(fail_reads(&mut finalize), Ok(ended(ending)));
+}
+
+// A run that exited before its cancel and whose logs cannot be read completes with the note.
+#[test]
+fn late_exit_noted() {
+    let mut finalize = stopping(FinalizeGoal::Cancel);
+    let stopped = stop_answer(Ok(CancelEvidence::Stopped(exited(0))));
+    finalize.next(stopped).unwrap();
+    assert_eq!(finalize.next(control_read()), Ok(fetch_logs()));
+    assert_eq!(fail_reads(&mut finalize), Ok(read_control()));
+    assert_eq!(finalize.next(control_read()), Ok(collect()));
+    assert_eq!(finalize.next(outputs_found()), Ok(read_job()));
+    assert!(is_child(&finalize.next(job_read(record()))));
+    let digest = child(Ok::<_, JobError>([5u8; 32]));
+    let complete = RunEnding::Complete {
+        result: digested(Some(0)),
+    };
+    assert_eq!(finalize.next(digest), Ok(noted_end(complete)));
+}
+
+// The note keeps its lead and the failure before it within the stored message bound, and a
+// failure that leaves no room keeps no note.
+#[test]
+fn note_fits_bound() {
+    let reason = "r".repeat(MAX_MESSAGE_BYTES * 2);
+    let alone = logs_note("", &reason);
+    assert!(alone.starts_with("logs not collected: rr"));
+    assert_eq!(alone.len(), MAX_MESSAGE_BYTES);
+    let joined = logs_note("container exited with code 3", &reason);
+    let lead = "container exited with code 3; logs not collected: rr";
+    assert!(joined.starts_with(lead));
+    assert_eq!(joined.len(), MAX_MESSAGE_BYTES);
+    let full = "f".repeat(MAX_MESSAGE_BYTES);
+    assert_eq!(logs_note(&full, &reason), full);
 }
 
 // An attempt whose container is gone settles as cancelled with what it left.
