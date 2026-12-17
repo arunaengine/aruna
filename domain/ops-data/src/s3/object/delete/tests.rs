@@ -2230,3 +2230,41 @@ fn table_deletes_classed() {
     let accepted = operation.next(read(Some(version.to_bytes().unwrap().into())));
     assert!(accepted.is_ok(), "{accepted:?}");
 }
+
+// Another version with the same id on this node keeps the summary and parts; the last removes them.
+#[test]
+fn shared_parts_kept() {
+    let version_id = Ulid::from_parts(7, 7);
+    let own = VersionKey::new("bucket", "sealed", version_id);
+    let own = MultipartObjectKey::owner(own).to_bytes().unwrap();
+    let other = VersionKey::new("copy", "sealed", version_id);
+    let other = MultipartObjectKey::owner(other).to_bytes().unwrap();
+    let owners = |rows: Vec<(Key, Value)>| IoResult::Page { rows, next: None };
+    let page = |prefix: Vec<u8>, limit| IoCall::Page {
+        space: OBJECT_METADATA_KEYSPACE,
+        prefix: prefix.into(),
+        after: None,
+        limit,
+    };
+    let owner_scan = page(MultipartObjectKey::owner_prefix(version_id).unwrap(), 1);
+
+    let mut kept = delete_pending(Ulid::nil(), version_id);
+    let released = call(kept.release_multipart_owner());
+    let row = (OBJECT_METADATA_KEYSPACE, Key::from(own));
+    assert_eq!(released, IoCall::Delete(vec![row]));
+    assert_eq!(call(kept.next(IoResult::Done)), owner_scan);
+    let others = owners(vec![(other.into(), Value::from(Vec::new()))]);
+    let after = call(kept.next(others));
+    assert!(!matches!(after, IoCall::Delete(_)), "the other owner keeps the rows");
+    assert_ne!(kept.state, DeleteObjectState::DeleteMultipartSummary);
+
+    let mut last = delete_pending(Ulid::nil(), version_id);
+    last.release_multipart_owner().unwrap();
+    last.next(IoResult::Done).unwrap();
+    let summary = MultipartObjectKey::summary(version_id).to_bytes().unwrap();
+    let removed = call(last.next(owners(Vec::new())));
+    let row = (OBJECT_METADATA_KEYSPACE, Key::from(summary));
+    assert_eq!(removed, IoCall::Delete(vec![row]));
+    let parts = page(MultipartObjectKey::part_prefix(version_id).unwrap(), 10_000);
+    assert_eq!(call(last.next(IoResult::Done)), parts);
+}

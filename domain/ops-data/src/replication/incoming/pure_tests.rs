@@ -41,7 +41,7 @@ use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::{QuotaConfig, RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobCleanupWork, BlobLocationKey, BlobVersion, BlobVersionState,
-    BucketInfo, CurrentVersionPointer, HashIndex, WriteOwner,
+    BucketInfo, CurrentVersionPointer, HashIndex, VersionKey, WriteOwner,
 };
 use aruna_core::structs::storage::cleanup::ReclaimCandidateKey;
 use aruna_core::structs::storage::multipart::MultipartObjectKey;
@@ -1370,6 +1370,12 @@ fn replacement_cleans_metadata() {
         &effects,
         Ok(Next::Call(IoCall::Page { space, .. })) if *space == OBJECT_METADATA_KEYSPACE
     ));
+    let effects = op.next(page(Vec::new(), None));
+    assert_eq!(op.state, IncomingVersionState::ReadReplacedMetadata);
+    assert!(matches!(
+        &effects,
+        Ok(Next::Call(IoCall::Page { space, .. })) if *space == OBJECT_METADATA_KEYSPACE
+    ));
 
     let part_key = MultipartObjectKey::part(version_id, 3).to_bytes().unwrap();
     let effects = op.next(page(
@@ -1404,6 +1410,47 @@ fn replacement_cleans_metadata() {
         &effects,
         Ok(Next::Call(IoCall::Read(reads))) if reads[0].0 == BLOB_HEAD_KEYSPACE
     ));
+}
+
+// A version with the same id in another bucket keeps the summary and parts a replacement shares.
+#[test]
+fn replacement_keeps_shared() {
+    let manifest = make_manifest(ReplicationItemKind::Materialized);
+    let version_id = manifest.version_id;
+    let owner = |bucket: &str| {
+        let version = VersionKey::new(bucket, &manifest.key, version_id);
+        MultipartObjectKey::owner(version).to_bytes().unwrap()
+    };
+    let (own, other) = (owner(manifest.bucket.as_str()), owner("copy"));
+    let mut op = IncomingVersionOperation::new(
+        Ulid::from_parts(14, 14),
+        iroh::SecretKey::from_bytes(&[71; 32]).public(),
+        test_realm_id(),
+        manifest,
+    );
+    op.destination_group_id = Some(test_group_id());
+    op.replaced_version = Some(BlobVersion::materialized(
+        [9u8; 32],
+        BackendRef::node_default(),
+        EncodingClass::Raw,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1600000060),
+        test_user_id(),
+        None,
+    ));
+
+    op.read_replaced_metadata().unwrap();
+    let owners = vec![
+        (own.clone().into(), Value::from(Vec::new())),
+        (other.into(), Value::from(Vec::new())),
+    ];
+    let Ok(Next::Call(IoCall::Delete(deletes))) = op.next(page(owners, None)) else {
+        panic!("expected the replacement delete without the shared rows")
+    };
+    let metadata: Vec<_> = (deletes.iter())
+        .filter(|(key_space, _)| *key_space == OBJECT_METADATA_KEYSPACE)
+        .map(|(_, key)| key.as_ref().to_vec())
+        .collect();
+    assert_eq!(metadata, vec![own]);
 }
 
 #[test]
@@ -3580,6 +3627,7 @@ fn reclaim_uses_enqueue() {
     ));
 
     op.read_replaced_metadata().unwrap();
+    op.next(page(Vec::new(), None)).unwrap();
     let part_key = MultipartObjectKey::part(version_id, 3).to_bytes().unwrap();
     op.next(page(vec![(part_key.into(), vec![1u8].into())], None))
         .unwrap();
@@ -4085,6 +4133,8 @@ fn replacement_drops_envelope() {
         Some(vec![2; 9].into()),
     ]))
     .unwrap();
+    assert_eq!(op.state, IncomingVersionState::ReadReplacedOwners);
+    op.next(page(Vec::new(), None)).unwrap();
     assert_eq!(op.state, IncomingVersionState::ReadReplacedMetadata);
     let effects = op.next(page(Vec::new(), None));
     let Ok(Next::Call(IoCall::Delete(deletes))) = &effects else {

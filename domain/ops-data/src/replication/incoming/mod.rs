@@ -313,6 +313,7 @@ impl Operation for IncomingVersionOperation {
             State::VerifyReplaced => self.accept_replaced_version(result.value()?),
             State::ReadReplacedEnvelope => self.accept_replaced_envelope(result.values()?),
             State::ReadReplacedRows => self.accept_replaced_rows(result.values()?),
+            State::ReadReplacedOwners => self.accept_replaced_owners(result.page()?.0),
             State::ReadReplacedMetadata => self.accept_metadata_iterated(result.page()?),
             State::DeleteReplacedMetadata => {
                 result.done()?;
@@ -650,6 +651,7 @@ impl IncomingVersionOperation {
             IncomingVersionState::VerifyReplaced => "VerifyReplaced",
             IncomingVersionState::ReadReplacedEnvelope => "ReadReplacedEnvelope",
             IncomingVersionState::ReadReplacedRows => "ReadReplacedRows",
+            IncomingVersionState::ReadReplacedOwners => "ReadReplacedOwners",
             IncomingVersionState::ReadReplacedMetadata => "ReadReplacedMetadata",
             IncomingVersionState::DeleteReplacedMetadata => "DeleteReplacedMetadata",
             IncomingVersionState::WriteReclaimCandidate => "WriteReclaimCandidate",
@@ -1169,6 +1171,8 @@ enum IncomingVersionState {
     VerifyReplaced,
     ReadReplacedEnvelope,
     ReadReplacedRows,
+    /// Reads the owners of the replaced version's multipart summary and parts.
+    ReadReplacedOwners,
     ReadReplacedMetadata,
     DeleteReplacedMetadata,
     WriteReclaimCandidate,

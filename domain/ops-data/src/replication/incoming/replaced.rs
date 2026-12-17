@@ -25,7 +25,37 @@ impl IncomingVersionOperation {
         if self.replaced_version.is_none() {
             return self.write_hash_lookup();
         }
-        let prefix = match MultipartObjectKey::part_prefix(self.manifest.version_id) {
+        let prefix = match MultipartObjectKey::owner_prefix(self.manifest.version_id) {
+            Ok(prefix) => prefix.into(),
+            Err(error) => return self.fail(error.into()),
+        };
+        let scan = IoCall::Page {
+            space: OBJECT_METADATA_KEYSPACE,
+            prefix,
+            after: None,
+            limit: 2,
+        };
+        self.call(IncomingVersionState::ReadReplacedOwners, scan)
+    }
+
+    /// Another version with the same id on this node keeps the shared summary and parts.
+    pub(super) fn accept_replaced_owners(&mut self, values: Vec<(Key, Value)>) -> Turn {
+        let id = self.manifest.version_id;
+        let own = VersionKey::new(&self.manifest.bucket, &self.manifest.key, id);
+        let mut shared = false;
+        for (key, _) in &values {
+            match MultipartObjectKey::from_bytes(key.as_ref()) {
+                Ok(MultipartObjectKey::Owner { version, .. }) if version.version_id == id => {
+                    shared |= version != own
+                }
+                Ok(_) => return self.fail(PolicyGateError::InvalidEvent.into()),
+                Err(error) => return self.fail(error.into()),
+            }
+        }
+        if shared {
+            return self.delete_replaced_metadata(Vec::new(), true);
+        }
+        let prefix = match MultipartObjectKey::part_prefix(id) {
             Ok(prefix) => prefix.into(),
             Err(error) => return self.fail(error.into()),
         };
@@ -50,13 +80,26 @@ impl IncomingVersionOperation {
         )
     }
 
-    pub(super) fn delete_replaced_metadata(&mut self, values: Vec<(Key, Value)>) -> Turn {
-        let mut deletes = Vec::with_capacity(values.len() + 2);
+    pub(super) fn delete_replaced_metadata(
+        &mut self,
+        values: Vec<(Key, Value)>,
+        shared: bool,
+    ) -> Turn {
+        let mut deletes = Vec::with_capacity(values.len() + 3);
         let summary_key = match MultipartObjectKey::summary(self.manifest.version_id).to_bytes() {
             Ok(key) => key.into(),
             Err(error) => return self.fail(error.into()),
         };
-        deletes.push((OBJECT_METADATA_KEYSPACE, summary_key));
+        if !shared {
+            deletes.push((OBJECT_METADATA_KEYSPACE, summary_key));
+        }
+        let id = self.manifest.version_id;
+        let own = VersionKey::new(&self.manifest.bucket, &self.manifest.key, id);
+        let owner_key = match MultipartObjectKey::owner(own).to_bytes() {
+            Ok(key) => key.into(),
+            Err(error) => return self.fail(error.into()),
+        };
+        deletes.push((OBJECT_METADATA_KEYSPACE, owner_key));
         deletes.extend(
             values
                 .into_iter()
@@ -220,7 +263,7 @@ impl IncomingVersionOperation {
         if next_start_after.is_some() {
             return self.fail(IncomingVersionError::MultipartMetadataOverflow);
         }
-        self.delete_replaced_metadata(values)
+        self.delete_replaced_metadata(values, false)
     }
 
     pub(super) fn accept_metadata_deleted(&mut self) -> Turn {

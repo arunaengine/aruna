@@ -90,6 +90,10 @@ pub enum DeleteObjectState {
     /// Pages the version's local placement registrations.
     ScanManagedCopies,
     DeleteManagedCopies,
+    /// Deletes the version's own owner row of the multipart summary and parts.
+    ReleaseMultipartOwner,
+    /// Pages the other owners of the version id, which keep the summary and parts.
+    ScanMultipartOwners,
     DeleteMultipartSummary,
     ReadMultipartParts,
     DeleteMultipartParts,
@@ -275,6 +279,11 @@ impl Operation for DeleteObjectOperation {
                 result.done()?;
                 self.copies_deleted()
             }
+            DeleteObjectState::ReleaseMultipartOwner => {
+                result.done()?;
+                self.multipart_released()
+            }
+            DeleteObjectState::ScanMultipartOwners => self.multipart_scanned(result.page()?.0),
             DeleteObjectState::DeleteMultipartSummary => {
                 result.done()?;
                 self.summary_deleted()
@@ -911,7 +920,7 @@ impl DeleteObjectOperation {
             .ok_or(DeleteObjectError::InvalidOperationState)?
             .take(result)?;
         if rows.is_empty() {
-            return self.delete_multipart_summary();
+            return self.release_multipart_owner();
         }
         let deletes = rows.into_iter();
         let deletes = deletes.map(|(key, _)| (MANAGED_COPY_KEYSPACE, key));
@@ -927,10 +936,46 @@ impl DeleteObjectOperation {
         let pages = pages.ok_or(DeleteObjectError::InvalidOperationState)?;
         if pages.done() {
             self.copies = None;
-            return self.delete_multipart_summary();
+            return self.release_multipart_owner();
         }
         let call = pages.call();
         self.call(DeleteObjectState::ScanManagedCopies, call)
+    }
+
+    /// Another version with the same id on this node may share the summary and parts.
+    fn release_multipart_owner(&mut self) -> Turn {
+        let owner = MultipartObjectKey::owner(self.version_key(self.target_id()?));
+        let delete = vec![(OBJECT_METADATA_KEYSPACE, owner.to_bytes()?.into())];
+        self.call(
+            DeleteObjectState::ReleaseMultipartOwner,
+            IoCall::Delete(delete),
+        )
+    }
+
+    fn multipart_released(&mut self) -> Turn {
+        let prefix = MultipartObjectKey::owner_prefix(self.target_id()?)?;
+        let page = IoCall::Page {
+            space: OBJECT_METADATA_KEYSPACE,
+            prefix: prefix.into(),
+            after: None,
+            limit: 1,
+        };
+        self.call(DeleteObjectState::ScanMultipartOwners, page)
+    }
+
+    /// The last owner removes the summary and parts; any other owner keeps them.
+    fn multipart_scanned(&mut self, values: Vec<(Key, Value)>) -> Turn {
+        let target = self.target_id()?;
+        for (key, _) in &values {
+            match MultipartObjectKey::from_bytes(key.as_ref())? {
+                MultipartObjectKey::Owner { version_id, .. } if version_id == target => {}
+                _ => return Err(DeleteObjectError::InvalidOperationState),
+            }
+        }
+        if values.is_empty() {
+            return self.delete_multipart_summary();
+        }
+        self.write_reclaim_candidate()
     }
 
     fn delete_multipart_summary(&mut self) -> Turn {
