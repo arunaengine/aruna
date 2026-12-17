@@ -17,9 +17,9 @@ use aruna_ops_identity::auth::revoke_token::{
 };
 use aruna_ops_identity::forward::token::ForwardRevokeOperation;
 use aruna_runner::driver::drive;
+use axum::Extension;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::Extension;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use utoipa::ToSchema;
