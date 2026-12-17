@@ -243,6 +243,12 @@ async fn hashed_id_age() {
     write_record(&storage, &record).await;
     assert!(probe_outbox_lag(&storage, false).await.is_err());
 
+    // A fresh row with a time does not hide the row without one.
+    let mixed = MemoryStorage::open();
+    write_record(&mixed, &record).await;
+    write_record(&mixed, &published_record()).await;
+    assert!(probe_outbox_lag(&mixed, false).await.is_err());
+
     // Eviction recovery rewrites the same key and stamps the row with a minted incarnation.
     let recovered_ms = before - 30_000;
     record.incarnation = Some(Ulid::from_parts(recovered_ms, 1));

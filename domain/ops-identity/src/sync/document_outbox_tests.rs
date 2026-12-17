@@ -678,6 +678,42 @@ async fn probe_ignores_target() {
     );
 }
 
+#[tokio::test]
+async fn recovered_upsert_age() {
+    let storage = MemoryStorage::open();
+    let before = Ulid::generate().timestamp_ms();
+    // Recovery keeps the day-old event id in the key and stamps the row with an incarnation.
+    let mut upsert = new_identified_record(
+        Ulid::from_parts(before - 86_400_000, 2),
+        node(1),
+        DocumentTarget::MetadataRegistry {
+            group_id: Ulid::from_parts(3, 8),
+            document_id: Ulid::from_parts(1 << 47, 9),
+        },
+        vec![node(2)],
+        DocumentOutboxEvent::Upsert {
+            bytes: vec![4, 5],
+            change: change(),
+        },
+        placement(5),
+        false,
+    );
+    let recovered_ms = before - 30_000;
+    upsert.incarnation = Some(Ulid::from_parts(recovered_ms, 1));
+    let row = postcard::to_allocvec(&upsert).expect("upsert row encodes");
+    write_raw_record(&storage, outbox_key(&upsert).to_vec(), row).await;
+
+    let snapshot = probe_outbox_lag(&storage, true)
+        .await
+        .expect("outbox probe succeeds");
+    let after = Ulid::generate().timestamp_ms();
+    let ages = before - recovered_ms..=after - recovered_ms;
+    assert!(
+        ages.contains(&snapshot.oldest_age_ms),
+        "recovered row age: {snapshot:?}"
+    );
+}
+
 fn stored_rows() -> Vec<(Key, aruna_core::types::Value)> {
     vec![(ByteView::from(vec![1]), ByteView::from(vec![2]))]
 }
