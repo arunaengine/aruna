@@ -718,8 +718,8 @@ impl RunTaskOperation {
                 None
             }
         };
-        let Some((family, projection, spec)) =
-            view.and_then(|(projected, spec)| Some((projected.family, projected.projection?, spec)))
+        let Some((family, projection, spec)) = view
+            .and_then(|(projected, spec)| Some((projected.family, projected.projection?, spec)))
         else {
             return self.wait(job_id);
         };

@@ -110,7 +110,10 @@ async fn refuses_without_shard() {
     let request = || runs.request(None, json!({}));
     let mut newcomer = StartRunOperation::new(&runs.fixture.alice, runs.serving(), request());
     let refused = newcomer.check_node(Box::new(view.clone()), false, realm(true));
-    assert_eq!(refused, Err(CatalogError::Unavailable(NO_FAMILY_SHARD.into())));
+    assert_eq!(
+        refused,
+        Err(CatalogError::Unavailable(NO_FAMILY_SHARD.into()))
+    );
     let mut holder = StartRunOperation::new(&runs.fixture.alice, runs.serving(), request());
     let admitted = holder.check_node(Box::new(view), false, realm(false));
     assert!(matches!(admitted, Ok(Next::Call(_))), "{admitted:?}");

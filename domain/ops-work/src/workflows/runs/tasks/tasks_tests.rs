@@ -978,7 +978,10 @@ fn follows_remote_child() {
     let polled = task.next(IoResult::Woke);
     assert_eq!(polled, Ok(Next::Call(IoCall::child(read()))));
     let ended = task.next(view(LogicalJobState::Succeeded));
-    assert!(matches!(ended, Ok(Next::Call(IoCall::Child(_)))), "{ended:?}");
+    assert!(
+        matches!(ended, Ok(Next::Call(IoCall::Child(_)))),
+        "{ended:?}"
+    );
     assert!(matches!(task.step, TaskStep::Control(_)), "{:?}", task.step);
 }
 
@@ -1002,7 +1005,10 @@ fn stop_reaches_holders() {
     let mut cancel = CancelFamilyOperation::new(&auth, fixture.job_id, None, serving, 5);
     assert!(matches!(cancel.first(), Ok(Next::Call(IoCall::Child(_)))));
     let alias = child(Ok::<_, JobRouteError>(Some(fixture.family())));
-    assert!(matches!(cancel.next(alias), Ok(Next::Call(IoCall::Child(_)))));
+    assert!(matches!(
+        cancel.next(alias),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
     let mut running = projection(&fixture, node(4), Vec::new());
     running.state = LogicalJobState::Running;
     let projected = ProjectedFamily {
@@ -1015,7 +1021,10 @@ fn stop_reaches_holders() {
     let view = child(Ok::<_, JobRouteError>(Some((projected, fixture.spec()))));
     let authority = CancelAuthority::Submitter;
     let publishing = || PublishCancelOperation::new(fixture.spec(), &auth, authority, serving, 5);
-    assert_eq!(cancel.next(view), Ok(Next::Call(IoCall::child(publishing()))));
+    assert_eq!(
+        cancel.next(view),
+        Ok(Next::Call(IoCall::child(publishing())))
+    );
 
     let mut publish = publishing();
     assert!(matches!(publish.first(), Ok(Next::Call(IoCall::Child(_)))));
