@@ -84,11 +84,15 @@ impl Watermark {
         }
     }
 
-    /// Whether counters of the receiving copy hold at least what the fenced range held.
+    /// Whether counters of the receiving copy hold at least what the fenced range held. The
+    /// epoch is a history maximum a split child inherits, so it decides only for a copy that
+    /// holds more than the range: equal counts with every delivery made are the same content.
     pub fn reached_by(&self, counters: &RangeCounters) -> bool {
+        let same = counters.versions == self.versions
+            && counters.delete_markers == self.delete_markers;
         counters.versions >= self.versions
             && counters.delete_markers >= self.delete_markers
-            && counters.max_epoch.0 >= self.max_epoch
+            && (same || counters.max_epoch.0 >= self.max_epoch)
     }
 
     /// Whether every version of the range is older than `epoch`, so the new coordinator's
@@ -1090,7 +1094,18 @@ impl TakeOverOperation {
         let Some(counters) = counters else {
             return self.waiting();
         };
-        if !wanted.reached_by(&counters) || self.scope.binding.is_none() {
+        if self.scope.binding.is_none() {
+            return self.waiting();
+        }
+        if !wanted.reached_by(&counters) {
+            // Every delivery was made before the fence, so a difference is damage to look at.
+            let (set_id, transfer_id) = (self.scope.set_id, self.open.transfer_id);
+            let (versions, delete_markers) = (counters.versions, counters.delete_markers);
+            let (wanted_versions, wanted_markers) = (wanted.versions, wanted.delete_markers);
+            warn!(
+                %set_id, %transfer_id, versions, delete_markers, wanted_versions, wanted_markers,
+                "A transfer waits: this copy does not hold what the fenced range held"
+            );
             return self.waiting();
         }
         // A holder's version at the new epoch or above would outrank the new coordinator.
@@ -2669,15 +2684,46 @@ mod tests {
         };
         assert!(!watermark.reached_by(&behind));
         let older = RangeCounters {
+            versions: 6,
             max_epoch: OriginalEpoch(2),
             ..fenced
         };
-        assert!(!watermark.reached_by(&older));
+        assert!(
+            !watermark.reached_by(&older),
+            "a copy that holds more than the range still compares epochs"
+        );
         assert!(watermark.below(4) && !watermark.below(3));
         let bytes = postcard::to_allocvec(&watermark).unwrap();
         assert_eq!(
             postcard::from_bytes::<Watermark>(&bytes).unwrap(),
             watermark
         );
+    }
+
+    #[test]
+    fn inherited_epoch_completes() {
+        // An empty split child carries its parent's epoch; a copy taken back fresh counts none.
+        let child = RangeCounters {
+            max_epoch: OriginalEpoch(7),
+            ..RangeCounters::default()
+        };
+        let watermark = Watermark::of(&child);
+        assert!(watermark.reached_by(&RangeCounters::default()));
+        let lower = RangeCounters {
+            versions: 2,
+            delete_markers: 1,
+            max_epoch: OriginalEpoch(3),
+            ..RangeCounters::default()
+        };
+        let inherited = Watermark {
+            max_epoch: 7,
+            ..Watermark::of(&lower)
+        };
+        assert!(inherited.reached_by(&lower), "versions of lower epochs only");
+        let short = RangeCounters {
+            versions: 1,
+            ..lower
+        };
+        assert!(!inherited.reached_by(&short));
     }
 }
