@@ -615,7 +615,10 @@ fn keeps_hashed_locations() {
     let after = rows();
     let second = migrate_output(path.to_str().unwrap()).unwrap();
 
-    assert_eq!((first.unknown_rows.len(), second.unknown_rows.len()), (0, 0));
+    assert_eq!(
+        (first.unknown_rows.len(), second.unknown_rows.len()),
+        (0, 0)
+    );
     assert_eq!((first.jobs_rewritten, first.checkpoints_rewritten), (0, 0));
     assert_eq!(after[0][job_record_key(export_id).as_ref()], job);
     assert_eq!(after[1][export_id.to_bytes().as_slice()], state);
