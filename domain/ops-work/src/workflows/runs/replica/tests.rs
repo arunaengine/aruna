@@ -130,6 +130,7 @@ fn reads_log_tail() {
     for node_id in others.into_iter().chain([record.node_id]) {
         config.ensure_node(node_id, RealmNodeKind::Server);
     }
+    config.seed_default_placement();
     let holders = record_holders(&config, record.group_id, record.node_id);
     assert!(!holders.is_empty(), "the run group has other holders");
     let pages = pages(9);
