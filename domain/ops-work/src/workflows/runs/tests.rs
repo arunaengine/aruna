@@ -1190,6 +1190,7 @@ fn keeps_failed_stop() {
     ]
     .map(|(seed, state)| {
         let mut task = changed_task(&record, state);
+        task.state = state;
         task.child_job_id = Some(JobId::from_bytes([seed; 16]));
         task
     })
