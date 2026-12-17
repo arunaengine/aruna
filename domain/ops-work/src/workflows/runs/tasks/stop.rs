@@ -136,13 +136,13 @@ impl Operation for StopTasksOperation {
             StopStep::Cancel(name, tasks) => {
                 match result.child::<Option<()>, JobRouteError>()? {
                     Ok(Some(())) => self.stopped.push(name),
-                    Ok(None) => {
-                        self.failed = true;
-                        warn!(run = %self.run.run_id, task = %name, "child job family not found");
+                    // A bulk stop counts a pruned or absent child as stopped; a named one does not.
+                    Ok(None) | Err(JobRouteError::Pruned) if self.name.is_none() => {
+                        self.stopped.push(name)
                     }
-                    Err(error) => {
+                    outcome => {
                         self.failed = true;
-                        warn!(%error, run = %self.run.run_id, task = %name, "a child job was not cancelled");
+                        warn!(?outcome, run = %self.run.run_id, task = %name, "a child job was not cancelled");
                     }
                 }
                 self.cancel_next(tasks)
@@ -156,10 +156,11 @@ impl Operation for StopTasksOperation {
                             | CancelJobOutcome::AlreadyTerminal(_) => {
                                 self.stopped.push(name);
                             }
-                            CancelJobOutcome::NotFound => {
+                            CancelJobOutcome::NotFound if self.name.is_some() => {
                                 self.failed = true;
                                 warn!(run = %self.run.run_id, task = %name, "local child job not found");
                             }
+                            CancelJobOutcome::NotFound => self.stopped.push(name),
                         }
                     }
                     Err(error) => {

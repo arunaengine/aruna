@@ -1071,6 +1071,10 @@ fn stop_reaches_executor() {
         stop.next(tasks),
         Ok(Next::Call(IoCall::child(family_cancel())))
     );
+    // A pruned child counts as stopped in a bulk stop.
+    let pruned = child(Err::<Option<()>, _>(JobRouteError::Pruned));
+    let stopped = vec![start.name.clone()];
+    assert_eq!(stop.next(pruned), Ok(Next::Done(HostRpcResult::StopOrphans { stopped })));
 
     let mut cancel = family_cancel();
     assert!(matches!(cancel.first(), Ok(Next::Call(IoCall::Child(_)))));

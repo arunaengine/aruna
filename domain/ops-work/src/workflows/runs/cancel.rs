@@ -226,7 +226,8 @@ impl Operation for CancelRunOperation {
             }
             CancelStep::Child(record, jobs) => {
                 match result.child::<Option<()>, JobRouteError>()? {
-                    Ok(_) => {}
+                    // A pruned child ended long before its family was removed.
+                    Ok(_) | Err(JobRouteError::Pruned) => {}
                     Err(error) => {
                         self.failed = true;
                         warn!(%error, run = %self.run_id, "a child job was not cancelled")
