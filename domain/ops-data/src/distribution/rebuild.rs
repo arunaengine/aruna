@@ -162,8 +162,12 @@ impl RebuildOperation {
         self.account = Some(account.clone());
         let Some(rebuild) = account.rebuild.as_ref() else {
             return match account.charge {
-                Charge::Active(_) | Charge::Child { .. } => Ok(self.step(account, StepKind::Begin)),
+                Charge::Active(_) => Ok(self.step(account, StepKind::Begin)),
                 Charge::Retired { .. } => Err(HandoffError::RangeRetired(range_id).into()),
+                Charge::Child { .. } => Err(RebuildError::InvalidAccount {
+                    range_id,
+                    reason: "a split child has no rebuild",
+                }),
             };
         };
         if rebuild.is_done() {
@@ -442,18 +446,11 @@ impl RebuildStepOperation {
         }
         match self.kind.clone() {
             StepKind::Begin => {
-                let generation = match current.charge {
-                    Charge::Active(generation) => generation.saturating_add(1),
-                    // A child that lost its rebuild walks again into a cleared first generation.
-                    Charge::Child { .. } => {
-                        let row = generation_key(set_id, range_id, 1).into();
-                        self.plan.deletes = vec![(RANGE_COUNTER_KEYSPACE, row)];
-                        1
-                    }
-                    Charge::Retired { .. } => return Ok(Next::Done(StepEnd::Stale)),
+                let Charge::Active(generation) = current.charge else {
+                    return Ok(Next::Done(StepEnd::Stale));
                 };
                 let next = RangeAccount {
-                    rebuild: Some(Rebuild::new(generation)),
+                    rebuild: Some(Rebuild::new(generation.saturating_add(1))),
                     ..current
                 };
                 self.plan.writes = vec![account_row(set_id, range_id, &next)?];
