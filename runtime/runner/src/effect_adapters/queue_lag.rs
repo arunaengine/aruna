@@ -186,6 +186,7 @@ pub async fn probe_outbox_lag(
     let mut capped = false;
     let mut oldest_record_ms: Option<u64> = None;
     let mut skipped_rows = 0usize;
+    let mut undated_rows = 0usize;
     let mut start_after: Option<ByteView> = None;
     for page in 0..SCAN_PAGE_LIMIT {
         let limit = first_page_limit(page, assume_active);
@@ -193,9 +194,16 @@ pub async fn probe_outbox_lag(
             iter_page(storage, SYNC_OUTBOX_KEYSPACE, start_after.take(), limit).await?;
         depth += rows.len();
         for (key, value) in &rows {
-            let Some(record_ms) = row_enqueued_ms(key, value) else {
-                skipped_rows += 1;
-                continue;
+            let record_ms = match row_age(key, value) {
+                RowAge::Enqueued(record_ms) => record_ms,
+                RowAge::Unknown => {
+                    skipped_rows += 1;
+                    continue;
+                }
+                RowAge::Undated => {
+                    undated_rows += 1;
+                    continue;
+                }
             };
             oldest_record_ms =
                 Some(oldest_record_ms.map_or(record_ms, |oldest| oldest.min(record_ms)));
@@ -203,6 +211,12 @@ pub async fn probe_outbox_lag(
         if !advance(&mut start_after, next, page, &mut capped) {
             break;
         }
+    }
+    // A stuck admin row without a time would hide behind the age of fresh rows.
+    if undated_rows > 0 {
+        return Err(format!(
+            "no enqueue time in {undated_rows} admin outbox rows"
+        ));
     }
     // An age read from no row at all would look healthy, so the probe reports a failure.
     if skipped_rows > 0 && oldest_record_ms.is_none() {
@@ -350,25 +364,41 @@ async fn iter_page(
     }
 }
 
+/// What an outbox row tells about its enqueue time.
+enum RowAge {
+    Enqueued(u64),
+    /// The key has no known layout.
+    Unknown,
+    /// A known admin row that holds no reliable time.
+    Undated,
+}
+
 /// The enqueue time of an outbox row. Upsert and delete keys hold a minted ULID. Admin rows are
 /// decoded: a recovered row was enqueued at its incarnation, and a distribution row an older
 /// release queued under its event's hashed id holds no time.
-fn row_enqueued_ms(key: &[u8], value: &[u8]) -> Option<u64> {
-    let key_ms = outbox_enqueued_ms(key)?;
+fn row_age(key: &[u8], value: &[u8]) -> RowAge {
+    let Some(key_ms) = outbox_enqueued_ms(key) else {
+        return RowAge::Unknown;
+    };
     if !key.starts_with(ADMIN_PREFIX) {
-        return Some(key_ms);
+        return RowAge::Enqueued(key_ms);
     }
-    let record: DocumentOutboxRecord = postcard::from_bytes(value).ok()?;
+    let Ok(record) = postcard::from_bytes::<DocumentOutboxRecord>(value) else {
+        return RowAge::Undated;
+    };
     if let Some(incarnation) = record.incarnation {
-        return Some(incarnation.timestamp_ms());
+        return RowAge::Enqueued(incarnation.timestamp_ms());
     }
     let DocumentOutboxEvent::AdminOperation { event, .. } = &record.event else {
-        return Some(key_ms);
+        return RowAge::Enqueued(key_ms);
     };
     let AdminDocumentOperation::DistributionPublished { .. } = event.op else {
-        return Some(key_ms);
+        return RowAge::Enqueued(key_ms);
     };
-    (event.event_id != record.outbox_id).then_some(key_ms)
+    match event.event_id == record.outbox_id {
+        true => RowAge::Undated,
+        false => RowAge::Enqueued(key_ms),
+    }
 }
 
 /// The enqueue time of an outbox key: the timestamp of the record's ULID, which follows the
