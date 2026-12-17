@@ -501,7 +501,7 @@ mod tests {
             false => NodeCapabilities::user_node(realm_id).unwrap(),
         };
         let storage = aruna_storage::storage::memory::MemoryStorage::open();
-        let state = aruna_api_core::tests::routes::test_state(
+        let state = crate::tests::routes::test_state(
             Arc::new(aruna_runner::testing::test_context(storage)),
             realm_id,
             iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
