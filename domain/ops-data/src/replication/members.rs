@@ -27,6 +27,7 @@ use aruna_core::structs::storage::distribution::snapshot::{
 use aruna_core::structs::storage::distribution::{DistributionBinding, KeyRange};
 use aruna_core::types::{Key, Value};
 use thiserror::Error;
+use tracing::warn;
 use ulid::Ulid;
 
 use aruna_core::structs::storage::replication_queue::ReplicationMode;
@@ -338,10 +339,15 @@ impl OwesFanoutOperation {
             Err(error) => error,
         };
         let key = object_key(row, prefix).map(|(key, _)| key);
-        match key.is_some_and(|key| !self.range.contains(&key)) {
-            true => Ok(false),
-            false => Err(error.into()),
+        if key.is_some_and(|key| !self.range.contains(&key)) {
+            return Ok(false);
         }
+        let (set_id, range_id, key_bytes) = (self.set_id, self.range.range_id, row.len());
+        warn!(
+            %set_id, %range_id, queue = key_space, key_bytes,
+            "A hand over waits: a queue row of the range does not decode"
+        );
+        Err(error.into())
     }
 
     /// Reads the next page of the current queue, or answers once every queue was read.

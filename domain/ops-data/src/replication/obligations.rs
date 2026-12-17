@@ -82,7 +82,6 @@ pub(super) struct ProcessObligationsOperation {
     step: PassStep,
     after: Option<Vec<u8>>,
     next: Option<Vec<u8>>,
-    malformed: VecDeque<Vec<u8>>,
     obligations: VecDeque<Obligation>,
     buckets: VecDeque<String>,
     records: HashMap<String, Option<BoundRecord>>,
@@ -99,7 +98,6 @@ pub(super) struct ProcessObligationsOperation {
 enum PassStep {
     Cursor,
     Page,
-    Malformed,
     Record(String),
     Relationships(String),
     Jobs(Box<Obligation>),
@@ -129,15 +127,11 @@ impl Operation for ProcessObligationsOperation {
                 self.after = (result.value()?)
                     .filter(|value| !value.is_empty())
                     .map(|value| value.to_vec());
-                self.read_page()
+                self.read_page(self.after.clone())
             }
             PassStep::Page => {
                 let (rows, next) = result.page()?;
                 self.page_read(rows, next)
-            }
-            PassStep::Malformed => {
-                result.child::<(), BlobQueueError>()??;
-                self.next_malformed()
             }
             PassStep::Record(bucket) => {
                 let record = (result.child::<Option<BoundRecord>, RecordError>()?)
@@ -177,7 +171,6 @@ impl ProcessObligationsOperation {
             step: PassStep::Cursor,
             after: None,
             next: None,
-            malformed: VecDeque::new(),
             obligations: VecDeque::new(),
             buckets: VecDeque::new(),
             records: HashMap::new(),
@@ -196,39 +189,36 @@ impl ProcessObligationsOperation {
         Ok(Next::Call(call))
     }
 
-    fn read_page(&mut self) -> Turn<LiveRepairResult> {
+    /// Reads the page after `after`, the pass's own start or the last page it read.
+    fn read_page(&mut self, after: Option<Vec<u8>>) -> Turn<LiveRepairResult> {
         let page = IoCall::Page {
             space: REPLICATION_OBLIGATION_KEYSPACE,
             prefix: Key::from(Vec::new()),
-            after: self.after.clone().map(Into::into),
+            after: after.map(Into::into),
             limit: OBLIGATION_BATCH_SIZE,
         };
         self.call(PassStep::Page, page)
     }
 
+    /// Keeps a row that does not decode, so a hand over that checks its range fails on it, and
+    /// reads on past a page of such rows only: they are no work, so a full scan of them backs off.
     fn page_read(&mut self, rows: Vec<(Key, Value)>, next: Option<Key>) -> Turn<LiveRepairResult> {
         self.next = next.map(|key| key.to_vec());
         for (key, value) in rows {
             match LiveObligationRecord::from_bytes(&value) {
                 Ok(record) => self.obligations.push_back((key.to_vec(), record)),
-                Err(error) => {
-                    let key = key.to_vec();
-                    warn!(error = %error, key = ?key, "Deleting malformed live replication obligation");
-                    self.malformed.push_back(key);
-                }
+                Err(error) => warn!(
+                    %error,
+                    queue = REPLICATION_OBLIGATION_KEYSPACE,
+                    key_bytes = key.len(),
+                    "Keeping an unreadable live replication obligation"
+                ),
             }
         }
-        self.next_malformed()
-    }
-
-    fn next_malformed(&mut self) -> Turn<LiveRepairResult> {
-        match self.malformed.pop_front() {
-            Some(key) => {
-                let delete = DeleteObligationOperation::new(key, None);
-                self.call(PassStep::Malformed, IoCall::child(delete))
-            }
-            None => self.plan_reads(),
+        if self.obligations.is_empty() && self.next.is_some() {
+            return self.read_page(self.next.clone());
         }
+        self.plan_reads()
     }
 
     fn plan_reads(&mut self) -> Turn<LiveRepairResult> {
