@@ -24,6 +24,7 @@ use super::data::{
 use super::{RunChange, change_call, changed, creator_auth};
 use crate::jobs::lifecycle::admit::here::AcceptedSubmission;
 use crate::jobs::lifecycle::family_reads::{FamilyProjectionOperation, FamilyView};
+use crate::jobs::lifecycle::fetch::PullFamilyOperation;
 use crate::jobs::lifecycle::submit_external::{
     ExternalSubmission, IngressNode, SubmitExternalOperation,
 };
@@ -38,7 +39,9 @@ use aruna_core::id::NodeId;
 use aruna_core::job_request::{SubmissionScope, SubmitJobError, SubmitJobResult};
 use aruna_core::keyspaces::{BUCKET_ENCRYPTION_KEYSPACE, RUN_LOG_KEYSPACE, WORKFLOW_TASK_KEYSPACE};
 use aruna_core::operation::Operation;
-use aruna_core::structs::execution::job::family::{JobProjection, LogicalJobSpec, LogicalJobState};
+use aruna_core::structs::execution::job::family::{
+    JobFamilyId, JobProjection, LogicalJobSpec, LogicalJobState,
+};
 use aruna_core::structs::execution::job::identity::{JobId, JobState, RETENTION_MS};
 use aruna_core::structs::execution::job::input::{
     ExecutionSpec, InputSource, OutputDestination, run_area_bucket,
@@ -51,10 +54,12 @@ use aruna_core::structs::execution::workflow_run::{
 };
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::identity::features::Feature;
+use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::types::Key;
+use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_workflow_contract::HostRpcResult;
 use aruna_workflow_contract::host::{DirectoryFile, StartTask, TaskFinished, TaskOutput};
 use byteview::ByteView;
@@ -105,6 +110,9 @@ enum TaskStep {
     Submit,
     Adopted(JobId),
     Poll(JobId),
+    /// The realm config read that says whether the child's family is still held here.
+    Holders(JobId, JobFamilyId),
+    Pull(JobId),
     Wait(JobId),
     Started(JobId),
     Control(Box<ChildSummary>),
@@ -204,6 +212,18 @@ impl Operation for RunTaskOperation {
                 .into()),
             },
             TaskStep::Poll(job_id) => self.polled(job_id, result),
+            TaskStep::Holders(job_id, family) => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                // An unread config leaves the records here as they are until the next poll.
+                let Ok(config) = config else {
+                    return self.wait(job_id);
+                };
+                self.pull(job_id, family, &config)
+            }
+            TaskStep::Pull(job_id) => {
+                result.child::<(), IoError>()??;
+                self.wait(job_id)
+            }
             TaskStep::Control(projection) => {
                 let files = result.child::<BTreeMap<String, Vec<u8>>, CatalogError>()??;
                 self.collected(*projection, files)
@@ -698,8 +718,8 @@ impl RunTaskOperation {
                 None
             }
         };
-        let Some((projection, spec)) =
-            view.and_then(|(family, spec)| Some((family.projection?, spec)))
+        let Some((family, projection, spec)) =
+            view.and_then(|(projected, spec)| Some((projected.family, projected.projection?, spec)))
         else {
             return self.wait(job_id);
         };
@@ -707,8 +727,8 @@ impl RunTaskOperation {
             self.placed = Some(placed);
         }
         match projection.state {
-            LogicalJobState::Queued | LogicalJobState::Indeterminate => self.wait(job_id),
-            LogicalJobState::Running if self.started => self.wait(job_id),
+            LogicalJobState::Queued | LogicalJobState::Indeterminate => self.follow(job_id, family),
+            LogicalJobState::Running if self.started => self.follow(job_id, family),
             LogicalJobState::Running => {
                 self.started = true;
                 let mut task = self.record(RunState::Running);
@@ -794,6 +814,30 @@ impl RunTaskOperation {
     fn wait(&mut self, job_id: JobId) -> TaskNext {
         self.step = TaskStep::Wait(job_id);
         Ok(Next::Call(IoCall::Delay(POLL_DELAY)))
+    }
+
+    /// Reads the realm config before an unfinished child's next poll: a coordinator that no longer
+    /// holds the child's family receives its later records only by pulling them from the holders.
+    fn follow(&mut self, job_id: JobId, family: JobFamilyId) -> TaskNext {
+        self.step = TaskStep::Holders(job_id, family);
+        let read = GetConfigOperation::new(self.node.realm_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    /// Pulls the family's records here unless this node holds it, then waits for the next poll.
+    fn pull(
+        &mut self,
+        job_id: JobId,
+        family: JobFamilyId,
+        config: &RealmConfigDocument,
+    ) -> TaskNext {
+        let family = (family.submission_id, Some(family.request_digest));
+        let pull = PullFamilyOperation::new(config, self.node.local, family, self.now_ms);
+        let Some(pull) = pull else {
+            return self.wait(job_id);
+        };
+        self.step = TaskStep::Pull(job_id);
+        Ok(Next::Call(IoCall::child(pull)))
     }
 
     /// Where an output the manifest names lies: an absolute path in the control folder on the
