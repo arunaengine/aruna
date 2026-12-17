@@ -508,9 +508,7 @@ fn sweep_resends_first() {
     assert!(matches!(fresh.first(), Ok(Next::Call(IoCall::Child(_)))));
     let resent = aruna_core::calls::ChildOutcome::new(Ok::<_, CatalogError>(()));
     let scan = fresh.next(IoResult::Child(resent)).unwrap();
-    let runs = |next: &Next<PruneReport>| {
-        matches!(next, Next::Call(IoCall::Page { space, .. }) if *space == WORKFLOW_RUN_KEYSPACE)
-    };
+    let runs = |next: &Next<PruneReport>| matches!(next, Next::Call(IoCall::Page { space, .. }) if *space == WORKFLOW_RUN_KEYSPACE);
     assert!(runs(&scan), "{scan:?}");
     let resumed = PruneRunsOperation::new(10_000).with_serving(serving);
     let mut resumed = resumed.with_cursors(Some(Key::from(vec![1])), None);

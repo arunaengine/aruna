@@ -1143,7 +1143,10 @@ fn finalize_owes_copy() {
 fn resends_owed_copies() {
     let node = aruna_ops_identity::testing::node;
     let (away, took) = (node(7), node(8));
-    let local = (node(3), aruna_core::structs::identity::realm::RealmId([5; 32]));
+    let local = (
+        node(3),
+        aruna_core::structs::identity::realm::RealmId([5; 32]),
+    );
     let runs: Vec<Ulid> = (1..=4).map(|run| Ulid::from_parts(run, 0)).collect();
     let owed = |peers: BTreeSet<NodeId>| ByteView::from(encode_owed(&peers));
     let lacking = [vec![away, took], vec![away], vec![took], vec![took]];
@@ -1155,18 +1158,37 @@ fn resends_owed_copies() {
     };
     let gone = |run: Ulid| Next::Call(IoCall::Delete(vec![(RUN_DELIVERY_KEYSPACE, run_key(run))]));
     let mut resend = ResendOwedOperation::new(local);
-    assert!(matches!(resend.first(), Ok(Next::Call(IoCall::Page { .. }))));
+    assert!(matches!(
+        resend.first(),
+        Ok(Next::Call(IoCall::Page { .. }))
+    ));
     let page = IoResult::Page { rows, next: None };
-    assert!(matches!(resend.next(page), Ok(Next::Call(IoCall::Child(_)))));
+    assert!(matches!(
+        resend.next(page),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
     // The first run reached `took` only, so its row keeps `away`.
-    let kept = (RUN_DELIVERY_KEYSPACE, run_key(runs[0]), owed(BTreeSet::from([away])));
+    let kept = (
+        RUN_DELIVERY_KEYSPACE,
+        run_key(runs[0]),
+        owed(BTreeSet::from([away])),
+    );
     let answer = resend.next(sent(Ok(BTreeSet::from([away])))).unwrap();
     assert_eq!(answer, Next::Call(IoCall::Write(vec![kept])));
     // The second run owes only `away`, which missed this pass; the third reaches `took`.
-    assert!(matches!(resend.next(IoResult::Done), Ok(Next::Call(IoCall::Child(_)))));
-    assert_eq!(resend.next(sent(Ok(BTreeSet::new()))).unwrap(), gone(runs[2]));
+    assert!(matches!(
+        resend.next(IoResult::Done),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert_eq!(
+        resend.next(sent(Ok(BTreeSet::new()))).unwrap(),
+        gone(runs[2])
+    );
     // The fourth run was deleted meanwhile, so it owes nothing any more.
-    assert!(matches!(resend.next(IoResult::Done), Ok(Next::Call(IoCall::Child(_)))));
+    assert!(matches!(
+        resend.next(IoResult::Done),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
     let deleted = sent(Err(CatalogError::NotFound));
     assert_eq!(resend.next(deleted).unwrap(), gone(runs[3]));
     assert_eq!(resend.next(IoResult::Done).unwrap(), Next::Done(()));
@@ -1190,7 +1212,10 @@ fn drops_departed_peer() {
         let mut send = ReplicateLogOperation::new(record.run_id, local, 0).with_peers(peers);
         send.first().unwrap();
         let stored = IoResult::Values(vec![Some(record.to_bytes().unwrap().into())]);
-        assert!(matches!(send.next(stored), Ok(Next::Call(IoCall::Child(_)))));
+        assert!(matches!(
+            send.next(stored),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
         let configured = ChildOutcome::new(Ok::<_, GetConfigError>(config.clone()));
         let next = send.next(IoResult::Child(configured)).unwrap();
         match sends {
