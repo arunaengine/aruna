@@ -1041,11 +1041,7 @@ mod tests {
     }
 
     /// Answers the page of the key's `versions`, then expects the linked copy lookup of `ids`.
-    fn paged(
-        copies: &mut OtherCopiesOperation,
-        versions: Vec<(u8, BlobVersion)>,
-        ids: &[u8],
-    ) -> Turn<bool> {
+    fn paged(copies: &mut OtherCopiesOperation, versions: Vec<(u8, BlobVersion)>, ids: &[u8]) {
         let rows: Vec<(Key, Value)> = (versions.into_iter())
             .map(|(seed, version)| {
                 let row = version_key(seed).to_bytes().unwrap();
@@ -1057,7 +1053,6 @@ mod tests {
         let place = ("bucket", "genes/a.faa");
         let lookup = SecondCopiesOperation::for_rules(&[import_rule()], place, &ids);
         assert_eq!(turn, Ok(Next::Call(IoCall::child(lookup.unwrap()))));
-        turn
     }
 
     /// Answers the linked copy lookup with `files`, each registered for the version `seed`.
