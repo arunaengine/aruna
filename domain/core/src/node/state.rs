@@ -177,6 +177,9 @@ pub const DISCARD_KEY: &[u8] = b"discard";
 /// The sequence floor of this node's heartbeats, eight big-endian bytes. Each process start raises
 /// it before its first heartbeat.
 pub const HEARTBEAT_FLOOR_KEY: &[u8] = b"heartbeat_floor";
+/// Written by `aruna-doctor restore`: the wall time of the restore, eight big-endian bytes. While
+/// it exists the start fence stays up; undraining compute deletes it.
+pub const RESTORED_KEY: &[u8] = b"restored";
 
 /// The stored bytes of a heartbeat floor.
 pub fn encode_floor(floor: u64) -> [u8; 8] {
@@ -186,6 +189,11 @@ pub fn encode_floor(floor: u64) -> [u8; 8] {
 /// Reads stored heartbeat floor bytes; anything but exactly eight bytes is unreadable.
 pub fn decode_floor(bytes: &[u8]) -> Result<u64, std::array::TryFromSliceError> {
     <[u8; 8]>::try_from(bytes).map(u64::from_be_bytes)
+}
+
+/// The restore mark row of this node.
+pub fn restored_row() -> (KeySpace, Key) {
+    (COMPUTE_DEPARTURE_KEYSPACE, Key::from(RESTORED_KEY))
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -256,8 +264,8 @@ impl Operation for DrainStateOperation {
     }
 }
 
-/// Sets or clears the operator drain flag. True when the flag changed; a matching flag writes
-/// nothing.
+/// Sets or clears the operator drain flag; clearing it also deletes a restore mark. True when a
+/// row changed; a matching flag without a mark to delete writes nothing.
 #[derive(Debug, PartialEq)]
 pub struct SetDrainOperation {
     draining: bool,
@@ -285,15 +293,16 @@ impl Operation for SetDrainOperation {
     type Error = IoError;
 
     fn first(&mut self) -> Result<Next<bool>, IoError> {
-        Ok(Next::Call(IoCall::Read(vec![drain_row()])))
+        Ok(Next::Call(IoCall::Read(vec![drain_row(), restored_row()])))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
         if self.writing {
             return result.done().map(|()| Next::Done(true));
         }
-        let [flag] = values::<1>(result)?;
-        if flag.is_some() == self.draining {
+        let [flag, restored] = values::<2>(result)?;
+        let unmarks = !self.draining && restored.is_some();
+        if flag.is_some() == self.draining && !unmarks {
             return Ok(Next::Done(false));
         }
         self.writing = true;
@@ -302,7 +311,7 @@ impl Operation for SetDrainOperation {
                 let (space, key) = drain_row();
                 IoCall::Write(vec![(space, key, Value::from(vec![1u8]))])
             }
-            false => IoCall::Delete(vec![drain_row()]),
+            false => IoCall::Delete(vec![drain_row(), restored_row()]),
         };
         Ok(Next::Call(call))
     }
@@ -499,19 +508,17 @@ mod drain_tests {
     #[test]
     fn sets_flag_once() {
         // A changed flag is written or deleted; a matching one ends without a write.
-        let flag = || IoResult::Values(vec![Some(Value::from(vec![1]))]);
-        let unset = || IoResult::Values(vec![None]);
+        let flag = || IoResult::Values(vec![Some(Value::from(vec![1])), None]);
+        let unset = || IoResult::Values(vec![None, None]);
         let mut drain = SetDrainOperation::new(true);
-        assert_eq!(
-            drain.first(),
-            Ok(Next::Call(IoCall::Read(vec![drain_row()])))
-        );
+        let read = IoCall::Read(vec![drain_row(), restored_row()]);
+        assert_eq!(drain.first(), Ok(Next::Call(read)));
         let (space, key) = drain_row();
         let write = IoCall::Write(vec![(space, key, Value::from(vec![1]))]);
         assert_eq!(drain.next(unset()), Ok(Next::Call(write)));
         assert_eq!(drain.next(IoResult::Done), Ok(Next::Done(true)));
         let mut release = SetDrainOperation::new(false);
-        let delete = IoCall::Delete(vec![drain_row()]);
+        let delete = IoCall::Delete(vec![drain_row(), restored_row()]);
         assert_eq!(release.next(flag()), Ok(Next::Call(delete)));
         assert_eq!(release.next(IoResult::Done), Ok(Next::Done(true)));
         assert_eq!(
@@ -522,5 +529,19 @@ mod drain_tests {
             SetDrainOperation::new(false).next(unset()),
             Ok(Next::Done(false))
         );
+    }
+
+    #[test]
+    fn undrain_clears_restore() {
+        // Undraining deletes a restore mark also without a drain flag; draining keeps the mark.
+        let marked = || IoResult::Values(vec![None, Some(Value::from(vec![0; 8]))]);
+        let mut release = SetDrainOperation::new(false);
+        let delete = IoCall::Delete(vec![drain_row(), restored_row()]);
+        assert_eq!(release.next(marked()), Ok(Next::Call(delete)));
+        assert_eq!(release.next(IoResult::Done), Ok(Next::Done(true)));
+        let (space, key) = drain_row();
+        let write = IoCall::Write(vec![(space, key, Value::from(vec![1]))]);
+        let drain = SetDrainOperation::new(true).next(marked());
+        assert_eq!(drain, Ok(Next::Call(write)));
     }
 }

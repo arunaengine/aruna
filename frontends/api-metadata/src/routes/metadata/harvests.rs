@@ -22,7 +22,7 @@ use utoipa::ToSchema;
 
 use crate::auth::UnrestrictedAuth;
 use crate::auth::parse_group_id;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::jobs::job_urls;
 use crate::metadata::ensure_metadata_scope;
 use crate::server::state::ServerState;
@@ -90,7 +90,7 @@ pub struct HarvestResponse {
             "status_url": "https://node-a.example.org/api/v1/compute/jobs/01JHRVST0123456789ABCDEFGH",
             "report_url": "https://node-a.example.org/api/v1/compute/jobs/01JHRVST0123456789ABCDEFGH/report"
         })),
-        (status = 400, description = "Invalid ids, namespace, target prefix or metadata prefix, or a connector that is not OAI-PMH", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid ids, namespace, target prefix or metadata prefix, or a connector that is not OAI-PMH", body = ErrorResponse),
         (status = 403, description = "A path-restricted token, or no WRITE on the group's metadata path", body = ErrorResponse),
         (status = 404, description = "The connector does not exist in the group", body = ErrorResponse),
         (status = 409, description = "Another source definition, an unfinished run of the source, an idempotency key bound to another job, or a group being deleted", body = ErrorResponse),
@@ -102,7 +102,7 @@ pub async fn submit_harvest(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path((group_id, connector_id)): Path<(String, String)>,
-    Json(request): Json<HarvestRequest>,
+    JsonBody(request): JsonBody<HarvestRequest>,
 ) -> ServerResult<(StatusCode, Json<HarvestResponse>)> {
     let group_id = parse_group_id(&group_id)?;
     let connector_id = Ulid::from_string(&connector_id)

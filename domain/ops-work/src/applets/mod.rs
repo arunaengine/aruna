@@ -59,6 +59,9 @@ pub enum AppletError {
     /// Another node decides about this applet; writes go there.
     #[error("the applet is hosted on node {0}")]
     Elsewhere(NodeId),
+    /// This node cannot serve the request now; another node or a later request may.
+    #[error("{0}")]
+    Unavailable(String),
     #[error("storage failed: {0}")]
     Storage(String),
 }

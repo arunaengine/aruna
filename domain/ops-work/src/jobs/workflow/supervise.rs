@@ -52,6 +52,7 @@ enum SuperviseStep {
 #[derive(Debug, PartialEq)]
 enum FinalizeWork {
     Attempt(Box<Result<AttemptStatus, BackendError>>),
+    Cancel,
     Walltime,
 }
 
@@ -170,6 +171,7 @@ impl SuperviseOperation {
     fn finalize_work(&mut self, work: FinalizeWork) -> SuperviseNext {
         match work {
             FinalizeWork::Attempt(result) => self.finalize(FinalizeGoal::Attempt(*result)),
+            FinalizeWork::Cancel => self.finalize(FinalizeGoal::Cancel),
             FinalizeWork::Walltime => self.finalize(FinalizeGoal::Walltime),
         }
     }
@@ -232,7 +234,9 @@ impl Operation for SuperviseOperation {
                 self.wait(started_at_ms)
             }
             SuperviseStep::Await => match compute_answer(result)? {
-                ComputeAnswer::Ended(AttemptEnd::Attempt(ended)) if self.session => {
+                ComputeAnswer::Ended(AttemptEnd::Attempt(ended))
+                    if self.session || interrupted(&ended) =>
+                {
                     self.call(SuperviseStep::Stops(Box::new(ended)), stops_call())
                 }
                 ComputeAnswer::Ended(AttemptEnd::Attempt(ended)) => {
@@ -250,13 +254,20 @@ impl Operation for SuperviseOperation {
                 )))),
             },
             // A cancelled attempt ends its session for that reason; any other return means the
-            // container stopped on its own.
+            // container stopped on its own. A cancel that left it live stops the backend.
             SuperviseStep::Stops(ended) => {
                 let reason = match result.event()? {
                     Event::Job(JobEvent::Stops(stops)) if stops.cancelled => EndReason::Cancelled,
                     _ => EndReason::KernelExit,
                 };
-                self.end_session(reason, FinalizeWork::Attempt(ended))
+                let work = match reason == EndReason::Cancelled && interrupted(&ended) {
+                    true => FinalizeWork::Cancel,
+                    false => FinalizeWork::Attempt(ended),
+                };
+                match self.session {
+                    true => self.end_session(reason, work),
+                    false => self.finalize_work(work),
+                }
             }
             SuperviseStep::Ended(work) => {
                 let _ = result.child::<SessionAnswer, IoError>()?;
@@ -380,6 +391,11 @@ impl Operation for AbandonSessionOperation {
             AbandonStep::Close => Ok(Next::Done(())),
         }
     }
+}
+
+/// Whether a wait ended with the attempt still live, as a fired cancel token makes it.
+fn interrupted(ended: &Result<AttemptStatus, BackendError>) -> bool {
+    ended.as_ref().is_ok_and(|status| !status.is_terminal())
 }
 
 #[cfg(test)]

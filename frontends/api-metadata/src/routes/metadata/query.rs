@@ -4,7 +4,7 @@
 
 use crate::auth::{ValidatedBearer, parse_group_id};
 use crate::error::ServerError;
-use crate::error::{ErrorResponse, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerResult};
 use crate::metadata::model::{
     MetadataQueryMode, MetadataQueryResponse, MetadataSearchParams, SearchResultsResponse,
     SparqlQueryRequest,
@@ -118,7 +118,7 @@ both answer 404.
                 )
             )
         ),
-        (status = 400, description = "Malformed body, a document id that is not a structured metadata id, a query that is not SELECT or ASK, a query over the size or row limits, a SERVICE clause, or an unusable bearer forwarding carrier", body = ErrorResponse),
+        (status = 400, description = "Malformed body, a missing `query` field, a document id that is not a structured metadata id, a query that is not SELECT or ASK, a query over the size or row limits, a SERVICE clause, or an unusable bearer forwarding carrier", body = ErrorResponse),
         (status = 401, description = "A replica rejected the forwarded credential as unauthenticated", body = ErrorResponse),
         (status = 403, description = "A replica denied READ for this caller on the document", body = ErrorResponse),
         (status = 404, description = "The document does not exist or is not readable by the caller; the two cases are deliberately indistinguishable", body = ErrorResponse),
@@ -131,7 +131,7 @@ pub async fn query_metadata_document(
     Extension(auth): Extension<Option<AuthContext>>,
     Extension(bearer_token): Extension<Option<ValidatedBearer>>,
     Path(document_id): Path<String>,
-    Json(request): Json<SparqlQueryRequest>,
+    JsonBody(request): JsonBody<SparqlQueryRequest>,
 ) -> ServerResult<(StatusCode, Json<MetadataQueryResponse>)> {
     let document_id = parse_document_id(&document_id)?;
     let ctx = state.get_ctx();
@@ -257,7 +257,7 @@ caller may read, so an anonymous request sees the public documents alone.
                 )
             )
         ),
-        (status = 400, description = "Malformed body, a query that is not SELECT or ASK, a query over the size or row limits, a SERVICE clause, a distributed query that is not union-safe, or an ordered distributed query too long to run across the realm", body = ErrorResponse),
+        (status = 400, description = "Malformed body, a missing `query` field, a query that is not SELECT or ASK, a query over the size or row limits, a SERVICE clause, a distributed query that is not union-safe, or an ordered distributed query too long to run across the realm", body = ErrorResponse),
         (status = 501, description = "Unsupported query mode; not reachable today because both local and distributed are supported", body = ErrorResponse)
     ),
     security((), ("bearer_auth" = []))
@@ -266,7 +266,7 @@ pub async fn query_all_metadata(
     State(state): State<Arc<ServerState>>,
     Extension(auth): Extension<Option<AuthContext>>,
     Extension(bearer_token): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<SparqlQueryRequest>,
+    JsonBody(request): JsonBody<SparqlQueryRequest>,
 ) -> ServerResult<(StatusCode, Json<MetadataQueryResponse>)> {
     let ctx = state.get_ctx();
     let result = drive(

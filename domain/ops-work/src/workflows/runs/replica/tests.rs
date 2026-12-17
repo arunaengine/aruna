@@ -152,9 +152,28 @@ async fn resumes_copied_run() {
     // This node's own run is never overwritten by a copy.
     let refused = drive(write(&own, 0, Vec::new()), context).await;
     assert_eq!(refused, Err(CatalogError::Forbidden));
-    assert_eq!(replica_note(&copy, here), Some(UNREACHABLE));
-    assert_eq!(replica_note(&own, here), None);
+    let (silent, heard) = (BTreeSet::new(), BTreeSet::from([gone]));
+    assert_eq!(replica_note(&copy, here, Some(&silent)), Some(UNREACHABLE));
+    assert_eq!(replica_note(&copy, here, Some(&heard)), None);
+    assert_eq!(replica_note(&copy, here, None), None);
+    assert_eq!(replica_note(&own, here, Some(&silent)), None);
 
+    // While the coordinator sends heartbeats, or before a just started node could hear any, its
+    // run is not resumed here; the answer names it.
+    let named = gone.to_string();
+    for evidence in [Some(heard), None] {
+        let follow = FollowRunOperation::new(
+            &runs.fixture.alice,
+            runs.serving(),
+            copy.run_id,
+            Follow::Resume,
+        );
+        let refused = drive(follow.with_heard(evidence), context).await;
+        assert!(
+            matches!(&refused, Err(CatalogError::Conflict(text)) if text.contains(&named)),
+            "{refused:?}"
+        );
+    }
     let follow = FollowRunOperation::new(
         &runs.fixture.alice,
         runs.serving(),

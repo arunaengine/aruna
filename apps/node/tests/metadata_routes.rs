@@ -332,7 +332,7 @@ async fn user_writes_forward() {
         RealmAuth(test.auth.clone()),
         bearer(),
         Path(document_id.clone()),
-        Json(json!({
+        JsonBody(json!({
             "@id": "./forwarded.txt",
             "@type": "File",
             "name": "forwarded.txt"

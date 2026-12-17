@@ -1,4 +1,5 @@
-//! Tests how a resumed or repeated run reuses or renews the remote input grants it inherits.
+//! Tests how a resumed or repeated run reuses or renews the remote input grants it inherits, and
+//! that a realm server without a job family shard refuses a start.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -85,6 +86,37 @@ async fn renews_other_session() {
             }
         }
     }
+}
+
+// A realm server that joined after the job family placement was frozen holds no family shard, so
+// its tasks could admit no child: it refuses the start with the reason, and a holder admits it.
+#[tokio::test]
+async fn refuses_without_shard() {
+    let runs = runs().await;
+    let read = GetVersionOperation::new(&runs.fixture.alice, runs.workflow_id, 1);
+    let view = drive(read, &runs.fixture.context).await.unwrap();
+    let (other, _) = holders();
+    let realm = |late: bool| {
+        let mut config = RealmConfigDocument::new(runs.fixture.alice.realm_id, Vec::new(), 2);
+        config.ensure_node(other, RealmNodeKind::Server);
+        if !late {
+            config.ensure_node(runs.fixture.node, RealmNodeKind::Server);
+        }
+        config.seed_default_placement();
+        config.snapshot_candidate_map();
+        config.ensure_node(runs.fixture.node, RealmNodeKind::Server);
+        child(Ok::<_, GetConfigError>(config))
+    };
+    let request = || runs.request(None, json!({}));
+    let mut newcomer = StartRunOperation::new(&runs.fixture.alice, runs.serving(), request());
+    let refused = newcomer.check_node(Box::new(view.clone()), false, realm(true));
+    assert_eq!(
+        refused,
+        Err(CatalogError::Unavailable(NO_FAMILY_SHARD.into()))
+    );
+    let mut holder = StartRunOperation::new(&runs.fixture.alice, runs.serving(), request());
+    let admitted = holder.check_node(Box::new(view), false, realm(false));
+    assert!(matches!(admitted, Ok(Next::Call(_))), "{admitted:?}");
 }
 
 /// Two holders in node order; the inherited grant names the first.

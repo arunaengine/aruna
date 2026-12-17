@@ -227,6 +227,19 @@ async fn duplicate_cancel_recovers() {
 }
 
 #[tokio::test]
+async fn cancelled_launch_flagged() {
+    // A cancel recorded before the launch's row exists flags the row its reservation inserts,
+    // so the queued execution is never claimed.
+    let family = Family::new([52u8; 32]);
+    let (_dir, ctx) = node_context(&family, &family.target).await;
+    let receipt = seed_family(&ctx, &family).await;
+    store_cancel(&ctx, &family).await;
+    reserve_execution(&ctx, &family, &receipt).await;
+
+    assert!(flagged(&ctx).await);
+}
+
+#[tokio::test]
 async fn replay_cancel_recovers() {
     let family = Family::new([49u8; 32]);
     let (_dir, ctx) = node_context(&family, &family.target).await;

@@ -41,6 +41,8 @@ pub struct DeleteOwnedOperation {
     serving: ServingNode,
     now_ms: u64,
     cancelled: bool,
+    /// A workflow run's job is stopped only through its run, which checks the caller there.
+    run_job: bool,
     step: DeleteStep,
 }
 
@@ -54,6 +56,7 @@ impl DeleteOwnedOperation {
             serving,
             now_ms,
             cancelled: false,
+            run_job: false,
             step: DeleteStep::Record,
         }
     }
@@ -85,7 +88,7 @@ impl DeleteOwnedOperation {
             outcome,
             RunDelete::Unfinished(JobState::Queued | JobState::AwaitingKey)
         );
-        if !queued || self.cancelled {
+        if !queued || self.cancelled || self.run_job {
             return self.finish(outcome);
         }
         self.step = DeleteStep::Flag(outcome);
@@ -110,7 +113,10 @@ impl Operation for DeleteOwnedOperation {
         match std::mem::replace(&mut self.step, DeleteStep::Record) {
             DeleteStep::Record => {
                 let user_id = self.auth.user_id;
-                let deletable = stored_record(result)?.is_some_and(|record| {
+                let record = stored_record(result)?;
+                self.run_job = (record.as_ref())
+                    .is_some_and(|record| matches!(record.payload, JobPayload::WorkflowRun(_)));
+                let deletable = record.is_some_and(|record| {
                     record.created_by == user_id
                         && record.state.is_terminal()
                         && matches!(record.payload, JobPayload::Execution(_))

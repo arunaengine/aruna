@@ -579,7 +579,9 @@ curl -sf -H "Authorization: Bearer $OIDC_TOKEN" \
 ### Live database backups (no downtime)
 
 A complete backup covers three things: the database snapshot (`aruna-doctor backup`), the stored
-file bytes (`CONTENT_DIR` plus any external S3 backends), and `/srv/aruna/config`.
+file bytes (`CONTENT_DIR` plus any external S3 backends), and `/srv/aruna/config`. It holds the job
+records but not the executors' own state, so drain compute and let running jobs finish before a
+backup that you will restore on another host.
 
 While the node is running, `aruna-doctor backup` connects to `<DATABASE_DIR>/backup.sock` (Unix
 only), writes an atomic snapshot across all Fjall stores and Git repos, verifies its BLAKE3
@@ -674,10 +676,23 @@ restored `.env`.
      /run/aruna-doctor restore /srv/aruna/backups/aruna-<timestamp>.bundle /srv/aruna/data-restored
    ```
 
+   The restore raises the heartbeat floor to a value from the wall clock, so peers accept the
+   restored node's heartbeats again; that value is safe when the host clock is about right.
+
 3. Move `/srv/aruna/data-restored` into `/srv/aruna/data` (keeping the old directory aside until
    verified) and start the node with `docker compose up -d`.
 4. On boot, Aruna runs a backing-file check across every bucket. Call
    `GET /api/v1/data/buckets/{bucket}/storage/check` to confirm nothing is missing.
+5. A restored node launches and resubmits no compute: it keeps its start fence, advertises compute
+   as draining and logs a warning at each start. An executor may have run a job after the backup,
+   so its submitters first cancel each job that must not run again with
+   `POST /api/v1/compute/jobs/{job_id}/cancel` and confirm it; the fence stays while that is open.
+   A workflow run is cancelled as a run, with `POST /api/v1/compute/workflow-runs/{run_id}/cancel`
+   on this node: a cancel of its job alone leaves the run and its child jobs active. Repeat the
+   call while the run shows `cancelling`, and confirm that the run and its children have ended.
+   Then an operator with WRITE on the realm configuration sends `POST /api/v1/compute/drain` with
+   `{"draining": false}`. The fence lifts at the node's next successful catch-up with its
+   management peers.
 
 ### Upgrading to a new pinned release
 
@@ -750,6 +765,9 @@ of another layout in the same way as the node. They work only on a node that has
 they refuse a folder without a node database, such as an empty one, and write nothing there. Check
 `DATABASE_DIR` when they report that no node database was found. `topic purge`,
 `metadata repair-cursor` and `reclaim seed` refuse a database that a newer release wrote.
+`heartbeat repair-floor` refuses it too; it replaces an unreadable heartbeat floor row, which stops
+the node's heartbeats, with a value from the wall clock that is safe when the host clock is about
+right.
 
 #### Upgrading to storage layout 2
 

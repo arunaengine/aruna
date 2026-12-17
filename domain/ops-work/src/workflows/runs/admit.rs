@@ -53,6 +53,7 @@ use super::data::ObjectAccessOperation;
 use super::run::merge_run_inputs;
 use super::{RunChange, change_call, changed, events};
 use crate::jobs::lifecycle::remote_inputs::{RemoteInputsOperation, ResolveCaller};
+use crate::jobs::lifecycle::submit_external::{NO_FAMILY_SHARD, lacks_family_shard};
 use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation};
 use crate::jobs::submit::SubmitJobSpec;
 use crate::jobs::submit::local::{DedupJobOperation, SubmitLocalOperation};
@@ -1052,7 +1053,8 @@ impl StartRunOperation {
     }
 
     /// Admits the run on this node: a node a user owns runs only that user's runs, locally and
-    /// with node secrets only. Then captures the inputs other nodes hold.
+    /// with node secrets only, and a realm server needs a job family shard for the run's tasks.
+    /// Then captures the inputs other nodes hold.
     fn check_node(
         &mut self,
         view: Box<VersionView>,
@@ -1071,6 +1073,9 @@ impl StartRunOperation {
             Some(_) => true,
             None => false,
         };
+        if !local_only && lacks_family_shard(&cfg, self.node.0) {
+            return Err(CatalogError::Unavailable(NO_FAMILY_SHARD.into()));
+        }
         if local_only
             && self
                 .request

@@ -17,12 +17,14 @@ use aruna_core::keyspaces::{
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{self, values};
 use aruna_core::structs::execution::job::family::{
-    EffectiveResources, JobFamilyRecord, LaunchIntent, RecordVerdict,
+    EffectiveResources, JobFamilyRecord, JobRecordKind, LaunchIntent, RecordVerdict,
 };
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::local::{JobRecord, RunLink, run_crate_key};
-use aruna_core::structs::execution::job::record_keys::{family_prefix, prune_rows, record_key};
+use aruna_core::structs::execution::job::record_keys::{
+    family_prefix, kind_prefix, prune_rows, record_key,
+};
 use aruna_core::structs::execution::job::record_rows::{
     OutboxEntry, ProjectionCache, from_bytes, to_bytes,
 };
@@ -119,6 +121,8 @@ pub struct ReserveExecutionOperation {
     cache: Option<ProjectionCache>,
     /// The fenced work row's lookup, while it is read.
     work: Option<WorkLookup>,
+    /// Whether the family holds a cancel record, read in the transaction.
+    cancelled: bool,
     state: ReserveState,
 }
 
@@ -129,6 +133,7 @@ enum ReserveState {
     ReadWork,
     ReadTask,
     ReadCache,
+    ReadCancel,
     Write,
 }
 
@@ -193,6 +198,17 @@ impl Operation for ReserveExecutionOperation {
                 if value.is_some() && self.cache.is_none() {
                     warn!("Job projection cache is unreadable");
                 }
+                self.state = ReserveState::ReadCancel;
+                Ok(Next::Call(IoCall::Page {
+                    space: FAMILY_RECORD_KEYSPACE,
+                    prefix: kind_prefix(&self.family(), JobRecordKind::Cancel),
+                    after: None,
+                    limit: 1,
+                }))
+            }
+            // A cancel recorded before this launch's row exists flags the row inserted here.
+            (ReserveState::ReadCancel, result) => {
+                self.cancelled = !result.page()?.0.is_empty();
                 self.state = ReserveState::Write;
                 Ok(Next::Call(IoCall::Write(self.batch_writes()?)))
             }
@@ -217,6 +233,7 @@ impl ReserveExecutionOperation {
             held: Vec::new(),
             cache: None,
             work: None,
+            cancelled: false,
             state: ReserveState::ReadConfig,
         }
     }
@@ -376,8 +393,10 @@ impl ReserveExecutionOperation {
                 Value::from(link.to_bytes()?.as_slice()),
             ));
         }
+        let mut record = self.config.record.as_ref().clone();
+        record.cancel_requested |= self.cancelled;
         writes.extend(
-            job_insert_entries(self.config.record.as_ref())?
+            job_insert_entries(&record)?
                 .into_iter()
                 .filter(|(key_space, _, _)| {
                     *key_space != aruna_core::keyspaces::JOB_INDEX_KEYSPACE

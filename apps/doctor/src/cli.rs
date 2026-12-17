@@ -54,6 +54,10 @@ pub enum Commands {
         #[command(subcommand)]
         command: MetadataCommands,
     },
+    Heartbeat {
+        #[command(subcommand)]
+        command: HeartbeatCommands,
+    },
     NodeState {
         #[arg(long)]
         database_path: String,
@@ -235,6 +239,19 @@ pub enum MetadataCommands {
         /// Document sync store; defaults to `<database_path>/document-sync`.
         #[arg(long)]
         sync_path: Option<String>,
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HeartbeatCommands {
+    /// Replace an unreadable heartbeat floor row, which stops the node's heartbeats, with a floor
+    /// from the wall clock; the value is safe when the host clock is about right. A readable row
+    /// stays. Run with the node stopped; without `--apply` it only reports the row.
+    RepairFloor {
+        #[arg(long)]
+        database_path: String,
         #[arg(long)]
         apply: bool,
     },

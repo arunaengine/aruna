@@ -51,7 +51,10 @@ pub(crate) async fn run_workflow(ctx: &JobContext, spec: &WorkflowRunSpec) -> Jo
         // The run waits for the next attempt, or becomes unknown on the last one.
         Err(error) => Session::interrupt(ctx, spec.run_id, error.to_string()).await,
     };
-    if !matches!(outcome, JobRunOutcome::Interrupted) {
+    if !matches!(
+        outcome,
+        JobRunOutcome::Interrupted | JobRunOutcome::DeferredFor(..)
+    ) {
         let _guard = gate.lock().await;
         let local = (ctx.owner_node_id, spec.realm_id);
         let _ = drive(FinalizeRunOperation::new(spec.run_id, local), &ctx.driver).await;

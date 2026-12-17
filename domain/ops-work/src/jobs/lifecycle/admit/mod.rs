@@ -14,9 +14,10 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    ADMISSION_QUOTA_KEYSPACE, FAMILY_ALIAS_KEYSPACE, FAMILY_OUTBOX_KEYSPACE,
-    FAMILY_PROJECTION_KEYSPACE, FAMILY_RECORD_KEYSPACE, FAMILY_TOMBSTONE_KEYSPACE,
-    JOB_INDEX_KEYSPACE, JOB_KEYSPACE, SUBMISSION_CLOSURE_KEYSPACE,
+    ADMISSION_QUOTA_KEYSPACE, DEADLINE_INDEX_KEYSPACE, FAMILY_ALIAS_KEYSPACE,
+    FAMILY_OUTBOX_KEYSPACE, FAMILY_PROJECTION_KEYSPACE, FAMILY_RECORD_KEYSPACE,
+    FAMILY_TOMBSTONE_KEYSPACE, JOB_INDEX_KEYSPACE, JOB_KEYSPACE, SUBMISSION_CLOSURE_KEYSPACE,
+    WITNESS_DEADLINE_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::values;
@@ -41,6 +42,7 @@ use aruna_core::types::{Key, Value};
 use tracing::{debug, warn};
 
 use super::closure::closure_key;
+use super::witness::arm::{WitnessDeadline, deadline_index_key, deadline_key};
 use super::{LifecycleError, stored_view};
 use crate::jobs::records::verify::{Evidence, FamilyView};
 use crate::jobs::records::{RECORD_PAGE_SIZE, RecordStoreError};
@@ -416,6 +418,25 @@ impl AdmitSubmissionOperation {
             ADMISSION_QUOTA_KEYSPACE,
             Key::from(stored.group_id.to_bytes().as_slice()),
             Value::from(to_bytes(&self.quota_revision.saturating_add(1))?.as_slice()),
+        ));
+        // The admitting holder ranks first, so its deadline is due now. Committed with the
+        // claim, an accepted family always has one; a later arm only brings it forward.
+        let now_ms = self.config.now_ms;
+        let deadline = WitnessDeadline {
+            due_at_ms: now_ms,
+            rank: 0,
+        };
+        let deadline = Value::from(to_bytes(&deadline)?.as_slice());
+        let family = self.family();
+        writes.push((
+            WITNESS_DEADLINE_KEYSPACE,
+            deadline_key(&family, now_ms),
+            deadline.clone(),
+        ));
+        writes.push((
+            DEADLINE_INDEX_KEYSPACE,
+            deadline_index_key(&family),
+            deadline,
         ));
         Ok(writes)
     }

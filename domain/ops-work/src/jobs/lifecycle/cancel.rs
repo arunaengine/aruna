@@ -8,7 +8,8 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, ExecutionSignEvent, NetEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::jobs::{JobRequest, JobResponse};
+use aruna_core::jobs::{JobEffect, JobEvent, JobRequest, JobResponse};
+use aruna_core::keyspaces::JOB_KEYSPACE;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::family::{
@@ -17,6 +18,7 @@ use aruna_core::structs::execution::job::family::{
 };
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::tagged;
+use aruna_core::structs::execution::job::local::job_record_key;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::task::TaskEvent;
@@ -55,6 +57,8 @@ pub struct CancelFamilyOperation {
     peer: Option<NodeId>,
     now_ms: u64,
     step: CancelStep,
+    /// Why this node's runs were not stopped; answered once the remote stops were asked.
+    local_failure: Option<IoError>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -108,12 +112,12 @@ impl Operation for CancelFamilyOperation {
             },
             CancelStep::Publish(target) => {
                 result.child::<(), JobRouteError>()??;
-                let local = CancelRunsOperation::new(target.family, self.serving, self.now_ms);
-                self.step = CancelStep::Local(Box::new(target.projection));
-                Ok(Next::Call(IoCall::child(local)))
+                self.stop_local(target)
             }
             CancelStep::Local(projection) => {
-                let _ = result.child::<(), IoError>()?;
+                if let Err(error) = result.child::<(), IoError>()? {
+                    self.local_failure = Some(error);
+                }
                 let mut executors: Vec<NodeId> = projection
                     .executions
                     .iter()
@@ -149,6 +153,7 @@ impl CancelFamilyOperation {
             peer: None,
             now_ms,
             step: CancelStep::Alias,
+            local_failure: None,
         }
     }
 
@@ -188,6 +193,10 @@ impl CancelFamilyOperation {
     }
 
     fn publish(&mut self, target: Box<CancelTarget>, authority: CancelAuthority) -> CancelNext {
+        // A repeat reuses the cancel the family admitted, so only the stops run again.
+        if target.projection.cancel_requested {
+            return self.stop_local(target);
+        }
         let publish = PublishCancelOperation::new(
             target.spec.clone(),
             &self.auth,
@@ -199,14 +208,20 @@ impl CancelFamilyOperation {
         Ok(Next::Call(IoCall::child(publish)))
     }
 
+    fn stop_local(&mut self, target: Box<CancelTarget>) -> CancelNext {
+        let local = CancelRunsOperation::new(target.family, self.serving, self.now_ms);
+        self.step = CancelStep::Local(Box::new(target.projection));
+        Ok(Next::Call(IoCall::child(local)))
+    }
+
     fn stop_next(&mut self, mut executors: Vec<NodeId>) -> CancelNext {
         let (Some(token), Some((local, realm_id))) = (self.token.clone(), self.serving) else {
-            return Ok(Next::Done(Some(())));
+            return self.finish();
         };
         // A local execution has no network cancel: the local runs were flagged already.
         let Some(executor) = executors.pop().filter(|executor| *executor != local) else {
             return match executors.is_empty() {
-                true => Ok(Next::Done(Some(()))),
+                true => self.finish(),
                 false => self.stop_next(executors),
             };
         };
@@ -218,6 +233,15 @@ impl CancelFamilyOperation {
             .with_responder(Some(executor));
         self.step = CancelStep::Stop(executors);
         Ok(Next::Call(IoCall::child(route)))
+    }
+
+    /// The cancel is recorded. Runs this node could not stop answer unavailable, so the caller
+    /// repeats the cancel and only the stops run again.
+    fn finish(&mut self) -> CancelNext {
+        match self.local_failure.take() {
+            Some(error) => Err(unavailable(format!("local runs not stopped: {error}"))),
+            None => Ok(Next::Done(Some(()))),
+        }
     }
 }
 
@@ -507,15 +531,17 @@ impl PublishCancelOperation {
     }
 }
 
-/// Stops every physical execution of one family this node runs. The replicated record reaches
-/// no local attempt by itself, so each local row is flagged here and the drain is woken once.
-/// A row that fails does not stop the others, and the first failure is passed on at the end.
+/// Stops every physical execution of one family this node runs and signed no stop record for.
+/// The replicated record reaches no local attempt, so each row is flagged here and the drain is
+/// woken once. A row that fails does not stop the others; the first failure is passed on.
 #[derive(Debug, PartialEq)]
 pub struct CancelRunsOperation {
     family: JobFamilyId,
     serving: ServingNode,
     now_ms: u64,
-    /// Rows still to flag, the next one last; `None` until the receipts are read.
+    /// The receipts, kept while the stop records are read.
+    receipts: Option<Vec<JobRecordEnvelope>>,
+    /// Rows still to flag, the next one last; `None` until the records are read.
     pending: Option<Vec<JobId>>,
     flagged: bool,
     /// The first row that could not be flagged.
@@ -557,17 +583,22 @@ impl Operation for CancelRunsOperation {
             }
             return self.flag_next();
         }
-        let receipts = match result.child::<Vec<JobRecordEnvelope>, FamilyReadError>()? {
-            Ok(receipts) => receipts,
+        let records = match result.child::<Vec<JobRecordEnvelope>, FamilyReadError>()? {
+            Ok(records) => records,
             Err(error) => {
-                warn!(error = %error, "Family receipts unreadable for a local cancel");
+                warn!(error = %error, "Family records unreadable for a local cancel");
                 return Err(IoError::Storage(StorageError::ReadError(error.to_string())));
             }
+        };
+        let Some(receipts) = self.receipts.take() else {
+            self.receipts = Some(records);
+            let stops = LoadFamilyOperation::kind(self.family, JobRecordKind::Stop);
+            return Ok(Next::Call(IoCall::child(stops)));
         };
         let Some((local, _)) = self.serving else {
             return Ok(Next::Done(()));
         };
-        let mut pending = local_physical_jobs(&receipts, local);
+        let mut pending = local_physical_jobs(&receipts, &records, local);
         pending.reverse();
         self.pending = Some(pending);
         self.flag_next()
@@ -580,6 +611,7 @@ impl CancelRunsOperation {
             family,
             serving,
             now_ms,
+            receipts: None,
             pending: None,
             flagged: false,
             failed: None,
@@ -610,8 +642,8 @@ impl CancelRunsOperation {
 }
 
 /// Requests cancellation of one local physical row and answers whether the drain must look at
-/// it. A settled or pruned row is a no-op, a repeated request leaves the row untouched, and a
-/// failed write is an error. A pending terminal publication is retried by the settle timer.
+/// it. A settled or pruned row is a no-op. A failed write or a row that does not decode signals
+/// the row's running attempt, then fails. The settle timer retries a pending publication.
 #[derive(Debug, PartialEq)]
 pub struct FlagRunOperation {
     physical: JobId,
@@ -623,8 +655,12 @@ pub struct FlagRunOperation {
 #[derive(Debug, PartialEq)]
 enum FlagStep {
     Request,
+    /// The stored row of a request that found none.
+    Row,
     Publish,
     Timer,
+    /// The runtime signal of a row whose flag was lost, then that failure.
+    Signal(IoError),
 }
 
 impl Operation for FlagRunOperation {
@@ -638,7 +674,7 @@ impl Operation for FlagRunOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
         let physical = self.physical;
-        match self.step {
+        match std::mem::replace(&mut self.step, FlagStep::Request) {
             FlagStep::Request => match result.child::<CancelRequestOutcome, JobMutationError>()? {
                 Ok(CancelRequestOutcome::Cancelled(record)) => {
                     self.step = FlagStep::Publish;
@@ -649,16 +685,28 @@ impl Operation for FlagRunOperation {
                     debug!(job_id = %physical, "Local execution cancelled by its family");
                     Ok(Next::Done(true))
                 }
-                Ok(CancelRequestOutcome::AlreadyTerminal(_)) | Err(JobMutationError::NotFound) => {
-                    Ok(Next::Done(false))
+                Ok(CancelRequestOutcome::AlreadyTerminal(_)) => Ok(Next::Done(false)),
+                // A row that does not decode reads as missing, so its stored bytes decide.
+                Err(JobMutationError::NotFound) => {
+                    self.step = FlagStep::Row;
+                    let row = (JOB_KEYSPACE, job_record_key(physical));
+                    Ok(Next::Call(IoCall::Read(vec![row])))
                 }
                 Err(error) => {
                     warn!(job_id = %physical, error = %error, "Local execution cancel flag failed");
-                    Err(IoError::Storage(StorageError::WriteError(
+                    self.signal(IoError::Storage(StorageError::WriteError(
                         error.to_string(),
                     )))
                 }
             },
+            FlagStep::Row => {
+                if result.value()?.is_none() {
+                    return Ok(Next::Done(false));
+                }
+                warn!(job_id = %physical, "Local execution row unreadable for a cancel");
+                let error = StorageError::ReadError("job row does not decode".to_string());
+                self.signal(IoError::Storage(error))
+            }
             FlagStep::Publish => {
                 let published = match result.child::<bool, LifecycleError>()? {
                     Ok(published) => published,
@@ -681,6 +729,13 @@ impl Operation for FlagRunOperation {
                     got: "another task event",
                 }),
             },
+            FlagStep::Signal(error) => match result.event()? {
+                Event::Job(JobEvent::CancelRequested { .. }) => Err(error),
+                _ => Err(IoError::Unexpected {
+                    expected: "JobEvent::CancelRequested",
+                    got: "another event",
+                }),
+            },
         }
     }
 }
@@ -694,6 +749,15 @@ impl FlagRunOperation {
             step: FlagStep::Request,
         }
     }
+
+    /// No lease renewal sees a flag that was not written, so the running attempt is signalled.
+    fn signal(&mut self, error: IoError) -> Result<Next<bool>, IoError> {
+        self.step = FlagStep::Signal(error);
+        let request = JobEffect::RequestCancel {
+            job_id: self.physical,
+        };
+        Ok(Next::Call(effect_call(Effect::Job(request))))
+    }
 }
 
 /// Whether `from` may speak for a spec's submitter. A plugin task's account has no credential
@@ -702,16 +766,31 @@ pub(crate) fn submitter_from(spec: &LogicalJobSpec, from: NodeId) -> bool {
     tagged(&spec.payload).is_none() || from == spec.ingress_node_id
 }
 
-/// Physical rows of the executions this node signed a receipt for.
-fn local_physical_jobs(receipts: &[JobRecordEnvelope], local: NodeId) -> Vec<JobId> {
+/// Physical rows of the executions this node signed a receipt and no stop record for.
+fn local_physical_jobs(
+    receipts: &[JobRecordEnvelope],
+    stops: &[JobRecordEnvelope],
+    local: NodeId,
+) -> Vec<JobId> {
+    let stopped: Vec<_> = stops
+        .iter()
+        .filter_map(|envelope| match &envelope.record {
+            JobFamilyRecord::Stop(stop) if stop.executor_node_id == local => {
+                Some(stop.execution_id)
+            }
+            _ => None,
+        })
+        .collect();
     receipts
         .iter()
         .filter_map(|envelope| match &envelope.record {
             JobFamilyRecord::Receipt(receipt) if receipt.executor_node_id == local => {
-                Some(receipt.physical_job_id)
+                Some((receipt.execution_id, receipt.physical_job_id))
             }
             _ => None,
         })
+        .filter(|(execution_id, _)| !stopped.contains(execution_id))
+        .map(|(_, physical)| physical)
         .collect()
 }
 
@@ -732,10 +811,16 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::jobs::records::project::ProjectedFamily;
+    use crate::jobs::records::reduce::reduce_family;
     use crate::tests::records::{Family, REALM, node};
     use aruna_core::calls::ChildOutcome;
+    use aruna_core::structs::execution::job::family::{
+        ExecutionRole, PhysicalExecutionState, ProjectedExecution,
+    };
     use aruna_core::structs::execution::job::local::JobRecord;
     use aruna_core::task::TaskKey;
+    use aruna_core::types::Value;
     use ulid::Ulid;
 
     fn child<T, E>(result: Result<T, E>) -> IoResult
@@ -771,7 +856,7 @@ mod tests {
         )
     }
 
-    // A row that is gone or settled needs no drain; a flagged one does.
+    // A settled row needs no drain; a flagged one does.
     #[test]
     fn flag_outcomes() {
         let family = Family::new([1; 32]);
@@ -780,8 +865,6 @@ mod tests {
             operation.first().expect("the request starts");
             operation.next(child(outcome))
         };
-        let missing = Err::<CancelRequestOutcome, _>(JobMutationError::NotFound);
-        assert_eq!(answer(missing), Ok(Next::Done(false)));
         let done = CancelRequestOutcome::AlreadyTerminal(record(&family));
         assert_eq!(
             answer(Ok::<_, JobMutationError>(done)),
@@ -794,7 +877,7 @@ mod tests {
         );
     }
 
-    // A cancel write that lost every conflict retry is passed on as a failure.
+    // A cancel write that lost every conflict retry signals the running attempt, then fails.
     #[test]
     fn flag_failure_passed() {
         let mut store = set_cancel_requested(job(), 5);
@@ -811,10 +894,39 @@ mod tests {
         let mut operation = flag();
         operation.first().expect("the request starts");
         let failed = Err::<CancelRequestOutcome, _>(exhausted);
-        assert_eq!(
-            operation.next(child(failed)),
-            Err(IoError::Storage(written))
-        );
+        let signal = operation.next(child(failed));
+        assert_eq!(signal, Ok(Next::Call(signal_call())));
+        let failure = Err(IoError::Storage(written));
+        assert_eq!(operation.next(signalled()), failure);
+    }
+
+    // A missing row needs no drain. A row that does not decode also reads as missing, so its
+    // stored bytes fail the flag once its attempt was signalled.
+    #[test]
+    fn undecoded_row_fails() {
+        let stored = |row: Option<Value>| {
+            let mut operation = flag();
+            operation.first().expect("the request starts");
+            let missing = Err::<CancelRequestOutcome, _>(JobMutationError::NotFound);
+            let read = IoCall::Read(vec![(JOB_KEYSPACE, job_record_key(job()))]);
+            assert_eq!(operation.next(child(missing)), Ok(Next::Call(read)));
+            let answer = operation.next(IoResult::Values(vec![row]));
+            (operation, answer)
+        };
+        assert_eq!(stored(None).1, Ok(Next::Done(false)));
+        let (mut operation, answer) = stored(Some(vec![0xff_u8; 3].into()));
+        assert_eq!(answer, Ok(Next::Call(signal_call())));
+        let failed = operation.next(signalled());
+        assert!(matches!(failed, Err(IoError::Storage(_))), "{failed:?}");
+    }
+
+    fn signal_call() -> IoCall {
+        effect_call(Effect::Job(JobEffect::RequestCancel { job_id: job() }))
+    }
+
+    fn signalled() -> IoResult {
+        let answer = JobEvent::CancelRequested { signalled: true };
+        IoResult::Event(Box::new(Event::Job(answer)))
     }
 
     // A terminal row is published, and a pending publication arms the settle timer.
@@ -936,6 +1048,24 @@ mod tests {
         assert_eq!(runs.next(child(unread)), Err(IoError::Storage(read)));
     }
 
+    // An execution this node signed a stop record for is not flagged again; one without is.
+    #[test]
+    fn stopped_run_skipped() {
+        let family = Family::new([1; 32]);
+        let local = Some((family.target.public(), REALM));
+        let stop = |records: Vec<JobRecordEnvelope>| {
+            let mut runs = CancelRunsOperation::new(family.family(), local, 5);
+            runs.first().expect("the receipts are read");
+            let receipts = child(Ok::<_, FamilyReadError>(records.clone()));
+            let stops = LoadFamilyOperation::kind(family.family(), JobRecordKind::Stop);
+            assert_eq!(runs.next(receipts), Ok(Next::Call(IoCall::child(stops))));
+            runs.next(child(Ok::<_, FamilyReadError>(records)))
+        };
+        assert_eq!(stop(family.stopped_run()), Ok(Next::Done(())));
+        let open = stop(family.run(1, 0, PhysicalExecutionState::Succeeded));
+        assert!(matches!(open, Ok(Next::Call(IoCall::Child(_)))), "{open:?}");
+    }
+
     fn drain_woken() -> IoResult {
         let scheduled = TaskEvent::TimerScheduled {
             key: TaskKey::DrainJobQueue,
@@ -1045,6 +1175,79 @@ mod tests {
         cancel.first().expect("the alias is read");
         let none = child(Ok::<Option<JobFamilyId>, JobRouteError>(None));
         assert_eq!(cancel.next(none), Ok(Next::Done(None)));
+    }
+
+    // A family that admitted a cancel gets no second record: a repeat only stops the runs.
+    #[test]
+    fn repeat_reuses_intent() {
+        let family = Family::new([1; 32]);
+        let spec = family.spec();
+        let auth = AuthContext::new(spec.created_by, REALM);
+        let mut cancel = CancelFamilyOperation::new(&auth, job(), None, serving(), 5);
+        cancel.step = CancelStep::Projection(family.family());
+        let read = Some((projected(&family), spec));
+        let stop = IoCall::child(CancelRunsOperation::new(family.family(), serving(), 5));
+        assert_eq!(
+            cancel.next(child(Ok::<_, JobRouteError>(read))),
+            Ok(Next::Call(stop))
+        );
+    }
+
+    // A failed local stop still asks the remote executor, then answers unavailable.
+    #[test]
+    fn local_failure_unavailable() {
+        let family = Family::new([1; 32]);
+        let auth = AuthContext::anonymous(REALM);
+        let token = AuthToken::internal(auth.clone());
+        let bearer = Some(token.clone());
+        let mut cancel = CancelFamilyOperation::new(&auth, job(), bearer, serving(), 5);
+        let mut projection = projected(&family).projection.expect("the family projects");
+        projection.executions.push(ProjectedExecution {
+            execution_id: Ulid::nil(),
+            executor_node_id: node(9),
+            state: PhysicalExecutionState::Running,
+            role: ExecutionRole::Redundant,
+            started_at_ms: None,
+            observed_at_ms: None,
+            result: None,
+        });
+        cancel.step = CancelStep::Local(Box::new(projection));
+        let request = JobRequest::Cancel {
+            auth_token: token,
+            job_id: job(),
+        };
+        let route = JobRouteOperation::new(REALM, node(1), job(), Some(request));
+        let remote = IoCall::child(route.with_responder(Some(node(9))));
+        let failed = IoError::Storage(StorageError::WriteError("lost".to_string()));
+        assert_eq!(
+            cancel.next(child(Err::<(), _>(failed))),
+            Ok(Next::Call(remote))
+        );
+        let down = Err::<JobRouteOutcome, _>(JobRouteError::Unavailable("down".to_string()));
+        let answered = cancel.next(child(down));
+        assert!(
+            matches!(answered, Err(JobRouteError::Unavailable(_))),
+            "{answered:?}"
+        );
+    }
+
+    /// The family as read after its cancel was admitted.
+    fn projected(family: &Family) -> ProjectedFamily {
+        let spec = family.spec();
+        let claim = JobFamilyRecord::Claim(family.claim(&spec));
+        let cancel = JobFamilyRecord::Cancel(family.cancel(&spec));
+        let records = [
+            family.sign(&family.holder, claim),
+            family.sign(&family.holder, cancel),
+        ];
+        let projection = reduce_family(family.family(), &records);
+        ProjectedFamily {
+            family: family.family(),
+            revision: 0,
+            projection: projection.expect("the records reduce"),
+            truncated: false,
+            cached: false,
+        }
     }
 
     // A plugin task's account cancels only through the receiver that admission checked.

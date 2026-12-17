@@ -100,6 +100,7 @@ pub async fn complete_execution(
                 result,
                 progress: final_progress,
                 now_ms,
+                note: None,
             },
         ),
         context,

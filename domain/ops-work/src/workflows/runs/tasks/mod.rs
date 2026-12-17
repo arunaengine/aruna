@@ -24,6 +24,7 @@ use super::data::{
 use super::{RunChange, change_call, changed, creator_auth};
 use crate::jobs::lifecycle::admit::here::AcceptedSubmission;
 use crate::jobs::lifecycle::family_reads::{FamilyProjectionOperation, FamilyView};
+use crate::jobs::lifecycle::fetch::PullFamilyOperation;
 use crate::jobs::lifecycle::submit_external::{
     ExternalSubmission, IngressNode, SubmitExternalOperation,
 };
@@ -34,11 +35,16 @@ use crate::jobs::store::mutation_error::JobMutationError;
 use crate::jobs::store::row_calls;
 use crate::workflows::CatalogError;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::effects::NetEffect;
+use aruna_core::events::{Event, NetEvent};
+use aruna_core::heartbeat::{HeartbeatEffect, HeartbeatEvent, MAX_HEARTBEAT_AGE};
 use aruna_core::id::NodeId;
 use aruna_core::job_request::{SubmissionScope, SubmitJobError, SubmitJobResult};
 use aruna_core::keyspaces::{BUCKET_ENCRYPTION_KEYSPACE, RUN_LOG_KEYSPACE, WORKFLOW_TASK_KEYSPACE};
 use aruna_core::operation::Operation;
-use aruna_core::structs::execution::job::family::{JobProjection, LogicalJobSpec, LogicalJobState};
+use aruna_core::structs::execution::job::family::{
+    JobFamilyId, JobProjection, LogicalJobSpec, LogicalJobState,
+};
 use aruna_core::structs::execution::job::identity::{JobId, JobState, RETENTION_MS};
 use aruna_core::structs::execution::job::input::{
     ExecutionSpec, InputSource, OutputDestination, run_area_bucket,
@@ -51,10 +57,12 @@ use aruna_core::structs::execution::workflow_run::{
 };
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::identity::features::Feature;
+use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::types::Key;
+use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_workflow_contract::HostRpcResult;
 use aruna_workflow_contract::host::{DirectoryFile, StartTask, TaskFinished, TaskOutput};
 use byteview::ByteView;
@@ -88,6 +96,7 @@ pub struct RunTaskOperation {
     scope: CacheScope,
     placed: Option<Placed>,
     waits: u32,
+    pulls: usize,
     started: bool,
     now_ms: u64,
     step: TaskStep,
@@ -99,12 +108,21 @@ enum TaskStep {
     Lookup,
     Copy(Box<Copying>, RunFile),
     Queued,
+    /// The wait of a child its group's quota refused, before the realm's members are read.
+    Quota,
+    /// The realm config read that names the members whose demand the next submission judges.
+    Members,
+    /// The members' heartbeats; the fresh ones are the view the next submission judges with.
+    Demand,
     CheckAccess(Box<ExecutionSpec>, Vec<(String, String)>),
     CheckWrite(Box<ExecutionSpec>, Vec<(String, String)>),
     CheckEncryption(Box<ExecutionSpec>),
     Submit,
     Adopted(JobId),
     Poll(JobId),
+    /// The realm config read that says whether the child's family is still held here.
+    Holders(JobId, JobFamilyId),
+    Pull(JobId),
     Wait(JobId),
     Started(JobId),
     Control(Box<ChildSummary>),
@@ -169,6 +187,16 @@ impl Operation for RunTaskOperation {
                 }
                 self.submit()
             }
+            TaskStep::Quota => match result {
+                IoResult::Woke => self.read_members(),
+                other => Err(IoError::Unexpected {
+                    expected: "IoResult::Woke",
+                    got: other.label(),
+                }
+                .into()),
+            },
+            TaskStep::Members => self.ask_peers(result),
+            TaskStep::Demand => self.refresh_view(result),
             TaskStep::CheckAccess(spec, pending) => match bucket_answer(result) {
                 Ok(_) => self.check_access(spec, pending),
                 Err(CatalogError::Forbidden | CatalogError::NotFound) => {
@@ -204,6 +232,18 @@ impl Operation for RunTaskOperation {
                 .into()),
             },
             TaskStep::Poll(job_id) => self.polled(job_id, result),
+            TaskStep::Holders(job_id, family) => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                // An unread config leaves the records here as they are until the next poll.
+                let Ok(config) = config else {
+                    return self.wait(job_id);
+                };
+                self.pull(job_id, family, &config)
+            }
+            TaskStep::Pull(job_id) => {
+                result.child::<(), IoError>()??;
+                self.wait(job_id)
+            }
             TaskStep::Control(projection) => {
                 let files = result.child::<BTreeMap<String, Vec<u8>>, CatalogError>()??;
                 self.collected(*projection, files)
@@ -238,6 +278,7 @@ impl RunTaskOperation {
             scope,
             placed: None,
             waits: 0,
+            pulls: 0,
             started: false,
             now_ms: 0,
             step: TaskStep::Stored,
@@ -629,12 +670,12 @@ impl RunTaskOperation {
             Ok(accepted) => accepted.job_id,
             // Another attempt of this node submitted the child already; it is the same task.
             Err(SubmitJobError::JobPlanConflict { existing_job_id }) => existing_job_id,
-            Err(SubmitJobError::QuotaDenied(denied)) => {
-                // A refused quota is a wait, never a failure of the task.
+            Err(SubmitJobError::QuotaDenied(denied)) if denied.requested <= denied.limit => {
+                // Demand frees up as other jobs end; a request above the limit itself never fits.
                 self.waits += 1;
                 let delay = POLL_DELAY.saturating_mul(1 << self.waits.min(5));
                 warn!(run = %self.run.run_id, task = %self.request.name, %denied, "waiting for quota");
-                self.step = TaskStep::Queued;
+                self.step = TaskStep::Quota;
                 return Ok(Next::Call(IoCall::Delay(delay.min(QUOTA_DELAY_CAP))));
             }
             Err(error) => return self.refuse(error.to_string(), retryable_refusal(&error)),
@@ -675,6 +716,53 @@ impl RunTaskOperation {
         self.change(task, TaskStep::Adopted(job_id))
     }
 
+    /// Reads the realm's members after a quota wait, so the next submission judges their demand
+    /// anew instead of the view the call arrived with.
+    fn read_members(&mut self) -> TaskNext {
+        self.step = TaskStep::Members;
+        let read = GetConfigOperation::new(self.node.realm_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    /// Asks for the members' heartbeats; an unread config empties the view, so a group cap
+    /// refuses until the members can be read again.
+    fn ask_peers(&mut self, result: IoResult) -> TaskNext {
+        let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+        let Ok(Ok(holders)) = config.map(|config| config.sync_eligible_nodes()) else {
+            self.node.fresh.clear();
+            return self.submit();
+        };
+        self.step = TaskStep::Demand;
+        let ask = HeartbeatEffect::Holders {
+            holders,
+            now_ms: self.now_ms,
+        };
+        let effect = NetEffect::Heartbeat(Box::new(ask));
+        Ok(Next::Call(IoCall::net(effect)))
+    }
+
+    /// Keeps the fresh heartbeats as the coordinator does when a call arrives; without a network
+    /// none is held.
+    fn refresh_view(&mut self, result: IoResult) -> TaskNext {
+        let held = match result.event()? {
+            Event::Net(NetEvent::Heartbeat(HeartbeatEvent::Holders(facts))) => facts.held,
+            Event::Net(NetEvent::Error(_)) => Vec::new(),
+            event => {
+                return Err(IoError::Unexpected {
+                    expected: "HeartbeatEvent::Holders",
+                    got: event.label(),
+                }
+                .into());
+            }
+        };
+        let max_age_ms = MAX_HEARTBEAT_AGE.as_millis() as u64;
+        self.node.fresh = (held.into_iter())
+            .filter(|held| held.age_ms <= max_age_ms)
+            .map(|held| (held.node_id, held))
+            .collect();
+        self.submit()
+    }
+
     fn poll(&mut self, job_id: JobId) -> TaskNext {
         self.step = TaskStep::Poll(job_id);
         if self.run.local_only {
@@ -698,8 +786,8 @@ impl RunTaskOperation {
                 None
             }
         };
-        let Some((projection, spec)) =
-            view.and_then(|(family, spec)| Some((family.projection?, spec)))
+        let Some((family, projection, spec)) = view
+            .and_then(|(projected, spec)| Some((projected.family, projected.projection?, spec)))
         else {
             return self.wait(job_id);
         };
@@ -707,8 +795,8 @@ impl RunTaskOperation {
             self.placed = Some(placed);
         }
         match projection.state {
-            LogicalJobState::Queued | LogicalJobState::Indeterminate => self.wait(job_id),
-            LogicalJobState::Running if self.started => self.wait(job_id),
+            LogicalJobState::Queued | LogicalJobState::Indeterminate => self.follow(job_id, family),
+            LogicalJobState::Running if self.started => self.follow(job_id, family),
             LogicalJobState::Running => {
                 self.started = true;
                 let mut task = self.record(RunState::Running);
@@ -738,7 +826,12 @@ impl RunTaskOperation {
     fn polled_local(&mut self, job_id: JobId, result: IoResult) -> TaskNext {
         let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
             Ok(Some(record)) => record,
-            Ok(None) => return self.wait(job_id),
+            // A local submission returns its id only once the record is stored, so a missing
+            // record was removed since.
+            Ok(None) => {
+                let gone = "the local child job's record is gone; its outcome is unknown";
+                return self.refuse(gone.into(), true);
+            }
             Err(error) => {
                 warn!(%error, run = %self.run.run_id, "a local child job could not be read; waiting");
                 return self.wait(job_id);
@@ -751,6 +844,11 @@ impl RunTaskOperation {
             run_area: false,
         });
         match record.state {
+            // Spent attempts leave the child undecided, and nothing here runs it again.
+            JobState::Indeterminate if record.locally_exhausted => {
+                let spent = "the local child job spent its attempts; its outcome is unknown";
+                self.refuse(spent.into(), true)
+            }
             JobState::Queued
             | JobState::Claimed
             | JobState::Preparing
@@ -794,6 +892,32 @@ impl RunTaskOperation {
     fn wait(&mut self, job_id: JobId) -> TaskNext {
         self.step = TaskStep::Wait(job_id);
         Ok(Next::Call(IoCall::Delay(POLL_DELAY)))
+    }
+
+    /// Reads the realm config before an unfinished child's next poll: a coordinator that no longer
+    /// holds the child's family receives its later records only by pulling them from the holders.
+    fn follow(&mut self, job_id: JobId, family: JobFamilyId) -> TaskNext {
+        self.step = TaskStep::Holders(job_id, family);
+        let read = GetConfigOperation::new(self.node.realm_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    /// Pulls the family's records here unless this node holds it, then waits for the next poll.
+    fn pull(
+        &mut self,
+        job_id: JobId,
+        family: JobFamilyId,
+        config: &RealmConfigDocument,
+    ) -> TaskNext {
+        let family = (family.submission_id, Some(family.request_digest));
+        let pull =
+            PullFamilyOperation::new(config, self.node.local, family, self.now_ms, self.pulls);
+        let Some(pull) = pull else {
+            return self.wait(job_id);
+        };
+        self.pulls += 1;
+        self.step = TaskStep::Pull(job_id);
+        Ok(Next::Call(IoCall::child(pull)))
     }
 
     /// Where an output the manifest names lies: an absolute path in the control folder on the
@@ -1193,6 +1317,7 @@ fn retryable_refusal(error: &SubmitJobError) -> bool {
         | SubmitJobError::AuthorityDenied
         | SubmitJobError::InputDenied(_)
         | SubmitJobError::OutputDenied(_) => false,
+        SubmitJobError::QuotaDenied(denied) => denied.requested <= denied.limit,
         SubmitJobError::GroupWrite(_)
         | SubmitJobError::Storage(_)
         | SubmitJobError::Conversion(_)
@@ -1203,7 +1328,6 @@ fn retryable_refusal(error: &SubmitJobError) -> bool {
         | SubmitJobError::DocumentMissing
         | SubmitJobError::JobPlanConflict { .. }
         | SubmitJobError::TooManyOutputs { .. }
-        | SubmitJobError::QuotaDenied(_)
         | SubmitJobError::Composition(_)
         | SubmitJobError::ActiveJobLimit { .. }
         | SubmitJobError::Upload(_)
