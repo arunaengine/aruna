@@ -1,5 +1,5 @@
 //! Deletes the broken versions a storage check recorded while each is still broken, has no other
-//! registered copy, is unchanged and pinned by no release; a User node deletes none.
+//! registered copy, is unchanged and held by no release; a User node deletes none.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -22,6 +22,7 @@ use aruna_core::structs::storage::blob::{
     object_permission_path,
 };
 use aruna_core::structs::storage::broken::BrokenVersion;
+use aruna_core::structs::storage::bucket_metadata::RELEASE_TAG;
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::types::{GroupId, Key};
 use aruna_core::user::id::UserId;
@@ -49,7 +50,7 @@ pub struct Cleaned {
     /// holder may serve, that a release pins, whose storage could not answer again, or whose
     /// delete failed; their rows stay.
     pub kept: u64,
-    /// The kept versions a release pins.
+    /// The kept versions a release holds: release crates and the versions they pin.
     pub pinned: u64,
     /// Recorded versions whose copy can be read again; their rows are cleared.
     pub healed: u64,
@@ -278,6 +279,12 @@ impl CleanBrokenOperation {
         match checked {
             // A realm holder may serve a device's version, and only a routed read could tell.
             Ok(CheckOutcome::Broken(_)) if self.device == Some(true) => self.cleaned.kept += 1,
+            // A crate goes only by its own explicit delete, so the pin checks of its members
+            // never depend on the order of the rows.
+            Ok(CheckOutcome::Broken(_)) if row.version.metadata.contains_key(RELEASE_TAG) => {
+                self.cleaned.kept += 1;
+                self.cleaned.pinned += 1;
+            }
             Ok(CheckOutcome::Broken(_)) => return self.other_copies(key, row),
             Ok(CheckOutcome::Healthy) => self.cleaned.healed += 1,
             Ok(CheckOutcome::Skipped) => {}
@@ -577,10 +584,7 @@ mod tests {
         }
     }
 
-    /// A cleaner that read one recorded row, may delete it and now asks for the node's role.
-    fn authorized(reason: BrokenReason) -> (CleanBrokenOperation, VersionKey) {
-        let mut clean = cleaner(10, 5);
-        let key = VersionKey::new("bucket", "genes/a.faa", Ulid::from_bytes([7; 16]));
+    fn broken_row(reason: BrokenReason) -> BrokenVersion {
         let version = BlobVersion::materialized(
             [4; 32],
             BackendRef::node_default(),
@@ -589,11 +593,17 @@ mod tests {
             Default::default(),
             None,
         );
-        let row = BrokenVersion {
+        BrokenVersion {
             reason,
             version,
             found_at_ms: 1,
-        };
+        }
+    }
+
+    /// A cleaner that read the recorded `row`, may delete it and now asks for the node's role.
+    fn authorized(row: BrokenVersion) -> (CleanBrokenOperation, VersionKey) {
+        let mut clean = cleaner(10, 5);
+        let key = VersionKey::new("bucket", "genes/a.faa", Ulid::from_bytes([7; 16]));
         let rows: Vec<(Key, Value)> = vec![(
             key.to_bytes().unwrap().into(),
             row.to_bytes().unwrap().into(),
@@ -608,7 +618,7 @@ mod tests {
 
     /// The same cleaner on a server node, now checking the copy again.
     fn rechecking(reason: BrokenReason) -> (CleanBrokenOperation, VersionKey) {
-        let (mut clean, key) = authorized(reason);
+        let (mut clean, key) = authorized(broken_row(reason));
         let turn = clean.next(answer::<_, IoError>(Ok(false)));
         assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
         (clean, key)
@@ -738,7 +748,7 @@ mod tests {
     #[test]
     fn device_broken_kept() {
         // On a device a realm holder may serve the version, so nothing is deleted.
-        let (mut clean, key) = authorized(BrokenReason::MissingBlob);
+        let (mut clean, key) = authorized(broken_row(BrokenReason::MissingBlob));
         let turn = clean.next(answer::<_, IoError>(Ok(true)));
         let check = CheckVersionOperation::new(key, 0).for_device();
         assert_eq!(turn, Ok(Next::Call(IoCall::child(check))));
@@ -746,6 +756,24 @@ mod tests {
         let turn = clean.next(answer::<_, CheckVersionError>(broken));
         let expected = Cleaned {
             kept: 1,
+            ..Cleaned::default()
+        };
+        assert_eq!(turn, Ok(Next::Done(expected)));
+    }
+
+    #[test]
+    fn release_crate_kept() {
+        // A broken release crate is neither looked up nor deleted, whatever rows follow it.
+        let mut row = broken_row(BrokenReason::MissingBlob);
+        row.version.metadata.insert(RELEASE_TAG.to_string(), "6.0".to_string());
+        let (mut clean, _) = authorized(row);
+        let turn = clean.next(answer::<_, IoError>(Ok(false)));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        let broken = Ok(CheckOutcome::Broken(BrokenReason::MissingBlob));
+        let turn = clean.next(answer::<_, CheckVersionError>(broken));
+        let expected = Cleaned {
+            kept: 1,
+            pinned: 1,
             ..Cleaned::default()
         };
         assert_eq!(turn, Ok(Next::Done(expected)));

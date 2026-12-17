@@ -126,7 +126,7 @@ pub struct BucketCleanupResponse {
     /// holder may serve, that a release pins, whose storage could not answer again, or that
     /// could not be deleted; they stay listed.
     pub kept: u64,
-    /// The kept versions a release pins; delete the release crate version first.
+    /// The kept versions a release holds: release crates and the versions they pin.
     pub pinned: u64,
     /// Recorded versions whose copy can be read again; they leave the list and are not deleted.
     pub healed: u64,
@@ -406,6 +406,9 @@ on the owning group's admin path, as for the bucket's storage settings.
 - A version a release pins is not deleted, as for an S3 `DeleteObject` of one version. It stays
   listed and counts in `kept` and `pinned`. A release published meanwhile fails the delete in its
   own transaction.
+- A release crate is not deleted either, so the release check of its members does not depend on
+  the order of the files. It stays listed and counts in `kept` and `pinned`; delete it with an
+  explicit permanent delete of its version.
 - A deleted current version makes the key show its previous version, if one exists.
 - One request handles up to 1000 recorded versions after `after`; pass `next` to go on. It
   reads at most 10000 recorded files and answers 503 if it may delete none of them."#,

@@ -657,3 +657,37 @@ async fn cleanup_keeps_pinned() {
     let deleted = stored(&node, BLOB_VERSIONS_KEYSPACE, &free).await;
     assert!(deleted.is_none(), "the version no release pins is deleted");
 }
+
+#[tokio::test]
+async fn cleanup_keeps_crate() {
+    // The crate sorts between its two members, so both orders meet; none of them is deleted.
+    use crate::routes::storage::checks::{CleanupQuery, clean_bucket_check};
+    use aruna_core::keyspaces::BLOB_VERSIONS_KEYSPACE;
+
+    let node = node_state().await;
+    store(&node, "db/a.fasta", ">a").await;
+    store(&node, "db/z.fasta", ">z").await;
+    let doi = "https://doi.org/10.5281/zenodo.1";
+    publish(&node, &node.owner, request(doi)).await.unwrap();
+    let mut lost = Vec::new();
+    for key in ["db/a.fasta", "db/release.json", "db/z.fasta"] {
+        lost.push(lose_record(&node, key).await);
+    }
+
+    let Json(cleaned) = clean_bucket_check(
+        State(node.state.clone()),
+        RealmAuth(node.owner.clone()),
+        Path(BUCKET.to_string()),
+        Query(CleanupQuery::default()),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!((cleaned.deleted, cleaned.kept), (0, 3));
+    // The members' release check answers pinned, or unchecked while the crate cannot be read.
+    assert!(cleaned.pinned >= 1, "the crate counts as held by its release");
+    for row in &lost {
+        let version = stored(&node, BLOB_VERSIONS_KEYSPACE, row).await;
+        assert!(version.is_some(), "the crate and its members stay");
+    }
+}
