@@ -93,7 +93,10 @@ fn tombstoned(db: &OptimisticTxDatabase, job_id: JobId, epoch: u64) -> Result<bo
     let Some(rows) = existing(db, ATTEMPT_CONTROL_KEYSPACE)? else {
         return Ok(false);
     };
-    let Some(value) = db.read_tx().get(&rows, attempt_control_key(job_id, epoch))? else {
+    let Some(value) = db
+        .read_tx()
+        .get(&rows, attempt_control_key(job_id, epoch))?
+    else {
         return Ok(false);
     };
     let control = AttemptControl::from_bytes(&value);
@@ -123,9 +126,9 @@ fn line(job_id: JobId, submitted: Option<JobId>, state: &str, intent: &AttemptIn
     match executor_kind.as_str() {
         "apptainer" => format!("{attempt}, {workspace}"),
         // Slurm names the job of each attempt epoch after the handle.
-        "slurm" => format!(
-            "{attempt}, Slurm job name {external_name}-e{attempt_epoch}, {workspace}"
-        ),
+        "slurm" => {
+            format!("{attempt}, Slurm job name {external_name}-e{attempt_epoch}, {workspace}")
+        }
         _ => attempt,
     }
 }

@@ -40,7 +40,11 @@ pub(super) fn outstanding_tasks(
         settled.scanned += 1;
         // The reservation reads every work row, so one of no known shape keeps the old layout.
         let Ok(mut row) = session_refs::decode::<WorkRow>(&value, &[]) else {
-            unknown.push(row_note(PLUGIN_WORK_KEYSPACE, &key, "matches no known shape"));
+            unknown.push(row_note(
+                PLUGIN_WORK_KEYSPACE,
+                &key,
+                "matches no known shape",
+            ));
             continue;
         };
         let marked = matches!(row.boundary, Some(SendBoundary::Sending { .. }));

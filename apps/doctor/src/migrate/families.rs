@@ -425,7 +425,8 @@ impl Removal {
             JobFamilyRecord::Receipt(receipt) => {
                 self.jobs.insert(receipt.physical_job_id);
                 self.executions.insert(receipt.execution_id);
-                self.submitted.insert(receipt.physical_job_id, receipt.job_id);
+                self.submitted
+                    .insert(receipt.physical_job_id, receipt.job_id);
             }
             _ => {}
         }
