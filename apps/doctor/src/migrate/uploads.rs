@@ -36,13 +36,14 @@ pub(super) struct UploadCleanup {
 }
 
 /// A part in the current or an older layout, and whether it is the current one. Every byte must
-/// be used, or a torn current part would pass for an older one.
-fn known_part(value: &[u8]) -> Option<(bool, MultipartPart)> {
+/// be used, and older layouts count only on an unnumbered database, where they can exist.
+fn known_part(value: &[u8], unnumbered: bool) -> Option<(bool, MultipartPart)> {
     if let Some(part) = exact::<MultipartPart>(value) {
         return Some((true, part));
     }
     let older = PART_LAYOUTS
         .into_iter()
+        .filter(|_| unnumbered)
         .find_map(|layout| session_refs::decode::<MultipartPart>(value, layout).ok());
     older.map(|part| (false, part))
 }
@@ -54,11 +55,13 @@ fn older_upload(value: &[u8]) -> bool {
 }
 
 /// An upload or part row of no known layout goes to `unknown` and stays, and so do the parts of
-/// such an upload; no blob of either is queued.
+/// such an upload; no blob of either is queued. A numbered database holds current rows only, so
+/// there a row that reads as an older layout is a torn one and stays too.
 pub(super) fn stale_uploads(
     db: &OptimisticTxDatabase,
     uploads: &OptimisticTxKeyspace,
     parts: &OptimisticTxKeyspace,
+    unnumbered: bool,
     unknown: &mut Vec<String>,
 ) -> Result<UploadCleanup, ExplorerError> {
     let read = db.read_tx();
@@ -77,7 +80,7 @@ pub(super) fn stale_uploads(
                 live.insert(upload.upload_id);
             }
             Ok(_) => cleanup.uploads.push(key.to_vec()),
-            Err(_) if older_upload(&value) => cleanup.uploads.push(key.to_vec()),
+            Err(_) if unnumbered && older_upload(&value) => cleanup.uploads.push(key.to_vec()),
             Err(error) => {
                 unknown.push(row_note(UPLOAD_KEYSPACE, &key, error));
                 unread.insert(key.to_vec());
@@ -86,7 +89,7 @@ pub(super) fn stale_uploads(
     }
     for entry in read.iter(parts) {
         let (key, value) = entry.into_inner()?;
-        let known = exact::<MultipartPartKey>(&key).zip(known_part(&value));
+        let known = exact::<MultipartPartKey>(&key).zip(known_part(&value, unnumbered));
         let Some((part_key, (current, part))) = known else {
             unknown.push(row_note(UPLOAD_PART_KEYSPACE, &key, "no known layout"));
             continue;
@@ -112,9 +115,11 @@ pub(super) fn stale_uploads(
 #[cfg(test)]
 mod tests {
     use super::super::migrate_output;
-    use super::super::tests::{read, write};
-    use aruna_core::keyspaces::{BLOB_CLEANUP_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE};
-    use aruna_core::structs::identity::node_layout::LAYOUT_NUMBER;
+    use super::super::tests::{node_state, read, write};
+    use aruna_core::keyspaces::{
+        BLOB_CLEANUP_KEYSPACE, NODE_STATE_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE,
+    };
+    use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
     use aruna_core::structs::storage::blob::{BackendLocation, BackendRef, BlobCleanupWork};
     use aruna_core::structs::storage::format::StoredFormat;
     use aruna_core::structs::storage::multipart::{
@@ -188,6 +193,27 @@ mod tests {
             (0, 0, 0)
         );
         assert_eq!(again.unknown_rows, output.unknown_rows);
+    }
+
+    // A numbered database holds current rows only: an upload that lost its last byte reads as an
+    // older layout, but it is a torn row, so it is listed and stays.
+    #[test]
+    fn numbered_keeps_torn() {
+        let torn = Ulid::from(3);
+        let mut row = upload(torn).to_bytes().expect("encodes");
+        row.truncate(row.len() - 1);
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let path = temp.path().join("db");
+        node_state(&path);
+        let number = encode_layout(2).to_vec();
+        write(&path, NODE_STATE_KEYSPACE, vec![(LAYOUT_ROW, number)]);
+        write(&path, UPLOAD_KEYSPACE, vec![(&torn.to_bytes(), row)]);
+
+        let output = migrate_output(path.to_str().expect("path")).expect("migration runs");
+
+        assert_eq!(output.unknown_rows.len(), 1, "{:?}", output.unknown_rows);
+        assert_eq!((output.uploads_deleted, output.layout_after), (0, Some(2)));
+        assert_eq!(read(&path, UPLOAD_KEYSPACE).len(), 1);
     }
 
     // Uploads and parts of older known layouts are stale: they go with the blobs of the parts,
