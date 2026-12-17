@@ -46,6 +46,7 @@ use super::provenance::WriteProvenanceOperation;
 use super::replica::ReplicateLogOperation;
 use super::tasks::{DirPageOperation, RunTaskOperation, StopTasksOperation};
 use super::{RunChange, change_call, changed, creator_auth};
+use crate::jobs::fence::{FENCE_RECHECK, fence_read, fence_up};
 use crate::jobs::lifecycle::submit_external::IngressNode;
 use crate::workflows::import::{COMPOSED_ENTRY, WIR_ENTRY, catalog_tools};
 use crate::workflows::versions::{GetVersionOperation, VersionView};
@@ -123,6 +124,10 @@ pub fn prepared_outcome(
         Prepared::Missing => Err(JobRunOutcome::Undecided(JobError::retryable(format!(
             "workflow run {run_id} record is missing on this node"
         )))),
+        Prepared::Fenced => Err(JobRunOutcome::DeferredFor(
+            JobError::retryable("waiting for the realm config catch-up after a start"),
+            FENCE_RECHECK,
+        )),
     }
 }
 
@@ -147,6 +152,8 @@ pub enum Prepared {
     Ended(RunState),
     /// The local run record is absent on this node; no verdict is decided here.
     Missing,
+    /// The start fence holds, so no coordinator opens yet.
+    Fenced,
 }
 
 /// Prepares one attempt: marks the run planning, loads its version, lowers a composed text
@@ -187,6 +194,10 @@ impl Operation for PrepareRunOperation {
     fn next(&mut self, result: IoResult) -> PrepareNext {
         match std::mem::replace(&mut self.step, PrepareStep::Running) {
             PrepareStep::Run => self.begin_attempt(result),
+            PrepareStep::Fence => match fence_up(result) {
+                true => Ok(Next::Done(Prepared::Fenced)),
+                false => self.claim_attempt(),
+            },
             PrepareStep::Begin => self.read_version(result),
             PrepareStep::Version => match result.child::<VersionView, CatalogError>()? {
                 Ok(view) => self.versioned(view),
@@ -265,7 +276,7 @@ impl PrepareRunOperation {
     }
 
     /// A missing run has no verdict here and an ended run answers its state; a cancelling run
-    /// ends cancelled. Otherwise records this attempt and marks the run planning.
+    /// ends cancelled. Otherwise the start fence is read, as nothing starts behind it.
     fn begin_attempt(&mut self, result: IoResult) -> PrepareNext {
         let Some(record) = super::run_answer(result)? else {
             return Ok(Next::Done(Prepared::Missing));
@@ -281,6 +292,12 @@ impl PrepareRunOperation {
             self.step = PrepareStep::Failed(String::new());
             return Ok(Next::Call(change_call(self.spec.run_id, vec![change])));
         }
+        self.step = PrepareStep::Fence;
+        Ok(Next::Call(fence_read()))
+    }
+
+    /// Records this attempt and marks the run planning.
+    fn claim_attempt(&mut self) -> PrepareNext {
         let changes = vec![
             RunChange::Attempt {
                 node_id: self.node_id,
@@ -540,6 +557,7 @@ const REPLAY_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Debug, PartialEq)]
 enum PrepareStep {
     Run,
+    Fence,
     Begin,
     Version,
     Tools(Box<VersionView>),

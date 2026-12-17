@@ -116,10 +116,9 @@ impl Operation for ExecutionRunOperation {
             warn!(job_id = %self.job_id(), "Execution job has no claim token; skipping");
             return Ok(Next::Done(()));
         }
-        let spec = match &self.spec {
-            Some(spec) => spec.clone(),
-            None => return Ok(Next::Done(())),
-        };
+        if self.spec.is_none() {
+            return Ok(Next::Done(()));
+        }
         // A fresh cancel before any attempt: no container exists, so the job ends directly.
         if self.record.cancel_requested && self.record.attempt_intent.is_none() {
             return self.cancel_write(RunStep::FreshCancel);
@@ -131,11 +130,6 @@ impl Operation for ExecutionRunOperation {
             let settle = self.settle();
             let end = EndRunOperation::new(self.job_id(), self.claim()?, ending, settle);
             return self.call(RunStep::Last, IoCall::child(end));
-        }
-        // A device job's admission is rechecked first: a backend config change, including lost
-        // session support, is retryable, and the backend may be restored.
-        if let Some(recheck) = RecheckAdmission::of_job(&self.record, self.claim()?, spec) {
-            return self.call(RunStep::Recheck, IoCall::child(recheck));
         }
         self.resolve()
     }
@@ -277,6 +271,12 @@ impl ExecutionRunOperation {
     /// attempt.
     fn fenced(&mut self, result: IoResult) -> RunNext {
         if !fence_up(result) {
+            // A device job's admission is rechecked first: a backend config change, including lost
+            // session support, is retryable, and the backend may be restored.
+            let spec = self.execution()?;
+            if let Some(recheck) = RecheckAdmission::of_job(&self.record, self.claim()?, spec) {
+                return self.call(RunStep::Recheck, IoCall::child(recheck));
+            }
             let resolve = ResolveBackendOperation::new(&*self.execution()?, self.job_id());
             return self.call(RunStep::Resolve, IoCall::child(resolve));
         }
@@ -446,7 +446,10 @@ impl ExecutionRunOperation {
 
     fn admission_rechecked(&mut self, result: IoResult) -> RunNext {
         match result.child::<(), JobError>()? {
-            Ok(()) => self.resolve(),
+            Ok(()) => {
+                let resolve = ResolveBackendOperation::new(&*self.execution()?, self.job_id());
+                self.call(RunStep::Resolve, IoCall::child(resolve))
+            }
             Err(error) => self.pre_submit(error, false),
         }
     }

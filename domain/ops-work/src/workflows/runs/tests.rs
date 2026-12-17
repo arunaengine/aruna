@@ -1179,6 +1179,25 @@ fn undecided_outcomes_preserved() {
     ));
 }
 
+// Behind the start fence a run claims no attempt and opens no coordinator; its job waits.
+#[tokio::test]
+async fn fenced_run_waits() {
+    use super::run::prepared_outcome;
+    use aruna_core::jobs::JobRunOutcome;
+    use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
+    use aruna_core::node::state::START_FENCE_KEY;
+
+    let runs = runs().await;
+    let record = runs.started().await;
+    let fence = START_FENCE_KEY.to_vec();
+    write(&runs.fixture.context, COMPUTE_DEPARTURE_KEYSPACE, fence, Vec::new()).await;
+    assert_eq!(runs.prepare(&record).await, Prepared::Fenced);
+    assert!(runs.host.sessions().0.is_empty(), "no coordinator opened");
+    let outcome = prepared_outcome(record.run_id, Prepared::Fenced);
+    let recheck = crate::jobs::fence::FENCE_RECHECK;
+    assert!(matches!(outcome, Err(JobRunOutcome::DeferredFor(_, wait)) if wait == recheck));
+}
+
 // A fault of the host or the coordinator, such as a storage outage while outputs are delivered,
 // leaves the run without a verdict and its job undecided; a workflow failure stays permanent.
 #[tokio::test]
