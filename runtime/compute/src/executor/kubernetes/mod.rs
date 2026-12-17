@@ -45,7 +45,8 @@ use manifest::{
     workspace_name,
 };
 use status::{
-    job_pending, job_status, pod_started, pod_stuck_reason, task_state, termination_detail, time_ms,
+    disruption_reason, job_pending, job_status, pod_started, pod_stuck_reason, task_state,
+    termination_detail, time_ms,
 };
 
 pub const EPOCH_ANNOTATION: &str = "aruna-engine.org/attempt-epoch";
@@ -706,6 +707,7 @@ impl KubernetesBackend {
     ) -> Result<AttemptStatus, BackendError> {
         let mut status = job_status(job);
         if status.is_terminal() {
+            let failed = matches!(status.phase, AttemptPhase::SystemError { .. });
             let pods = self.task_pods(context).await?;
             if let Some(terminated) = pods
                 .iter()
@@ -723,6 +725,10 @@ impl KubernetesBackend {
                 status.finished_at_ms = status
                     .finished_at_ms
                     .or_else(|| time_ms(terminated.finished_at.as_ref()));
+            }
+            // A Pod the platform ended dies with a kill signal that says nothing about the task.
+            if failed && let Some(reason) = pods.iter().find_map(disruption_reason) {
+                status.phase = AttemptPhase::SystemError { reason };
             }
             return Ok(status);
         }

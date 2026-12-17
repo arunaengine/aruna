@@ -1566,6 +1566,140 @@ async fn status_fails_stuck() {
     }
 }
 
+const POD_END: &str = "2027-01-01T00:01:00Z";
+
+fn failed_job() -> Value {
+    let mut job = job_json("running");
+    job["status"] = json!({
+        "startTime": POD_START,
+        "conditions": [{
+            "type": "Failed", "status": "True", "reason": "BackoffLimitExceeded",
+            "message": "Job has reached the specified backoff limit"
+        }]
+    });
+    job
+}
+
+/// A task Pod whose task container ended with `code` and `reason`, plus the Pod status `fields`.
+fn ended_pod(code: i32, reason: &str, fields: Value) -> Value {
+    let terminated = json!({"terminated": {
+        "exitCode": code, "reason": reason, "startedAt": POD_START, "finishedAt": POD_END
+    }});
+    let mut pod = serde_json::to_value(task_pod(terminated, POD_START)).expect("encode ended pod");
+    let phase = match code {
+        0 => "Succeeded",
+        _ => "Failed",
+    };
+    pod["status"]["phase"] = json!(phase);
+    if let (Some(object), Some(fields)) = (pod["status"].as_object_mut(), fields.as_object()) {
+        object.extend(fields.clone());
+    }
+    pod
+}
+
+async fn ended_status(job: Value, pod: Value) -> AttemptStatus {
+    let client = fake_client(move |method, path| match (method, path) {
+        ("GET", "/apis/batch/v1/namespaces/compute/jobs/aruna-job-a1") => (200, job.clone()),
+        ("GET", "/api/v1/namespaces/compute/pods") => (
+            200,
+            json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":[pod.clone()]}),
+        ),
+        _ => (404, status_json(404)),
+    });
+    let backend = KubernetesBackend {
+        client,
+        config: test_config(),
+        policies: Vec::new(),
+        server: String::new(),
+    };
+    backend.status(&context()).await.unwrap()
+}
+
+fn system_reason(status: AttemptStatus) -> String {
+    match status.phase {
+        AttemptPhase::SystemError { reason } => reason,
+        other => panic!("unexpected phase: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn evicted_pod_retryable() {
+    // The kubelet killed the task for node pressure, so its exit code proves nothing about the job.
+    let fields = json!({
+        "reason": "Evicted",
+        "message": "The node was low on resource: memory. ",
+        "conditions": [{
+            "type": "DisruptionTarget", "status": "True", "reason": "TerminationByKubelet",
+            "message": "The node was low on resource: memory. "
+        }]
+    });
+
+    let status = ended_status(failed_job(), ended_pod(137, "Error", fields)).await;
+
+    let reason = system_reason(status);
+    assert!(reason.contains("Evicted"), "{reason}");
+    assert!(reason.contains("low on resource"), "{reason}");
+}
+
+#[tokio::test]
+async fn preempted_pod_retryable() {
+    // A kubelet that sets no disruption condition still names the preemption in the Pod reason.
+    let fields = json!({
+        "reason": "Preempting",
+        "message": "Preempted in order to admit critical pod"
+    });
+
+    let status = ended_status(failed_job(), ended_pod(137, "Error", fields)).await;
+
+    assert!(system_reason(status).contains("Preempting"));
+}
+
+#[tokio::test]
+async fn disruption_condition_retryable() {
+    // Scheduler preemption, API eviction, taints and Pod garbage collection set only the condition.
+    let fields = json!({
+        "conditions": [{
+            "type": "DisruptionTarget", "status": "True", "reason": "PreemptionByScheduler",
+            "message": "default-scheduler: preempting to accommodate a higher priority pod"
+        }]
+    });
+
+    let status = ended_status(failed_job(), ended_pod(143, "Error", fields)).await;
+
+    let reason = system_reason(status);
+    assert!(reason.contains("PreemptionByScheduler"), "{reason}");
+}
+
+#[tokio::test]
+async fn task_exit_permanent() {
+    // The task's own nonzero exit, also a kill at its own memory limit, stays its failure.
+    let status = ended_status(failed_job(), ended_pod(1, "Error", json!({}))).await;
+    assert_eq!(status.phase, AttemptPhase::Exited { code: 1 });
+
+    let status = ended_status(failed_job(), ended_pod(137, "OOMKilled", json!({}))).await;
+    assert_eq!(status.phase, AttemptPhase::Exited { code: 137 });
+    assert_eq!(status.detail.as_deref(), Some("OOMKilled"));
+}
+
+#[tokio::test]
+async fn success_ignores_disruption() {
+    // A disruption the Pod outlived leaves its success authoritative.
+    let mut job = job_json("running");
+    job["status"] = json!({
+        "startTime": POD_START, "completionTime": POD_END,
+        "conditions": [{"type": "Complete", "status": "True"}]
+    });
+    let fields = json!({
+        "conditions": [{
+            "type": "DisruptionTarget", "status": "True", "reason": "EvictionByEvictionAPI"
+        }]
+    });
+
+    let status = ended_status(job, ended_pod(0, "Completed", fields)).await;
+
+    assert_eq!(status.phase, AttemptPhase::Exited { code: 0 });
+}
+
 #[tokio::test]
 async fn skips_unstarted_logs() {
     // Terminal handling parks the job when log capture errors, so a Pod
