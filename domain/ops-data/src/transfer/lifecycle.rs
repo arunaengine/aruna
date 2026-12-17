@@ -17,7 +17,7 @@ use aruna_core::keyspaces::{
     DISTRIBUTION_FENCE_KEYSPACE, DISTRIBUTION_LIFECYCLE_KEYSPACE, RANGE_ACCOUNT_KEYSPACE,
     RANGE_COUNTER_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
-use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::rows::{SettleMarkerOperation, read_row};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::identity::realm::RealmId;
@@ -51,6 +51,7 @@ use crate::distribution::imports::{
     FencedImportsOperation, FetchImportsOperation, ImportError, KeepResumeOperation,
 };
 use crate::distribution::roots::{RootsCheckOperation, RootsError, RootsOutcome, Sweep};
+use crate::distribution::split::{accounting_settled, lineage};
 use crate::distribution::submit::{StateOperation, Stated};
 use crate::replication::members::{OwesFanoutOperation, RecordError};
 use crate::s3::bucket::delete::{DeleteBucketError, DeleteBucketOperation};
@@ -83,11 +84,15 @@ impl Watermark {
         }
     }
 
-    /// Whether counters of the receiving copy hold at least what the fenced range held.
+    /// Whether counters of the receiving copy hold at least what the fenced range held. The
+    /// epoch is a history maximum a split child inherits, so it decides only for a copy that
+    /// holds more than the range: equal counts with every delivery made are the same content.
     pub fn reached_by(&self, counters: &RangeCounters) -> bool {
+        let same =
+            counters.versions == self.versions && counters.delete_markers == self.delete_markers;
         counters.versions >= self.versions
             && counters.delete_markers >= self.delete_markers
-            && counters.max_epoch.0 >= self.max_epoch
+            && (same || counters.max_epoch.0 >= self.max_epoch)
     }
 
     /// Whether every version of the range is older than `epoch`, so the new coordinator's
@@ -581,7 +586,9 @@ impl Operation for SetDeleteOperation {
         let deletion = self.scope.snapshot.lifecycle.deletion.as_ref();
         let deletion = deletion.ok_or(IoError::Unfinished)?;
         let identity = deletion.identity(self.scope.set_id);
-        Ok(Next::Call(self.scope.fence(FenceChange::Delete(identity))))
+        let ranges = self.scope.snapshot.config.ranges.iter();
+        let change = FenceChange::Delete(identity, ranges.map(|r| r.range_id).collect());
+        Ok(Next::Call(self.scope.fence(change)))
     }
 
     fn next(&mut self, result: IoResult) -> Working {
@@ -829,9 +836,11 @@ impl Operation for HandOverOperation {
                 true => self.waiting(),
                 false => self.owes(),
             },
-            HandStep::Owes => match result.child::<bool, RecordError>()?.map_err(failed)? {
-                true => self.waiting(),
-                false => {
+            HandStep::Owes => match result.child::<bool, RecordError>()? {
+                // An unreadable queue row keeps this range fenced; the set's other work goes on.
+                Ok(true) | Err(RecordError::Conversion(_)) => self.waiting(),
+                Err(error) => Err(failed(error)),
+                Ok(false) => {
                     let read =
                         RangeCountersOperation::new(self.scope.set_id, self.range()?.range_id);
                     self.step = HandStep::Counters;
@@ -1153,8 +1162,12 @@ struct ReclaimOperation {
     scope: SetScope,
     budget: usize,
     step: ReclaimStep,
+    fence: LocalFence,
     closed: VecDeque<Ulid>,
-    ranges: VecDeque<(KeyRange, bool)>,
+    /// The ranges still to purge, from the first record read under the hold.
+    ranges: Option<VecDeque<Ulid>>,
+    /// The range whose local accounts are read before its next page.
+    checking: Option<KeyRange>,
     left: Left,
 }
 
@@ -1163,12 +1176,20 @@ struct ReclaimOperation {
 enum ReclaimStep {
     Fence,
     Drop,
+    View,
+    Accounts,
     Purge,
 }
 
 impl Operation for ReclaimOperation {
     type Output = Worked;
     type Error = PurgeError;
+
+    /// Admissions of the set wait while a reclaim runs; it reads the record again before each
+    /// purge page, so a range the member takes back is not purged.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::DistributionSet(self.scope.set_id))
+    }
 
     fn first(&mut self) -> Working {
         if self.scope.binding.is_none() {
@@ -1192,21 +1213,41 @@ impl Operation for ReclaimOperation {
                     .map(|fenced| fenced.transfer_id)
                     .filter(|id| !transfers.iter().any(|t| t.transfer_id == *id))
                     .collect();
-                self.ranges = given_away(snapshot, &fence, &self.scope.member)
-                    .into_iter()
-                    .map(|(range, ready)| (range.clone(), ready))
-                    .collect();
+                self.fence = fence;
                 self.next_drop()
             }
             ReclaimStep::Drop => {
                 result.child::<(), PurgeError>()??;
                 self.next_drop()
             }
+            ReclaimStep::View => {
+                let view = result.child::<Option<DistributionView>, StatusError>()?;
+                self.next_page(view.map_err(failed)?)
+            }
+            ReclaimStep::Accounts => {
+                let range = self.checking.take().ok_or(IoError::Unfinished)?;
+                let accounts = (result.values()?.into_iter())
+                    .map(|value| value.as_deref().map(RangeAccount::from_bytes).transpose())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(failed)?;
+                if accounting_settled(&accounts) {
+                    return self.purge(&range);
+                }
+                // A split child waits until this node's accounting activated it and its sibling:
+                // a purge before that would delete an account the sibling still needs.
+                self.left = Left::Waiting;
+                if let Some(ranges) = self.ranges.as_mut() {
+                    ranges.pop_front();
+                }
+                self.read_view()
+            }
             ReclaimStep::Purge => {
-                let (left, budget) = cleared(result)?;
-                self.left = self.left.and(left);
-                self.budget = budget;
-                self.next_range()
+                let (left, rest) = cleared(result)?;
+                self.budget += rest;
+                if let (Left::Settled, Some(ranges)) = (left, self.ranges.as_mut()) {
+                    ranges.pop_front();
+                }
+                self.read_view()
             }
         }
     }
@@ -1218,8 +1259,10 @@ impl ReclaimOperation {
             scope,
             budget,
             step: ReclaimStep::Fence,
+            fence: LocalFence::default(),
             closed: VecDeque::new(),
-            ranges: VecDeque::new(),
+            ranges: None,
+            checking: None,
             left: Left::Settled,
         }
     }
@@ -1232,23 +1275,66 @@ impl ReclaimOperation {
                 let drop = DropResumeOperation::new(transfer_id);
                 Ok(Next::Call(IoCall::child(drop)))
             }
-            None => self.next_range(),
+            None => self.read_view(),
         }
     }
 
-    fn next_range(&mut self) -> Working {
-        let binding = self.scope.binding.clone().ok_or(IoError::Unfinished)?;
-        while let Some((range, ready)) = self.ranges.pop_front() {
-            if !ready {
-                self.left = Left::Waiting;
-                continue;
+    fn read_view(&mut self) -> Working {
+        self.step = ReclaimStep::View;
+        let read = ReadViewOperation {
+            set_id: self.scope.set_id,
+        };
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    /// Purges one page of the next range the record just read still shows given away; a range
+    /// the member holds again is left alone. An unusable record purges nothing.
+    fn next_page(&mut self, view: Option<DistributionView>) -> Working {
+        let Some(view) = view.filter(|view| !view.conflicted()) else {
+            return Ok(worked(Left::Waiting, self.budget));
+        };
+        let snapshot = &view.head.snapshot;
+        let Some(member) = snapshot.member(self.scope.member.member_id) else {
+            return Ok(worked(Left::Waiting, self.budget));
+        };
+        // A member leaving, or replaced, releases its bucket with the data it keeps: the marker
+        // stays for the departure the next pass reads.
+        let bound = (self.scope.binding.as_ref()).map(|binding| binding.incarnation);
+        if member.state == MemberState::Leaving || member.incarnation != bound {
+            return Ok(worked(Left::Waiting, self.budget));
+        }
+        let given = given_away(snapshot, &self.fence, member);
+        let ranges = self.ranges.get_or_insert_with(|| {
+            let ids = given.iter().map(|(range, _)| range.range_id);
+            ids.collect()
+        });
+        while let Some(range_id) = ranges.front().copied() {
+            let judged = given.iter().find(|(range, _)| range.range_id == range_id);
+            match judged {
+                Some((range, true)) if self.budget > 0 => {
+                    let read = lineage_accounts(snapshot, range);
+                    self.checking = Some(KeyRange::clone(range));
+                    self.step = ReclaimStep::Accounts;
+                    return Ok(Next::Call(read));
+                }
+                Some((_, true)) => return Ok(worked(Left::Waiting, 0)),
+                Some((_, false)) => self.left = Left::Waiting,
+                // A split retired the unfinished range; the next pass lists its children.
+                None if snapshot.retired_range(range_id).is_some() => self.left = Left::Waiting,
+                None => {}
             }
-            let target = self.scope.target(&binding, &range);
-            self.step = ReclaimStep::Purge;
-            let purge = PurgeRangeOperation::new(target, self.budget);
-            return Ok(Next::Call(IoCall::child(purge)));
+            ranges.pop_front();
         }
         Ok(worked(self.left, self.budget))
+    }
+
+    fn purge(&mut self, range: &KeyRange) -> Working {
+        let binding = self.scope.binding.clone().ok_or(IoError::Unfinished)?;
+        self.budget = self.budget.saturating_sub(1);
+        let target = self.scope.target(&binding, range);
+        self.step = ReclaimStep::Purge;
+        let purge = PurgeRangeOperation::new(target, 1);
+        Ok(Next::Call(IoCall::child(purge)))
     }
 }
 
@@ -1475,8 +1561,8 @@ fn worked(left: Left, budget: usize) -> Next<Worked> {
 }
 
 /// The ranges `member` fenced and gave away, split children included, and whether each keeps
-/// its copies without it: not moving, listed members ready, as many byte holders as at the
-/// fence. An `all` coverage member keeps its records, so it gives nothing away.
+/// its copies without it: not moving, listed members ready, as many filled byte holders as at
+/// its newest fence. An `all` coverage member keeps its records, so it gives nothing away.
 fn given_away<'a>(
     snapshot: &'a DistributionSnapshot,
     fence: &LocalFence,
@@ -1486,28 +1572,40 @@ fn given_away<'a>(
         return Vec::new();
     }
     let mut given = Vec::new();
-    for fenced in &fence.ranges {
+    let ranges = (snapshot.config.ranges.iter()).filter(|range| {
+        range.coordinator != member.member_id && !range.replicas.contains(&member.member_id)
+    });
+    for range in ranges {
+        // A range fenced again after its split is judged by its own fence only.
+        let newest = (fence.ranges.iter())
+            .filter(|fenced| snapshot.descends(range, fenced.range_id))
+            .max_by_key(|fenced| fenced.epoch);
+        let Some(fenced) = newest else {
+            continue;
+        };
         let copies = usize::try_from(fence.copies_of(fenced.range_id)).unwrap_or(usize::MAX);
-        let ranges = (snapshot.config.ranges.iter())
-            .filter(|range| snapshot.descends(range, fenced.range_id))
-            .filter(|range| {
-                range.coordinator != member.member_id && !range.replicas.contains(&member.member_id)
-            });
-        for range in ranges {
-            let moving =
-                (snapshot.lifecycle.transfers.iter()).any(|t| t.range_id == range.range_id);
-            let ready = (snapshot
-                .byte_holders(range, Some(member.member_id))
-                .into_iter())
-            .filter(|holder| holder.state == MemberState::Ready)
-            .count();
-            given.push((
-                range,
-                !moving && snapshot.range_ready(range) && ready >= copies,
-            ));
-        }
+        let moving = (snapshot.lifecycle.transfers.iter()).any(|t| t.range_id == range.range_id);
+        let ready = (snapshot
+            .byte_holders(range, Some(member.member_id))
+            .into_iter())
+        .filter(|holder| holder.state == MemberState::Ready)
+        .filter(|holder| !snapshot.filling(range.range_id, holder.member_id))
+        .count();
+        given.push((
+            range,
+            !moving && snapshot.range_ready(range) && ready >= copies,
+        ));
     }
     given
+}
+
+/// Reads the local accounts of `range` and of each range it was split from, nearest first.
+fn lineage_accounts(snapshot: &DistributionSnapshot, range: &KeyRange) -> IoCall {
+    let set_id = snapshot.set_id();
+    let reads = (lineage(Some(snapshot), range).into_iter())
+        .map(|id| (RANGE_ACCOUNT_KEYSPACE, Key::from(account_key(set_id, id))))
+        .collect();
+    IoCall::Read(reads)
 }
 
 /// Whether `binding` names a former member of this node that a join replaced.
@@ -1544,8 +1642,13 @@ fn set_binding(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::distribution::admit::{AdmitConfig, AdmitError};
+    use crate::distribution::test_record::{binding, member, realm, record, secret};
     use aruna_core::effects::StorageEffect;
     use aruna_core::structs::storage::distribution::OriginalEpoch;
+    use aruna_core::structs::storage::distribution::accounting::Rebuild;
+    use aruna_core::structs::storage::distribution::snapshot::{RangeFill, SignedSnapshot};
+    use aruna_core::structs::storage::distribution::statement::SignedStatement;
     use aruna_runner::driver::drive;
     use std::sync::Arc;
 
@@ -1627,9 +1730,10 @@ mod tests {
 
     #[test]
     fn reclaim_awaits_copies() {
-        // A range given away is purged only once it has its copies again, split children too.
+        // A range given away is purged only once its copies are filled again, split children too.
         use crate::distribution::test_record::member;
         use aruna_core::structs::storage::distribution::fence::RangeFence;
+        use aruna_core::structs::storage::distribution::snapshot::RangeFill;
         let (mut snapshot, _) = crate::distribution::test_record::replicated(true, 1);
         let parent = snapshot.config.ranges[0].range_id;
         let child = &mut snapshot.config.ranges[0];
@@ -1658,9 +1762,765 @@ mod tests {
             given_away(&snapshot, &fence, &former)[0].1,
             "one copy is enough now"
         );
+        fence.copies = vec![(parent, 2)];
+        let mut copy = snapshot.member(member(2)).unwrap().clone();
+        copy.member_id = member(3);
+        snapshot.config.members.push(copy);
+        snapshot.config.ranges[0].replicas.push(member(3));
+        snapshot.lifecycle.fills.push(RangeFill {
+            fill_id: Ulid::from_bytes([62; 16]),
+            range_id: child_id,
+            member_id: member(3),
+            admitted: false,
+        });
+        let held = |snapshot: &DistributionSnapshot| !given_away(snapshot, &fence, &former)[0].1;
+        assert!(held(&snapshot), "an unadmitted replacement does not count");
+        snapshot.lifecycle.fills[0].admitted = true;
+        assert!(
+            held(&snapshot),
+            "a replacement still filling does not count"
+        );
+        snapshot.lifecycle.fills.clear();
+        assert!(!held(&snapshot), "a filled replacement counts");
         let mut all = former.clone();
         all.coverage = MetadataCoverage::All;
         assert!(given_away(&snapshot, &fence, &all).is_empty());
+    }
+
+    #[test]
+    fn newest_fence_decides() {
+        // A child range fenced again after its split is judged once, by its own newer fence.
+        use crate::distribution::test_record::member;
+        use aruna_core::structs::storage::distribution::fence::RangeFence;
+        use aruna_core::structs::storage::distribution::snapshot::RangeFill;
+        let (mut snapshot, _) = crate::distribution::test_record::replicated(true, 1);
+        let parent = snapshot.config.ranges[0].range_id;
+        let child_id = Ulid::from_bytes([60; 16]);
+        let mut copy = snapshot.member(member(2)).unwrap().clone();
+        copy.member_id = member(3);
+        snapshot.config.members.push(copy);
+        let child = &mut snapshot.config.ranges[0];
+        (child.range_id, child.lineage) = (child_id, Some(parent));
+        (child.coordinator, child.replicas) = (member(2), vec![member(3)]);
+        snapshot.lifecycle.fills.push(RangeFill {
+            fill_id: Ulid::from_bytes([62; 16]),
+            range_id: child_id,
+            member_id: member(3),
+            admitted: true,
+        });
+        let former = snapshot.member(member(1)).unwrap().clone();
+        // The parent was fenced at epoch 1, the child after its return at epoch 3.
+        let fenced = |parent_copies: u32, child_copies: u32| {
+            let mut fence = LocalFence::default();
+            let rows = [(parent, 1, parent_copies), (child_id, 3, child_copies)];
+            for (range_id, epoch, copies) in rows {
+                fence.fence_range(RangeFence {
+                    range_id,
+                    transfer_id: range_id,
+                    epoch,
+                    since_ms: 0,
+                    uploads_open: false,
+                });
+                fence.copies.push((range_id, copies));
+            }
+            fence
+        };
+        let given = given_away(&snapshot, &fenced(1, 2), &former);
+        assert_eq!(given.len(), 1, "the child is judged once");
+        assert_eq!((given[0].0.range_id, given[0].1), (child_id, false));
+        let given = given_away(&snapshot, &fenced(2, 1), &former);
+        assert_eq!(given.len(), 1, "no older entry keeps the work waiting");
+        assert_eq!((given[0].0.range_id, given[0].1), (child_id, true));
+    }
+
+    #[tokio::test]
+    async fn reclaim_after_return() {
+        // A range taken back after its reclaim is purged again once it is fenced and given away
+        // again: the new fence starts its purge over.
+        use crate::distribution::test_store::{account, apply, has_row, write};
+        use aruna_core::structs::storage::distribution::inventory::head_position;
+        let node = Returning::new().await;
+        let (set_id, range_id) = (node.record.set_id(), node.range_id());
+        node.install(&node.record).await;
+        let fills = [Vec::new(), node.back().lifecycle.fills];
+        for (round, fills) in (1..).zip(fills) {
+            node.admit(fills).await.unwrap();
+            let key = format!("k{round}");
+            let added = apply(&node.handle, write(set_id, &key, round, 10)).await;
+            assert_eq!(added, Ok(true));
+            node.fence(u64::from(round)).await;
+            node.install(&node.away()).await;
+            let left = node.reclaim(64).await;
+            assert_eq!(left, Left::Settled, "reclaim {round} finishes");
+            let row = has_row(&node.handle, head_position(set_id, &key)).await;
+            assert!(!row, "reclaim {round} purges the new version");
+            let kept = account(&node.handle, set_id, range_id).await;
+            assert!(kept.is_none(), "reclaim {round} clears the account");
+            node.install(&node.back()).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_reclaim_returns() {
+        // A range taken back while its reclaim stopped part way keeps its account. Fenced again,
+        // it is purged from its start, so a key written below the old cursor goes as well.
+        use crate::distribution::test_store::{account, apply, has_row, write};
+        use aruna_core::structs::storage::distribution::inventory::head_position;
+        let node = Returning::new().await;
+        let (set_id, range_id) = (node.record.set_id(), node.range_id());
+        node.install(&node.record).await;
+        node.admit(Vec::new()).await.unwrap();
+        let added = apply(&node.handle, write(set_id, "k5", 5, 10)).await;
+        assert_eq!(added, Ok(true));
+        node.fence(1).await;
+        node.install(&node.away()).await;
+        // Two pages: the open uploads, then the rows of "k5".
+        assert_eq!(node.reclaim(2).await, Left::Waiting);
+        assert!(!has_row(&node.handle, head_position(set_id, "k5")).await);
+        let kept = account(&node.handle, set_id, range_id).await;
+        assert!(kept.is_some(), "the purge stopped part way");
+        let fills = node.back().lifecycle.fills;
+        let reclaiming = Err(AdmitError::Reclaiming(range_id));
+        let refused = node.admit(fills.clone()).await;
+        assert_eq!(refused, reclaiming, "the record still gives it away");
+        node.install(&node.back()).await;
+        node.admit(fills).await.unwrap();
+        let added = apply(&node.handle, write(set_id, "k1", 1, 10)).await;
+        assert_eq!(added, Ok(true));
+        node.fence(2).await;
+        node.install(&node.away()).await;
+        assert_eq!(node.reclaim(64).await, Left::Settled);
+        let row = has_row(&node.handle, head_position(set_id, "k1")).await;
+        assert!(!row, "the key below the old cursor is purged");
+        assert!(account(&node.handle, set_id, range_id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cut_keeps_head() {
+        // A page cut right after a key's head leaves the head and its version to the next page,
+        // so a reclaim stopped between the two pages keeps the key whole.
+        use crate::distribution::test_store::{apply, has_row, write};
+        use aruna_core::structs::storage::distribution::inventory::{
+            head_position, version_position,
+        };
+        let node = Returning::new().await;
+        let set_id = node.record.set_id();
+        node.install(&node.record).await;
+        node.admit(Vec::new()).await.unwrap();
+        // 63 rows sort before the head of "b": "a00" with two versions, 30 more keys with one.
+        let keys = (0..31).map(|index| format!("a{index:02}"));
+        let keys = keys.chain(["a00".to_string(), "b".to_string()]);
+        for (seed, key) in (1..).zip(keys) {
+            let added = apply(&node.handle, write(set_id, &key, seed, 10)).await;
+            assert_eq!(added, Ok(true));
+        }
+        node.fence(1).await;
+        node.install(&node.away()).await;
+        // The open uploads, then the first inventory page of 64 rows.
+        assert_eq!(node.reclaim(2).await, Left::Waiting);
+        let gone = has_row(&node.handle, head_position(set_id, "a30")).await;
+        assert!(!gone, "the whole keys of the page are purged");
+        let head = has_row(&node.handle, head_position(set_id, "b")).await;
+        assert!(head, "the head at the cut stays");
+        let current = Ulid::from_bytes([33; 16]);
+        let version = version_position(set_id, "b", OriginalEpoch(1), 1, current);
+        let kept = has_row(&node.handle, version.clone()).await;
+        assert!(kept, "its version stays");
+        assert_eq!(node.reclaim(64).await, Left::Settled);
+        assert!(!has_row(&node.handle, version).await);
+    }
+
+    #[tokio::test]
+    async fn stored_versions_survive() {
+        // Real versions of one key span two inventory pages. A reclaim stopped after the first
+        // page and the range's return leave the key its head pointer and current version.
+        use crate::distribution::test_store::{get, has_row};
+        use crate::s3::object::put::{PutObjectConfig, PutObjectInput, PutObjectOperation};
+        use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE};
+        use aruna_core::stream::BackendStream;
+        use aruna_core::structs::storage::blob::{BlobHeadKey, CurrentVersionPointer, VersionKey};
+        use aruna_core::structs::storage::distribution::inventory::head_position;
+        use aruna_core::structs::storage::routing::RoutingSnapshot;
+        use aruna_core::user::id::UserId;
+        let blobs = tempfile::tempdir().unwrap();
+        let mut node = Returning::new().await;
+        node.context = blob_context(&node.handle, blobs.path()).await;
+        let (set_id, group_id) = (node.record.set_id(), node.record.config.owner_group);
+        node.install(&node.record).await;
+        node.admit(Vec::new()).await.unwrap();
+        let user_id = UserId::local(Ulid::from_bytes([8; 16]), realm());
+        let mut versions = Vec::new();
+        for _ in 0..70 {
+            let stream = tokio_util::io::ReaderStream::new(&b"data"[..]);
+            let request = PutObjectInput {
+                bucket: "spire".to_string(),
+                key: "k".to_string(),
+                content_length: Some(4),
+                body: Some(BackendStream::new(stream)),
+            };
+            let put = PutObjectOperation::new(PutObjectConfig {
+                user_id,
+                group_id,
+                realm_id: realm(),
+                node_id: secret(1).public(),
+                request,
+                expected_checksums: Vec::new(),
+                checksum_type: None,
+                exists: false,
+                version_source: None,
+                preassigned_version_id: None,
+                quota_ceiling: None,
+                routing: RoutingSnapshot::single(group_id),
+            });
+            versions.push(drive(put, &node.context).await.unwrap().version_id);
+        }
+        node.fence(1).await;
+        node.install(&node.away()).await;
+        // The open uploads, then the first page: the head, the current version and 62 older.
+        assert_eq!(node.reclaim(2).await, Left::Waiting);
+        node.install(&node.back()).await;
+        let left = node.reclaim(64).await;
+        assert_eq!(left, Left::Settled, "the return ends the reclaim");
+        let stored = async |version_id: Ulid| {
+            let key = VersionKey::new("spire", "k", version_id)
+                .to_bytes()
+                .unwrap();
+            get(&node.handle, BLOB_VERSIONS_KEYSPACE, key)
+                .await
+                .is_some()
+        };
+        let current = stored(versions[69]).await;
+        assert!(current, "the current version stays");
+        let purged = !stored(versions[68]).await;
+        assert!(purged, "an older version of the first page is purged");
+        let kept = stored(versions[0]).await;
+        assert!(kept, "the versions of the next page stay");
+        let head = BlobHeadKey::new("spire", "k").to_bytes().unwrap();
+        let pointer = get(&node.handle, BLOB_HEAD_KEYSPACE, head).await.unwrap();
+        let pointer = CurrentVersionPointer::from_bytes(&pointer).unwrap();
+        let named = pointer.version_id;
+        assert_eq!(named, versions[69], "the head pointer names it");
+        let inventory = has_row(&node.handle, head_position(set_id, "k")).await;
+        assert!(inventory, "the inventory head stays");
+    }
+
+    /// A context over `handle` with a file system blob store below `root`, as puts need.
+    async fn blob_context(
+        handle: &aruna_storage::storage::handle::StorageHandle,
+        root: &std::path::Path,
+    ) -> aruna_runner::driver::DriverContext {
+        use aruna_blob::blob::BlobHandler;
+        use aruna_core::structs::storage::blob::{Backend, BackendConfig};
+        let local = aruna_runner::testing::local_net();
+        let net = aruna_p2p::NetHandle::new(local, handle.clone())
+            .await
+            .unwrap();
+        let config = BackendConfig {
+            backend_type: Backend::FileSystem,
+            bucket_prefix: Some("aruna_".to_string()),
+            max_bucket_size: Some(100000),
+            multipart_bucket: Some("multipart".to_string()),
+            root: root.to_str().unwrap().to_string(),
+            service_config: std::collections::HashMap::new(),
+            timeouts: Default::default(),
+        };
+        let blob = BlobHandler::new(config, handle.clone(), net.clone()).await;
+        aruna_runner::driver::DriverContext {
+            net_handle: Some(net),
+            blob_handle: Some(blob.unwrap()),
+            ..crate::distribution::test_store::context(handle)
+        }
+    }
+
+    #[test]
+    fn reclaim_skips_return() {
+        // Under the set's hold the reclaim reads the record before each page: a range the member
+        // holds again is left alone, one still given away is purged a page at a time.
+        let (held, _) = record(true);
+        let away = given_lower(&held);
+        let mut reclaim = started_reclaim(&held, 4);
+        let hold = Some(HoldScope::DistributionSet(held.set_id()));
+        assert_eq!(reclaim.hold_scope(), hold);
+        let skipped = reclaim.next(view_answer(&held));
+        assert_eq!(skipped, Ok(worked(Left::Settled, 4)));
+        let mut reclaim = started_reclaim(&held, 4);
+        let scope = reclaim.scope.clone();
+        let target = scope.target(&binding(&held, 1, 5), &away.config.ranges[0]);
+        let purge = IoCall::child(PurgeRangeOperation::new(target, 1));
+        let read = reclaim.next(view_answer(&away));
+        assert!(
+            matches!(read, Ok(Next::Call(IoCall::Read(_)))),
+            "the accounts go first"
+        );
+        let active = accounts_answer(vec![account(Charge::Active(1), None)]);
+        assert_eq!(reclaim.next(active), Ok(Next::Call(purge)));
+        assert!(paged_more(&mut reclaim), "the record is read again");
+        let skipped = reclaim.next(view_answer(&held));
+        assert_eq!(skipped, Ok(worked(Left::Settled, 3)));
+    }
+
+    #[test]
+    fn leaving_member_kept() {
+        // A leaving revision installed between the pass's record read and the reclaim's own
+        // leaves the member's data alone and keeps the marker for its departure.
+        let (held, _) = record(true);
+        let mut leaving = given_lower(&held);
+        leaving.config.members[0].state = MemberState::Leaving;
+        let mut reclaim = started_reclaim(&held, 4);
+        let kept = reclaim.next(view_answer(&leaving));
+        assert_eq!(kept, Ok(worked(Left::Waiting, 4)), "nothing is purged");
+        let mut replaced = given_lower(&held);
+        replaced.config.members[0].incarnation = Some(6);
+        let mut reclaim = started_reclaim(&held, 4);
+        let kept = reclaim.next(view_answer(&replaced));
+        assert_eq!(kept, Ok(worked(Left::Waiting, 4)), "nor when replaced");
+    }
+
+    #[test]
+    fn split_keeps_waiting() {
+        // A range split between two pages of its reclaim leaves the pass waiting, so the next
+        // pass finds the children the first record read did not list.
+        let (held, _) = record(true);
+        let parent = held.config.ranges[0].range_id;
+        let (mut split, _) = crate::distribution::test_record::split_lower(0, "g");
+        for range in &mut split.config.ranges {
+            if range.lineage == Some(parent) {
+                range.coordinator = member(2);
+            }
+        }
+        let mut reclaim = started_reclaim(&held, 4);
+        reclaim.next(view_answer(&given_lower(&held))).unwrap();
+        let active = accounts_answer(vec![account(Charge::Active(1), None)]);
+        let purged = reclaim.next(active);
+        assert!(matches!(purged, Ok(Next::Call(IoCall::Child(_)))));
+        assert!(paged_more(&mut reclaim));
+        let waiting = reclaim.next(view_answer(&split));
+        assert_eq!(waiting, Ok(worked(Left::Waiting, 3)));
+    }
+
+    #[test]
+    fn split_child_waits() {
+        // One child of a split range is reclaimed while the member takes the other back: the
+        // child is purged only once this node's accounting activated both, so no rebuild loses
+        // its sibling's account.
+        let (held, _) = record(true);
+        let parent = held.config.ranges[0].range_id;
+        let (mut split, _) = crate::distribution::test_record::split_lower(0, "g");
+        let child = split.config.ranges[0].range_id;
+        let sibling = split.config.ranges[1].range_id;
+        for range in &mut split.config.ranges[..2] {
+            range.coordinator = member(2);
+        }
+        split.config.ranges[1].replicas = vec![member(1)];
+        let pending = Charge::Child {
+            parent,
+            sibling,
+            frozen: 1,
+        };
+        let split_here = Charge::Retired {
+            generation: 1,
+            left: child,
+            right: sibling,
+        };
+        let retired = account(split_here, None);
+        let rebuilding = account(pending, Some(Rebuild::new(1)));
+        // A child still rebuilding, and one whose parent this node has not split yet.
+        let unsplit = account(Charge::Active(1), None);
+        for accounts in [vec![rebuilding, retired.clone()], vec![None, unsplit]] {
+            let mut reclaim = started_reclaim(&held, 4);
+            let read = reclaim.next(view_answer(&split));
+            assert!(matches!(read, Ok(Next::Call(IoCall::Read(_)))));
+            let again = reclaim.next(accounts_answer(accounts));
+            assert!(matches!(again, Ok(Next::Call(IoCall::Child(_)))));
+            let waiting = reclaim.next(view_answer(&split));
+            assert_eq!(waiting, Ok(worked(Left::Waiting, 4)), "nothing is purged");
+        }
+        let mut reclaim = started_reclaim(&held, 4);
+        reclaim.next(view_answer(&split)).unwrap();
+        let active = accounts_answer(vec![account(Charge::Active(2), None), retired]);
+        let bound = binding(&held, 1, 5);
+        let target = reclaim.scope.target(&bound, &split.config.ranges[0]);
+        let purge = IoCall::child(PurgeRangeOperation::new(target, 1));
+        assert_eq!(reclaim.next(active), Ok(Next::Call(purge)));
+    }
+
+    /// A local range account of `charge`, being rebuilt when `rebuild` is given.
+    fn account(charge: Charge, rebuild: Option<Rebuild>) -> Option<RangeAccount> {
+        let (lower, upper) = (String::new(), None);
+        Some(RangeAccount {
+            lower,
+            upper,
+            charge,
+            rebuild,
+        })
+    }
+
+    /// The answer to a read of range accounts, in the order they were asked for.
+    fn accounts_answer(accounts: Vec<Option<RangeAccount>>) -> IoResult {
+        let encode = |account: RangeAccount| Value::from(account.to_bytes().unwrap());
+        IoResult::Values(accounts.into_iter().map(|row| row.map(encode)).collect())
+    }
+
+    /// The record `held` once member 1 transferred its lower range to member 2.
+    fn given_lower(held: &DistributionSnapshot) -> DistributionSnapshot {
+        let mut away = held.clone();
+        away.config.ranges[0].coordinator = member(2);
+        away
+    }
+
+    /// A reclaim of member 1, which fenced the lower range of `held`, that has read its fence,
+    /// dropped the closed transfer's imports and now reads the record.
+    fn started_reclaim(held: &DistributionSnapshot, budget: usize) -> ReclaimOperation {
+        use aruna_core::calls::ChildOutcome;
+        let away = given_lower(held);
+        let range_id = held.config.ranges[0].range_id;
+        let mut fence = LocalFence::default();
+        fence.fence_range(RangeFence {
+            range_id,
+            transfer_id: range_id,
+            epoch: 1,
+            since_ms: 0,
+            uploads_open: false,
+        });
+        let scope = SetScope {
+            realm_id: realm(),
+            local: secret(1).public(),
+            set_id: held.set_id(),
+            member: away.member(member(1)).unwrap().clone(),
+            binding: Some(binding(held, 1, 5)),
+            snapshot: away,
+        };
+        let mut reclaim = ReclaimOperation::new(scope, budget);
+        assert!(matches!(reclaim.first(), Ok(Next::Call(IoCall::Child(_)))));
+        let row = Some(Value::from(fence.to_bytes().unwrap()));
+        let answer = IoResult::Child(ChildOutcome::new(Ok::<_, PurgeError>(row)));
+        let dropping = reclaim.next(answer);
+        assert!(matches!(dropping, Ok(Next::Call(IoCall::Child(_)))));
+        let dropped = IoResult::Child(ChildOutcome::new(Ok::<(), PurgeError>(())));
+        let reading = reclaim.next(dropped);
+        assert!(matches!(reading, Ok(Next::Call(IoCall::Child(_)))));
+        reclaim
+    }
+
+    /// The answer to a record read: `snapshot` signed as the set's head.
+    fn view_answer(snapshot: &DistributionSnapshot) -> IoResult {
+        use aruna_core::calls::ChildOutcome;
+        let head = SignedSnapshot::sign(snapshot.clone(), realm(), &secret(1)).unwrap();
+        let view = DistributionView {
+            head,
+            conflict: None,
+        };
+        IoResult::Child(ChildOutcome::new(Ok::<_, StatusError>(Some(view))))
+    }
+
+    /// Answers a purge page that left more to do; true when the record is read again.
+    fn paged_more(reclaim: &mut ReclaimOperation) -> bool {
+        use aruna_core::calls::ChildOutcome;
+        let paged = Ok::<_, PurgeError>((Purged::More, 0usize));
+        let read = reclaim.next(IoResult::Child(ChildOutcome::new(paged)));
+        matches!(read, Ok(Next::Call(IoCall::Child(_))))
+    }
+
+    /// Member 1's bound bucket of the set on fresh storage, the record in which member 1
+    /// coordinates the lower range and copies the upper one, and the admission of the lower.
+    struct Returning {
+        _dir: tempfile::TempDir,
+        handle: aruna_storage::storage::handle::StorageHandle,
+        context: aruna_runner::driver::DriverContext,
+        record: DistributionSnapshot,
+        admission: AdmitConfig,
+    }
+
+    impl Returning {
+        async fn new() -> Self {
+            use crate::distribution::test_store::{context, open};
+            use aruna_core::keyspaces::BUCKET_CREATION_KEYSPACE;
+            use aruna_core::structs::storage::distribution::DataStrategy;
+            use aruna_core::structs::storage::distribution::capacity::RangeSize;
+            let (record, _) = crate::distribution::test_record::replicated(true, 1);
+            let held = record.config.ranges[0].clone();
+            let info = BucketInfo {
+                group_id: record.config.owner_group,
+                created_at: std::time::SystemTime::UNIX_EPOCH,
+                created_by: Default::default(),
+                cors_configuration: None,
+                storage_routing: Vec::new(),
+                placement_policies: Vec::new(),
+                placement_policy_generation: 0,
+                compression: Default::default(),
+                distribution: Some(binding(&record, 1, 5)),
+            };
+            let (dir, handle) = open();
+            let bucket = info.to_bytes().unwrap();
+            let created = 5u128.to_be_bytes().to_vec();
+            for (space, value) in [
+                (S3_BUCKET_KEYSPACE, bucket),
+                (BUCKET_CREATION_KEYSPACE, created),
+            ] {
+                aruna_runner::testing::write_value(&handle, space, b"spire".to_vec(), value).await;
+            }
+            let size = RangeSize {
+                range_id: held.range_id,
+                ..RangeSize::default()
+            };
+            let admission = AdmitConfig {
+                realm_id: realm(),
+                node_id: secret(1).public(),
+                bucket: "spire".to_string(),
+                set_id: record.set_id(),
+                member_id: member(1),
+                intent: [7; 32],
+                ranges: vec![held],
+                strategy: DataStrategy::Copy,
+                coverage: MetadataCoverage::Assigned,
+                sizes: vec![size],
+                capacity: None,
+                fills: Vec::new(),
+                ancestors: Vec::new(),
+            };
+            let context = context(&handle);
+            Self {
+                _dir: dir,
+                handle,
+                context,
+                record,
+                admission,
+            }
+        }
+
+        fn range_id(&self) -> Ulid {
+            self.record.config.ranges[0].range_id
+        }
+
+        /// The record after a transfer of the lower range to its copy replica member 2 at a new
+        /// epoch: member 1 stays for its copy of the upper range, and a filled copy on member 3
+        /// restores the range's two byte copies.
+        fn away(&self) -> DistributionSnapshot {
+            let mut away = self.record.clone();
+            let mut third = away.member(member(2)).unwrap().clone();
+            (third.member_id, third.node_id) = (member(3), secret(3).public());
+            third.intent = [3; 32];
+            away.config.members.push(third);
+            // Member 3 holds its own signed admission, so the record passes validation.
+            let admit = Statement::admit(realm(), away.set_id(), member(3), 5, [3; 32]);
+            away.statements.push(admit.sign(&secret(3)));
+            let lower = &mut away.config.ranges[0];
+            (lower.coordinator, lower.epoch) = (member(2), 2);
+            lower.replicas = vec![member(3)];
+            away
+        }
+
+        /// The record once member 1 takes the lower range back as a new copy.
+        fn back(&self) -> DistributionSnapshot {
+            let mut back = self.away();
+            back.config.ranges[0].replicas.push(member(1));
+            back.lifecycle.fills.push(RangeFill {
+                fill_id: Ulid::from_bytes([62; 16]),
+                range_id: self.range_id(),
+                member_id: member(1),
+                admitted: false,
+            });
+            back
+        }
+
+        /// Stores `snapshot` as this node's record of the set.
+        async fn install(&self, snapshot: &DistributionSnapshot) {
+            use aruna_core::keyspaces::DISTRIBUTION_KEYSPACE;
+            use aruna_runner::testing::write_value;
+            snapshot.validate(realm()).expect("the record is valid");
+            let head = SignedSnapshot::sign(snapshot.clone(), realm(), &secret(1)).unwrap();
+            let view = DistributionView {
+                head,
+                conflict: None,
+            };
+            let key = snapshot.set_id().to_bytes().to_vec();
+            let value = view.to_bytes().unwrap();
+            write_value(&self.handle, DISTRIBUTION_KEYSPACE, key, value).await;
+        }
+
+        /// Fences the lower range for a transfer at `epoch`, as its coordinator does.
+        async fn fence(&self, epoch: u64) {
+            let fence = RangeFence {
+                range_id: self.range_id(),
+                transfer_id: Ulid::from_parts(epoch, 1),
+                epoch,
+                since_ms: 0,
+                uploads_open: false,
+            };
+            // The coordinator and its copy replica held the range's bytes at the fence.
+            let change = FenceChange::Range { fence, copies: 2 };
+            let update = UpdateFenceOperation::new(self.record.set_id(), change);
+            drive(update, &self.context).await.unwrap();
+        }
+
+        /// Takes the lower range, as a new copy when `fills` names one.
+        async fn admit(&self, fills: Vec<RangeFill>) -> Result<SignedStatement, AdmitError> {
+            let config = AdmitConfig {
+                fills,
+                ..self.admission.clone()
+            };
+            admit_member(&self.handle, config).await
+        }
+
+        /// One reclaim pass of `budget` pages while the record gives the lower range away.
+        async fn reclaim(&self, budget: usize) -> Left {
+            let away = self.away();
+            let scope = SetScope {
+                realm_id: realm(),
+                local: secret(1).public(),
+                set_id: away.set_id(),
+                member: away.member(member(1)).unwrap().clone(),
+                binding: Some(binding(&self.record, 1, 5)),
+                snapshot: away,
+            };
+            let reclaim = ReclaimOperation::new(scope, budget);
+            drive(reclaim, &self.context).await.unwrap().left
+        }
+    }
+
+    #[tokio::test]
+    async fn split_admission_counts() {
+        // An admission that names the children of a range this node has not split yet waits;
+        // after the local split it opens nothing, a version arriving during the child rebuilds
+        // counts once, and a fresh copy of the child reaches the watermark of its inherited epoch.
+        use crate::distribution::rebuild::{RebuildConfig, RebuildOperation, RebuildOutcome};
+        use crate::distribution::split::{SplitConfig, SplitOperation};
+        use crate::distribution::test_store::{account, apply, counters, write, write_change};
+        use crate::distribution::{inventory::InventoryUpdate, test_store::install};
+        use aruna_core::structs::storage::distribution::capacity::RangeSize;
+        let node = Returning::new().await;
+        node.install(&node.record).await;
+        let set_id = node.record.set_id();
+        let parent = node.record.config.ranges[0].clone();
+        install(&node.handle, set_id, std::slice::from_ref(&parent)).await;
+        let mut first = write_change(set_id, "a", 1, 1);
+        first.added[0].epoch = OriginalEpoch(7);
+        assert!(
+            apply(&node.handle, InventoryUpdate::new(first))
+                .await
+                .unwrap()
+        );
+        for (key, seed, size) in [("h", 2, 2), ("k", 3, 4)] {
+            assert!(
+                apply(&node.handle, write(set_id, key, seed, size))
+                    .await
+                    .unwrap()
+            );
+        }
+        let (split, _) = crate::distribution::test_record::split_lower(1, "g");
+        let ranges: Vec<KeyRange> = (split.held_ranges(member(1)).into_iter())
+            .cloned()
+            .collect();
+        let size = |range: &KeyRange| RangeSize {
+            range_id: range.range_id,
+            ..RangeSize::default()
+        };
+        let config = AdmitConfig {
+            sizes: ranges.iter().map(size).collect(),
+            ancestors: (ranges.iter())
+                .map(|range| (range.range_id, lineage(Some(&split), range).split_off(1)))
+                .collect(),
+            ranges: ranges.clone(),
+            ..node.admission.clone()
+        };
+        let retired = split.retired_range(parent.range_id).unwrap().clone();
+        let (left, right) = (retired.lower_id, retired.upper_id);
+        let waiting = admit_member(&node.handle, config.clone()).await;
+        assert_eq!(
+            waiting,
+            Err(AdmitError::Reclaiming(left)),
+            "the parent is not split here"
+        );
+
+        let split_here = SplitOperation::new(SplitConfig {
+            set_id,
+            range_id: parent.range_id,
+            split_key: retired.split_key.clone(),
+            left,
+            right,
+        });
+        drive(split_here, &node.context).await.unwrap();
+        let before = account(&node.handle, set_id, right).await;
+        admit_member(&node.handle, config).await.unwrap();
+        assert_eq!(
+            account(&node.handle, set_id, right).await,
+            before,
+            "nothing reopens"
+        );
+        assert!(apply(&node.handle, write(set_id, "j", 4, 8)).await.unwrap());
+
+        let rebuild = |range_id| {
+            let config = RebuildConfig {
+                set_id,
+                range_id,
+                page_rows: 2,
+                page_bytes: 1 << 20,
+                max_pages: 100,
+                group_id: None,
+            };
+            drive(RebuildOperation::new(config), &node.context)
+        };
+        assert_eq!(rebuild(left).await, Ok(RebuildOutcome::Waiting));
+        assert_eq!(rebuild(right).await, Ok(RebuildOutcome::Done));
+        let child = account(&node.handle, set_id, right).await.unwrap();
+        let Charge::Active(generation) = child.charge else {
+            panic!("the child is active");
+        };
+        let held = counters(&node.handle, generation_key(set_id, right, generation)).await;
+        assert_eq!(
+            (held.versions, held.logical_bytes),
+            (3, 14),
+            "each version counts once"
+        );
+        assert_eq!(
+            held.max_epoch,
+            OriginalEpoch(7),
+            "the child inherits the parent's epoch"
+        );
+        let fresh = RangeCounters {
+            versions: 3,
+            logical_bytes: 14,
+            max_epoch: OriginalEpoch(1),
+            ..RangeCounters::default()
+        };
+        let watermark = Watermark {
+            versions: held.versions,
+            delete_markers: held.delete_markers,
+            max_epoch: held.max_epoch.0,
+        };
+        assert!(
+            watermark.reached_by(&fresh),
+            "a fresh copy of the child can take over"
+        );
+    }
+
+    /// Runs an admission on `handle`; node 1 signs its statement.
+    async fn admit_member(
+        handle: &aruna_storage::storage::handle::StorageHandle,
+        config: AdmitConfig,
+    ) -> Result<SignedStatement, AdmitError> {
+        use crate::distribution::admit::AdmitOperation;
+        use crate::distribution::test_store::send;
+        use aruna_core::calls::CallRun;
+        use aruna_core::effects::{Effect, NetEffect};
+        use aruna_core::events::{Event, NetEvent, StatementSignEvent};
+        let mut run = CallRun::new(AdmitOperation::new(config));
+        let mut queue: VecDeque<Effect> = run.start().into_iter().collect();
+        while let Some(effect) = queue.pop_front() {
+            let event = match effect {
+                Effect::Net(NetEffect::StatementSign(claim)) => {
+                    let signed = claim.statement.sign(&secret(1));
+                    let reply = StatementSignEvent::Signed(Box::new(signed));
+                    Event::Net(NetEvent::StatementSign(reply))
+                }
+                effect => send(handle, effect).await,
+            };
+            // The abort of a failed run is answered by nobody: the run is over.
+            if !run.is_complete() {
+                queue.extend(run.step(event));
+            }
+        }
+        run.finalize()
     }
 
     #[tokio::test]
@@ -1832,6 +2692,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn newer_marker_survives() {
+        // A pass settles the lifecycle marker it read. A newer revision that sync installed
+        // meanwhile tags its own marker, which the settle leaves for the next pass.
+        use crate::distribution::test_store::{context, get, open};
+        use aruna_core::calls::ChildOutcome;
+        let lifecycle = |head: &DistributionSnapshot| {
+            let markers = head.markers().into_iter();
+            let mut rows = markers.filter(|(space, ..)| *space == DISTRIBUTION_LIFECYCLE_KEYSPACE);
+            rows.next().map(|(_, key, tag)| (key, tag)).unwrap()
+        };
+        let (mut head, _) = record(true);
+        head.config.members[1].state = MemberState::Leaving;
+        let (key, seen) = lifecycle(&head);
+        let local = secret(1).public();
+        let mut pass = TendLifecycleOperation::new(realm(), local, LifecycleCursors::default());
+        assert!(matches!(pass.first(), Ok(Next::Call(_))));
+        let rows = vec![(Key::from(key.clone()), Value::from(seen.clone()))];
+        let work = pass.next(IoResult::Page { rows, next: None });
+        assert!(matches!(work, Ok(Next::Call(IoCall::Child(_)))));
+        let settled = Worked {
+            left: Left::Settled,
+            budget: PURGE_PAGES,
+            sweeps: Vec::new(),
+        };
+        let answer = IoResult::Child(ChildOutcome::new(Ok::<_, PurgeError>(settled)));
+        let space = DISTRIBUTION_LIFECYCLE_KEYSPACE;
+        let settle = SettleMarkerOperation::new(space, key.clone(), seen.clone());
+        assert_eq!(pass.next(answer), Ok(Next::Call(IoCall::child(settle))));
+        // Sync installs the next revision, which still has lifecycle work, before the settle.
+        head.number += 1;
+        let (_, newer) = lifecycle(&head);
+        let (_dir, handle) = open();
+        aruna_runner::testing::write_value(&handle, space, key.clone(), newer.clone()).await;
+        let settle = SettleMarkerOperation::new(space, key.clone(), seen);
+        drive(settle, &context(&handle)).await.unwrap();
+        let stored = get(&handle, space, key).await;
+        assert_eq!(stored, Some(newer), "the newer marker stays");
+    }
+
+    #[tokio::test]
     async fn settling_keeps_newer() {
         // A marker rewritten by a newer record after the pass read it stays.
         let (_dir, storage_handle) = crate::distribution::test_store::open();
@@ -1897,15 +2797,49 @@ mod tests {
         };
         assert!(!watermark.reached_by(&behind));
         let older = RangeCounters {
+            versions: 6,
             max_epoch: OriginalEpoch(2),
             ..fenced
         };
-        assert!(!watermark.reached_by(&older));
+        assert!(
+            !watermark.reached_by(&older),
+            "a copy that holds more than the range still compares epochs"
+        );
         assert!(watermark.below(4) && !watermark.below(3));
         let bytes = postcard::to_allocvec(&watermark).unwrap();
         assert_eq!(
             postcard::from_bytes::<Watermark>(&bytes).unwrap(),
             watermark
         );
+    }
+
+    #[test]
+    fn inherited_epoch_completes() {
+        // An empty split child carries its parent's epoch; a copy taken back fresh counts none.
+        let child = RangeCounters {
+            max_epoch: OriginalEpoch(7),
+            ..RangeCounters::default()
+        };
+        let watermark = Watermark::of(&child);
+        assert!(watermark.reached_by(&RangeCounters::default()));
+        let lower = RangeCounters {
+            versions: 2,
+            delete_markers: 1,
+            max_epoch: OriginalEpoch(3),
+            ..RangeCounters::default()
+        };
+        let inherited = Watermark {
+            max_epoch: 7,
+            ..Watermark::of(&lower)
+        };
+        assert!(
+            inherited.reached_by(&lower),
+            "versions of lower epochs only"
+        );
+        let short = RangeCounters {
+            versions: 1,
+            ..lower
+        };
+        assert!(!inherited.reached_by(&short));
     }
 }

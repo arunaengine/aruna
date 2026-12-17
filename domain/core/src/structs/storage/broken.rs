@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub enum BrokenReason {
     /// No location row names the copy.
     MissingRecord,
-    /// The group storage holding the copy was removed or disabled.
+    /// The group storage holding the copy was removed.
     StorageRemoved,
     /// The backend has no object at the copy's path.
     MissingBlob,

@@ -354,6 +354,7 @@ fn adds_copies_fills() {
     let fill = |seed| FillStatus {
         fill_id: Ulid::from_bytes([seed; 16]),
         member_id,
+        admitted: true,
         progress: None,
     };
     status.ranges[0].fills = vec![fill(6), fill(7)];
@@ -409,6 +410,7 @@ fn unread_cursor_empty() {
     status.ranges[0].fills = vec![FillStatus {
         fill_id: Ulid::from_bytes([6; 16]),
         member_id: Ulid::from_bytes([2; 16]),
+        admitted: true,
         progress: None,
     }];
     let mut add = AddProgressOperation::new(status, local(), false);

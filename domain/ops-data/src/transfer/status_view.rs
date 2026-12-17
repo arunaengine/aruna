@@ -95,6 +95,8 @@ pub struct RangeStatus {
 pub struct FillStatus {
     pub fill_id: Ulid,
     pub member_id: Ulid,
+    /// The member's node opened the range for the copy; the copy fills only after that.
+    pub admitted: bool,
     /// How far the walk got; only the range's coordinator knows it.
     pub progress: Option<FillProgress>,
 }
@@ -215,6 +217,7 @@ pub fn summarize(
                     .map(|fill| FillStatus {
                         fill_id: fill.fill_id,
                         member_id: fill.member_id,
+                        admitted: fill.admitted,
                         progress: None,
                     })
                     .collect(),

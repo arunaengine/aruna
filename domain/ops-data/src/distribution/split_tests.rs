@@ -197,6 +197,46 @@ async fn children_keep_epoch() {
     }
 }
 
+/// A child whose sibling account a purge took activates on its own counters, and the parent's
+/// charge goes with it; nothing waits for a sibling that never comes back.
+#[tokio::test]
+async fn lone_child_activates() {
+    let (_dir, handle) = open();
+    install(&handle, set(), &[range(1, "", None)]).await;
+    for (key, seed, size) in [("a", 1, 1), ("c", 2, 2), ("x", 3, 4)] {
+        assert!(apply(&handle, write(set(), key, seed, size)).await.unwrap());
+    }
+    drive(split_at("m"), &context(&handle)).await.unwrap();
+    assert!(apply(&handle, write(set(), "y", 4, 8)).await.unwrap());
+    remove(&handle, RANGE_ACCOUNT_KEYSPACE, account_key(set(), id(2))).await;
+
+    assert_eq!(rebuild(&handle, id(3)).await, RebuildOutcome::Done);
+    let upper = account(&handle, set(), id(3)).await.unwrap();
+    assert!(upper.is_complete());
+    assert_eq!(charged(&handle, id(3)).await, exact(2, 12));
+    assert!(
+        account(&handle, set(), id(1)).await.is_none(),
+        "the parent goes"
+    );
+    for row in [
+        generation_key(set(), id(1), 1),
+        pending_key(set(), id(2)),
+        pending_key(set(), id(3)),
+    ] {
+        assert!(counters(&handle, row).await.is_zero());
+    }
+}
+
+async fn remove(handle: &StorageHandle, key_space: &'static str, key: Vec<u8>) {
+    use aruna_core::effects::{Effect, StorageEffect};
+    let delete = StorageEffect::Delete {
+        key_space,
+        key: key.into(),
+        txn_id: None,
+    };
+    crate::distribution::test_store::send(handle, Effect::Storage(delete)).await;
+}
+
 /// A sample larger than one read is refused, so no entry stays behind under the parent.
 #[tokio::test]
 async fn refuses_crowded_sample() {

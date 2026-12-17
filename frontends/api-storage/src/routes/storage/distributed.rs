@@ -188,6 +188,9 @@ pub struct RangeResponse {
 pub struct FillResponse {
     pub fill_id: String,
     pub member_id: String,
+    /// The member's node admitted the copy; until then the copy does not fill, and the set's
+    /// admission route asks that node again.
+    pub admitted: bool,
     /// Versions and delete markers copied so far; only the coordinator's node reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copied_versions: Option<u64>,
@@ -636,6 +639,7 @@ pub(crate) fn status_response(status: DistributionStatus) -> DistributedResponse
                 .map(|fill| FillResponse {
                     fill_id: fill.fill_id.to_string(),
                     member_id: fill.member_id.to_string(),
+                    admitted: fill.admitted,
                     copied_versions: fill.progress.map(|progress| progress.versions),
                     copied_bytes: fill.progress.map(|progress| progress.bytes),
                     state: (fill.progress).map(|progress| match progress.walked {
@@ -864,6 +868,7 @@ const STATUS_EXAMPLE: &str = r#"{
         "filling": [{
             "fill_id": "01JMPRT6123456789ABCDEFGHJ",
             "member_id": "01JMPRT3123456789ABCDEFGHJ",
+            "admitted": true,
             "copied_versions": 120000,
             "copied_bytes": 52428800000,
             "state": "copying"
