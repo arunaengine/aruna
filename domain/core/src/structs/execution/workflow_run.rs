@@ -614,15 +614,12 @@ pub fn encode_owed(peers: &BTreeSet<NodeId>) -> Vec<u8> {
 /// strictly ascending order.
 pub fn decode_owed(bytes: &[u8]) -> Result<BTreeSet<NodeId>, ConversionError> {
     let invalid = || ConversionError::InvalidLength("a delivery row".to_string());
-    let chunks = bytes.chunks_exact(32);
-    if !chunks.remainder().is_empty() {
+    let (chunks, rest) = bytes.as_chunks::<32>();
+    if !rest.is_empty() {
         return Err(invalid());
     }
-    let peers = chunks
-        .map(|chunk| {
-            let id = <[u8; 32]>::try_from(chunk).map_err(|_| invalid())?;
-            NodeId::from_bytes(&id).map_err(|_| invalid())
-        })
+    let peers = (chunks.iter())
+        .map(|id| NodeId::from_bytes(id).map_err(|_| invalid()))
         .collect::<Result<Vec<_>, _>>()?;
     if peers.is_empty() || peers.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(invalid());
