@@ -1374,6 +1374,25 @@ impl Operation for ApplyEventOperation {
 #[derive(Debug, PartialEq)]
 pub struct SessionOperation {
     effect: Option<WorkflowEffect>,
+    step: SessionStep,
+}
+
+/// The effect a [`SessionOperation`] asked for, which decides the one answer kind that fits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SessionStep {
+    Receive,
+    Send,
+    Close,
+}
+
+impl SessionStep {
+    fn answer(self) -> &'static str {
+        match self {
+            Self::Receive => "WorkflowAnswer::Received",
+            Self::Send => "WorkflowAnswer::Sent",
+            Self::Close => "WorkflowAnswer::Closed",
+        }
+    }
 }
 
 impl SessionOperation {
@@ -1383,6 +1402,7 @@ impl SessionOperation {
             effect: Some(WorkflowEffect::Receive {
                 session: session_name(run_id),
             }),
+            step: SessionStep::Receive,
         }
     }
 
@@ -1393,6 +1413,7 @@ impl SessionOperation {
                 session: session_name(run_id),
                 message,
             }),
+            step: SessionStep::Send,
         }
     }
 
@@ -1412,6 +1433,7 @@ impl SessionOperation {
             effect: Some(WorkflowEffect::Close {
                 session: session_name(run_id),
             }),
+            step: SessionStep::Close,
         }
     }
 }
@@ -1427,14 +1449,11 @@ impl Operation for SessionOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, CatalogError> {
-        let answer = match workflow_answer(result)? {
-            WorkflowAnswer::Received(frame) => frame,
-            WorkflowAnswer::Sent(sent)
-            | WorkflowAnswer::Closed(sent)
-            | WorkflowAnswer::Opened(sent) => sent.map(|()| None),
-            WorkflowAnswer::Preflight(_) | WorkflowAnswer::RunWoken => {
-                return Err(crate::workflows::unexpected("a session answer"));
-            }
+        let answer = match (self.step, workflow_answer(result)?) {
+            (SessionStep::Receive, WorkflowAnswer::Received(frame)) => frame,
+            (SessionStep::Send, WorkflowAnswer::Sent(sent))
+            | (SessionStep::Close, WorkflowAnswer::Closed(sent)) => sent.map(|()| None),
+            (step, _) => return Err(crate::workflows::unexpected(step.answer())),
         };
         answer.map(Next::Done).map_err(CatalogError::Coordinator)
     }

@@ -360,12 +360,19 @@ impl Operation for DrainStepOperation {
             }
             DrainStage::Topic => {
                 match shard_answer(result)? {
+                    // Without a net handle this node holds no shard topic to close.
+                    ShardNetEvent::Closed(Ok(false)) | ShardNetEvent::NoNetwork => {}
                     ShardNetEvent::Closed(Ok(true)) => return Ok(Next::Done(StepPlan::Pending)),
                     ShardNetEvent::Closed(Err(error)) => {
                         debug!(error = %error, "Transition drain could not close the shard topic");
                         return Ok(Next::Done(StepPlan::Pending));
                     }
-                    _ => {}
+                    _ => {
+                        return Err(IoError::Unexpected {
+                            expected: "ShardNetEvent::Closed",
+                            got: "another shard answer",
+                        });
+                    }
                 }
                 self.stage = DrainStage::Blocker;
                 let closed = self.closed.unwrap_or_default();
@@ -450,11 +457,15 @@ impl Operation for DrainBlockerOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<Option<DrainBlocker>>, IoError> {
         let Some(pages) = self.pages.as_mut() else {
-            // No net handle means no eviction source, so nothing can be journalled.
-            if matches!(shard_answer(result)?, ShardNetEvent::Flag(true)) {
-                return Ok(Next::Done(Some(DrainBlocker::Eviction)));
-            }
-            return self.next_stream();
+            return match shard_answer(result)? {
+                ShardNetEvent::Flag(true) => Ok(Next::Done(Some(DrainBlocker::Eviction))),
+                // No net handle means no eviction source, so nothing can be journalled.
+                ShardNetEvent::Flag(false) | ShardNetEvent::NoNetwork => self.next_stream(),
+                _ => Err(IoError::Unexpected {
+                    expected: "ShardNetEvent::Flag",
+                    got: "another shard answer",
+                }),
+            };
         };
         // An unfenced row carries generation zero and always counts.
         let blocked = pages.take(result)?.iter().any(|(_, row)| {

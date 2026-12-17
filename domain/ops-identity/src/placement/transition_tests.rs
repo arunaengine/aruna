@@ -178,6 +178,25 @@ fn no_network_continues() {
     assert!(runs_child(operation.next(absent)));
 }
 
+// A shard answer that no topic close gives is refused, not taken as a closed topic.
+#[test]
+fn unrelated_close_refused() {
+    let others = [
+        ShardNetEvent::Existing(Default::default()),
+        ShardNetEvent::Flag(false),
+        ShardNetEvent::Outcome(Ok(())),
+    ];
+    for other in others {
+        let mut operation = draining();
+        operation.next(fence_closed()).unwrap();
+        let refused = operation.next(shard_event(other));
+        assert!(
+            matches!(refused, Err(IoError::Unexpected { .. })),
+            "{refused:?}"
+        );
+    }
+}
+
 #[test]
 fn clear_bucket_reported() {
     let clear = child(Ok::<_, IoError>(None::<DrainBlocker>));
@@ -261,6 +280,37 @@ fn eviction_blocks_first() {
         operation.next(shard_event(ShardNetEvent::Flag(true))),
         Ok(Next::Done(Some(DrainBlocker::Eviction)))
     );
+}
+
+// Without a network nothing can be journalled, so the check goes on to scan the outbox.
+#[test]
+fn offline_eviction_scans() {
+    let mut operation = DrainBlockerOperation::new(&placement(), 3);
+    operation.first().unwrap();
+    let absent = shard_event(ShardNetEvent::NoNetwork);
+    assert!(matches!(
+        called(operation.next(absent)),
+        IoCall::Page { .. }
+    ));
+}
+
+// A shard answer that is no eviction flag is refused, not taken as permission to go on.
+#[test]
+fn unrelated_flag_refused() {
+    let others = [
+        ShardNetEvent::Closed(Ok(false)),
+        ShardNetEvent::Existing(Default::default()),
+        ShardNetEvent::Outcome(Ok(())),
+    ];
+    for other in others {
+        let mut operation = DrainBlockerOperation::new(&placement(), 3);
+        operation.first().unwrap();
+        let refused = operation.next(shard_event(other));
+        assert!(
+            matches!(refused, Err(IoError::Unexpected { .. })),
+            "{refused:?}"
+        );
+    }
 }
 
 #[test]
