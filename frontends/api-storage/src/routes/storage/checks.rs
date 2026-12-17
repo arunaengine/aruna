@@ -397,10 +397,11 @@ on the owning group's admin path, as for the bucket's storage settings.
 - Each file is first checked again, as the check does, which updates its record. A file that its
   storage has at its place again is not deleted and leaves the list (`healed`); the existence
   request reads no bytes. A file whose storage cannot answer stays listed and counts in `kept`.
-- A version with another registered copy is not deleted: a local copy of the version, or a file
-  a linked storage import registered for it, also on a disabled storage. Without a record of its copy (`missing_record`) any
-  registered copy keeps it, its own included, since no check saw that file gone. It stays listed
-  and counts in `kept`.
+- A version with another copy is not deleted: a local copy of the version, a file a linked
+  storage import registered for it (also on a disabled storage), or a linked file with its bytes
+  on the same storage that another version of the key reads, which the copy unification can give
+  it. Without a record of its copy (`missing_record`) any registered copy keeps it, its own
+  included, since no check saw that file gone. It stays listed and counts in `kept`.
 - A User node (a device) deletes no version: a realm holder may serve it. Its broken files stay
   listed and count in `kept`.
 - Only versions whose record did not change since the check are deleted, decided in the delete's

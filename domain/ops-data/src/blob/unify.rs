@@ -59,10 +59,10 @@ pub struct Duplicate {
     pub keep: BackendLocation,
     pub copies: Vec<BackendLocation>,
     /// The versions that read a copy now, with their stored rows.
-    pub(super) versions: Vec<(Ulid, Vec<u8>)>,
+    pub(crate) versions: Vec<(Ulid, Vec<u8>)>,
     /// Copies no version reads, which only a row names, by location id with their index row
     /// and the version that row named.
-    pub(super) twins: Vec<(Ulid, Key, Ulid)>,
+    pub(crate) twins: Vec<(Ulid, Key, Ulid)>,
 }
 
 impl Duplicate {
@@ -464,8 +464,10 @@ impl UnifyJobOperation {
 
 /// The linked files of `key` with the same content as another of its files, by content.
 #[derive(Debug, PartialEq)]
-struct DuplicatesOperation {
+pub(crate) struct DuplicatesOperation {
     routing: Option<Arc<RoutingSnapshot>>,
+    /// The import rules second copies are looked for under; the routing's when `None`.
+    rules: Option<Vec<BackendImport>>,
     bucket: String,
     key: String,
     versions: Vec<Reader>,
@@ -489,9 +491,12 @@ impl Operation for DuplicatesOperation {
         let groups = content_groups(std::mem::take(&mut self.versions))?;
         let ids = versions_of(&groups);
         self.groups = groups.into_iter().collect();
-        let twins =
-            SecondCopiesOperation::new(self.routing.as_deref(), (&self.bucket, &self.key), &ids)
-                .map_err(MigrationError::failed)?;
+        let place = (self.bucket.as_str(), self.key.as_str());
+        let twins = match &self.rules {
+            Some(rules) => SecondCopiesOperation::for_rules(rules, place, &ids),
+            None => SecondCopiesOperation::new(self.routing.as_deref(), place, &ids),
+        };
+        let twins = twins.map_err(MigrationError::failed)?;
         Ok(Next::Call(IoCall::child(twins)))
     }
 
@@ -518,6 +523,7 @@ impl DuplicatesOperation {
     ) -> Self {
         Self {
             routing,
+            rules: None,
             bucket: bucket.to_string(),
             key: key.to_string(),
             versions,
@@ -525,6 +531,18 @@ impl DuplicatesOperation {
             twins: Vec::new(),
             step: DuplicateStep::Twins,
             found: Vec::new(),
+        }
+    }
+
+    /// Looks for second copies under `rules`, such as all of a group's rules.
+    pub(crate) fn with_rules(
+        rules: Vec<BackendImport>,
+        place: (&str, &str),
+        versions: Vec<(Ulid, Vec<u8>)>,
+    ) -> Self {
+        Self {
+            rules: Some(rules),
+            ..Self::new(None, place, versions)
         }
     }
 

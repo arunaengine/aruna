@@ -9,12 +9,12 @@ use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    BLOB_LOCATIONS_KEYSPACE, BROKEN_VERSION_KEYSPACE, MANAGED_COPY_KEYSPACE,
+    BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BROKEN_VERSION_KEYSPACE, MANAGED_COPY_KEYSPACE,
 };
 use aruna_core::managed_copy::{COPY_PAGE_LIMIT, version_scope};
 use aruna_core::operation::Operation;
 use aruna_core::request_policy::PolicyRequestExtras;
-use aruna_core::rows::read_row;
+use aruna_core::rows::{PrefixPages, read_row};
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::backend_import::BackendImport;
@@ -28,11 +28,13 @@ use aruna_core::types::{GroupId, Key};
 use aruna_core::user::id::UserId;
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
+use ulid::Ulid;
 
 use crate::blob::import_rows::{ImportRowsError, SecondCopiesOperation, SecondCopy};
 use crate::blob::migration::broken::{broken_page, broken_rows};
 use crate::blob::migration::check::{CheckOutcome, CheckVersionError, CheckVersionOperation};
 use crate::blob::migration::shared::MigrationError;
+use crate::blob::unify::{Duplicate, DuplicatesOperation};
 use crate::replication::managed_read::LocalUserOperation;
 use crate::s3::imports::{ImportRuleError, ListImportsOperation};
 use crate::s3::object::delete::{
@@ -40,6 +42,9 @@ use crate::s3::object::delete::{
 };
 use crate::transfer::pinned::{PinnedError, RefusePinnedOperation, ReleaseGuards};
 use crate::transfer::release::BucketScope;
+
+/// Version rows of one key read per page while looking for files with a version's bytes.
+const VERSION_PAGE: usize = 256;
 
 type Turn<T> = Result<Next<T>, MigrationError>;
 
@@ -417,9 +422,9 @@ impl CleanBrokenOperation {
     }
 }
 
-/// Whether a version has a registered copy besides the object its location row names: a local
-/// copy on another place, or a linked file one of the group's import rules registered for it, a
-/// disabled storage's too. Without a location row every registered copy counts, its own included.
+/// Whether a version has a copy besides the object its location row names: a local copy on
+/// another place, a linked file of any import rule of the group, or a linked file of the same
+/// content another version of the key reads. Without a location row every registered copy counts.
 #[derive(Debug, PartialEq)]
 struct OtherCopiesOperation {
     group_id: GroupId,
@@ -427,6 +432,8 @@ struct OtherCopiesOperation {
     location: Option<BlobLocationKey>,
     own: Option<BackendLocation>,
     rules: Vec<BackendImport>,
+    versions: Option<PrefixPages>,
+    readers: Vec<(Ulid, Vec<u8>)>,
     step: CopiesStep,
 }
 
@@ -436,6 +443,8 @@ enum CopiesStep {
     Managed,
     Rules,
     Linked,
+    Versions,
+    Duplicates,
 }
 
 impl Operation for OtherCopiesOperation {
@@ -443,7 +452,7 @@ impl Operation for OtherCopiesOperation {
     type Error = MigrationError;
 
     fn first(&mut self) -> Turn<bool> {
-        let Some(location) = self.location.take() else {
+        let Some(location) = self.location.as_ref() else {
             return Ok(Next::Done(true));
         };
         let read = read_row(BLOB_LOCATIONS_KEYSPACE, location.to_bytes());
@@ -492,7 +501,20 @@ impl Operation for OtherCopiesOperation {
             }
             CopiesStep::Linked => {
                 let copies = result.child::<Vec<SecondCopy>, ImportRowsError>()??;
-                Ok(Next::Done(copies.iter().any(|(file, ..)| self.other(file))))
+                if copies.iter().any(|(file, ..)| self.other(file)) {
+                    return Ok(Next::Done(true));
+                }
+                let prefix = VersionKey::object_prefix(&self.key.bucket, &self.key.key)?;
+                let pages = PrefixPages::new(BLOB_VERSIONS_KEYSPACE, prefix, VERSION_PAGE);
+                let call = pages.call();
+                (self.versions, self.step) = (Some(pages), CopiesStep::Versions);
+                Ok(Next::Call(call))
+            }
+            CopiesStep::Versions => self.versions_read(result),
+            CopiesStep::Duplicates => {
+                let found = result.child::<Vec<Duplicate>, MigrationError>()??;
+                let same = found.iter().any(|duplicate| self.same_content(&duplicate.keep));
+                Ok(Next::Done(same))
             }
         }
     }
@@ -506,12 +528,43 @@ impl OtherCopiesOperation {
             location: version.location_key(),
             own: None,
             rules: Vec::new(),
+            versions: None,
+            readers: Vec::new(),
             step: CopiesStep::Location,
         }
     }
 
+    /// Collects the key's versions, then asks the copy unification whether another linked file
+    /// of the key holds this version's bytes on its storage.
+    fn versions_read(&mut self, result: IoResult) -> Turn<bool> {
+        let pages = self.versions.as_mut();
+        let pages = pages.ok_or_else(|| MigrationError::failed("the versions were not paged"))?;
+        for (row, value) in pages.take(result)? {
+            let version = VersionKey::from_bytes(row.as_ref())?;
+            if version.key == self.key.key {
+                self.readers.push((version.version_id, value.to_vec()));
+            }
+        }
+        if !pages.done() {
+            return Ok(Next::Call(pages.call()));
+        }
+        let place = (self.key.bucket.as_str(), self.key.key.as_str());
+        let (rules, readers) = (self.rules.clone(), std::mem::take(&mut self.readers));
+        let duplicates = DuplicatesOperation::with_rules(rules, place, readers);
+        self.step = CopiesStep::Duplicates;
+        Ok(Next::Call(IoCall::child(duplicates)))
+    }
+
     fn other(&self, location: &BackendLocation) -> bool {
         (self.own.as_ref()).is_none_or(|own| !location.same_object(own))
+    }
+
+    /// Whether `file` holds this version's bytes on the storage its copy uses.
+    fn same_content(&self, file: &BackendLocation) -> bool {
+        self.location.as_ref().is_some_and(|location| {
+            let hash = file.get_blake3() == Some(&location.blake3_hash[..]);
+            hash && file.backend == location.backend
+        })
     }
 }
 
@@ -665,14 +718,7 @@ mod tests {
         managed: Vec<BackendLocation>,
     ) -> (OtherCopiesOperation, Turn<bool>) {
         let key = VersionKey::new("bucket", "genes/a.faa", Ulid::from_bytes([7; 16]));
-        let version = BlobVersion::materialized(
-            [4; 32],
-            BackendRef::Group(import_rule().backend_id),
-            EncodingClass::Raw,
-            SystemTime::UNIX_EPOCH,
-            Default::default(),
-            None,
-        );
+        let version = linked_version();
         let mut copies = OtherCopiesOperation::new(import_rule().group_id, &key, &version);
         assert!(matches!(copies.first(), Ok(Next::Call(IoCall::Read(_)))));
         let own = own.map(|own| Value::from(own.to_bytes().unwrap()));
@@ -692,9 +738,24 @@ mod tests {
         (copies, turn)
     }
 
+    /// The version under test: raw bytes on the storage of the group's import rule.
+    fn linked_version() -> BlobVersion {
+        BlobVersion::materialized(
+            [4; 32],
+            BackendRef::Group(import_rule().backend_id),
+            EncodingClass::Raw,
+            SystemTime::UNIX_EPOCH,
+            Default::default(),
+            None,
+        )
+    }
+
     /// Answers the group's import rules, then the linked copies lookup with the registered
     /// `files`.
-    fn linked(mut copies: OtherCopiesOperation, files: Vec<BackendLocation>) -> Turn<bool> {
+    fn linked(
+        mut copies: OtherCopiesOperation,
+        files: Vec<BackendLocation>,
+    ) -> (OtherCopiesOperation, Turn<bool>) {
         let rules = vec![import_rule()];
         let turn = copies.next(answer::<_, ImportRuleError>(Ok(rules.clone())));
         let key = VersionKey::new("bucket", "genes/a.faa", Ulid::from_bytes([7; 16]));
@@ -709,7 +770,28 @@ mod tests {
                 (file, Key::from(index), key.version_id)
             })
             .collect();
-        copies.next(answer::<_, ImportRowsError>(Ok(found)))
+        let turn = copies.next(answer::<_, ImportRowsError>(Ok(found)));
+        (copies, turn)
+    }
+
+    /// Answers the key's versions, this one and another with the same record, then the copy
+    /// unification with `found`.
+    fn unified(mut copies: OtherCopiesOperation, found: Vec<Duplicate>) -> Turn<bool> {
+        let version = linked_version().to_bytes().unwrap();
+        let ids = [Ulid::from_bytes([7; 16]), Ulid::from_bytes([9; 16])];
+        let rows: Vec<(Key, Value)> = (ids.iter())
+            .map(|id| {
+                let row = VersionKey::new("bucket", "genes/a.faa", *id);
+                let row = row.to_bytes().unwrap();
+                (Key::from(row), Value::from(version.clone()))
+            })
+            .collect();
+        let turn = copies.next(IoResult::Page { rows, next: None });
+        let readers = ids.iter().map(|id| (*id, version.clone())).collect();
+        let place = ("bucket", "genes/a.faa");
+        let lookup = DuplicatesOperation::with_rules(vec![import_rule()], place, readers);
+        assert_eq!(turn, Ok(Next::Call(IoCall::child(lookup))));
+        copies.next(answer::<_, MigrationError>(Ok(found)))
     }
 
     #[test]
@@ -811,7 +893,7 @@ mod tests {
         let own = location("raw/01J_a.faa");
         let (copies, turn) = looking(Some(&own), vec![own.clone()]);
         assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-        let found = linked(copies, vec![own.clone(), location("raw/a.faa")]);
+        let (_, found) = linked(copies, vec![own.clone(), location("raw/a.faa")]);
         assert_eq!(found, Ok(Next::Done(true)));
     }
 
@@ -829,14 +911,50 @@ mod tests {
     fn own_copy_only() {
         let own = location("raw/01J_a.faa");
         let (copies, _) = looking(Some(&own), vec![own.clone()]);
-        assert_eq!(linked(copies, vec![own]), Ok(Next::Done(false)));
+        let (copies, turn) = linked(copies, vec![own]);
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Page { .. }))));
+        assert_eq!(unified(copies, Vec::new()), Ok(Next::Done(false)));
+    }
+
+    #[test]
+    fn same_content_found() {
+        // Another version of the key reads a linked file with these bytes on the same storage,
+        // which the copy unification can hand to this version.
+        let own = location("raw/01J_a.faa");
+        let (copies, _) = looking(Some(&own), vec![own.clone()]);
+        let (copies, _) = linked(copies, vec![own.clone()]);
+        let duplicate = Duplicate {
+            key: "genes/a.faa".to_string(),
+            keep: location("raw/a.faa"),
+            copies: vec![own],
+            versions: Vec::new(),
+            twins: Vec::new(),
+        };
+        assert_eq!(unified(copies, vec![duplicate]), Ok(Next::Done(true)));
+    }
+
+    #[test]
+    fn other_content_ignored() {
+        let own = location("raw/01J_a.faa");
+        let (copies, _) = looking(Some(&own), vec![own.clone()]);
+        let (copies, _) = linked(copies, vec![own]);
+        let mut other = location("raw/b.faa");
+        other.hashes = HashMap::from([(HASH_BLAKE3.to_string(), vec![5u8; 32])]);
+        let duplicate = Duplicate {
+            key: "genes/a.faa".to_string(),
+            keep: other.clone(),
+            copies: vec![other],
+            versions: Vec::new(),
+            twins: Vec::new(),
+        };
+        assert_eq!(unified(copies, vec![duplicate]), Ok(Next::Done(false)));
     }
 
     #[test]
     fn unknown_place_counts() {
         // Without a location row a registered file may be the version's own intact copy.
         let (copies, _) = looking(None, Vec::new());
-        let found = linked(copies, vec![location("raw/01J_a.faa")]);
+        let (_, found) = linked(copies, vec![location("raw/01J_a.faa")]);
         assert_eq!(found, Ok(Next::Done(true)));
     }
 
