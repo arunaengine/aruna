@@ -1842,6 +1842,41 @@ mod tests {
         assert!(account(&node.handle, set_id, range_id).await.is_none());
     }
 
+    #[tokio::test]
+    async fn cut_keeps_head() {
+        // A page cut right after a key's head leaves the head and its version to the next page,
+        // so a reclaim stopped between the two pages keeps the key whole.
+        use crate::distribution::test_store::{apply, has_row, write};
+        use aruna_core::structs::storage::distribution::inventory::{
+            head_position, version_position,
+        };
+        let node = Returning::new().await;
+        let set_id = node.record.set_id();
+        node.install(&node.record).await;
+        node.admit(Vec::new()).await.unwrap();
+        // 63 rows sort before the head of "b": "a00" with two versions, 30 more keys with one.
+        let keys = (0..31).map(|index| format!("a{index:02}"));
+        let keys = keys.chain(["a00".to_string(), "b".to_string()]);
+        for (seed, key) in (1..).zip(keys) {
+            let added = apply(&node.handle, write(set_id, &key, seed, 10)).await;
+            assert_eq!(added, Ok(true));
+        }
+        node.fence(1).await;
+        node.install(&node.away()).await;
+        // The open uploads, then the first inventory page of 64 rows.
+        assert_eq!(node.reclaim(2).await, Left::Waiting);
+        let gone = has_row(&node.handle, head_position(set_id, "a30")).await;
+        assert!(!gone, "the whole keys of the page are purged");
+        let head = has_row(&node.handle, head_position(set_id, "b")).await;
+        assert!(head, "the head at the cut stays");
+        let current = Ulid::from_bytes([33; 16]);
+        let version = version_position(set_id, "b", OriginalEpoch(1), 1, current);
+        let kept = has_row(&node.handle, version.clone()).await;
+        assert!(kept, "its version stays");
+        assert_eq!(node.reclaim(64).await, Left::Settled);
+        assert!(!has_row(&node.handle, version).await);
+    }
+
     #[test]
     fn reclaim_skips_return() {
         // Under the set's hold the reclaim reads the record before each page: a range the member
