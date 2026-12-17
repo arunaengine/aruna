@@ -726,7 +726,7 @@ fn marker_joins_publish() {
     let stored = hashed(test_location(UserId::default()));
     for confirmed in [false, true] {
         let mut shared = child(&marker);
-        shared.marker_copy = Some(stored.clone()).filter(|_| confirmed);
+        shared.marker_copy = confirmed.then_some(stored.clone());
         let row = Some(stored.to_bytes().unwrap().into());
         let turn = shared.marker_rows_read(vec![Some(pointer_row(2, None)), row, None]);
         assert_eq!(written(&turn)[0].0 == BLOB_LOCATIONS_KEYSPACE, !confirmed);
@@ -2154,7 +2154,7 @@ fn sealed_retry_replays() {
             storage_generation: 2,
         });
         let head = hashed(test_location(UserId::default()));
-        child.stored_copy = Some(head.clone()).filter(|_| confirmed);
+        child.stored_copy = confirmed.then_some(head.clone());
         (child.state, child.dedup_checked) = (PutObjectState::ReadDedupLocation, true);
         let turn = child.next(values(vec![Some(head.to_bytes().unwrap().into())]));
         let next = if confirmed {
