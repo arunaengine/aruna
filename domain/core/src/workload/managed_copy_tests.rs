@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{
-    CopyRequest, ManagedCopyError, ManagedCopyPage, ManagedCopyRemoval, check_serveable,
-    register_effect, scan_effect, split_serve_reads, transition_effect, validate_registration,
+    CopyRequest, ManagedCopyError, ManagedCopyPage, ManagedCopyRemoval, check_old_copy,
+    check_serveable, register_effect, scan_effect, split_serve_reads, transition_effect,
+    validate_registration,
 };
 use crate::effects::{Effect, IterStart, StorageEffect};
 use crate::events::{Event, StorageEvent};
@@ -439,4 +440,26 @@ fn caller_supplies_time() {
     };
     let stored = ManagedCopyRecord::from_bytes(value.as_ref()).expect("record decodes");
     assert_eq!(stored.registered_at_ms, 42);
+}
+
+#[test]
+fn repaired_copy_moves() {
+    // A repaired internal copy keeps older registrations under its location key while the row
+    // read with them names it; a linked copy still needs its exact path.
+    for linked in [false, true] {
+        let mut copy = record(ManagedCopyState::Registered);
+        copy.location.hashes.insert("blake3".to_string(), vec![7u8; 32]);
+        if linked {
+            copy.location.backend = BackendRef::Group(Ulid::from_bytes([6u8; 16]));
+            copy.location.storage_bucket = String::new();
+        }
+        let mut repaired = copy.location.clone();
+        repaired.backend_path = "objects/two".to_string();
+        let (value, row) = (copy.to_bytes().unwrap(), repaired.to_bytes().unwrap());
+        let check = |old: &BackendLocation| {
+            check_old_copy(Some(&value[..]), Some(&row[..]), Some(old)).map(|_| ())
+        };
+        assert_eq!(check(&repaired).is_ok(), !linked);
+        assert_eq!(check(&copy.location), Err(ManagedCopyError::Mismatched));
+    }
 }

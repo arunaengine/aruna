@@ -159,7 +159,7 @@ impl Operation for RewriteVersionOperation {
             RewriteState::Rewrite => self.handle_rewritten(result.event()?),
             RewriteState::ReadSettings => self.handle_settings(keyed(&result.values()?)),
             RewriteState::CheckVersion => self.handle_check(result.value()?),
-            RewriteState::CheckCopy => self.handle_copy(result.value()?),
+            RewriteState::CheckCopy => self.handle_copy(result.values()?),
             RewriteState::ReadTarget => self.handle_target(result.value()?),
             RewriteState::WriteRows => {
                 result.done()?;
@@ -440,14 +440,19 @@ impl RewriteVersionOperation {
             return self.read_target();
         };
         let key = ManagedCopyKey::new(self.version_key.clone(), old.backend.clone());
+        let reads = vec![
+            (MANAGED_COPY_KEYSPACE, key.to_bytes()?.into()),
+            (BLOB_LOCATIONS_KEYSPACE, old.location_key()?.to_bytes().into()),
+        ];
         self.state = RewriteState::CheckCopy;
-        Ok(Next::Call(read_row(MANAGED_COPY_KEYSPACE, key.to_bytes()?)))
+        Ok(Next::Call(IoCall::Read(reads)))
     }
 
     /// A governed version moves only while its registration names the old copy and may serve.
-    fn handle_copy(&mut self, value: Option<Value>) -> Step {
-        let value = value.as_ref().map(|value| value.as_ref());
-        self.copy = Some(check_old_copy(value, self.old.as_ref())?);
+    fn handle_copy(&mut self, values: Vec<Option<Value>>) -> Step {
+        let mut values = values.into_iter();
+        let (copy, stored) = (values.next().flatten(), values.next().flatten());
+        self.copy = Some(check_old_copy(copy.as_deref(), stored.as_deref(), self.old.as_ref())?);
         self.read_target()
     }
 

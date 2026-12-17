@@ -123,14 +123,24 @@ pub fn transition_effect(
     }))
 }
 
-/// The serveable registration in `value`, refused unless it names the same object as `old`. A
-/// governed version moves only while its registration names the old copy and may serve.
+/// The serveable registration in `value`, refused unless it names `old` and `stored`, the
+/// location row read in the same transaction, still names `old`. A governed version moves only
+/// while its registration names the old copy and may serve.
 pub fn check_old_copy(
     value: Option<&[u8]>,
+    stored: Option<&[u8]>,
     old: Option<&BackendLocation>,
 ) -> Result<ManagedCopyRecord, ManagedCopyError> {
     let copy = check_serveable(value)?;
-    if !old.is_some_and(|old| copy.location.same_object(old)) {
+    let stored = stored.map(BackendLocation::from_bytes).transpose()?;
+    let old = old.filter(|old| stored.is_some_and(|stored| stored.same_object(old)));
+    let old = old.ok_or(ManagedCopyError::Mismatched)?;
+    // A repaired internal copy keeps the registrations of older versions under its location key.
+    let named = match old.is_external() || old.format.bucket_key().is_some() {
+        true => copy.location.same_object(old),
+        false => old.location_key().is_ok_and(|key| copy.location.location_key() == Ok(key)),
+    };
+    if !named {
         return Err(ManagedCopyError::Mismatched);
     }
     Ok(copy)

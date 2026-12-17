@@ -481,6 +481,7 @@ fn governed_moves_registration() {
     };
     assert_eq!(reads[0].0, MANAGED_COPY_KEYSPACE);
     let old = operation.old.clone().unwrap();
+    let row = Some(old.to_bytes().unwrap().into());
     let copy = ManagedCopyRecord::new(
         operation.version_key.clone(),
         iroh::SecretKey::from_bytes(&[9; 32]).public(),
@@ -490,8 +491,10 @@ fn governed_moves_registration() {
         ManagedCopyState::Registered,
     )
     .unwrap();
+    // The location row is read again with the registration.
+    let registered = Some(copy.to_bytes().unwrap().into());
     operation
-        .next(read_result(Some(copy.to_bytes().unwrap())))
+        .next(IoResult::Values(vec![registered, row]))
         .unwrap();
 
     let effects = operation.next(read_result(None));

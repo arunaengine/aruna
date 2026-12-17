@@ -247,7 +247,7 @@ impl Operation for MigrateVersionOperation {
             MigrateState::ScanRules => self.handle_rules(result.page()?),
             MigrateState::FenceTarget => self.handle_fence(result.value()?),
             MigrateState::CheckVersion => self.handle_check(result.value()?),
-            MigrateState::CheckCopy => self.handle_copy(result.value()?),
+            MigrateState::CheckCopy => self.handle_copy(result.values()?),
             MigrateState::ReadTarget => self.handle_target(result.values()?),
             MigrateState::ReadPeerIntents => self.handle_peers(result.page()?.0),
             MigrateState::WriteRows => self.handle_rows(result),
@@ -1174,16 +1174,20 @@ impl MigrateVersionOperation {
             return self.read_target();
         };
         let key = ManagedCopyKey::new(self.version_key.clone(), old.backend.clone());
-        let key = key.to_bytes()?;
-        self.read(MigrateState::CheckCopy, MANAGED_COPY_KEYSPACE, key)
+        let reads = vec![
+            (MANAGED_COPY_KEYSPACE, key.to_bytes()?.into()),
+            (BLOB_LOCATIONS_KEYSPACE, old.location_key()?.to_bytes().into()),
+        ];
+        self.call(MigrateState::CheckCopy, IoCall::Read(reads))
     }
 
     /// A governed version moves only while its registration names the old copy and may
     /// serve; the placement the gate admitted stays the same, since the backend does not change.
     /// A copy that cannot serve yet fails, so a retry pass moves it after revalidation.
-    fn handle_copy(&mut self, value: Option<Value>) -> Turn {
-        let value = value.as_ref().map(|value| value.as_ref());
-        self.copy = Some(check_old_copy(value, self.old.as_ref())?);
+    fn handle_copy(&mut self, values: Vec<Option<Value>>) -> Turn {
+        let mut values = values.into_iter();
+        let (copy, stored) = (values.next().flatten(), values.next().flatten());
+        self.copy = Some(check_old_copy(copy.as_deref(), stored.as_deref(), self.old.as_ref())?);
         self.read_target()
     }
 
