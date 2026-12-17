@@ -1591,7 +1591,9 @@ fn lineage_accounts(snapshot: &DistributionSnapshot, range: &KeyRange) -> IoCall
     let mut next = range.lineage;
     while let Some(id) = next.filter(|id| !ids.contains(id)) {
         ids.push(id);
-        next = snapshot.retired_range(id).and_then(|retired| retired.lineage);
+        next = snapshot
+            .retired_range(id)
+            .and_then(|retired| retired.lineage);
     }
     let set_id = snapshot.set_id();
     let reads = (ids.into_iter())
@@ -1988,8 +1990,12 @@ mod tests {
         let left = node.reclaim(64).await;
         assert_eq!(left, Left::Settled, "the return ends the reclaim");
         let stored = async |version_id: Ulid| {
-            let key = VersionKey::new("spire", "k", version_id).to_bytes().unwrap();
-            get(&node.handle, BLOB_VERSIONS_KEYSPACE, key).await.is_some()
+            let key = VersionKey::new("spire", "k", version_id)
+                .to_bytes()
+                .unwrap();
+            get(&node.handle, BLOB_VERSIONS_KEYSPACE, key)
+                .await
+                .is_some()
         };
         let current = stored(versions[69]).await;
         assert!(current, "the current version stays");
@@ -2014,7 +2020,9 @@ mod tests {
         use aruna_blob::blob::BlobHandler;
         use aruna_core::structs::storage::blob::{Backend, BackendConfig};
         let local = aruna_runner::testing::local_net();
-        let net = aruna_p2p::NetHandle::new(local, handle.clone()).await.unwrap();
+        let net = aruna_p2p::NetHandle::new(local, handle.clone())
+            .await
+            .unwrap();
         let config = BackendConfig {
             backend_type: Backend::FileSystem,
             bucket_prefix: Some("aruna_".to_string()),

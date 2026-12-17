@@ -227,7 +227,10 @@ fn markers_carry_revision() {
     // so a newer revision's marker differs from the one a running pass read.
     use crate::keyspaces::{CATCH_UP_KEYSPACE, DISTRIBUTION_LIFECYCLE_KEYSPACE};
     let mut head = active();
-    assert!(head.markers().is_empty(), "a settled record needs no marker");
+    assert!(
+        head.markers().is_empty(),
+        "a settled record needs no marker"
+    );
     head.config.members[1].state = MemberState::Leaving;
     head.lifecycle.fills.push(RangeFill {
         fill_id: Ulid::from_bytes([40; 16]),
