@@ -213,7 +213,10 @@ fn degraded_names_coordinator() {
         (Some(40), Some(4096))
     );
     assert_eq!(walked.state.as_deref(), Some("finishing"));
-    assert!(walked.admitted && !unknown.admitted, "a refused admission shows");
+    assert!(
+        walked.admitted && !unknown.admitted,
+        "a refused admission shows"
+    );
     assert_eq!(
         (unknown.copied_versions, unknown.state.as_deref()),
         (None, None)
