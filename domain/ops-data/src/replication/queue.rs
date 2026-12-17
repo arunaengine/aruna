@@ -11,7 +11,7 @@ use aruna_core::operation::Operation;
 use aruna_core::rows::read_row;
 use aruna_core::structs::storage::replication_queue::{
     BlobJobRecord, ReplicateScopeInput, blob_job_entry, blob_job_key, blob_job_preferred,
-    schedule_blob_drain,
+    key_relationship, schedule_blob_drain,
 };
 use aruna_core::types::{Key, KeySpace, Value};
 use aruna_core::user::id::UserId;
@@ -244,8 +244,13 @@ impl Operation for JobStatsOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, BlobQueueError> {
         let (values, next) = result.page()?;
-        for (_, value) in values {
-            let record = BlobJobRecord::from_bytes(value.as_ref())?;
+        let asked = self.relationship_id;
+        for (key, value) in values {
+            // A kept unreadable job fails the count only when its key may name this relationship.
+            let record = match BlobJobRecord::from_bytes(value.as_ref()) {
+                Err(_) if key_relationship(&key).is_some_and(|id| id != Some(asked)) => continue,
+                record => record?,
+            };
             if record.relationship_id == Some(self.relationship_id) {
                 self.pending = self.pending.saturating_add(1);
                 let enqueued = record.enqueued_at_ms;

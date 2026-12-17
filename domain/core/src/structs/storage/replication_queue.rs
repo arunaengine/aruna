@@ -291,6 +291,14 @@ pub fn blob_job_key(record: &BlobJobRecord) -> Result<Key, ConversionError> {
     Ok(ByteView::from(key))
 }
 
+/// The relationship a job key names, read from the key alone; `None` when the key does not
+/// decode.
+pub fn key_relationship(key: &[u8]) -> Option<Option<Ulid>> {
+    type Head = (ReplicationMode, String, ReplicateScopeTarget, NodeId, Option<bool>, Option<Ulid>);
+    let identity = key.strip_prefix(b"v1")?;
+    postcard::take_from_bytes::<Head>(identity).ok().map(|(head, _)| head.5)
+}
+
 /// Key prefixes of the jobs and live obligations queued for `bucket`.
 pub fn queued_prefixes(bucket: &str) -> Result<[(&'static str, Vec<u8>); 3], ConversionError> {
     let key = |identity: Vec<u8>| [b"v1".to_vec(), identity].concat();

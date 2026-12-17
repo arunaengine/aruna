@@ -3265,3 +3265,20 @@ fn job_stats_pages() {
     assert!(wrong.next(IoResult::Done).is_err());
     assert!(wrong.abort().is_empty());
 }
+
+#[test]
+fn stats_skip_unreadable() {
+    // An unreadable job of another relationship is skipped; one of the asked relationship
+    // still fails, so the relationship never reads as caught up.
+    let asked = Ulid::from_parts(7, 7);
+    let stats = |relationship_id| {
+        let mut record = BlobJobRecord::new(on_demand_input(), None, 1, Ulid::generate());
+        record.relationship_id = relationship_id;
+        let rows = vec![(blob_job_key(&record).unwrap(), Value::from(vec![0xff]))];
+        let mut operation = JobStatsOperation::new(asked);
+        operation.first().unwrap();
+        operation.next(IoResult::Page { rows, next: None })
+    };
+    assert_eq!(stats(Some(Ulid::from_parts(8, 8))), Ok(Next::Done((0, None))));
+    assert!(stats(Some(asked)).is_err());
+}
