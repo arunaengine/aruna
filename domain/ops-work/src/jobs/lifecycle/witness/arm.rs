@@ -226,7 +226,7 @@ impl Operation for ArmFamilyOperation {
                             error = %error,
                             "Realm config unavailable; witness fallback not armed"
                         );
-                        return Ok(Next::Done(()));
+                        return Err(config_failure(error));
                     }
                 };
                 let Some(view) = FamilyView::resolve(&config, self.realm_id, family) else {
@@ -234,7 +234,7 @@ impl Operation for ArmFamilyOperation {
                         ?family,
                         "Family placement unresolved; witness fallback not armed"
                     );
-                    return Ok(Next::Done(()));
+                    return Err(LifecycleError::NotHolder);
                 };
                 self.holders = view.holders().to_vec();
                 self.base_delay_ms = config.compute.witness_delay_ms;
@@ -405,6 +405,25 @@ impl Operation for ChangeDeadlineOperation {
     }
 }
 
+/// The typed failure of a realm config read, so an arm that could not read it never succeeds.
+fn config_failure(error: GetConfigError) -> LifecycleError {
+    match error {
+        GetConfigError::StorageError(error) => error.into(),
+        GetConfigError::ConversionError(error) => error.into(),
+        GetConfigError::DocumentNotFound => LifecycleError::RealmConfigMissing,
+        GetConfigError::NotFinished => LifecycleError::NotFinished,
+        GetConfigError::UnexpectedEvent {
+            state,
+            expected,
+            got,
+        } => LifecycleError::UnexpectedEvent {
+            state,
+            expected,
+            got,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,6 +463,25 @@ mod tests {
             rank: 1,
         };
         assert_eq!(arming(Some(earlier)), Ok(Next::Done(())));
+    }
+
+    // An arm that cannot read the realm config fails instead of reporting an armed family.
+    #[test]
+    fn fails_without_config() {
+        use aruna_core::calls::ChildOutcome;
+        let fixture = Family::new([4u8; 32]);
+        let (family, local) = (fixture.family(), fixture.holder.public());
+        let mut operation = ArmFamilyOperation::new(family, local, fixture.config.realm_id, 1_000);
+        assert!(matches!(
+            operation.first(),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        let missing = Err::<RealmConfigDocument, _>(GetConfigError::DocumentNotFound);
+        let answer = IoResult::Child(ChildOutcome::new(missing));
+        assert_eq!(
+            operation.next(answer),
+            Err(LifecycleError::RealmConfigMissing)
+        );
     }
 
     #[test]
