@@ -1475,8 +1475,8 @@ fn worked(left: Left, budget: usize) -> Next<Worked> {
 }
 
 /// The ranges `member` fenced and gave away, split children included, and whether each keeps
-/// its copies without it: not moving, listed members ready, as many byte holders as at the
-/// fence. An `all` coverage member keeps its records, so it gives nothing away.
+/// its copies without it: not moving, listed members ready, as many filled byte holders as at
+/// the fence. An `all` coverage member keeps its records, so it gives nothing away.
 fn given_away<'a>(
     snapshot: &'a DistributionSnapshot,
     fence: &LocalFence,
@@ -1500,6 +1500,7 @@ fn given_away<'a>(
                 .byte_holders(range, Some(member.member_id))
                 .into_iter())
             .filter(|holder| holder.state == MemberState::Ready)
+            .filter(|holder| !snapshot.filling(range.range_id, holder.member_id))
             .count();
             given.push((
                 range,
@@ -1627,9 +1628,10 @@ mod tests {
 
     #[test]
     fn reclaim_awaits_copies() {
-        // A range given away is purged only once it has its copies again, split children too.
+        // A range given away is purged only once its copies are filled again, split children too.
         use crate::distribution::test_record::member;
         use aruna_core::structs::storage::distribution::fence::RangeFence;
+        use aruna_core::structs::storage::distribution::snapshot::RangeFill;
         let (mut snapshot, _) = crate::distribution::test_record::replicated(true, 1);
         let parent = snapshot.config.ranges[0].range_id;
         let child = &mut snapshot.config.ranges[0];
@@ -1658,6 +1660,23 @@ mod tests {
             given_away(&snapshot, &fence, &former)[0].1,
             "one copy is enough now"
         );
+        fence.copies = vec![(parent, 2)];
+        let mut copy = snapshot.member(member(2)).unwrap().clone();
+        copy.member_id = member(3);
+        snapshot.config.members.push(copy);
+        snapshot.config.ranges[0].replicas.push(member(3));
+        snapshot.lifecycle.fills.push(RangeFill {
+            fill_id: Ulid::from_bytes([62; 16]),
+            range_id: child_id,
+            member_id: member(3),
+            admitted: false,
+        });
+        let held = |snapshot: &DistributionSnapshot| !given_away(snapshot, &fence, &former)[0].1;
+        assert!(held(&snapshot), "an unadmitted replacement does not count");
+        snapshot.lifecycle.fills[0].admitted = true;
+        assert!(held(&snapshot), "a replacement still filling does not count");
+        snapshot.lifecycle.fills.clear();
+        assert!(!held(&snapshot), "a filled replacement counts");
         let mut all = former.clone();
         all.coverage = MetadataCoverage::All;
         assert!(given_away(&snapshot, &fence, &all).is_empty());
