@@ -638,7 +638,8 @@ impl OtherCopiesOperation {
             return Err(MigrationError::failed("an import layout was not read"));
         }
         let (key, id) = (self.key.key.as_str(), self.key.version_id);
-        for (rule, stored) in self.rules.iter().zip(values.chunks_exact(2)) {
+        let (pairs, _) = values.as_chunks::<2>();
+        for (rule, stored) in self.rules.iter().zip(pairs) {
             let rest = key.strip_prefix(&rule.key_prefix).unwrap_or_default();
             let mapping = stored[0].as_deref().map(DiscoveryRules::from_bytes);
             let mapping = mapping.transpose()?.unwrap_or_default().rules;
