@@ -402,11 +402,16 @@ on the owning group's admin path, as for the bucket's storage settings.
   storage has at its place again is not deleted and leaves the list (`healed`); the existence
   request reads no bytes. A file whose storage cannot answer stays listed and counts in `kept`.
 - A version is not deleted while this node records another place for its bytes; it stays listed
-  and counts in `kept`. Such a place is a copy registered elsewhere (a local copy, or a file a
-  linked storage import registered for it, also on a disabled storage), the file it was imported
-  from when that is not its lost file, or another version of the same key with the same content.
-  Without a record of its copy (`missing_record`) any registration keeps it, its own included.
-  The cleanup asks no storage about these places, and a lookup that fails keeps the version.
+  and counts in `kept`. Such a place is a local copy elsewhere, a file a linked storage import
+  registered for the version (also on a disabled storage), the file it was imported from when that
+  is not its lost file, or another version of the same key with the same content. Import
+  registrations are found among the import rows a key rename moved to the key, and among the rows
+  of the bucket's linked storages whose path starts with a path the rule gives the key: its
+  imported file, or a file of its current or an earlier write pattern, so a tagged copy counts as
+  well. A key inside a folder of a discovery mapping keeps its versions, because its files may
+  have any path. Without a record of its copy (`missing_record`) any registration keeps it, its
+  own included. The cleanup asks no storage about these places, and a lookup that fails keeps the
+  version.
 - So two versions of a key with the same content keep each other even when both files are lost;
   delete such a version on purpose with an S3 `DeleteObject` that names its version id. The same
   bytes under another key are not looked for.

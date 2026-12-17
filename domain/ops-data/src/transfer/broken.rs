@@ -9,7 +9,9 @@ use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BROKEN_VERSION_KEYSPACE, MANAGED_COPY_KEYSPACE,
+    BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BROKEN_VERSION_KEYSPACE,
+    IMPORT_DISCOVERY_KEYSPACE, IMPORT_PATTERN_KEYSPACE, IMPORTED_OBJECT_KEYSPACE,
+    MANAGED_COPY_KEYSPACE,
 };
 use aruna_core::managed_copy::{COPY_PAGE_LIMIT, version_scope};
 use aruna_core::operation::Operation;
@@ -17,13 +19,16 @@ use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::rows::{PrefixPages, read_row};
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
 use aruna_core::structs::identity::realm::{RealmId, RealmNodeKind};
-use aruna_core::structs::storage::backend_import::BackendImport;
+use aruna_core::structs::storage::backend_import::{
+    BackendImport, ImportedObject, object_key, object_prefix, read_patterns,
+};
 use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobLocationKey, BlobVersion, BucketInfo, ManagedCopyRecord,
     VersionKey, object_permission_path,
 };
 use aruna_core::structs::storage::broken::BrokenVersion;
 use aruna_core::structs::storage::bucket_metadata::RELEASE_TAG;
+use aruna_core::structs::storage::discovery::DiscoveryRules;
 use aruna_core::structs::storage::origin::VersionOrigin;
 use aruna_core::types::{GroupId, Key};
 use aruna_core::user::id::UserId;
@@ -43,7 +48,7 @@ use crate::s3::object::delete::{
 use crate::transfer::pinned::{PinnedError, RefusePinnedOperation, ReleaseGuards};
 use crate::transfer::release::BucketScope;
 
-/// Version rows of one key read per page while looking for one with the same content.
+/// Rows read per page while looking through the versions and import rows of one key.
 const VERSION_PAGE: usize = 256;
 
 type Turn<T> = Result<Next<T>, MigrationError>;
@@ -468,8 +473,8 @@ impl NodeRole {
 }
 
 /// Whether this node records another place for a version's bytes: a copy registered elsewhere,
-/// the file it was imported from, or another version of its key with the same content. It asks
-/// no storage; a version it cannot judge counts as recorded elsewhere.
+/// the file it was imported from, another version of its key with the same content, or an import
+/// row naming it for another file. It asks no storage; one it cannot judge counts as recorded.
 #[derive(Debug, PartialEq)]
 struct OtherCopiesOperation {
     key: VersionKey,
@@ -480,6 +485,9 @@ struct OtherCopiesOperation {
     own: Option<BackendLocation>,
     rules: Vec<BackendImport>,
     versions: Option<PrefixPages>,
+    /// Import rows to scan for the version's files, each with the row of its broken file.
+    scans: VecDeque<(Key, Option<Key>)>,
+    files: Option<(PrefixPages, Option<Key>)>,
     step: CopiesStep,
 }
 
@@ -489,6 +497,8 @@ enum CopiesStep {
     Managed,
     Linked,
     Versions,
+    Layouts,
+    Files,
 }
 
 impl Operation for OtherCopiesOperation {
@@ -552,6 +562,8 @@ impl Operation for OtherCopiesOperation {
                 Ok(Next::Call(call))
             }
             CopiesStep::Versions => self.versions_read(result),
+            CopiesStep::Layouts => self.layouts_read(result),
+            CopiesStep::Files => self.files_read(result),
         }
     }
 }
@@ -572,6 +584,8 @@ impl OtherCopiesOperation {
             own: None,
             rules,
             versions: None,
+            scans: VecDeque::new(),
+            files: None,
             step: CopiesStep::Location,
         }
     }
@@ -593,7 +607,98 @@ impl OtherCopiesOperation {
                 return Ok(Next::Done(true));
             }
         }
-        Ok(next.map_or(Next::Done(false), Next::Call))
+        match next {
+            Some(call) => Ok(Next::Call(call)),
+            None => self.read_layouts(),
+        }
+    }
+
+    /// Reads the mapping and the earlier patterns of each rule that may hold a file of the key.
+    fn read_layouts(&mut self) -> Turn<bool> {
+        let key = &self.key.key;
+        self.rules.retain(|rule| key.starts_with(&rule.key_prefix));
+        if self.rules.is_empty() {
+            return Ok(Next::Done(false));
+        }
+        let reads = (self.rules.iter())
+            .flat_map(|rule| {
+                let patterns = (IMPORT_PATTERN_KEYSPACE, object_prefix(rule.import_id));
+                [(IMPORT_DISCOVERY_KEYSPACE, rule.key()), patterns]
+            })
+            .collect();
+        self.step = CopiesStep::Layouts;
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    /// Plans scans of the import rows under the paths a rule gives the key's files: its imported
+    /// file and what its write patterns name. A mapping that may move them keeps the version.
+    fn layouts_read(&mut self, result: IoResult) -> Turn<bool> {
+        let values = result.values()?;
+        if values.len() != 2 * self.rules.len() {
+            return Err(MigrationError::failed("an import layout was not read"));
+        }
+        let (key, id) = (self.key.key.as_str(), self.key.version_id);
+        for (rule, stored) in self.rules.iter().zip(values.chunks_exact(2)) {
+            let rest = key.strip_prefix(&rule.key_prefix).unwrap_or_default();
+            let mapping = stored[0].as_deref().map(DiscoveryRules::from_bytes);
+            let mapping = mapping.transpose()?.unwrap_or_default().rules;
+            if mapping.iter().any(|item| rest.starts_with(&item.folder)) {
+                return Ok(Next::Done(true));
+            }
+            let imported = format!("{}{rest}", rule.backend_prefix);
+            let mut paths = vec![(imported, rule.backend_id)];
+            let earlier = read_patterns(stored[1].as_deref())?;
+            for write_pattern in std::iter::once(rule.write_pattern.clone()).chain(earlier) {
+                let written = BackendImport {
+                    write_pattern,
+                    ..rule.clone()
+                };
+                if let Some(path) = written.plain_path(key, id) {
+                    paths.push((path, written.write_backend()));
+                }
+            }
+            for (path, backend) in paths {
+                let prefix = object_key(rule.import_id, &path);
+                let own = (self.own.as_ref())
+                    .filter(|own| own.backend == BackendRef::Group(backend))
+                    .map(|own| object_key(rule.import_id, &own.backend_path));
+                let covered = (self.scans.iter())
+                    .any(|(from, mine)| prefix.starts_with(from) && *mine == own);
+                if !covered {
+                    self.scans.push_back((prefix, own));
+                }
+            }
+        }
+        self.next_scan()
+    }
+
+    fn next_scan(&mut self) -> Turn<bool> {
+        let Some((prefix, own)) = self.scans.pop_front() else {
+            return Ok(Next::Done(false));
+        };
+        let pages = PrefixPages::new(IMPORTED_OBJECT_KEYSPACE, prefix, VERSION_PAGE);
+        let call = pages.call();
+        (self.files, self.step) = (Some((pages, own)), CopiesStep::Files);
+        Ok(Next::Call(call))
+    }
+
+    /// Keeps the version when an import row names it for a file other than its broken one.
+    fn files_read(&mut self, result: IoResult) -> Turn<bool> {
+        let files = self.files.as_mut();
+        let files = files.ok_or_else(|| MigrationError::failed("the files were not paged"))?;
+        let rows = files.0.take(result)?;
+        let next = (!files.0.done()).then(|| files.0.call());
+        let own = files.1.clone();
+        for (row, value) in rows {
+            let record = ImportedObject::from_bytes(value.as_ref())?;
+            if record.version_id == self.key.version_id && own.as_ref() != Some(&row) {
+                return Ok(Next::Done(true));
+            }
+        }
+        match next {
+            Some(call) => Ok(Next::Call(call)),
+            None => self.next_scan(),
+        }
     }
 
     fn other(&self, location: &BackendLocation) -> bool {
@@ -618,6 +723,7 @@ mod tests {
     use aruna_core::structs::checksum::HASH_BLAKE3;
     use aruna_core::structs::storage::blob::{BackendRef, ManagedCopyState};
     use aruna_core::structs::storage::broken::BrokenReason;
+    use aruna_core::structs::storage::discovery::DiscoveryRule;
     use aruna_core::structs::storage::format::{Compression, EncodingClass, StoredFormat};
     use aruna_core::types::Value;
     use std::collections::HashMap;
@@ -863,6 +969,32 @@ mod tests {
         copies.next(IoResult::Page { rows, next })
     }
 
+    /// Answers the layout read of the import rule, with `mapping` as its discovery rule.
+    fn layouts(copies: &mut OtherCopiesOperation, mapping: Option<DiscoveryRule>) -> Turn<bool> {
+        let mapping = mapping.map(|rule| DiscoveryRules { rules: vec![rule] });
+        let mapping = mapping.map(|rules| Value::from(rules.to_bytes().unwrap()));
+        copies.next(IoResult::Values(vec![mapping, None]))
+    }
+
+    /// Answers a page of the import rule's rows: each of `files` names version 7 of the key.
+    fn imported(copies: &mut OtherCopiesOperation, files: Vec<&str>) -> Turn<bool> {
+        let id = Ulid::from_bytes([7; 16]);
+        let rows = (files.into_iter())
+            .map(|path| {
+                let row = ImportedObject::written(id, "genes/a.faa".to_string(), 4, None);
+                let key = object_key(import_rule().import_id, path);
+                (key, Value::from(row.to_bytes().unwrap()))
+            })
+            .collect();
+        copies.next(IoResult::Page { rows, next: None })
+    }
+
+    /// The first page of the import rule's rows under `path`.
+    fn scan(path: &str) -> IoCall {
+        let prefix = object_key(import_rule().import_id, path);
+        PrefixPages::new(IMPORTED_OBJECT_KEYSPACE, prefix, VERSION_PAGE).call()
+    }
+
     #[test]
     fn spent_scan_exhausted() {
         let done = cleaner(10, 0).first();
@@ -1043,14 +1175,18 @@ mod tests {
 
     #[test]
     fn nothing_recorded() {
-        // Only the lost file's own registrations and a version with other bytes.
-        let own = location("raw/x.txt", 7);
-        let version = linked_version(4, Some("raw/x.txt"));
+        // Only the lost file's own registrations and import row, and a version with other bytes.
+        let own = location("raw/genes/a.faa", 7);
+        let version = linked_version(4, Some("raw/genes/a.faa"));
         let (mut copies, _) = looking(&version, Some(&own));
         managed(&mut copies, vec![own.clone()]).unwrap();
         linked(&mut copies, vec![own.clone()]).unwrap();
         let versions = vec![(7, version), (9, linked_version(5, None))];
-        let found = paged(&mut copies, versions, None);
+        paged(&mut copies, versions, None).unwrap();
+        // The written file's name extends the imported one, so one scan covers both.
+        let turn = layouts(&mut copies, None);
+        assert_eq!(turn, Ok(Next::Call(scan("raw/genes/a.faa"))));
+        let found = imported(&mut copies, vec!["raw/genes/a.faa"]);
         assert_eq!(found, Ok(Next::Done(false)));
     }
 
@@ -1079,6 +1215,66 @@ mod tests {
         assert_eq!(turn, Ok(Next::Call(IoCall::child(lookup.unwrap()))));
         let second = location("raw/x.txt", 2);
         let found = linked(&mut copies, vec![own.clone(), second]);
+        assert_eq!(found, Ok(Next::Done(true)));
+    }
+
+    #[test]
+    fn tagged_copy_kept() {
+        // A run registered the file's bytes copied under the version's tag, without an index row.
+        let own = location("raw/genes/a.faa", 7);
+        let version = linked_version(4, Some("raw/genes/a.faa"));
+        let (mut copies, _) = looking(&version, Some(&own));
+        managed(&mut copies, vec![own.clone()]).unwrap();
+        linked(&mut copies, Vec::new()).unwrap();
+        let turn = paged(&mut copies, vec![(7, version)], None);
+        let rule = import_rule();
+        let reads = vec![
+            (IMPORT_DISCOVERY_KEYSPACE, rule.key()),
+            (IMPORT_PATTERN_KEYSPACE, object_prefix(rule.import_id)),
+        ];
+        assert_eq!(turn, Ok(Next::Call(IoCall::Read(reads))));
+        layouts(&mut copies, None).unwrap();
+        let copied = format!("raw/genes/a.faa~{}", Ulid::from_bytes([7; 16]));
+        let found = imported(&mut copies, vec!["raw/genes/a.faa", copied.as_str()]);
+        assert_eq!(found, Ok(Next::Done(true)));
+    }
+
+    #[test]
+    fn moved_copy_kept() {
+        // A move gave the version, kept in Aruna's layout, its file in a new linked folder.
+        let own = location(&format!("aruna/{}", Ulid::from_bytes([1; 16])), 7);
+        let mut rule = import_rule();
+        rule.write_prefix = Some("linked/".to_string());
+        let version = linked_version(4, None);
+        let mut copies = OtherCopiesOperation::new(&version_key(7), &version, vec![rule]);
+        copies.first().unwrap();
+        let row = Value::from(own.to_bytes().unwrap());
+        copies.next(IoResult::Values(vec![Some(row)])).unwrap();
+        managed(&mut copies, vec![own.clone()]).unwrap();
+        linked(&mut copies, Vec::new()).unwrap();
+        paged(&mut copies, vec![(7, version)], None).unwrap();
+        layouts(&mut copies, None).unwrap();
+        let moved = format!("linked/genes/a.faa~{}", Ulid::from_bytes([7; 16]));
+        let turn = imported(&mut copies, Vec::new());
+        assert_eq!(turn, Ok(Next::Call(scan(&moved))));
+        let found = imported(&mut copies, vec![moved.as_str()]);
+        assert_eq!(found, Ok(Next::Done(true)));
+    }
+
+    #[test]
+    fn mapped_folder_kept() {
+        // A mapping may give the key's files another storage folder, so they are not looked for.
+        let own = location("raw/genes/a.faa", 7);
+        let version = linked_version(4, None);
+        let (mut copies, _) = looking(&version, Some(&own));
+        managed(&mut copies, vec![own.clone()]).unwrap();
+        linked(&mut copies, Vec::new()).unwrap();
+        paged(&mut copies, vec![(7, version)], None).unwrap();
+        let mapping = DiscoveryRule {
+            pattern: "fasta/{name}".to_string(),
+            folder: "genes/".to_string(),
+        };
+        let found = layouts(&mut copies, Some(mapping));
         assert_eq!(found, Ok(Next::Done(true)));
     }
 
