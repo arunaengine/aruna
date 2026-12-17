@@ -7,14 +7,16 @@ use crate::bundle::{CONFIG_KEYSPACE, CONTENT_KEYSPACE, MANIFEST_KEYSPACE, NODE_K
 use crate::bundle::{check_bundle, config_root, content_root};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
+use crate::migrate::floor_repair::clock_floor;
 use crate::migrate::node_layout::{refuse_newer, stored_layout};
 use crate::storage::{
     ImportKeyspaceState, ensure_target_path, keyspace_name, publish_dir, staging_dir, sync_dir,
     sync_dirs,
 };
+use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
 use aruna_core::keyspaces::NFS_STATE_KEYSPACE;
 use aruna_core::keyspaces::{CHECK_QUEUE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE};
-use aruna_core::node::state::restored_row;
+use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, decode_floor, encode_floor, restored_row};
 use aruna_core::structs::storage::broken::StorageCheck;
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, PendingCloseRecord, STAGE_TAG, VfsRecord};
 use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, PREFIXES};
@@ -248,6 +250,7 @@ fn restore_into(
     refuse_newer_backup(&databases[0])?;
     queue_checks(&databases[0])?;
     mark_restored(&databases[0])?;
+    raise_floor(&databases[0])?;
     for database in &databases {
         database.persist(PersistMode::SyncAll)?;
     }
@@ -314,6 +317,20 @@ fn mark_restored(main: &OptimisticTxDatabase) -> Result<(), SnapshotError> {
         .inner()
         .keyspace(space, KeyspaceCreateOptions::default)?;
     rows.insert(&*key, aruna_clock::unix_timestamp_millis().to_be_bytes())?;
+    Ok(())
+}
+
+/// Raises the heartbeat floor to the wall-clock floor, as peers hold heartbeats sent after the
+/// backup above the restored floor; a larger readable floor stays.
+fn raise_floor(main: &OptimisticTxDatabase) -> Result<(), SnapshotError> {
+    let rows = main
+        .inner()
+        .keyspace(COMPUTE_DEPARTURE_KEYSPACE, KeyspaceCreateOptions::default)?;
+    let stored = rows.get(HEARTBEAT_FLOOR_KEY)?;
+    let stored = stored.and_then(|row| decode_floor(&row).ok());
+    let floor = clock_floor(aruna_clock::unix_timestamp_secs());
+    let floor = floor.max(stored.unwrap_or(0));
+    rows.insert(HEARTBEAT_FLOOR_KEY, encode_floor(floor))?;
     Ok(())
 }
 
@@ -434,6 +451,9 @@ fn holds_checkpoint(key: &[u8], value: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::restore_backup;
+    use super::{
+        COMPUTE_DEPARTURE_KEYSPACE, HEARTBEAT_FLOOR_KEY, clock_floor, decode_floor, encode_floor,
+    };
     use aruna::backup::{BackupSources, write_backup};
     use aruna_core::keyspaces::{CHECK_QUEUE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE};
     use aruna_storage::snapshot::GIT_KEYSPACE;
@@ -554,6 +574,34 @@ mod tests {
         );
         assert!(repo.join("objects").is_dir());
         assert!(!repo.join("index.lock").exists());
+    }
+
+    // Peers hold heartbeats sent after the backup, so a restore raises the floor at least to the
+    // wall-clock floor; a larger stored floor stays.
+    #[test]
+    fn restore_raises_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        let source = open_source(&root);
+        let restored_floor = |name: &str| {
+            let file = dir.path().join(format!("{name}.backup"));
+            std::fs::write(&file, backup_bytes(&root, &source)).unwrap();
+            let target = dir.path().join(name);
+            restore_backup(&file, &target).unwrap();
+            let main = OptimisticTxDatabase::builder(&target).open().unwrap();
+            let key = std::str::from_utf8(HEARTBEAT_FLOOR_KEY).unwrap();
+            let row = read_value(main.inner(), COMPUTE_DEPARTURE_KEYSPACE, key);
+            decode_floor(&row.unwrap()).unwrap()
+        };
+        let clock = clock_floor(aruna_clock::unix_timestamp_secs());
+        assert!(restored_floor("raised") >= clock);
+
+        let high = encode_floor(u64::MAX - 1);
+        let rows = (source.main.inner())
+            .keyspace(COMPUTE_DEPARTURE_KEYSPACE, KeyspaceCreateOptions::default)
+            .unwrap();
+        rows.insert(HEARTBEAT_FLOOR_KEY, high).unwrap();
+        assert_eq!(restored_floor("kept"), u64::MAX - 1);
     }
 
     #[test]

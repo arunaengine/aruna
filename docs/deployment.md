@@ -676,6 +676,9 @@ restored `.env`.
      /run/aruna-doctor restore /srv/aruna/backups/aruna-<timestamp>.bundle /srv/aruna/data-restored
    ```
 
+   The restore raises the heartbeat floor to a value from the wall clock, so peers accept the
+   restored node's heartbeats again; that value is safe when the host clock is about right.
+
 3. Move `/srv/aruna/data-restored` into `/srv/aruna/data` (keeping the old directory aside until
    verified) and start the node with `docker compose up -d`.
 4. On boot, Aruna runs a backing-file check across every bucket. Call
