@@ -44,7 +44,7 @@ enum CancelStep {
     Reconcile,
     Reread,
     Parent(Box<WorkflowRunRecord>),
-    Stopped(Box<WorkflowRunRecord>),
+    Stopped,
     Tasks(Box<WorkflowRunRecord>),
     Child(Box<WorkflowRunRecord>, Vec<JobId>),
     LocalChild(Box<WorkflowRunRecord>, Vec<JobId>),
@@ -112,7 +112,7 @@ impl CancelRunOperation {
                     state: RunState::Cancelled,
                     error: Some("cancelled before it started".into()),
                 };
-                self.step = CancelStep::Stopped(record);
+                self.step = CancelStep::Stopped;
                 return Ok(Next::Call(change_call(self.run_id, vec![change])));
             }
             let mut calls: Vec<IoCall> = self.running.drain(..).map(cancel_job_call).collect();
@@ -212,7 +212,7 @@ impl Operation for CancelRunOperation {
                 self.ended = ended && self.running.is_empty();
                 self.children(record)
             }
-            CancelStep::Stopped(_) => {
+            CancelStep::Stopped => {
                 let record = Box::new(changed(result)?);
                 self.next_child(record, Vec::new())
             }
