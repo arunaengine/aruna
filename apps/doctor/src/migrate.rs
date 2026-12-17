@@ -549,7 +549,9 @@ fn run_steps(
     let git_records = rewrite_rows(&db, &git_rows, GIT_RECORD_KEYSPACE, git_record)?;
     let sizes = sizes::missing_sizes(&db, &event_rows, &size_rows)?;
     let stale = sessions::stale_sessions(&db, &session_rows, &expiry_rows, &owner_rows)?;
-    let old_uploads = uploads::stale_uploads(&db, &upload_rows, &part_rows, &mut unknown_rows)?;
+    let unnumbered = layout_before.is_none();
+    let old_uploads =
+        uploads::stale_uploads(&db, &upload_rows, &part_rows, unnumbered, &mut unknown_rows)?;
     let compact = versions::compact_rows(&db, &version_rows, BLOB_VERSIONS_KEYSPACE)?;
     let (versions, roots, deleted_versions) = (compact.rewrites, compact.roots, compact.deleted);
     let references =
