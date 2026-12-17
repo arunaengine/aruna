@@ -167,6 +167,10 @@ impl Operation for PullFamilyOperation {
     type Output = ();
     type Error = IoError;
 
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
     fn first(&mut self) -> PullNext {
         Ok(Next::Call(IoCall::child(self.fetch.clone())))
     }
