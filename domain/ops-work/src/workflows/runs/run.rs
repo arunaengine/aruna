@@ -282,7 +282,8 @@ impl PrepareRunOperation {
         let Some(record) = super::run_answer(result)? else {
             return Ok(Next::Done(Prepared::Missing));
         };
-        if record.state.is_terminal() {
+        // A run without a verdict may have delivered outputs, so no attempt starts it again.
+        if record.state.is_terminal() || record.state == RunState::Unknown {
             return Ok(Next::Done(Prepared::Ended(record.state)));
         }
         if record.state == RunState::Cancelling {
