@@ -278,7 +278,6 @@ fn pending_cancel(firing: &Firing, tried: &BTreeSet<Ulid>) -> Option<(usize, Uli
     firing.stages.iter().enumerate().find_map(|(i, stage)| {
         let run_id = stage.receipt.workflow_run_id?;
         let retry = stage.state == StageState::Cancelling
-            && !stage.receipt.cancel_sent
             && matches!(firing.spec.stages[i].kind, StageKind::Run { .. })
             && !tried.contains(&run_id);
         retry.then_some((i, run_id))
