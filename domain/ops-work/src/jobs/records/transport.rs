@@ -907,9 +907,12 @@ mod pure_tests {
             family.sign(&family.target, JobFamilyRecord::Receipt(Box::new(receipt)))
         };
         let receipts = child(Ok::<_, FamilyReadError>(vec![receipt(1), receipt(2)]));
+        let stops = LoadFamilyOperation::kind(family.family(), JobRecordKind::Stop);
+        assert_eq!(runs.next(receipts), Ok(Next::Call(IoCall::child(stops))));
         let (first, second) = (JobId::from_bytes([31; 16]), JobId::from_bytes([32; 16]));
         let flag_first = IoCall::child(FlagRunOperation::new(first, local, 5));
-        assert_eq!(runs.next(receipts), Ok(Next::Call(flag_first)));
+        let unstopped = child(Ok::<_, FamilyReadError>(Vec::new()));
+        assert_eq!(runs.next(unstopped), Ok(Next::Call(flag_first)));
 
         let mut flag = FlagRunOperation::new(first, local, 5);
         flag.first().expect("the request starts");

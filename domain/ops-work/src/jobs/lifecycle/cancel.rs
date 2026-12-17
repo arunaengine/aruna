@@ -532,15 +532,17 @@ impl PublishCancelOperation {
     }
 }
 
-/// Stops every physical execution of one family this node runs. The replicated record reaches
-/// no local attempt by itself, so each local row is flagged here and the drain is woken once.
-/// A row that fails does not stop the others, and the first failure is passed on at the end.
+/// Stops every physical execution of one family this node runs and signed no stop record for.
+/// The replicated record reaches no local attempt, so each row is flagged here and the drain is
+/// woken once. A row that fails does not stop the others; the first failure is passed on.
 #[derive(Debug, PartialEq)]
 pub struct CancelRunsOperation {
     family: JobFamilyId,
     serving: ServingNode,
     now_ms: u64,
-    /// Rows still to flag, the next one last; `None` until the receipts are read.
+    /// The receipts, kept while the stop records are read.
+    receipts: Option<Vec<JobRecordEnvelope>>,
+    /// Rows still to flag, the next one last; `None` until the records are read.
     pending: Option<Vec<JobId>>,
     flagged: bool,
     /// The first row that could not be flagged.
@@ -582,17 +584,22 @@ impl Operation for CancelRunsOperation {
             }
             return self.flag_next();
         }
-        let receipts = match result.child::<Vec<JobRecordEnvelope>, FamilyReadError>()? {
-            Ok(receipts) => receipts,
+        let records = match result.child::<Vec<JobRecordEnvelope>, FamilyReadError>()? {
+            Ok(records) => records,
             Err(error) => {
-                warn!(error = %error, "Family receipts unreadable for a local cancel");
+                warn!(error = %error, "Family records unreadable for a local cancel");
                 return Err(IoError::Storage(StorageError::ReadError(error.to_string())));
             }
+        };
+        let Some(receipts) = self.receipts.take() else {
+            self.receipts = Some(records);
+            let stops = LoadFamilyOperation::kind(self.family, JobRecordKind::Stop);
+            return Ok(Next::Call(IoCall::child(stops)));
         };
         let Some((local, _)) = self.serving else {
             return Ok(Next::Done(()));
         };
-        let mut pending = local_physical_jobs(&receipts, local);
+        let mut pending = local_physical_jobs(&receipts, &records, local);
         pending.reverse();
         self.pending = Some(pending);
         self.flag_next()
@@ -605,6 +612,7 @@ impl CancelRunsOperation {
             family,
             serving,
             now_ms,
+            receipts: None,
             pending: None,
             flagged: false,
             failed: None,
@@ -760,16 +768,31 @@ pub(crate) fn submitter_from(spec: &LogicalJobSpec, from: NodeId) -> bool {
     tagged(&spec.payload).is_none() || from == spec.ingress_node_id
 }
 
-/// Physical rows of the executions this node signed a receipt for.
-fn local_physical_jobs(receipts: &[JobRecordEnvelope], local: NodeId) -> Vec<JobId> {
+/// Physical rows of the executions this node signed a receipt and no stop record for.
+fn local_physical_jobs(
+    receipts: &[JobRecordEnvelope],
+    stops: &[JobRecordEnvelope],
+    local: NodeId,
+) -> Vec<JobId> {
+    let stopped: Vec<_> = stops
+        .iter()
+        .filter_map(|envelope| match &envelope.record {
+            JobFamilyRecord::Stop(stop) if stop.executor_node_id == local => {
+                Some(stop.execution_id)
+            }
+            _ => None,
+        })
+        .collect();
     receipts
         .iter()
         .filter_map(|envelope| match &envelope.record {
             JobFamilyRecord::Receipt(receipt) if receipt.executor_node_id == local => {
-                Some(receipt.physical_job_id)
+                Some((receipt.execution_id, receipt.physical_job_id))
             }
             _ => None,
         })
+        .filter(|(execution_id, _)| !stopped.contains(execution_id))
+        .map(|(_, physical)| physical)
         .collect()
 }
 
@@ -1025,6 +1048,24 @@ mod tests {
         let unread = Err::<Vec<JobRecordEnvelope>, _>(FamilyReadError::NotFinished);
         let read = StorageError::ReadError(FamilyReadError::NotFinished.to_string());
         assert_eq!(runs.next(child(unread)), Err(IoError::Storage(read)));
+    }
+
+    // An execution this node signed a stop record for is not flagged again; one without is.
+    #[test]
+    fn stopped_run_skipped() {
+        let family = Family::new([1; 32]);
+        let local = Some((family.target.public(), REALM));
+        let stop = |records: Vec<JobRecordEnvelope>| {
+            let mut runs = CancelRunsOperation::new(family.family(), local, 5);
+            runs.first().expect("the receipts are read");
+            let receipts = child(Ok::<_, FamilyReadError>(records.clone()));
+            let stops = LoadFamilyOperation::kind(family.family(), JobRecordKind::Stop);
+            assert_eq!(runs.next(receipts), Ok(Next::Call(IoCall::child(stops))));
+            runs.next(child(Ok::<_, FamilyReadError>(records)))
+        };
+        assert_eq!(stop(family.stopped_run()), Ok(Next::Done(())));
+        let open = stop(family.run(1, 0, PhysicalExecutionState::Succeeded));
+        assert!(matches!(open, Ok(Next::Call(IoCall::Child(_)))), "{open:?}");
     }
 
     fn drain_woken() -> IoResult {
