@@ -4300,3 +4300,46 @@ async fn run_reads_session() {
         assert!(if allowed { passed } else { refused }, "{answer:?}");
     }
 }
+
+// Policy state that cannot be read is a fault to retry; only a real denial refuses the object.
+#[test]
+fn policy_fault_retried() {
+    use super::data::ObjectAccessOperation;
+    use aruna_core::bucket_read::GetBucketError;
+    use aruna_core::structs::identity::auth::Permission;
+    use aruna_core::structs::storage::blob::BucketInfo;
+    use aruna_core::structs::storage::format::Compression;
+    use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
+
+    let record = sample_run();
+    let auth = super::creator_auth(&record);
+    let info = BucketInfo {
+        group_id: Ulid::from_bytes([3; 16]),
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: record.created_by,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Compression::Off,
+        distribution: None,
+    };
+    let checked = |verdict: AuthorizeError| {
+        let target = ("bucket", "key");
+        let mut access =
+            ObjectAccessOperation::new(&auth, record.node_id, target, Permission::WRITE);
+        access.first().unwrap();
+        let found = child(Ok::<_, GetBucketError>(info.clone()));
+        access.next(found).unwrap();
+        access.next(child(Err::<(), _>(verdict)))
+    };
+    let down = PolicyEnforcementError::Unavailable("down".into());
+    let fault = checked(AuthorizeError::Policy(down));
+    assert!(matches!(fault, Err(CatalogError::Storage(_))), "{fault:?}");
+    let denied = PolicyEnforcementError::Denied {
+        name: "rule".into(),
+        reason: "no".into(),
+    };
+    let refused = checked(AuthorizeError::Policy(denied));
+    assert_eq!(refused, Err(CatalogError::Forbidden));
+}
