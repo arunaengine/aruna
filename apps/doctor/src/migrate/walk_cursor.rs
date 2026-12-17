@@ -8,6 +8,8 @@ use aruna_core::structs::execution::job::input::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::session_refs;
+
 /// `ListCursor` as alpha.159 stored it: entries to skip where the walk cursor is now.
 #[derive(Serialize, Deserialize)]
 enum OffsetCursor {
@@ -74,10 +76,7 @@ pub(super) fn offset_row(value: &[u8]) -> Option<OffsetRow> {
     ) {
         return Some(OffsetRow::Unfinished);
     }
-    let current = postcard::from_bytes::<StagingJobCheckpoint>(value);
-    if current
-        .is_ok_and(|current| postcard::to_allocvec(&current).is_ok_and(|bytes| bytes == value))
-    {
+    if session_refs::decode::<StagingJobCheckpoint>(value, &[]).is_ok() {
         return None;
     }
     let bytes = postcard::to_allocvec(&StagingJobCheckpoint::from(old)).ok()?;

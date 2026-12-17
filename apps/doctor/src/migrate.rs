@@ -1347,16 +1347,14 @@ fn keys(
     Ok(keys)
 }
 
-/// Rewrites one row into the current shape. `None` means the row already round
-/// trips through the current type, so the migration leaves it alone.
+/// Rewrites one row into the current shape. `None` means every byte reads as the current type,
+/// so the migration leaves it alone; a round trip cannot tell, as maps encode in another order.
 fn rewritten<Current, Legacy>(value: &[u8]) -> Result<Option<Vec<u8>>, postcard::Error>
 where
     Current: Serialize + for<'a> Deserialize<'a> + From<Legacy>,
     Legacy: for<'a> Deserialize<'a>,
 {
-    if let Ok(current) = postcard::from_bytes::<Current>(value)
-        && postcard::to_allocvec(&current)? == value
-    {
+    if session_refs::decode::<Current>(value, &[]).is_ok() {
         return Ok(None);
     }
     let legacy: Legacy = postcard::from_bytes(value)?;

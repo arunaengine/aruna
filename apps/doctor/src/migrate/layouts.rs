@@ -300,13 +300,11 @@ pub(super) fn cleanup_rows(
         if BlobCleanupWork::from_bytes(&value).is_ok() {
             continue;
         }
+        // Every byte must be used, the appended flag too; the location's hash map would encode
+        // again in another order, so a round trip cannot tell.
         let announced = [value.as_ref(), &[1]].concat();
-        let Ok(work @ BlobCleanupWork::ReconcileWrite { .. }) =
-            BlobCleanupWork::from_bytes(&announced)
-        else {
-            continue;
-        };
-        if work.to_bytes().is_ok_and(|bytes| bytes == announced) {
+        let read = session_refs::decode::<BlobCleanupWork>(&announced, &[]);
+        if matches!(read, Ok(BlobCleanupWork::ReconcileWrite { .. })) {
             rows.push((key.to_vec(), announced));
         }
     }

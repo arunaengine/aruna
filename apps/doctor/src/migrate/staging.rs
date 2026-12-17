@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::walk_cursor::{self, OffsetRow};
-use super::{Rewrites, decode_error};
+use super::{Rewrites, decode_error, session_refs};
 use crate::explorer::ExplorerError;
 use aruna_core::id::NodeId;
 use aruna_core::structs::execution::job::input::{
@@ -190,9 +190,7 @@ pub(super) fn checkpoint_rows(
             }
             None => {}
         }
-        if postcard::from_bytes::<StagingJobCheckpoint>(&value)
-            .is_ok_and(|current| postcard::to_allocvec(&current).is_ok_and(|bytes| bytes == *value))
-        {
+        if session_refs::decode::<StagingJobCheckpoint>(&value, &[]).is_ok() {
             continue;
         }
         let (old, rest) = postcard::take_from_bytes::<LegacyCheckpoint>(&value)

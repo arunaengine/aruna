@@ -511,3 +511,114 @@ fn sessionless_jobs_rewritten() {
     assert_eq!(again.jobs_rewritten, 0);
     assert_eq!(read(&path, JOB_KEYSPACE), jobs);
 }
+
+/// The one hash a fixture location holds before [`with_hashes`] splices in the seven.
+const MARKER: &str = "splice-marker";
+
+/// An export artifact whose location holds only the marker hash.
+fn artifact() -> aruna_core::structs::execution::job::input::ArtifactRef {
+    use aruna_core::structs::execution::job::input::ArtifactRef;
+    use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
+    use aruna_core::structs::storage::format::StoredFormat;
+
+    ArtifactRef {
+        location: BackendLocation {
+            backend: BackendRef::node_default(),
+            storage_class: Some("STANDARD".to_string()),
+            root: "/data".to_string(),
+            storage_bucket: "aruna".to_string(),
+            backend_path: "exports/crate.zip".to_string(),
+            ulid: Ulid::from_bytes([6u8; 16]),
+            format: StoredFormat::default(),
+            created_by: UserId::nil(REALM),
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            staging: false,
+            partial: false,
+            blob_size: 4_096,
+            hashes: std::collections::HashMap::from([(MARKER.to_string(), vec![0xab; 3])]),
+        },
+        blake3: [1u8; 32],
+        size: 4_096,
+        expires_at_ms: 9_000,
+    }
+}
+
+/// `row` with the marker hash replaced by the seven hashes a normal write stores, in a fixed
+/// order; a map encodes them again in an order of its own.
+fn with_hashes(row: &[u8]) -> Vec<u8> {
+    use aruna_core::structs::checksum::{
+        HASH_BLAKE3, HASH_CRC32, HASH_CRC32C, HASH_CRC64NVME, HASH_MD5, HASH_SHA1, HASH_SHA256,
+    };
+
+    // A slice encodes with its length, as a map does; an array would not.
+    let marker = postcard::to_allocvec(&[(MARKER, vec![0xabu8; 3])][..]).unwrap();
+    let seven = [
+        (HASH_BLAKE3, vec![1u8; 32]),
+        (HASH_CRC32, vec![2; 4]),
+        (HASH_CRC32C, vec![3; 4]),
+        (HASH_CRC64NVME, vec![4; 8]),
+        (HASH_SHA1, vec![5; 20]),
+        (HASH_SHA256, vec![6; 32]),
+        (HASH_MD5, vec![7; 16]),
+    ];
+    splice(row, &marker, &postcard::to_allocvec(&seven[..]).unwrap())
+}
+
+#[test]
+fn keeps_hashed_locations() {
+    // Rows whose location keeps the seven hashes in an order a map need not repeat read whole:
+    // current ones stay, the cleanup row gains its flag, nothing is unknown, a rerun changes none.
+    use aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE;
+    use aruna_core::structs::storage::blob::{BlobCleanupWork, WriteOwner};
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let export_id = JobId::from_bytes([1u8; 16]);
+    let mut record = export_job(export_id);
+    let Some(JobResultPayload::ExportRoCrate(result)) = &mut record.result else {
+        panic!("an export job holds an export result");
+    };
+    result.artifact = Some(artifact());
+    let job = with_hashes(&record.to_bytes().unwrap());
+    // The artifact is the checkpoint's last field, empty by default.
+    let empty = postcard::to_allocvec(&ExportCheckpoint::default()).unwrap();
+    let filled = postcard::to_allocvec(&Some(artifact())).unwrap();
+    let state = with_hashes(&[&empty[..empty.len() - 1], filled.as_slice()].concat());
+    let owner = WriteOwner::Blob {
+        blake3: [4u8; 32],
+        realm_id: REALM,
+        ttl_ms: 9,
+        announce: true,
+    };
+    let location = artifact().location;
+    let work = BlobCleanupWork::ReconcileWrite { location, owner };
+    let work = with_hashes(&work.to_bytes().unwrap());
+    // Before the announced flag a cleanup row ended with the field before it.
+    let old_work = work[..work.len() - 1].to_vec();
+    write(
+        &path,
+        JOB_KEYSPACE,
+        vec![(&job_record_key(export_id), job.clone())],
+    );
+    write(
+        &path,
+        JOB_STATE_KEYSPACE,
+        vec![(&export_id.to_bytes(), state.clone())],
+    );
+    write(&path, BLOB_CLEANUP_KEYSPACE, vec![(b"work", old_work)]);
+    let rows = || {
+        let keyspaces = [JOB_KEYSPACE, JOB_STATE_KEYSPACE, BLOB_CLEANUP_KEYSPACE];
+        keyspaces.map(|name| read(&path, name))
+    };
+
+    let first = migrate_output(path.to_str().unwrap()).unwrap();
+    let after = rows();
+    let second = migrate_output(path.to_str().unwrap()).unwrap();
+
+    assert_eq!((first.unknown_rows.len(), second.unknown_rows.len()), (0, 0));
+    assert_eq!((first.jobs_rewritten, first.checkpoints_rewritten), (0, 0));
+    assert_eq!(after[0][job_record_key(export_id).as_ref()], job);
+    assert_eq!(after[1][export_id.to_bytes().as_slice()], state);
+    assert_eq!(after[2][b"work".as_slice()], work);
+    assert_eq!(rows(), after);
+}

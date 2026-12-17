@@ -540,11 +540,10 @@ impl Candidate {
     }
 }
 
-/// `T` read from `value` when it encodes back to the same bytes.
-pub(super) fn exact<T: Serialize + DeserializeOwned>(value: &[u8]) -> Option<T> {
-    let decoded = postcard::from_bytes::<T>(value).ok()?;
-    let bytes = postcard::to_allocvec(&decoded).ok()?;
-    (bytes == value).then_some(decoded)
+/// `T` read from `value` with every byte used. Encoding it again proves nothing more and fails
+/// on a valid row: a map field comes out in another order.
+pub(super) fn exact<T: DeserializeOwned>(value: &[u8]) -> Option<T> {
+    session_refs::decode::<T>(value, &[]).ok()
 }
 
 /// `PlannedInput` as alpha.134 stored it, before the content identity.

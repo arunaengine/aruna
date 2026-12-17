@@ -50,7 +50,7 @@ pub(super) fn job_rows(
     for entry in db.read_tx().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         scanned += 1;
-        if round_trips::<JobRecord>(&value) {
+        if reads_whole::<JobRecord>(&value) {
             continue;
         }
         // Layout 1 is the shape of every job a layout 1 database holds, so it is read first.
@@ -82,8 +82,8 @@ type InputJob = LegacyJob<ExportRoCrateSpec, ExportRoCrateResult, LegacyProgress
 
 /// A stored job record read into the current shape from any layout this step rewrites.
 pub(super) fn any_record(value: &[u8]) -> Option<JobRecord> {
-    if round_trips::<JobRecord>(value) {
-        return JobRecord::from_bytes(value).ok();
+    if let Ok(record) = session_refs::decode::<JobRecord>(value, &[]) {
+        return Some(record);
     }
     session_refs::decode::<JobRecord>(value, session_refs::LAYOUT_ONE)
         .ok()
@@ -95,10 +95,8 @@ fn upgraded(value: &[u8]) -> Option<JobRecord> {
     if let Some(record) = super::compute::old_job(value) {
         return Some(record);
     }
-    // The round trip keeps a row of another shape from reading as one of alpha.134.
-    if let Ok(old) = postcard::from_bytes::<InputJob>(value)
-        && postcard::to_allocvec(&old).is_ok_and(|bytes| bytes == value)
-    {
+    // Every byte must be used, so a row of another shape does not read as one of alpha.134.
+    if let Ok(old) = session_refs::decode::<InputJob>(value, &[]) {
         return Some(input_record(old));
     }
     // An alpha.134 execution job stored its spec before the backend name.
@@ -239,11 +237,11 @@ pub(super) fn checkpoint_rows(
         scanned += 1;
         let (current, candidate) = match kind {
             Checkpoint::Export => (
-                round_trips::<ExportCheckpoint>(&value),
+                reads_whole::<ExportCheckpoint>(&value),
                 [export_prefix.as_slice(), &value].concat(),
             ),
             Checkpoint::Import => (
-                round_trips::<ImportCheckpoint>(&value),
+                reads_whole::<ImportCheckpoint>(&value),
                 [value.as_ref(), &import_suffix].concat(),
             ),
         };
@@ -251,8 +249,8 @@ pub(super) fn checkpoint_rows(
             continue;
         }
         let upgraded = match kind {
-            Checkpoint::Export => round_trips::<ExportCheckpoint>(&candidate),
-            Checkpoint::Import => round_trips::<ImportCheckpoint>(&candidate),
+            Checkpoint::Export => reads_whole::<ExportCheckpoint>(&candidate),
+            Checkpoint::Import => reads_whole::<ImportCheckpoint>(&candidate),
         };
         if !upgraded {
             return Err(decode_error(name, &key, "unknown checkpoint shape"));
@@ -262,11 +260,10 @@ pub(super) fn checkpoint_rows(
     Ok(Rewrites { scanned, rows })
 }
 
-fn round_trips<T: Serialize + for<'a> Deserialize<'a>>(value: &[u8]) -> bool {
-    postcard::from_bytes::<T>(value)
-        .ok()
-        .and_then(|decoded| postcard::to_allocvec(&decoded).ok())
-        .is_some_and(|bytes| bytes == value)
+/// Whether every byte of `value` reads as `T`. Encoding it again is no check: an artifact
+/// location keeps its hashes in a map, which comes out in another order.
+fn reads_whole<T: for<'a> Deserialize<'a>>(value: &[u8]) -> bool {
+    session_refs::decode::<T>(value, &[]).is_ok()
 }
 
 /// Previous shape of `ExportRoCrateSpec`, before the repository destination.
