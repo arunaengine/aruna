@@ -1,5 +1,5 @@
 //! Re-encodes legacy rows, adds missing event size rows, seals plain secrets and moves node secrets
-//! to the node vault; deletes unreadable S3 sessions, uploads, old job families, old info topics.
+//! to the node vault; deletes unreadable S3 sessions, stale uploads, old job families, old topics.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -205,7 +205,9 @@ pub struct MigrateOutput {
     /// S3 sessions in an older format are deleted; their holders mint new ones.
     pub sessions_scanned: usize,
     pub sessions_deleted: usize,
-    /// Multipart uploads in an older format are deleted with their parts; clients start again.
+    /// Multipart uploads stored under another id are deleted, and so are parts of absent uploads
+    /// or the replaced part layout. Rows that do not decode stay and are listed as unknown; the
+    /// parts of an upload that does not decode stay with it.
     pub uploads_scanned: usize,
     pub uploads_deleted: usize,
     pub upload_parts_deleted: usize,
@@ -547,7 +549,7 @@ fn run_steps(
     let git_records = rewrite_rows(&db, &git_rows, GIT_RECORD_KEYSPACE, git_record)?;
     let sizes = sizes::missing_sizes(&db, &event_rows, &size_rows)?;
     let stale = sessions::stale_sessions(&db, &session_rows, &expiry_rows, &owner_rows)?;
-    let old_uploads = uploads::stale_uploads(&db, &upload_rows, &part_rows)?;
+    let old_uploads = uploads::stale_uploads(&db, &upload_rows, &part_rows, &mut unknown_rows)?;
     let compact = versions::compact_rows(&db, &version_rows, BLOB_VERSIONS_KEYSPACE)?;
     let (versions, roots, deleted_versions) = (compact.rewrites, compact.roots, compact.deleted);
     let references =
