@@ -20,7 +20,7 @@ use utoipa_axum::routes;
 
 use crate::auth::RealmAuth;
 use crate::auth::ensure_permission;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::actor;
 use crate::routes::info::RealmProviderResponse;
 use crate::server::state::ServerState;
@@ -91,7 +91,7 @@ pub async fn set_provider(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(id): Path<String>,
-    Json(request): Json<ProviderRequest>,
+    JsonBody(request): JsonBody<ProviderRequest>,
 ) -> ServerResult<Json<Vec<RealmProviderResponse>>> {
     let provider = OidcProviderConfig {
         id,
@@ -241,8 +241,8 @@ mod tests {
         (dir, state, actor.user_id)
     }
 
-    fn body(issuer: &str) -> Json<ProviderRequest> {
-        Json(ProviderRequest {
+    fn body(issuer: &str) -> JsonBody<ProviderRequest> {
+        JsonBody(ProviderRequest {
             issuer: issuer.to_string(),
             audience: "client".to_string(),
             discovery_url: format!("{issuer}/.well-known/openid-configuration"),
