@@ -4,7 +4,7 @@
 
 use super::{ObjectPlacementQuery, get_object_placement};
 use crate::auth::RealmAuth;
-use crate::error::{JsonBody, ServerError};
+use crate::error::ServerError;
 use crate::server::state::ServerState;
 use aruna_api::openapi::ApiDoc;
 use aruna_core::effects::StorageEffect;
@@ -340,7 +340,7 @@ fn openapi_lists_objects() {
 mod mint {
     use super::super::{ObjectPlacementRequest, mint_object_placement};
     use crate::auth::{RealmAuth, ValidatedBearer};
-    use crate::error::ServerError;
+    use crate::error::{JsonBody, ServerError};
     use crate::lookup::bucket_info;
     use crate::routes::storage::writes::{WriteObjectInput, store_text};
     use crate::tests::distributed::{

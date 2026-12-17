@@ -895,6 +895,7 @@ async fn read_doc(
 mod distributed {
     use super::super::*;
     use crate::auth::{RealmAuth, ValidatedBearer};
+    use crate::error::JsonBody;
     use crate::tests::distributed::{
         BUCKET, CLOSED_API, Node, PEER, distribute, mock_peer, node_id, node_state, publish_api,
         replicate,
