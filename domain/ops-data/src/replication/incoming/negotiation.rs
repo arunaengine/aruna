@@ -601,7 +601,10 @@ impl IncomingVersionOperation {
         self.replaced_logical_bytes = location.as_ref().map_or(0, |location| location.blob_size);
         // The same content is already here only while the backend still has its copy.
         let incoming = self.manifest.blob.as_ref().map(|blob| &blob.hash);
-        let stored = self.replaced_version.as_ref().and_then(BlobVersion::blob_hash);
+        let stored = self
+            .replaced_version
+            .as_ref()
+            .and_then(BlobVersion::blob_hash);
         let same = stored.is_some() && stored == incoming;
         if let Some(location) = location.filter(|_| same && !self.is_reference_item()) {
             let stat = BlobEffect::StatCopy { location };
