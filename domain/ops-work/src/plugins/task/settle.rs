@@ -7,12 +7,10 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
-use aruna_core::effects::{JobRecordFrame, MAX_RECORD_HOLDERS};
 use aruna_core::id::NodeId;
 use aruna_core::jobs::ClosureAnswer;
 use aruna_core::keyspaces::FAMILY_RECORD_KEYSPACE;
 use aruna_core::operation::Operation;
-use aruna_core::placement::resolve_shard_holders;
 use aruna_core::plugin_installs::InstallState;
 use aruna_core::structs::execution::job::family::{
     CLOCK_MARGIN_MS, JobFamilyId, JobFamilyRecord, JobProjection, JobRecordEnvelope,
@@ -23,19 +21,13 @@ use aruna_core::structs::execution::job::record_keys::submission_prefix;
 use aruna_core::structs::execution::job::record_rows::from_bytes;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::types::{Key, Value};
-use tracing::warn;
 use ulid::Ulid;
 
 use super::super::rows::{StoreError, decode, read_call, unexpected, values};
 use super::change::{Changed, SendOutcome, TaskChange, change_call};
-use crate::jobs::lifecycle::LifecycleError;
-use crate::jobs::lifecycle::closure::{ASK_DEADLINE, AskClosureOperation};
+use crate::jobs::lifecycle::closure::AskClosureOperation;
 use crate::jobs::lifecycle::family_reads::{FamilyProjectionOperation, FamilyView};
-use crate::jobs::lifecycle::fetch::{FetchFamilyOperation, FetchedFamily};
-use crate::jobs::records::RecordStoreError;
-use crate::jobs::records::append::{
-    AppendOutcome, AppendRecordConfig, AppendRecordOperation, RecordOrigin,
-};
+use crate::jobs::lifecycle::fetch::PullFamilyOperation;
 use crate::jobs::records::project::ProjectedFamily;
 use crate::jobs::route::JobRouteError;
 use aruna_core::install_work::{ADMIT_WINDOW_MS, TaskRow, task_place};
@@ -102,8 +94,7 @@ enum After {
 #[derive(Debug, PartialEq)]
 enum SettlePhase {
     Task,
-    Fetch(After),
-    Append(VecDeque<JobRecordFrame>, RecordOrigin, After),
+    Pull(After),
     Project,
     Close(NodeId, VecDeque<NodeId>),
     Claims,
@@ -132,17 +123,9 @@ impl Operation for SettleTask {
                 self.task = task.map(|bytes| decode::<TaskRow>(&bytes)).transpose()?;
                 self.decide()
             }
-            SettlePhase::Fetch(after) => {
-                let fetched = result.child::<FetchedFamily, LifecycleError>()?;
-                let (source, frames) = fetched.unwrap_or_default();
-                let origin = source.map_or(RecordOrigin::Local, RecordOrigin::Peer);
-                self.append_next(frames.into(), origin, after)
-            }
-            SettlePhase::Append(frames, origin, after) => {
-                if let Err(error) = result.child::<AppendOutcome, RecordStoreError>()? {
-                    warn!(%error, "A pulled plugin task record was not appended");
-                }
-                self.append_next(frames, origin, after)
+            SettlePhase::Pull(after) => {
+                result.child::<(), IoError>()??;
+                self.continue_after(after)
             }
             SettlePhase::Project => {
                 // A partial projection or a family not finished yet waits for the next pass.
@@ -257,43 +240,15 @@ impl SettleTask {
         }
     }
 
-    /// Fetches the family's records from its holders, unless this node holds them.
+    /// Pulls the family's records from its holders, unless this node holds them.
     fn pull(&mut self, digest: Option<[u8; 32]>, after: After) -> SettleNext {
-        let config = &self.config;
-        let Ok(placement) = config.family_placement(self.submission) else {
-            return self.continue_after(after);
-        };
-        let mut holders = resolve_shard_holders(config, &placement);
-        if holders.contains(&self.local) {
-            return self.continue_after(after);
-        }
-        holders.truncate(MAX_RECORD_HOLDERS);
         let family = (self.submission, digest);
-        let fetch = FetchFamilyOperation::new(placement, holders, family, ASK_DEADLINE);
-        self.phase = SettlePhase::Fetch(after);
-        Ok(Next::Call(IoCall::child(fetch)))
-    }
-
-    /// Appends the next fetched record, or goes on once all are appended.
-    fn append_next(
-        &mut self,
-        mut frames: VecDeque<JobRecordFrame>,
-        origin: RecordOrigin,
-        after: After,
-    ) -> SettleNext {
-        let Some(record) = frames.pop_front() else {
+        let Some(pull) = PullFamilyOperation::new(&self.config, self.local, family, self.now_ms)
+        else {
             return self.continue_after(after);
         };
-        let append = AppendRecordOperation::new(AppendRecordConfig {
-            realm_id: self.config.realm_id,
-            local_node_id: self.local,
-            record,
-            local: None,
-            origin,
-            now_ms: self.now_ms,
-        });
-        self.phase = SettlePhase::Append(frames, origin, after);
-        Ok(Next::Call(IoCall::child(append)))
+        self.phase = SettlePhase::Pull(after);
+        Ok(Next::Call(IoCall::child(pull)))
     }
 
     fn continue_after(&mut self, after: After) -> SettleNext {
