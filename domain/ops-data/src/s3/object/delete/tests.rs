@@ -2249,10 +2249,15 @@ fn shared_parts_kept() {
     let owner_scan = page(MultipartObjectKey::owner_prefix(version_id).unwrap(), 1);
 
     let mut kept = delete_pending(Ulid::nil(), version_id);
-    let released = call(kept.release_multipart_owner());
-    let row = (OBJECT_METADATA_KEYSPACE, Key::from(own));
-    assert_eq!(released, IoCall::Delete(vec![row]));
-    assert_eq!(call(kept.next(IoResult::Done)), owner_scan);
+    let version = VersionKey::new("bucket", "sealed", version_id);
+    let rows = vec![
+        (BLOB_VERSIONS_KEYSPACE, Key::from(version.to_bytes().unwrap())),
+        (OBJECT_METADATA_KEYSPACE, Key::from(own)),
+    ];
+    assert_eq!(call(kept.delete_version_record()), IoCall::Delete(rows));
+    // With no managed copies left, the owner scan follows.
+    kept.remove_managed_copies().unwrap();
+    assert_eq!(call(kept.next(owners(Vec::new()))), owner_scan);
     let others = owners(vec![(other.into(), Value::from(Vec::new()))]);
     let after = call(kept.next(others));
     assert!(
@@ -2262,8 +2267,7 @@ fn shared_parts_kept() {
     assert_ne!(kept.state, DeleteObjectState::DeleteMultipartSummary);
 
     let mut last = delete_pending(Ulid::nil(), version_id);
-    last.release_multipart_owner().unwrap();
-    last.next(IoResult::Done).unwrap();
+    last.multipart_released().unwrap();
     let summary = MultipartObjectKey::summary(version_id).to_bytes().unwrap();
     let removed = call(last.next(owners(Vec::new())));
     let row = (OBJECT_METADATA_KEYSPACE, Key::from(summary));

@@ -90,8 +90,6 @@ pub enum DeleteObjectState {
     /// Pages the version's local placement registrations.
     ScanManagedCopies,
     DeleteManagedCopies,
-    /// Deletes the version's own owner row of the multipart summary and parts.
-    ReleaseMultipartOwner,
     /// Pages the other owners of the version id, which keep the summary and parts.
     ScanMultipartOwners,
     DeleteMultipartSummary,
@@ -278,10 +276,6 @@ impl Operation for DeleteObjectOperation {
             DeleteObjectState::DeleteManagedCopies => {
                 result.done()?;
                 self.copies_deleted()
-            }
-            DeleteObjectState::ReleaseMultipartOwner => {
-                result.done()?;
-                self.multipart_released()
             }
             DeleteObjectState::ScanMultipartOwners => self.multipart_scanned(result.page()?.0),
             DeleteObjectState::DeleteMultipartSummary => {
@@ -895,9 +889,14 @@ impl DeleteObjectOperation {
         self.delete_version_record()
     }
 
+    /// The version's multipart owner row goes with it, so the owner scan sees only other owners.
     fn delete_version_record(&mut self) -> Turn {
-        let key = self.version_key(self.target_id()?).to_bytes()?;
-        let delete = vec![(BLOB_VERSIONS_KEYSPACE, key.into())];
+        let version = self.version_key(self.target_id()?);
+        let owner = MultipartObjectKey::owner(version.clone()).to_bytes()?;
+        let delete = vec![
+            (BLOB_VERSIONS_KEYSPACE, version.to_bytes()?.into()),
+            (OBJECT_METADATA_KEYSPACE, owner.into()),
+        ];
         self.call(
             DeleteObjectState::DeleteTargetVersion,
             IoCall::Delete(delete),
@@ -920,7 +919,7 @@ impl DeleteObjectOperation {
             .ok_or(DeleteObjectError::InvalidOperationState)?
             .take(result)?;
         if rows.is_empty() {
-            return self.release_multipart_owner();
+            return self.multipart_released();
         }
         let deletes = rows.into_iter();
         let deletes = deletes.map(|(key, _)| (MANAGED_COPY_KEYSPACE, key));
@@ -936,22 +935,13 @@ impl DeleteObjectOperation {
         let pages = pages.ok_or(DeleteObjectError::InvalidOperationState)?;
         if pages.done() {
             self.copies = None;
-            return self.release_multipart_owner();
+            return self.multipart_released();
         }
         let call = pages.call();
         self.call(DeleteObjectState::ScanManagedCopies, call)
     }
 
     /// Another version with the same id on this node may share the summary and parts.
-    fn release_multipart_owner(&mut self) -> Turn {
-        let owner = MultipartObjectKey::owner(self.version_key(self.target_id()?));
-        let delete = vec![(OBJECT_METADATA_KEYSPACE, owner.to_bytes()?.into())];
-        self.call(
-            DeleteObjectState::ReleaseMultipartOwner,
-            IoCall::Delete(delete),
-        )
-    }
-
     fn multipart_released(&mut self) -> Turn {
         let prefix = MultipartObjectKey::owner_prefix(self.target_id()?)?;
         let page = IoCall::Page {
