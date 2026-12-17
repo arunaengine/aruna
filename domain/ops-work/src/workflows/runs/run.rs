@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -44,7 +44,7 @@ use super::data::{
 };
 use super::log::{AppendLogOperation, LineageLogOperation, LoadLogOperation, pages_answer};
 use super::provenance::WriteProvenanceOperation;
-use super::replica::ReplicateLogOperation;
+use super::replica::{ReplicateLogOperation, SendReport};
 use super::tasks::{DirPageOperation, RunTaskOperation, StopTasksOperation};
 use super::{RunChange, change_call, changed, creator_auth};
 use crate::jobs::fence::{FENCE_RECHECK, fence_read, fence_up};
@@ -1347,17 +1347,16 @@ impl Operation for FinalizeRunOperation {
                 Ok(Next::Call(IoCall::child(replicate)))
             }
             FinalizeStep::Replicate => {
-                let missed = match result.child::<(u32, BTreeSet<NodeId>), CatalogError>()? {
-                    Ok((_, missed)) => missed,
-                    Err(error) => {
-                        warn!(%error, run = %self.run_id, "the run log was not copied");
-                        BTreeSet::new()
-                    }
+                let missed = match result.child::<SendReport, CatalogError>()? {
+                    Ok(sent) => sent.missed,
+                    // A run deleted since it ended owes no copy.
+                    Err(CatalogError::NotFound) => return Ok(Next::Done(())),
+                    Err(error) => return Err(error),
                 };
                 if missed.is_empty() {
                     return Ok(Next::Done(()));
                 }
-                // Written before the job settles: a crash before it reruns the job and this step.
+                // Written before the job settles: a crash or error before it runs this step again.
                 self.step = FinalizeStep::Owe;
                 let owed = encode_owed(&missed).into();
                 let row = (RUN_DELIVERY_KEYSPACE, run_key(self.run_id), owed);

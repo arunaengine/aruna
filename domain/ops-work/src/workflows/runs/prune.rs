@@ -10,8 +10,8 @@ use aruna_core::automation::keys::active_key;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    APPLETS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, RUN_EVENT_KEYSPACE, RUN_LOG_KEYSPACE,
-    WORKFLOW_CACHE_KEYSPACE, WORKFLOW_CRATE_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
+    APPLETS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, RUN_DELIVERY_KEYSPACE, RUN_EVENT_KEYSPACE,
+    RUN_LOG_KEYSPACE, WORKFLOW_CACHE_KEYSPACE, WORKFLOW_CRATE_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
     WORKFLOW_TASK_KEYSPACE,
 };
 use aruna_core::operation::Operation;
@@ -79,7 +79,7 @@ pub struct PruneRunsOperation {
 enum PruneStep {
     Resend,
     ScanRuns,
-    CheckFiring(Ulid, Option<Key>),
+    CheckKept(Ulid, Option<Key>),
     DropRows,
     DropRun,
     ScanCache,
@@ -138,8 +138,8 @@ impl Operation for PruneRunsOperation {
                 }
                 self.next_run()
             }
-            PruneStep::CheckFiring(run_id, visitor_key) => {
-                if result.value()?.is_some() {
+            PruneStep::CheckKept(run_id, visitor_key) => {
+                if result.values()?.iter().any(Option::is_some) {
                     return self.next_run();
                 }
                 self.start_run_drop(run_id, visitor_key)
@@ -337,14 +337,13 @@ impl PruneRunsOperation {
         }
         if let Some((key, run_id, firing_id, visitor_key)) = self.pending.pop_front() {
             self.last_run_key = Some(key);
+            // A run stays while its automation needs it or a holder still lacks its final copy.
+            let mut rows = vec![(RUN_DELIVERY_KEYSPACE, run_key(run_id))];
             if let Some(firing_id) = firing_id {
-                self.step = PruneStep::CheckFiring(run_id, visitor_key);
-                return Ok(Next::Call(IoCall::Read(vec![(
-                    AUTOMATION_RUNS_KEYSPACE,
-                    active_key(firing_id),
-                )])));
+                rows.push((AUTOMATION_RUNS_KEYSPACE, active_key(firing_id)));
             }
-            return self.start_run_drop(run_id, visitor_key);
+            self.step = PruneStep::CheckKept(run_id, visitor_key);
+            return Ok(Next::Call(IoCall::Read(rows)));
         }
         if !self.runs_exhausted {
             if self.run_pages >= self.page_cap {

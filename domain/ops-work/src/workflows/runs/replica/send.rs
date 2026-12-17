@@ -28,14 +28,23 @@ use ulid::Ulid;
 use super::super::log::{LoadLogOperation, pages_answer};
 use super::super::{read_run, run_answer};
 use super::{
-    BATCH_BYTES, chunk_blob, measure_frame, pack_frame, push_chunks, record_holders, stub_run,
+    BATCH_BYTES, chunk_blob, measure_frame, pack_frame, placed_holders, push_chunks, stub_run,
     used_tools,
 };
 use crate::workflows::{CatalogError, ScanOperation, scan_answer};
 
+/// What a send answers: the page the next pass starts from, the holders that missed a frame,
+/// and those of them that gave no answer at all.
+#[derive(Debug, Default, PartialEq)]
+pub struct SendReport {
+    pub next_page: u32,
+    pub missed: BTreeSet<NodeId>,
+    pub unreached: BTreeSet<NodeId>,
+}
+
 /// Sends the run and its log pages from `from_page` on to every holder of the run group's
 /// records. A replacement holder that lacks earlier pages or workflow metadata receives a full
-/// backfill from page 0. Answers the next pass's first page and the holders that missed a frame.
+/// backfill from page 0. A placement that does not resolve yet is an error.
 #[derive(Debug, PartialEq)]
 pub struct ReplicateLogOperation {
     run_id: Ulid,
@@ -50,6 +59,7 @@ pub struct ReplicateLogOperation {
     backfilled: BTreeSet<NodeId>,
     /// The holders that missed a frame, so the next pass sends from the same page again.
     missed: BTreeSet<NodeId>,
+    unreached: BTreeSet<NodeId>,
     pages: u32,
     transfer: u64,
     step: SendStep,
@@ -65,10 +75,10 @@ enum SendStep {
     Send(NodeId),
 }
 
-type SendNext = Result<Next<(u32, BTreeSet<NodeId>)>, CatalogError>;
+type SendNext = Result<Next<SendReport>, CatalogError>;
 
 impl Operation for ReplicateLogOperation {
-    type Output = (u32, BTreeSet<NodeId>);
+    type Output = SendReport;
     type Error = CatalogError;
 
     fn seed(&mut self, entropy: u128) {
@@ -85,7 +95,7 @@ impl Operation for ReplicateLogOperation {
                 let run = run_answer(result)?.ok_or(CatalogError::NotFound)?;
                 // Only the run's own realm node hands out copies; copies and local runs stay.
                 if run.node_id != self.local.0 || run.local_only {
-                    return Ok(Next::Done((self.from_page, BTreeSet::new())));
+                    return Ok(Next::Done(self.report(self.from_page)));
                 }
                 self.run = Some(run);
                 self.step = SendStep::Config;
@@ -99,12 +109,16 @@ impl Operation for ReplicateLogOperation {
                 let Some(run) = &self.run else {
                     return Err(CatalogError::NotFound);
                 };
-                let mut holders = record_holders(&config, run.group_id, self.local.0);
-                if let Some(peers) = &self.peers {
-                    holders.retain(|node| peers.contains(node));
-                }
+                let mut holders = placed_holders(&config, run.group_id, self.local.0)
+                    .map_err(|error| CatalogError::Unavailable(error.to_string()))?;
+                // An activated candidate map may still name a node the realm has removed.
+                holders.retain(|node| {
+                    let kind = config.node_kind(node);
+                    let peer = self.peers.as_ref().is_none_or(|peers| peers.contains(node));
+                    peer && kind.is_some_and(|kind| kind.is_sync_eligible())
+                });
                 if holders.is_empty() {
-                    return Ok(Next::Done((self.from_page, BTreeSet::new())));
+                    return Ok(Next::Done(self.report(self.from_page)));
                 }
                 if self.from_page == 0 {
                     return self.read_workflow(holders, true);
@@ -197,6 +211,10 @@ impl Operation for ReplicateLogOperation {
                     }
                     other => {
                         warn!(run = %self.run_id, %peer, ?other, "a run log copy was not stored");
+                        // A refusal concerns this run only; a holder without answer is away.
+                        if other.is_err() {
+                            self.unreached.insert(peer);
+                        }
                         // The other frames for this holder would land after a gap; skip them.
                         self.sends.retain(|(node, _)| *node != peer);
                         self.missed.insert(peer);
@@ -222,6 +240,7 @@ impl ReplicateLogOperation {
             backfill: Vec::new(),
             backfilled: BTreeSet::new(),
             missed: BTreeSet::new(),
+            unreached: BTreeSet::new(),
             pages: 0,
             transfer: 0,
             step: SendStep::Run,
@@ -232,6 +251,14 @@ impl ReplicateLogOperation {
     pub fn with_peers(mut self, peers: BTreeSet<NodeId>) -> Self {
         self.peers = Some(peers);
         self
+    }
+
+    fn report(&mut self, next_page: u32) -> SendReport {
+        SendReport {
+            next_page,
+            missed: std::mem::take(&mut self.missed),
+            unreached: std::mem::take(&mut self.unreached),
+        }
     }
 
     /// The store requests of the pages from `from_page` on, each inside the batch bound.
@@ -689,6 +716,6 @@ impl ReplicateLogOperation {
             false => self.from_page,
             true => self.pages.saturating_sub(1),
         };
-        Ok(Next::Done((next, std::mem::take(&mut self.missed))))
+        Ok(Next::Done(self.report(next)))
     }
 }

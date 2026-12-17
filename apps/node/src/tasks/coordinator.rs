@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::id::NodeId;
 use aruna_core::jobs::JobRunOutcome;
+use aruna_core::structs::execution::job::local::JobError;
 use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, WorkflowRunSpec};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_ops_work::jobs::lifecycle::submit_external::IngressNode;
@@ -57,7 +58,11 @@ pub(crate) async fn run_workflow(ctx: &JobContext, spec: &WorkflowRunSpec) -> Jo
     ) {
         let _guard = gate.lock().await;
         let local = (ctx.owner_node_id, spec.realm_id);
-        let _ = drive(FinalizeRunOperation::new(spec.run_id, local), &ctx.driver).await;
+        // The job settles only once every holder has the final copy or the run's delivery row.
+        let finalize = FinalizeRunOperation::new(spec.run_id, local);
+        if let Err(error) = drive(finalize, &ctx.driver).await {
+            return JobRunOutcome::Failed(JobError::retryable(error.to_string()));
+        }
     }
     outcome
 }
@@ -72,7 +77,7 @@ async fn replicate(
 ) {
     let send = ReplicateLogOperation::new(run_id, local, sent.load(Ordering::Relaxed));
     match drive(send, &driver).await {
-        Ok((pages, _)) => sent.store(pages, Ordering::Relaxed),
+        Ok(report) => sent.store(report.next_page, Ordering::Relaxed),
         Err(error) => warn!(%error, run = %run_id, "the run log was not copied"),
     }
 }

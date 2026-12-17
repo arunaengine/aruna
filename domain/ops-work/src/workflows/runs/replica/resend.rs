@@ -15,7 +15,7 @@ use aruna_core::types::Key;
 use tracing::warn;
 use ulid::Ulid;
 
-use super::send::ReplicateLogOperation;
+use super::send::{ReplicateLogOperation, SendReport};
 use crate::workflows::CatalogError;
 
 /// Delivery rows one storage page reads.
@@ -23,7 +23,7 @@ const ROWS: usize = 256;
 
 /// Works off every delivery row of this node, page by page. Each run's final copy goes again to
 /// the holders in its row that hold the group's records now; a holder that is no longer one is
-/// dropped, and one that missed a copy in this pass is not tried again before the next pass.
+/// dropped, and one that gave no answer in this pass is not tried again before the next pass.
 #[derive(Debug, PartialEq)]
 pub struct ResendOwedOperation {
     local: (NodeId, RealmId),
@@ -62,16 +62,16 @@ impl Operation for ResendOwedOperation {
                 self.next_row()
             }
             ResendStep::Send(run_id, owed) => {
-                let sent = result.child::<(u32, BTreeSet<NodeId>), CatalogError>()?;
-                let left: BTreeSet<NodeId> = match sent {
-                    Ok((_, missed)) => {
+                let left: BTreeSet<NodeId> = match result.child::<SendReport, CatalogError>()? {
+                    Ok(sent) => {
                         let skipped = owed.intersection(&self.away).copied();
-                        let left = missed.iter().copied().chain(skipped).collect();
-                        self.away.extend(missed);
+                        let left = sent.missed.iter().copied().chain(skipped).collect();
+                        self.away.extend(sent.unreached);
                         left
                     }
-                    // A deleted or pruned run owes nothing any more.
+                    // A deleted run owes nothing any more.
                     Err(CatalogError::NotFound) => BTreeSet::new(),
+                    // An unresolved placement or a failed read keeps the row for the next pass.
                     Err(error) => {
                         warn!(%error, run = %run_id, "the final run copy was not sent again");
                         return self.next_row();
@@ -87,7 +87,6 @@ impl Operation for ResendOwedOperation {
                         IoCall::Write(vec![row])
                     }
                 };
-                self.step = ResendStep::Settle;
                 Ok(Next::Call(call))
             }
             ResendStep::Settle => {

@@ -20,6 +20,7 @@ use aruna_core::structs::execution::workflow_run::{
 };
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmNodeKind;
+use aruna_core::structs::placement::transition::CandidatePlacementMap;
 use aruna_ops_identity::document_repository::GetConfigError;
 use aruna_runner::driver::drive;
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage};
@@ -97,7 +98,7 @@ fn frames_log_pages() {
     );
     copy.first().unwrap();
     let stored = IoResult::Values(vec![Some(record.to_bytes().unwrap().into())]);
-    let nothing = Next::Done((0, BTreeSet::new()));
+    let nothing = Next::Done(SendReport::default());
     assert_eq!(copy.next(stored).unwrap(), nothing);
     // A local device run never replicates and a holder refuses it.
     let mut local_run = record.clone();
@@ -1111,91 +1112,116 @@ fn copies_keep_session() {
     assert_eq!(run.session, record.session);
 }
 
-// A finalize that misses a holder writes the run's delivery row with that holder; one that
-// reaches every holder writes no row.
+// A finalize that misses a holder writes the run's delivery row with that holder, one that
+// reaches every holder writes no row, and one whose send fails returns the error to its job.
 #[test]
 fn finalize_owes_copy() {
     let record = super::super::tests::sample_run();
     let local = (record.node_id, record.realm_id);
     let away = BTreeSet::from([aruna_ops_identity::testing::node(7)]);
-    for missed in [away.clone(), BTreeSet::new()] {
+    for missed in [Some(away.clone()), Some(BTreeSet::new()), None] {
         let mut finalize = FinalizeRunOperation::new(record.run_id, local);
         assert!(matches!(finalize.first(), Ok(Next::Call(IoCall::Child(_)))));
         let written = ChildOutcome::new(Ok::<_, CatalogError>(record.clone()));
         let sent = finalize.next(IoResult::Child(written));
         assert!(matches!(sent, Ok(Next::Call(IoCall::Child(_)))), "{sent:?}");
-        let copied = ChildOutcome::new(Ok::<_, CatalogError>((0_u32, missed.clone())));
-        let owed = finalize.next(IoResult::Child(copied)).unwrap();
-        if missed.is_empty() {
-            assert_eq!(owed, Next::Done(()));
-            continue;
+        let report = missed.clone().map(|missed| SendReport {
+            missed,
+            ..SendReport::default()
+        });
+        let report = report.ok_or_else(|| CatalogError::Unavailable("no placement".into()));
+        let owed = finalize.next(IoResult::Child(ChildOutcome::new(report)));
+        match missed {
+            None => assert!(matches!(owed, Err(CatalogError::Unavailable(_))), "{owed:?}"),
+            Some(missed) if missed.is_empty() => assert_eq!(owed.unwrap(), Next::Done(())),
+            Some(_) => {
+                let value = ByteView::from(encode_owed(&away));
+                let row = (RUN_DELIVERY_KEYSPACE, run_key(record.run_id), value);
+                assert_eq!(owed.unwrap(), Next::Call(IoCall::Write(vec![row])));
+                assert_eq!(finalize.next(IoResult::Done).unwrap(), Next::Done(()));
+            }
         }
-        let value = ByteView::from(encode_owed(&away));
-        let row = (RUN_DELIVERY_KEYSPACE, run_key(record.run_id), value);
-        assert_eq!(owed, Next::Call(IoCall::Write(vec![row])));
-        assert_eq!(finalize.next(IoResult::Done).unwrap(), Next::Done(()));
     }
 }
 
-// The prune pass sends each owed copy again: a row keeps only the holders that still lack it, a
-// holder that missed one in this pass is skipped for later rows, and an empty row is deleted.
+// The prune pass sends each owed copy again: a row keeps only the holders that still lack it and
+// an empty row is deleted. A holder without answer is skipped for the later rows of the pass, a
+// holder that refused one copy still gets the others, and a failed send keeps its row.
 #[test]
 fn resends_owed_copies() {
     let node = aruna_ops_identity::testing::node;
-    let (away, took) = (node(7), node(8));
+    let (away, took, refused) = (node(7), node(8), node(9));
     let local = (
         node(3),
         aruna_core::structs::identity::realm::RealmId([5; 32]),
     );
-    let runs: Vec<Ulid> = (1..=4).map(|run| Ulid::from_parts(run, 0)).collect();
-    let owed = |peers: BTreeSet<NodeId>| ByteView::from(encode_owed(&peers));
-    let lacking = [vec![away, took], vec![away], vec![took], vec![took]];
+    let runs: Vec<Ulid> = (1..=6).map(|run| Ulid::from_parts(run, 0)).collect();
+    let owed = |peers: Vec<NodeId>| ByteView::from(encode_owed(&peers.into_iter().collect()));
+    let lacking = [
+        vec![away, took],
+        vec![away],
+        vec![took, refused],
+        vec![refused],
+        vec![took],
+        vec![took],
+    ];
     let rows = (runs.iter().zip(lacking))
-        .map(|(run, peers)| (run_key(*run), owed(peers.into_iter().collect())))
+        .map(|(run, peers)| (run_key(*run), owed(peers)))
         .collect();
-    let sent = |missed: Result<BTreeSet<NodeId>, CatalogError>| {
-        IoResult::Child(ChildOutcome::new(missed.map(|missed| (0_u32, missed))))
+    let sent = |missed: Vec<NodeId>, unreached: Vec<NodeId>| {
+        let report = SendReport {
+            next_page: 0,
+            missed: missed.into_iter().collect(),
+            unreached: unreached.into_iter().collect(),
+        };
+        IoResult::Child(ChildOutcome::new(Ok::<_, CatalogError>(report)))
+    };
+    let failed = |error: CatalogError| {
+        IoResult::Child(ChildOutcome::new(Err::<SendReport, _>(error)))
+    };
+    let kept = |run: Ulid, peers| {
+        let row = (RUN_DELIVERY_KEYSPACE, run_key(run), owed(peers));
+        Next::Call(IoCall::Write(vec![row]))
     };
     let gone = |run: Ulid| Next::Call(IoCall::Delete(vec![(RUN_DELIVERY_KEYSPACE, run_key(run))]));
+    let child = |next: Result<Next<()>, CatalogError>| {
+        matches!(next, Ok(Next::Call(IoCall::Child(_))))
+    };
     let mut resend = ResendOwedOperation::new(local);
     assert!(matches!(
         resend.first(),
         Ok(Next::Call(IoCall::Page { .. }))
     ));
-    let page = IoResult::Page { rows, next: None };
-    assert!(matches!(
-        resend.next(page),
-        Ok(Next::Call(IoCall::Child(_)))
-    ));
-    // The first run reached `took` only, so its row keeps `away`.
-    let kept = (
-        RUN_DELIVERY_KEYSPACE,
-        run_key(runs[0]),
-        owed(BTreeSet::from([away])),
-    );
-    let answer = resend.next(sent(Ok(BTreeSet::from([away])))).unwrap();
-    assert_eq!(answer, Next::Call(IoCall::Write(vec![kept])));
-    // The second run owes only `away`, which missed this pass; the third reaches `took`.
-    assert!(matches!(
-        resend.next(IoResult::Done),
-        Ok(Next::Call(IoCall::Child(_)))
-    ));
+    assert!(child(resend.next(IoResult::Page { rows, next: None })));
+    // The first run reached `took`; `away` gave no answer and stays in the row.
     assert_eq!(
-        resend.next(sent(Ok(BTreeSet::new()))).unwrap(),
-        gone(runs[2])
+        resend.next(sent(vec![away], vec![away])).unwrap(),
+        kept(runs[0], vec![away])
     );
-    // The fourth run was deleted meanwhile, so it owes nothing any more.
-    assert!(matches!(
-        resend.next(IoResult::Done),
-        Ok(Next::Call(IoCall::Child(_)))
-    ));
-    let deleted = sent(Err(CatalogError::NotFound));
-    assert_eq!(resend.next(deleted).unwrap(), gone(runs[3]));
-    assert_eq!(resend.next(IoResult::Done).unwrap(), Next::Done(()));
+    // The second run owes only `away`, skipped in this pass; `refused` refuses the third run.
+    assert!(child(resend.next(IoResult::Done)));
+    assert_eq!(
+        resend.next(sent(vec![refused], Vec::new())).unwrap(),
+        kept(runs[2], vec![refused])
+    );
+    // `refused` still gets the fourth run's copy and takes it.
+    assert!(child(resend.next(IoResult::Done)));
+    assert_eq!(
+        resend.next(sent(Vec::new(), Vec::new())).unwrap(),
+        gone(runs[3])
+    );
+    // The fifth run was deleted meanwhile; the sixth has no resolved placement, so its row stays.
+    assert!(child(resend.next(IoResult::Done)));
+    let deleted = failed(CatalogError::NotFound);
+    assert_eq!(resend.next(deleted).unwrap(), gone(runs[4]));
+    assert!(child(resend.next(IoResult::Done)));
+    let unresolved = failed(CatalogError::Unavailable("no placement".into()));
+    assert_eq!(resend.next(unresolved).unwrap(), Next::Done(()));
 }
 
 // A resend goes only to holders of the group's records now: a peer that left the realm gets no
-// copy and does not count as missed, so the delivery row lets it go.
+// copy and does not count as missed, so the delivery row lets it go. A placement that does not
+// resolve yet is an error, never an empty list of holders.
 #[test]
 fn drops_departed_peer() {
     let record = super::super::tests::sample_run();
@@ -1207,7 +1233,7 @@ fn drops_departed_peer() {
     config.ensure_node(holder, RealmNodeKind::Server);
     config.seed_default_placement();
     assert!(record_holders(&config, record.group_id, local.0).contains(&holder));
-    for (peers, sends) in [(vec![departed], false), (vec![holder, departed], true)] {
+    let configured = |peers: Vec<NodeId>, config: &RealmConfigDocument| {
         let peers = peers.into_iter().collect();
         let mut send = ReplicateLogOperation::new(record.run_id, local, 0).with_peers(peers);
         send.first().unwrap();
@@ -1216,11 +1242,19 @@ fn drops_departed_peer() {
             send.next(stored),
             Ok(Next::Call(IoCall::Child(_)))
         ));
-        let configured = ChildOutcome::new(Ok::<_, GetConfigError>(config.clone()));
-        let next = send.next(IoResult::Child(configured)).unwrap();
-        match sends {
-            false => assert_eq!(next, Next::Done((0, BTreeSet::new()))),
-            true => assert!(matches!(next, Next::Call(IoCall::Read(_))), "{next:?}"),
-        }
-    }
+        let config = ChildOutcome::new(Ok::<_, GetConfigError>(config.clone()));
+        send.next(IoResult::Child(config))
+    };
+    let alone = configured(vec![departed], &config).unwrap();
+    assert_eq!(alone, Next::Done(SendReport::default()));
+    let next = configured(vec![holder, departed], &config).unwrap();
+    assert!(matches!(next, Next::Call(IoCall::Read(_))), "{next:?}");
+    config.candidate_maps.push(CandidatePlacementMap {
+        epoch: 1,
+        nodes: Vec::new(),
+        selectors: Vec::new(),
+        shard_overrides: Vec::new(),
+    });
+    let unresolved = configured(vec![holder], &config);
+    assert!(matches!(unresolved, Err(CatalogError::Unavailable(_))), "{unresolved:?}");
 }

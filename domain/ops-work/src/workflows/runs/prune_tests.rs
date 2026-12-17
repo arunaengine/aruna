@@ -5,7 +5,7 @@
 use super::*;
 use crate::workflows::runs::tests::sample_run;
 use aruna_core::structs::execution::workflow_run::{
-    RunEventRecord, RunState, cache_row, event_key, task_key,
+    RunEventRecord, RunState, cache_row, encode_owed, event_key, task_key,
 };
 use aruna_runner::driver::drive;
 use aruna_runner::testing::{memory_context, read_value, scan_prefix, write_value};
@@ -222,6 +222,10 @@ async fn drops_run_last() {
                     deleted_spaces.push(*space);
                 }
                 step = op.next(IoResult::Done).unwrap();
+            }
+            // No delivery row keeps the run.
+            Next::Call(IoCall::Read(rows)) => {
+                step = op.next(IoResult::Values(vec![None; rows.len()])).unwrap();
             }
             other => panic!("unexpected step: {other:?}"),
         }
@@ -513,4 +517,27 @@ fn sweep_resends_first() {
     let resumed = PruneRunsOperation::new(10_000).with_serving(serving);
     let mut resumed = resumed.with_cursors(Some(Key::from(vec![1])), None);
     assert!(runs(&resumed.first().unwrap()));
+}
+
+// An expired run whose final copy a holder still lacks stays until its delivery row goes; the
+// expired run beside it, without a row, is pruned.
+#[tokio::test]
+async fn keeps_owed_runs() {
+    let ctx = memory_context();
+    let store = &ctx.storage_handle;
+    let (owed, done) = (Ulid::from_bytes([50; 16]), Ulid::from_bytes([51; 16]));
+    for run_id in [owed, done] {
+        let mut run = sample_run();
+        (run.run_id, run.state, run.finished_at_ms) = (run_id, RunState::Succeeded, Some(100));
+        let value = run.to_bytes().unwrap();
+        write_value(store, WORKFLOW_RUN_KEYSPACE, run_key(run_id), value).await;
+    }
+    let holders = [aruna_ops_identity::testing::node(7)].into();
+    let row = encode_owed(&holders);
+    write_value(store, RUN_DELIVERY_KEYSPACE, run_key(owed), row).await;
+    let prune = PruneRunsOperation::new(10_000).with_retention(1_000);
+    assert_eq!(drive(prune, &ctx).await.unwrap().runs, 1);
+    let read = |run_id: Ulid| read_value(store, WORKFLOW_RUN_KEYSPACE, run_key(run_id).to_vec());
+    assert!(read(owed).await.is_some());
+    assert!(read(done).await.is_none());
 }

@@ -13,7 +13,7 @@ mod write;
 mod tests;
 
 pub(super) use resend::ResendOwedOperation;
-pub use send::ReplicateLogOperation;
+pub use send::{ReplicateLogOperation, SendReport};
 pub use serve::ServeRunOperation;
 pub use store::StoreReplicaOperation;
 pub use write::WriteReplicaOperation;
@@ -23,8 +23,8 @@ use std::collections::BTreeSet;
 use aruna_core::document::DocumentTarget;
 use aruna_core::id::NodeId;
 use aruna_core::metadata::protocol::{MetadataTransportMessage, encode_message, message_size};
-use aruna_core::placement::plan_target_placement;
 use aruna_core::placement::resolver::PlacementResolutionContext;
+use aruna_core::placement::{PlacementResolveError, plan_target_placement};
 use aruna_core::structs::execution::workflow::{ToolRecord, tool_key};
 use aruna_core::structs::execution::workflow_run::{
     ChunkKind, ReplicatedChunk, ReplicatedWorkflow, WorkflowRunRecord, chunk_key, stage_prefix,
@@ -59,16 +59,24 @@ pub fn record_holders(
     group_id: GroupId,
     local: NodeId,
 ) -> Vec<NodeId> {
+    placed_holders(config, group_id, local).unwrap_or_default()
+}
+
+/// Like [`record_holders`], but a placement that does not resolve yet is an error, never an
+/// empty list of holders.
+pub(super) fn placed_holders(
+    config: &RealmConfigDocument,
+    group_id: GroupId,
+    local: NodeId,
+) -> Result<Vec<NodeId>, PlacementResolveError> {
     let target = DocumentTarget::Group { group_id };
     let context = PlacementResolutionContext {
         group_id: Some(group_id),
         metadata_path: None,
     };
-    let plan = plan_target_placement(config, &target, context)
-        .ok()
-        .flatten();
+    let plan = plan_target_placement(config, &target, context)?;
     let holders = plan.map(|plan| plan.holders).unwrap_or_default();
-    holders.into_iter().filter(|node| *node != local).collect()
+    Ok(holders.into_iter().filter(|node| *node != local).collect())
 }
 
 /// The note a run gets on `local` when another node coordinates it, it has not ended and its
