@@ -1309,7 +1309,10 @@ async fn heartbeat_keeps_fence() {
         .await
         .unwrap();
     let drained = node_info_row(&ctx, local).await.unwrap().unwrap();
-    assert!(drained.compute_draining, "the operator drain outlives the fence");
+    assert!(
+        drained.compute_draining,
+        "the operator drain outlives the fence"
+    );
 }
 
 #[tokio::test]

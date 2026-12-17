@@ -152,7 +152,10 @@ mod tests {
         assert_eq!((space, key), floor_row());
         let floor = <[u8; 8]>::try_from(value.as_ref()).map(u64::from_be_bytes);
         assert_eq!(run.next(IoResult::Done), Ok(Next::Call(IoCall::Sync)));
-        assert!(matches!(run.next(IoResult::Done), Ok(Next::Call(IoCall::Child(_)))));
+        assert!(matches!(
+            run.next(IoResult::Done),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
         let published: Result<(), InfoFlowError> = Ok(());
         let Ok(Next::Done(plan)) = run.next(IoResult::Child(ChildOutcome::new(published))) else {
             panic!("expected the next heartbeat plan");
