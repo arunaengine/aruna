@@ -39,7 +39,7 @@ use super::table_jobs::{
     job_prefix, output_bucket, submit,
 };
 use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::iceberg::job_target;
 use crate::routes::iceberg::{collect, releases, sql_input};
 use crate::server::state::ServerState;
@@ -213,7 +213,7 @@ pub struct TableCompactRequest {
             "created_at_ms": 1764115200000u64,
             "created_by": "01JD8ZQ4N8M0V3XJ9Q4N8M0V3Y"
         })),
-        (status = 400, description = "The name is no valid bucket name", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or the name is no valid bucket name", body = ErrorResponse),
         (status = 403, description = "No WRITE on the bucket path", body = ErrorResponse),
         (status = 409, description = "A bucket of the name exists", body = ErrorResponse)
     ),
@@ -223,7 +223,7 @@ pub async fn create_table_bucket(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(group_id): Path<Ulid>,
-    Json(request): Json<CreateTableBucket>,
+    JsonBody(request): JsonBody<CreateTableBucket>,
 ) -> ServerResult<(StatusCode, Json<TableBucketView>)> {
     if !s3s::path::check_bucket_name(&request.name) {
         return Err(ServerError::BadRequestReason(
@@ -421,7 +421,7 @@ release publish.
             "metadata_location": "s3://sensors/_tables/lab/samples/0198a5b2-7c1e-7000-8000-000000000001/metadata/00001-5f0c.metadata.json",
             "snapshot_id": 3051729675574597004i64
         })),
-        (status = 400, description = "The label or bucket is not valid", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the label or bucket is not valid", body = ErrorResponse),
         (status = 403, description = "No permission to release", body = ErrorResponse),
         (status = 404, description = "No such table", body = ErrorResponse),
         (status = 409, description = "The release key changed during the publish", body = ErrorResponse)
@@ -433,7 +433,7 @@ pub async fn release_table(
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path((bucket, namespace, table)): Path<(String, String, String)>,
-    Json(request): Json<TableReleaseRequest>,
+    JsonBody(request): JsonBody<TableReleaseRequest>,
 ) -> ServerResult<Json<TableReleaseResponse>> {
     let upstream: Vec<Identifier> = (request.upstream.iter())
         .map(|identifier| Identifier {
@@ -495,7 +495,7 @@ pub async fn release_table(
             "pinned": 6,
             "retained": 128
         })),
-        (status = 400, description = "The bucket is no table bucket", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or the bucket is no table bucket", body = ErrorResponse),
         (status = 403, description = "No WRITE on the table", body = ErrorResponse),
         (status = 409, description = "The table changed during the collection", body = ErrorResponse)
     ),
@@ -506,7 +506,7 @@ pub async fn collect_table(
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path((bucket, namespace, table)): Path<(String, String, String)>,
-    Json(request): Json<TableCollectRequest>,
+    JsonBody(request): JsonBody<TableCollectRequest>,
 ) -> ServerResult<Json<TableCollectReport>> {
     let hour = 60 * 60 * 1000;
     let grace = request
@@ -578,7 +578,7 @@ pub async fn ingest_table(
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path((bucket, namespace, table)): Path<(String, String, String)>,
-    Json(request): Json<TableIngestRequest>,
+    JsonBody(request): JsonBody<TableIngestRequest>,
 ) -> ServerResult<(StatusCode, Json<QueryJobAccepted>)> {
     // A workspace named as the source too is checked before the source is read, so the source
     // read cannot tell a bucket of another group from a missing one.
@@ -650,7 +650,7 @@ table's group.
             "output_bucket": "scratch",
             "output_prefix": "_query_jobs/01jmprt0123456789abcdefghk/"
         })),
-        (status = 400, description = "The table has nothing to compact", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or the table has nothing to compact", body = ErrorResponse),
         (status = 403, description = "A permission is missing or a bucket is vault locked", body = ErrorResponse),
         (status = 404, description = "No such table, or no such workspace in the table's group", body = ErrorResponse),
         (status = 409, description = "The table's node has no executor, or the workspace is a table bucket", body = ErrorResponse)
@@ -662,7 +662,7 @@ pub async fn compact_table(
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path((bucket, namespace, table)): Path<(String, String, String)>,
-    Json(request): Json<TableCompactRequest>,
+    JsonBody(request): JsonBody<TableCompactRequest>,
 ) -> ServerResult<(StatusCode, Json<QueryJobAccepted>)> {
     let target_bytes = request.target_bytes.unwrap_or(TARGET_BYTES);
     let plan = |table| {
@@ -815,7 +815,7 @@ mod tests {
             let path = Path((BUCKET.to_string(), "lab".to_string(), "runs".to_string()));
             let bearer = Extension(Some(ValidatedBearer::new_for_test("caller-token")));
             let (state, auth) = (State(node.state.clone()), RealmAuth(node.owner.clone()));
-            let answer = ingest_table(state, auth, bearer, path, Json(request)).await;
+            let answer = ingest_table(state, auth, bearer, path, JsonBody(request)).await;
             let response = answer.expect_err("refused").into_response();
             let status = response.status();
             let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;

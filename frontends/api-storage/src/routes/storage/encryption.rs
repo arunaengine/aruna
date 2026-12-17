@@ -6,7 +6,7 @@
 use super::abe::records::ScopeView;
 use super::routing::ensure_group_admin;
 use crate::auth::RealmAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::routes::storage::bucket::keys::activate_and_wake;
 use crate::server::state::ServerState;
@@ -731,7 +731,7 @@ pub async fn get_bucket_encryption(
     ),
     responses(
         (status = 200, description = "The status after the change", body = EncryptionStatus, example = json!({ "bucket": "research-raw", "mode": "node_managed", "bucket_id": "01JAMXQ7B1D7Q8E7Q2F3R8Z9KC", "storage_generation": 1, "key_generation": 1, "public_key": "qL3UuCZ0XkWbQZ2yZ8m1qL3UuCZ0XkWbQZ2yZ8m1qL0=", "fingerprint": "5d1c0a6f9e1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5", "cipher": "chacha20_poly1305", "block_keys": "content_derived", "max_unlock_ms": null, "unlock": { "state": "unlocked", "lock_reason": null, "locked_at_ms": null, "session_id": "01JAMXR0C8M7T2D4WQ3V9KX6EZ", "unlocked_at_ms": 1790000000000_u64, "deadline_ms": null, "max_deadline_ms": null }, "generations": [], "holders": { "ready": 2, "pending": 0, "missing_key": 0 }, "recovery": { "state": "met", "ready_holders": 2, "ready_with_recovery": 1 }, "transition": null, "abe": null, "caller": { "holder": true, "ready_copy": true, "admin": true } })),
-        (status = 400, description = "An invalid mode, cipher or unlock maximum", body = ErrorResponse),
+        (status = 400, description = "Malformed body, an invalid mode, cipher or unlock maximum", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group admin path", body = ErrorResponse),
         (status = 404, description = "Bucket not found on this node", body = ErrorResponse),
         (status = 409, description = "`stale_generation`, `open_uploads`, `recovery_unmet`, `bucket_locked`, `transition_running`, `object_too_large` when a stored object exceeds the encryption size limit, or `unchanged` when the settings already apply", body = ErrorResponse)
@@ -742,7 +742,7 @@ pub async fn put_bucket_encryption(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(bucket): Path<String>,
-    Json(request): Json<EncryptionRequest>,
+    JsonBody(request): JsonBody<EncryptionRequest>,
 ) -> ServerResult<Json<EncryptionStatus>> {
     let group_id = bucket_info(&state, &bucket).await?.group_id;
     ensure_group_admin(&state, &auth, group_id).await?;

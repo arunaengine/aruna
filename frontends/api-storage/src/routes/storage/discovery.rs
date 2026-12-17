@@ -4,7 +4,7 @@
 
 use crate::auth::RealmAuth;
 use crate::auth::parse_group_id;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::storage::routing::ensure_group_admin;
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::AuthContext;
@@ -218,7 +218,7 @@ bucket, including request policies. Tokens with path restrictions are refused.
                 {"pattern": "*.fna.gz", "folder": "nucleotides/"}
             ]})
         ),
-        (status = 400, description = "Invalid ids, patterns or folders, or patterns that overlap", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid ids, patterns or folders, or patterns that overlap", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group admin path or the bucket, or a restricted token", body = ErrorResponse),
         (status = 404, description = "No such rule in this group on this node", body = ErrorResponse),
         (status = 409, description = "The group is being deleted", body = ErrorResponse)
@@ -229,7 +229,7 @@ pub async fn put_discovery(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path((group_id, import_id)): Path<(String, String)>,
-    Json(request): Json<DiscoveryRules>,
+    JsonBody(request): JsonBody<DiscoveryRules>,
 ) -> ServerResult<Json<DiscoveryRules>> {
     let (auth, group_id, import_id) = admin_rule(&state, auth, &group_id, &import_id).await?;
     let context = state.get_ctx();
@@ -306,7 +306,7 @@ bucket, including request policies. Tokens with path restrictions are refused.
                 ]
             })
         ),
-        (status = 400, description = "Invalid ids, patterns or folders, or patterns that overlap", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid ids, patterns or folders, or patterns that overlap", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group admin path or the bucket, or a restricted token", body = ErrorResponse),
         (status = 404, description = "No such rule in this group on this node", body = ErrorResponse)
     ),
@@ -316,7 +316,7 @@ pub async fn preview_rules(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path((group_id, import_id)): Path<(String, String)>,
-    Json(request): Json<DiscoveryPreviewRequest>,
+    JsonBody(request): JsonBody<DiscoveryPreviewRequest>,
 ) -> ServerResult<Json<DiscoveryPreviewResponse>> {
     let (auth, group_id, import_id) = admin_rule(&state, auth, &group_id, &import_id).await?;
     let context = state.get_ctx();

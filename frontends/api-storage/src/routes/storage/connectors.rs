@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::auth::parse_group_id;
 use crate::auth::{RealmAuth, UnrestrictedAuth};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::structs::execution::source_access::{
     ListCursor, ListRequest, ResolvedSourceAccess, SourceEntryKind,
@@ -339,7 +339,7 @@ pub struct ListSourceResponse {
         ),
         (
             status = 400,
-            description = "The group id is not a ULID, or the name, kind or configuration failed validation; the body names no reason",
+            description = "Malformed body, the group id is not a ULID, or the name, kind or configuration failed validation; the body names no reason",
             body = ErrorResponse
         ),
         (
@@ -355,7 +355,7 @@ pub async fn create_source_connector(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(group_id): Path<String>,
-    Json(request): Json<CreateConnectorRequest>,
+    JsonBody(request): JsonBody<CreateConnectorRequest>,
 ) -> ServerResult<(StatusCode, Json<SourceConnectorResponse>)> {
     let group_id = parse_group_id(&group_id)?;
     let chosen_id = request.connector_id.as_deref().map(parse_connector_id);
@@ -624,7 +624,7 @@ pub async fn get_source_connector(
         ),
         (
             status = 400,
-            description = "An id is not a ULID, or the new name, kind or configuration failed validation; the body names no reason",
+            description = "Malformed body, an id is not a ULID, or the new name, kind or configuration failed validation; the body names no reason",
             body = ErrorResponse
         ),
         (
@@ -654,7 +654,7 @@ pub async fn replace_source_connector(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path((group_id, connector_id)): Path<(String, String)>,
-    Json(request): Json<ReplaceConnectorRequest>,
+    JsonBody(request): JsonBody<ReplaceConnectorRequest>,
 ) -> ServerResult<(StatusCode, Json<SourceConnectorResponse>)> {
     let group_id = parse_group_id(&group_id)?;
     let connector_id = parse_connector_id(&connector_id)?;
@@ -828,7 +828,7 @@ because the body carries credentials the node then opens a connection with.
         ),
         (
             status = 400,
-            description = "The group id is not a ULID, or the candidate configuration failed validation; the message names the offending field",
+            description = "Malformed body, the group id is not a ULID, or the candidate configuration failed validation; the message names the offending field",
             body = ErrorResponse
         ),
         (
@@ -843,7 +843,7 @@ pub async fn check_source_connector(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(group_id): Path<String>,
-    Json(request): Json<SourceConnectorRequest>,
+    JsonBody(request): JsonBody<SourceConnectorRequest>,
 ) -> ServerResult<Json<ConnectorCheckResponse>> {
     let group_id = parse_group_id(&group_id)?;
     ensure_data_permission(&state, &auth, group_id, Permission::WRITE).await?;

@@ -4,7 +4,7 @@
 
 use crate::auth::RealmAuth;
 use crate::auth::{parse_group_id, permission_granted};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
@@ -391,7 +391,7 @@ pub async fn get_bucket_routing(
                 ]
             })
         ),
-        (status = 400, description = "A rule target is invalid, names a backend the group does not own, or duplicates another rule's prefix and match mode", body = ErrorResponse),
+        (status = 400, description = "Malformed body, a rule target is invalid, names a backend the group does not own, or duplicates another rule's prefix and match mode", body = ErrorResponse),
         (status = 403, description = "Token from another realm, or no WRITE on the group admin path", body = ErrorResponse),
         (status = 404, description = "Bucket not found on this node, or no longer owned by the authorized group", body = ErrorResponse)
     ),
@@ -401,7 +401,7 @@ pub async fn put_bucket_routing(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(bucket): Path<String>,
-    Json(request): Json<BucketRoutingRequest>,
+    JsonBody(request): JsonBody<BucketRoutingRequest>,
 ) -> ServerResult<Json<BucketRoutingResponse>> {
     let group_id = bucket_info(&state, &bucket).await?.group_id;
     ensure_group_admin(&state, &auth, group_id).await?;
@@ -547,7 +547,7 @@ pub async fn get_group_routing(
                 ]
             })
         ),
-        (status = 400, description = "The path segment is not a valid group ULID, the target is invalid or names a backend the group does not own, or the bucket is invalid or cannot be used", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the path segment is not a valid group ULID, the target is invalid or names a backend the group does not own, or the bucket is invalid or cannot be used", body = ErrorResponse),
         (status = 403, description = "Token from another realm, or no WRITE on the group admin path", body = ErrorResponse),
         (status = 409, description = "A linked folder uses the bucket, a bucket of the group would have no storage without a shared bucket, or the group is being deleted", body = ErrorResponse)
     ),
@@ -557,7 +557,7 @@ pub async fn put_group_routing(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(group_id): Path<String>,
-    Json(request): Json<GroupRoutingRequest>,
+    JsonBody(request): JsonBody<GroupRoutingRequest>,
 ) -> ServerResult<Json<GroupRoutingResponse>> {
     let group_id = parse_group_id(&group_id)?;
     ensure_group_admin(&state, &auth, group_id).await?;

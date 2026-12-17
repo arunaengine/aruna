@@ -31,7 +31,7 @@ use utoipa_axum::routes;
 use super::routing::ensure_group_admin;
 use crate::auth::RealmAuth;
 use crate::auth::{ValidatedBearer, ensure_permission, require_realm_auth};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::routes::storage::bucket::usage::range_sizes;
 use crate::server::state::ServerState;
@@ -335,7 +335,7 @@ pub struct DeletionResponse {
     ),
     responses(
         (status = 201, description = "The set and each member's admission", body = AdmissionResponse, example = admission_example),
-        (status = 400, description = "Invalid layout, bucket name or node", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid layout, bucket name or node", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's admin path", body = ErrorResponse),
         (status = 409, description = "The publisher refused the change", body = ErrorResponse),
         (status = 503, description = "Configuration changes unavailable", body = ErrorResponse)
@@ -347,7 +347,7 @@ pub async fn create_distributed(
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path(group_id): Path<Ulid>,
-    Json(request): Json<CreateDistributedRequest>,
+    JsonBody(request): JsonBody<CreateDistributedRequest>,
 ) -> ServerResult<(StatusCode, Json<AdmissionResponse>)> {
     ensure_group_admin(&state, &auth, group_id).await?;
     let input = create_input(group_id, request)?;

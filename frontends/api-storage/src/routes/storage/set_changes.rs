@@ -29,7 +29,7 @@ use super::distributed::{
 use super::routing::ensure_group_admin;
 use crate::auth::RealmAuth;
 use crate::auth::ValidatedBearer;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::storage::bucket::usage::range_sizes;
 use crate::server::state::ServerState;
 
@@ -192,7 +192,7 @@ async fn admin(
     ),
     responses(
         (status = 201, description = "The member's admission", body = AdmissionResponse, example = admission_example),
-        (status = 400, description = "Invalid node, range or coverage", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid node, range or coverage", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's admin path", body = ErrorResponse),
         (status = 404, description = "This node holds no record of the set", body = ErrorResponse),
         (status = 409, description = "The publisher refused the change", body = ErrorResponse),
@@ -205,7 +205,7 @@ pub async fn join_distributed(
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path((group_id, set_id)): Path<(Ulid, Ulid)>,
-    Json(request): Json<JoinRequest>,
+    JsonBody(request): JsonBody<JoinRequest>,
 ) -> ServerResult<(StatusCode, Json<AdmissionResponse>)> {
     let relay = bearer.clone();
     let (auth, bearer) = admin(&state, auth, bearer, (group_id, set_id)).await?;
@@ -314,7 +314,7 @@ pub async fn leave_distributed(
     ),
     responses(
         (status = 202, description = "The member's admission for the new copy", body = AdmissionResponse, example = admission_example),
-        (status = 400, description = "Unknown range, or the member cannot take a copy of it; the message names the eligible members", body = ErrorResponse),
+        (status = 400, description = "Malformed body, unknown range, or the member cannot take a copy of it; the message names the eligible members", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's admin path", body = ErrorResponse),
         (status = 404, description = "This node holds no record of the set", body = ErrorResponse),
         (status = 409, description = "The publisher refused the change, for example while the range moves", body = ErrorResponse),
@@ -327,7 +327,7 @@ pub async fn copy_distributed(
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path((group_id, set_id)): Path<(Ulid, Ulid)>,
-    Json(request): Json<CopyRequest>,
+    JsonBody(request): JsonBody<CopyRequest>,
 ) -> ServerResult<(StatusCode, Json<AdmissionResponse>)> {
     let relay = bearer.clone();
     let (auth, bearer) = admin(&state, auth, bearer, (group_id, set_id)).await?;
@@ -382,7 +382,7 @@ pub async fn copy_distributed(
             "lower_id": "01JMPRT4123456789ABCDEFGHJ",
             "upper_id": "01JMPRT5123456789ABCDEFGHJ"
         })),
-        (status = 400, description = "Unknown range, or no key given and this node keeps no key sample of the range", body = ErrorResponse),
+        (status = 400, description = "Malformed body, unknown range, or no key given and this node keeps no key sample of the range", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's admin path", body = ErrorResponse),
         (status = 404, description = "This node holds no record of the set", body = ErrorResponse),
         (status = 409, description = "The publisher refused the split: a key outside the range, an open transfer, a filling copy or a deletion", body = ErrorResponse),
@@ -395,7 +395,7 @@ pub async fn split_distributed(
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path((group_id, set_id)): Path<(Ulid, Ulid)>,
-    Json(request): Json<SplitRequest>,
+    JsonBody(request): JsonBody<SplitRequest>,
 ) -> ServerResult<Json<SplitResponse>> {
     let (auth, bearer) = admin(&state, auth, bearer, (group_id, set_id)).await?;
     let split = (id(&request.range_id)?, request.split_key, request.dry_run);
@@ -453,7 +453,7 @@ pub async fn split_distributed(
     ),
     responses(
         (status = 202, description = "The revision that opened the transfer", body = ChangeResponse, example = change_example),
-        (status = 400, description = "Unknown range, or the member is not a ready `copy` replica of it; the message names the eligible members", body = ErrorResponse),
+        (status = 400, description = "Malformed body, unknown range, or the member is not a ready `copy` replica of it; the message names the eligible members", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's admin path", body = ErrorResponse),
         (status = 404, description = "This node holds no record of the set", body = ErrorResponse),
         (status = 409, description = "The publisher refused the change", body = ErrorResponse),
@@ -466,7 +466,7 @@ pub async fn transfer_distributed(
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path((group_id, set_id)): Path<(Ulid, Ulid)>,
-    Json(request): Json<TransferRequest>,
+    JsonBody(request): JsonBody<TransferRequest>,
 ) -> ServerResult<(StatusCode, Json<ChangeResponse>)> {
     let (auth, bearer) = admin(&state, auth, bearer, (group_id, set_id)).await?;
     let role = match request.role {
@@ -511,7 +511,7 @@ pub async fn transfer_distributed(
     ),
     responses(
         (status = 200, description = "The revision that took the change", body = ChangeResponse, example = change_example),
-        (status = 400, description = "Invalid settings", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or invalid settings", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's admin path", body = ErrorResponse),
         (status = 404, description = "This node holds no record of the set", body = ErrorResponse),
         (status = 409, description = "The publisher refused the change", body = ErrorResponse),
@@ -524,7 +524,7 @@ pub async fn settings_distributed(
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path((group_id, set_id)): Path<(Ulid, Ulid)>,
-    Json(request): Json<SettingsRequest>,
+    JsonBody(request): JsonBody<SettingsRequest>,
 ) -> ServerResult<Json<ChangeResponse>> {
     let (auth, bearer) = admin(&state, auth, bearer, (group_id, set_id)).await?;
     let settings = settings_of(&request);
