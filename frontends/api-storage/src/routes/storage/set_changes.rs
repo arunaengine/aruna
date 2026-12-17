@@ -289,10 +289,11 @@ pub async fn leave_distributed(
 
 **Behavior**
 - The member must be ready and use the `copy` strategy; a refusal names the eligible members.
-- The member becomes a replica of the range at once and receives every new write. Its node
-  opens the range when the storage capacity, the sum of its backend quotas, holds the range's
-  expected bytes; a refused admission shows in the answer and is retried through the
-  admission route. The coordinator copies the versions the range held before, page by page.
+- The member becomes a replica of the range at once. New writes of the range reach it once
+  its node admitted the copy; until then their delivery stays queued. Its node opens the range
+  when the storage capacity, the sum of its backend quotas, holds the range's expected bytes;
+  a refused admission shows in the answer and is retried through the admission route. The
+  coordinator copies the versions the range held before, page by page.
 - Until the coordinator states the copy filled, reads and listings of the range avoid the
   member and the range can be neither moved to it nor split. Then the member is a ready copy
   and can take the range in a transfer.
