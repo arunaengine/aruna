@@ -15,8 +15,9 @@ use aruna_core::keyspaces::{
     BACKEND_IMPORT_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
     BROKEN_VERSION_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, BUCKET_RELEASE_KEYSPACE,
     COMPRESSION_MIGRATION_KEYSPACE, IMPORTED_OBJECT_KEYSPACE, JOB_KEYSPACE, LINKED_JOB_KEYSPACE,
-    MANAGED_COPY_KEYSPACE, PATHS_INDEX_KEYSPACE, PURGE_FENCE_KEYSPACE, RELATIONSHIP_IN_KEYSPACE,
-    RELATIONSHIP_OUT_KEYSPACE, RENAMED_ROW_KEYSPACE, S3_BUCKET_KEYSPACE, UPLOAD_KEYSPACE,
+    MANAGED_COPY_KEYSPACE, OBJECT_METADATA_KEYSPACE, PATHS_INDEX_KEYSPACE, PURGE_FENCE_KEYSPACE,
+    RELATIONSHIP_IN_KEYSPACE, RELATIONSHIP_OUT_KEYSPACE, RENAMED_ROW_KEYSPACE, S3_BUCKET_KEYSPACE,
+    UPLOAD_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::values;
@@ -30,7 +31,7 @@ use aruna_core::structs::storage::blob::{
 use aruna_core::structs::storage::bucket_metadata::release_marker;
 use aruna_core::structs::storage::format::{CompressionMigration, EncodingClass};
 use aruna_core::structs::storage::group_backend::MAX_KEY_LEN;
-use aruna_core::structs::storage::multipart::MultipartUpload;
+use aruna_core::structs::storage::multipart::{MultipartObjectKey, MultipartUpload};
 use aruna_core::structs::storage::replication_queue::queued_prefixes;
 use aruna_core::structs::sync_relationship::sync_relationship_prefix;
 use aruna_core::types::{GroupId, Key, Value};
@@ -817,11 +818,26 @@ impl RenameKeysOperation {
         rows
     }
 
+    /// Every version of the keys, whose multipart owner row moves with it when present.
+    fn owner_rows(&self) -> Vec<(usize, VersionKey)> {
+        let mut rows = Vec::new();
+        for (index, found) in self.found.iter().enumerate() {
+            for (key, _) in &found.versions {
+                rows.push((index, key.clone()));
+            }
+        }
+        rows
+    }
+
     fn read_index(&mut self) -> RenameTurn {
         let rows = self.index_rows();
         let mut reads = Vec::with_capacity(rows.len());
         for (_, row) in &rows {
             reads.push((PATHS_INDEX_KEYSPACE, row.to_bytes()?.into()));
+        }
+        for (_, version) in self.owner_rows() {
+            let owner = MultipartObjectKey::owner(version).to_bytes()?;
+            reads.push((OBJECT_METADATA_KEYSPACE, owner.into()));
         }
         if reads.is_empty() {
             return self.finish_plan();
@@ -831,12 +847,19 @@ impl RenameKeysOperation {
 
     fn index_read(&mut self, values: Vec<Option<Value>>) -> RenameTurn {
         let rows = self.index_rows();
-        if values.len() != rows.len() {
+        let owners = self.owner_rows();
+        if values.len() != rows.len() + owners.len() {
             return Err(RenameError::Unexpected("Index"));
         }
-        for ((index, row), value) in rows.into_iter().zip(values) {
+        let mut values = values.into_iter();
+        for ((index, row), value) in rows.into_iter().zip(values.by_ref()) {
             if value.is_some() {
                 self.found[index].indexed.push(row);
+            }
+        }
+        for ((index, version), value) in owners.into_iter().zip(values) {
+            if value.is_some() {
+                self.found[index].owners.push(version);
             }
         }
         self.finish_plan()
@@ -978,6 +1001,13 @@ impl RenameKeysOperation {
                 let empty = Value::from(Vec::new());
                 writes.push((PATHS_INDEX_KEYSPACE, new.to_bytes()?.into(), empty));
             }
+            for version in &found.owners {
+                let old = MultipartObjectKey::owner(version.clone()).to_bytes()?;
+                deletes.push((OBJECT_METADATA_KEYSPACE, old.into()));
+                let new = MultipartObjectKey::owner(moved(version)).to_bytes()?;
+                let empty = Value::from(Vec::new());
+                writes.push((OBJECT_METADATA_KEYSPACE, new.into(), empty));
+            }
             for (key, ..) in &found.renamed {
                 deletes.push((RENAMED_ROW_KEYSPACE, key.clone()));
             }
@@ -1074,6 +1104,8 @@ struct Found {
     broken: Vec<(VersionKey, Value)>,
     /// Path index rows that exist for the key's versions.
     indexed: Vec<HashIndex>,
+    /// Versions of the key that own a multipart summary and parts.
+    owners: Vec<VersionKey>,
     rows: Vec<(Key, ImportedObject)>,
     /// Rows an earlier rename or a second copy put at this key: index row, own key, value.
     renamed: Vec<(Key, Vec<u8>, Value)>,
