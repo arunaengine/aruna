@@ -71,6 +71,11 @@ fn page(rows: Vec<(Key, Value)>) -> IoResult {
     IoResult::Page { rows, next: None }
 }
 
+/// The last read of a lift: the fence row and the restore mark.
+fn fence_check() -> IoCall {
+    IoCall::Read(vec![fence_row(), restored_row()])
+}
+
 /// A lift for node 4 past its membership read of `view`.
 fn viewed(view: WriterView) -> LiftFenceOperation {
     let mut lift = LiftFenceOperation::new(node(4), REALM);
@@ -101,8 +106,10 @@ fn realm(managers: &[u8]) -> IoResult {
 fn raises_and_reads() {
     let raised = |answer: IoResult| {
         let mut raise = RaiseFenceOperation::new(node(4), REALM);
+        let mark = IoCall::Read(vec![restored_row()]);
+        assert_eq!(raise.first(), Ok(Next::Call(mark)));
         let read = IoCall::child(GetConfigOperation::new(REALM));
-        assert_eq!(raise.first(), Ok(Next::Call(read)));
+        assert_eq!(raise.next(IoResult::Values(vec![None])), Ok(Next::Call(read)));
         let next = raise.next(answer);
         let Ok(Next::Call(IoCall::Write(rows))) = next else {
             return false;
@@ -142,8 +149,8 @@ fn marks_then_lifts() {
         Ok(Next::Call(mark))
     );
     let marked = child(Err::<CancelRequestOutcome, _>(JobMutationError::NotFound));
-    assert_eq!(lift.next(marked), Ok(Next::Call(fence_read())));
-    let up = IoResult::Values(vec![Some(Value::from(&[][..]))]);
+    assert_eq!(lift.next(marked), Ok(Next::Call(fence_check())));
+    let up = IoResult::Values(vec![Some(Value::from(&[][..])), None]);
     assert_eq!(
         lift.next(up),
         Ok(Next::Call(IoCall::Delete(vec![fence_row()])))
@@ -169,10 +176,34 @@ fn failed_mark_holds() {
     let mut open = viewed(WriterView::default());
     assert_eq!(
         open.next(page(vec![reserved(job_id)])),
-        Ok(Next::Call(fence_read()))
+        Ok(Next::Call(fence_check()))
     );
     assert_eq!(
-        open.next(IoResult::Values(vec![None])),
+        open.next(IoResult::Values(vec![None, None])),
         Ok(Next::Done(true))
     );
+}
+
+// A restored node raises the fence also without a management node to catch up with, and every
+// lift keeps it until undraining compute deleted the mark.
+#[test]
+fn restore_keeps_fence() {
+    let mark = || Some(Value::from(&5_u64.to_be_bytes()[..]));
+    let up = || Some(Value::from(&[][..]));
+    let mut raise = RaiseFenceOperation::new(node(4), REALM);
+    raise.first().unwrap();
+    raise.next(IoResult::Values(vec![mark()])).unwrap();
+    let (space, key) = fence_row();
+    let fence = IoCall::Write(vec![(space, key, Value::from(&[][..]))]);
+    assert_eq!(raise.next(realm(&[])), Ok(Next::Call(fence)));
+
+    let mut held = viewed(WriterView::default());
+    assert_eq!(held.next(page(Vec::new())), Ok(Next::Call(fence_check())));
+    let restored = IoResult::Values(vec![up(), mark()]);
+    assert_eq!(held.next(restored), Ok(Next::Done(false)));
+    let mut lifted = viewed(WriterView::default());
+    lifted.next(page(Vec::new())).unwrap();
+    let delete = IoCall::Delete(vec![fence_row()]);
+    let unmarked = IoResult::Values(vec![up(), None]);
+    assert_eq!(lifted.next(unmarked), Ok(Next::Call(delete)));
 }

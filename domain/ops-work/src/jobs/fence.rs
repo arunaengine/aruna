@@ -12,8 +12,9 @@ use aruna_core::compute::quota::JobReservationRecord;
 use aruna_core::effects::Effect;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{COMPUTE_DEPARTURE_KEYSPACE, JOB_RESERVATION_KEYSPACE};
-use aruna_core::node::state::START_FENCE_KEY;
+use aruna_core::node::state::{START_FENCE_KEY, restored_row};
 use aruna_core::operation::Operation;
+use aruna_core::rows::values;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::membership::left_executions;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
@@ -65,11 +66,14 @@ pub fn catch_up_peers(config: &RealmConfigDocument, local: NodeId) -> Vec<NodeId
 }
 
 /// Raises the fence at start, before any peer can reach this node. A node with no management
-/// node to catch up with has nothing to wait for; an unreadable realm config raises it.
+/// node to catch up with has nothing to wait for; an unreadable realm config or a restore mark
+/// raises it.
 #[derive(Debug, PartialEq)]
 pub struct RaiseFenceOperation {
     local: NodeId,
     realm_id: RealmId,
+    /// Whether the restore mark exists, once it was read.
+    restored: Option<bool>,
     writing: bool,
 }
 
@@ -78,6 +82,7 @@ impl RaiseFenceOperation {
         Self {
             local,
             realm_id,
+            restored: None,
             writing: false,
         }
     }
@@ -88,8 +93,7 @@ impl Operation for RaiseFenceOperation {
     type Error = IoError;
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
-        let read = GetConfigOperation::new(self.realm_id);
-        Ok(Next::Call(IoCall::child(read)))
+        Ok(Next::Call(IoCall::Read(vec![restored_row()])))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
@@ -97,8 +101,20 @@ impl Operation for RaiseFenceOperation {
             result.done()?;
             return Ok(Next::Done(()));
         }
+        let Some(restored) = self.restored else {
+            let restored = result.value()?.is_some();
+            if restored {
+                warn!(
+                    lift = "POST /api/v1/compute/drain with draining false",
+                    "Restored database: compute stays fenced until an operator undrains it"
+                );
+            }
+            self.restored = Some(restored);
+            let read = GetConfigOperation::new(self.realm_id);
+            return Ok(Next::Call(IoCall::child(read)));
+        };
         let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-        if config.is_ok_and(|config| catch_up_peers(&config, self.local).is_empty()) {
+        if !restored && config.is_ok_and(|config| catch_up_peers(&config, self.local).is_empty()) {
             return Ok(Next::Done(()));
         }
         self.writing = true;
@@ -118,8 +134,8 @@ enum LiftStep {
 }
 
 /// Lifts the fence once caught up: every local execution whose intervals all left is marked for
-/// cancellation first, then the node advertises again. The marking runs on every later pass too.
-/// Unknown membership or a failed mark keeps the fence up; the output says whether it is down.
+/// cancellation first, then the node advertises again; the marking runs on every pass. Unknown
+/// membership, a failed mark or a restore mark keeps the fence up; the output says if it is down.
 #[derive(Debug, PartialEq)]
 pub struct LiftFenceOperation {
     local: NodeId,
@@ -180,7 +196,7 @@ impl LiftFenceOperation {
             return self.page(Some(after));
         }
         self.step = LiftStep::Fence;
-        Ok(Next::Call(fence_read()))
+        Ok(Next::Call(IoCall::Read(vec![fence_row(), restored_row()])))
     }
 }
 
@@ -226,12 +242,13 @@ impl Operation for LiftFenceOperation {
                     }
                 }
             }
-            LiftStep::Fence => match result.value()? {
-                Some(_) => {
+            LiftStep::Fence => match values::<2>(result)? {
+                [_, Some(_)] => Ok(Next::Done(false)),
+                [Some(_), None] => {
                     self.step = LiftStep::Lift;
                     Ok(Next::Call(IoCall::Delete(vec![fence_row()])))
                 }
-                None => Ok(Next::Done(true)),
+                [None, None] => Ok(Next::Done(true)),
             },
             LiftStep::Lift => {
                 result.done()?;

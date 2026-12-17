@@ -14,6 +14,7 @@ use crate::storage::{
 };
 use aruna_core::keyspaces::NFS_STATE_KEYSPACE;
 use aruna_core::keyspaces::{CHECK_QUEUE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE};
+use aruna_core::node::state::restored_row;
 use aruna_core::structs::storage::broken::StorageCheck;
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, PendingCloseRecord, STAGE_TAG, VfsRecord};
 use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, PREFIXES};
@@ -246,6 +247,7 @@ fn restore_into(
     }
     refuse_newer_backup(&databases[0])?;
     queue_checks(&databases[0])?;
+    mark_restored(&databases[0])?;
     for database in &databases {
         database.persist(PersistMode::SyncAll)?;
     }
@@ -301,6 +303,15 @@ fn queue_checks(main: &OptimisticTxDatabase) -> Result<(), SnapshotError> {
         checks.insert(bucket.clone(), &record)?;
         queue.insert(bucket, b"")?;
     }
+    Ok(())
+}
+
+/// Records when this restore ran. A backup holds no executor state, so the node keeps its compute
+/// start fence until an operator undrains compute.
+fn mark_restored(main: &OptimisticTxDatabase) -> Result<(), SnapshotError> {
+    let (space, key) = restored_row();
+    let rows = main.inner().keyspace(space, KeyspaceCreateOptions::default)?;
+    rows.insert(&*key, &aruna_clock::unix_timestamp_millis().to_be_bytes())?;
     Ok(())
 }
 
@@ -514,6 +525,10 @@ mod tests {
         let queued = read_value(main.inner(), CHECK_QUEUE_KEYSPACE, "photos");
         assert_eq!(queued.as_deref(), Some(&b""[..]));
         assert!(read_value(main.inner(), STORAGE_CHECK_KEYSPACE, "photos").is_some());
+        // The node keeps its start fence while this mark exists.
+        let (space, key) = aruna_core::node::state::restored_row();
+        let mark = read_value(main.inner(), space, std::str::from_utf8(&key).unwrap());
+        assert_eq!(mark.map(|bytes| bytes.len()), Some(8), "the restore time is marked");
         let sync = OptimisticTxDatabase::builder(target.join("document-sync"))
             .open()
             .unwrap();
