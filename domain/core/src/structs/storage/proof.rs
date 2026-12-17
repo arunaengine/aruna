@@ -64,17 +64,13 @@ pub fn proof_keys(location: Ulid, size: u64) -> impl Iterator<Item = Key> {
     (0..pages).map(move |page| proof_key(location, page))
 }
 
-/// The proof rows of a hashed linked file: none beside a provider version, else its block hashes
-/// page by page, else the ETag its read answered with.
+/// The proof rows of a hashed linked file: its block hashes page by page, else the ETag its read
+/// answered with. A put drops them where it keeps a provider version, which pins reads.
 pub fn proof_rows(
     location: Ulid,
-    version: Option<&str>,
     etag: Option<String>,
     blocks: Option<Vec<[u8; 32]>>,
 ) -> Result<Vec<(Key, Value)>, ConversionError> {
-    if version.is_some() {
-        return Ok(Vec::new());
-    }
     let pages = match (blocks, etag) {
         (Some(blocks), _) => (blocks.chunks(PAGE_BLOCKS as usize))
             .map(|page| FileProof::Blocks(page.to_vec()))
@@ -97,17 +93,12 @@ mod tests {
     fn rows_follow_kind() {
         let location = Ulid::from_bytes([7; 16]);
         let etag = || Some("\"tag\"".to_string());
-        assert!(
-            proof_rows(location, Some("v1"), etag(), None)
-                .unwrap()
-                .is_empty()
-        );
-        let held = proof_rows(location, None, etag(), None).unwrap();
+        let held = proof_rows(location, etag(), None).unwrap();
         let stored = FileProof::ETag("\"tag\"".to_string()).to_bytes().unwrap();
         assert_eq!(held, vec![(proof_key(location, 0), Value::from(stored))]);
         // Block hashes win over an ETag reads cannot be held to, one page per 1,024 blocks.
         let blocks = vec![[1u8; 32]; PAGE_BLOCKS as usize + 1];
-        let pages = proof_rows(location, None, etag(), Some(blocks)).unwrap();
+        let pages = proof_rows(location, etag(), Some(blocks)).unwrap();
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[1].0, proof_key(location, 1));
         let last = FileProof::from_bytes(&pages[1].1).unwrap();

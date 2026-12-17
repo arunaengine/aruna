@@ -502,8 +502,11 @@ impl PutObjectOperation {
             if self.rule_exists != Some(true) {
                 return Some(Err(PutObjectError::ImportRemoved));
             }
+            let pinned = (rows.writes.iter()).any(|(space, ..)| *space == BACKEND_VERSION_KEYSPACE);
             for (space, key, value) in rows.writes.iter().cloned() {
                 match space {
+                    // A kept provider version pins reads, so the proof beside it is not needed.
+                    FILE_PROOF_KEYSPACE if fresh && pinned => {}
                     _ if fresh => writes.push((space, key, value)),
                     BACKEND_VERSION_KEYSPACE => {}
                     // A proof follows only onto an older location of the same file and bytes.

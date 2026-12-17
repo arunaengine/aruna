@@ -110,7 +110,7 @@ impl BlobHandler {
         };
         let same = found.get_blake3() == location.get_blake3();
         let rows = match same && found.blob_size == location.blob_size {
-            true => proof_rows(proof_id(location), None, etag, blocks)?,
+            true => proof_rows(proof_id(location), etag, blocks)?,
             false => {
                 let changed = FileProof::Changed.to_bytes()?;
                 vec![(proof_key(proof_id(location), 0), changed.into())]
