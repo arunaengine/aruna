@@ -52,7 +52,8 @@ pub struct Cleaned {
     pub kept: u64,
     /// The kept versions a release holds: release crates and the versions they pin.
     pub pinned: u64,
-    /// Recorded versions whose copy can be read again; their rows are cleared.
+    /// Recorded versions whose storage has a file at the copy's place again, found by an
+    /// existence request that reads no bytes; their rows are cleared.
     pub healed: u64,
     /// Recorded versions the caller may not delete; their rows stay.
     pub denied: u64,
@@ -541,21 +542,24 @@ mod tests {
         }
     }
 
-    fn cleaner(limit: usize, scan: usize) -> CleanBrokenOperation {
+    fn template() -> DeleteObjectInput {
         let realm_id = RealmId::from_bytes([3; 32]);
-        let user_id = UserId::local(Ulid::from_bytes([4; 16]), realm_id);
-        let template = DeleteObjectInput {
+        DeleteObjectInput {
             bucket: "bucket".to_string(),
             key: String::new(),
             version_id: None,
             group_id: Ulid::from_bytes([5; 16]),
             realm_id,
             node_id: iroh::SecretKey::from_bytes(&[6; 32]).public(),
-            deleted_by: user_id,
-        };
+            deleted_by: UserId::local(Ulid::from_bytes([4; 16]), realm_id),
+        }
+    }
+
+    fn cleaner(limit: usize, scan: usize) -> CleanBrokenOperation {
+        let template = template();
         let auth = AuthContext {
-            user_id,
-            realm_id,
+            user_id: template.deleted_by,
+            realm_id: template.realm_id,
             path_restrictions: None,
             session: None,
         };
@@ -839,6 +843,45 @@ mod tests {
             ..Cleaned::default()
         };
         let refused = answer::<ReleaseGuards, _>(Err(pinned));
+        assert_eq!(clean.next(refused), Ok(Next::Done(expected)));
+    }
+
+    #[test]
+    fn unchecked_pins_kept() {
+        // A release that could not be read may pin the version, so it stays.
+        let (mut clean, _) = pin_checking();
+        let unchecked = PinnedError::Unchecked("a release crate could not be read".to_string());
+        let expected = Cleaned {
+            kept: 1,
+            ..Cleaned::default()
+        };
+        let refused = answer::<ReleaseGuards, _>(Err(unchecked));
+        assert_eq!(clean.next(refused), Ok(Next::Done(expected)));
+    }
+
+    #[test]
+    fn fenced_delete_kept() {
+        // The delete keeps the release guard, so a release published after the pin check fails
+        // it in its own transaction, and the version stays recorded.
+        let (mut clean, key) = pin_checking();
+        let marker = Key::from(b"bucket".to_vec());
+        let guards: ReleaseGuards = vec![(BUCKET_RELEASE_KEYSPACE, marker, None)];
+        let turn = clean.next(answer::<_, PinnedError>(Ok(guards.clone())));
+        let input = DeleteObjectInput {
+            key: key.key.clone(),
+            version_id: Some(key.version_id),
+            ..template()
+        };
+        let delete = DeleteObjectOperation::new(input)
+            .with_restrictions(None)
+            .with_expected(broken_row(BrokenReason::MissingBlob).version)
+            .with_fence(guards, Vec::new());
+        assert_eq!(turn, Ok(Next::Call(IoCall::child(delete))));
+        let refused = answer::<DeleteObjectResult, _>(Err(DeleteObjectError::FenceTaken));
+        let expected = Cleaned {
+            kept: 1,
+            ..Cleaned::default()
+        };
         assert_eq!(clean.next(refused), Ok(Next::Done(expected)));
     }
 

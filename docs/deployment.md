@@ -865,8 +865,10 @@ external S3 bucket or folder in both directions: import runs index pre-existing 
 land under their own names, and Aruna never deletes files from the external bucket. Two linked rules
 cannot overlap inside the same bucket or reuse the default rule's bucket, and external storage paths
 are capped at 1024 bytes. Running `/data/buckets/{bucket}/storage/check` flags entries whose backing
-file disappeared, and cleanup removes those dangling entries. Cleanup checks each file again first:
-it keeps files that can be read again and versions a release pins.
+file disappeared, and cleanup removes those dangling entries. Cleanup checks each file again first
+with an existence request that reads no bytes. It keeps files found at their place again, versions
+with another registered copy, release crates and the versions they pin, and every version on a
+User node.
 
 ### Referenced files vs. snapshots
 

@@ -128,7 +128,8 @@ pub struct BucketCleanupResponse {
     pub kept: u64,
     /// The kept versions a release holds: release crates and the versions they pin.
     pub pinned: u64,
-    /// Recorded versions whose copy can be read again; they leave the list and are not deleted.
+    /// Recorded versions whose storage has a file at the copy's place again, found by an existence
+    /// request that reads no bytes; they leave the list and are not deleted.
     pub healed: u64,
     /// Recorded versions the caller may not delete by object permission or policy; they stay.
     pub denied: u64,
@@ -393,9 +394,9 @@ on the owning group's admin path, as for the bucket's storage settings.
 **Behavior**
 - Each file also needs WRITE on its own object path and must pass the request policies, as in an
   S3 `DeleteObjects`; denied files stay listed and count in `denied`.
-- Each file is first checked again, as the check does, which updates its record. A file that can
-  be read again is not deleted and leaves the list (`healed`). A file whose storage cannot answer
-  stays listed and counts in `kept`.
+- Each file is first checked again, as the check does, which updates its record. A file that its
+  storage has at its place again is not deleted and leaves the list (`healed`); the existence
+  request reads no bytes. A file whose storage cannot answer stays listed and counts in `kept`.
 - A version with another registered copy is not deleted: a local copy of the version, or a file
   a linked storage import registered for it. It stays listed and counts in `kept`.
 - A User node (a device) deletes no version: a realm holder may serve it. Its broken files stay
