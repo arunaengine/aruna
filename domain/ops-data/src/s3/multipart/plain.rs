@@ -432,7 +432,7 @@ impl CompleteUploadOperation {
         // The import's own location reads the file, so a second one would count it twice.
         let staged = self.final_location.as_ref().filter(|_| self.new_blob);
         let Some(key) = staged.and_then(|location| location.location_key().ok()) else {
-            return self.delete_upload_records();
+            return self.write_object_metadata();
         };
         self.new_blob = false;
         let row = (BLOB_LOCATIONS_KEYSPACE, key.to_bytes().into());

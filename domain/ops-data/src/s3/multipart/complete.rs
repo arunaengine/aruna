@@ -520,7 +520,7 @@ impl Operation for CompleteUploadOperation {
             CompleteUploadState::ReadRegistered => self.registered_read(result.value()?),
             CompleteUploadState::DropStagedLocation => {
                 result.done()?;
-                self.delete_upload_records()
+                self.write_object_metadata()
             }
             CompleteUploadState::ReadTrail => self.trail_read(result),
             CompleteUploadState::WritePathIndex => {
