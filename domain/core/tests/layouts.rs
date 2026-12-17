@@ -104,6 +104,8 @@ const FILL: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_001d);
 const STATEMENT: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_001e);
 const PARENT: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_001f);
 const SIBLING: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0020);
+const ORDER: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0021);
+const CLAIM: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0022);
 const BUCKET: &str = "upgrade-check";
 const MIRROR: &str = "upgrade-mirror";
 const OBJECT: &str = "objects/sample.bin";
@@ -142,6 +144,8 @@ fn rows_match_golden() {
         checkpoint_rows(),
         timer_rows(),
         distribution_rows(),
+        inventory_rows(),
+        member_rows(),
     ]
     .concat();
     let produced: HashMap<&str, &Sample> = samples
@@ -1620,6 +1624,320 @@ fn distribution_rows() -> Vec<Sample> {
             DISTRIBUTION_PURGE_KEYSPACE,
             &ClearCursor::key(set_id),
             &clear.to_bytes().expect("clear cursor encodes"),
+        ),
+    ]
+}
+
+/// The inventory, index and search rows of one key of a distributed bucket, and the range
+/// index, accounting, counter and key sample rows of its range.
+fn inventory_rows() -> Vec<Sample> {
+    use aruna_core::keyspaces::{
+        CONTENT_INDEX_KEYSPACE, INVENTORY_KEYSPACE, KEY_SAMPLE_KEYSPACE, RANGE_ACCOUNT_KEYSPACE,
+        RANGE_COUNTER_KEYSPACE, RANGE_INDEX_KEYSPACE, SEARCH_FEED_KEYSPACE, SEARCH_INDEX_KEYSPACE,
+        UPLOAD_INVENTORY_KEYSPACE, VERSION_INDEX_KEYSPACE,
+    };
+    use aruna_core::structs::storage::distribution::accounting::{
+        Charge, Cursor, RangeAccount, RangeCounters, RangeSlot, Rebuild, SampleEntry, account_key,
+        generation_key, pending_key, refill_key, sample_count_key, slot_key,
+    };
+    use aruna_core::structs::storage::distribution::inventory::{
+        HeadEntry, IndexEntry, VersionEntry, content_key, head_position, index_key, upload_position,
+        version_position,
+    };
+    use aruna_core::structs::storage::distribution::search::{IndexState, feed_value};
+
+    let set_id = set_root().set_id();
+    let range = key_range();
+    let entry = VersionEntry {
+        marker: false,
+        size: 1_024,
+        referenced: true,
+        identity: Some(BLAKE3),
+        pending: true,
+        searchable: true,
+    };
+    let head = HeadEntry {
+        version_id: VERSION,
+        epoch: OriginalEpoch(4),
+        generation: 6,
+        version: entry,
+    };
+    let head_key = head_position(set_id, OBJECT);
+    let position = version_position(set_id, OBJECT, OriginalEpoch(4), 6, VERSION);
+    let index = IndexEntry {
+        position: position.clone(),
+        version: entry,
+    };
+    let building = IndexState::Building {
+        generation: 2,
+        cursor: Some(head_key.clone()),
+    };
+    let ready = IndexState::Ready { generation: 1 };
+    let slot = RangeSlot {
+        range_id: RANGE,
+        lower: range.lower.clone(),
+    };
+    let account = RangeAccount {
+        lower: range.lower,
+        upper: range.upper.clone(),
+        charge: Charge::Child {
+            parent: PARENT,
+            sibling: SIBLING,
+            frozen: 3,
+        },
+        rebuild: Some(Rebuild {
+            generation: 2,
+            versions: Cursor::At(position.clone()),
+            uploads: Cursor::End,
+        }),
+    };
+    let counters = RangeCounters {
+        objects: 1,
+        current_bytes: 2,
+        versions: 3,
+        delete_markers: 4,
+        logical_bytes: 5,
+        referenced_bytes: 6,
+        open_uploads: 7,
+        sampled: 8,
+        max_epoch: OriginalEpoch(4),
+    };
+    let counted = counters.to_bytes().expect("range counters encode");
+    let account_row = account_key(set_id, RANGE);
+    vec![
+        sample(
+            "inventory head",
+            INVENTORY_KEYSPACE,
+            &head_key,
+            &head.to_bytes().expect("head entry encodes"),
+        ),
+        sample(
+            "inventory version",
+            INVENTORY_KEYSPACE,
+            &position,
+            &entry.to_bytes().expect("version entry encodes"),
+        ),
+        sample(
+            "version index",
+            VERSION_INDEX_KEYSPACE,
+            &index_key(set_id, VERSION),
+            &index.to_bytes().expect("index entry encodes"),
+        ),
+        sample(
+            "content index",
+            CONTENT_INDEX_KEYSPACE,
+            &content_key(set_id, &BLAKE3, VERSION),
+            &[],
+        ),
+        sample(
+            "upload inventory",
+            UPLOAD_INVENTORY_KEYSPACE,
+            &upload_position(set_id, OBJECT, UPLOAD),
+            &[],
+        ),
+        sample(
+            "search feed",
+            SEARCH_FEED_KEYSPACE,
+            &head_key,
+            &feed_value(Some(&head)).expect("feed row encodes"),
+        ),
+        sample(
+            "search index building",
+            SEARCH_INDEX_KEYSPACE,
+            &account_row,
+            &building.to_bytes().expect("index state encodes"),
+        ),
+        sample(
+            "search index ready",
+            SEARCH_INDEX_KEYSPACE,
+            &account_row,
+            &ready.to_bytes().expect("index state encodes"),
+        ),
+        sample(
+            "range slot",
+            RANGE_INDEX_KEYSPACE,
+            &slot_key(set_id, range.upper.as_deref()),
+            &slot.to_bytes().expect("range slot encodes"),
+        ),
+        sample(
+            "range account",
+            RANGE_ACCOUNT_KEYSPACE,
+            &account_row,
+            &account.to_bytes().expect("range account encodes"),
+        ),
+        sample(
+            "range counters",
+            RANGE_COUNTER_KEYSPACE,
+            &generation_key(set_id, RANGE, 2),
+            &counted,
+        ),
+        sample(
+            "range pending counters",
+            RANGE_COUNTER_KEYSPACE,
+            &pending_key(set_id, RANGE),
+            &counted,
+        ),
+        sample(
+            "range sample count",
+            RANGE_COUNTER_KEYSPACE,
+            &sample_count_key(set_id, RANGE),
+            &counted,
+        ),
+        sample(
+            "key sample",
+            KEY_SAMPLE_KEYSPACE,
+            &SampleEntry::of_key(OBJECT).row_key(set_id, RANGE),
+            &[],
+        ),
+        sample(
+            "key sample cursor",
+            KEY_SAMPLE_KEYSPACE,
+            &refill_key(set_id, RANGE),
+            &postcard::to_allocvec(&Cursor::At(head_key.clone())).expect("cursor encodes"),
+        ),
+    ]
+}
+
+/// What a member keeps for a distributed bucket: a bootstrap cursor, kept copies with their
+/// cache rows and fill claims, a source root with its marks, and its capacity reservations.
+fn member_rows() -> Vec<Sample> {
+    use std::collections::BTreeMap;
+
+    use aruna_core::keyspaces::{
+        ATTACHMENT_KEYSPACE, BOOTSTRAP_KEYSPACE, CACHE_ENTRY_KEYSPACE, CACHE_ORDER_KEYSPACE,
+        CAPACITY_RESERVATION_KEYSPACE, FILL_CLAIM_KEYSPACE, ROOT_RECORD_KEYSPACE,
+        SOURCE_ROOT_KEYSPACE,
+    };
+    use aruna_core::structs::execution::source_connector::SourceConnectorKind;
+    use aruna_core::structs::storage::distribution::accounting::account_key;
+    use aruna_core::structs::storage::distribution::bootstrap::{BootstrapCursor, bootstrap_key};
+    use aruna_core::structs::storage::distribution::capacity::MemberReservation;
+    use aruna_core::structs::storage::distribution::on_use::{
+        Attachment, CACHE_TOTALS_KEY, CacheEntry, CacheTotals, FillClaim, KeptKind, attachment_key,
+        claim_key,
+    };
+    use aruna_core::structs::storage::distribution::source_root::{
+        RootEntry, SourceRoot, checked_key, root_key,
+    };
+
+    let set_id = set_root().set_id();
+    let cursor = BootstrapCursor {
+        intent: [0x5c; 32],
+        watermark: 1_790_011_000_000,
+        after: Some(vec![0x64; 4]),
+        pending: vec![vec![0x65; 4]],
+        walked: true,
+        done: false,
+        versions: 3,
+        bytes: 3_072,
+    };
+    let identity = [0x66; 32];
+    let attachment = Attachment {
+        blake3: BLAKE3,
+        location: location(),
+    };
+    let entry = CacheEntry {
+        key: identity,
+        blake3: BLAKE3,
+        location: location(),
+        size: 1_024,
+        order: ORDER,
+    };
+    let totals = CacheTotals {
+        bytes: 1_024,
+        entries: 1,
+    };
+    let claim = FillClaim {
+        claim_id: CLAIM,
+        claimed_at_ms: 1_790_011_100_000,
+    };
+    let root = SourceRoot {
+        kind: SourceConnectorKind::S3,
+        public_config: BTreeMap::from([(
+            "endpoint".to_string(),
+            "https://s3.example.org".to_string(),
+        )]),
+        namespace: Some("sample-namespace".to_string()),
+    };
+    let digest = root.digest().expect("root digest");
+    let source = RootEntry {
+        root: root.clone(),
+        probe_path: "raw/probe.bin".to_string(),
+        probe_config: BTreeMap::from([("record".to_string(), "sample-record".to_string())]),
+    };
+    let member = MemberReservation {
+        bucket: BUCKET.to_string(),
+        cache_bytes: 1 << 30,
+    };
+    let cached = entry.to_bytes().expect("cache entry encodes");
+    let claimed = claim.to_bytes().expect("fill claim encodes");
+    vec![
+        sample(
+            "bootstrap cursor",
+            BOOTSTRAP_KEYSPACE,
+            &bootstrap_key(set_id, MEMBER, RANGE),
+            &cursor.to_bytes().expect("bootstrap cursor encodes"),
+        ),
+        sample(
+            "kept attachment",
+            ATTACHMENT_KEYSPACE,
+            &attachment_key(set_id, VERSION),
+            &attachment.to_bytes().expect("attachment encodes"),
+        ),
+        sample("cache entry", CACHE_ENTRY_KEYSPACE, &identity, &cached),
+        sample(
+            "cache order",
+            CACHE_ORDER_KEYSPACE,
+            &ORDER.to_bytes(),
+            &cached,
+        ),
+        sample(
+            "cache totals",
+            CACHE_ENTRY_KEYSPACE,
+            CACHE_TOTALS_KEY,
+            &totals.to_bytes().expect("cache totals encode"),
+        ),
+        sample(
+            "attachment fill claim",
+            FILL_CLAIM_KEYSPACE,
+            &claim_key(KeptKind::Attachment, set_id, VERSION, identity),
+            &claimed,
+        ),
+        sample(
+            "cache fill claim",
+            FILL_CLAIM_KEYSPACE,
+            &claim_key(KeptKind::Cache, set_id, VERSION, identity),
+            &claimed,
+        ),
+        sample(
+            "source root",
+            SOURCE_ROOT_KEYSPACE,
+            &root_key(set_id, &digest),
+            &source.to_bytes().expect("root entry encodes"),
+        ),
+        sample(
+            "source root checked",
+            SOURCE_ROOT_KEYSPACE,
+            &checked_key(set_id, &digest),
+            &[],
+        ),
+        sample(
+            "source root record",
+            ROOT_RECORD_KEYSPACE,
+            &digest,
+            &root.to_bytes().expect("source root encodes"),
+        ),
+        sample(
+            "member reservation",
+            CAPACITY_RESERVATION_KEYSPACE,
+            &set_id.to_bytes(),
+            &member.to_bytes().expect("reservation encodes"),
+        ),
+        sample(
+            "range reservation",
+            CAPACITY_RESERVATION_KEYSPACE,
+            &account_key(set_id, RANGE),
+            &(1_u64 << 20).to_be_bytes(),
         ),
     ]
 }
