@@ -1478,13 +1478,13 @@ impl BlobHandler {
             Ok(storage_path) => storage_path,
             Err(e) => return BlobEvent::Error(e),
         };
-        let stream_size = range_length(&range, location.blob_size);
+        let wanted = clamped_range(&range, location.blob_size);
+        let stream_size = wanted.end - wanted.start;
         let version = match self.read_version(&location).await {
             Ok(version) => version,
             Err(error) => return BlobEvent::Error(error),
         };
         let file = (&operator, storage_path.as_str(), version.as_deref());
-        let wanted = clamped_range(&range, location.blob_size);
         if let Some(event) = self.linked_read(file, &location, wanted).await {
             return event;
         }
@@ -2285,13 +2285,6 @@ impl Drop for HiddenReservation {
             drop(permit);
         });
     }
-}
-
-/// Resolves the requested bounds against the stored size so a range read can
-/// report how many bytes its stream yields.
-fn range_length(range: &impl RangeBounds<u64>, blob_size: u64) -> u64 {
-    let range = clamped_range(range, blob_size);
-    range.end - range.start
 }
 
 /// The requested bounds as a range inside `0..blob_size`.
