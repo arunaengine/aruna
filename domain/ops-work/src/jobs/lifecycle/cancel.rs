@@ -9,14 +9,17 @@ use aruna_core::events::{Event, ExecutionSignEvent, NetEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::jobs::{JobEffect, JobEvent, JobRequest, JobResponse};
+use aruna_core::keyspaces::JOB_KEYSPACE;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
+use aruna_core::rows::values;
 use aruna_core::structs::execution::job::family::{
     CancelAuthority, ExecutionClaim, ExpiryReason, JobCancelRecord, JobFamilyId, JobFamilyRecord,
     JobProjection, JobRecordEnvelope, JobRecordKind, LogicalJobSpec,
 };
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::tagged;
+use aruna_core::structs::execution::job::local::job_record_key;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::task::TaskEvent;
@@ -632,8 +635,8 @@ impl CancelRunsOperation {
 }
 
 /// Requests cancellation of one local physical row and answers whether the drain must look at
-/// it. A settled or pruned row is a no-op and a repeat leaves the row untouched. A failed write
-/// signals the row's running attempt, then fails. The settle timer retries a publication.
+/// it. A settled or pruned row is a no-op. A failed write or a row that does not decode signals
+/// the row's running attempt, then fails. The settle timer retries a pending publication.
 #[derive(Debug, PartialEq)]
 pub struct FlagRunOperation {
     physical: JobId,
@@ -645,6 +648,8 @@ pub struct FlagRunOperation {
 #[derive(Debug, PartialEq)]
 enum FlagStep {
     Request,
+    /// The stored row of a request that found none.
+    Row,
     Publish,
     Timer,
     /// The runtime signal of a row whose flag was lost, then that failure.
@@ -673,8 +678,12 @@ impl Operation for FlagRunOperation {
                     debug!(job_id = %physical, "Local execution cancelled by its family");
                     Ok(Next::Done(true))
                 }
-                Ok(CancelRequestOutcome::AlreadyTerminal(_)) | Err(JobMutationError::NotFound) => {
-                    Ok(Next::Done(false))
+                Ok(CancelRequestOutcome::AlreadyTerminal(_)) => Ok(Next::Done(false)),
+                // A row that does not decode reads as missing, so its stored bytes decide.
+                Err(JobMutationError::NotFound) => {
+                    self.step = FlagStep::Row;
+                    let row = (JOB_KEYSPACE, job_record_key(physical));
+                    Ok(Next::Call(IoCall::Read(vec![row])))
                 }
                 Err(error) => {
                     warn!(job_id = %physical, error = %error, "Local execution cancel flag failed");
@@ -683,6 +692,15 @@ impl Operation for FlagRunOperation {
                     )))
                 }
             },
+            FlagStep::Row => {
+                let [row] = values::<1>(result)?;
+                if row.is_none() {
+                    return Ok(Next::Done(false));
+                }
+                warn!(job_id = %physical, "Local execution row unreadable for a cancel");
+                let error = StorageError::ReadError("job row does not decode".to_string());
+                self.signal(IoError::Storage(error))
+            }
             FlagStep::Publish => {
                 let published = match result.child::<bool, LifecycleError>()? {
                     Ok(published) => published,
@@ -781,6 +799,7 @@ mod tests {
     };
     use aruna_core::structs::execution::job::local::JobRecord;
     use aruna_core::task::TaskKey;
+    use aruna_core::types::Value;
     use ulid::Ulid;
 
     fn child<T, E>(result: Result<T, E>) -> IoResult
@@ -816,7 +835,7 @@ mod tests {
         )
     }
 
-    // A row that is gone or settled needs no drain; a flagged one does.
+    // A settled row needs no drain; a flagged one does.
     #[test]
     fn flag_outcomes() {
         let family = Family::new([1; 32]);
@@ -825,8 +844,6 @@ mod tests {
             operation.first().expect("the request starts");
             operation.next(child(outcome))
         };
-        let missing = Err::<CancelRequestOutcome, _>(JobMutationError::NotFound);
-        assert_eq!(answer(missing), Ok(Next::Done(false)));
         let done = CancelRequestOutcome::AlreadyTerminal(record(&family));
         assert_eq!(
             answer(Ok::<_, JobMutationError>(done)),
@@ -860,6 +877,26 @@ mod tests {
         assert_eq!(signal, Ok(Next::Call(signal_call())));
         let failure = Err(IoError::Storage(written));
         assert_eq!(operation.next(signalled()), failure);
+    }
+
+    // A missing row needs no drain. A row that does not decode also reads as missing, so its
+    // stored bytes fail the flag once its attempt was signalled.
+    #[test]
+    fn undecoded_row_fails() {
+        let stored = |row: Option<Value>| {
+            let mut operation = flag();
+            operation.first().expect("the request starts");
+            let missing = Err::<CancelRequestOutcome, _>(JobMutationError::NotFound);
+            let read = IoCall::Read(vec![(JOB_KEYSPACE, job_record_key(job()))]);
+            assert_eq!(operation.next(child(missing)), Ok(Next::Call(read)));
+            let answer = operation.next(IoResult::Values(vec![row]));
+            (operation, answer)
+        };
+        assert_eq!(stored(None).1, Ok(Next::Done(false)));
+        let (mut operation, answer) = stored(Some(vec![0xff_u8; 3].into()));
+        assert_eq!(answer, Ok(Next::Call(signal_call())));
+        let failed = operation.next(signalled());
+        assert!(matches!(failed, Err(IoError::Storage(_))), "{failed:?}");
     }
 
     fn signal_call() -> IoCall {
