@@ -1674,7 +1674,10 @@ mod tests {
         let held = |snapshot: &DistributionSnapshot| !given_away(snapshot, &fence, &former)[0].1;
         assert!(held(&snapshot), "an unadmitted replacement does not count");
         snapshot.lifecycle.fills[0].admitted = true;
-        assert!(held(&snapshot), "a replacement still filling does not count");
+        assert!(
+            held(&snapshot),
+            "a replacement still filling does not count"
+        );
         snapshot.lifecycle.fills.clear();
         assert!(!held(&snapshot), "a filled replacement counts");
         let mut all = former.clone();

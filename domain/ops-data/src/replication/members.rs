@@ -15,8 +15,7 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
-    DISTRIBUTION_KEYSPACE, REPLICATION_OBLIGATION_KEYSPACE, S3_BUCKET_KEYSPACE,
-    prefix_upper_bound,
+    DISTRIBUTION_KEYSPACE, REPLICATION_OBLIGATION_KEYSPACE, S3_BUCKET_KEYSPACE, prefix_upper_bound,
 };
 use aruna_core::operation::Operation;
 use aruna_core::rows::read_row;
@@ -682,9 +681,15 @@ mod tests {
         };
         let (lower, upper) = (&snapshot.config.ranges[0], &snapshot.config.ranges[1]);
         assert!(owes(lower.clone()).await, "the backlog's own range owes");
-        assert!(!owes(upper.clone()).await, "another range's backlog owes nothing");
+        assert!(
+            !owes(upper.clone()).await,
+            "another range's backlog owes nothing"
+        );
         write(jobs(2, &owed("z/00000".to_string(), 1))).await;
-        assert!(owes(upper.clone()).await, "a member job behind the backlog owes");
+        assert!(
+            owes(upper.clone()).await,
+            "a member job behind the backlog owes"
+        );
     }
 
     #[tokio::test]

@@ -363,7 +363,11 @@ impl AdmitOperation {
         let held = self.missing.iter().map(|range| range.range_id);
         for range_id in held.chain(self.grown.iter().copied()) {
             let cursor = Key::from(PurgeCursor::key(set_id, range_id));
-            writes.push((DISTRIBUTION_PURGE_KEYSPACE, cursor, Value::from(reset.clone())));
+            writes.push((
+                DISTRIBUTION_PURGE_KEYSPACE,
+                cursor,
+                Value::from(reset.clone()),
+            ));
         }
         let member = MemberReservation {
             bucket: self.config.bucket.clone(),
