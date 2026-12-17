@@ -91,6 +91,9 @@ const WORKFLOW: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0011);
 const RELATIONSHIP: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0012);
 const QUEUED: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0013);
 const MEMBER: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0014);
+const CLEANUP: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0015);
+const IMPORT: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0016);
+const ATTEMPT: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0017);
 const BUCKET: &str = "upgrade-check";
 const MIRROR: &str = "upgrade-mirror";
 const OBJECT: &str = "objects/sample.bin";
@@ -124,6 +127,7 @@ fn rows_match_golden() {
         job_rows(),
         proof_rows(),
         replication_rows(),
+        cleanup_rows(),
     ]
     .concat();
     let produced: HashMap<&str, &Sample> = samples
@@ -919,6 +923,149 @@ fn replication_rows() -> Vec<Sample> {
         ),
         sample("sync mirror repair", repair_space, &repair_key, &repair_value),
     ]
+}
+
+/// One cleanup queue row per kind of work, a reclaim candidate, and an old copy an encryption
+/// transition waits to see removed.
+fn cleanup_rows() -> Vec<Sample> {
+    use aruna_core::keyspaces::{
+        BLOB_CLEANUP_KEYSPACE, BLOB_RECLAIM_KEYSPACE, TRANSITION_CLEANUP_KEYSPACE,
+    };
+    use aruna_core::structs::storage::backend_import::{
+        ObjectIfMatch, WriteIntent, WritePrecondition,
+    };
+    use aruna_core::structs::storage::blob::{BlobCleanupWork, WriteOwner};
+    use aruna_core::structs::storage::cleanup::{ReclaimCandidate, ReclaimCandidateKey};
+    use aruna_core::structs::storage::transition::cleanup_key;
+
+    let intent = WriteIntent {
+        key: OBJECT.to_string(),
+        version_id: VERSION,
+        backend: BackendRef::node_default(),
+        created_by: USER,
+        written: Some(BLAKE3),
+        mover: Some(1_790_007_000_000),
+        condition: WritePrecondition {
+            create_only: true,
+            if_match: Some(ObjectIfMatch::Strong("sample-etag".to_string())),
+        },
+        refused: true,
+    };
+    let works = [
+        (
+            "blob cleanup delete",
+            BlobCleanupWork::DeleteBlob {
+                location: location(),
+            },
+        ),
+        (
+            "blob cleanup register",
+            BlobCleanupWork::RegisterDht {
+                blake3: BLAKE3,
+                realm_id: REALM,
+                ttl_ms: 60_000,
+            },
+        ),
+        (
+            "blob cleanup reconcile write",
+            BlobCleanupWork::ReconcileWrite {
+                location: location(),
+                owner: WriteOwner::CompletedUpload {
+                    upload_id: UPLOAD,
+                    blake3: BLAKE3,
+                    realm_id: REALM,
+                    ttl_ms: 60_000,
+                    announce: true,
+                },
+            },
+        ),
+        (
+            "blob cleanup reconcile reservation",
+            BlobCleanupWork::ReconcileReservation {
+                location: location(),
+            },
+        ),
+        (
+            "blob cleanup release renamed",
+            BlobCleanupWork::ReleaseRenamed {
+                location: location(),
+                import_id: IMPORT,
+                version_id: VERSION,
+                version: "sample-renamed-version".to_string(),
+            },
+        ),
+        (
+            "blob cleanup drop trail",
+            BlobCleanupWork::DropTrail {
+                group_id: GROUP,
+                bucket: Some(BUCKET.to_string()),
+                incarnation: 7,
+            },
+        ),
+        (
+            "blob cleanup drop claims",
+            BlobCleanupWork::DropClaims { import_id: IMPORT },
+        ),
+        (
+            "blob cleanup release planned",
+            BlobCleanupWork::ReleasePlanned {
+                job_id: ATTEMPT,
+                location: location(),
+                import_id: IMPORT,
+                version_id: VERSION,
+                version: "sample-planned-version".to_string(),
+            },
+        ),
+        (
+            "blob cleanup settle upload",
+            BlobCleanupWork::SettleUpload {
+                attempt: ATTEMPT,
+                location: location(),
+                upload_id: "sample-provider-upload".to_string(),
+                since_ms: 1_790_007_100_000,
+            },
+        ),
+        (
+            "blob cleanup settle move",
+            BlobCleanupWork::SettleMove {
+                version: VersionKey::new(BUCKET, OBJECT, VERSION),
+                intents: vec![(b"sample-intent-row".to_vec(), intent)],
+            },
+        ),
+        (
+            "blob cleanup drop rows",
+            BlobCleanupWork::DropRows {
+                key_space: BLOB_RECLAIM_KEYSPACE.to_string(),
+                prefix: vec![0x42; 4],
+            },
+        ),
+    ];
+    let location = location();
+    let candidate = ReclaimCandidateKey::new(location.backend.clone(), EncodingClass::Raw, BLAKE3);
+    let reclaim = ReclaimCandidate {
+        enqueued_at: at(1_790_007_200),
+    };
+    let copy = BlobLocationKey::new(BLAKE3, location.format.encoding(), location.backend);
+    let mut rows: Vec<Sample> = works
+        .into_iter()
+        .map(|(name, work)| {
+            let value = work.to_bytes().expect("cleanup work encodes");
+            sample(name, BLOB_CLEANUP_KEYSPACE, &CLEANUP.to_bytes(), &value)
+        })
+        .collect();
+    rows.push(sample(
+        "reclaim candidate",
+        BLOB_RECLAIM_KEYSPACE,
+        &candidate.to_bytes(),
+        &reclaim.to_bytes().expect("candidate encodes"),
+    ));
+    rows.push(sample(
+        "transition cleanup",
+        TRANSITION_CLEANUP_KEYSPACE,
+        &cleanup_key(BUCKET, &copy.to_bytes()),
+        &[],
+    ));
+    rows
 }
 
 /// Writes the golden file of the current number on request, and never over an existing one.
