@@ -708,10 +708,13 @@ impl KubernetesBackend {
         let mut status = job_status(job);
         if status.is_terminal() {
             let failed = matches!(status.phase, AttemptPhase::SystemError { .. });
+            let completed = matches!(status.phase, AttemptPhase::Exited { .. });
             let pods = self.task_pods(context).await?;
             // The exit code and a disruption come from the same Pod, the one the Job ran last.
             let newest = newest_pod(&pods);
             let terminated = newest.and_then(|pod| task_state(pod)?.terminated.as_ref());
+            // A completed Job stays a success, also when only a failed Pod is still listed.
+            let terminated = terminated.filter(|ended| !completed || ended.exit_code == 0);
             if let Some(terminated) = terminated {
                 status.phase = AttemptPhase::Exited {
                     code: terminated.exit_code,

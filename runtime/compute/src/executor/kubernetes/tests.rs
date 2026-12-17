@@ -1757,6 +1757,21 @@ async fn success_ignores_disruption() {
 }
 
 #[tokio::test]
+async fn completed_job_succeeds() {
+    // Only an older failed Pod is still listed, and the completed Job stays a success.
+    let mut job = job_json("running");
+    job["status"] = json!({
+        "startTime": POD_START, "completionTime": POD_END,
+        "conditions": [{"type": "Complete", "status": "True"}]
+    });
+    let failed = dated_pod(ended_pod(1, "Error", json!({})), "task-a", POD_START);
+
+    let status = ended_status(job, vec![failed]).await;
+    assert_eq!(status.phase, AttemptPhase::Exited { code: 0 });
+    assert_eq!(status.detail, None);
+}
+
+#[tokio::test]
 async fn skips_unstarted_logs() {
     // Terminal handling parks the job when log capture errors, so a Pod
     // that never started must report empty logs instead of failing.
