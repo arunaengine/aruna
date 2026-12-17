@@ -7,6 +7,8 @@ use std::future::Future;
 use std::time::Duration;
 
 use aruna_clock::unix_timestamp_millis;
+use aruna_core::admin_documents::AdminDocumentOperation;
+use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
 use aruna_core::effects::{IterStart, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
@@ -22,6 +24,14 @@ use aruna_storage::storage::handle::StorageHandle;
 const SCAN_SIZE: usize = 1_024;
 const SCAN_PAGE_LIMIT: usize = 8;
 const QUEUE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const ADMIN_PREFIX: &[u8] = b"document-sync-outbox-v1/admin-operation/";
+// Key prefixes of `outbox_key` (aruna-ops-identity), each with the bytes before the record's ULID:
+// admin keys put the origin node id (32 bytes) and the origin sequence (8 bytes) there.
+const OUTBOX_LAYOUTS: [(&[u8], usize); 3] = [
+    (ADMIN_PREFIX, 32 + 8),
+    (b"document-sync-outbox-v1/delete/", 0),
+    (b"document-sync-outbox-v1/upsert/", 0),
+];
 
 /// Depth and age of a durable work queue at one probe instant.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -175,23 +185,48 @@ pub async fn probe_outbox_lag(
     let mut depth = 0usize;
     let mut capped = false;
     let mut oldest_record_ms: Option<u64> = None;
+    let mut skipped_rows = 0usize;
+    let mut undated_rows = 0usize;
     let mut start_after: Option<ByteView> = None;
     for page in 0..SCAN_PAGE_LIMIT {
         let limit = first_page_limit(page, assume_active);
-        let (keys, next) =
+        let (rows, next) =
             iter_page(storage, SYNC_OUTBOX_KEYSPACE, start_after.take(), limit).await?;
-        depth += keys.len();
-        for key in &keys {
-            // Outbox keys end in the record's ULID, whose timestamp is the
-            // enqueue time.
-            if let Some(record_ms) = ulid_timestamp_ms(key) {
-                oldest_record_ms =
-                    Some(oldest_record_ms.map_or(record_ms, |oldest| oldest.min(record_ms)));
-            }
+        depth += rows.len();
+        for (key, value) in &rows {
+            let record_ms = match row_age(key, value, oldest_record_ms) {
+                RowAge::Enqueued(record_ms) => record_ms,
+                RowAge::Unknown => {
+                    skipped_rows += 1;
+                    continue;
+                }
+                RowAge::Undated => {
+                    undated_rows += 1;
+                    continue;
+                }
+            };
+            oldest_record_ms =
+                Some(oldest_record_ms.map_or(record_ms, |oldest| oldest.min(record_ms)));
         }
         if !advance(&mut start_after, next, page, &mut capped) {
             break;
         }
+    }
+    // A stuck admin row without a time would hide behind the age of fresh rows.
+    if undated_rows > 0 {
+        return Err(format!(
+            "no enqueue time in {undated_rows} admin outbox rows"
+        ));
+    }
+    // An age read from no row at all would look healthy, so the probe reports a failure.
+    if skipped_rows > 0 && oldest_record_ms.is_none() {
+        return Err(format!("no enqueue time in {skipped_rows} outbox rows"));
+    }
+    if skipped_rows > 0 {
+        warn!(
+            skipped_rows,
+            "Skipped document sync outbox rows without an enqueue time"
+        );
     }
     Ok(QueueLagSnapshot {
         depth,
@@ -217,15 +252,15 @@ pub async fn probe_materialization_lag(
     let mut start_after: Option<ByteView> = None;
     for page in 0..SCAN_PAGE_LIMIT {
         let limit = first_page_limit(page, assume_active);
-        let (keys, next) = iter_page(
+        let (rows, next) = iter_page(
             storage,
             MATERIALIZATION_JOB_KEYSPACE,
             start_after.take(),
             limit,
         )
         .await?;
-        depth += keys.len();
-        for key in &keys {
+        depth += rows.len();
+        for (key, _) in &rows {
             // Job keys are prefixed with the big-endian due timestamp.
             let Some(due_at_ms) = due_prefix_ms(key) else {
                 continue;
@@ -309,7 +344,7 @@ async fn iter_page(
     key_space: &'static str,
     start_after: Option<ByteView>,
     limit: usize,
-) -> Result<(Vec<ByteView>, Option<ByteView>), String> {
+) -> Result<(Vec<(ByteView, ByteView)>, Option<ByteView>), String> {
     match storage
         .send_storage_effect(StorageEffect::Iter {
             key_space,
@@ -323,20 +358,62 @@ async fn iter_page(
         Event::Storage(StorageEvent::IterResult {
             values,
             next_start_after,
-        }) => Ok((
-            values.into_iter().map(|(key, _)| key).collect(),
-            next_start_after,
-        )),
+        }) => Ok((values, next_start_after)),
         Event::Storage(StorageEvent::Error { error }) => Err(error.to_string()),
         other => Err(format!("unexpected storage event: {other:?}")),
     }
 }
 
-fn ulid_timestamp_ms(key: &[u8]) -> Option<u64> {
-    if key.len() < 16 {
-        return None;
+/// What an outbox row tells about its enqueue time.
+enum RowAge {
+    Enqueued(u64),
+    /// The key has no known layout.
+    Unknown,
+    /// A known admin row that holds no reliable time.
+    Undated,
+}
+
+/// The enqueue time of an outbox row: its incarnation when recovery queued it again, else the
+/// minted ULID of its key. A distribution row an older release queued under its event's hashed
+/// id holds no time.
+fn row_age(key: &[u8], value: &[u8], oldest_ms: Option<u64>) -> RowAge {
+    let Some(key_ms) = outbox_enqueued_ms(key) else {
+        return RowAge::Unknown;
+    };
+    let admin = key.starts_with(ADMIN_PREFIX);
+    // Upsert rows can hold whole documents, so only a row that may be the oldest is decoded.
+    if !admin && oldest_ms.is_some_and(|oldest| oldest <= key_ms) {
+        return RowAge::Enqueued(key_ms);
     }
-    let bytes: [u8; 16] = key[key.len() - 16..].try_into().ok()?;
+    let Ok(record) = postcard::from_bytes::<DocumentOutboxRecord>(value) else {
+        return match admin {
+            true => RowAge::Undated,
+            false => RowAge::Enqueued(key_ms),
+        };
+    };
+    if let Some(incarnation) = record.incarnation {
+        return RowAge::Enqueued(incarnation.timestamp_ms());
+    }
+    let DocumentOutboxEvent::AdminOperation { event, .. } = &record.event else {
+        return RowAge::Enqueued(key_ms);
+    };
+    let AdminDocumentOperation::DistributionPublished { .. } = event.op else {
+        return RowAge::Enqueued(key_ms);
+    };
+    match event.event_id == record.outbox_id {
+        true => RowAge::Undated,
+        false => RowAge::Enqueued(key_ms),
+    }
+}
+
+/// The enqueue time of an outbox key: the timestamp of the record's ULID, which follows the
+/// key's prefix and, in admin keys, the origin. A key of no known layout gives `None`.
+fn outbox_enqueued_ms(key: &[u8]) -> Option<u64> {
+    let &(prefix, origin) = OUTBOX_LAYOUTS
+        .iter()
+        .find(|(prefix, _)| key.starts_with(prefix))?;
+    let start = prefix.len() + origin;
+    let bytes: [u8; 16] = key.get(start..start + 16)?.try_into().ok()?;
     Some(Ulid::from_bytes(bytes).timestamp_ms())
 }
 
@@ -351,12 +428,31 @@ mod tests {
     use aruna_storage::storage::memory::MemoryStorage;
 
     #[test]
-    fn ulid_suffix_trips() {
+    fn reads_outbox_layouts() {
         let ulid = Ulid::from_parts(1_750_000_000_000, 42);
-        let mut key = b"document-sync-outbox-v1/upsert/".to_vec();
-        key.extend_from_slice(&ulid.to_bytes());
-        assert_eq!(ulid_timestamp_ms(&key), Some(1_750_000_000_000));
-        assert_eq!(ulid_timestamp_ms(b"short"), None);
+        let target = Ulid::from_parts(1, 7).to_bytes();
+        let mut upsert = b"document-sync-outbox-v1/upsert/".to_vec();
+        upsert.extend_from_slice(&ulid.to_bytes());
+        upsert.extend_from_slice(&target);
+        let mut delete = b"document-sync-outbox-v1/delete/".to_vec();
+        delete.extend_from_slice(&ulid.to_bytes());
+        delete.extend_from_slice(&target);
+        let mut admin = b"document-sync-outbox-v1/admin-operation/".to_vec();
+        admin.extend_from_slice(&[3u8; 32]);
+        admin.extend_from_slice(&9u64.to_be_bytes());
+        admin.extend_from_slice(&ulid.to_bytes());
+        admin.extend_from_slice(&target);
+        let mut unknown = b"upsert/".to_vec();
+        unknown.extend_from_slice(&ulid.to_bytes());
+
+        assert_eq!(outbox_enqueued_ms(&upsert), Some(1_750_000_000_000));
+        assert_eq!(outbox_enqueued_ms(&delete), Some(1_750_000_000_000));
+        assert_eq!(outbox_enqueued_ms(&admin), Some(1_750_000_000_000));
+        assert_eq!(outbox_enqueued_ms(&unknown), None);
+        assert_eq!(
+            outbox_enqueued_ms(b"document-sync-outbox-v1/delete/short"),
+            None
+        );
     }
 
     #[test]
@@ -392,7 +488,7 @@ mod tests {
         let old = Ulid::from_parts(unix_timestamp_millis().saturating_sub(5_000), 1);
         let recent = Ulid::from_parts(unix_timestamp_millis(), 2);
         for ulid in [old, recent] {
-            let mut key = b"upsert/".to_vec();
+            let mut key = b"document-sync-outbox-v1/upsert/".to_vec();
             key.extend_from_slice(&ulid.to_bytes());
             write_key(&storage, SYNC_OUTBOX_KEYSPACE, key).await;
         }
@@ -401,6 +497,22 @@ mod tests {
         assert_eq!(snapshot.depth, 2);
         assert!(!snapshot.depth_capped);
         assert!(snapshot.oldest_age_ms >= 5_000, "{snapshot:?}");
+    }
+
+    #[tokio::test]
+    async fn unknown_keys_fail() {
+        let storage = MemoryStorage::open();
+        let ulid = Ulid::from_parts(1_750_000_000_000, 1);
+        let mut unknown = b"upsert/".to_vec();
+        unknown.extend_from_slice(&ulid.to_bytes());
+        write_key(&storage, SYNC_OUTBOX_KEYSPACE, unknown).await;
+        assert!(probe_outbox_lag(&storage, false).await.is_err());
+
+        let mut known = b"document-sync-outbox-v1/delete/".to_vec();
+        known.extend_from_slice(&ulid.to_bytes());
+        write_key(&storage, SYNC_OUTBOX_KEYSPACE, known).await;
+        let snapshot = probe_outbox_lag(&storage, false).await.unwrap();
+        assert_eq!(snapshot.depth, 2);
     }
 
     #[tokio::test]

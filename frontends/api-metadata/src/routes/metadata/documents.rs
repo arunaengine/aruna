@@ -4,7 +4,7 @@
 
 use crate::auth::RealmAuth;
 use crate::auth::{ValidatedBearer, parse_group_id};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::actor;
 use crate::metadata::model::{
     CreateMetadataRequest, CreateMetadataResponse, ListMetadataQuery, ListMetadataResponse,
@@ -147,7 +147,7 @@ pub async fn create_metadata_document(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Extension(bearer_token): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<CreateMetadataRequest>,
+    JsonBody(request): JsonBody<CreateMetadataRequest>,
 ) -> ServerResult<(StatusCode, Json<CreateMetadataResponse>)> {
     let message = commit_message(match &request {
         CreateMetadataRequest::Scaffold(request) => request.message.clone(),

@@ -5,7 +5,7 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, FetchCursor, JobRecordFrame, LaunchFrame, NetEffect, PageLimit};
-use aruna_core::events::{JobRecordPage, JobRecordRejection, LaunchDecline};
+use aruna_core::events::{Event, JobRecordPage, JobRecordRejection, LaunchDecline, NetEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::FAMILY_RECORD_KEYSPACE;
 use aruna_core::operation::Operation;
@@ -124,7 +124,13 @@ impl Operation for ServeRecordOperation {
                 Ok(outcome) => self.appended(outcome),
                 Err(error) => self.fail(append_failure(error)),
             },
-            ServeStep::Dashboard => self.notified(),
+            ServeStep::Dashboard => match result.event()? {
+                Event::Net(NetEvent::Recorded) => self.notified(),
+                other => Err(IoError::Unexpected {
+                    expected: "NetEvent::Recorded",
+                    got: other.label(),
+                }),
+            },
             ServeStep::Armed => {
                 if let Err(error) = result.child::<(), LifecycleError>()? {
                     warn!(error = %error, "Witness deadline was not armed");
@@ -162,7 +168,14 @@ impl Operation for ServeRecordOperation {
                     Err(_) => self.fail(ServeError::Unavailable),
                 }
             }
-            ServeStep::Stopped => self.accepted_ok(),
+            ServeStep::Stopped => match result.child::<(), IoError>()? {
+                Ok(()) => self.accepted_ok(),
+                // Left unacknowledged, the publisher retries and the retry stops the runs again.
+                Err(error) => {
+                    warn!(error = %error, "Local runs of a cancelled family were not stopped");
+                    self.fail(ServeError::Unavailable)
+                }
+            },
             ServeStep::Audit => match result.child::<AuditPage, RecordStoreError>()? {
                 Ok(audit) => Ok(Next::Done(page_answer(audit_reply(audit)))),
                 Err(error) => {
@@ -684,10 +697,18 @@ fn launch_unavailable() -> LaunchNext {
 
 #[cfg(test)]
 mod pure_tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::jobs::job::reads::tests::{child, is_child};
+    use crate::jobs::lifecycle::cancel::FlagRunOperation;
+    use crate::jobs::store::job_calls::CancelRequestOutcome;
+    use crate::jobs::store::mutation_error::JobMutationError;
+    use crate::jobs::submit::schedule_drain_effect;
     use crate::tests::records::{Family, node};
     use aruna_core::structs::execution::job::family::JobRecordBody;
+    use aruna_core::structs::execution::job::identity::JobId;
+    use aruna_core::task::{TaskEvent, TaskKey};
 
     fn record_request(family: &Family) -> MetadataTransportMessage {
         let spec = family.spec();
@@ -802,6 +823,114 @@ mod pure_tests {
             serve.next(stopped).unwrap(),
             Next::Done(MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) })
         );
+    }
+
+    // The dashboard notice goes on to the cancels once recorded; another answer is refused.
+    #[test]
+    fn dashboard_answer_checked() {
+        let family = Family::new([22u8; 32]);
+        let notifying = || {
+            let mut serve =
+                ServeRecordOperation::new(node(2), record_request(&family), serving(), 5);
+            serve.accepted = Some(Box::new(Accepted {
+                family: family.family(),
+                admission: Admission::Authentic,
+                rearms: false,
+                paged: Vec::new(),
+                bound: None,
+            }));
+            serve.step = ServeStep::Dashboard;
+            serve
+        };
+        let mut serve = notifying();
+        let recorded = IoResult::Event(Box::new(Event::Net(NetEvent::Recorded)));
+        assert!(is_child(&serve.next(recorded).unwrap()));
+        assert_eq!(serve.step, ServeStep::Cancels);
+        let woken = IoResult::Event(Box::new(Event::Net(NetEvent::InboxWoken)));
+        let refused = notifying().next(woken);
+        assert!(matches!(refused, Err(IoError::Unexpected { .. })));
+        let refused = notifying().next(IoResult::Done);
+        assert!(matches!(refused, Err(IoError::Unexpected { .. })));
+    }
+
+    // A stop that failed leaves the record unacknowledged so the publisher retries it, and an
+    // answer that is not the stop's own result is refused.
+    #[test]
+    fn failed_stop_unavailable() {
+        let family = Family::new([21u8; 32]);
+        let stopping = || {
+            let mut serve =
+                ServeRecordOperation::new(node(2), record_request(&family), serving(), 5);
+            serve.step = ServeStep::Stopped;
+            serve
+        };
+        let failed = child(Err::<(), _>(IoError::Aborted));
+        let unavailable = MetadataTransportMessage::ForwardedWriteUnavailable;
+        assert_eq!(stopping().next(failed), Ok(Next::Done(unavailable)));
+        let other = child(Ok::<_, FamilyReadError>(Vec::<JobRecordEnvelope>::new()));
+        let refused = stopping().next(other);
+        assert!(matches!(refused, Err(IoError::Unexpected { .. })));
+        let refused = stopping().next(IoResult::Done);
+        assert!(matches!(refused, Err(IoError::Unexpected { .. })));
+    }
+
+    // A run whose cancel write failed leaves the record unacknowledged, so the publisher retries
+    // it. The stop still flags the other run and wakes the drain for it first.
+    #[test]
+    fn failed_flag_unacknowledged() {
+        let family = Family::new([23u8; 32]);
+        let local = Some((family.target.public(), crate::tests::records::REALM));
+        let mut serve = ServeRecordOperation::new(node(2), record_request(&family), local, 5);
+        serve.accepted = Some(Box::new(Accepted {
+            family: family.family(),
+            admission: Admission::Duplicate,
+            rearms: false,
+            paged: Vec::new(),
+            bound: None,
+        }));
+        assert!(is_child(&serve.settle().unwrap()));
+        let spec = family.spec();
+        let cancel = family.sign(
+            &family.holder,
+            JobFamilyRecord::Cancel(family.cancel(&spec)),
+        );
+        let cancels = child(Ok::<_, FamilyReadError>(vec![cancel]));
+        let stop = IoCall::child(CancelRunsOperation::new(family.family(), local, 5));
+        assert_eq!(serve.next(cancels), Ok(Next::Call(stop)));
+
+        let mut runs = CancelRunsOperation::new(family.family(), local, 5);
+        assert!(is_child(&runs.first().unwrap()));
+        let launch = family.launch(&spec, family.holder.public(), 0);
+        let receipt = |execution| {
+            let receipt = family.receipt(&launch, execution);
+            family.sign(&family.target, JobFamilyRecord::Receipt(Box::new(receipt)))
+        };
+        let receipts = child(Ok::<_, FamilyReadError>(vec![receipt(1), receipt(2)]));
+        let (first, second) = (JobId::from_bytes([31; 16]), JobId::from_bytes([32; 16]));
+        let flag_first = IoCall::child(FlagRunOperation::new(first, local, 5));
+        assert_eq!(runs.next(receipts), Ok(Next::Call(flag_first)));
+
+        let mut flag = FlagRunOperation::new(first, local, 5);
+        flag.first().expect("the request starts");
+        let lost = JobMutationError::Storage("job mutation exhausted conflict retries".into());
+        let failed = flag.next(child(Err::<CancelRequestOutcome, _>(lost)));
+        let failed = failed.expect_err("the failed write is passed on");
+        let flag_second = IoCall::child(FlagRunOperation::new(second, local, 5));
+        let next = runs.next(child(Err::<bool, _>(failed.clone())));
+        assert_eq!(next, Ok(Next::Call(flag_second)));
+        let wake = IoCall::Effect(Box::new(schedule_drain_effect()));
+        let flagged = runs.next(child(Ok::<_, IoError>(true)));
+        assert_eq!(flagged, Ok(Next::Call(wake)));
+        let scheduled = TaskEvent::TimerScheduled {
+            key: TaskKey::DrainJobQueue,
+            after: Duration::ZERO,
+        };
+        let woken = runs.next(IoResult::Event(Box::new(Event::Task(scheduled))));
+        assert_eq!(woken, Err(failed.clone()));
+
+        let stopped = child(Err::<(), _>(failed));
+        let unavailable = MetadataTransportMessage::ForwardedWriteUnavailable;
+        assert_eq!(serve.next(stopped), Ok(Next::Done(unavailable)));
     }
 
     // A launch sent along with its receipt needs a scheduler that was a member at its clock; an

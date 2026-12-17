@@ -14,6 +14,11 @@ use kube::ResourceExt;
 
 use super::{MAX_TERMINATION_DETAIL, job_state};
 
+/// Pod reasons of a kubelet preemption, a node shutdown and a lost node. `Evicted` alone is no
+/// such reason: the kubelet also evicts a Pod over its own storage limit, and marks only a node
+/// pressure eviction with the `DisruptionTarget` condition.
+const PLATFORM_REASONS: [&str; 4] = ["Preempting", "Terminated", "NodeShutdown", "NodeLost"];
+
 pub(super) fn job_status(job: &Job) -> AttemptStatus {
     let phase = if job_state(job) == Some("cancelled") {
         AttemptPhase::Cancelled
@@ -80,6 +85,37 @@ pub(super) fn termination_detail(state: &ContainerStateTerminated) -> Option<Str
         (false, false) => format!("{reason}: {message}"),
     };
     Some(tail_str(&detail, MAX_TERMINATION_DETAIL).to_string())
+}
+
+/// The Pod the Job created last; ties on the creation second fall to the larger name.
+pub(super) fn newest_pod(pods: &[Pod]) -> Option<&Pod> {
+    pods.iter().max_by_key(|&pod| {
+        let created = pod.metadata.creation_timestamp.as_ref().map(|time| time.0);
+        (created, pod.metadata.name.as_deref())
+    })
+}
+
+/// Why the platform and not the task ended the Pod: a platform Pod reason, or the
+/// `DisruptionTarget` condition of a preemption, an eviction, a taint or a Pod garbage collection.
+pub(super) fn disruption_reason(pod: &Pod) -> Option<String> {
+    let status = pod.status.as_ref()?;
+    let condition = (status.conditions.iter().flatten())
+        .find(|condition| condition.type_ == "DisruptionTarget" && condition.status == "True");
+    let (reason, message) = match (status.reason.as_deref(), condition) {
+        (Some(reason), _) if PLATFORM_REASONS.contains(&reason) => {
+            (reason, status.message.as_deref())
+        }
+        (_, Some(condition)) => (
+            condition.reason.as_deref().unwrap_or("DisruptionTarget"),
+            condition.message.as_deref(),
+        ),
+        _ => return None,
+    };
+    Some(format!(
+        "Pod `{}` was ended by the platform ({reason}): {}",
+        pod.name_any(),
+        message.unwrap_or("no detail reported")
+    ))
 }
 
 pub(super) fn time_ms(time: Option<&Time>) -> Option<u64> {

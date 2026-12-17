@@ -31,7 +31,7 @@ use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::storage::encryption::{BucketEncryption, EncryptionMode};
 use aruna_core::structs::storage::routing::NodeRouting;
-use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowHost};
+use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowError, WorkflowHost};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_workflow_contract::host::{
     DirectInput, HostRpcRequest, HostRpcResult, StagedFile, StartTask, TaskFolders, TaskResources,
@@ -63,8 +63,8 @@ use super::{ChangeRunOperation, RunChange};
 use crate::jobs::lifecycle::admit::here::AcceptedSubmission;
 use crate::jobs::lifecycle::family_reads::{FamilyProjectionOperation, FamilyView};
 use crate::jobs::lifecycle::submit_external::IngressNode;
-use crate::workflows::CatalogError;
 use crate::workflows::tests::{Fixture, answer, fixture, new_workflow, upload, write};
+use crate::workflows::{CatalogError, unexpected};
 
 const CWL: &str = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\n";
 
@@ -879,6 +879,42 @@ async fn recovers_from_log() {
     );
 }
 
+// An interrupted attempt ends on every close result, also one that finds no session or no
+// coordinator, and refuses an answer that no close gives.
+#[test]
+fn interrupt_checks_close() {
+    let mut record = sample_run();
+    record.state = RunState::Succeeded;
+    let row = record.to_bytes().unwrap();
+    let reply = |answer: WorkflowAnswer| {
+        let mut interrupt = InterruptRunOperation::new(record.run_id, false, "channel closed");
+        assert!(matches!(interrupt.first(), Ok(Next::Call(IoCall::Read(_)))));
+        let read = IoResult::Values(vec![Some(row.clone().into())]);
+        assert!(matches!(
+            interrupt.next(read),
+            Ok(Next::Call(IoCall::Effect(_)))
+        ));
+        interrupt.next(IoResult::Event(Box::new(Event::Workflow(Box::new(answer)))))
+    };
+    let ended: Result<_, CatalogError> = Ok(Next::Then {
+        output: Interrupted::Ended(RunState::Succeeded),
+        calls: vec![super::run::wake_call(record.run_id)],
+    });
+    let gone = WorkflowError::UnknownSession(super::run::session_name(record.run_id));
+    for closed in [Ok(()), Err(gone), Err(WorkflowError::Unavailable)] {
+        assert_eq!(reply(WorkflowAnswer::Closed(closed)), ended);
+    }
+    let others = [
+        WorkflowAnswer::Sent(Ok(())),
+        WorkflowAnswer::Received(Ok(None)),
+        WorkflowAnswer::RunWoken,
+    ];
+    for other in others {
+        let error = reply(other).unwrap_err();
+        assert_eq!(error, unexpected("WorkflowAnswer::Closed"));
+    }
+}
+
 // A delete stopped after its first page of child rows keeps the run, and a retry removes every
 // child row, then the run row and its visitor index.
 #[tokio::test]
@@ -1533,6 +1569,53 @@ fn collects_uploads() {
         uploads.chunk(&id, 2, Vec::new(), true),
         Chunk::Answer(HostRpcResult::Failed(_))
     ));
+}
+
+// A session step takes only the answer kind of its own effect. A failure of that effect stays a
+// coordinator error, and an answer of another kind is refused.
+#[test]
+fn session_checks_answer() {
+    let run_id = Ulid::from_bytes([7; 16]);
+    let reply = |mut session: SessionOperation, answer: WorkflowAnswer| {
+        assert!(matches!(session.first(), Ok(Next::Call(IoCall::Effect(_)))));
+        session.next(IoResult::Event(Box::new(Event::Workflow(Box::new(answer)))))
+    };
+    let receive = || SessionOperation::receive(run_id);
+    let send = || SessionOperation::send(run_id, HostToCoordinator::Shutdown);
+    let close = || SessionOperation::close(run_id);
+
+    let frame = event(1, task(TaskState::Started, None));
+    let received = WorkflowAnswer::Received(Ok(Some(frame.clone())));
+    assert_eq!(reply(receive(), received), Ok(Next::Done(Some(frame))));
+    let ended = WorkflowAnswer::Received(Ok(None));
+    assert_eq!(reply(receive(), ended), Ok(Next::Done(None)));
+    let sent = WorkflowAnswer::Sent(Ok(()));
+    assert_eq!(reply(send(), sent), Ok(Next::Done(None)));
+    let closed = WorkflowAnswer::Closed(Ok(()));
+    assert_eq!(reply(close(), closed), Ok(Next::Done(None)));
+    let gone = WorkflowError::UnknownSession(super::run::session_name(run_id));
+    let failed = WorkflowAnswer::Closed(Err(gone.clone()));
+    assert_eq!(reply(close(), failed), Err(CatalogError::Coordinator(gone)));
+    let crashed = WorkflowError::Crashed("channel broke".to_string());
+    let failed = WorkflowAnswer::Received(Err(crashed.clone()));
+    let error = reply(receive(), failed);
+    assert_eq!(error, Err(CatalogError::Coordinator(crashed)));
+    let late = WorkflowError::Timeout { seconds: 30 };
+    let failed = WorkflowAnswer::Sent(Err(late.clone()));
+    let error = reply(send(), failed);
+    assert_eq!(error, Err(CatalogError::Coordinator(late)));
+
+    let sent = WorkflowAnswer::Sent(Ok(()));
+    let error = reply(receive(), sent).unwrap_err();
+    assert_eq!(error, unexpected("WorkflowAnswer::Received"));
+    let ended = WorkflowAnswer::Received(Ok(None));
+    let error = reply(send(), ended).unwrap_err();
+    assert_eq!(error, unexpected("WorkflowAnswer::Sent"));
+    let opened = WorkflowAnswer::Opened(Ok(()));
+    let error = reply(close(), opened).unwrap_err();
+    assert_eq!(error, unexpected("WorkflowAnswer::Closed"));
+    let error = reply(receive(), WorkflowAnswer::RunWoken).unwrap_err();
+    assert_eq!(error, unexpected("WorkflowAnswer::Received"));
 }
 
 // A stale report of a task never replaces a newer one, and the tails read back by offset.

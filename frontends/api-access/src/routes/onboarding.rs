@@ -594,6 +594,7 @@ node serves it, and every other node relays the call to one.
                 ]
             })
         ),
+        (status = 400, description = "The cursor is not one a previous page returned", body = crate::error::ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or the caller lacks WRITE on the realm's onboarding admin path", body = crate::error::ErrorResponse),
         (status = 503, description = "Called on a node that is not a management node and no management node was reachable; code `no_management_node`", body = crate::error::ErrorResponse)
     ),
@@ -740,11 +741,8 @@ pub async fn get_secret_status(
     }
 
     let claimed_node_id = entry.state.claimed_node_id().map(str::to_string);
-    let status = match (&claimed_node_id, entry.record.expires_at < now_timestamp()) {
-        (Some(_), _) => "claimed",
-        (None, true) => "expired",
-        (None, false) => "pending",
-    };
+    let claimed = claimed_node_id.is_some();
+    let status = enrollment_status(claimed, entry.record.expires_at, now_timestamp());
 
     Ok((
         StatusCode::OK,
@@ -757,6 +755,16 @@ pub async fn get_secret_status(
             expires_at: entry.record.expires_at,
         }),
     ))
+}
+
+/// What an outstanding enrollment reads as. A secret stays redeemable through its expiry second,
+/// so only an unclaimed secret past that second reads expired, also while it waits to be pruned.
+pub(crate) fn enrollment_status(claimed: bool, expires_at: u64, now: u64) -> &'static str {
+    match (claimed, expires_at < now) {
+        (true, _) => "claimed",
+        (false, true) => "expired",
+        (false, false) => "pending",
+    }
 }
 
 pub(crate) async fn authorize_onboarding_admin(

@@ -5,6 +5,7 @@
 use super::*;
 use crate::auth::extract;
 use crate::auth::{RealmAuth, UnrestrictedAuth};
+use crate::error::JsonBody;
 use crate::metadata::model::{CreateMetadataRequest, CreateRoCrateRequest};
 use crate::routes::link_routes::*;
 use crate::routes::metadata::documents::create_metadata_document;
@@ -47,7 +48,7 @@ pub(crate) async fn setup_crate(root: serde_json::Value, endpoint: &str) -> Link
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::RoCrate(CreateRoCrateRequest {
+        JsonBody(CreateMetadataRequest::RoCrate(CreateRoCrateRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/linked".to_string(),
             public: false,

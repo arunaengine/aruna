@@ -174,6 +174,19 @@ pub const LAST_CONTACT_KEY: &[u8] = b"last_contact";
 /// Written first in a discard and deleted with the first contact refresh after no reservation is
 /// left. While it exists every start discards again.
 pub const DISCARD_KEY: &[u8] = b"discard";
+/// The sequence floor of this node's heartbeats, eight big-endian bytes. Each process start raises
+/// it before its first heartbeat.
+pub const HEARTBEAT_FLOOR_KEY: &[u8] = b"heartbeat_floor";
+
+/// The stored bytes of a heartbeat floor.
+pub fn encode_floor(floor: u64) -> [u8; 8] {
+    floor.to_be_bytes()
+}
+
+/// Reads stored heartbeat floor bytes; anything but exactly eight bytes is unreadable.
+pub fn decode_floor(bytes: &[u8]) -> Result<u64, std::array::TryFromSliceError> {
+    <[u8; 8]>::try_from(bytes).map(u64::from_be_bytes)
+}
 
 #[derive(Debug, Error, PartialEq)]
 pub enum DrainStateError {
@@ -433,6 +446,15 @@ mod drain_tests {
             membership_generation: 2,
             unresolved: vec![Ulid::from_parts(1, 1)],
             truncated: false,
+        }
+    }
+
+    #[test]
+    fn floor_round_trips() {
+        let floor = (5_u64 << 32) + 1;
+        assert_eq!(decode_floor(&encode_floor(floor)).ok(), Some(floor));
+        for length in [0, 7, 9] {
+            assert!(decode_floor(&vec![0; length]).is_err());
         }
     }
 

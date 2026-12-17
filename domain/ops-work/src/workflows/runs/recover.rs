@@ -12,10 +12,10 @@ use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::local::JobError;
 use aruna_core::structs::execution::workflow_run::{RunState, WorkflowRunRecord};
 use aruna_core::types::Key;
-use aruna_core::workflow::WorkflowEffect;
+use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect};
 use ulid::Ulid;
 
-use super::run::{ended_outcome, session_name, wake_call};
+use super::run::{ended_outcome, session_name, wake_call, workflow_answer};
 use super::{RunChange, change_call, changed};
 use crate::workflows::CatalogError;
 
@@ -122,14 +122,15 @@ impl Operation for InterruptRunOperation {
                 self.step = RecoverStep::Close(outcome);
                 Ok(Next::Call(close(self.run_id)))
             }
-            // The session may be gone with its coordinator; either answer ends it here.
-            RecoverStep::Close(outcome) => {
-                let _ = result.event()?;
-                Ok(Next::Then {
+            // The run's state is settled before this step. A failed close only means this node
+            // holds no such session or runs no coordinator, so every close result ends it.
+            RecoverStep::Close(outcome) => match workflow_answer(result)? {
+                WorkflowAnswer::Closed(_) => Ok(Next::Then {
                     output: outcome,
                     calls: vec![wake_call(self.run_id)],
-                })
-            }
+                }),
+                _ => Err(crate::workflows::unexpected("WorkflowAnswer::Closed")),
+            },
         }
     }
 }

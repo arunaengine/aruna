@@ -4,7 +4,7 @@
 
 use aruna_api::auth::RealmAuth;
 use aruna_api::auth::ValidatedBearer;
-use aruna_api::error::ServerError;
+use aruna_api::error::{JsonBody, ServerError};
 use aruna_api::metadata::model::*;
 use aruna_api::metadata::*;
 use aruna_api::routes::metadata::documents::*;
@@ -239,7 +239,7 @@ async fn user_writes_forward() {
         Extension(Some(ValidatedBearer::new_for_test(
             test.denied_bearer_token.clone(),
         ))),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/user-denied".to_string(),
             name: "User Denied".to_string(),
@@ -276,7 +276,7 @@ async fn user_writes_forward() {
         State(test.coordinator.state.clone()),
         RealmAuth(test.auth.clone()),
         bearer(),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: foreign_group.to_string(),
             path: "datasets/user-unpermitted".to_string(),
             name: "User Unpermitted".to_string(),
@@ -310,7 +310,7 @@ async fn user_writes_forward() {
         State(test.coordinator.state.clone()),
         RealmAuth(test.auth.clone()),
         bearer(),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/user-forward".to_string(),
             name: "User Forward".to_string(),
@@ -378,7 +378,7 @@ async fn missing_config_fails() {
         Extension(Some(ValidatedBearer::new_for_test(
             test.valid_bearer_token.clone(),
         ))),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/missing-config".to_string(),
             name: "Missing Config".to_string(),

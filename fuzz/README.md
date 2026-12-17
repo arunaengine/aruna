@@ -26,7 +26,7 @@ workflow: `cargo install cargo-fuzz --version 0.13.2 --locked`.
 | `nfs_filehandle` | Filehandle bytes: an accepted handle seals back to the same bytes; a handle built from the input seals and opens to itself |
 | `nfs_record` | Record marking: an accepted record re-frames and reads back to the same record; one fragment re-frames to the same bytes |
 | `peer_dht` | A two-byte length, a DHT request and a response: each accepted one re-encodes no longer and stays fixed; a state machine serves the request and gets the response for its RPCs, and its answers stay within the bounds peers enforce |
-| `peer_frame` | Shard stream frames, a request and then response pages, and ALPN names: accepted ones round trip |
+| `peer_frame` | Shard stream frames, a request and then one response, and ALPN names: accepted ones round trip |
 | `peer_metadata` | Metadata transport frame, read as the inbound reader reads it: an accepted message re-encodes to a frame that decodes to the same message |
 | `s3_checksum` | Request headers and body: an accepted digest has its algorithm's length and is the canonical base64 of its header; headers computed from the body validate |
 | `s3_query` | Request target and headers: the query token guard never refuses a request without a query token and always refuses two or a query and a header token; a request token comes only from a request with exactly one |

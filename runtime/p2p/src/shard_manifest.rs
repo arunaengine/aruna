@@ -1,15 +1,12 @@
-//! The shard manifest wire format and its exchange over shard streams.
+//! The shard manifest wire format and its exchange over shard streams: one request, one header.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::future::Future;
-use std::ops::Range;
 use std::time::Duration;
 
 use aruna_core::alpn::Alpn;
-use aruna_core::document::{
-    ShardManifest, ShardManifestEntry, ShardTransportMessage, manifest_entry_digest,
-};
+use aruna_core::document::{ManifestHeader, ShardTransportMessage};
 use aruna_core::id::NodeId;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -17,13 +14,14 @@ use irokle::Storage as _;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::time::{Instant, timeout};
+use tokio::time::timeout;
 use tracing::debug;
 
 use crate::NetHandle;
 use crate::streams::BiStream;
 
-/// How long one read or write of a shard manifest exchange may take.
+/// How long one shard manifest exchange may take on the asking side, from the request to the
+/// answer, and how long one read or write of the holder may take.
 pub const SHARD_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A manifest request has only fixed-size identifiers and integer fields. This
@@ -31,59 +29,43 @@ pub const SHARD_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// be allocated before peer authorization.
 pub const MAX_REQUEST_SIZE: usize = 128;
 
-/// A shard manifest can carry one entry per document held in the shard; 16 MiB
-/// bounds a large response while still refusing a hostile oversized frame.
-pub const MAX_RESPONSE_SIZE: usize = 16 * 1024 * 1024;
+/// Bytes of refusal text a holder sends at most; a longer reason is cut at a character boundary.
+pub const MAX_REASON_BYTES: usize = 256;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
-pub struct ShardManifestPage {
-    pub placement: PlacementRef,
-    pub holder: NodeId,
-    pub cursor: Vec<u8>,
-    pub digest: [u8; 32],
-    pub updated_at_ms: u64,
-    pub entry_count: u64,
-    pub entry_digest: [u8; 32],
-    pub page_index: u32,
-    pub last: bool,
-    pub entries: Vec<ShardManifestEntry>,
-}
+/// The largest answer is a refusal at the text limit: a variant byte, a two-byte length and the
+/// text. A header answer takes at most 149 bytes.
+pub const MAX_RESPONSE_SIZE: usize = 1 + 2 + MAX_REASON_BYTES;
 
-/// Co-holder reply: a rejection (foreign realm, untrusted peer, or a shard the
-/// responder does not hold), or one page of the assembled manifest.
+/// Co-holder reply: a refusal (foreign realm, untrusted peer, or a shard the
+/// responder does not hold), or the header of its manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum ShardTransportResponse {
     Reject(String),
-    ManifestPage(Box<ShardManifestPage>),
+    Manifest(Box<ManifestHeader>),
 }
 
 impl NetHandle {
-    /// Fetches a co-holder's paged manifest for one shard over the shard ALPN and assembles it.
-    /// A `Reject` from the co-holder (foreign realm, untrusted peer, or a shard it does not
-    /// hold) surfaces as an error.
-    pub async fn fetch_shard_manifest(
+    /// Fetches the header of a co-holder's manifest for one shard over the shard ALPN. The request
+    /// and the answer share [`SHARD_IO_TIMEOUT`]; opening the stream has its own limit. A `Reject`
+    /// from the co-holder (foreign realm, untrusted peer, or a shard it does not hold) is an error.
+    pub async fn fetch_manifest_header(
         &self,
         node_id: NodeId,
         realm_id: RealmId,
         placement: PlacementRef,
-    ) -> Result<ShardManifest, String> {
-        let mut stream = self
-            .open_stream(node_id, Alpn::Shard)
-            .await
-            .map_err(|error| error.to_string())?;
+    ) -> Result<ManifestHeader, String> {
         let request = ShardTransportMessage::ManifestRequest {
             realm_id,
             placement,
         };
         let frame = encode_frame(&request, MAX_REQUEST_SIZE)?;
-        timeout(SHARD_IO_TIMEOUT, write_frame(&mut stream, &frame))
+        let mut stream = self
+            .open_stream(node_id, Alpn::Shard)
             .await
-            .map_err(|_| "timed out writing shard message".to_string())??;
-        stream.0.finish().map_err(|error| error.to_string())?;
-
-        let manifest = receive_manifest(&mut stream, node_id, placement).await;
+            .map_err(|error| error.to_string())?;
+        let answer = exchange_header(&mut stream, &frame).await;
         close_shard_stream(&mut stream).await;
-        manifest
+        answer
     }
 
     /// The shard topic's fingerprint and encoded clock. Irokle returns empty facts for a
@@ -131,10 +113,18 @@ pub async fn read_manifest_request(stream: &mut BiStream) -> Result<ShardTranspo
     .await
 }
 
-/// Answers a request with the manifest, page by page, or with why it cannot be paged.
-pub async fn write_manifest(stream: &mut BiStream, manifest: &ShardManifest) -> Result<(), String> {
+/// Answers a request with the header of this holder's manifest.
+pub async fn write_manifest(stream: &mut BiStream, header: &ManifestHeader) -> Result<(), String> {
     let writing = "writing shard manifest response";
-    with_deadline(SHARD_IO_TIMEOUT, writing, write_pages(stream, manifest)).await
+    let response = ShardTransportResponse::Manifest(Box::new(header.clone()));
+    let frame = encode_frame(&response, MAX_RESPONSE_SIZE)?;
+    debug!(
+        strategy = %header.placement.strategy_id,
+        shard = header.placement.shard,
+        entries = header.entry_count,
+        "Served shard manifest header"
+    );
+    with_deadline(SHARD_IO_TIMEOUT, writing, write_frame(stream, &frame)).await
 }
 
 /// Answers a request with a refusal.
@@ -176,138 +166,6 @@ pub(crate) fn lineage_root(genesis: &irokle::OpId) -> [u8; 32] {
     *root_hasher(genesis, 0).finalize().as_bytes()
 }
 
-struct ManifestPagePlan {
-    entry_count: u64,
-    entry_digest: [u8; 32],
-    ranges: Vec<Range<usize>>,
-}
-
-#[derive(Serialize)]
-enum BorrowedTransportResponse<'a> {
-    #[allow(dead_code)]
-    Reject,
-    ManifestPage(BorrowedManifestPage<'a>),
-}
-
-#[derive(Serialize)]
-struct BorrowedManifestPage<'a> {
-    placement: PlacementRef,
-    holder: NodeId,
-    cursor: &'a [u8],
-    digest: [u8; 32],
-    updated_at_ms: u64,
-    entry_count: u64,
-    entry_digest: [u8; 32],
-    page_index: u32,
-    last: bool,
-    entries: &'a [ShardManifestEntry],
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct ManifestMetadata {
-    cursor: Vec<u8>,
-    digest: [u8; 32],
-    updated_at_ms: u64,
-    entry_count: u64,
-    entry_digest: [u8; 32],
-}
-
-struct ManifestAssembler {
-    holder: NodeId,
-    placement: PlacementRef,
-    metadata: Option<ManifestMetadata>,
-    entries: Vec<ShardManifestEntry>,
-    next_page: u32,
-    complete: bool,
-}
-
-impl ManifestAssembler {
-    fn new(holder: NodeId, placement: PlacementRef) -> Self {
-        Self {
-            holder,
-            placement,
-            metadata: None,
-            entries: Vec::new(),
-            next_page: 0,
-            complete: false,
-        }
-    }
-
-    fn push(&mut self, page: ShardManifestPage) -> Result<Option<ShardManifest>, String> {
-        if self.complete {
-            return Err("received shard manifest page after final page".to_string());
-        }
-        if page.placement != self.placement {
-            return Err("shard manifest page placement mismatch".to_string());
-        }
-        if page.holder != self.holder {
-            return Err("shard manifest page holder mismatch".to_string());
-        }
-        if page.page_index != self.next_page {
-            return Err(format!(
-                "shard manifest page index mismatch: expected {}, received {}",
-                self.next_page, page.page_index
-            ));
-        }
-        if !page.last && page.entries.is_empty() {
-            return Err("non-final shard manifest page is empty".to_string());
-        }
-
-        let metadata = ManifestMetadata {
-            cursor: page.cursor,
-            digest: page.digest,
-            updated_at_ms: page.updated_at_ms,
-            entry_count: page.entry_count,
-            entry_digest: page.entry_digest,
-        };
-        if let Some(expected) = &self.metadata {
-            if *expected != metadata {
-                return Err("shard manifest page metadata mismatch".to_string());
-            }
-        } else {
-            self.metadata = Some(metadata);
-        }
-        let Some(metadata) = self.metadata.as_ref() else {
-            return Err("shard manifest page metadata is missing".to_string());
-        };
-        let received_count = u64::try_from(self.entries.len())
-            .ok()
-            .and_then(|count| u64::try_from(page.entries.len()).ok()?.checked_add(count))
-            .ok_or_else(|| "shard manifest entry count overflow".to_string())?;
-        if received_count > metadata.entry_count {
-            return Err("shard manifest contains more entries than declared".to_string());
-        }
-        self.entries.extend(page.entries);
-
-        if !page.last {
-            self.next_page = self
-                .next_page
-                .checked_add(1)
-                .ok_or_else(|| "shard manifest page index overflow".to_string())?;
-            return Ok(None);
-        }
-        if received_count != metadata.entry_count {
-            return Err("final shard manifest page has incomplete entry count".to_string());
-        }
-        if manifest_entry_digest(&self.entries) != metadata.entry_digest {
-            return Err("shard manifest entry digest mismatch".to_string());
-        }
-
-        let Some(metadata) = self.metadata.take() else {
-            return Err("shard manifest page metadata is missing".to_string());
-        };
-        self.complete = true;
-        Ok(Some(ShardManifest {
-            placement: self.placement,
-            holder: self.holder,
-            entries: std::mem::take(&mut self.entries),
-            cursor: metadata.cursor,
-            digest: metadata.digest,
-            updated_at_ms: metadata.updated_at_ms,
-        }))
-    }
-}
-
 fn root_hasher(genesis: &irokle::OpId, positions: u64) -> blake3::Hasher {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"aruna-shard-frontier-root-v1");
@@ -316,217 +174,33 @@ fn root_hasher(genesis: &irokle::OpId, positions: u64) -> blake3::Hasher {
     hasher
 }
 
-/// Reads pages up to the final one and assembles them, all within one deadline.
-async fn receive_manifest(
-    stream: &mut BiStream,
-    node_id: NodeId,
-    placement: PlacementRef,
-) -> Result<ShardManifest, String> {
-    let deadline = Instant::now() + SHARD_IO_TIMEOUT;
-    let mut assembler = ManifestAssembler::new(node_id, placement);
-    loop {
-        match read_response_before(stream, deadline).await? {
-            ShardTransportResponse::ManifestPage(page) => {
-                if let Some(manifest) = assembler.push(*page)? {
-                    return validate_manifest_response(manifest, node_id, placement);
-                }
-            }
-            ShardTransportResponse::Reject(reason) => return Err(reason),
+/// Sends the request and reads the one frame that answers it, both within [`SHARD_IO_TIMEOUT`].
+async fn exchange_header(stream: &mut BiStream, request: &[u8]) -> Result<ManifestHeader, String> {
+    let exchange = async {
+        write_frame(stream, request).await?;
+        stream.0.finish().map_err(|error| error.to_string())?;
+        match read_frame::<ShardTransportResponse>(stream, MAX_RESPONSE_SIZE).await? {
+            ShardTransportResponse::Manifest(header) => Ok(*header),
+            ShardTransportResponse::Reject(reason) => Err(reason),
         }
-    }
-}
-
-fn validate_manifest_response(
-    manifest: ShardManifest,
-    node_id: NodeId,
-    placement: PlacementRef,
-) -> Result<ShardManifest, String> {
-    if manifest.placement != placement {
-        return Err(format!(
-            "shard manifest placement mismatch: requested {placement:?}, received {:?}",
-            manifest.placement
-        ));
-    }
-    if manifest.holder != node_id {
-        return Err(format!(
-            "shard manifest holder mismatch: requested {node_id}, received {}",
-            manifest.holder
-        ));
-    }
-    Ok(manifest)
-}
-
-async fn read_response_before(
-    stream: &mut BiStream,
-    deadline: Instant,
-) -> Result<ShardTransportResponse, String> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    timeout(remaining, read_frame(stream, MAX_RESPONSE_SIZE))
-        .await
-        .map_err(|_| "timed out waiting for shard response".to_string())?
-}
-
-async fn write_pages(stream: &mut BiStream, manifest: &ShardManifest) -> Result<(), String> {
-    let plan = match plan_manifest_pages(manifest, MAX_RESPONSE_SIZE) {
-        Ok(plan) => plan,
-        Err(error) => return write_reject(stream, error).await,
     };
-    debug!(
-        strategy = %manifest.placement.strategy_id,
-        shard = manifest.placement.shard,
-        entries = manifest.entries.len(),
-        "Served shard manifest"
-    );
-    for frame in page_frames(manifest, &plan) {
-        write_frame(stream, &frame?).await?;
-    }
-    Ok(())
-}
-
-fn plan_manifest_pages(
-    manifest: &ShardManifest,
-    max_size: usize,
-) -> Result<ManifestPagePlan, String> {
-    let entry_count = u64::try_from(manifest.entries.len())
-        .map_err(|_| "shard manifest entry count exceeds protocol range".to_string())?;
-    let entry_digest = manifest_entry_digest(&manifest.entries);
-    let entry_sizes = manifest
-        .entries
-        .iter()
-        .map(serialized_size)
-        .collect::<Result<Vec<_>, _>>()?;
-    let empty_entries_size = serialized_size(&Vec::<ShardManifestEntry>::new())?;
-
-    let mut ranges = Vec::new();
-    let mut start = 0;
-    loop {
-        let page_index = u32::try_from(ranges.len())
-            .map_err(|_| "shard manifest requires too many pages".to_string())?;
-        let empty_page_size = serialized_size(&borrowed_page_response(
-            manifest,
-            entry_count,
-            entry_digest,
-            page_index,
-            false,
-            &[],
-        ))?;
-        let fixed_size = empty_page_size
-            .checked_sub(empty_entries_size)
-            .ok_or_else(|| "invalid shard manifest page encoding".to_string())?;
-        if fixed_size
-            .checked_add(encoded_len(0)?)
-            .is_none_or(|size| size > max_size)
-        {
-            return Err("shard manifest page metadata exceeds maximum size".to_string());
-        }
-
-        let mut end = start;
-        let mut entries_size = 0usize;
-        while end < manifest.entries.len() {
-            entries_size = entries_size
-                .checked_add(entry_sizes[end])
-                .ok_or_else(|| "shard manifest page size overflow".to_string())?;
-            let page_len = end - start + 1;
-            let candidate_size = fixed_size
-                .checked_add(encoded_len(page_len)?)
-                .and_then(|size| size.checked_add(entries_size))
-                .ok_or_else(|| "shard manifest page size overflow".to_string())?;
-            if candidate_size > max_size {
-                break;
-            }
-            end += 1;
-        }
-        if end == start && start < manifest.entries.len() {
-            return Err("shard manifest entry exceeds maximum page size".to_string());
-        }
-
-        ranges.push(start..end);
-        start = end;
-        if start == manifest.entries.len() {
-            break;
-        }
-    }
-
-    for (index, range) in ranges.iter().enumerate() {
-        let page_index = u32::try_from(index)
-            .map_err(|_| "shard manifest requires too many pages".to_string())?;
-        let response = borrowed_page_response(
-            manifest,
-            entry_count,
-            entry_digest,
-            page_index,
-            index + 1 == ranges.len(),
-            &manifest.entries[range.clone()],
-        );
-        if serialized_size(&response)? > max_size {
-            return Err("shard manifest page exceeds maximum size".to_string());
-        }
-    }
-
-    Ok(ManifestPagePlan {
-        entry_count,
-        entry_digest,
-        ranges,
-    })
-}
-
-/// The encoded response frames of a planned manifest, one page each.
-fn page_frames<'a>(
-    manifest: &'a ShardManifest,
-    plan: &'a ManifestPagePlan,
-) -> impl Iterator<Item = Result<Vec<u8>, String>> + 'a {
-    plan.ranges.iter().enumerate().map(|(index, range)| {
-        let page_index = u32::try_from(index)
-            .map_err(|_| "shard manifest requires too many pages".to_string())?;
-        let response = borrowed_page_response(
-            manifest,
-            plan.entry_count,
-            plan.entry_digest,
-            page_index,
-            index + 1 == plan.ranges.len(),
-            &manifest.entries[range.clone()],
-        );
-        encode_frame(&response, MAX_RESPONSE_SIZE)
-    })
-}
-
-fn borrowed_page_response<'a>(
-    manifest: &'a ShardManifest,
-    entry_count: u64,
-    entry_digest: [u8; 32],
-    page_index: u32,
-    last: bool,
-    entries: &'a [ShardManifestEntry],
-) -> BorrowedTransportResponse<'a> {
-    BorrowedTransportResponse::ManifestPage(BorrowedManifestPage {
-        placement: manifest.placement,
-        holder: manifest.holder,
-        cursor: &manifest.cursor,
-        digest: manifest.digest,
-        updated_at_ms: manifest.updated_at_ms,
-        entry_count,
-        entry_digest,
-        page_index,
-        last,
-        entries,
-    })
-}
-
-fn serialized_size<T: Serialize + ?Sized>(value: &T) -> Result<usize, String> {
-    postcard::serialize_with_flavor(value, postcard::ser_flavors::Size::default())
-        .map_err(|error| error.to_string())
-}
-
-/// Partitions a manifest greedily and deterministically while measuring the
-/// actual postcard representation used by response frames.
-fn encoded_len(len: usize) -> Result<usize, String> {
-    serialized_size(&len)
+    with_deadline(SHARD_IO_TIMEOUT, "reading shard manifest header", exchange).await
 }
 
 async fn write_reject(stream: &mut BiStream, reason: String) -> Result<(), String> {
-    let response = ShardTransportResponse::Reject(reason);
+    let response = ShardTransportResponse::Reject(bounded_reason(reason));
     let frame = encode_frame(&response, MAX_RESPONSE_SIZE)?;
     write_frame(stream, &frame).await
+}
+
+/// Cuts `reason` to at most [`MAX_REASON_BYTES`] at a character boundary.
+fn bounded_reason(mut reason: String) -> String {
+    let mut end = reason.len().min(MAX_REASON_BYTES);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    reason.truncate(end);
+    reason
 }
 
 /// Encodes one frame body, refusing one above `max_size`.

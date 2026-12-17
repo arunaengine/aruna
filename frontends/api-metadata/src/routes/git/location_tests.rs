@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::auth::RealmAuth;
-use crate::error::ServerError;
+use crate::error::{JsonBody, ServerError};
 use crate::metadata::model::{CreateMetadataRequest, CreateScaffoldRequest};
 use crate::routes::metadata::documents::create_metadata_document;
 use crate::tests::metadata_fixtures::drain_metadata_background;
@@ -24,7 +24,7 @@ async fn create(test: &TestState, chosen: Option<StorageLocationRequest>) -> Uli
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: format!("datasets/{}", Ulid::generate()),
             name: "Located".to_string(),

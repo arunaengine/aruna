@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use aruna_core::document::DocumentOutboxRecord;
+use aruna_core::events::StorageEvent;
+use aruna_core::handle::Handle;
 use aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE;
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::storage::distribution::presets::replica_layout;
@@ -10,6 +13,10 @@ use aruna_core::structs::storage::distribution::snapshot::install;
 use aruna_core::structs::storage::distribution::statement::{SetRoot, Statement, StatementKind};
 use aruna_core::structs::storage::distribution::{DistributionConfig, DistributionSettings};
 use aruna_core::types::Value;
+use aruna_ops_identity::sync::outbox::record::{outbox_key, write_outbox_effect};
+use aruna_runner::effect_adapters::queue_lag::probe_outbox_lag;
+use aruna_storage::storage::handle::StorageHandle;
+use aruna_storage::storage::memory::MemoryStorage;
 
 const PUBLISHER: u8 = 1;
 
@@ -161,7 +168,9 @@ fn authorized(allowed: bool) -> IoResult {
 
 #[test]
 fn head_outbox_atomic() {
+    let now_ms = 1_750_000_000_000;
     let mut operation = operation(PUBLISHER, create());
+    operation.stamp(now_ms);
     let check = begin(&mut operation, [None, None, Some(config_value()), None]);
     assert!(matches!(check, Ok(Next::Call(IoCall::Read(_)))));
     let sign = operation.next(authorized(true));
@@ -180,6 +189,16 @@ fn head_outbox_atomic() {
             aruna_core::keyspaces::NODE_STATS_KEYSPACE
         ]
     );
+    // The outbox row has its own id at the enqueue time; the event keeps the revision's id.
+    let (_, key, value) = &writes[3];
+    let record: DocumentOutboxRecord = postcard::from_bytes(value.as_ref()).unwrap();
+    assert_eq!(key, &outbox_key(&record));
+    assert_eq!(record.outbox_id.timestamp_ms(), now_ms);
+    let DocumentOutboxEvent::AdminOperation { event, .. } = &record.event else {
+        panic!("expected an admin outbox record");
+    };
+    assert_eq!(event.event_id, revision_event(root().set_id(), 1));
+    assert_ne!(record.outbox_id, event.event_id);
     // The record and the publisher's replica share marker commit together.
     let share = aruna_core::structs::storage::usage::dirty_share_key(root().owner_group);
     assert_eq!(writes.last().unwrap().1.as_ref(), share);
@@ -192,6 +211,58 @@ fn head_outbox_atomic() {
         panic!("expected one wake, got {calls:?}");
     };
     assert!(matches!(**wake, Effect::Task(_)));
+}
+
+/// The outbox record a publication of the create request writes.
+fn published_record() -> DocumentOutboxRecord {
+    let mut operation = operation(PUBLISHER, create());
+    begin(&mut operation, [None, None, Some(config_value()), None]).unwrap();
+    let sign = operation.next(authorized(true));
+    let Ok(Next::Call(IoCall::Write(writes))) = operation.next(signed_reply(sign)) else {
+        panic!("expected one transactional batch");
+    };
+    postcard::from_bytes(writes[3].2.as_ref()).unwrap()
+}
+
+async fn write_record(storage: &StorageHandle, record: &DocumentOutboxRecord) {
+    let effect = write_outbox_effect(record).unwrap();
+    let event = storage.send_effect(effect).await;
+    assert!(
+        matches!(event, Event::Storage(StorageEvent::WriteResult { .. })),
+        "unexpected write event: {event:?}"
+    );
+}
+
+#[tokio::test]
+async fn hashed_id_age() {
+    let storage = MemoryStorage::open();
+    let before = Ulid::generate().timestamp_ms();
+    // An older release queued the publication under its event's hashed id, which holds no time.
+    let mut record = published_record();
+    record.outbox_id = revision_event(root().set_id(), 1);
+    write_record(&storage, &record).await;
+    assert!(probe_outbox_lag(&storage, false).await.is_err());
+
+    // A fresh row with a time does not hide the row without one.
+    let mixed = MemoryStorage::open();
+    write_record(&mixed, &record).await;
+    write_record(&mixed, &published_record()).await;
+    assert!(probe_outbox_lag(&mixed, false).await.is_err());
+
+    // Eviction recovery rewrites the same key and stamps the row with a minted incarnation.
+    let recovered_ms = before - 30_000;
+    record.incarnation = Some(Ulid::from_parts(recovered_ms, 1));
+    write_record(&storage, &record).await;
+    let snapshot = probe_outbox_lag(&storage, false)
+        .await
+        .expect("outbox probe succeeds");
+    let after = Ulid::generate().timestamp_ms();
+    let ages = before - recovered_ms..=after - recovered_ms;
+    assert_eq!(snapshot.depth, 1);
+    assert!(
+        ages.contains(&snapshot.oldest_age_ms),
+        "recovered row age: {snapshot:?}"
+    );
 }
 
 #[test]

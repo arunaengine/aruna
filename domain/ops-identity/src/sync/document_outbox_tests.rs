@@ -20,6 +20,7 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::types::Value;
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::drive;
+use aruna_runner::effect_adapters::queue_lag::probe_outbox_lag;
 use aruna_runner::testing::test_context;
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
@@ -611,6 +612,106 @@ fn key_ignores_placement() {
     // The FIFO key layout must not depend on the placement field.
     assert_ne!(nil.placement, sharded.placement);
     assert_eq!(outbox_key(&nil), outbox_key(&sharded));
+}
+
+#[tokio::test]
+async fn probe_ignores_target() {
+    let storage = MemoryStorage::open();
+    let before = Ulid::generate().timestamp_ms();
+    // Each target key ends in a ULID of another time, which the lag probe must not read.
+    let user_id = UserId::local(Ulid::from_parts(1, 7), RealmId::from_bytes([7u8; 32]));
+    let admin_ms = before - 30_000;
+    let admin = new_identified_record(
+        Ulid::from_parts(admin_ms, 1),
+        node(1),
+        DocumentTarget::User { user_id },
+        vec![node(2)],
+        user_admin_event(user_id, 4),
+        placement(5),
+        false,
+    );
+    let mut unknown = b"unknown-layout/".to_vec();
+    unknown.extend_from_slice(&Ulid::from_parts(2, 0).to_bytes());
+    // The probe decodes admin rows, so this one holds its real value.
+    let admin_row = postcard::to_allocvec(&admin).expect("admin row encodes");
+    write_raw_record(&storage, outbox_key(&admin).to_vec(), admin_row).await;
+    write_raw_record(&storage, unknown, Vec::new()).await;
+
+    let first = probe_outbox_lag(&storage, true)
+        .await
+        .expect("outbox probe succeeds");
+    let after = Ulid::generate().timestamp_ms();
+    let admin_ages = before - admin_ms..=after - admin_ms;
+    assert_eq!(first.depth, 2);
+    assert!(
+        admin_ages.contains(&first.oldest_age_ms),
+        "admin row age: {first:?}"
+    );
+
+    let upsert_ms = before - 60_000;
+    let upsert = new_identified_record(
+        Ulid::from_parts(upsert_ms, 2),
+        node(1),
+        DocumentTarget::MetadataRegistry {
+            group_id: Ulid::from_parts(3, 8),
+            document_id: Ulid::from_parts(1 << 47, 9),
+        },
+        vec![node(2)],
+        DocumentOutboxEvent::Upsert {
+            bytes: vec![4, 5],
+            change: change(),
+        },
+        placement(5),
+        false,
+    );
+    write_raw_record(&storage, outbox_key(&upsert).to_vec(), Vec::new()).await;
+
+    let second = probe_outbox_lag(&storage, true)
+        .await
+        .expect("outbox probe succeeds");
+    let end = Ulid::generate().timestamp_ms();
+    let upsert_ages = before - upsert_ms..=end - upsert_ms;
+    assert_eq!(second.depth, 3);
+    assert!(
+        upsert_ages.contains(&second.oldest_age_ms),
+        "upsert row age: {second:?}"
+    );
+}
+
+#[tokio::test]
+async fn recovered_upsert_age() {
+    let storage = MemoryStorage::open();
+    let before = Ulid::generate().timestamp_ms();
+    // Recovery keeps the day-old event id in the key and stamps the row with an incarnation.
+    let mut upsert = new_identified_record(
+        Ulid::from_parts(before - 86_400_000, 2),
+        node(1),
+        DocumentTarget::MetadataRegistry {
+            group_id: Ulid::from_parts(3, 8),
+            document_id: Ulid::from_parts(1 << 47, 9),
+        },
+        vec![node(2)],
+        DocumentOutboxEvent::Upsert {
+            bytes: vec![4, 5],
+            change: change(),
+        },
+        placement(5),
+        false,
+    );
+    let recovered_ms = before - 30_000;
+    upsert.incarnation = Some(Ulid::from_parts(recovered_ms, 1));
+    let row = postcard::to_allocvec(&upsert).expect("upsert row encodes");
+    write_raw_record(&storage, outbox_key(&upsert).to_vec(), row).await;
+
+    let snapshot = probe_outbox_lag(&storage, true)
+        .await
+        .expect("outbox probe succeeds");
+    let after = Ulid::generate().timestamp_ms();
+    let ages = before - recovered_ms..=after - recovered_ms;
+    assert!(
+        ages.contains(&snapshot.oldest_age_ms),
+        "recovered row age: {snapshot:?}"
+    );
 }
 
 fn stored_rows() -> Vec<(Key, aruna_core::types::Value)> {

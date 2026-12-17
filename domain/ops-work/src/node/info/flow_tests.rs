@@ -42,6 +42,7 @@ use aruna_core::keyspaces::{
     FAMILY_PROJECTION_KEYSPACE, FAMILY_RECORD_KEYSPACE, JOB_RESERVATION_KEYSPACE,
 };
 use aruna_core::node::state::DrainStateOperation;
+use aruna_core::node::state::START_FENCE_KEY;
 use aruna_core::node::state::SetDrainOperation;
 use aruna_core::placement::held_buckets;
 use aruna_core::placement::resolver::build_view;
@@ -1249,6 +1250,70 @@ async fn heartbeat_keeps_drain() {
     let released = node_info_row(&ctx, local).await.unwrap().unwrap();
     assert!(!released.compute_draining);
     assert!(released.supersedes(&drained));
+}
+
+/// Raises the start fence as a start does.
+async fn raise_fence(ctx: &DriverContext) {
+    let key = Key::from(START_FENCE_KEY);
+    write_row(ctx, COMPUTE_DEPARTURE_KEYSPACE, key, Vec::new()).await;
+}
+
+/// Releases the start fence as the caught-up node does.
+async fn lift_fence(ctx: &DriverContext) {
+    let delete = StorageEffect::Delete {
+        key_space: COMPUTE_DEPARTURE_KEYSPACE,
+        key: Key::from(START_FENCE_KEY),
+        txn_id: None,
+    };
+    let event = ctx.storage_handle.send_storage_effect(delete).await;
+    assert!(matches!(
+        event,
+        Event::Storage(StorageEvent::DeleteResult { .. })
+    ));
+}
+
+#[tokio::test]
+async fn heartbeat_keeps_fence() {
+    // Compute stays advertised as draining until the start fence is released, and an operator
+    // drain still holds after the release.
+    let ctx = test_ctx();
+    let realm_id = RealmId::from_bytes([20u8; 32]);
+    let local = node(1);
+    write_realm_config(&ctx, &realm_config(realm_id, &[local])).await;
+    raise_fence(&ctx).await;
+    let urls = NodeUrls {
+        api: None,
+        s3: None,
+    };
+    publish_node_info(&ctx, local, realm_id, urls)
+        .await
+        .unwrap();
+
+    refresh_info_heartbeat(&ctx, local, realm_id, 1, None)
+        .await
+        .unwrap();
+    let fenced = node_info_row(&ctx, local).await.unwrap().unwrap();
+    assert!(fenced.compute_draining && !fenced.leaving);
+
+    lift_fence(&ctx).await;
+    refresh_info_heartbeat(&ctx, local, realm_id, 2, None)
+        .await
+        .unwrap();
+    let released = node_info_row(&ctx, local).await.unwrap().unwrap();
+    assert!(!released.compute_draining);
+    assert!(released.supersedes(&fenced));
+
+    raise_fence(&ctx).await;
+    drive(SetDrainOperation::new(true), &ctx).await.unwrap();
+    lift_fence(&ctx).await;
+    refresh_info_heartbeat(&ctx, local, realm_id, 3, None)
+        .await
+        .unwrap();
+    let drained = node_info_row(&ctx, local).await.unwrap().unwrap();
+    assert!(
+        drained.compute_draining,
+        "the operator drain outlives the fence"
+    );
 }
 
 #[tokio::test]

@@ -414,7 +414,7 @@ pub struct ShardManifestEntry {
 }
 
 /// Authoritative shard inventory, topic digest, cursor, and provenance assembled from local state.
-/// It is fetched from a co-holder over shard ALPN and is never document-synchronized.
+/// A co-holder sends only its [`ManifestHeader`]; it is never document-synchronized.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardManifest {
     pub placement: PlacementRef,
@@ -425,7 +425,33 @@ pub struct ShardManifest {
     pub updated_at_ms: u64,
 }
 
-/// New-holder request: give me your paged manifest for this shard.
+/// What a co-holder sends of its manifest over shard ALPN: the topic digest and the entry digest,
+/// with the shard, the holder, the assembly time and the entry count. No entries travel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestHeader {
+    pub placement: PlacementRef,
+    pub holder: NodeId,
+    pub digest: [u8; 32],
+    pub updated_at_ms: u64,
+    pub entry_count: u64,
+    pub entry_digest: [u8; 32],
+}
+
+impl ManifestHeader {
+    /// The header of `manifest`: its entries counted and digested by [`manifest_entry_digest`].
+    pub fn new(manifest: &ShardManifest) -> Self {
+        Self {
+            placement: manifest.placement,
+            holder: manifest.holder,
+            digest: manifest.digest,
+            updated_at_ms: manifest.updated_at_ms,
+            entry_count: manifest.entries.len() as u64,
+            entry_digest: manifest_entry_digest(&manifest.entries),
+        }
+    }
+}
+
+/// New-holder request: give me the header of your manifest for this shard.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShardTransportMessage {
     ManifestRequest {

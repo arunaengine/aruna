@@ -37,10 +37,7 @@ pub fn rest_router(state: Arc<ServerState>) -> Router {
         ))
         .layer(from_fn_with_state(state.clone(), auth_middleware))
         .layer(axum::middleware::from_fn(git::credentials))
-        .layer(from_fn_with_state(
-            state.clone(),
-            request_tracing_middleware,
-        ))
+        .layer(axum::middleware::from_fn(request_tracing_middleware))
         .layer(axum::middleware::from_fn(crate::object_key::middleware))
         .with_state(state)
 }
@@ -53,10 +50,7 @@ pub fn iceberg_router(state: Arc<ServerState>) -> Router {
             crate::rate_limit::principal_middleware,
         ))
         .layer(from_fn_with_state(state.clone(), auth_middleware))
-        .layer(from_fn_with_state(
-            state.clone(),
-            request_tracing_middleware,
-        ))
+        .layer(axum::middleware::from_fn(request_tracing_middleware))
         .with_state(state)
 }
 

@@ -106,6 +106,10 @@ pub struct ObjectsOutput {
     pub bucket: String,
     pub objects: Vec<ObjectOutput>,
     pub next_cursor: Option<String>,
+    /// Key ranges a copy listed because their coordinator could not answer; the copy may be
+    /// behind, so their entries may be missing recent changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_ranges: Vec<String>,
     /// The node that answered the call.
     pub node_id: String,
 }
@@ -405,7 +409,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "List objects in one bucket, each with key, size, etag, last_modified, content_type, content_id, and whether it is a reference. Use content_id as the File entity @id and s3://bucket/key as its contentUrl. Call list_buckets first for a valid bucket name. Narrow the answer with a key prefix, and follow next_cursor for the next page. Use read_object to fetch the text of one key.",
+        description = "List objects in one bucket, each with key, size, etag, last_modified, content_type, content_id, and whether it is a reference. Use content_id as the File entity @id and s3://bucket/key as its contentUrl. Call list_buckets first for a valid bucket name. Narrow the answer with a key prefix, and follow next_cursor for the next page. stale_ranges names key ranges a copy listed while their coordinator could not answer; their entries may be missing recent changes. Use read_object to fetch the text of one key.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -456,6 +460,7 @@ impl McpServer {
             bucket: input.bucket,
             objects: page.objects,
             next_cursor: page.next_cursor,
+            stale_ranges: page.stale_ranges,
             node_id: self.state.get_node_id().to_string(),
         }))
     }

@@ -1,14 +1,19 @@
-//! Lists stored groups with a limit and an offset.
+//! Lists stored groups with a limit and an offset, and every group in which a user holds a role.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::document_repository::GetGroupError;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::{ConversionError, StorageError};
-use aruna_core::keyspaces::GROUP_KEYSPACE;
-use aruna_core::operation::Operation;
-use aruna_core::structs::identity::group::Group;
+use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE};
+use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::types::Key;
+use aruna_core::user::id::UserId;
 use thiserror::Error;
+
+/// A group in which the user holds a role, with its authorization document.
+type Membership = (Group, GroupAuthorizationDocument);
 
 /// Reads one page of groups from the start of the keyspace and skips `offset` of them.
 #[derive(Debug, PartialEq)]
@@ -90,6 +95,101 @@ impl Operation for ListGroupOperation {
     }
 }
 
+/// Pages through all groups in one snapshot and follows the page cursor until the last page,
+/// reading the authorization documents of each page in one call.
+#[derive(Debug, PartialEq)]
+pub struct MemberGroupsOperation {
+    user_id: UserId,
+    page_size: usize,
+    cursor: Option<Key>,
+    pending: Option<Vec<Group>>,
+    members: Vec<Membership>,
+}
+
+impl Operation for MemberGroupsOperation {
+    type Output = Vec<Membership>;
+    type Error = GetGroupError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
+
+    fn first(&mut self) -> Result<Next<Vec<Membership>>, GetGroupError> {
+        Ok(self.page(None))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Vec<Membership>>, GetGroupError> {
+        let Some(groups) = self.pending.take() else {
+            let (rows, next) = result.page()?;
+            self.cursor = next;
+            let groups = rows
+                .into_iter()
+                .map(|(_, value)| Group::from_bytes(&value))
+                .collect::<Result<Vec<_>, _>>()?;
+            let reads = groups
+                .iter()
+                .map(|group| (AUTH_KEYSPACE, Key::from(group.group_id.to_bytes())))
+                .collect();
+            self.pending = Some(groups);
+            return Ok(Next::Call(IoCall::Read(reads)));
+        };
+        let values = result.values()?;
+        if values.len() != groups.len() {
+            return Err(IoError::Unexpected {
+                expected: "one authorization document per group",
+                got: "IoResult::Values",
+            }
+            .into());
+        }
+        for (group, value) in groups.into_iter().zip(values) {
+            let value = value.ok_or(GetGroupError::DocNotFound)?;
+            let authorization = GroupAuthorizationDocument::from_bytes(&value)?;
+            if holds_role(&authorization, self.user_id) {
+                self.members.push((group, authorization));
+            }
+        }
+        match self.cursor.take() {
+            Some(after) => Ok(self.page(Some(after))),
+            None => Ok(Next::Done(std::mem::take(&mut self.members))),
+        }
+    }
+}
+
+impl MemberGroupsOperation {
+    const PAGE_SIZE: usize = 1_000;
+
+    pub fn new(user_id: UserId) -> Self {
+        Self::with_page(user_id, Self::PAGE_SIZE)
+    }
+
+    /// Reads `page_size` groups per page; the size changes the number of calls, not the result.
+    pub fn with_page(user_id: UserId, page_size: usize) -> Self {
+        Self {
+            user_id,
+            page_size: page_size.max(1),
+            cursor: None,
+            pending: None,
+            members: Vec::new(),
+        }
+    }
+
+    fn page(&self, after: Option<Key>) -> Next<Vec<Membership>> {
+        Next::Call(IoCall::Page {
+            space: GROUP_KEYSPACE,
+            prefix: Key::from(Vec::new()),
+            after,
+            limit: self.page_size,
+        })
+    }
+}
+
+fn holds_role(authorization: &GroupAuthorizationDocument, user_id: UserId) -> bool {
+    authorization
+        .roles
+        .values()
+        .any(|role| role.assigned_users.contains(&user_id))
+}
+
 #[cfg(test)]
 mod test {
     use crate::groups::create_group::{CreateGroupConfig, CreateGroupOperation};
@@ -159,5 +259,107 @@ mod test {
         assert_eq!(list_result, groups);
 
         net_handle.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod pure_tests {
+    use super::MemberGroupsOperation;
+    use aruna_core::calls::{IoCall, IoResult, Next};
+    use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE};
+    use aruna_core::operation::Operation;
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
+    use aruna_core::structs::identity::realm::RealmId;
+    use aruna_core::types::{Key, Value};
+    use aruna_core::user::id::UserId;
+    use std::collections::HashSet;
+    use ulid::Ulid;
+
+    fn realm() -> RealmId {
+        RealmId::from_bytes([2u8; 32])
+    }
+
+    fn user(seed: u8) -> UserId {
+        UserId::local(Ulid::from_bytes([seed; 16]), realm())
+    }
+
+    fn actor() -> Actor {
+        Actor {
+            node_id: iroh::SecretKey::from_bytes(&[9u8; 32]).public(),
+            user_id: user(9),
+            realm_id: realm(),
+        }
+    }
+
+    /// A group whose admin role is assigned to `owner` only.
+    fn group(seed: u8, owner: UserId) -> (Group, GroupAuthorizationDocument) {
+        let group_id = Ulid::from_bytes([seed; 16]);
+        let group = Group {
+            display_name: format!("group {seed}"),
+            group_id,
+            realm_id: realm(),
+            roles: HashSet::new(),
+            owner,
+        };
+        let authorization = GroupAuthorizationDocument::default_group_doc(owner, realm(), group_id);
+        (group, authorization)
+    }
+
+    fn key(group: &Group) -> Key {
+        Key::from(group.group_id.to_bytes())
+    }
+
+    fn row(group: &Group) -> (Key, Value) {
+        (key(group), group.to_bytes(&actor()).unwrap().into())
+    }
+
+    fn document(authorization: &GroupAuthorizationDocument) -> Option<Value> {
+        Some(authorization.to_bytes(&actor()).unwrap().into())
+    }
+
+    fn page(after: Option<Key>) -> Next<Vec<(Group, GroupAuthorizationDocument)>> {
+        Next::Call(IoCall::Page {
+            space: GROUP_KEYSPACE,
+            prefix: Key::from(Vec::new()),
+            after,
+            limit: 2,
+        })
+    }
+
+    #[test]
+    fn finds_later_membership() {
+        // The caller's only group sorts after a full first page of other groups.
+        let caller = user(7);
+        let (first, first_auth) = group(2, user(3));
+        let (second, second_auth) = group(4, user(5));
+        let (member, member_auth) = group(6, caller);
+        let mut operation = MemberGroupsOperation::with_page(caller, 2);
+        assert_eq!(operation.first(), Ok(page(None)));
+
+        let rows = vec![row(&first), row(&second)];
+        let next = operation.next(IoResult::Page {
+            rows,
+            next: Some(key(&second)),
+        });
+        let reads = vec![(AUTH_KEYSPACE, key(&first)), (AUTH_KEYSPACE, key(&second))];
+        assert_eq!(next, Ok(Next::Call(IoCall::Read(reads))));
+        let values = vec![document(&first_auth), document(&second_auth)];
+        assert_eq!(
+            operation.next(IoResult::Values(values)),
+            Ok(page(Some(key(&second))))
+        );
+
+        let next = operation.next(IoResult::Page {
+            rows: vec![row(&member)],
+            next: None,
+        });
+        let reads = vec![(AUTH_KEYSPACE, key(&member))];
+        assert_eq!(next, Ok(Next::Call(IoCall::Read(reads))));
+        let values = vec![document(&member_auth)];
+        assert_eq!(
+            operation.next(IoResult::Values(values)),
+            Ok(Next::Done(vec![(member, member_auth)]))
+        );
     }
 }

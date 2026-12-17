@@ -1148,9 +1148,10 @@ async fn profile_id(
         offset: Some(0),
         order: None,
     };
-    let listed = crate::metadata::run_document_list(&server.state, Some(auth.clone()), query, None)
-        .await
-        .map_err(server_error)?;
+    let listed =
+        crate::metadata::run_document_list(&server.state, Some(auth.clone()), query, group_id)
+            .await
+            .map_err(server_error)?;
     let found = (listed.documents.iter())
         .filter(|document| document.document_path == path)
         .map(|document| (document.document_id.clone(), document.group_id.clone()))
