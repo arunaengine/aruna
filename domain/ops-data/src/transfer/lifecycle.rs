@@ -2216,7 +2216,7 @@ mod tests {
     }
 
     /// Member 1's bound bucket of the set on fresh storage, the record in which member 1
-    /// coordinates the lower range, and the admission of that range.
+    /// coordinates the lower range and copies the upper one, and the admission of the lower.
     struct Returning {
         _dir: tempfile::TempDir,
         handle: aruna_storage::storage::handle::StorageHandle,
@@ -2231,7 +2231,7 @@ mod tests {
             use aruna_core::keyspaces::BUCKET_CREATION_KEYSPACE;
             use aruna_core::structs::storage::distribution::DataStrategy;
             use aruna_core::structs::storage::distribution::capacity::RangeSize;
-            let (record, _) = record(true);
+            let (record, _) = crate::distribution::test_record::replicated(true, 1);
             let held = record.config.ranges[0].clone();
             let info = BucketInfo {
                 group_id: record.config.owner_group,
@@ -2285,17 +2285,24 @@ mod tests {
             self.record.config.ranges[0].range_id
         }
 
-        /// The record once member 1 transferred the lower range to member 2.
+        /// The record after a transfer of the lower range to its copy replica member 2 at a new
+        /// epoch: member 1 stays for its copy of the upper range, and a filled copy on member 3
+        /// restores the range's two byte copies.
         fn away(&self) -> DistributionSnapshot {
             let mut away = self.record.clone();
-            away.config.ranges[0].coordinator = member(2);
+            let mut third = away.member(member(2)).unwrap().clone();
+            (third.member_id, third.node_id) = (member(3), secret(3).public());
+            away.config.members.push(third);
+            let lower = &mut away.config.ranges[0];
+            (lower.coordinator, lower.epoch) = (member(2), 2);
+            lower.replicas = vec![member(3)];
             away
         }
 
         /// The record once member 1 takes the lower range back as a new copy.
         fn back(&self) -> DistributionSnapshot {
             let mut back = self.away();
-            back.config.ranges[0].replicas = vec![member(1)];
+            back.config.ranges[0].replicas.push(member(1));
             back.lifecycle.fills.push(RangeFill {
                 fill_id: Ulid::from_bytes([62; 16]),
                 range_id: self.range_id(),
@@ -2328,7 +2335,8 @@ mod tests {
                 since_ms: 0,
                 uploads_open: false,
             };
-            let change = FenceChange::Range { fence, copies: 1 };
+            // The coordinator and its copy replica held the range's bytes at the fence.
+            let change = FenceChange::Range { fence, copies: 2 };
             let update = UpdateFenceOperation::new(self.record.set_id(), change);
             drive(update, &self.context).await.unwrap();
         }
