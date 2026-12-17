@@ -324,16 +324,22 @@ fn departure_records_report() {
 
 #[test]
 fn return_keeps_drain() {
-    // Returning reads the operator flag; a kept drain with no flag change ends at once.
-    let mut operation = departure(false);
-    operation.first().unwrap();
-    let stored = NodeInfoDocument {
-        compute_draining: true,
-        ..document(false)
+    // Returning reads the operator flag and the start fence; a kept drain ends at once.
+    let fenced = DrainState {
+        start_fenced: true,
+        ..DrainState::default()
     };
-    let read = IoCall::child(DrainStateOperation::new());
-    assert_eq!(operation.next(row(Some(stored))), Ok(Next::Call(read)));
-    assert_eq!(operation.next(drain(true)), Ok(Next::Done(false)));
+    for answer in [drain(true), child::<_, DrainStateError>(Ok(fenced))] {
+        let mut operation = departure(false);
+        operation.first().unwrap();
+        let stored = NodeInfoDocument {
+            compute_draining: true,
+            ..document(false)
+        };
+        let read = IoCall::child(DrainStateOperation::new());
+        assert_eq!(operation.next(row(Some(stored))), Ok(Next::Call(read)));
+        assert_eq!(operation.next(answer), Ok(Next::Done(false)));
+    }
 }
 
 #[test]
