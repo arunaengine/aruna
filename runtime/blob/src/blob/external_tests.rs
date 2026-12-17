@@ -969,12 +969,16 @@ async fn refuses_changed_block() {
     let second = PROOF_BLOCK..PROOF_BLOCK + 8;
     let read = ranged(&handler, location.clone(), second).await;
     assert_eq!(read, Err(BlobError::FileChanged));
-    let BlobEvent::ReadFinished { blob, .. } = handler.read_blob(location).await else {
+    let BlobEvent::ReadFinished { blob, .. } = handler.read_blob(location.clone()).await else {
         panic!("the whole read was refused before its first block")
     };
     let (bytes, error) = drained(blob).await;
     assert_eq!(bytes, body[..block]);
     assert_eq!(error, Some(BlobError::FileChanged.to_string()));
+    // A file cut short is refused as changed, also where its read fails past the new end.
+    place(share.path(), "raw/a.txt", &body[..block + 10]);
+    let read = ranged(&handler, location, 2 * PROOF_BLOCK..2 * PROOF_BLOCK + 8).await;
+    assert_eq!(read, Err(BlobError::FileChanged));
 }
 
 #[tokio::test]

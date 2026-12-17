@@ -209,6 +209,7 @@ impl BlobHandler {
         let stream_size = range.end - range.start;
         let mut checked = Checked {
             storage: self.storage.clone(),
+            file: (operator.clone(), path.to_string()),
             location: location.clone(),
             stream: BackendStream::new(stream),
             page,
@@ -277,6 +278,8 @@ pub(super) fn holds_etag(operator: &Operator, etag: Option<&str>) -> bool {
 /// BLAKE3 equals the proof's; another block ends the read with `FileChanged`.
 struct Checked {
     storage: Arc<dyn StoragePort>,
+    /// The storage and path of the file, to tell a shortened file from a failed read.
+    file: (Operator, String),
     location: BackendLocation,
     stream: BackendStream<Result<Bytes, StreamError>>,
     /// The page of block hashes loaded last, by its number.
@@ -301,7 +304,7 @@ impl Checked {
             while (self.block.len() as u64) < length {
                 match next_chunk(&mut self.stream, self.idle_timeout).await? {
                     Some(Ok(bytes)) => self.block.extend_from_slice(&bytes),
-                    Some(Err(error)) => return Err(BlobError::ReadError(error.to_string())),
+                    Some(Err(error)) => return Err(self.failed(error).await),
                     // A file that shrank ends before its recorded size.
                     None => return Err(changed(&self.location)),
                 }
@@ -319,6 +322,19 @@ impl Checked {
             }
         }
         Ok(None)
+    }
+
+    /// A failed read of a file now shorter than its recorded size is a change.
+    async fn failed(&self, error: StreamError) -> BlobError {
+        let (operator, path) = self.file.clone();
+        // A spawned stat keeps this stream free of the storage's unshared future.
+        let stat = tokio::spawn(async move { operator.stat(&path).await }).await;
+        match stat {
+            Ok(Ok(found)) if found.content_length() < self.location.blob_size => {
+                changed(&self.location)
+            }
+            _ => BlobError::ReadError(error.to_string()),
+        }
     }
 
     /// The stored hash of the block at `at`, loading its page when it is another one.
