@@ -21,7 +21,7 @@ use bollard::container::{StartContainerResult, StopContainerResult};
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, HostConfig,
-    HostConfigLogConfig, ImageInspect,
+    HostConfigLogConfig, ImageInspect, Mount, MountTmpfsOptions, MountType,
 };
 use bollard::query_parameters::{
     ContainerArchiveInfoOptionsBuilder, CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
@@ -652,10 +652,8 @@ impl ExecutorBackend for DockerBackend {
         }
 
         let create_opts = CreateContainerOptionsBuilder::new().name(&name).build();
-        let created = self
-            .docker
-            .create_container(Some(create_opts), build_config(&self.config, context, spec))
-            .await;
+        let body = build_config(&self.config, context, spec)?;
+        let created = self.docker.create_container(Some(create_opts), body).await;
         self.cancel_submission(&spec.attempt, cancel).await?;
         match created {
             Ok(response) => {
@@ -1236,7 +1234,7 @@ fn build_config(
     config: &DockerConfig,
     context: &FenceContext,
     spec: &TaskSpec,
-) -> ContainerCreateBody {
+) -> Result<ContainerCreateBody, BackendError> {
     let env: Vec<String> = spec
         .effective_env()
         .into_iter()
@@ -1258,6 +1256,22 @@ fn build_config(
     let storage_opt = granted
         .disk_bytes
         .map(|bytes| HashMap::from([("size".to_string(), bytes.to_string())]));
+    // The tmpfs is sized like the Kubernetes scratch volume; mode 1777 lets the run identity write.
+    let mounts = writable_workdir(spec)?.map(|path| {
+        vec![Mount {
+            target: Some(path.display().to_string()),
+            typ: Some(MountType::TMPFS),
+            tmpfs_options: Some(MountTmpfsOptions {
+                size_bytes: spec
+                    .resources
+                    .disk_bytes
+                    .map(|bytes| i64::try_from(bytes).unwrap_or(i64::MAX)),
+                mode: Some(0o1777),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]
+    });
 
     let host_config = HostConfig {
         memory,
@@ -1292,11 +1306,12 @@ fn build_config(
             NetworkAccess::S3Only => Some("none".to_string()),
         },
         readonly_rootfs: Some(spec.security.read_only_rootfs),
+        mounts,
         auto_remove: Some(false),
         ..Default::default()
     };
 
-    ContainerCreateBody {
+    Ok(ContainerCreateBody {
         image: Some(spec.image.clone()),
         entrypoint: spec.entrypoint.clone(),
         cmd: if spec.entrypoint.is_some() || !spec.command.is_empty() {
@@ -1313,7 +1328,16 @@ fn build_config(
         labels: Some(labels),
         host_config: Some(host_config),
         ..Default::default()
+    })
+}
+
+/// The working directory that gets a writable tmpfs: only below a read-only root, since a
+/// writable root keeps the directory the archive creates and the inputs staged beneath it.
+fn writable_workdir(spec: &TaskSpec) -> Result<Option<PathBuf>, BackendError> {
+    if !spec.security.read_only_rootfs {
+        return Ok(None);
     }
+    StageLayout::from_spec(spec)?.scratch_path(spec)
 }
 
 fn validate_image_volumes(

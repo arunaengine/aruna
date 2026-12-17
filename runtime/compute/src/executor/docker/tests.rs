@@ -133,7 +133,7 @@ fn default_ceilings() {
     // Portable defaults cover CPU, memory and walltime; disk is operator configured.
     let config = DockerConfig::default();
     let spec = TaskSpec::new(AttemptRef::new("j1", 0), "alpine");
-    let body = build_config(&config, &fence(), &spec);
+    let body = build_config(&config, &fence(), &spec).unwrap();
     let host = body.host_config.unwrap();
     assert!(host.memory.is_some());
     assert_eq!(host.memory, config.default_mem_bytes);
@@ -156,7 +156,9 @@ fn drops_image_command() {
     spec.entrypoint = Some(vec!["echo".to_string()]);
 
     assert_eq!(
-        build_config(&DockerConfig::default(), &fence(), &spec).cmd,
+        build_config(&DockerConfig::default(), &fence(), &spec)
+            .unwrap()
+            .cmd,
         Some(Vec::new())
     );
 }
@@ -165,6 +167,7 @@ fn drops_image_command() {
 fn rotates_task_logs() {
     let spec = TaskSpec::new(AttemptRef::new("j1", 0), "alpine");
     let log = build_config(&DockerConfig::default(), &fence(), &spec)
+        .unwrap()
         .host_config
         .unwrap()
         .log_config
@@ -182,7 +185,10 @@ fn disk_default_applies() {
         ..DockerConfig::default()
     };
     let spec = TaskSpec::new(AttemptRef::new("j1", 0), "alpine");
-    let host = build_config(&config, &fence(), &spec).host_config.unwrap();
+    let host = build_config(&config, &fence(), &spec)
+        .unwrap()
+        .host_config
+        .unwrap();
     assert_eq!(
         host.storage_opt.unwrap().get("size").unwrap(),
         &(2u64 << 30).to_string()
@@ -200,7 +206,7 @@ fn granted_matches_container() {
             ..DockerConfig::default()
         };
         let granted = granted_resources(&config, &spec);
-        let body = build_config(&config, &fence(), &spec);
+        let body = build_config(&config, &fence(), &spec).unwrap();
         let host = body.host_config.unwrap();
         assert_eq!(granted.ram_bytes, host.memory.map(|bytes| bytes as u64));
         assert_eq!(granted.nano_cpus, host.nano_cpus.map(|nanos| nanos as u64));
@@ -272,6 +278,7 @@ fn network_fails_closed() {
     let mut spec = TaskSpec::new(AttemptRef::new("j1", 0), "alpine");
     spec.security.network = NetworkAccess::S3Only;
     let host = build_config(&DockerConfig::default(), &fence(), &spec)
+        .unwrap()
         .host_config
         .unwrap();
     assert_eq!(host.network_mode.as_deref(), Some("none"));
@@ -307,7 +314,7 @@ fn request_ceilings() {
         default_disk_bytes: Some(2u64 << 30),
         ..DockerConfig::default()
     };
-    let body = build_config(&config, &fence(), &spec);
+    let body = build_config(&config, &fence(), &spec).unwrap();
     let host = body.host_config.unwrap();
     assert_eq!(host.memory, Some(64 * 1024 * 1024));
     assert_eq!(host.nano_cpus, Some(1_000_000_000));
@@ -323,8 +330,105 @@ fn disk_request_unenforced() {
     let config = DockerConfig::default();
     let mut spec = TaskSpec::new(AttemptRef::new("j1", 0), "alpine");
     spec.resources.disk_bytes = Some(1 << 30);
-    let host = build_config(&config, &fence(), &spec).host_config.unwrap();
+    let host = build_config(&config, &fence(), &spec)
+        .unwrap()
+        .host_config
+        .unwrap();
     assert!(host.storage_opt.is_none());
+}
+
+#[test]
+fn workdir_gets_tmpfs() {
+    // The coordinator's shape: a read-only root writes only in its workdir, sized by its disk.
+    let mut spec = TaskSpec::new(AttemptRef::new("j1", 0), "alpine");
+    spec.session = true;
+    spec.workdir = Some("/tmp".to_string());
+    spec.security.read_only_rootfs = true;
+    spec.resources.disk_bytes = Some(1 << 30);
+    let host = build_config(&DockerConfig::default(), &fence(), &spec)
+        .unwrap()
+        .host_config
+        .unwrap();
+    assert_eq!(host.readonly_rootfs, Some(true));
+    let tmpfs = Mount {
+        target: Some("/tmp".to_string()),
+        typ: Some(MountType::TMPFS),
+        tmpfs_options: Some(MountTmpfsOptions {
+            size_bytes: Some(1 << 30),
+            mode: Some(0o1777),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(host.mounts, Some(vec![tmpfs]));
+    // The read-only layer takes no upload, and the tmpfs replaces the workdir there.
+    assert!(ArchivePlan::new(&spec).unwrap().directories.is_empty());
+}
+
+#[test]
+fn taken_workdir_skipped() {
+    // An input mount at the workdir already takes that path, as in the Kubernetes scratch rule.
+    let mut mounted = TaskSpec::new(AttemptRef::new("j1", 0), "alpine");
+    mounted.workdir = Some("/data".to_string());
+    mounted.security.read_only_rootfs = true;
+    mounted.staging_mode = StagingMode::S3Mount;
+    mounted.s3_mounts.push(aruna_core::compute::S3Mount {
+        bucket: "bucket".to_string(),
+        key: "input".to_string(),
+        path: "/data".to_string(),
+        cached: false,
+    });
+    mounted.secret_env.insert(
+        "AWS_ACCESS_KEY_ID".to_string(),
+        aruna_core::compute::Secret::new("key"),
+    );
+    let host = build_config(&DockerConfig::default(), &fence(), &mounted)
+        .unwrap()
+        .host_config
+        .unwrap();
+    assert_eq!(host.mounts, None);
+
+    // An output parent needs a writable root, which keeps the workdir in the container layer.
+    let mut output = TaskSpec::new(AttemptRef::new("j2", 0), "alpine");
+    output.workdir = Some("/results".to_string());
+    output.output_paths.push("/results/out.txt".to_string());
+    let host = build_config(&DockerConfig::default(), &fence(), &output)
+        .unwrap()
+        .host_config
+        .unwrap();
+    assert_eq!(host.mounts, None);
+    output.security.read_only_rootfs = true;
+    assert!(validate_spec(&DockerConfig::default(), &output).is_err());
+}
+
+#[test]
+fn skips_missing_workdir() {
+    let mut spec = TaskSpec::new(AttemptRef::new("j1", 0), "alpine");
+    spec.security.read_only_rootfs = true;
+    spec.resources.disk_bytes = Some(1 << 30);
+    let host = build_config(&DockerConfig::default(), &fence(), &spec)
+        .unwrap()
+        .host_config
+        .unwrap();
+    assert_eq!(host.mounts, None);
+}
+
+#[test]
+fn writable_root_unchanged() {
+    // A writable root keeps the archive-created workdir, so inputs staged below it stay visible.
+    let mut spec = TaskSpec::new(AttemptRef::new("j1", 0), "alpine");
+    spec.inputs.push(TaskInput::from_bytes(
+        "/work/script.py",
+        b"print()".to_vec(),
+    ));
+    spec.workdir = Some("/work".to_string());
+    let host = build_config(&DockerConfig::default(), &fence(), &spec)
+        .unwrap()
+        .host_config
+        .unwrap();
+    assert_eq!(host.mounts, None);
+    let plan = ArchivePlan::new(&spec).unwrap();
+    assert_eq!(plan.directories[Path::new("work")], 0o777);
 }
 
 #[test]
@@ -1038,7 +1142,7 @@ fn passes_vault_env() {
     let password = aruna_core::compute::Secret::new("canary-5e1f");
     spec.vault_env
         .insert("WEBIN_PASSWORD".to_string(), password);
-    let body = build_config(&DockerConfig::default(), &fence(), &spec);
+    let body = build_config(&DockerConfig::default(), &fence(), &spec).unwrap();
     let env = body.env.unwrap();
     assert!(env.iter().any(|item| item == "WEBIN_PASSWORD=canary-5e1f"));
 }

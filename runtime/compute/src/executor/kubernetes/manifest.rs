@@ -184,18 +184,13 @@ pub fn job_manifest(
     }
     // Tools write caches relative to the working directory, so the non-root
     // task gets a writable one that read-only inputs nest beneath.
-    if let Some(workdir) = spec.workdir.as_deref() {
-        let scratch = normalize_container_path(workdir).map_err(BackendError::InvalidSpec)?;
-        let taken = layout.mounts.iter().any(|input| input.path == scratch)
-            || layout.output_parents.contains(&scratch);
-        if !taken {
-            let empty_dir = match spec.resources.disk_bytes {
-                Some(bytes) => json!({"sizeLimit":bytes.to_string()}),
-                None => json!({}),
-            };
-            volumes.push(json!({"name":"scratch","emptyDir":empty_dir}));
-            mounts.push(json!({"name":"scratch","mountPath":scratch}));
-        }
+    if let Some(scratch) = layout.scratch_path(spec)? {
+        let empty_dir = match spec.resources.disk_bytes {
+            Some(bytes) => json!({"sizeLimit":bytes.to_string()}),
+            None => json!({}),
+        };
+        volumes.push(json!({"name":"scratch","emptyDir":empty_dir}));
+        mounts.push(json!({"name":"scratch","mountPath":scratch}));
     }
     // The data mount nests inside the scratch directory, so it comes after it.
     if let Some(mount) = session_mount(spec, config) {
