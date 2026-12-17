@@ -541,7 +541,9 @@ impl Operation for OtherCopiesOperation {
             CopiesStep::Versions => self.versions_read(result),
             CopiesStep::Duplicates => {
                 let found = result.child::<Vec<Duplicate>, MigrationError>()??;
-                let same = found.iter().any(|duplicate| self.same_content(&duplicate.keep));
+                let same = found
+                    .iter()
+                    .any(|duplicate| self.same_content(&duplicate.keep));
                 Ok(Next::Done(same))
             }
         }
