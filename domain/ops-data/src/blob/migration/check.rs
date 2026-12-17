@@ -38,7 +38,8 @@ enum CheckState {
 pub enum CheckOutcome {
     Healthy,
     Broken(BrokenReason),
-    /// Nothing stored to check: no version, no copy, or an unfinished copy.
+    /// Nothing stored to check: no version, no copy, an unfinished copy, or on a User node no
+    /// local copy.
     Skipped,
 }
 
@@ -75,6 +76,8 @@ pub struct CheckVersionOperation {
     version: Option<BlobVersion>,
     location: Option<BackendLocation>,
     outcome: Option<CheckOutcome>,
+    /// A User node holds version records whose bytes a realm holder may serve.
+    device: bool,
 }
 
 impl CheckVersionOperation {
@@ -86,7 +89,14 @@ impl CheckVersionOperation {
             version: None,
             location: None,
             outcome: None,
+            device: false,
         }
+    }
+
+    /// Checks on a User node, where a version without a local copy is no finding.
+    pub fn for_device(mut self) -> Self {
+        self.device = true;
+        self
     }
 
     /// Writes or clears the broken row, then ends with `outcome`.
@@ -128,7 +138,11 @@ impl CheckVersionOperation {
 
     fn handle_location(&mut self, value: Option<&[u8]>) -> Step {
         let Some(location) = value.map(BackendLocation::from_bytes).transpose()? else {
-            return self.record(CheckOutcome::Broken(BrokenReason::MissingRecord));
+            let outcome = match self.device {
+                true => CheckOutcome::Skipped,
+                false => CheckOutcome::Broken(BrokenReason::MissingRecord),
+            };
+            return self.record(outcome);
         };
         if location.staging || location.partial {
             return self.record(CheckOutcome::Skipped);
@@ -147,8 +161,9 @@ impl CheckVersionOperation {
 
     fn handle_storage(&mut self, value: Option<&[u8]>) -> Step {
         let storage = value.map(GroupStorage::from_bytes).transpose()?;
+        // A disabled storage still serves its copies, so it is asked like any other.
         match (storage, self.location.take()) {
-            (Some(storage), Some(location)) if !storage.disabled => Ok(self.stat(location)),
+            (Some(_), Some(location)) => Ok(self.stat(location)),
             _ => self.record(CheckOutcome::Broken(BrokenReason::StorageRemoved)),
         }
     }
@@ -199,7 +214,9 @@ impl Operation for CheckVersionOperation {
 mod tests {
     use super::*;
     use aruna_core::structs::checksum::HASH_BLAKE3;
+    use aruna_core::structs::storage::cleanup::CleanupStrategy;
     use aruna_core::structs::storage::format::{EncodingClass, StoredFormat};
+    use aruna_core::structs::storage::group_backend::GroupBackendKind;
     use std::collections::HashMap;
     use std::time::SystemTime;
     use ulid::Ulid;
@@ -240,6 +257,23 @@ mod tests {
             blob_size: 4,
             hashes: HashMap::from([(HASH_BLAKE3.to_string(), vec![4u8; 32])]),
         }
+    }
+
+    /// The record of a group storage, disabled or not.
+    fn storage(backend_id: Ulid, disabled: bool) -> Vec<u8> {
+        let record = GroupStorage {
+            backend_id,
+            group_id: Ulid::from_bytes([6; 16]),
+            name: "lab".to_string(),
+            kind: GroupBackendKind::Fs,
+            public_config: HashMap::new(),
+            created_at: SystemTime::UNIX_EPOCH,
+            updated_at: SystemTime::UNIX_EPOCH,
+            created_by: Default::default(),
+            disabled,
+            cleanup: CleanupStrategy::Retain,
+        };
+        record.to_bytes().unwrap()
     }
 
     /// Drives a check of a version on `backend` up to the answer after its location read.
@@ -302,6 +336,59 @@ mod tests {
             outcome,
             (CheckOutcome::Broken(BrokenReason::StorageRemoved), true)
         );
+    }
+
+    #[test]
+    fn disabled_storage_asked() {
+        // A disabled storage still serves its copies, so an intact copy there is healthy.
+        let backend = Ulid::from_bytes([5; 16]);
+        let (mut operation, _) = located(BackendRef::Group(backend));
+        let turn = operation.next(read(Some(storage(backend, true))));
+        assert!(matches!(
+            &turn,
+            Ok(Next::Call(IoCall::Effect(effect)))
+                if matches!(effect.as_ref().as_blob(), Some(BlobEffect::StatCopy { .. }))
+        ));
+        let turn = operation.next(stat(true));
+        assert_eq!(recorded(operation, turn), (CheckOutcome::Healthy, false));
+    }
+
+    #[test]
+    fn disabled_missing_recorded() {
+        let backend = Ulid::from_bytes([5; 16]);
+        let (mut operation, _) = located(BackendRef::Group(backend));
+        let _ = operation.next(read(Some(storage(backend, true))));
+        let turn = operation.next(stat(false));
+        assert_eq!(
+            recorded(operation, turn),
+            (CheckOutcome::Broken(BrokenReason::MissingBlob), true)
+        );
+    }
+
+    #[test]
+    fn unreachable_storage_fails() {
+        // A storage that cannot answer proves nothing: no outcome and no broken row.
+        let backend = Ulid::from_bytes([5; 16]);
+        let (mut operation, _) = located(BackendRef::Group(backend));
+        let _ = operation.next(read(Some(storage(backend, true))));
+        let error = BlobError::ReadError("timed out reading the path".to_string());
+        let answer = IoResult::Event(Box::new(Event::blob(BlobEvent::Error(error))));
+        assert!(matches!(
+            operation.next(answer),
+            Err(CheckVersionError::Blob(_))
+        ));
+    }
+
+    #[test]
+    fn device_copy_skipped() {
+        // A device's version without a local location row is no finding; its row is cleared.
+        let key = VersionKey::new("b", "k", Ulid::from_bytes([2; 16]));
+        let mut operation = CheckVersionOperation::new(key, 9).for_device();
+        let _ = operation.first();
+        let stored = version(BackendRef::node_default()).to_bytes().unwrap();
+        let _ = operation.next(read(Some(stored)));
+        let turn = operation.next(read(None));
+        assert_eq!(recorded(operation, turn), (CheckOutcome::Skipped, false));
     }
 
     #[test]
