@@ -7,6 +7,7 @@ pub mod abe_rekey;
 pub mod admit_query;
 pub mod archive;
 pub mod balance;
+pub mod broken;
 pub mod bucket_jobs;
 pub mod bucket_storage;
 pub mod change;
