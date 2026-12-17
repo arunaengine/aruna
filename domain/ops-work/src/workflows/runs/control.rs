@@ -49,6 +49,8 @@ pub struct FollowRunOperation {
     token: Option<AuthToken>,
     node: (NodeId, RealmId),
     disabled_features: BTreeSet<Feature>,
+    /// The nodes with a fresh heartbeat, as the caller saw them; `None` while not yet known.
+    heard: Option<BTreeSet<NodeId>>,
     source: Ulid,
     follow: Follow,
     step: FollowStep,
@@ -182,6 +184,7 @@ impl FollowRunOperation {
             token: None,
             node,
             disabled_features: BTreeSet::new(),
+            heard: Some(BTreeSet::new()),
             source,
             follow,
             step: FollowStep::Access,
@@ -190,6 +193,13 @@ impl FollowRunOperation {
 
     pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
         self.disabled_features = disabled;
+        self
+    }
+
+    /// Names the nodes with a fresh heartbeat, `None` while not yet known; a copy whose
+    /// coordinator is or may be one of them is not resumed here.
+    pub fn with_heard(mut self, heard: Option<BTreeSet<NodeId>>) -> Self {
+        self.heard = heard;
         self
     }
 
@@ -247,7 +257,8 @@ impl FollowRunOperation {
     }
 
     /// Decides on a run that has not ended. Only a copy of a run another node coordinates is
-    /// resumed here, and only by its owner or a realm admin; the copy itself never moves.
+    /// resumed here, while that node sends no fresh heartbeat, and only by its owner or a realm
+    /// admin; the copy itself never moves.
     fn active(
         &mut self,
         source: WorkflowRunRecord,
@@ -256,6 +267,15 @@ impl FollowRunOperation {
             return Err(CatalogError::Conflict(format!(
                 "the run is still {}",
                 source.state.as_str()
+            )));
+        }
+        // A coordinator that may still be running can run the tasks a new run would repeat.
+        let heard = self.heard.as_ref();
+        if heard.is_none_or(|heard| heard.contains(&source.node_id)) {
+            return Err(CatalogError::Conflict(format!(
+                "the run is still {} on node {}; cancel it there or wait for it to end",
+                source.state.as_str(),
+                source.node_id
             )));
         }
         if source.created_by == self.auth.user_id {
