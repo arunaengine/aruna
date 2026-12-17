@@ -1148,11 +1148,13 @@ async fn cancels_children() {
     ));
 }
 
-// A queued run whose job was cancelled before its preparation ends cancelled through the run
-// cancel of that job, which also stops the child job of its task. A device run's child is local.
+// A delete leaves a run's job alone. Once that job is cancelled, it finishes only a run cancel
+// that was already given, which also stops the child job of its task.
 #[tokio::test]
 async fn cancels_for_job() {
     use crate::jobs::job::cancel::CancelOwnedOperation;
+    use crate::jobs::job::delete::DeleteOwnedOperation;
+    use crate::jobs::store::RunDelete;
     use crate::jobs::store::row_calls::{insert_job, read_job_record};
     use aruna_core::structs::execution::job::identity::JobState;
     use aruna_core::structs::execution::job::input::JobPayload;
@@ -1186,12 +1188,24 @@ async fn cancels_for_job() {
     task.child_job_id = Some(child_id);
     let change = ChangeRunOperation::new(record.run_id, vec![RunChange::Task(Box::new(task))]);
     drive(change, context).await.unwrap();
+    let delete = DeleteOwnedOperation::new(&runs.fixture.alice, parent, None, 5);
+    let kept = drive(delete, context).await.unwrap();
+    assert!(matches!(kept, RunDelete::Unfinished(_)), "{kept:?}");
     let owned = CancelOwnedOperation::new(alice, parent, 5);
     drive(owned, context).await.unwrap();
     let job = drive(read_job_record(parent), context).await.unwrap();
     let job = job.expect("the run's job");
     assert_eq!(job.state, JobState::Cancelled);
 
+    let cancel = CancelRunOperation::for_job(&job).expect("a run");
+    let refused = drive(cancel, context).await;
+    assert!(matches!(refused, Err(CatalogError::Conflict(_))));
+    let state = RunChange::State {
+        state: RunState::Cancelling,
+        error: None,
+    };
+    let change = ChangeRunOperation::new(record.run_id, vec![state]);
+    drive(change, context).await.unwrap();
     let cancel = CancelRunOperation::for_job(&job).expect("a run");
     let ended = drive(cancel, context).await.unwrap();
     assert_eq!(ended.state, RunState::Cancelled);

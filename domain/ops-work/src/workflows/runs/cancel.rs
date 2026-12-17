@@ -62,6 +62,8 @@ pub struct CancelRunOperation {
     serving: (NodeId, RealmId),
     now_ms: u64,
     running: Vec<JobId>,
+    /// The cancelled job whose run cancel is finished here; no caller is checked for it.
+    job: Option<JobId>,
     /// The run's job ended, so the run ends cancelled once every child was stopped.
     ended: bool,
     /// A child job that was not stopped; the cancel then answers unavailable.
@@ -79,18 +81,21 @@ impl CancelRunOperation {
             serving,
             now_ms: 0,
             running: Vec::new(),
+            job: None,
             ended: false,
             failed: false,
             step: CancelStep::Access,
         }
     }
 
-    /// The run cancel a cancelled workflow run job calls for, as the run's creator on the node
-    /// that holds the job. It finishes a cancel that was authorized when it was requested.
+    /// Finishes the run cancel of a cancelled workflow run job on the node that holds the job.
+    /// Only a run that an authorized cancel already turned `cancelling` is finished.
     pub fn for_job(record: &JobRecord) -> Option<Self> {
         let (run_id, serving) = run_target(record)?;
         let auth = AuthContext::new(record.created_by, serving.1);
-        Some(Self::new(&auth, run_id, serving))
+        let mut cancel = Self::new(&auth, run_id, serving);
+        cancel.job = Some(record.job_id);
+        Some(cancel)
     }
 
     fn children(&mut self, record: Box<WorkflowRunRecord>) -> CancelNext {
@@ -157,6 +162,10 @@ impl Operation for CancelRunOperation {
     }
 
     fn first(&mut self) -> CancelNext {
+        if self.job.is_some() {
+            self.step = CancelStep::Reread;
+            return Ok(Next::Call(super::read_run(self.run_id)));
+        }
         let access = RunAccessOperation::new(&self.auth, self.run_id, Need::Write);
         Ok(Next::Call(IoCall::child(access)))
     }
@@ -207,6 +216,12 @@ impl Operation for CancelRunOperation {
             },
             CancelStep::Reread => {
                 let record = super::run_answer(result)?.ok_or(CatalogError::NotFound)?;
+                let held = record.parent_job_id == self.job && record.node_id == self.serving.0;
+                if self.job.is_some() && !(held && record.state == RunState::Cancelling) {
+                    return Err(CatalogError::Conflict(
+                        "the run is not being cancelled".into(),
+                    ));
+                }
                 self.stop_parent(Box::new(record))
             }
             CancelStep::Parent(record) => {

@@ -608,8 +608,8 @@ async fn recover_runs(context: &DriverContext, before_ms: u64, stopped: &impl Fn
     }
 }
 
-/// Writes `Cancelled` for a job that never ran its payload. A workflow run's job then cancels its
-/// run as a run cancel does, so the run ends with its job and its children stop.
+/// Writes `Cancelled` for a job that never ran its payload. A workflow run's job then finishes
+/// the cancel its run was given, so the run ends with its job and its children stop.
 async fn cancel_unstarted(context: &DriverContext, record: &JobRecord, token: ulid::Ulid) {
     let job_id = record.job_id;
     let write = TerminalWrite::Cancel;
