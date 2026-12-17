@@ -7,6 +7,8 @@ use crate::mcp::caller;
 use crate::mcp::data::ListObjectsInput;
 use crate::routes::storage::writes::{WriteObjectInput, store_text};
 use crate::tests::distributed::{BUCKET, Node, node_state};
+use aruna_core::structs::storage::listing::ListVersionsItem;
+use aruna_ops_data::s3::object::versions::{ListVersionsInput, ListVersionsOperation};
 
 async fn seed(node: &Node, key: &str) {
     let info = crate::lookup::bucket_info(&node.state, BUCKET)
@@ -39,6 +41,21 @@ async fn keys(server: &McpServer, node: &Node) -> Vec<String> {
         .into_iter()
         .map(|object| object.key)
         .collect()
+}
+
+/// Every version of the keys under `prefix`, delete markers included.
+async fn versions(node: &Node, prefix: &str) -> Vec<ListVersionsItem> {
+    let input = ListVersionsInput {
+        bucket: BUCKET.to_string(),
+        prefix: Some(prefix.to_string()),
+        delimiter: None,
+        key_marker: None,
+        version_id_marker: None,
+        max_keys: None,
+    };
+    let context = node.state.get_ctx();
+    let listed = drive(ListVersionsOperation::new(input), &context).await;
+    listed.unwrap().items
 }
 
 fn copy_input(source: &str, dest: &str) -> CopyInput {
@@ -85,4 +102,24 @@ async fn object_tools_apply() {
     assert!(refused.await.is_err());
     let missing = server.copy_object(owner(), Parameters(copy_input("none.md", "x.md")));
     assert!(missing.await.is_err());
+}
+
+// A move onto its own key is refused before the copy, so the object keeps its only version.
+#[tokio::test]
+async fn self_move_refused() {
+    let node = node_state().await;
+    seed(&node, "same.md").await;
+    let server = McpServer::new(node.state.clone());
+    let before = versions(&node, "same.md").await;
+    assert!(matches!(
+        before.as_slice(),
+        [ListVersionsItem::Version { is_latest: true, .. }]
+    ));
+
+    let input = Parameters(copy_input("same.md", "same.md"));
+    let refused = server.move_object(Extension(caller(&node.owner)), input);
+    let body = crate::mcp::refused(refused.await).structured_content.unwrap();
+    assert_eq!(body["code"], "Bad request");
+    assert_eq!(versions(&node, "same.md").await, before);
+    assert_eq!(keys(&server, &node).await, ["same.md"]);
 }

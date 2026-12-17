@@ -191,6 +191,12 @@ impl McpServer {
                  copy_object for an exact version",
             ));
         }
+        if input.source_bucket == input.dest_bucket && input.source_key == input.dest_key {
+            return Err(bad_request(
+                "the source and destination are the same object, and moving an object onto \
+                 itself would hide it; give another dest_bucket or dest_key",
+            ));
+        }
         let extras = tool_extras("move_object", &input)?;
         let (source, dest) = self.copy_places(&auth, &input, extras.clone()).await?;
         self.writable(&input.source_bucket).await?;
