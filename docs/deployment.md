@@ -579,7 +579,9 @@ curl -sf -H "Authorization: Bearer $OIDC_TOKEN" \
 ### Live database backups (no downtime)
 
 A complete backup covers three things: the database snapshot (`aruna-doctor backup`), the stored
-file bytes (`CONTENT_DIR` plus any external S3 backends), and `/srv/aruna/config`.
+file bytes (`CONTENT_DIR` plus any external S3 backends), and `/srv/aruna/config`. It holds the job
+records but not the executors' own state, so drain compute and let running jobs finish before a
+backup that you will restore on another host.
 
 While the node is running, `aruna-doctor backup` connects to `<DATABASE_DIR>/backup.sock` (Unix
 only), writes an atomic snapshot across all Fjall stores and Git repos, verifies its BLAKE3
@@ -678,6 +680,11 @@ restored `.env`.
    verified) and start the node with `docker compose up -d`.
 4. On boot, Aruna runs a backing-file check across every bucket. Call
    `GET /api/v1/data/buckets/{bucket}/storage/check` to confirm nothing is missing.
+5. A restored node launches and resubmits no compute: it keeps its start fence, advertises compute
+   as draining and logs a warning at each start. An executor may have run a job after the backup,
+   so first cancel each job that must not run again with
+   `POST /api/v1/compute/jobs/{job_id}/cancel`. Then send `POST /api/v1/compute/drain` with
+   `{"draining": false}`; the fence lifts at the next realm config catch-up, within five minutes.
 
 ### Upgrading to a new pinned release
 
