@@ -17,9 +17,9 @@ use super::families::Removal;
 use super::{compute, existing, jobs};
 use crate::explorer::ExplorerError;
 
-/// The executors whose tombstone removes the attempt itself: Docker the container, Apptainer and
-/// Slurm the attempt folder. A Kubernetes tombstone only marks the Job; its cleanup deletes it.
-const REMOVING_EXECUTORS: [&str; 3] = ["docker", "apptainer", "slurm"];
+/// The executor whose tombstone removes all of the attempt: Docker removes the container first.
+/// Apptainer and Slurm leave staging folders to the cleanup, Kubernetes the Job and its volume.
+const REMOVING_EXECUTOR: &str = "docker";
 
 /// One line per attempt that a job of `removal` holds on an outside executor and that has not
 /// finished: an execution that ran or may run there, or, once it settled, the cleanup it owes
@@ -56,7 +56,7 @@ pub(super) fn left_behind(
                 },
                 _,
             ) if removal.deletes(*for_job) && record.state != JobState::Succeeded => {
-                let removes = REMOVING_EXECUTORS.contains(&intent.executor_kind.as_str());
+                let removes = intent.executor_kind == REMOVING_EXECUTOR;
                 if removes && tombstoned(db, *for_job, intent.attempt_epoch)? {
                     continue;
                 }
@@ -126,8 +126,10 @@ fn line(job_id: JobId, submitted: Option<JobId>, state: &str, intent: &AttemptIn
         "job {job_id} ({state}){submitted}: {executor_kind} executor of backend {backend}, handle \
          {external_name}, attempt epoch {attempt_epoch}"
     );
-    let workspace =
-        format!("workspace attempts/{external_name}/workspace below the backend's state root");
+    let workspace = format!(
+        "workspace attempts/{external_name}/workspace and staging folders \
+         attempts/{external_name}.<generation>.tmp below the backend's state root"
+    );
     match executor_kind.as_str() {
         "apptainer" => format!("{attempt}, {workspace}"),
         // Slurm names the job of each attempt epoch after the handle.

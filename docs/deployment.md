@@ -776,8 +776,9 @@ So before you stop the nodes of the old release:
 2. Let the running attempts finish, or have their submitters cancel their jobs with
    `POST /api/v1/compute/jobs/{job_id}/cancel`.
 3. Check on each backend that no attempt of the node still runs and that its cleanup finished.
-   Apptainer and Slurm keep the files of an attempt in `attempts/<name>/workspace` below the
-   backend's state root until the cleanup removes it.
+   Apptainer and Slurm keep the files of an attempt in `attempts/<name>/workspace`, and the
+   staged inputs of a start that failed in `attempts/<name>.<generation>.tmp`, below the
+   backend's state root until the cleanup removes them.
 4. Stop every node of the realm, run `migrate` on each one, start them, and undrain each node with
    `{"draining": false}`.
 
@@ -785,17 +786,18 @@ So before you stop the nodes of the old release:
 executor that has not finished, or a cleanup of one that has not run, failed or was cancelled, it
 lists each one with its job on this node, the job it was submitted as when the node holds its
 receipt, its state, executor, backend and handle, for Slurm the job name (the handle and `-e` with
-the attempt epoch), and for Apptainer and Slurm its workspace. It then stops before it changes
-anything, and the database keeps its layout number, so the new release keeps refusing it. Start the previous release on the same data again, do the steps
-above, then stop the nodes and run `migrate` again. Work that ends with the node process does not
-count. A cleanup that failed or was cancelled does not run again: remove its attempt on the
-backend by hand, then run `migrate` with `--abandon-attempts`.
+the attempt epoch), and for Apptainer and Slurm its workspace and staging folders. It then stops
+before it changes anything, and the database keeps its layout number, so the new release keeps
+refusing it. Start the previous release on the same data again, do the steps above, then stop
+the nodes and run `migrate` again. Work that ends with the node process does not count. A
+cleanup that failed or was cancelled does not run again: remove its attempt on the backend by
+hand, then run `migrate` with `--abandon-attempts`.
 
 To go on anyway, run `migrate` with `--abandon-attempts`. It then runs as without the check and
 lists the attempts it left behind in `abandoned_attempts`. Nothing adopts them afterwards:
 containers, pods and Slurm jobs run on until they end or their scheduler stops them, their
 outputs are never collected, and Apptainer and Slurm keep the plaintext inputs and outputs of each
-attempt in its `workspace` folder until you remove it.
+attempt in its `workspace` folder and its `.tmp` staging folders until you remove them.
 
 On each node, `migrate` does this at this upgrade:
 

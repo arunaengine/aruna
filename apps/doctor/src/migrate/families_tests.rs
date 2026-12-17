@@ -1080,7 +1080,8 @@ fn refuses_left_attempts() {
     let running = format!(
         "job {physical} (running), submitted as job {logical}: slurm executor of backend lab, \
          handle slurm-attempt, attempt epoch 1, Slurm job name slurm-attempt-e1, workspace \
-         attempts/slurm-attempt/workspace below the backend's state root"
+         attempts/slurm-attempt/workspace and staging folders \
+         attempts/slurm-attempt.<generation>.tmp below the backend's state root"
     );
     let owed = format!(
         "job {logical} (cleanup owed): docker executor of backend lab, handle docker-attempt, \
@@ -1211,19 +1212,63 @@ fn store_tombstone(path: &Path, physical: JobId) {
 
 #[test]
 fn passes_tombstoned_cleanup() {
-    // A failed Slurm cleanup whose attempt control row holds the tombstone removed the attempt
-    // folder before it failed, so nothing is left behind and the run goes on without the switch.
+    // A Docker tombstone is stored only after the container was removed, so a failed cleanup
+    // beside it leaves nothing behind and the run goes on without the switch.
     use crate::migrate::migrate_checked;
 
     let temp = tempdir().unwrap();
     let path = temp.path().join("db");
-    let (_, physical) = failed_cleanup(&path);
-    store_tombstone(&path, physical);
+    tombstoned_cleanup(&path, "docker", JobState::Failed);
 
     let output = migrate_checked(path.to_str().unwrap()).unwrap();
 
     assert!(output.abandoned_attempts.is_empty());
     assert_eq!(output.old_families_deleted, 1);
+}
+
+#[test]
+fn refuses_staged_attempts() {
+    // An Apptainer or Slurm tombstone removes the attempt folder but not the staging folders of
+    // a start that failed, so a failed cleanup beside it still stops the run.
+    use crate::migrate::migrate_checked;
+
+    for kind in ["apptainer", "slurm"] {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        let (_, physical) = tombstoned_cleanup(&path, kind, JobState::Failed);
+        let before = snapshot(&path);
+
+        let error = migrate_checked(path.to_str().unwrap()).unwrap_err();
+
+        let ExplorerError::Refused(text) = error else {
+            panic!("the migration refuses: {error}");
+        };
+        let head = format!("job {physical} (cleanup failed)");
+        let staging = format!("staging folders attempts/{kind}-attempt.<generation>.tmp");
+        assert!(text.contains(&head), "{text}");
+        assert!(text.contains(&staging), "{text}");
+        assert_eq!(snapshot(&path), before);
+    }
+}
+
+#[test]
+fn abandons_staged_attempts() {
+    // With the switch the run goes on and lists the attempt with its staging folders.
+    for kind in ["apptainer", "slurm"] {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        let (_, physical) = tombstoned_cleanup(&path, kind, JobState::Failed);
+
+        let output = migrate_output(path.to_str().unwrap()).unwrap();
+
+        let [line] = output.abandoned_attempts.as_slice() else {
+            panic!("one attempt is listed: {:?}", output.abandoned_attempts);
+        };
+        let head = format!("job {physical} (cleanup failed)");
+        assert!(line.starts_with(&head), "{line}");
+        assert!(line.contains(".<generation>.tmp"), "{line}");
+        assert_eq!(output.old_families_deleted, 1);
+    }
 }
 
 /// The old family of [`attempt_family`] with an execution that spent its local attempts on its
@@ -1277,17 +1322,18 @@ fn passes_cleaned_attempt() {
     assert!(read(&path, JOB_KEYSPACE).is_empty());
 }
 
-/// The old family of [`attempt_family`] whose execution failed for good on Kubernetes: submission
-/// recovery recorded the attempt's tombstone and settled it, and its cleanup is still queued.
-fn kubernetes_cleanup(path: &Path) -> (JobId, JobId) {
+/// The old family of [`attempt_family`] whose execution failed for good on a `kind` executor:
+/// submission recovery recorded the attempt's tombstone and settled it, and its cleanup is in
+/// the state `cleanup`.
+fn tombstoned_cleanup(path: &Path, kind: &str, cleanup: JobState) -> (JobId, JobId) {
     let (logical, physical) = attempt_family(path, JobState::Failed, false);
     let payload = JobPayload::Execution(execution());
     let node = secret().public();
     let mut record = JobRecord::new(physical, payload, user(), node, 1_000, 1_000, None);
-    (record.state, record.attempt_intent) = (JobState::Failed, Some(intent("kubernetes")));
+    (record.state, record.attempt_intent) = (JobState::Failed, Some(intent(kind)));
     store_sessionless(path, &record);
     store_tombstone(path, physical);
-    store_cleanup(path, physical, JobState::Queued, "kubernetes");
+    store_cleanup(path, physical, cleanup, kind);
     (logical, physical)
 }
 
@@ -1299,7 +1345,7 @@ fn refuses_kubernetes_cleanup() {
 
     let temp = tempdir().unwrap();
     let path = temp.path().join("db");
-    let (logical, physical) = kubernetes_cleanup(&path);
+    let (logical, physical) = tombstoned_cleanup(&path, "kubernetes", JobState::Queued);
     let before = snapshot(&path);
 
     let error = migrate_checked(path.to_str().unwrap()).unwrap_err();
@@ -1321,7 +1367,7 @@ fn abandons_kubernetes_cleanup() {
     // With the switch the run deletes the family with both jobs and lists the attempt.
     let temp = tempdir().unwrap();
     let path = temp.path().join("db");
-    let (_, physical) = kubernetes_cleanup(&path);
+    let (_, physical) = tombstoned_cleanup(&path, "kubernetes", JobState::Queued);
 
     let output = migrate_output(path.to_str().unwrap()).unwrap();
 
