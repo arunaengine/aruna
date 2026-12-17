@@ -192,6 +192,9 @@ impl PutObjectOperation {
                     if let Some(location) = self.written_location.as_mut() {
                         location.format.layout = StoredLayout::Plain(written.ulid);
                     }
+                    if let Some(turn) = self.read_expected() {
+                        return turn;
+                    }
                     return self.start_hash_lookup();
                 }
                 let other = !self.adopted && existing != written;

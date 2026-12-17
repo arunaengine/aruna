@@ -372,6 +372,29 @@ fn keeps_own_path() {
     assert_eq!(layout, Some(StoredLayout::Plain(archive.ulid)));
 }
 
+// A re-import of the file the expected head reads at its own location keeps that location.
+#[test]
+fn repeat_import_adopts() {
+    let import = Ulid::from_parts(9, 9);
+    let mut operation = operation(DEFAULT_PATTERN).with_import_rows(import, vec![]);
+    let archive = written_at("raw/x/archive.csv".to_string(), Ulid::from_parts(1, 1));
+    (operation.adopted, operation.written_location) = (true, Some(archive));
+    operation.expected_head = Some(Some(Ulid::from_parts(5, 5)));
+    let current = written_at("raw/x/current.csv".to_string(), Ulid::from_parts(3, 3));
+    let turn = operation.hash_checked(Some(Value::from(current.to_bytes().unwrap())));
+    assert_eq!(read_spaces(&turn), [BLOB_VERSIONS_KEYSPACE]);
+    let mut kept = written_at("raw/x/archive.csv".to_string(), Ulid::from_parts(4, 4));
+    kept.format.layout = StoredLayout::Plain(kept.ulid);
+    let (backend, encoding) = (kept.backend.clone(), kept.format.encoding());
+    let (at, user) = (SystemTime::UNIX_EPOCH, UserId::default());
+    let version = BlobVersion::materialized([7; 32], backend, encoding, at, user, None);
+    for row in [version.to_bytes().unwrap(), kept.to_bytes().unwrap()] {
+        operation.next(values(vec![Some(row.into())])).unwrap();
+    }
+    assert_eq!(operation.output, Some(kept));
+    assert_eq!(operation.dedup, None);
+}
+
 #[test]
 fn records_own_write() {
     let records = |rule: bool, deduplicated: bool| {

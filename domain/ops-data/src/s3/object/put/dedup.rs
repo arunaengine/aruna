@@ -44,6 +44,24 @@ impl PutObjectOperation {
         Some(self.call(PutObjectState::ReadDedupHead, read))
     }
 
+    /// Reads the version an import expects as the key's head, so a re-import of the file that
+    /// version reads keeps its location instead of recording another copy of it.
+    pub(super) fn read_expected(&mut self) -> Option<Turn> {
+        let head = self
+            .expected_head
+            .flatten()
+            .filter(|_| self.import_rows.is_some());
+        let version_id = head.filter(|_| !self.dedup_checked)?;
+        self.dedup_checked = true;
+        let request = &self.config.request;
+        let key = VersionKey::new(&request.bucket, &request.key, version_id).to_bytes();
+        let Ok(key) = key else {
+            return Some(self.start_hash_lookup());
+        };
+        let read = read_row(BLOB_VERSIONS_KEYSPACE, key);
+        Some(self.call(PutObjectState::ReadDedupVersion, read))
+    }
+
     pub(super) fn dedup_read(&mut self, value: Option<Value>) -> Turn {
         match (&self.state, value) {
             (PutObjectState::ReadDedupHead, Some(value)) => {
@@ -80,7 +98,12 @@ impl PutObjectOperation {
                     && !existing.staging
                     && !existing.partial
                     && existing.blob_size == written.blob_size;
-                if !usable {
+                // A re-import of the file the head reads keeps its location and releases nothing.
+                if usable && self.import_rows.is_some() && existing.same_object(&written) {
+                    self.output = Some(existing);
+                    return self.read_object_lookup();
+                }
+                if !usable || self.import_rows.is_some() {
                     return self.start_hash_lookup();
                 }
                 // The kept file's backend version decides a same-path reuse and its claim.

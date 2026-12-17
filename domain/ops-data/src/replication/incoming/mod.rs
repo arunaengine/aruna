@@ -21,8 +21,8 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::abe::ObjectEnvelope;
 use aruna_core::structs::storage::blob::{
-    BackendLocation, BlobVersion, BlobVersionState, CurrentVersionPointer, VersionKey,
-    bucket_permission_path, object_permission_path,
+    BackendLocation, BlobLocationKey, BlobVersion, BlobVersionState, CurrentVersionPointer,
+    VersionKey, bucket_permission_path, object_permission_path,
 };
 use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::delivery::AdmissionError;
@@ -208,6 +208,8 @@ pub struct IncomingVersionOperation {
     quota_gate: Option<QuotaGate>,
     usage_update: Option<UsageCounterUpdate>,
     existing_blob_location: Option<BackendLocation>,
+    /// The location key whose copy the backend just reported missing; it is not asked again.
+    missing_key: Option<BlobLocationKey>,
     replaced_version: Option<BlobVersion>,
     /// Whether the row this version id already had at the destination is a delete marker;
     /// `None` without such a row. The write replaces it.
@@ -321,7 +323,6 @@ impl Operation for IncomingVersionOperation {
             }
             State::WriteReclaimCandidate => {
                 result.done()?;
-                self.replaced_version = None;
                 self.write_hash_lookup()
             }
             State::FenceBackend => self.accept_backend_fence(result.value()?),
@@ -464,6 +465,7 @@ impl IncomingVersionOperation {
             quota_gate: None,
             usage_update: None,
             existing_blob_location: None,
+            missing_key: None,
             replaced_version: None,
             existing_marker: None,
             advance_version_exists: false,

@@ -207,6 +207,10 @@ impl IncomingVersionOperation {
         }
         // Only a copy in this node's own encoding for the bucket can be reused.
         let key = BlobLocationKey::new(hash, self.destination_compression.into(), backend);
+        // The key whose copy was just reported missing is not looked up and asked again.
+        if self.missing_key.as_ref() == Some(&key) {
+            return self.request_blob_version();
+        }
         self.read(
             IncomingVersionState::ReadExistingBlob,
             BLOB_LOCATIONS_KEYSPACE,
@@ -621,6 +625,8 @@ impl IncomingVersionOperation {
                 self.send_negotiation(ReplicationNegotiationResult::AlreadyReplicatedVersion)
             }
             Ok(BlobEvent::CopyStat { exists: false } | BlobEvent::Error(_)) => {
+                let replaced = self.replaced_version.as_ref();
+                self.missing_key = replaced.and_then(BlobVersion::location_key);
                 self.replace_version()
             }
             _ => self.invalid("Event::Blob(BlobEvent::CopyStat)", received),
