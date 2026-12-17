@@ -686,7 +686,7 @@ impl OtherCopiesOperation {
                 };
                 for rest in &rests {
                     if let Some(path) = written.plain_path(rest, id) {
-                        paths.push((path, written.write_backend()));
+                        paths.push((path, rule.backend_id));
                     }
                 }
             }
