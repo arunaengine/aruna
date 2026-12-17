@@ -194,3 +194,34 @@ fn keeps_later_tasks() {
     assert_eq!(output.tasks_settled, 0);
     assert_eq!(read(&path, PLUGIN_WORK_KEYSPACE)[&key], before[&key]);
 }
+
+// A work row that does not read and a dispatched task with one byte more than its shape are both
+// listed as unknown and kept as they are, and the layout number stays at 1.
+#[test]
+fn keeps_unknown_work() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    layout(&path, 1);
+    let row = work(1, WorkKind::Recipe, WorkState::Dispatched);
+    let longer_key = store(&path, &row, &sent(1));
+    let longer = [postcard::to_allocvec(&row).unwrap(), vec![0]].concat();
+    let identity = Identity::Call {
+        run_id: Ulid::from_parts(10, 9),
+        ordinal: 0,
+    };
+    let broken_key = row_key(install().install_id, &identity).unwrap();
+    let rows = vec![
+        (longer_key.as_slice(), longer.clone()),
+        (broken_key.as_slice(), vec![0xff; 3]),
+    ];
+    write(&path, PLUGIN_WORK_KEYSPACE, rows);
+
+    let output = migrate_output(path.to_str().unwrap()).unwrap();
+
+    assert_eq!(output.tasks_settled, 0);
+    assert_eq!(output.unknown_rows.len(), 2);
+    assert_eq!(output.layout_after, Some(1));
+    let after = read(&path, PLUGIN_WORK_KEYSPACE);
+    assert_eq!(after[&longer_key], longer);
+    assert_eq!(after[&broken_key], vec![0xff; 3]);
+}

@@ -763,7 +763,8 @@ fn run_steps(
     }
     let now_ms = aruna_clock::unix_timestamp_millis();
     let tombstones = removal.tombstones(now_ms)?;
-    let tasks = recipes::outstanding_tasks(&db, &work_rows, layout_before, now_ms)?;
+    let tasks =
+        recipes::outstanding_tasks(&db, &work_rows, layout_before, now_ms, &mut unknown_rows)?;
 
     let mut txn = db.write_tx()?;
     for (keyspace, rows) in [
