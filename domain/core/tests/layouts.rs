@@ -46,7 +46,8 @@ use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobHeadKey, BlobLocationKey, BlobVersion, BucketInfo,
     CurrentVersionPointer, UserAccess, VersionKey,
 };
-use aruna_core::structs::storage::distribution::OriginalEpoch;
+use aruna_core::structs::storage::distribution::statement::SetRoot;
+use aruna_core::structs::storage::distribution::{KeyRange, OriginalEpoch};
 use aruna_core::structs::storage::format::{Compression, EncodingClass, StoredFormat};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structs::storage::multipart::{
@@ -97,6 +98,12 @@ const ATTEMPT: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0017);
 const OUTBOX: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0018);
 const NOTICE: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0019);
 const INSTALL: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_001a);
+const RANGE: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_001b);
+const TRANSFER: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_001c);
+const FILL: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_001d);
+const STATEMENT: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_001e);
+const PARENT: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_001f);
+const SIBLING: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0020);
 const BUCKET: &str = "upgrade-check";
 const MIRROR: &str = "upgrade-mirror";
 const OBJECT: &str = "objects/sample.bin";
@@ -134,6 +141,7 @@ fn rows_match_golden() {
         outbox_rows(),
         checkpoint_rows(),
         timer_rows(),
+        distribution_rows(),
     ]
     .concat();
     let produced: HashMap<&str, &Sample> = samples
@@ -1375,6 +1383,247 @@ fn timer_rows() -> Vec<Sample> {
     timers.into_iter().map(row).collect()
 }
 
+/// The record of a distributed bucket with its publisher index and markers, a parked snapshot
+/// with its index row, and the fence and purge cursors a member keeps for the set.
+fn distribution_rows() -> Vec<Sample> {
+    use std::collections::BTreeMap;
+
+    use aruna_core::admin_documents::{
+        AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation,
+    };
+    use aruna_core::keyspaces::{
+        CATCH_UP_KEYSPACE, DISTRIBUTION_FENCE_KEYSPACE, DISTRIBUTION_KEYSPACE,
+        DISTRIBUTION_LIFECYCLE_KEYSPACE, DISTRIBUTION_PARKED_KEYSPACE,
+        DISTRIBUTION_PUBLISHER_KEYSPACE, DISTRIBUTION_PURGE_KEYSPACE, PARKED_INDEX_KEYSPACE,
+    };
+    use aruna_core::structs::identity::identifier::{
+        IdentifierParser, IdentifierRule, IdentifierTarget,
+    };
+    use aruna_core::structs::storage::bucket_metadata::BucketMetadata;
+    use aruna_core::structs::storage::distribution::fence::{
+        ClearCursor, LocalFence, PurgeCursor, RangeFence,
+    };
+    use aruna_core::structs::storage::distribution::parking::ParkedEntry;
+    use aruna_core::structs::storage::distribution::request::TransferRole;
+    use aruna_core::structs::storage::distribution::snapshot::{
+        Deletion, DistributionSnapshot, DistributionView, Lifecycle, OpenTransfer, RangeFill,
+        SignedSnapshot, Tombstone,
+    };
+    use aruna_core::structs::storage::distribution::split::RetiredRange;
+    use aruna_core::structs::storage::distribution::statement::{Statement, StatementKind};
+    use aruna_core::structs::storage::distribution::{
+        DataStrategy, DistributionConfig, DistributionMember, DistributionSettings, MemberState,
+        MetadataCoverage, RangeBehaviour, SetPhase, publisher_key,
+    };
+
+    let secret = iroh::SecretKey::from_bytes(&[0x22; 32]);
+    let root = set_root();
+    let set_id = root.set_id();
+    let statement = Statement {
+        realm_id: REALM,
+        set_id,
+        statement_id: STATEMENT,
+        member_id: MEMBER,
+        incarnation: 9,
+        intent: [0x5c; 32],
+        kind: StatementKind::TransferFenced {
+            transfer_id: TRANSFER,
+            range_id: RANGE,
+            epoch: 4,
+            next_epoch: 5,
+            watermark: vec![0x5d; 4],
+            import_cursor: Some(vec![0x01]),
+            refresh_cursor: Some(vec![0x02]),
+            open_uploads: 1,
+        },
+    };
+    let metadata = BucketMetadata {
+        database: true,
+        parser: Some(IdentifierParser {
+            rules: vec![IdentifierRule {
+                name: "BioSample".to_string(),
+                pattern: "(?P<id>SAMN[0-9]+)".to_string(),
+                target: IdentifierTarget::Key,
+                url_template: "https://example.org/{id}".to_string(),
+            }],
+        }),
+        dataset: Some(DOCUMENT),
+    };
+    let snapshot = DistributionSnapshot {
+        root,
+        number: 2,
+        previous: Some([0x5e; 32]),
+        phase: SetPhase::Active,
+        config: DistributionConfig {
+            bucket: BUCKET.to_string(),
+            owner_group: GROUP,
+            node_set: Some(PlacementPolicyRef {
+                policy_id: POLICY,
+                digest: [0x5a; 32],
+            }),
+            members: vec![DistributionMember {
+                member_id: MEMBER,
+                node_id: node(),
+                incarnation: Some(9),
+                state: MemberState::Ready,
+                coverage: MetadataCoverage::All,
+                strategy: DataStrategy::CacheOnUse,
+                range_behaviour: Some(RangeBehaviour::ServeAndFill),
+                intent: [0x5c; 32],
+            }],
+            ranges: vec![key_range()],
+            settings: DistributionSettings {
+                refresh_secs: Some(3_600),
+                range_behaviour: Some(RangeBehaviour::FillFirst),
+                search_index: true,
+                public: true,
+                split_objects: Some(1_000_000),
+                split_bytes: Some(1 << 40),
+                metadata: Some(Box::new(metadata)),
+            },
+        },
+        lifecycle: Lifecycle {
+            transfers: vec![OpenTransfer {
+                transfer_id: TRANSFER,
+                range_id: RANGE,
+                from: MEMBER,
+                to: SIBLING,
+                epoch: 4,
+                role: TransferRole::Replica,
+                fenced: Some([0x5f; 32]),
+                completed: Some([0x60; 32]),
+            }],
+            deletion: Some(Deletion {
+                members: vec![(MEMBER, 9)],
+                fenced: vec![MEMBER],
+                committed: true,
+            }),
+            fills: vec![RangeFill {
+                fill_id: FILL,
+                range_id: RANGE,
+                member_id: MEMBER,
+                admitted: true,
+            }],
+        },
+        statements: vec![statement.sign(&secret)],
+        tombstones: vec![Tombstone {
+            member_id: MEMBER,
+            incarnation: 8,
+        }],
+        admin_number: 1,
+        retired: vec![RetiredRange {
+            range_id: PARENT,
+            lineage: Some(SIBLING),
+            split_key: "m".to_string(),
+            lower_id: RANGE,
+            upper_id: SIBLING,
+        }],
+    };
+    let mut other = snapshot.clone();
+    other.admin_number = 2;
+    let head = SignedSnapshot::sign(snapshot, REALM, &secret).expect("snapshot signs");
+    let conflict = SignedSnapshot::sign(other, REALM, &secret).expect("conflict signs");
+    let revision = head.snapshot.revision();
+    let event = |signed: &SignedSnapshot, seq: u64| AdminDocumentEvent {
+        event_id: EVENT,
+        target: AdminDocumentTarget::Distribution {
+            realm_id: REALM,
+            set_id,
+        },
+        origin_node_id: node(),
+        origin_seq: seq,
+        observed: AdminDocumentClock {
+            origins: BTreeMap::from([(node(), seq - 1)]),
+        },
+        actor: actor(),
+        op: AdminDocumentOperation::DistributionPublished {
+            snapshot: Box::new(signed.clone()),
+        },
+    };
+    let parked = ParkedEntry {
+        head: event(&head, 3),
+        conflict: Some(event(&conflict, 4)),
+    };
+    let view = DistributionView {
+        head,
+        conflict: Some(conflict),
+    };
+    let fence = LocalFence {
+        ranges: vec![RangeFence {
+            range_id: RANGE,
+            transfer_id: TRANSFER,
+            epoch: 4,
+            since_ms: 1_790_010_000_000,
+            uploads_open: true,
+        }],
+        deletion: Some([0x61; 32]),
+        closed: true,
+        copies: vec![(RANGE, 2)],
+    };
+    let purge = PurgeCursor {
+        uploads_done: true,
+        after: Some(vec![0x62; 4]),
+        done: false,
+    };
+    let clear = ClearCursor {
+        step: 2,
+        after: Some(vec![0x63; 4]),
+    };
+    let set_key = set_id.to_bytes();
+    let publisher = publisher_key(&node(), set_id);
+    vec![
+        sample(
+            "distribution record",
+            DISTRIBUTION_KEYSPACE,
+            &set_key,
+            &view.to_bytes().expect("record encodes"),
+        ),
+        sample(
+            "distribution publisher",
+            DISTRIBUTION_PUBLISHER_KEYSPACE,
+            &publisher,
+            &postcard::to_allocvec(&revision).expect("revision encodes"),
+        ),
+        sample("distribution catch up", CATCH_UP_KEYSPACE, &set_key, &[]),
+        sample(
+            "distribution lifecycle",
+            DISTRIBUTION_LIFECYCLE_KEYSPACE,
+            &set_key,
+            &[],
+        ),
+        sample(
+            "parked distribution",
+            DISTRIBUTION_PARKED_KEYSPACE,
+            &publisher,
+            &postcard::to_allocvec(&parked).expect("parked snapshot encodes"),
+        ),
+        sample(
+            "parked distribution index",
+            PARKED_INDEX_KEYSPACE,
+            &publisher,
+            &parked.number().to_be_bytes(),
+        ),
+        sample(
+            "distribution fence",
+            DISTRIBUTION_FENCE_KEYSPACE,
+            &LocalFence::key(set_id),
+            &fence.to_bytes().expect("fence encodes"),
+        ),
+        sample(
+            "distribution purge cursor",
+            DISTRIBUTION_PURGE_KEYSPACE,
+            &PurgeCursor::key(set_id, RANGE),
+            &purge.to_bytes().expect("purge cursor encodes"),
+        ),
+        sample(
+            "distribution clear cursor",
+            DISTRIBUTION_PURGE_KEYSPACE,
+            &ClearCursor::key(set_id),
+            &clear.to_bytes().expect("clear cursor encodes"),
+        ),
+    ]
+}
+
 /// Writes the golden file of the current number on request, and never over an existing one.
 fn write_golden(path: &Path, samples: &[Sample]) {
     assert!(
@@ -1502,6 +1751,28 @@ fn relationship() -> SyncRelationship {
                 consecutive_failures: 4,
             },
         },
+    }
+}
+
+/// The root of the sample distributed bucket; this node publishes its revisions.
+fn set_root() -> SetRoot {
+    SetRoot {
+        publisher: node(),
+        owner_group: GROUP,
+        nonce: [0x5b; 16],
+    }
+}
+
+/// The lower key range of the sample distributed bucket, split from an earlier range.
+fn key_range() -> KeyRange {
+    KeyRange {
+        range_id: RANGE,
+        lower: String::new(),
+        upper: Some("m".to_string()),
+        lineage: Some(PARENT),
+        coordinator: MEMBER,
+        epoch: 4,
+        replicas: vec![MEMBER],
     }
 }
 
