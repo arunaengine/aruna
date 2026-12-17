@@ -14,7 +14,7 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, BACKEND_IMPORT_KEYSPACE, BACKEND_INDEX_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
     BLOB_VERSIONS_KEYSPACE, GROUP_KEYSPACE, IMPORTED_OBJECT_KEYSPACE, MANAGED_COPY_KEYSPACE,
-    REALM_CONFIG_KEYSPACE, RENAMED_ROW_KEYSPACE,
+    REALM_CONFIG_KEYSPACE, RENAMED_ROW_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
 };
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
@@ -36,7 +36,7 @@ use aruna_ops_data::s3::bucket::storage_move::StartMoveOperation;
 use aruna_ops_data::s3::object::delete::DeleteObjectInput;
 use aruna_ops_data::testing::import_rule;
 use aruna_ops_data::transfer::broken::{CleanBrokenOperation, Cleaned};
-use aruna_ops_identity::groups::backends::index_key;
+use aruna_ops_identity::groups::backends::{backend_key, index_key};
 use aruna_runner::driver::drive;
 use ulid::Ulid;
 
@@ -164,10 +164,12 @@ async fn register_link(context: &TestContext, key: &str, version_id: Ulid) {
     let prefix = VersionKey::object_prefix(BUCKET, key).unwrap();
     let path = file.backend_path.as_bytes();
     let index = [&rule.import_id.to_bytes()[..], &prefix[..], path].concat();
+    let record_key = backend_key(backend_id).to_vec();
     let link = index_key(context.group_id, backend_id).to_vec();
     let rule_key = rule.key().to_vec();
     let object_row = object_key(rule.import_id, &file.backend_path).to_vec();
     let rows = [
+        (STORAGE_BACKEND_KEYSPACE, record_key, record.to_bytes()),
         (BACKEND_INDEX_KEYSPACE, link, record.to_bytes()),
         (BACKEND_IMPORT_KEYSPACE, rule_key, rule.to_bytes()),
         (RENAMED_ROW_KEYSPACE, index, file.to_bytes()),
@@ -363,7 +365,8 @@ async fn second_copy_kept() {
 
 #[tokio::test]
 async fn disabled_link_kept() {
-    // The linked second file of a lost version stays readable on its disabled storage.
+    // The linked second file of a lost version stays readable on its disabled storage. The test
+    // node holds no credentials for that storage, so the probe cannot tell and the version stays.
     let context = setup_context().await;
     let lost = put(&context, "genes/b.faa.gz", b"lost research data").await;
     lose_blob(&context, "genes/b.faa.gz", lost).await;

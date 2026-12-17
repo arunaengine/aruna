@@ -867,8 +867,8 @@ cannot overlap inside the same bucket or reuse the default rule's bucket, and ex
 are capped at 1024 bytes. Running `/data/buckets/{bucket}/storage/check` flags entries whose backing
 file disappeared, and cleanup removes those dangling entries. Cleanup checks each file again first
 with an existence request that reads no bytes. It keeps files found at their place again, versions
-with another registered copy, release crates and the versions they pin, and every version on a
-User node.
+whose bytes another place may still hold, release crates and the versions they pin, and every
+version on a User node or on a node the realm config does not list.
 
 ### Referenced files vs. snapshots
 
