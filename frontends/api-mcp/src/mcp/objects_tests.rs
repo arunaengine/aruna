@@ -117,9 +117,36 @@ async fn self_move_refused() {
     ));
 
     let input = Parameters(copy_input("same.md", "same.md"));
-    let refused = server.move_object(Extension(caller(&node.owner)), input);
-    let body = crate::mcp::refused(refused.await).structured_content.unwrap();
+    let moved = server.move_object(Extension(caller(&node.owner)), input);
+    let body = crate::mcp::refused(moved.await).structured_content.unwrap();
     assert_eq!(body["code"], "Bad request");
     assert_eq!(versions(&node, "same.md").await, before);
     assert_eq!(keys(&server, &node).await, ["same.md"]);
+}
+
+// A source that got a newer version after the copy read it keeps that version as its head, and
+// the conflict names the copy, which stays too.
+#[tokio::test]
+async fn changed_source_kept() {
+    let node = node_state().await;
+    seed(&node, "source.md").await;
+    let server = McpServer::new(node.state.clone());
+    let info = crate::lookup::bucket_info(&node.state, BUCKET)
+        .await
+        .unwrap();
+    let input = copy_input("source.md", "dest.md");
+    let copied = server.copy_here(&node.owner, &input, (&info, &info)).await;
+    let copied = copied.unwrap();
+    seed(&node, "source.md").await;
+    let newer = versions(&node, "source.md").await;
+    assert_eq!(newer.len(), 2);
+
+    let place = (&info, BUCKET, "source.md");
+    let kept = server.delete_source(&node.owner, place, &copied).await;
+    let body = crate::mcp::refused(kept).structured_content.unwrap();
+    assert_eq!(body["code"], "Conflict");
+    let message = body["error"].as_str().unwrap();
+    assert!(message.contains(&copied.version_id), "{message}");
+    assert_eq!(versions(&node, "source.md").await, newer);
+    assert_eq!(keys(&server, &node).await, ["dest.md", "source.md"]);
 }

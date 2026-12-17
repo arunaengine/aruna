@@ -30,6 +30,7 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
 use rmcp::{schemars, tool, tool_router};
 use serde::{Deserialize, Serialize};
+use ulid::Ulid;
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct DeleteInput {
@@ -137,7 +138,8 @@ impl McpServer {
         let place = (&info, input.bucket.as_str(), input.key.as_str());
         self.object_allowed(&auth, place, (Permission::WRITE, "write"), extras)
             .await?;
-        Ok(Json(self.delete_here(&auth, place).await?))
+        let deleted = self.delete_here(&auth, place, None).await;
+        Ok(Json(deleted.map_err(delete_error)?))
     }
 
     #[tool(
@@ -166,7 +168,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Move one object to a key of an ordinary bucket on the same node: copy it, then delete the source key with a delete marker. Needs READ and WRITE on the source and WRITE on the destination. Distributed buckets, buckets on different nodes and offered directories are refused. When the delete fails after the copy, the error names the copy, which stays.",
+        description = "Move one object to a key of an ordinary bucket on the same node: copy it, then delete the source key with a delete marker. Needs READ and WRITE on the source and WRITE on the destination. Distributed buckets, buckets on different nodes and offered directories are refused. The source key is deleted only while its newest version is still the one copied. When the source changed meanwhile or the delete fails, the source stays and the error names the copy, which stays too.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -208,16 +210,7 @@ impl McpServer {
         self.object_allowed(&auth, place, (Permission::WRITE, "write"), extras)
             .await?;
         let copied = self.copy_here(&auth, &input, (&source, &dest)).await?;
-        let deleted = self.delete_here(&auth, place).await.map_err(|_| {
-            explained(
-                ServerError::Conflict("source not deleted".to_string()),
-                format!(
-                    "the object was copied to {}/{} as version {}, but the source key was not \
-                     deleted; delete it with delete_object",
-                    copied.bucket, copied.key, copied.version_id
-                ),
-            )
-        })?;
+        let deleted = self.delete_source(&auth, place, &copied).await?;
         Ok(Json(MovedObject { copied, deleted }))
     }
 }
@@ -280,12 +273,14 @@ impl McpServer {
         Ok((source, dest))
     }
 
-    /// Writes a delete marker for `key` on this node and queues its replication.
+    /// Writes a delete marker for `key` on this node, with `head` only while that version is
+    /// the key's newest, and queues its replication.
     async fn delete_here(
         &self,
         auth: &AuthContext,
         (info, bucket, key): (&BucketInfo, &str, &str),
-    ) -> Result<DeletedObject, CallToolResult> {
+        head: Option<Ulid>,
+    ) -> Result<DeletedObject, DeleteObjectError> {
         let input = DeleteObjectInput {
             bucket: bucket.to_string(),
             key: key.to_string(),
@@ -296,12 +291,16 @@ impl McpServer {
             deleted_by: auth.user_id,
         };
         let restrictions = auth.path_restrictions.clone();
-        let build =
-            || DeleteObjectOperation::new(input.clone()).with_restrictions(restrictions.clone());
+        let build = || {
+            let delete =
+                DeleteObjectOperation::new(input.clone()).with_restrictions(restrictions.clone());
+            match head {
+                Some(head) => delete.with_head(head),
+                None => delete,
+            }
+        };
         let context = self.state.get_ctx();
-        let result = drive_retry(build, &context, key.as_bytes())
-            .await
-            .map_err(delete_error)?;
+        let result = drive_retry(build, &context, key.as_bytes()).await?;
         let (bucket, key) = (bucket.to_string(), key.to_string());
         let marker = result.delete_marker;
         let (version_id, queued) = (result.version_id, (bucket.clone(), key.clone()));
@@ -321,6 +320,41 @@ impl McpServer {
             delete_marker: marker,
             node_id: self.state.get_node_id().to_string(),
         })
+    }
+
+    /// Deletes the source of a move only while its head is still the copied version. Otherwise
+    /// the source stays, and the error names the copy.
+    async fn delete_source(
+        &self,
+        auth: &AuthContext,
+        place: (&BucketInfo, &str, &str),
+        copied: &CopiedObject,
+    ) -> Result<DeletedObject, CallToolResult> {
+        let copy = format!(
+            "the object was copied to {}/{} as version {}",
+            copied.bucket, copied.key, copied.version_id
+        );
+        let source = copied.source_version_id.as_deref();
+        let deleted = match source.map(Ulid::from_string) {
+            Some(Ok(head)) => Some(self.delete_here(auth, place, Some(head)).await),
+            _ => None,
+        };
+        match deleted {
+            Some(Ok(deleted)) => Ok(deleted),
+            Some(Err(DeleteObjectError::VersionChanged)) => Err(explained(
+                ServerError::Conflict("source changed".to_string()),
+                format!(
+                    "{copy}, but a newer version of the source was written meanwhile, so the \
+                     source key stays"
+                ),
+            )),
+            _ => Err(explained(
+                ServerError::Conflict("source not deleted".to_string()),
+                format!(
+                    "{copy}, but the source key was not deleted; delete it with delete_object"
+                ),
+            )),
+        }
     }
 
     /// Copies the source to the destination on this node and queues the new version's
