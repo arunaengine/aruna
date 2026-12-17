@@ -825,6 +825,7 @@ mod tests {
     use super::*;
     use aruna_core::calls::ChildOutcome;
     use aruna_core::errors::BlobError;
+    use aruna_core::events::Event;
     use aruna_core::keyspaces::BUCKET_RELEASE_KEYSPACE;
     use aruna_core::structs::checksum::HASH_BLAKE3;
     use aruna_core::structs::storage::blob::{BackendRef, ManagedCopyState};
@@ -942,12 +943,28 @@ mod tests {
         (clean, key)
     }
 
-    /// A cleaner whose copy is still broken, has no other copy and now checks the releases.
-    fn pin_checking() -> (CleanBrokenOperation, VersionKey) {
+    /// A cleaner whose copy is still broken and that now looks for another copy under the
+    /// bucket's import rules.
+    fn copies_asked() -> (CleanBrokenOperation, VersionKey) {
         let (mut clean, key) = rechecking(BrokenReason::MissingBlob);
         let broken = Ok(CheckOutcome::Broken(BrokenReason::MissingBlob));
         let turn = clean.next(answer::<_, CheckVersionError>(broken));
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        let rules = ListImportsOperation::new(template().group_id);
+        assert_eq!(turn, Ok(Next::Call(IoCall::child(rules))));
+        let mut other = import_rule();
+        other.bucket = "other".to_string();
+        let rules = vec![import_rule(), other];
+        let turn = clean.next(answer::<_, ImportRuleError>(Ok(rules)));
+        // Only the rules of the cleaned bucket reach the lookup.
+        let version = broken_row(BrokenReason::MissingBlob).version;
+        let copies = OtherCopiesOperation::new(&key, &version, vec![import_rule()]);
+        assert_eq!(turn, Ok(Next::Call(IoCall::child(copies))));
+        (clean, key)
+    }
+
+    /// A cleaner whose copy is still broken, has no other copy and now checks the releases.
+    fn pin_checking() -> (CleanBrokenOperation, VersionKey) {
+        let (mut clean, key) = copies_asked();
         let turn = clean.next(answer::<_, MigrationError>(Ok(false)));
         assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
         let turn = clean.next(answer::<_, GetBucketError>(Ok(bucket())));
@@ -955,15 +972,15 @@ mod tests {
         (clean, key)
     }
 
-    /// A file with the version's bytes at `path` on the storage of the group's import rule.
-    fn location(path: &str) -> BackendLocation {
+    /// A linked file with the version's bytes at `path` on the storage of the import rule.
+    fn location(path: &str, seed: u8) -> BackendLocation {
         BackendLocation {
             backend: BackendRef::Group(import_rule().backend_id),
             storage_class: None,
             root: "/data".to_string(),
-            storage_bucket: "store".to_string(),
+            storage_bucket: String::new(),
             backend_path: path.to_string(),
-            ulid: Ulid::from_bytes([8; 16]),
+            ulid: Ulid::from_bytes([seed; 16]),
             format: StoredFormat::default(),
             created_by: Default::default(),
             created_at: SystemTime::UNIX_EPOCH,
@@ -974,15 +991,37 @@ mod tests {
         }
     }
 
-    /// A copy lookup of the version with `own` as the object its location row names, and the
+    /// A version with these bytes on the import rule's storage, imported from `origin`.
+    fn linked_version(encoding: EncodingClass, origin: Option<&str>) -> BlobVersion {
+        let mut version = BlobVersion::materialized(
+            [4; 32],
+            BackendRef::Group(import_rule().backend_id),
+            encoding,
+            SystemTime::UNIX_EPOCH,
+            Default::default(),
+            None,
+        );
+        version.origin = origin.map(|path| VersionOrigin::Storage {
+            backend_id: import_rule().backend_id,
+            key: path.to_string(),
+            job_id: None,
+        });
+        version
+    }
+
+    fn version_key(seed: u8) -> VersionKey {
+        VersionKey::new("bucket", "genes/a.faa", Ulid::from_bytes([seed; 16]))
+    }
+
+    /// A copy lookup of `version` with `own` as the object its location row names, and the
     /// answer to its `managed` registrations.
     fn looking(
+        version: &BlobVersion,
         own: Option<&BackendLocation>,
         managed: Vec<BackendLocation>,
     ) -> (OtherCopiesOperation, Turn<bool>) {
-        let key = VersionKey::new("bucket", "genes/a.faa", Ulid::from_bytes([7; 16]));
-        let version = linked_version();
-        let mut copies = OtherCopiesOperation::new(import_rule().group_id, &key, &version);
+        let key = version_key(7);
+        let mut copies = OtherCopiesOperation::new(&key, version, vec![import_rule()]);
         assert!(matches!(copies.first(), Ok(Next::Call(IoCall::Read(_)))));
         let own = own.map(|own| Value::from(own.to_bytes().unwrap()));
         let turn = copies.next(IoResult::Values(vec![own]));
@@ -1001,60 +1040,53 @@ mod tests {
         (copies, turn)
     }
 
-    /// The version under test: raw bytes on the storage of the group's import rule.
-    fn linked_version() -> BlobVersion {
-        BlobVersion::materialized(
-            [4; 32],
-            BackendRef::Group(import_rule().backend_id),
-            EncodingClass::Raw,
-            SystemTime::UNIX_EPOCH,
-            Default::default(),
-            None,
-        )
-    }
-
-    /// Answers the group's import rules, then the linked copies lookup with the registered
-    /// `files`.
-    fn linked(
-        mut copies: OtherCopiesOperation,
-        files: Vec<BackendLocation>,
-    ) -> (OtherCopiesOperation, Turn<bool>) {
-        let rules = vec![import_rule()];
-        let turn = copies.next(answer::<_, ImportRuleError>(Ok(rules.clone())));
-        let key = VersionKey::new("bucket", "genes/a.faa", Ulid::from_bytes([7; 16]));
-        let place = (key.bucket.as_str(), key.key.as_str());
-        let lookup = SecondCopiesOperation::for_rules(&rules, place, &[key.version_id]);
-        assert_eq!(turn, Ok(Next::Call(IoCall::child(lookup.unwrap()))));
-        let prefix = VersionKey::object_prefix(&key.bucket, &key.key).unwrap();
-        let found: Vec<SecondCopy> = (files.into_iter())
-            .map(|file| {
-                let path = file.backend_path.as_bytes();
-                let index = [&import_rule().import_id.to_bytes()[..], &prefix[..], path].concat();
-                (file, Key::from(index), key.version_id)
-            })
-            .collect();
-        let turn = copies.next(answer::<_, ImportRowsError>(Ok(found)));
-        (copies, turn)
-    }
-
-    /// Answers the key's versions, this one and another with the same record, then the copy
-    /// unification with `found`.
-    fn unified(mut copies: OtherCopiesOperation, found: Vec<Duplicate>) -> Turn<bool> {
-        let version = linked_version().to_bytes().unwrap();
-        let ids = [Ulid::from_bytes([7; 16]), Ulid::from_bytes([9; 16])];
-        let rows: Vec<(Key, Value)> = (ids.iter())
-            .map(|id| {
-                let row = VersionKey::new("bucket", "genes/a.faa", *id);
-                let row = row.to_bytes().unwrap();
-                (Key::from(row), Value::from(version.clone()))
+    /// Answers the page of the key's `versions`, then expects the linked copy lookup of `ids`.
+    fn paged(
+        copies: &mut OtherCopiesOperation,
+        versions: Vec<(u8, BlobVersion)>,
+        ids: &[u8],
+    ) -> Turn<bool> {
+        let rows: Vec<(Key, Value)> = (versions.into_iter())
+            .map(|(seed, version)| {
+                let row = version_key(seed).to_bytes().unwrap();
+                (Key::from(row), Value::from(version.to_bytes().unwrap()))
             })
             .collect();
         let turn = copies.next(IoResult::Page { rows, next: None });
-        let readers = ids.iter().map(|id| (*id, version.clone())).collect();
+        let ids: Vec<Ulid> = ids.iter().map(|seed| Ulid::from_bytes([*seed; 16])).collect();
         let place = ("bucket", "genes/a.faa");
-        let lookup = DuplicatesOperation::with_rules(vec![import_rule()], place, readers);
-        assert_eq!(turn, Ok(Next::Call(IoCall::child(lookup))));
-        copies.next(answer::<_, MigrationError>(Ok(found)))
+        let lookup = SecondCopiesOperation::for_rules(&[import_rule()], place, &ids);
+        assert_eq!(turn, Ok(Next::Call(IoCall::child(lookup.unwrap()))));
+        turn
+    }
+
+    /// Answers the linked copy lookup with `files`, each registered for the version `seed`.
+    fn linked(copies: &mut OtherCopiesOperation, files: Vec<(BackendLocation, u8)>) -> Turn<bool> {
+        let prefix = VersionKey::object_prefix("bucket", "genes/a.faa").unwrap();
+        let found: Vec<SecondCopy> = (files.into_iter())
+            .map(|(file, seed)| {
+                let path = file.backend_path.as_bytes();
+                let index = [&import_rule().import_id.to_bytes()[..], &prefix[..], path].concat();
+                (file, Key::from(index), Ulid::from_bytes([seed; 16]))
+            })
+            .collect();
+        copies.next(answer::<_, ImportRowsError>(Ok(found)))
+    }
+
+    /// Expects `turn` to probe `probe` and answers it with `presence`.
+    fn probed(
+        copies: &mut OtherCopiesOperation,
+        turn: Turn<bool>,
+        (probe, own): (Probe, Option<&BackendLocation>),
+        presence: Presence,
+    ) -> Turn<bool> {
+        let expected = ProbeCopyOperation::new(probe, &[import_rule()], own);
+        assert_eq!(turn, Ok(Next::Call(IoCall::child(expected))));
+        copies.next(answer::<_, MigrationError>(Ok(presence)))
+    }
+
+    fn blob_event(event: BlobEvent) -> IoResult {
+        IoResult::Event(Box::new(Event::blob(event)))
     }
 
     #[test]
@@ -1154,11 +1186,8 @@ mod tests {
 
     #[test]
     fn other_copy_kept() {
-        // A registered copy of the version may still hold its bytes, so nothing is deleted.
-        let (mut clean, _) = rechecking(BrokenReason::MissingBlob);
-        let broken = Ok(CheckOutcome::Broken(BrokenReason::MissingBlob));
-        let turn = clean.next(answer::<_, CheckVersionError>(broken));
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        // Another place may still hold the version's bytes, so nothing is deleted.
+        let (mut clean, _) = copies_asked();
         let expected = Cleaned {
             kept: 1,
             ..Cleaned::default()
@@ -1168,74 +1197,190 @@ mod tests {
     }
 
     #[test]
-    fn linked_copy_found() {
-        // The import registered the missing file and an intact second file for the version.
-        let own = location("raw/01J_a.faa");
-        let (copies, turn) = looking(Some(&own), vec![own.clone()]);
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-        let (_, found) = linked(copies, vec![own.clone(), location("raw/a.faa")]);
-        assert_eq!(found, Ok(Next::Done(true)));
-    }
-
-    #[test]
     fn managed_copy_found() {
         // The version's own registration and one on another local storage.
-        let own = location("raw/01J_a.faa");
+        let own = location("raw/a.faa~01", 1);
         let mut archived = own.clone();
         archived.backend = BackendRef::Node("archive".to_string());
-        let (_, turn) = looking(Some(&own), vec![own.clone(), archived]);
+        let version = linked_version(EncodingClass::Raw, None);
+        let (_, turn) = looking(&version, Some(&own), vec![own.clone(), archived]);
         assert_eq!(turn, Ok(Next::Done(true)));
     }
 
     #[test]
-    fn own_copy_only() {
-        let own = location("raw/01J_a.faa");
-        let (copies, _) = looking(Some(&own), vec![own.clone()]);
-        let (copies, turn) = linked(copies, vec![own]);
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Page { .. }))));
-        assert_eq!(unified(copies, Vec::new()), Ok(Next::Done(false)));
-    }
-
-    #[test]
-    fn same_content_found() {
-        // Another version of the key reads a linked file with these bytes on the same storage,
-        // which the copy unification can hand to this version.
-        let own = location("raw/01J_a.faa");
-        let (copies, _) = looking(Some(&own), vec![own.clone()]);
-        let (copies, _) = linked(copies, vec![own.clone()]);
-        let duplicate = Duplicate {
-            key: "genes/a.faa".to_string(),
-            keep: location("raw/a.faa"),
-            copies: vec![own],
-            versions: Vec::new(),
-            twins: Vec::new(),
-        };
-        assert_eq!(unified(copies, vec![duplicate]), Ok(Next::Done(true)));
-    }
-
-    #[test]
-    fn other_content_ignored() {
-        let own = location("raw/01J_a.faa");
-        let (copies, _) = looking(Some(&own), vec![own.clone()]);
-        let (copies, _) = linked(copies, vec![own]);
-        let mut other = location("raw/b.faa");
-        other.hashes = HashMap::from([(HASH_BLAKE3.to_string(), vec![5u8; 32])]);
-        let duplicate = Duplicate {
-            key: "genes/a.faa".to_string(),
-            keep: other.clone(),
-            copies: vec![other],
-            versions: Vec::new(),
-            twins: Vec::new(),
-        };
-        assert_eq!(unified(copies, vec![duplicate]), Ok(Next::Done(false)));
-    }
-
-    #[test]
-    fn unknown_place_counts() {
-        // Without a location row a registered file may be the version's own intact copy.
-        let (copies, _) = looking(None, Vec::new());
-        let (_, found) = linked(copies, vec![location("raw/01J_a.faa")]);
+    fn linked_file_found() {
+        // The import registered the lost file and an intact second file for the version.
+        let own = location("raw/a.faa~01", 1);
+        let version = linked_version(EncodingClass::Raw, None);
+        let (mut copies, _) = looking(&version, Some(&own), vec![own.clone()]);
+        paged(&mut copies, vec![(7, version)], &[7]);
+        let second = location("raw/a.faa", 2);
+        let turn = linked(&mut copies, vec![(own.clone(), 7), (second.clone(), 7)]);
+        let probe = (Probe::File(second), Some(&own));
+        let found = probed(&mut copies, turn, probe, Presence::Present);
         assert_eq!(found, Ok(Next::Done(true)));
+    }
+
+    #[test]
+    fn shared_import_kept() {
+        // Two imported files with equal bytes share the older file's raw location. The older
+        // file is gone; the newer version's own file still holds the bytes.
+        let own = location("raw/x.txt~01", 1);
+        let older = linked_version(EncodingClass::Raw, Some("raw/x.txt~01"));
+        let newer = linked_version(EncodingClass::Raw, Some("raw/x.txt~02"));
+        let (mut copies, _) = looking(&newer, Some(&own), vec![own.clone()]);
+        paged(&mut copies, vec![(9, older), (7, newer)], &[7, 9]);
+        let turn = linked(&mut copies, Vec::new());
+        let origin = Probe::Origin {
+            backend_id: import_rule().backend_id,
+            path: "raw/x.txt~02".to_string(),
+            version_id: Ulid::from_bytes([7; 16]),
+        };
+        let probe = (origin, Some(&own));
+        let found = probed(&mut copies, turn, probe, Presence::Present);
+        assert_eq!(found, Ok(Next::Done(true)));
+    }
+
+    #[test]
+    fn lost_duplicates_deleted() {
+        // Another version reads a file with the same bytes; it and its origin are gone too.
+        let own = location("raw/a.faa~07", 7);
+        let id = own.ulid;
+        let version = linked_version(EncodingClass::Plain { location: id }, None);
+        let plain = EncodingClass::Plain {
+            location: Ulid::from_bytes([2; 16]),
+        };
+        let other = linked_version(plain, Some("raw/a.faa"));
+        let row = other.location_key().unwrap();
+        let (mut copies, _) = looking(&version, Some(&own), vec![own.clone()]);
+        paged(&mut copies, vec![(7, version), (9, other)], &[7, 9]);
+        let turn = linked(&mut copies, Vec::new());
+        let probe = (Probe::Row(row), Some(&own));
+        let turn = probed(&mut copies, turn, probe, Presence::Absent);
+        let origin = Probe::Origin {
+            backend_id: import_rule().backend_id,
+            path: "raw/a.faa".to_string(),
+            version_id: Ulid::from_bytes([9; 16]),
+        };
+        let probe = (origin, Some(&own));
+        let found = probed(&mut copies, turn, probe, Presence::Absent);
+        assert_eq!(found, Ok(Next::Done(false)));
+    }
+
+    #[test]
+    fn unknown_probe_kept() {
+        let own = location("raw/a.faa~01", 1);
+        let version = linked_version(EncodingClass::Raw, None);
+        let (mut copies, _) = looking(&version, Some(&own), vec![own.clone()]);
+        paged(&mut copies, vec![(7, version)], &[7]);
+        let second = location("raw/a.faa", 2);
+        let turn = linked(&mut copies, vec![(second.clone(), 7)]);
+        let probe = (Probe::File(second), Some(&own));
+        let found = probed(&mut copies, turn, probe, Presence::Unknown);
+        assert_eq!(found, Ok(Next::Done(true)));
+    }
+
+    #[test]
+    fn node_copy_unpaged() {
+        // A version on node storage shares no linked file, so the key's versions stay unread.
+        let version = broken_row(BrokenReason::MissingBlob).version;
+        let (_, turn) = looking(&version, None, Vec::new());
+        let place = ("bucket", "genes/a.faa");
+        let ids = [Ulid::from_bytes([7; 16])];
+        let lookup = SecondCopiesOperation::for_rules(&[import_rule()], place, &ids);
+        assert_eq!(turn, Ok(Next::Call(IoCall::child(lookup.unwrap()))));
+    }
+
+    #[test]
+    fn origin_file_present() {
+        let path = "raw/x.txt~02";
+        let probe = Probe::Origin {
+            backend_id: import_rule().backend_id,
+            path: path.to_string(),
+            version_id: Ulid::from_bytes([7; 16]),
+        };
+        let mut probe = ProbeCopyOperation::new(probe, &[import_rule()], None);
+        let record = object_key(import_rule().import_id, path);
+        let reads = IoCall::Read(vec![(IMPORTED_OBJECT_KEYSPACE, record)]);
+        assert_eq!(probe.first(), Ok(Next::Call(reads)));
+        let object = ImportedObject::written(Ulid::from_bytes([7; 16]), path.to_string(), 4, None);
+        let object = Value::from(object.to_bytes().unwrap());
+        let turn = probe.next(IoResult::Values(vec![Some(object)]));
+        let storage = backend_key(import_rule().backend_id);
+        let storage = read_row(STORAGE_BACKEND_KEYSPACE, storage);
+        assert_eq!(turn, Ok(Next::Call(storage)));
+        let turn = probe.next(IoResult::Values(vec![Some(Value::from(vec![1]))]));
+        assert!(matches!(
+            &turn,
+            Ok(Next::Call(IoCall::Effect(effect)))
+                if matches!(effect.as_ref().as_blob(), Some(BlobEffect::StatPlain { .. }))
+        ));
+        let stat = blob_event(BlobEvent::PlainStat {
+            exists: true,
+            version: None,
+        });
+        assert_eq!(probe.next(stat), Ok(Next::Done(Presence::Present)));
+    }
+
+    #[test]
+    fn origin_given_away() {
+        // The import record of the path now names another version, which holds other bytes.
+        let path = "raw/x.txt~02";
+        let probe = Probe::Origin {
+            backend_id: import_rule().backend_id,
+            path: path.to_string(),
+            version_id: Ulid::from_bytes([7; 16]),
+        };
+        let mut probe = ProbeCopyOperation::new(probe, &[import_rule()], None);
+        probe.first().unwrap();
+        let object = ImportedObject::written(Ulid::from_bytes([9; 16]), path.to_string(), 4, None);
+        let object = Value::from(object.to_bytes().unwrap());
+        let turn = probe.next(IoResult::Values(vec![Some(object)]));
+        assert_eq!(turn, Ok(Next::Done(Presence::Absent)));
+    }
+
+    #[test]
+    fn row_file_absent() {
+        let other = location("raw/a.faa", 2);
+        let row = linked_version(EncodingClass::Raw, None).location_key().unwrap();
+        let mut probe = ProbeCopyOperation::new(Probe::Row(row), &[], None);
+        assert!(matches!(probe.first(), Ok(Next::Call(IoCall::Read(_)))));
+        let file = Value::from(other.to_bytes().unwrap());
+        let turn = probe.next(IoResult::Values(vec![Some(file)]));
+        let storage = backend_key(import_rule().backend_id);
+        let storage = read_row(STORAGE_BACKEND_KEYSPACE, storage);
+        assert_eq!(turn, Ok(Next::Call(storage)));
+        let turn = probe.next(IoResult::Values(vec![Some(Value::from(vec![1]))]));
+        assert!(matches!(
+            &turn,
+            Ok(Next::Call(IoCall::Effect(effect)))
+                if matches!(effect.as_ref().as_blob(), Some(BlobEffect::StatCopy { .. }))
+        ));
+        let stat = blob_event(BlobEvent::CopyStat { exists: false });
+        assert_eq!(probe.next(stat), Ok(Next::Done(Presence::Absent)));
+    }
+
+    #[test]
+    fn removed_storage_absent() {
+        // A storage whose record is gone holds none of its files any more.
+        let file = Probe::File(location("raw/a.faa", 2));
+        let mut probe = ProbeCopyOperation::new(file, &[], None);
+        probe.first().unwrap();
+        let turn = probe.next(IoResult::Values(vec![None]));
+        assert_eq!(turn, Ok(Next::Done(Presence::Absent)));
+    }
+
+    #[test]
+    fn stat_error_unknown() {
+        let file = Probe::File(location("raw/a.faa", 2));
+        let mut probe = ProbeCopyOperation::new(file, &[], None);
+        probe.first().unwrap();
+        probe
+            .next(IoResult::Values(vec![Some(Value::from(vec![1]))]))
+            .unwrap();
+        let error = BlobError::ReadError("timed out".to_string());
+        let turn = probe.next(blob_event(BlobEvent::Error(error)));
+        assert_eq!(turn, Ok(Next::Done(Presence::Unknown)));
     }
 
     #[test]
