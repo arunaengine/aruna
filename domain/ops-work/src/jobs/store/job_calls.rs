@@ -367,6 +367,8 @@ pub struct RunSuccess {
     pub result: JobResultPayload,
     pub progress: JobProgress,
     pub now_ms: u64,
+    /// What the run could not keep, such as its logs; stored as its last error, no verdict.
+    pub note: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1112,7 +1114,7 @@ fn succeed(record: &mut JobRecord, success: &RunSuccess) {
     record.updated_at_ms = success.now_ms;
     record.progress = success.progress.clone();
     record.result = Some(success.result.clone());
-    record.last_error = None;
+    record.last_error = success.note.clone().map(JobError::retryable);
     record.claim = None;
 }
 
