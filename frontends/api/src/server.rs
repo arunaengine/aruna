@@ -453,7 +453,10 @@ mod tests {
                  {{interface=\"rest\",method=\"GET\",code=\"{code}\"}} 1"
             )
         };
-        assert!(body.contains(&counted(admitted.status().as_u16())), "{body}");
+        assert!(
+            body.contains(&counted(admitted.status().as_u16())),
+            "{body}"
+        );
         assert!(body.contains(&counted(429)), "{body}");
         let duration = "aruna_http_request_duration_seconds_count\
                         {interface=\"rest\",op=\"/api/v1/system/info\"} 2";

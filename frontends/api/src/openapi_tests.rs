@@ -1189,7 +1189,11 @@ fn documents_cursor_refusals() {
     ] {
         let refused = &doc["paths"][path]["get"]["responses"]["400"];
         let schema = &refused["content"]["application/json"]["schema"]["$ref"];
-        assert_eq!(schema, &json!("#/components/schemas/ErrorResponse"), "{path}");
+        assert_eq!(
+            schema,
+            &json!("#/components/schemas/ErrorResponse"),
+            "{path}"
+        );
     }
 }
 
