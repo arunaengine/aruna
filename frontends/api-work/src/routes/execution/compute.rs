@@ -29,7 +29,7 @@ use utoipa_axum::routes;
 
 use crate::auth::RealmAuth;
 use crate::auth::ensure_permission;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::actor;
 use crate::routes::info::TelemetryState;
 use crate::server::state::ServerState;
@@ -342,7 +342,7 @@ node serves the call and every other node relays it to one.
             "catch_up_after_ms": 300000,
             "session_idle_after_ms": 1800000
         })),
-        (status = 400, description = "A malformed group id, a duplicate directed link or group entry, an empty or oversized location, a zero bandwidth, a zero witness delay, a zero catch-up wait, or a zero session idle timeout", body = ErrorResponse),
+        (status = 400, description = "Malformed body, a malformed group id, a duplicate directed link or group entry, an empty or oversized location, a zero bandwidth, a zero witness delay, a zero catch-up wait, or a zero session idle timeout", body = ErrorResponse),
         (status = 403, description = "No WRITE on the realm configuration path, or a token of another realm", body = ErrorResponse),
         (status = 404, description = "This node holds no configuration document for its realm", body = ErrorResponse),
         (status = 409, description = "Another update of the realm configuration won the race; the caller may retry with the same body", body = ErrorResponse),
@@ -353,7 +353,7 @@ node serves the call and every other node relays it to one.
 pub async fn put_compute_config(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<ComputeConfigBody>,
+    JsonBody(request): JsonBody<ComputeConfigBody>,
 ) -> ServerResult<Json<ComputeConfigBody>> {
     // Request policies live at this boundary; the operation only checks roles.
     let auth = require_config_admin(&state, auth, Permission::WRITE).await?;
@@ -579,6 +579,7 @@ pub async fn get_compute_snapshots(
             "draining": true,
             "changed": true
         })),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "No WRITE on the realm configuration path, or a token of another realm", body = ErrorResponse),
         (status = 503, description = "The advertisement could not be republished; retryable", body = ErrorResponse)
     ),
@@ -587,7 +588,7 @@ pub async fn get_compute_snapshots(
 pub async fn set_compute_drain(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<DrainRequest>,
+    JsonBody(request): JsonBody<DrainRequest>,
 ) -> ServerResult<(StatusCode, Json<DrainResponse>)> {
     let auth = require_config_admin(&state, auth, Permission::WRITE).await?;
     let context = state.get_ctx();

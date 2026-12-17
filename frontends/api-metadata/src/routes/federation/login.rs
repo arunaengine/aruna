@@ -5,7 +5,7 @@
 
 use crate::auth::UnrestrictedAuth;
 use crate::auth::{CreateSessionResponse, unix_rfc3339};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_secs;
 use aruna_core::federation::{RealmDescriptor, Signed};
@@ -151,7 +151,7 @@ sessions and other session kinds are refused, so a login cannot chain to a third
         "signer": "Realm",
         "signature": "<hex ed25519 signature>"
     })),
-        (status = 400, description = "A malformed nonce, or a descriptor that does not verify", body = ErrorResponse),
+        (status = 400, description = "Malformed body, a malformed nonce, or a descriptor that does not verify", body = ErrorResponse),
         (status = 403, description = "Not an unrestricted portal session of a local user, or the user is deactivated", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -159,7 +159,7 @@ sessions and other session kinds are refused, so a login cannot chain to a third
 pub async fn create_login_handoff(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(request): Json<LoginHandoffRequest>,
+    JsonBody(request): JsonBody<LoginHandoffRequest>,
 ) -> ServerResult<Json<Signed<LoginHandoff>>> {
     let nonce_valid = hex::decode(&request.nonce).is_ok_and(|bytes| bytes.len() == SECRET_LEN);
     if !nonce_valid {
@@ -243,7 +243,7 @@ pub async fn create_login_handoff(
                 "linked": false,
                 "account_hint": true
             })),
-        (status = 400, description = "A malformed secret", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or a malformed secret", body = ErrorResponse),
         (status = 403, description = "The handoff was refused, this realm has no federation settings, or the login was cut off here moments ago; code `handoff_rejected`, `federation_disabled` or `login_cut_off`", body = ErrorResponse),
         (status = 409, description = "The user already holds 256 active sessions here", body = ErrorResponse)
     )
@@ -252,7 +252,7 @@ pub async fn create_federated_session(
     State(state): State<Arc<ServerState>>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
-    Json(request): Json<FederatedSessionRequest>,
+    JsonBody(request): JsonBody<FederatedSessionRequest>,
 ) -> ServerResult<(StatusCode, Json<FederatedSessionResponse>)> {
     let peer = connect.map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |Extension(info)| {
         info.0.ip()
@@ -487,7 +487,7 @@ mod tests {
             State(state.clone()),
             None,
             HeaderMap::new(),
-            Json(FederatedSessionRequest {
+            JsonBody(FederatedSessionRequest {
                 handoff,
                 secret: hex::encode(secret),
             }),
@@ -516,7 +516,7 @@ mod tests {
             Extension(Some(crate::auth::ValidatedBearer::new_for_test(
                 created.session.token,
             ))),
-            Json(CreateSessionRequest {
+            JsonBody(CreateSessionRequest {
                 kind: "portal".to_string(),
                 label: None,
                 expires_in_seconds: None,
@@ -585,7 +585,7 @@ mod tests {
         let error = create_login_handoff(
             State(state.clone()),
             UnrestrictedAuth(federated),
-            Json(request()),
+            JsonBody(request()),
         )
         .await
         .unwrap_err();
@@ -599,7 +599,7 @@ mod tests {
         let Json(signed) = create_login_handoff(
             State(state.clone()),
             UnrestrictedAuth(local),
-            Json(request()),
+            JsonBody(request()),
         )
         .await
         .unwrap();

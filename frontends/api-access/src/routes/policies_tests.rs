@@ -121,7 +121,7 @@ async fn stores_and_enforces() {
     let (_, Json(stored)) = set_realm_policies(
         State(fx.state.clone()),
         RealmAuth(fx.admin.clone()),
-        Json(body(
+        JsonBody(body(
             "permission == 'write' && path.contains('/admin/roles')",
         )),
     )
@@ -148,7 +148,7 @@ async fn stale_hash_conflicts() {
     let result = set_realm_policies(
         State(fx.state.clone()),
         RealmAuth(fx.admin.clone()),
-        Json(request),
+        JsonBody(request),
     )
     .await;
     assert!(matches!(result, Err(ServerError::Conflict(_))));
@@ -173,7 +173,7 @@ async fn group_authz_boundary() {
         State(fx.state.clone()),
         RealmAuth(fx.admin.clone()),
         Path(group.group_id.to_string()),
-        Json(body("permission == 'write'")),
+        JsonBody(body("permission == 'write'")),
     )
     .await
     .unwrap();
@@ -189,7 +189,7 @@ async fn group_authz_boundary() {
         State(fx.state.clone()),
         RealmAuth(stranger),
         Path(group.group_id.to_string()),
-        Json(body("true")),
+        JsonBody(body("true")),
     )
     .await;
     assert!(matches!(result, Err(ServerError::Forbidden)));
@@ -201,7 +201,7 @@ async fn validate_reports_unknowns() {
     let (_, Json(result)) = validate_policy(
         State(fx.state.clone()),
         RealmAuth(fx.admin.clone()),
-        Json(ValidatePolicyRequest {
+        JsonBody(ValidatePolicyRequest {
             kind: "deny".to_string(),
             when: None,
             expression: "mystery(body.kind) && unknown_var".to_string(),
@@ -238,7 +238,7 @@ async fn validate_needs_admin() {
     let result = validate_policy(
         State(fx.state.clone()),
         RealmAuth(stranger),
-        Json(ValidatePolicyRequest {
+        JsonBody(ValidatePolicyRequest {
             kind: "deny".to_string(),
             when: None,
             expression: "true".to_string(),
@@ -255,7 +255,7 @@ async fn traces_candidates() {
     let (_, Json(run)) = dry_run_policy(
         State(fx.state.clone()),
         RealmAuth(fx.admin.clone()),
-        Json(DryRunRequest {
+        JsonBody(DryRunRequest {
             path: "/r/g/x/data/y".to_string(),
             permission: "write".to_string(),
             user: None,
@@ -292,7 +292,7 @@ async fn rejects_oversized_expression() {
     let result = dry_run_policy(
         State(fx.state.clone()),
         RealmAuth(fx.admin.clone()),
-        Json(DryRunRequest {
+        JsonBody(DryRunRequest {
             path: "/r/g/x/data/y".to_string(),
             permission: "write".to_string(),
             user: None,
@@ -325,7 +325,7 @@ async fn deny_covers_routes() {
     let (_, Json(_stored)) = set_realm_policies(
         State(fx.state.clone()),
         RealmAuth(fx.admin.clone()),
-        Json(body("permission == 'write'")),
+        JsonBody(body("permission == 'write'")),
     )
     .await
     .unwrap();
@@ -368,7 +368,7 @@ async fn deny_covers_routes() {
     let denied = set_realm_policies(
         State(fx.state.clone()),
         RealmAuth(fx.admin.clone()),
-        Json(body("true")),
+        JsonBody(body("true")),
     )
     .await;
     assert!(matches!(denied, Err(ServerError::Forbidden)));
@@ -387,7 +387,7 @@ async fn requires_admin() {
     let result = set_realm_policies(
         State(fx.state.clone()),
         RealmAuth(stranger),
-        Json(body("true")),
+        JsonBody(body("true")),
     )
     .await;
     assert!(matches!(result, Err(ServerError::Forbidden)));

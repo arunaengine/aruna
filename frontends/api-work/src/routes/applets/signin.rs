@@ -29,7 +29,7 @@ use super::edge::{edge_auth, previewer};
 use super::wire::{AccessBody, GrantsBody};
 use super::{applet_error, applet_id, effective_hosting};
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::{PendingCode, ServerState};
 
 /// How long a sign-in code lives.
@@ -233,7 +233,7 @@ signed-in user.
     request_body = CodeRequest,
     responses(
         (status = 200, description = "The one-use code", body = CodeResponse),
-        (status = 400, description = "The host is not the applet's own host", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or the host is not the applet's own host", body = ErrorResponse),
         (status = 403, description = "A preview for someone who is neither creator nor approver", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
         (status = 503, description = "This node hosts no applets", body = ErrorResponse)
@@ -244,7 +244,7 @@ pub async fn signin_code(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<CodeRequest>,
+    JsonBody(body): JsonBody<CodeRequest>,
 ) -> ServerResult<Json<CodeResponse>> {
     let settings = effective_hosting(&state).await?.clone();
     let id = applet_id(&id)?;
@@ -321,6 +321,7 @@ pub struct RedeemResponse {
     request_body = RedeemRequest,
     responses(
         (status = 200, description = "The visitor session", body = RedeemResponse),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 401, description = "No valid edge key", body = ErrorResponse),
         (status = 404, description = "An unknown, used or expired code, or another host", body = ErrorResponse)
     )
@@ -328,7 +329,7 @@ pub struct RedeemResponse {
 pub async fn redeem_code(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(body): Json<RedeemRequest>,
+    JsonBody(body): JsonBody<RedeemRequest>,
 ) -> ServerResult<Json<RedeemResponse>> {
     edge_auth(&state, &headers)?;
     let settings = effective_hosting(&state).await?.clone();

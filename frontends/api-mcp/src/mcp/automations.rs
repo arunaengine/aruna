@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{JsonPayload, McpServer, request_auth, server_error};
 use crate::auth::{RealmAuth, UnrestrictedAuth};
-use crate::error::ServerError;
+use crate::error::{JsonBody, ServerError};
 use crate::routes::execution::automations::{events, lifecycle, records, run_wire, runs, wire};
 use aruna_core::structs::identity::auth::Permission;
 
@@ -154,7 +154,7 @@ impl McpServer {
         let (_, axum::Json(created)) = records::create_automation(
             State(self.state.clone()),
             UnrestrictedAuth(auth),
-            axum::Json(req),
+            JsonBody(req),
         )
         .await
         .map_err(server_error)?;
@@ -187,7 +187,7 @@ impl McpServer {
             State(self.state.clone()),
             UnrestrictedAuth(auth),
             Path(input.automation_id),
-            axum::Json(req),
+            JsonBody(req),
         )
         .await
         .map_err(server_error)?;
@@ -231,7 +231,7 @@ impl McpServer {
             State(self.state.clone()),
             RealmAuth(auth),
             Path(input.automation_id),
-            axum::Json(req),
+            JsonBody(req),
         )
         .await
         .map_err(server_error)?;
@@ -255,7 +255,7 @@ impl McpServer {
             State(self.state.clone()),
             UnrestrictedAuth(auth),
             Path(input.automation_id),
-            axum::Json(req),
+            JsonBody(req),
         )
         .await
         .map_err(server_error)?;
@@ -279,7 +279,7 @@ impl McpServer {
             State(self.state.clone()),
             UnrestrictedAuth(auth),
             Path(input.automation_id),
-            axum::Json(req),
+            JsonBody(req),
         )
         .await
         .map_err(server_error)?;
@@ -335,7 +335,7 @@ impl McpServer {
             State(self.state.clone()),
             UnrestrictedAuth(auth),
             Path(input.automation_id),
-            axum::Json(req),
+            JsonBody(req),
         )
         .await
         .map_err(server_error)?;
@@ -444,7 +444,7 @@ impl McpServer {
             State(self.state.clone()),
             UnrestrictedAuth(auth),
             Path(input.automation_id),
-            axum::Json(body),
+            JsonBody(body),
         )
         .await
         .map_err(server_error)?;

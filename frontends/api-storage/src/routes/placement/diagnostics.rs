@@ -4,7 +4,7 @@
 
 use super::{PolicyRefBody, SCAN_DEFAULT_LIMIT, decode_cursor};
 use crate::auth::RealmAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::structs::storage::blob::VersionKey;
@@ -252,7 +252,7 @@ the operation.
             "quarantined": 0,
             "cleared": true
         })),
-        (status = 400, description = "Unknown `action`, a release without an exact version, or a version that could not be parsed", body = ErrorResponse),
+        (status = 400, description = "Malformed body, unknown `action`, a release without an exact version, or a version that could not be parsed", body = ErrorResponse),
         (status = 403, description = "Token from another realm, or no WRITE on the realm-configuration path", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -260,7 +260,7 @@ the operation.
 pub async fn resolve_placement_quarantine(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<QuarantineResolveRequest>,
+    JsonBody(request): JsonBody<QuarantineResolveRequest>,
 ) -> ServerResult<Json<QuarantineResolveResponse>> {
     let release = quarantine_release(&request)?;
     let resolution = drive(

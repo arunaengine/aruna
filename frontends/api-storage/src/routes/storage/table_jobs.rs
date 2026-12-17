@@ -30,7 +30,7 @@ use utoipa_axum::routes;
 
 use super::query::{PlanReads, TableSource, admit_tables, readable_bucket, run_planning};
 use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission, permission_granted};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::jobs::{JobRequestError, RealmSubmit, submit_realm};
 use crate::routes::iceberg::refuse_table;
 use crate::routes::storage::writes::store_stream;
@@ -408,7 +408,7 @@ pub async fn submit_sql_job(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<SqlJobRequest>,
+    JsonBody(request): JsonBody<SqlJobRequest>,
 ) -> ServerResult<(StatusCode, Json<QueryJobAccepted>)> {
     let output = crate::lookup::bucket_info(&state, &request.output_bucket).await?;
     let written = group_write(&state, &auth, output.group_id).await;
@@ -560,7 +560,7 @@ mod tests {
         };
         let bearer = Extension(Some(ValidatedBearer::new_for_test("caller-token")));
         let (state, auth) = (State(node.state.clone()), RealmAuth(auth.clone()));
-        let refused = submit_sql_job(state, auth, bearer, Json(request)).await;
+        let refused = submit_sql_job(state, auth, bearer, JsonBody(request)).await;
         let response = refused.expect_err("refused").into_response();
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;

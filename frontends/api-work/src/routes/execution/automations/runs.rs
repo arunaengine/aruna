@@ -19,7 +19,7 @@ use super::run_wire::{
 };
 use super::{auto_error, limit, param_id, path_id};
 use crate::auth::{RealmAuth, UnrestrictedAuth};
-use crate::error::{ErrorResponse, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerResult};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -151,6 +151,7 @@ pub async fn cancel_firing(
     request_body = ResolveRequest,
     responses(
         (status = 200, description = "Updated automation run", body = FiringBody),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "Permission denied", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse),
         (status = 409, description = "Stage is not in needs_attention", body = ErrorResponse)
@@ -161,7 +162,7 @@ pub async fn resolve_stage(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<ResolveRequest>,
+    JsonBody(body): JsonBody<ResolveRequest>,
 ) -> ServerResult<Json<FiringBody>> {
     let id = path_id(&id)?;
     let op = ResolveStageOperation::new(
@@ -234,6 +235,7 @@ async fn decide_stage(
     request_body = DecideRequest,
     responses(
         (status = 200, description = "Updated automation run", body = FiringBody),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "Human group admin required", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse),
         (status = 409, description = "Stage not waiting for approval", body = ErrorResponse)
@@ -244,7 +246,7 @@ pub async fn approve_stage(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(path): Path<(String, String)>,
-    Json(body): Json<DecideRequest>,
+    JsonBody(body): JsonBody<DecideRequest>,
 ) -> ServerResult<Json<FiringBody>> {
     decide_stage(&state, &auth, path, true, body.note).await
 }
@@ -264,6 +266,7 @@ pub async fn approve_stage(
     request_body = DecideRequest,
     responses(
         (status = 200, description = "Updated automation run", body = FiringBody),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "Human group admin required", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse),
         (status = 409, description = "Stage not waiting for approval", body = ErrorResponse)
@@ -274,7 +277,7 @@ pub async fn reject_stage(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(path): Path<(String, String)>,
-    Json(body): Json<DecideRequest>,
+    JsonBody(body): JsonBody<DecideRequest>,
 ) -> ServerResult<Json<FiringBody>> {
     decide_stage(&state, &auth, path, false, body.note).await
 }

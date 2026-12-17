@@ -5,7 +5,7 @@
 
 use crate::auth::UnrestrictedAuth;
 use crate::cors::INTENT_HEADER;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::federation::export::{decode_header, grant_header, transfer_refused};
 use crate::routes::rocrate_import::{
     ImportMetadataRequest, ImportSourceRequest, ImportTargetRequest, SubmitImportRequest,
@@ -105,7 +105,7 @@ pub(crate) struct Push {
     responses(
         (status = 200, description = "The signed import intent", body = serde_json::Value,
             example = json!({ "payload": { "realm_id": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31], "descriptor_digest": "<hex>", "principal": { "user_ulid": "01JDNA0123456789ABCDEFGHJK", "realm_id": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] }, "destination": { "node_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978", "group_id": "01JGR0VP0123456789ABCDEFGH", "bucket": "lab", "prefix": "imports", "metadata_path": "datasets/run" }, "max_bytes": 1073741824, "nonce": "<hex>", "issued_at": 1791000000, "expires_at": 1791086400, "intent_id": "01J1NTENT0123456789ABCDEFG" }, "signer": "Realm", "signature": "<hex>" })),
-        (status = 400, description = "A malformed nonce, id, bucket, prefix or path", body = ErrorResponse),
+        (status = 400, description = "Malformed body, a malformed nonce, id, bucket, prefix or path", body = ErrorResponse),
         (status = 403, description = "WRITE or a policy denied the import (code `import_denied`), or federation is not set up (code `federation_disabled`)", body = ErrorResponse),
         (status = 404, description = "The destination bucket does not exist", body = ErrorResponse)
     ),
@@ -114,7 +114,7 @@ pub(crate) struct Push {
 pub async fn create_intent(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(request): Json<ImportIntentRequest>,
+    JsonBody(request): JsonBody<ImportIntentRequest>,
 ) -> ServerResult<Json<Signed<ImportIntent>>> {
     if !hex::decode(&request.nonce).is_ok_and(|bytes| bytes.len() == SECRET_LEN) {
         return Err(ServerError::BadRequestReason(
@@ -194,7 +194,7 @@ binds the call to the portal that requested the intent.
     responses(
         (status = 202, description = "The import job is recorded", body = SubmitImportResponse,
             example = json!({ "job_id": "01JJ0B0123456789ABCDEFGH1J", "created": true, "owner_node_url": "https://b.example.org/api/v1", "status_url": "https://b.example.org/api/v1/compute/jobs/01JJ0B0123456789ABCDEFGH1J", "report_url": "https://b.example.org/api/v1/compute/jobs/01JJ0B0123456789ABCDEFGH1J/report" })),
-        (status = 400, description = "A malformed secret", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or a malformed secret", body = ErrorResponse),
         (status = 403, description = "The caller is not the intent's principal, the intent or grant was refused (code `transfer_rejected`), WRITE or a policy denied the import (code `import_denied`), or the source refused the pull (code `source_refused`)", body = ErrorResponse),
         (status = 409, description = "The import key is bound to a different plan, or to another transfer, owner or artifact (code `import_conflict`), or the intent names another node of this realm (code `import_other_node`)", body = ErrorResponse),
         (status = 502, description = "The source realm could not be reached, failed or was busy (code `pull_unreachable`) or sent another artifact (code `artifact_mismatch`)", body = ErrorResponse)
@@ -204,7 +204,7 @@ binds the call to the portal that requested the intent.
 pub async fn create_import(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(request): Json<FederatedImportRequest>,
+    JsonBody(request): JsonBody<FederatedImportRequest>,
 ) -> ServerResult<(StatusCode, Json<SubmitImportResponse>)> {
     let (intent, grant) = (request.intent, request.grant);
     if auth.user_id != intent.payload.principal {
@@ -250,7 +250,7 @@ pub async fn create_import(
         },
         idempotency_key: Some(key),
     };
-    submit_import(State(state), UnrestrictedAuth(auth), Json(submit)).await
+    submit_import(State(state), UnrestrictedAuth(auth), JsonBody(submit)).await
 }
 
 /// Admits a push from the source realm; `None` without intent and grant headers.

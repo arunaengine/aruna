@@ -114,7 +114,7 @@ async fn create(
             auth,
         )?),
         Path(linked.document_id.clone()),
-        Json(request(linked)),
+        JsonBody(request(linked)),
     ))
     .await
     .map(|(status, Json(link))| {
@@ -216,7 +216,7 @@ async fn link_routes_authorize() {
     assert_eq!(listed.len(), 1);
 
     let pause = || {
-        Json(PatchLinkRequest {
+        JsonBody(PatchLinkRequest {
             paused: Some(true),
             ..PatchLinkRequest::default()
         })
@@ -243,7 +243,7 @@ async fn link_routes_authorize() {
     let published = publish_link(state(), UnrestrictedAuth(owner()), paths(&linked, &link)).await;
     assert!(matches!(published, Err(ServerError::Conflict(_))));
     let rotate = || {
-        Json(RotateTokenRequest {
+        JsonBody(RotateTokenRequest {
             access_token: "second-link-token".into(),
         })
     };
@@ -266,7 +266,7 @@ async fn link_routes_authorize() {
         .unwrap(),
         StatusCode::NO_CONTENT
     );
-    let resume = Json(PatchLinkRequest {
+    let resume = JsonBody(PatchLinkRequest {
         paused: Some(false),
         ..PatchLinkRequest::default()
     });
@@ -408,7 +408,7 @@ async fn holder_copy_refuses() {
     assert_eq!(shown.owner_node_url, "https://owner.example/api/v1");
     assert_eq!(shown.status, "failed");
     assert_eq!(shown.reason.as_deref(), Some("owner_not_holder"));
-    let pause = Json(PatchLinkRequest {
+    let pause = JsonBody(PatchLinkRequest {
         paused: Some(true),
         ..PatchLinkRequest::default()
     });
@@ -445,7 +445,7 @@ async fn requirements_refuse_links() {
         State(linked.test.state.clone()),
         UnrestrictedAuth(linked.test.auth.clone()),
         Path(linked.document_id.clone()),
-        Json(request),
+        JsonBody(request),
     )
     .await;
     let Err(error) = refused else {
@@ -495,7 +495,7 @@ async fn unsupported_kinds_refused() {
             State(linked.test.state.clone()),
             UnrestrictedAuth(linked.test.auth.clone()),
             Path(linked.document_id.clone()),
-            Json(request),
+            JsonBody(request),
         )
     };
     let Err(refused) = Box::pin(link(oai)).await else {
@@ -527,7 +527,7 @@ async fn unsupported_kinds_refused() {
         crate::routes::repository::import_record(
             State(linked.test.state.clone()),
             UnrestrictedAuth(linked.test.auth.clone()),
-            Json(crate::routes::repository::RepositoryImportRequest {
+            JsonBody(crate::routes::repository::RepositoryImportRequest {
                 group_id: linked.test.group_id.to_string(),
                 connector_id: connector_id.to_string(),
                 record_id: doi.is_none().then(|| "42".to_string()),
@@ -655,7 +655,7 @@ async fn admin_rights_limited() {
             txn_id: None,
         })
         .await;
-    let settings = Json(PatchLinkRequest {
+    let settings = JsonBody(PatchLinkRequest {
         auto_publish: Some(true),
         ..PatchLinkRequest::default()
     });
@@ -669,7 +669,7 @@ async fn admin_rights_limited() {
     assert!(matches!(refused, Err(ServerError::Forbidden)));
     let published = publish_link(state(), UnrestrictedAuth(admin()), paths(&linked, &link)).await;
     assert!(matches!(published, Err(ServerError::Forbidden)));
-    let pause = Json(PatchLinkRequest {
+    let pause = JsonBody(PatchLinkRequest {
         paused: Some(true),
         ..PatchLinkRequest::default()
     });
@@ -783,7 +783,12 @@ async fn pull_link_routes() {
         Err(ServerError::Conflict(_))
     ));
     let settings = |request: PatchLinkRequest| {
-        patch_link(state(), UnrestrictedAuth(owner()), path(), Json(request))
+        patch_link(
+            state(),
+            UnrestrictedAuth(owner()),
+            path(),
+            JsonBody(request),
+        )
     };
     let push_settings = PatchLinkRequest {
         auto_publish: Some(true),
@@ -839,7 +844,7 @@ async fn link_requests_checked() {
         State(linked.test.state.clone()),
         UnrestrictedAuth(owner()),
         Path(linked.document_id.clone()),
-        Json(unknown),
+        JsonBody(unknown),
     ))
     .await;
     assert!(matches!(missing, Err(ServerError::NotFound)));
@@ -848,7 +853,7 @@ async fn link_requests_checked() {
     let link = create(&linked, Some(linked.test.auth.clone()))
         .await
         .unwrap();
-    let mixed = Json(PatchLinkRequest {
+    let mixed = JsonBody(PatchLinkRequest {
         auto_publish: Some(true),
         auto_update: Some(true),
         ..PatchLinkRequest::default()
@@ -941,7 +946,7 @@ async fn readers_cannot_push() {
         State(linked.test.state.clone()),
         UnrestrictedAuth(reader),
         Path(linked.document_id.clone()),
-        Json(export),
+        JsonBody(export),
     )
     .await;
     assert!(matches!(exported, Err(ServerError::Forbidden)));

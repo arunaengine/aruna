@@ -5,7 +5,7 @@
 use super::routing::ensure_group_admin;
 use crate::auth::UnrestrictedAuth;
 use crate::auth::ensure_permission;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
@@ -122,7 +122,7 @@ pub struct RenameResponse {
                 "truncated": false
             })
         ),
-        (status = 400, description = "`from` or `to` is not a folder, or both are equal", body = ErrorResponse),
+        (status = 400, description = "Malformed body, `from` or `to` is not a folder, or both are equal", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group admin path, the bucket or a key, or a restricted token", body = ErrorResponse),
         (status = 404, description = "Bucket not found on this node", body = ErrorResponse),
         (status = 409, description = "The bucket cannot be renamed now", body = ErrorResponse)
@@ -133,7 +133,7 @@ pub async fn preview_rename(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(bucket): Path<String>,
-    Json(request): Json<RenamePreviewRequest>,
+    JsonBody(request): JsonBody<RenamePreviewRequest>,
 ) -> ServerResult<Json<RenameResponse>> {
     let (auth, group_id) = authorize(&state, auth, &bucket).await?;
     let folders = (request.from, request.to);
@@ -198,7 +198,7 @@ pub async fn preview_rename(
                 "truncated": false
             })
         ),
-        (status = 400, description = "Invalid folders, or keys outside `from`, repeated or too many", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid folders, or keys outside `from`, repeated or too many", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group admin path, the bucket or a key, or a restricted token", body = ErrorResponse),
         (status = 404, description = "Bucket not found on this node", body = ErrorResponse),
         (status = 409, description = "A key has a conflict, a release pins a version of a key, or the bucket cannot be renamed now", body = ErrorResponse),
@@ -210,7 +210,7 @@ pub async fn rename_keys(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(bucket): Path<String>,
-    Json(request): Json<RenameRequest>,
+    JsonBody(request): JsonBody<RenameRequest>,
 ) -> ServerResult<Json<RenameResponse>> {
     let (auth, group_id) = authorize(&state, auth, &bucket).await?;
     let folders = (request.from, request.to);

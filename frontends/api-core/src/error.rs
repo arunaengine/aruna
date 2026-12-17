@@ -599,6 +599,7 @@ pub enum ServerSetupError {
 
 /// A JSON request body whose syntax and data errors answer 400 with an [`ErrorResponse`]. A
 /// missing JSON content type or a body over the size limit keeps the answer of [`Json`].
+#[derive(Clone, Debug)]
 pub struct JsonBody<T>(pub T);
 
 impl<T, S> FromRequest<S> for JsonBody<T>

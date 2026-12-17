@@ -6,7 +6,7 @@ use super::{
     PolicyRefBody, blocked_reason, ensure_placement_writer, local_subject, named_refs, refs_from,
 };
 use crate::auth::{RealmAuth, ValidatedBearer};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::routes::relay::{RestRead, holder_json, missed_json, query_path};
 use crate::server::state::ServerState;
@@ -230,7 +230,7 @@ operation.
                 }
             ]
         })),
-        (status = 400, description = "An id, version id or reference could not be parsed, a referenced rule is owned by another group, or a placement rule refuses the destination under a fixed reason that names no policy, reference or node", body = ErrorResponse),
+        (status = 400, description = "Malformed body, an id, version id or reference could not be parsed, a referenced rule is owned by another group, or a placement rule refuses the destination under a fixed reason that names no policy, reference or node", body = ErrorResponse),
         (status = 403, description = "Token from another realm, or neither realm-configuration write nor admin write on the bucket's group", body = ErrorResponse),
         (status = 404, description = "No such bucket, or the expected head version no longer exists", body = ErrorResponse),
         (status = 409, description = "The head moved, the bucket changed, the mutation id was reused with other parameters, or the assigned version id is taken", body = ErrorResponse),
@@ -244,7 +244,7 @@ pub async fn mint_object_placement(
     Extension(bearer): Extension<Option<crate::auth::ValidatedBearer>>,
     headers: axum::http::HeaderMap,
     Path(bucket): Path<String>,
-    Json(request): Json<ObjectPlacementRequest>,
+    JsonBody(request): JsonBody<ObjectPlacementRequest>,
 ) -> ServerResult<Json<ObjectPlacementResponse>> {
     ensure_placement_writer(&state, &auth, &bucket).await?;
     crate::routes::iceberg::refuse_table(&state, &bucket).await?;

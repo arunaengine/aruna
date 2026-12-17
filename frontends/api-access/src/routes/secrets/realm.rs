@@ -27,7 +27,7 @@ use super::{
     replace_change, rotate_change, stored_view, view,
 };
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::actor;
 use crate::server::state::ServerState;
 
@@ -118,7 +118,7 @@ pub async fn list_realm_secrets(
     responses(
         (status = 201, description = "The stored secret, without field values", body = SecretView,
             example = json!(serde_json::from_str::<serde_json::Value>(SECRET_EXAMPLE).unwrap_or_default())),
-        (status = 400, description = "Invalid name, kind, fields, settings or use rules", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid name, kind, fields, settings or use rules", body = ErrorResponse),
         (status = 403, description = "A path-restricted token, or not a realm admin", body = ErrorResponse),
         (status = 409, description = "The name exists, or a concurrent realm configuration update; retry", body = ErrorResponse),
         (status = 502, description = "A relayed call failed after the management node may already have applied it; code `relay_failed`", body = ErrorResponse),
@@ -129,7 +129,7 @@ pub async fn list_realm_secrets(
 pub async fn create_realm_secret(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(request): Json<CreateSecretRequest>,
+    JsonBody(request): JsonBody<CreateSecretRequest>,
 ) -> ServerResult<(StatusCode, Json<SecretView>)> {
     let auth = manager(&state, auth).await?;
     let stored = change(&state, &auth, create_change(request)?).await?;
@@ -189,7 +189,7 @@ pub async fn get_realm_secret(
     responses(
         (status = 200, description = "The changed secret", body = SecretView,
             example = json!(serde_json::from_str::<serde_json::Value>(SECRET_EXAMPLE).unwrap_or_default())),
-        (status = 400, description = "Invalid name, settings or use rules", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid name, settings or use rules", body = ErrorResponse),
         (status = 403, description = "A path-restricted token, or not a realm admin", body = ErrorResponse),
         (status = 404, description = "No realm secret with this name", body = ErrorResponse),
         (status = 409, description = "A concurrent realm configuration update; retry", body = ErrorResponse),
@@ -202,7 +202,7 @@ pub async fn replace_realm_secret(
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(name): Path<String>,
     headers: HeaderMap,
-    Json(request): Json<ReplaceSecretRequest>,
+    JsonBody(request): JsonBody<ReplaceSecretRequest>,
 ) -> ServerResult<Json<SecretView>> {
     let auth = manager(&state, auth).await?;
     let change_request = replace_change(parse_name(&name)?, request, expected(&headers)?);
@@ -269,7 +269,7 @@ pub async fn delete_realm_secret(
     responses(
         (status = 200, description = "The rotated secret, without field values", body = SecretView,
             example = json!(serde_json::from_str::<serde_json::Value>(SECRET_EXAMPLE).unwrap_or_default())),
-        (status = 400, description = "Invalid name or fields", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid name or fields", body = ErrorResponse),
         (status = 403, description = "A path-restricted token, or not a realm admin", body = ErrorResponse),
         (status = 404, description = "No realm secret with this name", body = ErrorResponse),
         (status = 409, description = "A concurrent realm configuration update; retry", body = ErrorResponse),
@@ -282,7 +282,7 @@ pub async fn rotate_realm_secret(
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(name): Path<String>,
     headers: HeaderMap,
-    Json(request): Json<RotateSecretRequest>,
+    JsonBody(request): JsonBody<RotateSecretRequest>,
 ) -> ServerResult<Json<SecretView>> {
     let auth = manager(&state, auth).await?;
     let change_request = rotate_change(parse_name(&name)?, request, expected(&headers)?);

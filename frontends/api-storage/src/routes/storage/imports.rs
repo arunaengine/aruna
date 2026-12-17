@@ -4,7 +4,7 @@
 
 use crate::auth::RealmAuth;
 use crate::auth::{ValidatedBearer, ensure_permission, parse_group_id};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::storage::compression::MigrationProgress;
 use crate::routes::storage::moves::{BucketMoveStarted, move_refusal};
 use crate::routes::storage::routing::ensure_group_admin;
@@ -294,7 +294,7 @@ pub struct ImportRenamesResponse {
                 "updated_at": "2026-10-14T09:12:00+00:00"
             })
         ),
-        (status = 400, description = "Invalid ids, prefixes, schedule, bucket or backend, or a backend bucket that cannot be found, created or written", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid ids, prefixes, schedule, bucket or backend, or a backend bucket that cannot be found, created or written", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group admin path or on the bucket", body = ErrorResponse),
         (status = 409, description = "A routing rule for the folder names another target, another rule imports into an overlapping folder or shares a backend folder it does not both read and write, a folder lies in the default rule's bucket, or the group is being deleted", body = ErrorResponse)
     ),
@@ -304,7 +304,7 @@ pub async fn create_import(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(group_id): Path<String>,
-    Json(request): Json<CreateImportRequest>,
+    JsonBody(request): JsonBody<CreateImportRequest>,
 ) -> ServerResult<(StatusCode, Json<ImportResponse>)> {
     let (group_id, auth) = admin_of_group(&state, auth, &group_id).await?;
     let backend_id = Ulid::from_str(&request.backend_id).map_err(|_| ServerError::BadRequest)?;
@@ -517,7 +517,7 @@ pub async fn get_import(
                 "updated_at": "2026-10-14T09:40:00+00:00"
             })
         ),
-        (status = 400, description = "Invalid ids, schedule or pattern", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid ids, schedule or pattern", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group admin path", body = ErrorResponse),
         (status = 404, description = "No such rule in this group on this node", body = ErrorResponse),
         (status = 409, description = "The group is being deleted, a run or move has not finished, or a compressed or encrypted bucket would become a 1:1 link", body = ErrorResponse)
@@ -528,7 +528,7 @@ pub async fn update_import(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path((group_id, import_id)): Path<(String, String)>,
-    Json(request): Json<UpdateImportRequest>,
+    JsonBody(request): JsonBody<UpdateImportRequest>,
 ) -> ServerResult<Json<ImportResponse>> {
     let (group_id, _) = admin_of_group(&state, auth, &group_id).await?;
     let import_id = Ulid::from_str(&import_id).map_err(|_| ServerError::BadRequest)?;

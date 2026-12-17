@@ -25,7 +25,7 @@ use super::wire::{
 };
 use super::{catalog_error, git_input, limit, objects_input, source_input, ulid};
 use crate::auth::RealmAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -135,7 +135,7 @@ pub async fn list_workflows(
             "workflow_id": "01K8W1B3D5F7H9KMQ1S3V5X7Z2", "version": "1", "commit": null,
             "digest": "sha256:5f2b8c0a6e0d3f1b9c4d7e8a1b2c3d4e5f60718293a4b5c6d7e8f90123456789"
         })),
-        (status = 400, description = "An invalid source or name", body = ErrorResponse),
+        (status = 400, description = "Malformed body, an invalid source or name", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's workflows", body = ErrorResponse),
         (status = 404, description = "The bucket of an objects source does not exist", body = ErrorResponse),
         (status = 503, description = "No workflow coordinator answered, or the Git remote is unreachable", body = ErrorResponse)
@@ -145,7 +145,7 @@ pub async fn list_workflows(
 pub async fn create_workflow(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<CreateWorkflowRequest>,
+    JsonBody(request): JsonBody<CreateWorkflowRequest>,
 ) -> ServerResult<(StatusCode, Json<WorkflowCreated>)> {
     let group_id = ulid(&request.group_id, "group_id")?;
     let input = NewWorkflow {
@@ -236,7 +236,7 @@ pub async fn get_workflow(
             "updated_at": "2026-11-24T08:00:00+00:00", "created_by": "01K8W1A0000000000000000000",
             "can_write": false
         })),
-        (status = 400, description = "An empty name or a malformed id", body = ErrorResponse),
+        (status = 400, description = "Malformed body, an empty name or a malformed id", body = ErrorResponse),
         (status = 403, description = "The caller sees the workflow but may not change it", body = ErrorResponse),
         (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse)
     ),
@@ -246,7 +246,7 @@ pub async fn patch_workflow(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(workflow_id): Path<String>,
-    Json(patch): Json<WorkflowPatchBody>,
+    JsonBody(patch): JsonBody<WorkflowPatchBody>,
 ) -> ServerResult<Json<WorkflowSummary>> {
     let workflow_id = ulid(&workflow_id, "workflow_id")?;
     let patch = WorkflowPatch {
@@ -329,7 +329,7 @@ pub async fn delete_workflow(
                 "complete": true},
             "wir": {"wir_version": "1"}
         })),
-        (status = 400, description = "Missing or conflicting workflow sources, invalid files or entry file, or an invalid or egress-blocked Git or objects source", body = ErrorResponse),
+        (status = 400, description = "Malformed body, missing or conflicting workflow sources, invalid files or entry file, or an invalid or egress-blocked Git or objects source", body = ErrorResponse),
         (status = 403, description = "No READ on the group's workflows, or no READ on the objects source bucket, prefix, or objects", body = ErrorResponse),
         (status = 404, description = "The bucket of an objects source does not exist", body = ErrorResponse),
         (status = 503, description = "No workflow coordinator answered, or the Git remote is unreachable", body = ErrorResponse)
@@ -339,7 +339,7 @@ pub async fn delete_workflow(
 pub async fn validate_workflow(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<ValidateRequest>,
+    JsonBody(request): JsonBody<ValidateRequest>,
 ) -> ServerResult<Json<ValidateResponse>> {
     let files =
         (request.files.into_iter().map(SourceFileBody::decoded)).collect::<Result<_, _>>()?;

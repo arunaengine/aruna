@@ -20,15 +20,15 @@ async fn rule(test: &TestState) -> (String, String) {
         State(test.state.clone()),
         RealmAuth(auth),
         group,
-        Json(body),
+        JsonBody(body),
     )
     .await
     .unwrap();
     (test.group_id.to_string(), created.import_id)
 }
 
-fn rules(pairs: &[(&str, &str)]) -> Json<DiscoveryRules> {
-    Json(DiscoveryRules {
+fn rules(pairs: &[(&str, &str)]) -> JsonBody<DiscoveryRules> {
+    JsonBody(DiscoveryRules {
         rules: pairs
             .iter()
             .map(|(pattern, folder)| DiscoveryRuleBody {
@@ -112,7 +112,13 @@ async fn refuses_other_callers() {
         rules: Vec::new(),
         after: None,
     };
-    let shown = preview_rules(state(), RealmAuth(other()), path(), Json(preview.clone())).await;
+    let shown = preview_rules(
+        state(),
+        RealmAuth(other()),
+        path(),
+        JsonBody(preview.clone()),
+    )
+    .await;
     assert!(matches!(shown, Err(ServerError::Forbidden)));
     // `get_discovery` takes `RealmAuth`, so the refusal is the extractor's.
     let anonymous = extract::<RealmAuth>(&test.state, None).await;
@@ -128,6 +134,6 @@ async fn refuses_other_callers() {
     };
     let write = put_discovery(state(), RealmAuth(restricted.clone()), path(), rules(&[])).await;
     assert!(matches!(write, Err(ServerError::Forbidden)));
-    let shown = preview_rules(state(), RealmAuth(restricted), path(), Json(preview)).await;
+    let shown = preview_rules(state(), RealmAuth(restricted), path(), JsonBody(preview)).await;
     assert!(matches!(shown, Err(ServerError::Forbidden)));
 }

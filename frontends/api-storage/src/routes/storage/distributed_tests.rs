@@ -576,7 +576,7 @@ mod routes {
                 RealmAuth(auth.clone()),
                 Extension(Some(ValidatedBearer::new_for_test("caller-token"))),
                 Path(node.group_id),
-                Json(request),
+                JsonBody(request),
             )
         };
         assert!(matches!(

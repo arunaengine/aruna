@@ -108,7 +108,7 @@ async fn get_hides_secret() {
     let invalid = set_webhook(
         State(state.clone()),
         UnrestrictedAuth(owner.clone()),
-        Json(WebhookRequest {
+        JsonBody(WebhookRequest {
             url: "ftp://example.org".to_string(),
         }),
     )
@@ -137,7 +137,7 @@ async fn device_node_refuses() {
     };
     let read = get_webhook(State(state.clone()), UnrestrictedAuth(owner.clone())).await;
     assert!(matches!(read, Err(ServerError::Conflict(_))));
-    let request = Json(WebhookRequest {
+    let request = JsonBody(WebhookRequest {
         url: "https://hooks.example.org/aruna".to_string(),
     });
     let set = set_webhook(

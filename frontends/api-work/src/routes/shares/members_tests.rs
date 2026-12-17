@@ -145,7 +145,7 @@ async fn visit(shared: &Shared, mode: ShareModeBody) -> (ShareDetails, String) {
     };
     let state = State(shared.state.clone());
     let auth = shared.owner.clone();
-    let (_, Json(link)) = create_share(state, UnrestrictedAuth(auth), Json(request))
+    let (_, Json(link)) = create_share(state, UnrestrictedAuth(auth), JsonBody(request))
         .await
         .unwrap();
     let headers = share_headers(&link.token);
@@ -202,7 +202,7 @@ async fn ticket(shared: &Shared, visit: &str, name: &str) -> ServerResult<String
         name: name.to_string(),
     };
     let state = State(shared.state.clone());
-    let Json(ticket) = create_ticket(state, share_headers(visit), Json(request)).await?;
+    let Json(ticket) = create_ticket(state, share_headers(visit), JsonBody(request)).await?;
     Ok(ticket.path.split_once("ticket=").unwrap().1.to_string())
 }
 
@@ -681,8 +681,12 @@ async fn member_part(
         password: None,
     };
     let auth = test.auth.clone();
-    let (_, Json(link)) =
-        create_share(State(state.clone()), UnrestrictedAuth(auth), Json(request)).await?;
+    let (_, Json(link)) = create_share(
+        State(state.clone()),
+        UnrestrictedAuth(auth),
+        JsonBody(request),
+    )
+    .await?;
     let open = Some(Json(OpenShareRequest::default()));
     let headers = share_headers(&link.token);
     let opened = open_share(State(state.clone()), peer(), headers, open).await;
@@ -700,7 +704,7 @@ async fn member_part(
     let Json(listed) = list_part(State(state.clone()), share_headers(&visit), query).await?;
     let names: Vec<_> = listed.files.iter().map(|file| file.name.as_str()).collect();
     assert_eq!(names, ["a.txt"]);
-    let request = Json(DatasetTicketRequest {
+    let request = JsonBody(DatasetTicketRequest {
         entity_id: part,
         name: Some("a.txt".to_string()),
     });
@@ -803,9 +807,13 @@ async fn dataset_global_parts() {
         password: None,
     };
     let auth = test.auth.clone();
-    let (_, Json(link)) = create_share(State(state.clone()), UnrestrictedAuth(auth), Json(request))
-        .await
-        .unwrap();
+    let (_, Json(link)) = create_share(
+        State(state.clone()),
+        UnrestrictedAuth(auth),
+        JsonBody(request),
+    )
+    .await
+    .unwrap();
     let open = Some(Json(OpenShareRequest::default()));
     let opened = open_share(
         State(state.clone()),
@@ -825,7 +833,7 @@ async fn dataset_global_parts() {
     let mut expected = [global.clone(), content_id(hash)];
     expected.sort();
     assert_eq!(ids, expected);
-    let request = Json(DatasetTicketRequest {
+    let request = JsonBody(DatasetTicketRequest {
         entity_id: global.clone(),
         name: None,
     });
@@ -866,7 +874,7 @@ async fn escaped_folder_listed() {
     };
     let state = State(shared.state.clone());
     let auth = shared.owner.clone();
-    let (_, Json(link)) = create_share(state, UnrestrictedAuth(auth), Json(request))
+    let (_, Json(link)) = create_share(state, UnrestrictedAuth(auth), JsonBody(request))
         .await
         .unwrap();
     let open = Some(Json(OpenShareRequest::default()));
@@ -941,9 +949,13 @@ async fn content_skips_unreadable() {
         password: None,
     };
     let auth = test.auth.clone();
-    let (_, Json(link)) = create_share(State(state.clone()), UnrestrictedAuth(auth), Json(request))
-        .await
-        .unwrap();
+    let (_, Json(link)) = create_share(
+        State(state.clone()),
+        UnrestrictedAuth(auth),
+        JsonBody(request),
+    )
+    .await
+    .unwrap();
     let open = Some(Json(OpenShareRequest::default()));
     let opened = open_share(
         State(state.clone()),
@@ -960,7 +972,7 @@ async fn content_skips_unreadable() {
         .map(|file| file.entity_id.clone())
         .collect();
     assert_eq!(ids, std::slice::from_ref(&content));
-    let request = Json(DatasetTicketRequest {
+    let request = JsonBody(DatasetTicketRequest {
         entity_id: content,
         name: None,
     });

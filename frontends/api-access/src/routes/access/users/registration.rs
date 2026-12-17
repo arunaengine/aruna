@@ -4,7 +4,7 @@
 
 use super::validate_oidc_provider;
 use crate::auth::{OidcIdentity, bearer_token};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::{ClaimInitialOutcome, ServerState};
 use aruna_clock::unix_timestamp_secs as now_timestamp;
 use aruna_core::onboarding::{OnboardingPurpose, OnboardingSecret};
@@ -111,7 +111,7 @@ initial realm administrator role.
 pub(super) async fn register_user(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(request): Json<RegisterUserRequest>,
+    JsonBody(request): JsonBody<RegisterUserRequest>,
 ) -> ServerResult<(StatusCode, Json<RegisterUserResponse>)> {
     // Only a management node resolves subjects; a forged relay hop must not reach this point.
     if !state.is_management_node() {

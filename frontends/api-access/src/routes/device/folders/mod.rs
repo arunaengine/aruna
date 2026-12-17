@@ -18,7 +18,7 @@ use utoipa_axum::routes;
 
 use crate::auth::OwnerAuth;
 use crate::auth::parse_group_id;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::id::NodeId;
 use aruna_core::structs::synced_folder::{
@@ -227,7 +227,7 @@ folder checks the owner's WRITE on the remote bucket on every pull and refuses t
                 },
                 "created_at_ms": 1775748000000_i64
             })),
-        (status = 400, description = "Malformed ids, an unusable directory, a non-realm target, or a missing remote bucket", body = ErrorResponse),
+        (status = 400, description = "Malformed body, malformed ids, an unusable directory, a non-realm target, or a missing remote bucket", body = ErrorResponse),
         (status = 403, description = "The caller is not this device's owner, or the remote bucket refuses the owner", body = ErrorResponse),
         (status = 404, description = "This node is not a user node and serves no device plane", body = ErrorResponse),
         (status = 409, description = "The root overlaps a bound folder, also one still binding, or the bucket belongs to another group", body = ErrorResponse),
@@ -239,7 +239,7 @@ folder checks the owner's WRITE on the remote bucket on every pull and refuses t
 async fn bind_synced_folder(
     State(state): State<Arc<ServerState>>,
     OwnerAuth(auth): OwnerAuth,
-    Json(request): Json<BindFolderRequest>,
+    JsonBody(request): JsonBody<BindFolderRequest>,
 ) -> ServerResult<(StatusCode, Json<SyncedFolderView>)> {
     let group_id = parse_group_id(&request.group_id)?;
     let folder_id = Ulid::generate();
@@ -498,7 +498,7 @@ for.
                 "last_reconcile_ms": 1775748191000_i64,
                 "created_at_ms": 1775748000000_i64
             })),
-        (status = 400, description = "The folder id is not a ULID", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or the folder id is not a ULID", body = ErrorResponse),
         (status = 403, description = "The caller is not the user this device is enrolled for", body = ErrorResponse),
         (status = 404, description = "No such folder, or this node is not a user node", body = ErrorResponse),
         (status = 409, description = "A download-only folder cannot propagate deletions", body = ErrorResponse),
@@ -510,7 +510,7 @@ async fn update_synced_folder(
     State(state): State<Arc<ServerState>>,
     _: OwnerAuth,
     Path(folder_id): Path<String>,
-    Json(request): Json<UpdateFolderRequest>,
+    JsonBody(request): JsonBody<UpdateFolderRequest>,
 ) -> ServerResult<Json<SyncedFolderView>> {
     let folder_id = parse_folder_id(&folder_id)?;
     let folder = drive(
@@ -846,7 +846,7 @@ for.
                 "conflicted_copy": "notes/paper (conflicted copy 2026-08-25 1032, realm).txt",
                 "updated_at_ms": 1775748191000_i64
             })),
-        (status = 400, description = "Malformed ids or hashes", body = ErrorResponse),
+        (status = 400, description = "Malformed body, malformed ids or hashes", body = ErrorResponse),
         (status = 403, description = "The caller is not the user this device is enrolled for", body = ErrorResponse),
         (status = 404, description = "No such folder or entry, or this node is not a user node", body = ErrorResponse),
         (status = 412, description = "The bytes changed since the owner saw them, or `expected` is missing for a replacement; the file is preserved and the attempt is audited", body = ErrorResponse),
@@ -858,7 +858,7 @@ async fn act_on_entry(
     State(state): State<Arc<ServerState>>,
     OwnerAuth(auth): OwnerAuth,
     Path((folder_id, path)): Path<(String, String)>,
-    Json(request): Json<EntryActionRequest>,
+    JsonBody(request): JsonBody<EntryActionRequest>,
 ) -> ServerResult<Json<FolderEntryView>> {
     let folder_id = parse_folder_id(&folder_id)?;
     let expected = request
@@ -957,7 +957,7 @@ for.
                 "last_reconcile_ms": 1775748191000_i64,
                 "created_at_ms": 1775748000000_i64
             })),
-        (status = 400, description = "Malformed folder id or an unsupported action", body = ErrorResponse),
+        (status = 400, description = "Malformed body, malformed folder id or an unsupported action", body = ErrorResponse),
         (status = 403, description = "The caller is not the user this device is enrolled for", body = ErrorResponse),
         (status = 404, description = "No such folder, or this node is not a user node", body = ErrorResponse),
         (status = 409, description = "The confirmation does not name this folder", body = ErrorResponse),
@@ -969,7 +969,7 @@ async fn act_on_folder(
     State(state): State<Arc<ServerState>>,
     OwnerAuth(auth): OwnerAuth,
     Path(folder_id): Path<String>,
-    Json(request): Json<FolderActionRequest>,
+    JsonBody(request): JsonBody<FolderActionRequest>,
 ) -> ServerResult<Json<SyncedFolderView>> {
     let folder_id = parse_folder_id(&folder_id)?;
     if request.action != EntryAction::ReplaceLocal || request.scope != ActionScopeName::AllPending {

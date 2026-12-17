@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_secs;
 use aruna_core::structs::identity::auth::Actor;
@@ -11,7 +11,6 @@ use aruna_core::user::id::UserId;
 use aruna_ops_identity::users::account_status::AccountStatusConfig;
 use aruna_ops_work::eviction::StatusEvictOperation;
 use aruna_runner::driver::drive;
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -73,7 +72,7 @@ pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
     ),
     responses(
         (status = 204, description = "The account has the requested status"),
-        (status = 400, description = "The id is not a user id", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or the id is not a user id", body = ErrorResponse),
         (status = 403, description = "The token is path-restricted or belongs to another realm, the caller is a service account, or the caller lacks the administration grant, or the onboarding grant when the user owns devices", body = ErrorResponse),
         (status = 404, description = "This node holds no account with that id", body = ErrorResponse),
         (status = 409, description = "The account holds the realm administrator role, or a device of the user is not removed because a group deletion is pending, the device publishes distributed buckets, or concurrent realm configuration changes won every rerun of the removal, or one of the user's enrollment secrets is not retired because concurrent enrollments won every rerun (retry)", body = ErrorResponse),
@@ -86,7 +85,7 @@ pub(super) async fn put_status(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(request): Json<AccountStatusRequest>,
+    JsonBody(request): JsonBody<AccountStatusRequest>,
 ) -> ServerResult<StatusCode> {
     let target = UserId::from_string(&id).map_err(|_| ServerError::BadRequest)?;
     drive(

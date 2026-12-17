@@ -11,7 +11,7 @@ use super::{
 };
 use crate::auth::extract;
 use crate::auth::{RealmAuth, UnrestrictedAuth};
-use crate::error::ServerError;
+use crate::error::{JsonBody, ServerError};
 use crate::routes::node_names::{NodeNameRequest, name_own_device, name_realm_node};
 use crate::routes::promotion::promote_server_node;
 use crate::server::state::ServerState;
@@ -1172,7 +1172,7 @@ async fn quota_requires_admin() {
     };
     let body = RealmQuotaConfig::from(QuotaConfig::default());
 
-    let error = set_realm_quota(State(state), RealmAuth(stranger), Json(body))
+    let error = set_realm_quota(State(state), RealmAuth(stranger), JsonBody(body))
         .await
         .unwrap_err();
 
@@ -1207,10 +1207,13 @@ async fn admin_sets_quota() {
         ..over
     }];
 
-    let (status, Json(stored)) =
-        set_realm_quota(State(state.clone()), RealmAuth(auth.clone()), Json(body))
-            .await
-            .unwrap();
+    let (status, Json(stored)) = set_realm_quota(
+        State(state.clone()),
+        RealmAuth(auth.clone()),
+        JsonBody(body),
+    )
+    .await
+    .unwrap();
     assert_eq!(status, StatusCode::OK);
     assert_eq!(stored.default_quota_bytes, Some(4096));
     assert_eq!(stored.devices_per_user, Some(3));
@@ -1271,7 +1274,7 @@ async fn federation_admin_reads() {
         State(state.clone()),
         RealmAuth(auth.clone()),
         first_setup(),
-        Json(federation_body("Realm")),
+        JsonBody(federation_body("Realm")),
     )
     .await
     .unwrap();
@@ -1302,7 +1305,7 @@ async fn federation_preconditions() {
             State(state.clone()),
             RealmAuth(auth.clone()),
             headers,
-            Json(federation_body(name)),
+            JsonBody(federation_body(name)),
         )
     };
     let refused = |result: Result<_, ServerError>| match result {
@@ -1357,7 +1360,7 @@ async fn federation_sets_description() {
         State(state.clone()),
         RealmAuth(stranger),
         first_setup(),
-        Json(body.clone()),
+        JsonBody(body.clone()),
     )
     .await;
     assert!(matches!(refused, Err(ServerError::Forbidden)));
@@ -1367,7 +1370,7 @@ async fn federation_sets_description() {
         State(state.clone()),
         RealmAuth(auth.clone()),
         first_setup(),
-        Json(body),
+        JsonBody(body),
     )
     .await
     .expect("an admin sets the description");
@@ -1393,7 +1396,7 @@ async fn federation_no_config() {
         State(state.clone()),
         RealmAuth(auth),
         first_setup(),
-        Json(federation_body("Realm")),
+        JsonBody(federation_body("Realm")),
     )
     .await;
     assert_eq!(missing(write), expected);
@@ -1423,7 +1426,7 @@ async fn accepted_realms_public() {
         State(state.clone()),
         RealmAuth(auth.clone()),
         first_setup(),
-        Json(only),
+        JsonBody(only),
     )
     .await
     .unwrap();
@@ -1436,7 +1439,7 @@ async fn accepted_realms_public() {
         State(state.clone()),
         RealmAuth(auth),
         HeaderMap::from_iter([(header::IF_MATCH, headers[header::ETAG].clone())]),
-        Json(federation_body("Realm")),
+        JsonBody(federation_body("Realm")),
     )
     .await
     .unwrap();
@@ -1457,9 +1460,13 @@ async fn realm_gates_detail() {
         user_id: admin.to_string(),
         max_groups: Some(1),
     }];
-    let _ = set_realm_quota(State(state.clone()), RealmAuth(auth.clone()), Json(body))
-        .await
-        .unwrap();
+    let _ = set_realm_quota(
+        State(state.clone()),
+        RealmAuth(auth.clone()),
+        JsonBody(body),
+    )
+    .await
+    .unwrap();
 
     for anonymous in [None, Some(foreign_auth())] {
         let (_status, Json(info)) = get_realm_info(State(state.clone()), Extension(anonymous))
@@ -1837,7 +1844,7 @@ async fn quota_invalid_reason() {
     let mut body = RealmQuotaConfig::from(QuotaConfig::default());
     body.warn_threshold_percent = 0;
 
-    let error = set_realm_quota(State(state), RealmAuth(auth), Json(body))
+    let error = set_realm_quota(State(state), RealmAuth(auth), JsonBody(body))
         .await
         .unwrap_err();
     assert!(matches!(error, ServerError::BadRequestReason(_)));
@@ -1873,7 +1880,7 @@ async fn rejects_zero_cap() {
     let mut body = RealmQuotaConfig::from(QuotaConfig::default());
     body.devices_per_user = Some(0);
 
-    let error = set_realm_quota(State(state), RealmAuth(auth), Json(body))
+    let error = set_realm_quota(State(state), RealmAuth(auth), JsonBody(body))
         .await
         .unwrap_err();
 
@@ -1903,9 +1910,13 @@ async fn rejects_zero_limits() {
             ..RealmQuotaConfig::from(QuotaConfig::default())
         },
     ] {
-        let error = set_realm_quota(State(state.clone()), RealmAuth(auth.clone()), Json(body))
-            .await
-            .unwrap_err();
+        let error = set_realm_quota(
+            State(state.clone()),
+            RealmAuth(auth.clone()),
+            JsonBody(body),
+        )
+        .await
+        .unwrap_err();
 
         assert!(matches!(
             error,

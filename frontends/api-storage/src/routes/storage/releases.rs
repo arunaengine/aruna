@@ -27,7 +27,7 @@ use utoipa_axum::routes;
 use super::bucket::metadata::BucketIdentifierBody;
 use crate::auth::RealmAuth;
 use crate::auth::ValidatedBearer;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::routes::relay::{
     RestRead, holder_json, missed_json, query_path, relay_json, rest_target,
@@ -124,7 +124,7 @@ under `prefix`, or nothing is published.
             "files": 31,
             "replayed": false
         })),
-        (status = 400, description = "Invalid identifier link or run id", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid identifier link or run id", body = ErrorResponse),
         (status = 403, description = "No WRITE on the bucket, neither admin nor curator, or a file under the prefix is not readable", body = ErrorResponse),
         (status = 404, description = "Bucket not found on this node", body = ErrorResponse),
         (status = 409, description = "The key changed while the release was written", body = ErrorResponse),
@@ -138,7 +138,7 @@ pub async fn publish_release(
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     headers: HeaderMap,
     Path(bucket): Path<String>,
-    Json(request): Json<PublishReleaseRequest>,
+    JsonBody(request): JsonBody<PublishReleaseRequest>,
 ) -> ServerResult<Json<PublishReleaseResponse>> {
     let spec = release_spec(&request)?;
     let info = bucket_info(&state, &bucket).await?;

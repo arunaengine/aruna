@@ -7,7 +7,7 @@ use crate::access_errors::{not_coordinator, refused};
 use crate::auth::UnrestrictedAuth;
 use crate::auth::bearer_auth_time;
 use crate::auth::{ValidatedBearer, claims_for_revocation};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::actor;
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_secs;
@@ -144,6 +144,7 @@ that account. Both prove control; a matching email or name is never enough.
                 "subjects": 1, "groups": 2, "realm_roles": 0, "devices": 1, "attributes": 3,
                 "attributes_not_copied": [],
                 "secondaries": 0, "repeated": false })),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "A login is too old, the other token is invalid or of another realm, both name the same account, or an account is deactivated or a service account (code `merge_refused`)", body = ErrorResponse),
         (status = 404, description = "This node holds no record of one of the accounts", body = ErrorResponse),
         (status = 409, description = "The other account holds a vault the caller's vault does not hold unchanged (code `vault_present`), or a role of it denies part of what it hands over and part of the caller's own access (code `role_conflict`, naming the role)", body = ErrorResponse),
@@ -156,7 +157,7 @@ async fn merge_account(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<MergeAccountRequest>,
+    JsonBody(request): JsonBody<MergeAccountRequest>,
 ) -> ServerResult<Json<MergeAccountResponse>> {
     charge(&state, auth.user_id)?;
     if !state.is_management_node() {
@@ -236,6 +237,7 @@ minutes after its provider login.
         (status = 200, description = "The caller's account with the attached sign-in", body = GetUserResponse,
             example = json!({ "user_id": "<caller user id>", "name": "Alice Example",
                 "subject_ids": ["<first sign-in>", "<attached sign-in>"], "attributes": {} })),
+        (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 401, description = "Missing or invalid bearer token, or an invalid OIDC token", body = ErrorResponse),
         (status = 403, description = "A login is too old (code `merge_refused`)", body = ErrorResponse),
         (status = 409, description = "The sign-in belongs to another account (code `subject_taken`)", body = ErrorResponse),
@@ -248,7 +250,7 @@ async fn attach_subject(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<AttachSubjectRequest>,
+    JsonBody(request): JsonBody<AttachSubjectRequest>,
 ) -> ServerResult<Json<GetUserResponse>> {
     charge(&state, auth.user_id)?;
     if !state.is_management_node() {
@@ -319,7 +321,7 @@ async fn attach_subject(
     ),
     responses(
         (status = 204, description = "The node runs account merges from now on"),
-        (status = 400, description = "The node id is malformed or names no management node of this realm", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the node id is malformed or names no management node of this realm", body = ErrorResponse),
         (status = 403, description = "The caller lacks the administration grant or the token is path-restricted", body = ErrorResponse),
         (status = 503, description = "This node does not coordinate merges (code `not_coordinator`) or could not pass the call on (code `no_management_node`); retry", body = ErrorResponse)
     ),
@@ -328,7 +330,7 @@ async fn attach_subject(
 async fn hand_off(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(request): Json<HandoffRequest>,
+    JsonBody(request): JsonBody<HandoffRequest>,
 ) -> ServerResult<StatusCode> {
     if !state.is_management_node() {
         return Err(not_coordinator(MergeError::NotCoordinator.to_string()));
@@ -392,7 +394,7 @@ mod tests {
             State(state.clone()),
             UnrestrictedAuth(auth.clone()),
             Extension(None),
-            Json(merge),
+            JsonBody(merge),
         )
         .await;
         assert_eq!(code(merged.err().unwrap()), expected);
@@ -403,14 +405,14 @@ mod tests {
             State(state.clone()),
             UnrestrictedAuth(auth.clone()),
             Extension(None),
-            Json(attach),
+            JsonBody(attach),
         )
         .await;
         assert_eq!(code(attached.err().unwrap()), expected);
         let handoff = HandoffRequest {
             node_id: node_id.to_string(),
         };
-        let handed = hand_off(State(state), UnrestrictedAuth(auth), Json(handoff)).await;
+        let handed = hand_off(State(state), UnrestrictedAuth(auth), JsonBody(handoff)).await;
         assert_eq!(code(handed.err().unwrap()), expected);
     }
 }

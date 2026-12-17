@@ -6,6 +6,7 @@ use super::{
     ListSecretsQuery, ServerError, bootstrap_onboarding, create_onboarding_secret,
     get_secret_status, list_onboarding_secrets, revoke_onboarding_secret,
 };
+use crate::error::JsonBody;
 use crate::server::state::ServerState;
 use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::effects::{Effect, StorageEffect};
@@ -191,7 +192,7 @@ async fn server_secret_consumed() {
     let (_, Json(created)) = create_onboarding_secret(
         State(state.clone()),
         Extension(Some(auth)),
-        Json(CreateSecretRequest {
+        JsonBody(CreateSecretRequest {
             seed_url: "http://127.0.0.1:3000".to_string(),
             mode: RequestedOnboardingMode::Server,
             expires_in_seconds: Some(600),
@@ -220,7 +221,7 @@ async fn server_secret_consumed() {
 
     let (_, Json(bootstrap)) = bootstrap_onboarding(
         State(state.clone()),
-        Json(BootstrapOnboardingRequest {
+        JsonBody(BootstrapOnboardingRequest {
             onboarding_secret,
             node_id,
             node_proof: node_signature,
@@ -296,7 +297,7 @@ async fn mint_binds_owner() {
     let (_, Json(created)) = create_onboarding_secret(
         State(state.clone()),
         Extension(Some(auth.clone())),
-        Json(CreateSecretRequest {
+        JsonBody(CreateSecretRequest {
             seed_url: "http://127.0.0.1:3000".to_string(),
             mode: RequestedOnboardingMode::User,
             expires_in_seconds: Some(600),
@@ -337,7 +338,7 @@ async fn lists_by_expiry() {
         let (_, Json(secret)) = create_onboarding_secret(
             State(state.clone()),
             Extension(Some(auth.clone())),
-            Json(CreateSecretRequest {
+            JsonBody(CreateSecretRequest {
                 seed_url: "http://127.0.0.1:3000".to_string(),
                 mode: RequestedOnboardingMode::User,
                 expires_in_seconds: Some(seconds),
@@ -401,7 +402,7 @@ async fn policy_denies_enrollment() {
     let denied = create_onboarding_secret(
         State(state.clone()),
         Extension(Some(auth.clone())),
-        Json(request(RequestedOnboardingMode::User)),
+        JsonBody(request(RequestedOnboardingMode::User)),
     )
     .await;
     assert!(matches!(denied, Err(ServerError::Forbidden)));
@@ -409,7 +410,7 @@ async fn policy_denies_enrollment() {
     let (_, Json(_)) = create_onboarding_secret(
         State(state.clone()),
         Extension(Some(auth)),
-        Json(request(RequestedOnboardingMode::Server)),
+        JsonBody(request(RequestedOnboardingMode::Server)),
     )
     .await
     .expect("an infrastructure mint is untouched");
@@ -477,7 +478,7 @@ async fn builds_enroll_url() {
     let (_, Json(created)) = create_onboarding_secret(
         State(state.clone()),
         Extension(Some(auth.clone())),
-        Json(CreateSecretRequest {
+        JsonBody(CreateSecretRequest {
             seed_url: String::new(),
             mode: RequestedOnboardingMode::User,
             expires_in_seconds: Some(600),
@@ -507,7 +508,7 @@ async fn builds_enroll_url() {
     let (_, Json(server)) = create_onboarding_secret(
         State(state),
         Extension(Some(auth)),
-        Json(CreateSecretRequest {
+        JsonBody(CreateSecretRequest {
             seed_url: "http://127.0.0.1:3000".to_string(),
             mode: RequestedOnboardingMode::Server,
             expires_in_seconds: Some(600),
@@ -534,7 +535,7 @@ async fn polls_secret_status() {
     let (_, Json(created)) = create_onboarding_secret(
         State(state.clone()),
         Extension(Some(auth.clone())),
-        Json(CreateSecretRequest {
+        JsonBody(CreateSecretRequest {
             seed_url: "http://127.0.0.1:3000".to_string(),
             mode: RequestedOnboardingMode::User,
             expires_in_seconds: Some(600),
@@ -628,7 +629,7 @@ async fn enrolls_user_device() {
     let (_, Json(created)) = create_onboarding_secret(
         State(state.clone()),
         Extension(Some(auth)),
-        Json(CreateSecretRequest {
+        JsonBody(CreateSecretRequest {
             seed_url: "http://127.0.0.1:3000".to_string(),
             mode: RequestedOnboardingMode::User,
             expires_in_seconds: Some(600),
@@ -650,7 +651,7 @@ async fn enrolls_user_device() {
 
     let (_, Json(bootstrap)) = bootstrap_onboarding(
         State(state.clone()),
-        Json(BootstrapOnboardingRequest {
+        JsonBody(BootstrapOnboardingRequest {
             onboarding_secret: created.onboarding_secret,
             node_id,
             node_proof,
@@ -707,7 +708,7 @@ async fn mint_rejects_stranger() {
     };
 
     let anonymous =
-        create_onboarding_secret(State(state.clone()), Extension(None), Json(request())).await;
+        create_onboarding_secret(State(state.clone()), Extension(None), JsonBody(request())).await;
     assert!(matches!(anonymous, Err(ServerError::Unauthorized)));
 
     let foreign = create_onboarding_secret(
@@ -718,7 +719,7 @@ async fn mint_rejects_stranger() {
             path_restrictions: None,
             session: None,
         })),
-        Json(request()),
+        JsonBody(request()),
     )
     .await;
     assert!(matches!(foreign, Err(ServerError::Forbidden)));
@@ -740,7 +741,7 @@ async fn mint_rejects_restricted() {
             path_restrictions: Some(Vec::new()),
             session: None,
         })),
-        Json(CreateSecretRequest {
+        JsonBody(CreateSecretRequest {
             seed_url: "http://127.0.0.1:3000".to_string(),
             mode: RequestedOnboardingMode::User,
             expires_in_seconds: Some(600),
@@ -792,7 +793,7 @@ async fn bootstrap_rejects_secret() {
 
     let result = bootstrap_onboarding(
         State(state.clone()),
-        Json(BootstrapOnboardingRequest {
+        JsonBody(BootstrapOnboardingRequest {
             onboarding_secret: encoded,
             node_id,
             node_proof: node_signature,
@@ -833,7 +834,7 @@ async fn secrets_list_revoke() {
     let (_, Json(created)) = create_onboarding_secret(
         State(state.clone()),
         Extension(Some(auth.clone())),
-        Json(CreateSecretRequest {
+        JsonBody(CreateSecretRequest {
             seed_url: "http://127.0.0.1:3000".to_string(),
             mode: RequestedOnboardingMode::Server,
             expires_in_seconds: Some(600),
@@ -967,7 +968,7 @@ async fn invalid_proof_preserves() {
     let (_, Json(created)) = create_onboarding_secret(
         State(state.clone()),
         Extension(Some(auth.clone())),
-        Json(CreateSecretRequest {
+        JsonBody(CreateSecretRequest {
             seed_url: "http://127.0.0.1:3000".to_string(),
             mode: RequestedOnboardingMode::Server,
             expires_in_seconds: Some(600),
@@ -994,7 +995,7 @@ async fn invalid_proof_preserves() {
 
     let result = bootstrap_onboarding(
         State(state.clone()),
-        Json(BootstrapOnboardingRequest {
+        JsonBody(BootstrapOnboardingRequest {
             onboarding_secret: onboarding_secret.clone(),
             node_id: joiner_node_string.clone(),
             node_proof: node_signature.clone(),
@@ -1025,7 +1026,7 @@ async fn invalid_proof_preserves() {
         .to_string();
     let result = bootstrap_onboarding(
         State(state),
-        Json(BootstrapOnboardingRequest {
+        JsonBody(BootstrapOnboardingRequest {
             onboarding_secret,
             node_id: joiner_node_string,
             node_proof: node_signature,
@@ -1057,7 +1058,7 @@ async fn bootstrap_wraps_key() {
     let (_, Json(created)) = create_onboarding_secret(
         State(state.clone()),
         Extension(Some(auth)),
-        Json(CreateSecretRequest {
+        JsonBody(CreateSecretRequest {
             seed_url: "http://127.0.0.1:3000".to_string(),
             mode: RequestedOnboardingMode::Management,
             expires_in_seconds: Some(600),
@@ -1084,7 +1085,7 @@ async fn bootstrap_wraps_key() {
 
     let (_, Json(bootstrap)) = bootstrap_onboarding(
         State(state),
-        Json(BootstrapOnboardingRequest {
+        JsonBody(BootstrapOnboardingRequest {
             onboarding_secret: created.onboarding_secret,
             node_id: joiner_node_string,
             node_proof: node_signature,

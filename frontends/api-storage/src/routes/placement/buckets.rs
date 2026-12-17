@@ -4,7 +4,7 @@
 
 use super::{PolicyRefBody, ensure_placement_writer, named_refs, refs_from};
 use crate::auth::RealmAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
@@ -126,7 +126,7 @@ operation.
             ],
             "generation": 4
         })),
-        (status = 400, description = "A reference could not be parsed, the set is not a valid reference set, a referenced rule is owned by another group, or a placement rule refuses it under a fixed reason that names no policy, reference or node", body = ErrorResponse),
+        (status = 400, description = "Malformed body, a reference could not be parsed, the set is not a valid reference set, a referenced rule is owned by another group, or a placement rule refuses it under a fixed reason that names no policy, reference or node", body = ErrorResponse),
         (status = 403, description = "Token from another realm, or neither realm-configuration write nor admin write on the bucket's group", body = ErrorResponse),
         (status = 404, description = "No bucket of that name is known to this node", body = ErrorResponse),
         (status = 409, description = "The stored generation is not the expected one, or the counter is exhausted", body = ErrorResponse),
@@ -138,7 +138,7 @@ pub async fn put_bucket_placement(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(bucket): Path<String>,
-    Json(request): Json<BucketPlacementRequest>,
+    JsonBody(request): JsonBody<BucketPlacementRequest>,
 ) -> ServerResult<Json<BucketPlacementResponse>> {
     ensure_placement_writer(&state, &auth, &bucket).await?;
     let realm_id = auth.realm_id;

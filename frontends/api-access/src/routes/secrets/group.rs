@@ -18,7 +18,7 @@ use super::{
     owner_list, owner_read, parse_name, replace_change, rotate_change,
 };
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -106,7 +106,7 @@ pub async fn create_group_secret(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(group_id): Path<String>,
-    Json(request): Json<CreateSecretRequest>,
+    JsonBody(request): JsonBody<CreateSecretRequest>,
 ) -> ServerResult<(StatusCode, Json<SecretView>)> {
     let (auth, secret_owner) = owner_for(&state, auth, Some(&group_id)).await?;
     if request.readable {
@@ -143,7 +143,7 @@ pub async fn replace_group_secret(
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path((group_id, name)): Path<(String, String)>,
     headers: HeaderMap,
-    Json(request): Json<ReplaceSecretRequest>,
+    JsonBody(request): JsonBody<ReplaceSecretRequest>,
 ) -> ServerResult<Json<SecretView>> {
     let (auth, secret_owner) = owner_for(&state, auth, Some(&group_id)).await?;
     let replace = replace_change(parse_name(&name)?, request, expected(&headers)?);
@@ -178,7 +178,7 @@ pub async fn rotate_group_secret(
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path((group_id, name)): Path<(String, String)>,
     headers: HeaderMap,
-    Json(request): Json<RotateSecretRequest>,
+    JsonBody(request): JsonBody<RotateSecretRequest>,
 ) -> ServerResult<Json<SecretView>> {
     let (auth, secret_owner) = owner_for(&state, auth, Some(&group_id)).await?;
     let rotate = rotate_change(parse_name(&name)?, request, expected(&headers)?);

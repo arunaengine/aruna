@@ -13,7 +13,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::auth::OwnerAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::device_wipe::{INCOMPLETE_EXIT_CODE, WIPED_EXIT_CODE};
 use aruna_ops_identity::device_node::wipe::{
@@ -83,7 +83,7 @@ for.
                 "node_id": "k5r2gmr7qeqfhqxhbpcpqoa2xhpqcrmr2vpxjqx3nvxfvbxvvrga",
                 "exit_code": 79
             })),
-        (status = 400, description = "The confirmation does not name this node", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or the confirmation does not name this node", body = ErrorResponse),
         (status = 404, description = "This node is not a user node and serves no device plane", body = ErrorResponse),
         crate::openapi::DeviceErrors
     ),
@@ -92,7 +92,7 @@ for.
 async fn wipe_device(
     State(state): State<Arc<ServerState>>,
     _: OwnerAuth,
-    Json(request): Json<WipeDeviceRequest>,
+    JsonBody(request): JsonBody<WipeDeviceRequest>,
 ) -> ServerResult<(StatusCode, Json<WipeDeviceResponse>)> {
     let wipe = state.device_wipe().ok_or(ServerError::NotFound)?.clone();
     let node_id = drive(

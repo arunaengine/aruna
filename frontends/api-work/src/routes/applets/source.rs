@@ -24,7 +24,7 @@ use utoipa_axum::routes;
 
 use super::{applet_error, applet_id, require_feature};
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::git::git_node;
 use crate::server::state::ServerState;
 
@@ -181,7 +181,7 @@ data and on its repository document.
     request_body = CommitRequest,
     responses(
         (status = 200, description = "The new main commit", body = CommitResponse),
-        (status = 400, description = "Invalid base64, path or empty change", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid base64, path or empty change", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's data or the repository, or applets are off", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
         (status = 409, description = "The applet has no repository, or a path is locked by another user", body = ErrorResponse),
@@ -193,7 +193,7 @@ pub async fn commit_source(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<CommitRequest>,
+    JsonBody(body): JsonBody<CommitRequest>,
 ) -> ServerResult<Json<CommitResponse>> {
     let read = AppletAccessOperation::new(&auth, applet_id(&id)?, Need::Write);
     let applet = drive(read, &state.get_ctx()).await.map_err(applet_error)?;
@@ -243,7 +243,7 @@ applet bucket on the applet's host node and READ on its repository document.
     request_body = ReleaseRequest,
     responses(
         (status = 201, description = "The new private version", body = ReleasedVersion),
-        (status = 400, description = "No index.html, an invalid path, or too many bytes", body = ErrorResponse),
+        (status = 400, description = "Malformed body, no index.html, an invalid path, or too many bytes", body = ErrorResponse),
         (status = 403, description = "No WRITE on the held bucket", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
         (status = 409, description = "The applet has no repository, is taken down or hosted elsewhere, or applets are off", body = ErrorResponse)
@@ -254,7 +254,7 @@ pub async fn release_version(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<ReleaseRequest>,
+    JsonBody(body): JsonBody<ReleaseRequest>,
 ) -> ServerResult<(StatusCode, Json<ReleasedVersion>)> {
     let applet = applet_id(&id)?;
     let read = AppletAccessOperation::new(&auth, applet, Need::Read);

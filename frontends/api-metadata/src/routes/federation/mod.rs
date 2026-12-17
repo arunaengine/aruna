@@ -10,7 +10,7 @@ pub mod login;
 pub use crate::auth::AcceptedRealmsSetting;
 use crate::auth::RealmAuth;
 use crate::auth::ensure_permission;
-use crate::error::{ServerError, ServerResult};
+use crate::error::{JsonBody, ServerError, ServerResult};
 use crate::lookup::actor;
 use crate::metadata_errors::config_missing;
 use crate::routes::git::versions::expected;
@@ -253,7 +253,7 @@ management node serves the call and signs the descriptor; every other node relay
                     "signature": "<hex ed25519 signature>"
                 }
             })),
-        (status = 400, description = "A malformed or non-HTTPS URL, an empty or too long name, a too long description, a malformed contact, an unknown or repeated login provider, a malformed realm id or too many accepted realms", body = crate::error::ErrorResponse),
+        (status = 400, description = "Malformed body, a malformed or non-HTTPS URL, an empty or too long name, a too long description, a malformed contact, an unknown or repeated login provider, a malformed realm id or too many accepted realms", body = crate::error::ErrorResponse),
         (status = 403, description = "Caller is not a realm config admin", body = crate::error::ErrorResponse),
         (status = 409, description = "Another update of the realm configuration won the race; retry", body = crate::error::ErrorResponse),
         (status = 412, description = "The settings changed since they were read, or are already set up; code `settings_changed`", body = crate::error::ErrorResponse),
@@ -267,7 +267,7 @@ pub async fn set_realm_federation(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     headers: HeaderMap,
-    Json(request): Json<RealmFederation>,
+    JsonBody(request): JsonBody<RealmFederation>,
 ) -> ServerResult<(HeaderMap, Json<RealmFederation>)> {
     read_config(&state).await?;
     ensure_permission(

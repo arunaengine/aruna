@@ -122,7 +122,7 @@ async fn archive(node: &Node, auth: &AuthContext, body: ArchiveRequest) -> Serve
         State(state),
         RealmAuth(auth.clone()),
         Extension(bearer),
-        Json(body),
+        JsonBody(body),
     )
     .await
 }
@@ -134,7 +134,7 @@ async fn link(node: &Node, auth: &AuthContext, body: ArchiveRequest) -> ServerRe
         State(state),
         RealmAuth(auth.clone()),
         Extension(bearer),
-        Json(body),
+        JsonBody(body),
     )
     .await
 }
@@ -194,7 +194,7 @@ async fn refuses_bad_selections() {
         State(node.state.clone()),
         RealmAuth(auth),
         Extension(None),
-        Json(whole_bucket()),
+        JsonBody(whole_bucket()),
     )
     .await;
     assert!(matches!(no_bearer, Err(ServerError::Unauthorized)));

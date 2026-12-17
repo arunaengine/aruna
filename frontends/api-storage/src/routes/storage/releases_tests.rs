@@ -61,7 +61,7 @@ async fn publish(
         Extension(Some(ValidatedBearer::new_for_test("caller-token"))),
         HeaderMap::new(),
         Path(BUCKET.to_string()),
-        Json(request),
+        JsonBody(request),
     )
     .await
     .map(|Json(response)| response)
@@ -486,7 +486,7 @@ async fn purge_keeps_pinned() {
     let submitted = submit_purge(
         State(node.state.clone()),
         RealmAuth(node.owner.clone()),
-        Json(SubmitPurgeRequest {
+        JsonBody(SubmitPurgeRequest {
             scope: PurgeScopeRequest::File {
                 bucket: BUCKET.to_string(),
                 key: "db/a.fasta".to_string(),
@@ -546,7 +546,7 @@ async fn rename_keeps_pinned() {
             State(node.state.clone()),
             UnrestrictedAuth(node.owner.clone()),
             Path(BUCKET.to_string()),
-            Json(RenameRequest {
+            JsonBody(RenameRequest {
                 from: from.to_string(),
                 to: to.to_string(),
                 keys: vec![key.to_string()],

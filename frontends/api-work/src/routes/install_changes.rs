@@ -20,7 +20,7 @@ use super::plugin_installs::{
 };
 use crate::auth::RealmAuth;
 use crate::error::ServerError;
-use crate::error::{ErrorResponse, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerResult};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -83,7 +83,7 @@ the call and every other node relays it to one.
     request_body(content = GrantsBody, example = json!({"grants": {"write": ["/realm/g/01JBX7Y3S5M3Q8Y1V9K2T4R6P2/meta/runs/**"]}, "expected_revision": 2})),
     responses(
         (status = 200, description = "The changed install", body = InstallView, example = json!(view_example())),
-        (status = 400, description = "A grant is invalid", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or a grant is invalid", body = ErrorResponse),
         (status = 403, description = "Caller is not a group admin or lacks a granted right", body = ErrorResponse),
         (status = 404, description = "No install has this id", body = ErrorResponse),
         (status = 409, description = "The install changed meanwhile, has another revision than `expected_revision`, or is not settled", body = ErrorResponse)
@@ -94,7 +94,7 @@ pub async fn put_grants(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(id): Path<String>,
-    Json(body): Json<GrantsBody>,
+    JsonBody(body): JsonBody<GrantsBody>,
 ) -> ServerResult<Json<InstallView>> {
     let (auth, install_id) = admin_call(&state, auth, &id).await?;
     secret_session(&state, &auth, (Some(install_id), None)).await?;
@@ -127,7 +127,7 @@ the call and every other node relays it to one.
     request_body(content = VersionBody, example = json!({"version": "sha256:0131fc5a684b331710fa6b96517c67a15aef0881f5ef481ad0230e23cfab64d1", "expected_revision": 2})),
     responses(
         (status = 200, description = "The updated install", body = UpdateView, example = json!({"install": view_example(), "missing": []})),
-        (status = 400, description = "The settings do not fit the new version, or it cannot be installed yet", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the settings do not fit the new version, or it cannot be installed yet", body = ErrorResponse),
         (status = 403, description = "Caller is not a group admin", body = ErrorResponse),
         (status = 404, description = "No install or published version matches", body = ErrorResponse),
         (status = 409, description = "The install changed meanwhile, has another revision than `expected_revision`, or is not settled", body = ErrorResponse)
@@ -138,7 +138,7 @@ pub async fn put_version(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(id): Path<String>,
-    Json(body): Json<VersionBody>,
+    JsonBody(body): JsonBody<VersionBody>,
 ) -> ServerResult<Json<UpdateView>> {
     let (auth, install_id) = admin_call(&state, auth, &id).await?;
     let target = (Some(install_id), Some(body.version.as_str()));

@@ -557,7 +557,7 @@ async fn routes_refuse(seed: &SeedNode, lake: &Lake) -> TestResult<()> {
     let mut pinned = body.clone();
     pinned["target_node_id"] = json!(seed.net.node_id().to_string());
     let (status, _) = call(seed, token, (Method::POST, &ingest), Some(pinned)).await?;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, refused) = call(seed, token, (Method::POST, &ingest), Some(body)).await?;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     let missing = "/api/v1/data/buckets/joblake/tables/lab/none/compact";

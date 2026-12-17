@@ -37,7 +37,7 @@ use utoipa_axum::routes;
 
 use crate::auth::RealmAuth;
 use crate::auth::{ValidatedBearer, permission_granted};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::metadata::bearer_token_string;
 use crate::metadata::model::DataLinkDocument;
@@ -278,7 +278,7 @@ separately whether the same caller may run the purge.
                 }
             })
         ),
-        (status = 400, description = "Invalid scope, marker, or limit", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid scope, marker, or limit", body = ErrorResponse),
         (status = 409, description = "A table bucket requires a whole-bucket purge and has to have no live namespaces", body = ErrorResponse),
         (status = 403, description = "The caller cannot read the selected scope", body = ErrorResponse),
         (status = 404, description = "Bucket not found", body = ErrorResponse)
@@ -289,7 +289,7 @@ pub async fn deletion_preflight(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<DeletionPreflightRequest>,
+    JsonBody(request): JsonBody<DeletionPreflightRequest>,
 ) -> ServerResult<(StatusCode, Json<DeletionPreflightResponse>)> {
     let scope = request.scope.to_core()?;
     let info = bucket_info(&state, scope.bucket()).await?;
@@ -515,7 +515,7 @@ async fn set_coverage(
                 "status_url": "/api/v1/compute/jobs/01JABCDEF0123456789ABCDEFG"
             })
         ),
-        (status = 400, description = "Invalid scope or idempotency key, or `confirm` does not name the bucket", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid scope or idempotency key, or `confirm` does not name the bucket", body = ErrorResponse),
         (status = 403, description = "The caller may not delete the selected scope permanently, or a restricted token asks to delete storage files", body = ErrorResponse),
         (status = 404, description = "Bucket not found", body = ErrorResponse),
         (status = 409, description = "The idempotency key is retained for a purge of a different scope, a release pins a version in the scope, or a table bucket refuses teardown", body = ErrorResponse),
@@ -526,7 +526,7 @@ async fn set_coverage(
 pub async fn submit_purge(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<SubmitPurgeRequest>,
+    JsonBody(request): JsonBody<SubmitPurgeRequest>,
 ) -> ServerResult<(StatusCode, Json<SubmitPurgeResponse>)> {
     if request
         .idempotency_key
@@ -702,7 +702,7 @@ pub struct DeleteImpact {
                 "storage_file": {"path": "raw/a.faa.gz~01JA7Q3K2M4N5P6Q7R8S9T0V1W", "bytes": 1024}
             }]
         })),
-        (status = 400, description = "Invalid kind, key, limit or cursor", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid kind, key, limit or cursor", body = ErrorResponse),
         (status = 409, description = "A table bucket has a live namespace or the scope covers only part of it, or too many versions in a row are hidden from the caller", body = ErrorResponse),
         (status = 403, description = "The caller cannot read the scope", body = ErrorResponse),
         (status = 404, description = "Bucket not found", body = ErrorResponse)
@@ -713,7 +713,7 @@ pub async fn delete_preview(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     axum::extract::Path(bucket): axum::extract::Path<String>,
-    Json(request): Json<DeleteImpactRequest>,
+    JsonBody(request): JsonBody<DeleteImpactRequest>,
 ) -> ServerResult<Json<DeleteImpact>> {
     let scope = match request.kind.as_str() {
         "file" => PurgeScopeRequest::File {

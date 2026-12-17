@@ -11,7 +11,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use crate::shared::write_value;
 use aruna_api::auth::RealmAuth;
-use aruna_api::error::ServerError;
+use aruna_api::error::{JsonBody, ServerError};
 use aruna_api::routes::storage::bucket::usage::{UsageQuery, get_bucket_usage};
 use aruna_api::routes::storage::routing::{
     BucketRoutingRequest, get_bucket_routing, put_bucket_routing,
@@ -354,7 +354,7 @@ async fn reader_denied_write() {
         State(fixture.state.clone()),
         RealmAuth(fixture.reader.clone()),
         Path("data".to_string()),
-        Json(BucketRoutingRequest { rules: Vec::new() }),
+        JsonBody(BucketRoutingRequest { rules: Vec::new() }),
     )
     .await;
 

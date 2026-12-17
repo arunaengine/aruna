@@ -24,7 +24,7 @@ async fn rule(test: &TestState) -> (String, String) {
         State(test.state.clone()),
         RealmAuth(auth),
         group,
-        Json(body),
+        JsonBody(body),
     )
     .await
     .unwrap();
@@ -62,8 +62,8 @@ async fn keys(test: &TestState, count: usize) {
     ));
 }
 
-fn moving(page: PageRequest) -> Json<MovePreviewRequest> {
-    Json(MovePreviewRequest {
+fn moving(page: PageRequest) -> JsonBody<MovePreviewRequest> {
+    JsonBody(MovePreviewRequest {
         request: MoveRequest {
             pattern: "*.faa.gz".to_string(),
             target: "proteins/{name}".to_string(),
@@ -100,7 +100,7 @@ async fn refuses_other_callers() {
             moving(PageRequest::default()),
         );
         assert!(matches!(page.await, Err(ServerError::Forbidden)));
-        let body = Json(PageRequest::default());
+        let body = JsonBody(PageRequest::default());
         let page = preview_duplicates(state(), RealmAuth(auth.clone()), path(), body);
         assert!(matches!(page.await, Err(ServerError::Forbidden)));
         let job = get_job(state(), RealmAuth(auth.clone()), path()).await;
@@ -162,7 +162,7 @@ async fn pages_move_preview() {
         assert!(matches!(result, Err(ServerError::BadRequestMessage(_))));
     }
     let mut bad = moving(PageRequest::default());
-    bad.request.target = "proteins/".to_string();
+    bad.0.request.target = "proteins/".to_string();
     let result = preview_move(state(), RealmAuth(auth()), path(), bad).await;
     assert!(matches!(result, Err(ServerError::BadRequestMessage(_))));
 }
@@ -181,7 +181,7 @@ async fn controls_jobs() {
     };
     let Json(none) = get_job(state(), RealmAuth(auth()), path()).await.unwrap();
     assert!(none.is_none());
-    let body = || Json(moving(PageRequest::default()).0.request);
+    let body = || JsonBody(moving(PageRequest::default()).0.request);
 
     let unsigned = start_move(state(), RealmAuth(auth()), Extension(None), path(), body()).await;
     assert!(matches!(unsigned, Err(ServerError::Unauthorized)));

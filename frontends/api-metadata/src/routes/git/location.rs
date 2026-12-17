@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::RealmAuth;
-use crate::error::{ServerError, ServerResult};
+use crate::error::{JsonBody, ServerError, ServerResult};
 pub use crate::metadata::model::StorageLocationRequest;
 use crate::server::state::ServerState;
 use aruna_core::structs::storage::dataset_location::DatasetLocation;
@@ -67,7 +67,7 @@ pub async fn get_location(
     request_body(content = StorageLocationRequest, example = json!({"bucket":"lab-data","prefix":"projects/liver/"})),
     responses((status = 200, description = "The chosen storage location", body = StorageLocation,
                example = json!({"bucket":"lab-data","prefix":"projects/liver/","default":false})),
-              (status = 400, description = "Invalid bucket name or prefix"),
+              (status = 400, description = "Malformed body, invalid bucket name or prefix"),
               (status = 403, description = "Access denied"),
               (status = 404, description = "Document or bucket missing, or the document is not held by this node"),
               (status = 503, description = "Metadata storage unavailable")))]
@@ -75,7 +75,7 @@ pub async fn put_location(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(id): Path<Ulid>,
-    Json(request): Json<StorageLocationRequest>,
+    JsonBody(request): JsonBody<StorageLocationRequest>,
 ) -> ServerResult<Json<StorageLocation>> {
     let chosen = request.location()?;
     let chosen = drive(
