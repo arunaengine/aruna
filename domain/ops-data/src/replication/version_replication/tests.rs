@@ -43,7 +43,8 @@ use aruna_core::effects::{BlobEffect, Effect, StagingSourceEffect, StorageEffect
 use aruna_core::errors::{BlobError, SourceResolutionError, StagingSourceError};
 use aruna_core::events::{BlobEvent, Event, StagingSourceEvent, StorageEvent, SubOperationEvent};
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, BLOB_HEAD_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    AUTH_KEYSPACE, BLOB_HEAD_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE,
+    OBJECT_METADATA_KEYSPACE, REALM_CONFIG_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::replication_protocol::{VersionReplicationMessage, VersionReplicationRequest};
@@ -1396,6 +1397,19 @@ fn preserves_reference_source() {
     let effects = op.next(row(Some(
         reference_blob_version().to_bytes().unwrap().into(),
     )));
+    // A preserved reference carries the multipart summary and parts it shares.
+    assert!(matches!(
+        &effects,
+        Ok(Next::Call(IoCall::Read(reads))) if reads[0].0 == OBJECT_METADATA_KEYSPACE
+    ));
+    let summary = MultipartObjectSummary {
+        checksum_type: MultipartChecksumType::Composite,
+        part_count: 1,
+        composite_hashes: HashMap::new(),
+    };
+    op.next(row(Some(summary.to_bytes().unwrap().into())))
+        .unwrap();
+    let effects = op.next(page(vec![multipart_part_entry(version_id, 1)], None));
     assert!(matches!(
         &effects,
         Ok(Next::Call(IoCall::Read(reads))) if reads[0].0 == BLOB_HEAD_KEYSPACE
@@ -1412,6 +1426,7 @@ fn preserves_reference_source() {
 
     let manifest = op.manifest.expect("manifest built");
     assert!(manifest.blob.is_none());
+    assert!(manifest.multipart.is_some_and(|multipart| multipart.parts.len() == 1));
     assert_eq!(manifest.reference_metadata, Some(cached_metadata));
     assert_eq!(
         manifest.source.expect("reference binding").descriptor.kind,
@@ -1777,7 +1792,7 @@ fn reference_materializes_first() {
     }));
     assert!(matches!(
         &effects,
-        Ok(Next::Call(IoCall::Read(reads))) if reads[0].0 == BLOB_HEAD_KEYSPACE
+        Ok(Next::Call(IoCall::Read(reads))) if reads[0].0 == OBJECT_METADATA_KEYSPACE
     ));
     assert!(matches!(
         op.replication_version.as_ref(),
@@ -1921,6 +1936,7 @@ fn reference_cleans_blob() {
         location: temp_location.clone(),
     }))
     .unwrap();
+    op.next(row(None)).unwrap();
     op.next(row(None)).unwrap();
     op.next(blob(BlobEvent::ConnectionEstablished {
         stream_id: Ulid::generate(),
