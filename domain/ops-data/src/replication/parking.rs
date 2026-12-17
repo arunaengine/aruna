@@ -401,9 +401,11 @@ impl WakeJobOperation {
     }
 
     fn job_read(&mut self, value: Option<Value>) -> WakeStep {
-        let job = value
-            .map(|value| BlobJobRecord::from_bytes(&value))
-            .transpose()?;
+        let job = value.map(|value| BlobJobRecord::from_bytes(&value));
+        // A kept unreadable job and its wait row stay; the wake goes on with the other jobs.
+        let Ok(job) = job.transpose() else {
+            return Ok(Next::Done(false));
+        };
         let Some(mut job) = job.filter(|job| job.due_at_ms == PARKED_DUE) else {
             self.woke = Some(false);
             return Ok(self.delete_wait());

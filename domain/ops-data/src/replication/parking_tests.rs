@@ -1124,6 +1124,15 @@ mod transitions {
     }
 
     #[test]
+    fn unreadable_job_kept() {
+        // A job that does not decode keeps both rows and ends this wake without an error.
+        let mut operation = WakeJobOperation::new(wait(), 7);
+        let _ = operation.first();
+        let unreadable = IoResult::Values(vec![Some(vec![0xff].into())]);
+        assert_eq!(operation.next(unreadable), Ok(Next::Done(false)));
+    }
+
+    #[test]
     fn conflicts_retry_bounded() {
         // A wake that lost its commit race runs again, at most `WAKE_ATTEMPTS` times.
         let conflict = || {
