@@ -3,8 +3,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::UNIX_EPOCH;
 
 use crate::blob_node::{
     BUCKET, TestContext, blob_files, put, read, realm_id, run, seed_config, setup_context, version,
@@ -12,25 +13,31 @@ use crate::blob_node::{
 };
 use aruna_core::effects::StorageEffect;
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, GROUP_KEYSPACE,
-    MANAGED_COPY_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    AUTH_KEYSPACE, BACKEND_IMPORT_KEYSPACE, BACKEND_INDEX_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
+    BLOB_VERSIONS_KEYSPACE, GROUP_KEYSPACE, IMPORTED_OBJECT_KEYSPACE, MANAGED_COPY_KEYSPACE,
+    REALM_CONFIG_KEYSPACE, RENAMED_ROW_KEYSPACE,
 };
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::{
     RealmAuthorizationDocument, RealmConfigDocument, RealmId, RealmNodeKind,
 };
+use aruna_core::structs::storage::backend_import::{ImportedObject, object_key};
 use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, ManagedCopyRecord, ManagedCopyState, VersionKey,
 };
 use aruna_core::structs::storage::broken::BrokenReason;
+use aruna_core::structs::storage::cleanup::CleanupStrategy;
 use aruna_core::structs::storage::format::Compression;
+use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage};
 use aruna_ops_data::blob::migration::broken::{ListBrokenOperation, ReadCheckOperation};
 use aruna_ops_data::s3::bucket::compression::PutCompressionOperation;
 use aruna_ops_data::s3::bucket::storage_check::StartCheckOperation;
 use aruna_ops_data::s3::bucket::storage_move::StartMoveOperation;
 use aruna_ops_data::s3::object::delete::DeleteObjectInput;
+use aruna_ops_data::testing::import_rule;
 use aruna_ops_data::transfer::broken::{CleanBrokenOperation, Cleaned};
+use aruna_ops_identity::groups::backends::index_key;
 use aruna_runner::driver::drive;
 use ulid::Ulid;
 
@@ -132,6 +139,51 @@ async fn drop_location(context: &TestContext, key: &str, version_id: Ulid) {
         .storage_handle
         .send_storage_effect(delete)
         .await;
+}
+
+/// Records a linked file with the bytes of a version under an import rule whose group storage
+/// is disabled, as an import does that found the file.
+async fn register_link(context: &TestContext, key: &str, version_id: Ulid) {
+    let backend_id = Ulid::from_bytes([9; 16]);
+    let record = GroupStorage {
+        backend_id,
+        group_id: context.group_id,
+        name: "lab".to_string(),
+        kind: GroupBackendKind::S3,
+        public_config: HashMap::new(),
+        created_at: UNIX_EPOCH,
+        updated_at: UNIX_EPOCH,
+        created_by: context.user_id,
+        disabled: true,
+        cleanup: CleanupStrategy::Retain,
+    };
+    let mut rule = import_rule();
+    (rule.group_id, rule.backend_id) = (context.group_id, backend_id);
+    rule.bucket = BUCKET.to_string();
+    let version = version(context, key, version_id).await;
+    let row = version.location_key().unwrap().to_bytes();
+    let row = read(context, BLOB_LOCATIONS_KEYSPACE, row).await.unwrap();
+    let mut file = BackendLocation::from_bytes(&row).unwrap();
+    file.backend = BackendRef::Group(backend_id);
+    file.backend_path = format!("raw/{key}");
+    let object = ImportedObject::written(version_id, key.to_string(), file.blob_size, None);
+    let prefix = VersionKey::object_prefix(BUCKET, key).unwrap();
+    let path = file.backend_path.as_bytes();
+    let index = [&rule.import_id.to_bytes()[..], &prefix[..], path].concat();
+    let link = index_key(context.group_id, backend_id).to_vec();
+    let rule_key = rule.key().to_vec();
+    let object_row = object_key(rule.import_id, &file.backend_path).to_vec();
+    let rows = [
+        (BACKEND_INDEX_KEYSPACE, link, record.to_bytes()),
+        (BACKEND_IMPORT_KEYSPACE, rule_key, rule.to_bytes()),
+        (RENAMED_ROW_KEYSPACE, index, file.to_bytes()),
+        (IMPORTED_OBJECT_KEYSPACE, object_row, object.to_bytes()),
+    ];
+    let storage = &context.driver.storage_handle;
+    for (space, row, value) in rows {
+        let value = value.unwrap();
+        write_value(storage, space, row, value).await.unwrap();
+    }
 }
 
 /// Registers a copy of a version on another local backend, `archive`.
@@ -313,6 +365,33 @@ async fn second_copy_kept() {
     let kept = VersionKey::new(BUCKET, "genes/b.faa.gz", lost);
     let kept = read(&context, BLOB_VERSIONS_KEYSPACE, kept.to_bytes().unwrap()).await;
     assert!(kept.is_some(), "the version stays for its second copy");
+}
+
+#[tokio::test]
+async fn disabled_link_kept() {
+    // The linked second file of a lost version stays readable on its disabled storage.
+    let context = setup_context().await;
+    let lost = put(&context, "genes/b.faa.gz", b"lost research data").await;
+    lose_blob(&context, "genes/b.faa.gz", lost).await;
+    register_link(&context, "genes/b.faa.gz", lost).await;
+    start_check(&context).await;
+    assert!(run(&context).await.is_none());
+
+    let auth = seed_owner(&context).await;
+    let cleaned = drive(
+        CleanBrokenOperation::new(&template(&context), &auth, None, (10, 100)),
+        &context.driver,
+    )
+    .await
+    .unwrap();
+    let expected = Cleaned {
+        kept: 1,
+        ..Cleaned::default()
+    };
+    assert_eq!(cleaned, expected);
+    let kept = VersionKey::new(BUCKET, "genes/b.faa.gz", lost);
+    let kept = read(&context, BLOB_VERSIONS_KEYSPACE, kept.to_bytes().unwrap()).await;
+    assert!(kept.is_some(), "the version stays for its linked file");
 }
 
 #[tokio::test]

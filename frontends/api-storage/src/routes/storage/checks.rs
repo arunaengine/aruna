@@ -17,7 +17,7 @@ use aruna_ops_data::blob::migration::broken::{
 use aruna_ops_data::s3::bucket::storage_check::{StartCheckError, StartCheckOperation};
 use aruna_ops_data::s3::object::delete::DeleteObjectInput;
 use aruna_ops_data::transfer::broken::CleanBrokenOperation;
-use aruna_runner::driver::{drive, node_routing};
+use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -398,7 +398,7 @@ on the owning group's admin path, as for the bucket's storage settings.
   storage has at its place again is not deleted and leaves the list (`healed`); the existence
   request reads no bytes. A file whose storage cannot answer stays listed and counts in `kept`.
 - A version with another registered copy is not deleted: a local copy of the version, or a file
-  a linked storage import registered for it. Without a record of its copy (`missing_record`) any
+  a linked storage import registered for it, also on a disabled storage. Without a record of its copy (`missing_record`) any
   registered copy keeps it, its own included, since no check saw that file gone. It stays listed
   and counts in `kept`.
 - A User node (a device) deletes no version: a realm holder may serve it. Its broken files stay
@@ -459,10 +459,8 @@ pub async fn clean_bucket_check(
         node_id: state.get_node_id(),
         deleted_by: auth.user_id,
     };
-    let ctx = state.get_ctx();
-    let clean = CleanBrokenOperation::new(&template, &auth, after, (PAGE_MAX, SCAN_MAX))
-        .with_routing(node_routing(&ctx));
-    let cleaned = drive(clean, &ctx)
+    let clean = CleanBrokenOperation::new(&template, &auth, after, (PAGE_MAX, SCAN_MAX));
+    let cleaned = drive(clean, &state.get_ctx())
         .await
         .map_err(|error| ServerError::InternalError(error.into()))?;
     if cleaned.exhausted {

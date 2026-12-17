@@ -17,13 +17,13 @@ use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::rows::read_row;
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::backend_import::BackendImport;
 use aruna_core::structs::storage::blob::{
     BackendLocation, BlobLocationKey, BlobVersion, BucketInfo, ManagedCopyRecord, VersionKey,
     object_permission_path,
 };
 use aruna_core::structs::storage::broken::BrokenVersion;
 use aruna_core::structs::storage::bucket_metadata::RELEASE_TAG;
-use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::types::{GroupId, Key};
 use aruna_core::user::id::UserId;
 use aruna_ops_identity::auth::error::AuthorizeError;
@@ -32,8 +32,9 @@ use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use crate::blob::import_rows::{ImportRowsError, SecondCopiesOperation, SecondCopy};
 use crate::blob::migration::broken::{broken_page, broken_rows};
 use crate::blob::migration::check::{CheckOutcome, CheckVersionError, CheckVersionOperation};
-use crate::blob::migration::shared::{MigrationError, routing_call, routing_result};
+use crate::blob::migration::shared::MigrationError;
 use crate::replication::managed_read::LocalUserOperation;
+use crate::s3::imports::{ImportRuleError, ListImportsOperation};
 use crate::s3::object::delete::{
     DeleteObjectError, DeleteObjectInput, DeleteObjectOperation, DeleteObjectResult,
 };
@@ -74,8 +75,6 @@ pub struct CleanBrokenOperation {
     limit: usize,
     scan: usize,
     now_ms: u64,
-    /// The node's routing, which names the import rules whose files may hold another copy.
-    routing: NodeRouting,
     /// Whether this node is a User node, read once before the first check.
     device: Option<bool>,
     /// The bucket's record, read once before the first release check.
@@ -186,7 +185,6 @@ impl CleanBrokenOperation {
             limit,
             scan,
             now_ms: 0,
-            routing: NodeRouting::default(),
             device: None,
             info: None,
             step: CleanStep::Page,
@@ -197,12 +195,6 @@ impl CleanBrokenOperation {
             last: None,
             cleaned: Cleaned::default(),
         }
-    }
-
-    /// Looks for other copies under the import rules `routing` resolves for the bucket.
-    pub fn with_routing(mut self, routing: NodeRouting) -> Self {
-        self.routing = routing;
-        self
     }
 
     fn finish(&mut self) -> Turn<Cleaned> {
@@ -302,7 +294,7 @@ impl CleanBrokenOperation {
     }
 
     fn other_copies(&mut self, key: VersionKey, row: BrokenVersion) -> Turn<Cleaned> {
-        let copies = OtherCopiesOperation::new(self.routing.clone(), &key, &row.version);
+        let copies = OtherCopiesOperation::new(self.scope.group_id, &key, &row.version);
         self.step = CleanStep::Copies(key, row);
         Ok(Next::Call(IoCall::child(copies)))
     }
@@ -426,14 +418,15 @@ impl CleanBrokenOperation {
 }
 
 /// Whether a version has a registered copy besides the object its location row names: a local
-/// copy on another place, or a linked file an import registered for it. Without a location row
-/// every registered copy counts, its own included, since no check saw any of them gone.
+/// copy on another place, or a linked file one of the group's import rules registered for it, a
+/// disabled storage's too. Without a location row every registered copy counts, its own included.
 #[derive(Debug, PartialEq)]
 struct OtherCopiesOperation {
-    routing: NodeRouting,
+    group_id: GroupId,
     key: VersionKey,
     location: Option<BlobLocationKey>,
     own: Option<BackendLocation>,
+    rules: Vec<BackendImport>,
     step: CopiesStep,
 }
 
@@ -441,7 +434,7 @@ struct OtherCopiesOperation {
 enum CopiesStep {
     Location,
     Managed,
-    Routing,
+    Rules,
     Linked,
 }
 
@@ -483,17 +476,17 @@ impl Operation for OtherCopiesOperation {
                 if other {
                     return Ok(Next::Done(true));
                 }
-                self.step = CopiesStep::Routing;
-                Ok(Next::Call(routing_call(
-                    self.routing.clone(),
-                    &self.key.bucket,
-                )))
+                // Every rule counts: a disabled storage keeps serving the files it holds.
+                self.step = CopiesStep::Rules;
+                let rules = ListImportsOperation::new(self.group_id);
+                Ok(Next::Call(IoCall::child(rules)))
             }
-            CopiesStep::Routing => {
-                let snapshot = routing_result(result)?;
+            CopiesStep::Rules => {
+                let rules = result.child::<Vec<BackendImport>, ImportRuleError>()?;
+                self.rules = rules.map_err(MigrationError::failed)?;
                 let place = (self.key.bucket.as_str(), self.key.key.as_str());
                 let ids = [self.key.version_id];
-                let copies = SecondCopiesOperation::new(snapshot.as_ref(), place, &ids)?;
+                let copies = SecondCopiesOperation::for_rules(&self.rules, place, &ids)?;
                 self.step = CopiesStep::Linked;
                 Ok(Next::Call(IoCall::child(copies)))
             }
@@ -506,12 +499,13 @@ impl Operation for OtherCopiesOperation {
 }
 
 impl OtherCopiesOperation {
-    fn new(routing: NodeRouting, key: &VersionKey, version: &BlobVersion) -> Self {
+    fn new(group_id: GroupId, key: &VersionKey, version: &BlobVersion) -> Self {
         Self {
-            routing,
+            group_id,
             key: key.clone(),
             location: version.location_key(),
             own: None,
+            rules: Vec::new(),
             step: CopiesStep::Location,
         }
     }
@@ -531,12 +525,13 @@ mod tests {
     use aruna_core::structs::storage::blob::{BackendRef, ManagedCopyState};
     use aruna_core::structs::storage::broken::BrokenReason;
     use aruna_core::structs::storage::format::{Compression, EncodingClass, StoredFormat};
-    use aruna_core::structs::storage::routing::RoutingSnapshot;
     use aruna_core::types::Value;
     use std::collections::HashMap;
     use std::fmt::Debug;
     use std::time::SystemTime;
     use ulid::Ulid;
+
+    use crate::testing::import_rule;
 
     fn empty_page() -> IoResult {
         IoResult::Page {
@@ -644,10 +639,10 @@ mod tests {
         (clean, key)
     }
 
-    /// A stored copy of the version at `path`.
+    /// A file with the version's bytes at `path` on the storage of the group's import rule.
     fn location(path: &str) -> BackendLocation {
         BackendLocation {
-            backend: BackendRef::node_default(),
+            backend: BackendRef::Group(import_rule().backend_id),
             storage_class: None,
             root: "/data".to_string(),
             storage_bucket: "store".to_string(),
@@ -672,13 +667,13 @@ mod tests {
         let key = VersionKey::new("bucket", "genes/a.faa", Ulid::from_bytes([7; 16]));
         let version = BlobVersion::materialized(
             [4; 32],
-            BackendRef::node_default(),
+            BackendRef::Group(import_rule().backend_id),
             EncodingClass::Raw,
             SystemTime::UNIX_EPOCH,
             Default::default(),
             None,
         );
-        let mut copies = OtherCopiesOperation::new(NodeRouting::default(), &key, &version);
+        let mut copies = OtherCopiesOperation::new(import_rule().group_id, &key, &version);
         assert!(matches!(copies.first(), Ok(Next::Call(IoCall::Read(_)))));
         let own = own.map(|own| Value::from(own.to_bytes().unwrap()));
         let turn = copies.next(IoResult::Values(vec![own]));
@@ -697,15 +692,22 @@ mod tests {
         (copies, turn)
     }
 
-    /// Answers the routing and the linked copies lookup with the registered `files`.
+    /// Answers the group's import rules, then the linked copies lookup with the registered
+    /// `files`.
     fn linked(mut copies: OtherCopiesOperation, files: Vec<BackendLocation>) -> Turn<bool> {
-        let routing = answer::<Option<RoutingSnapshot>, ImportRowsError>(Ok(None));
-        let turn = copies.next(routing);
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-        let index = Key::from(b"index".to_vec());
-        let id = Ulid::from_bytes([7; 16]);
+        let rules = vec![import_rule()];
+        let turn = copies.next(answer::<_, ImportRuleError>(Ok(rules.clone())));
+        let key = VersionKey::new("bucket", "genes/a.faa", Ulid::from_bytes([7; 16]));
+        let place = (key.bucket.as_str(), key.key.as_str());
+        let lookup = SecondCopiesOperation::for_rules(&rules, place, &[key.version_id]);
+        assert_eq!(turn, Ok(Next::Call(IoCall::child(lookup.unwrap()))));
+        let prefix = VersionKey::object_prefix(&key.bucket, &key.key).unwrap();
         let found: Vec<SecondCopy> = (files.into_iter())
-            .map(|file| (file, index.clone(), id))
+            .map(|file| {
+                let path = file.backend_path.as_bytes();
+                let index = [&import_rule().import_id.to_bytes()[..], &prefix[..], path].concat();
+                (file, Key::from(index), key.version_id)
+            })
             .collect();
         copies.next(answer::<_, ImportRowsError>(Ok(found)))
     }
@@ -815,8 +817,11 @@ mod tests {
 
     #[test]
     fn managed_copy_found() {
+        // The version's own registration and one on another local storage.
         let own = location("raw/01J_a.faa");
-        let (_, turn) = looking(Some(&own), vec![own.clone(), location("other/01J_a.faa")]);
+        let mut archived = own.clone();
+        archived.backend = BackendRef::Node("archive".to_string());
+        let (_, turn) = looking(Some(&own), vec![own.clone(), archived]);
         assert_eq!(turn, Ok(Next::Done(true)));
     }
 
