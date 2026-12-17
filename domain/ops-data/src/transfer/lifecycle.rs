@@ -51,6 +51,7 @@ use crate::distribution::imports::{
     FencedImportsOperation, FetchImportsOperation, ImportError, KeepResumeOperation,
 };
 use crate::distribution::roots::{RootsCheckOperation, RootsError, RootsOutcome, Sweep};
+use crate::distribution::split::{accounting_settled, lineage};
 use crate::distribution::submit::{StateOperation, Stated};
 use crate::replication::members::{OwesFanoutOperation, RecordError};
 use crate::s3::bucket::delete::{DeleteBucketError, DeleteBucketOperation};
@@ -1223,10 +1224,11 @@ impl Operation for ReclaimOperation {
                     .map(|value| value.as_deref().map(RangeAccount::from_bytes).transpose())
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(failed)?;
-                if purgeable(&accounts) {
+                if accounting_settled(&accounts) {
                     return self.purge(&range);
                 }
-                // A split child waits until this node's accounting activated it and its sibling.
+                // A split child waits until this node's accounting activated it and its sibling:
+                // a purge before that would delete an account the sibling still needs.
                 self.left = Left::Waiting;
                 if let Some(ranges) = self.ranges.as_mut() {
                     ranges.pop_front();
@@ -1289,6 +1291,12 @@ impl ReclaimOperation {
         let Some(member) = snapshot.member(self.scope.member.member_id) else {
             return Ok(worked(Left::Waiting, self.budget));
         };
+        // A member leaving, or replaced, releases its bucket with the data it keeps: the marker
+        // stays for the departure the next pass reads.
+        let bound = (self.scope.binding.as_ref()).map(|binding| binding.incarnation);
+        if member.state == MemberState::Leaving || member.incarnation != bound {
+            return Ok(worked(Left::Waiting, self.budget));
+        }
         let given = given_away(snapshot, &self.fence, member);
         let ranges = self.ranges.get_or_insert_with(|| {
             let ids = given.iter().map(|(range, _)| range.range_id);
@@ -1587,33 +1595,11 @@ fn given_away<'a>(
 
 /// Reads the local accounts of `range` and of each range it was split from, nearest first.
 fn lineage_accounts(snapshot: &DistributionSnapshot, range: &KeyRange) -> IoCall {
-    let mut ids = vec![range.range_id];
-    let mut next = range.lineage;
-    while let Some(id) = next.filter(|id| !ids.contains(id)) {
-        ids.push(id);
-        next = snapshot
-            .retired_range(id)
-            .and_then(|retired| retired.lineage);
-    }
     let set_id = snapshot.set_id();
-    let reads = (ids.into_iter())
+    let reads = (lineage(Some(snapshot), range).into_iter())
         .map(|id| (RANGE_ACCOUNT_KEYSPACE, Key::from(account_key(set_id, id))))
         .collect();
     IoCall::Read(reads)
-}
-
-/// Whether this node's accounting lets a reclaim purge a range, from the accounts of the range
-/// and its ancestors: its own is active and not rebuilt, or it has none and every ancestor is
-/// split here or gone. A purge before that would delete an account a sibling still needs.
-fn purgeable(accounts: &[Option<RangeAccount>]) -> bool {
-    let Some((own, ancestors)) = accounts.split_first() else {
-        return false;
-    };
-    let retired = |account: &RangeAccount| matches!(account.charge, Charge::Retired { .. });
-    match own {
-        Some(account) => account.is_complete(),
-        None => ancestors.iter().flatten().all(retired),
-    }
 }
 
 /// Whether `binding` names a former member of this node that a join replaced.
@@ -2068,6 +2054,23 @@ mod tests {
     }
 
     #[test]
+    fn leaving_member_kept() {
+        // A leaving revision installed between the pass's record read and the reclaim's own
+        // leaves the member's data alone and keeps the marker for its departure.
+        let (held, _) = record(true);
+        let mut leaving = given_lower(&held);
+        leaving.config.members[0].state = MemberState::Leaving;
+        let mut reclaim = started_reclaim(&held, 4);
+        let kept = reclaim.next(view_answer(&leaving));
+        assert_eq!(kept, Ok(worked(Left::Waiting, 4)), "nothing is purged");
+        let mut replaced = given_lower(&held);
+        replaced.config.members[0].incarnation = Some(6);
+        let mut reclaim = started_reclaim(&held, 4);
+        let kept = reclaim.next(view_answer(&replaced));
+        assert_eq!(kept, Ok(worked(Left::Waiting, 4)), "nor when replaced");
+    }
+
+    #[test]
     fn split_keeps_waiting() {
         // A range split between two pages of its reclaim leaves the pass waiting, so the next
         // pass finds the children the first record read did not list.
@@ -2213,7 +2216,7 @@ mod tests {
     }
 
     /// Member 1's bound bucket of the set on fresh storage, the record in which member 1
-    /// coordinates the lower range, and the admission of that range.
+    /// coordinates the lower range and copies the upper one, and the admission of the lower.
     struct Returning {
         _dir: tempfile::TempDir,
         handle: aruna_storage::storage::handle::StorageHandle,
@@ -2228,7 +2231,7 @@ mod tests {
             use aruna_core::keyspaces::BUCKET_CREATION_KEYSPACE;
             use aruna_core::structs::storage::distribution::DataStrategy;
             use aruna_core::structs::storage::distribution::capacity::RangeSize;
-            let (record, _) = record(true);
+            let (record, _) = crate::distribution::test_record::replicated(true, 1);
             let held = record.config.ranges[0].clone();
             let info = BucketInfo {
                 group_id: record.config.owner_group,
@@ -2282,17 +2285,24 @@ mod tests {
             self.record.config.ranges[0].range_id
         }
 
-        /// The record once member 1 transferred the lower range to member 2.
+        /// The record after a transfer of the lower range to its copy replica member 2 at a new
+        /// epoch: member 1 stays for its copy of the upper range, and a filled copy on member 3
+        /// restores the range's two byte copies.
         fn away(&self) -> DistributionSnapshot {
             let mut away = self.record.clone();
-            away.config.ranges[0].coordinator = member(2);
+            let mut third = away.member(member(2)).unwrap().clone();
+            (third.member_id, third.node_id) = (member(3), secret(3).public());
+            away.config.members.push(third);
+            let lower = &mut away.config.ranges[0];
+            (lower.coordinator, lower.epoch) = (member(2), 2);
+            lower.replicas = vec![member(3)];
             away
         }
 
         /// The record once member 1 takes the lower range back as a new copy.
         fn back(&self) -> DistributionSnapshot {
             let mut back = self.away();
-            back.config.ranges[0].replicas = vec![member(1)];
+            back.config.ranges[0].replicas.push(member(1));
             back.lifecycle.fills.push(RangeFill {
                 fill_id: Ulid::from_bytes([62; 16]),
                 range_id: self.range_id(),
@@ -2325,7 +2335,8 @@ mod tests {
                 since_ms: 0,
                 uploads_open: false,
             };
-            let change = FenceChange::Range { fence, copies: 1 };
+            // The coordinator and its copy replica held the range's bytes at the fence.
+            let change = FenceChange::Range { fence, copies: 2 };
             let update = UpdateFenceOperation::new(self.record.set_id(), change);
             drive(update, &self.context).await.unwrap();
         }

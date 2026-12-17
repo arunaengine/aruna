@@ -11,10 +11,12 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::operation::Operation;
 use aruna_core::rows::PrefixPages;
+use aruna_core::structs::storage::distribution::KeyRange;
 use aruna_core::structs::storage::distribution::accounting::{
     Charge, RangeAccount, RangeCounters, RangeSlot, Rebuild, SAMPLE_SIZE, SampleEntry, account_key,
     generation_key, pending_key, sample_count_key, sample_prefix, slot_key,
 };
+use aruna_core::structs::storage::distribution::snapshot::DistributionSnapshot;
 use aruna_core::types::{Key, Value};
 use thiserror::Error;
 use ulid::Ulid;
@@ -303,6 +305,33 @@ pub fn charged_rows(set_id: Ulid, range_id: Ulid, account: &RangeAccount) -> Vec
             pending_key(set_id, right),
         ],
         Charge::Child { .. } => Vec::new(),
+    }
+}
+
+/// The ids of `range` and of each range it was split from, nearest first; `snapshot` names the
+/// retired ancestors beyond the direct parent.
+pub(crate) fn lineage(snapshot: Option<&DistributionSnapshot>, range: &KeyRange) -> Vec<Ulid> {
+    let mut ids = vec![range.range_id];
+    let mut next = range.lineage;
+    while let Some(id) = next.filter(|id| !ids.contains(id)) {
+        ids.push(id);
+        let retired = snapshot.and_then(|snapshot| snapshot.retired_range(id));
+        next = retired.and_then(|retired| retired.lineage);
+    }
+    ids
+}
+
+/// Whether this node's accounting of a range is settled, from the accounts in [`lineage`]
+/// order: the range's own is active and not rebuilt, or it has none and every ancestor is split
+/// here or gone. Until then a local split or handoff still needs the accounts as they are.
+pub(crate) fn accounting_settled(accounts: &[Option<RangeAccount>]) -> bool {
+    let Some((own, ancestors)) = accounts.split_first() else {
+        return false;
+    };
+    let retired = |account: &RangeAccount| matches!(account.charge, Charge::Retired { .. });
+    match own {
+        Some(account) => account.is_complete(),
+        None => ancestors.iter().flatten().all(retired),
     }
 }
 

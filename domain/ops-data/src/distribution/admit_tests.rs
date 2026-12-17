@@ -285,6 +285,44 @@ async fn rebuilding_usage_refused() {
     );
 }
 
+/// A split child opens only once this node split its parent's accounting too: before that the
+/// local split would count the child's new versions a second time.
+#[tokio::test]
+async fn split_parent_waits() {
+    use aruna_core::structs::storage::distribution::accounting::Charge;
+    let (_dir, handle) = open();
+    bucket(&handle, member_id(), 42, 42).await;
+    let parent = Ulid::from_bytes([20; 16]);
+    let mut child = range(12, "", Some("m"));
+    child.lineage = Some(parent);
+    let mut config = config();
+    (config.ranges, config.sizes) = (vec![child.clone()], vec![empty(child.range_id)]);
+    let account = |charge| {
+        let (lower, upper, rebuild) = (String::new(), None, None);
+        let account = RangeAccount {
+            lower,
+            upper,
+            charge,
+            rebuild,
+        };
+        account.to_bytes().unwrap()
+    };
+    let row = account_key(set_id(), parent);
+    let unsplit = account(Charge::Active(1));
+    put(&handle, RANGE_ACCOUNT_KEYSPACE, row.clone(), unsplit).await;
+    let waiting = run_with(&handle, config.clone(), true).await;
+    assert_eq!(waiting, Err(AdmitError::Reclaiming(child.range_id)));
+    assert!(!opened(&handle, Some("m")).await, "nothing opens");
+    let split = Charge::Retired {
+        generation: 1,
+        left: child.range_id,
+        right: Ulid::from_bytes([13; 16]),
+    };
+    put(&handle, RANGE_ACCOUNT_KEYSPACE, row, account(split)).await;
+    run_with(&handle, config, true).await.unwrap();
+    assert!(opened(&handle, Some("m")).await, "the child opens");
+}
+
 /// A copy replica of both ranges; the first holds one object of 1000 bytes.
 fn sized(capacity: Option<u64>) -> AdmitConfig {
     let mut config = config();
