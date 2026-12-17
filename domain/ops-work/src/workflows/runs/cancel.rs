@@ -13,6 +13,8 @@ use aruna_core::keyspaces::{
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::JobId;
+use aruna_core::structs::execution::job::input::JobPayload;
+use aruna_core::structs::execution::job::local::JobRecord;
 use aruna_core::structs::execution::workflow_run::{
     RunState, WorkflowRunRecord, WorkflowTaskRecord, run_key, run_prefix,
 };
@@ -80,6 +82,17 @@ impl CancelRunOperation {
             failed: false,
             step: CancelStep::Access,
         }
+    }
+
+    /// The run cancel a cancelled workflow run job calls for: as the run's creator, on the node
+    /// that holds the job and coordinates the run. Any other job has no run.
+    pub fn for_job(record: &JobRecord) -> Option<Self> {
+        let JobPayload::WorkflowRun(spec) = &record.payload else {
+            return None;
+        };
+        let auth = AuthContext::new(spec.created_by, spec.realm_id);
+        let serving = (record.owner_node_id, spec.realm_id);
+        Some(Self::new(&auth, spec.run_id, serving))
     }
 
     fn children(&mut self, record: Box<WorkflowRunRecord>) -> CancelNext {
