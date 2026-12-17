@@ -504,12 +504,13 @@ async fn concurrent_admissions_conflict() {
 }
 
 /// The answer to the first read of `config`: a bucket bound to `member`, the bucket's creation
-/// row, no range accounts and no running usage rebuild.
+/// row, no local record or fence, no range accounts and no running usage rebuild.
 fn first_read(config: &AdmitConfig, member: Ulid) -> IoResult {
     let creation = 42u128.to_be_bytes().to_vec();
     let info = bound_info(set_id(), member, 42);
     let mut values: Vec<Option<Value>> =
         vec![Some(info.to_bytes().unwrap().into()), Some(creation.into())];
+    values.extend([None, None]);
     values.extend(config.ranges.iter().map(|_| None));
     values.push(None);
     IoResult::Values(values)
@@ -526,6 +527,52 @@ fn foreign_binding_stops() {
         operation.next(read),
         Err(AdmitError::BindingChanged(BUCKET.to_string()))
     );
+}
+
+// A member whose node fenced ranges of the set takes a range only once its own record shows
+// the member holding it; until then nothing is written. Admission and reclaim share one hold.
+#[test]
+fn returning_range_waits() {
+    use aruna_core::structs::storage::distribution::fence::RangeFence;
+    use aruna_core::structs::storage::distribution::snapshot::{
+        DistributionSnapshot, SignedSnapshot,
+    };
+    let hold = Some(HoldScope::DistributionSet(set_id()));
+    assert_eq!(AdmitOperation::new(config()).hold_scope(), hold);
+    let mut fence = LocalFence::default();
+    fence.fence_range(RangeFence {
+        range_id: ranges()[0].range_id,
+        transfer_id: Ulid::from_bytes([30; 16]),
+        epoch: 1,
+        since_ms: 0,
+        uploads_open: false,
+    });
+    let answer = |record: &DistributionSnapshot| {
+        let head = SignedSnapshot::sign(record.clone(), realm(), &secret()).unwrap();
+        let view = DistributionView {
+            head,
+            conflict: None,
+        };
+        let IoResult::Values(mut values) = first_read(&config(), member_id()) else {
+            panic!("expected the read values");
+        };
+        values[2] = Some(view.to_bytes().unwrap().into());
+        values[3] = Some(fence.to_bytes().unwrap().into());
+        IoResult::Values(values)
+    };
+    let (mut record, _) = crate::distribution::test_record::record(true);
+    record.config.ranges = ranges();
+    let mut waiting = AdmitOperation::new(config());
+    waiting.first().unwrap();
+    let reclaiming = Err(AdmitError::Reclaiming(ranges()[0].range_id));
+    assert_eq!(waiting.next(answer(&record)), reclaiming);
+    for range in &mut record.config.ranges {
+        range.replicas = vec![member_id()];
+    }
+    let mut back = AdmitOperation::new(config());
+    back.first().unwrap();
+    let written = back.next(answer(&record));
+    assert!(matches!(written, Ok(Next::Call(IoCall::Write(_)))));
 }
 
 // With no capacity bound the ranges are opened, then the claim is signed.

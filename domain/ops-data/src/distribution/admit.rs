@@ -12,18 +12,18 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::{Event, NetEvent, StatementSignEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    BUCKET_CREATION_KEYSPACE, CAPACITY_RESERVATION_KEYSPACE, DISTRIBUTION_PURGE_KEYSPACE,
-    RANGE_ACCOUNT_KEYSPACE, S3_BUCKET_KEYSPACE, USAGE_STATS_KEYSPACE,
+    BUCKET_CREATION_KEYSPACE, CAPACITY_RESERVATION_KEYSPACE, DISTRIBUTION_FENCE_KEYSPACE,
+    DISTRIBUTION_KEYSPACE, RANGE_ACCOUNT_KEYSPACE, S3_BUCKET_KEYSPACE, USAGE_STATS_KEYSPACE,
 };
-use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BucketInfo, incarnation};
 use aruna_core::structs::storage::distribution::accounting::account_key;
 use aruna_core::structs::storage::distribution::capacity::{
     MemberNeed, MemberReservation, RangeSize, member_need,
 };
-use aruna_core::structs::storage::distribution::fence::PurgeCursor;
-use aruna_core::structs::storage::distribution::snapshot::RangeFill;
+use aruna_core::structs::storage::distribution::fence::LocalFence;
+use aruna_core::structs::storage::distribution::snapshot::{DistributionView, RangeFill};
 use aruna_core::structs::storage::distribution::statement::{
     SignedStatement, Statement, StatementClaim,
 };
@@ -90,6 +90,11 @@ pub enum AdmitError {
          are rebuilding their counters; retry the admission later"
     )]
     SizeUnknown(Ulid),
+    #[error(
+        "this node may still reclaim range {0}; it takes the range back once its own record shows \
+         the member holding it, retry the admission shortly"
+    )]
+    Reclaiming(Ulid),
 }
 
 impl From<IoError> for AdmitError {
@@ -129,6 +134,11 @@ type AdmitNext = Result<Next<SignedStatement>, AdmitError>;
 impl Operation for AdmitOperation {
     type Output = SignedStatement;
     type Error = AdmitError;
+
+    /// A reclaim of the set never runs while the member takes ranges.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::DistributionSet(self.config.set_id))
+    }
 
     fn first(&mut self) -> AdmitNext {
         Ok(Next::Call(self.read()))
@@ -185,9 +195,12 @@ impl AdmitOperation {
 
     fn read(&self) -> IoCall {
         let bucket: Key = self.config.bucket.as_bytes().into();
+        let set: Key = self.config.set_id.to_bytes().to_vec().into();
         let mut reads = vec![
             (S3_BUCKET_KEYSPACE, bucket.clone()),
             (BUCKET_CREATION_KEYSPACE, bucket),
+            (DISTRIBUTION_KEYSPACE, set.clone()),
+            (DISTRIBUTION_FENCE_KEYSPACE, set),
         ];
         reads.extend(self.config.ranges.iter().map(|range| {
             let key = account_key(self.config.set_id, range.range_id);
@@ -206,6 +219,7 @@ impl AdmitOperation {
         let mut values = values.into_iter();
         let bucket = values.next().flatten();
         let creation = values.next().flatten();
+        let (record, fence) = (values.next().flatten(), values.next().flatten());
         let changed = || AdmitError::BindingChanged(self.config.bucket.clone());
         let info = bucket
             .map(|value| BucketInfo::from_bytes(value.as_ref()))
@@ -251,11 +265,14 @@ impl AdmitOperation {
         if missing.is_empty() && grown.is_empty() {
             return self.sign(claim);
         }
+        let needed = [missing.as_slice(), grown.as_slice()].concat();
+        if let Some(range_id) = self.reclaimed(record, fence, &needed)? {
+            return Err(AdmitError::Reclaiming(range_id));
+        }
         if rebuilding {
             return Err(AdmitError::UsageIncomplete);
         }
         let config = &self.config;
-        let needed = [missing.as_slice(), grown.as_slice()].concat();
         self.need = member_need(config.member_id, config.strategy, &needed, &config.sizes)
             .map_err(AdmitError::SizeUnknown)?;
         self.grown = grown.iter().map(|range| range.range_id).collect();
@@ -266,6 +283,35 @@ impl AdmitOperation {
             None if config.coverage == MetadataCoverage::All => Err(AdmitError::CapacityUnknown),
             None => self.write(),
         }
+    }
+
+    /// The first range to open or grow that this node may still reclaim: it fenced ranges of the
+    /// set and its own record does not show the member holding the range yet. Read in the
+    /// transaction, a record installed meanwhile conflicts the admission.
+    fn reclaimed(
+        &self,
+        record: Option<Value>,
+        fence: Option<Value>,
+        ranges: &[KeyRange],
+    ) -> Result<Option<Ulid>, AdmitError> {
+        let fence = LocalFence::decode(fence.as_deref())?;
+        if self.config.coverage == MetadataCoverage::All || fence.ranges.is_empty() {
+            return Ok(None);
+        }
+        let first = ranges.first().map(|range| range.range_id);
+        let record = record.as_deref().map(DistributionView::from_bytes);
+        let Some(record) = record.transpose()? else {
+            return Ok(first);
+        };
+        let (member_id, listed) = (self.config.member_id, &record.head.snapshot.config.ranges);
+        let holds = |range: &KeyRange| {
+            (listed.iter()).any(|known| {
+                known.range_id == range.range_id
+                    && (known.coordinator == member_id || known.replicas.contains(&member_id))
+            })
+        };
+        let missing = ranges.iter().find(|range| !holds(range));
+        Ok(missing.map(|range| range.range_id))
     }
 
     /// Reads one page of the node's reservations inside the transaction, so two admissions
@@ -355,20 +401,9 @@ impl AdmitOperation {
     }
 
     /// Opens the missing ranges and reserves what the member needs for them and its new copies.
-    /// A range this node reclaimed before comes back with its purge cursor reset.
     fn write(&mut self) -> AdmitNext {
         let set_id = self.config.set_id;
         let mut writes = open_ranges(set_id, &self.missing)?;
-        let reset = PurgeCursor::default().to_bytes()?;
-        let held = self.missing.iter().map(|range| range.range_id);
-        for range_id in held.chain(self.grown.iter().copied()) {
-            let cursor = Key::from(PurgeCursor::key(set_id, range_id));
-            writes.push((
-                DISTRIBUTION_PURGE_KEYSPACE,
-                cursor,
-                Value::from(reset.clone()),
-            ));
-        }
         let member = MemberReservation {
             bucket: self.config.bucket.clone(),
             cache_bytes: self.need.cache_bytes,
