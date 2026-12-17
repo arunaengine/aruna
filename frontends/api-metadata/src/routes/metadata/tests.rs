@@ -8,7 +8,7 @@ use super::references::*;
 use super::rocrate::*;
 use super::validation::*;
 use crate::auth::RealmAuth;
-use crate::error::{ServerError, ServerResult};
+use crate::error::{JsonBody, ServerError, ServerResult};
 use crate::metadata::model::*;
 use crate::metadata::*;
 use crate::server::state::ServerState;
@@ -96,7 +96,7 @@ async fn public_routes_work() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/public-dataset".to_string(),
             name: "Public Dataset".to_string(),
@@ -578,7 +578,7 @@ async fn portal_searches_description() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::RoCrate(CreateRoCrateRequest {
+        JsonBody(CreateMetadataRequest::RoCrate(CreateRoCrateRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/portal-array-context".to_string(),
             public: true,
@@ -654,7 +654,7 @@ async fn rocrate_routes_work() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::RoCrate(CreateRoCrateRequest {
+        JsonBody(CreateMetadataRequest::RoCrate(CreateRoCrateRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/rocrate-dataset".to_string(),
             public: true,
@@ -897,7 +897,7 @@ async fn list_uses_registry() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/cache-served".to_string(),
             name: "Cache Served Dataset".to_string(),
@@ -963,7 +963,7 @@ async fn tombstone_hides_listing() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/inbound-tombstone".to_string(),
             name: "Inbound Tombstone Dataset".to_string(),
@@ -1082,7 +1082,7 @@ async fn private_metadata_hidden() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/private-dataset".to_string(),
             name: "Private Dataset".to_string(),
@@ -1130,7 +1130,7 @@ async fn hides_document_existence() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/secret".to_string(),
             name: "Secret".to_string(),
@@ -1467,7 +1467,7 @@ async fn pending_export_unavailable() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/pending-dataset".to_string(),
             name: "Pending Dataset".to_string(),
@@ -1526,7 +1526,7 @@ async fn pending_summary_tolerated() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/pending-summary".to_string(),
             name: "Pending Summary".to_string(),
@@ -1580,7 +1580,7 @@ async fn replacement_summary_withheld() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/replaced-summary".to_string(),
             name: "Original Dataset".to_string(),
@@ -1800,7 +1800,7 @@ async fn local_partition_executes() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/local-partition".to_string(),
             name: "Local Partition Dataset".to_string(),
@@ -1854,7 +1854,7 @@ async fn query_applies_visibility() {
             State(test.state.clone()),
             RealmAuth(test.auth.clone()),
             Extension(None),
-            Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+            JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
                 group_id: test.group_id.to_string(),
                 path: path.to_string(),
                 name: name.to_string(),
@@ -1933,7 +1933,7 @@ async fn discovery_failure_partial() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/discovery-partial".to_string(),
             name: "Discovery Partial Dataset".to_string(),
@@ -1993,7 +1993,7 @@ async fn invalid_cursor_rejected() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/alpha".to_string(),
             name: "Alpha Widget".to_string(),
@@ -2086,7 +2086,7 @@ async fn cursor_suppresses_churn() {
             State(test.state.clone()),
             RealmAuth(test.auth.clone()),
             Extension(None),
-            Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+            JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
                 group_id: test.group_id.to_string(),
                 path: format!("datasets/widget-{index}"),
                 name: format!("Widget {index}"),
@@ -2130,7 +2130,7 @@ async fn cursor_suppresses_churn() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/widget-extra".to_string(),
             name: "Widget Extra".to_string(),
@@ -2194,7 +2194,7 @@ async fn page_size_clamped() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/capacity".to_string(),
             name: "Placeholder Dataset".to_string(),
@@ -2441,7 +2441,7 @@ async fn search_tolerates_pending() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/pending".to_string(),
             name: "Pending Dataset".to_string(),
@@ -2563,7 +2563,7 @@ async fn create_linking_doc(
         State(test.state.clone()),
         RealmAuth(auth),
         Extension(None),
-        Json(CreateMetadataRequest::RoCrate(CreateRoCrateRequest {
+        JsonBody(CreateMetadataRequest::RoCrate(CreateRoCrateRequest {
             group_id: group_id.to_string(),
             path: path.to_string(),
             public,
@@ -3360,7 +3360,7 @@ mod authorization {
             State(test.state.clone()),
             RealmAuth(crate::auth::require_realm_auth(&test.state, auth)?),
             Extension(None),
-            Json(scaffold(test.group_id, path, public)),
+            JsonBody(scaffold(test.group_id, path, public)),
         )
         .await
     }
@@ -3500,7 +3500,7 @@ async fn lookup_hides_private() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: test.group_id.to_string(),
             path: "datasets/imported".to_string(),
             name: "Imported".to_string(),
@@ -3717,4 +3717,55 @@ async fn visitor_lists_public() {
         );
     }
     assert_eq!(seen, vec![second.to_string(), first.to_string()]);
+}
+
+#[tokio::test]
+async fn body_errors_documented() {
+    // An unknown body field answers the documented 400 with an ErrorResponse on both routes,
+    // while a body sent without a JSON content type keeps its 415.
+    use crate::auth::ValidatedBearer;
+    use crate::error::ErrorResponse;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+
+    let test = setup_state().await;
+    let (router, _) = super::router().split_for_parts();
+    let router = router
+        .layer(Extension(Some(test.auth.clone())))
+        .layer(Extension(Option::<ValidatedBearer>::None))
+        .with_state(test.state.clone());
+    let send = |uri: &str, content_type: &str, body: String| {
+        let request = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap();
+        router.clone().oneshot(request)
+    };
+    let scaffold = json!({
+        "group_id": test.group_id.to_string(),
+        "path": "datasets/unknown-field",
+        "name": "Unknown field",
+        "description": "Carries a field the scaffold does not take",
+        "date_published": "2026-01-01",
+        "colour": "blue"
+    })
+    .to_string();
+    let export = format!("/metadata/{}/rocrate/exports", Ulid::generate());
+    let bodies = [
+        ("/metadata", scaffold.clone()),
+        (export.as_str(), json!({ "colour": "blue" }).to_string()),
+    ];
+    for (uri, body) in bodies {
+        let response = send(uri, "application/json", body).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let error: ErrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(error.error.contains("colour"), "{uri}: {}", error.error);
+    }
+
+    let response = send("/metadata", "text/plain", scaffold).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 }

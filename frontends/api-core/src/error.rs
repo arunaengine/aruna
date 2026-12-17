@@ -9,8 +9,11 @@ use aruna_core::metadata::{MetadataValidationViolation, ProfileValidationFinding
 use aruna_core::structs::identity::features::{Feature, Resolved, Scope};
 use aruna_ops_identity::auth::error::ArunaBearerError;
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{FromRequest, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use utoipa::ToSchema;
@@ -592,6 +595,31 @@ pub enum ServerSetupError {
     Runtime(String),
     #[error(transparent)]
     ConversionError(#[from] ConversionError),
+}
+
+/// A JSON request body whose syntax and data errors answer 400 with an [`ErrorResponse`]. A
+/// missing JSON content type or a body over the size limit keeps the answer of [`Json`].
+pub struct JsonBody<T>(pub T);
+
+impl<T, S> FromRequest<S> for JsonBody<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Response> {
+        let rejected = |rejection: JsonRejection| match rejection {
+            JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => {
+                ServerError::BadRequestReason(rejection.body_text()).into_response()
+            }
+            _ => rejection.into_response(),
+        };
+        let Json(value) = Json::<T>::from_request(request, state)
+            .await
+            .map_err(rejected)?;
+        Ok(Self(value))
+    }
 }
 
 #[cfg(test)]

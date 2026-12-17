@@ -5,12 +5,13 @@
 pub use aruna_api_core::tests::metadata_fixtures::*;
 
 use crate::auth::RealmAuth;
+use crate::error::JsonBody;
 use crate::metadata::model::*;
 use crate::routes::metadata::documents::*;
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::AuthContext;
 use axum::extract::State;
-use axum::{Extension, Json};
+use axum::Extension;
 use std::sync::Arc;
 use ulid::Ulid;
 
@@ -26,7 +27,7 @@ pub async fn create_test_document(
         State(state),
         RealmAuth(auth),
         Extension(None),
-        Json(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+        JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
             group_id: group_id.to_string(),
             path: path.to_string(),
             name: name.to_string(),
