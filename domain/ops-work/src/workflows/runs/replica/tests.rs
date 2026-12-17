@@ -1262,3 +1262,29 @@ fn drops_departed_peer() {
         "{unresolved:?}"
     );
 }
+
+// A holder takes the history of an ended run whose workflow was deleted without catalog rows; a
+// run that has not ended still needs its catalog.
+#[tokio::test]
+async fn keeps_ended_history() {
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let (here, gone) = (runs.fixture.node, aruna_ops_identity::testing::node(9));
+    let mut copy = copy_of(&runs.started().await, gone);
+    copy.workflow_id = Ulid::from_bytes([77; 16]);
+    let write = |run: &WorkflowRunRecord| WriteReplicaOperation {
+        peer: gone,
+        local: here,
+        run: Box::new(run.clone()),
+        first_page: 0,
+        pages: encoded(&pages(1)),
+        workflow: None,
+        now_ms: 0,
+        step: WriteStep::Read(Vec::new()),
+        kept: 0,
+    };
+    let active = drive(write(&copy), context).await;
+    assert_eq!(active, Err(CatalogError::NotFound));
+    copy.state = RunState::Succeeded;
+    assert_eq!(drive(write(&copy), context).await, Ok(1));
+}

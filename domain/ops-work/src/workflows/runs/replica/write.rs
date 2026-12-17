@@ -537,11 +537,17 @@ impl WriteReplicaOperation {
         if let Some(bytes) = &stored.staged_source {
             hold_once(&mut frame.source, bytes.to_vec())?;
         }
+        let missing = [
+            stored.workflow.is_none() && frame.workflow.is_none(),
+            stored.version.is_none() && frame.version.is_none(),
+            stored.source.is_none() && frame.source.is_none(),
+        ];
+        // An ended run whose workflow was deleted keeps its history without catalog rows.
+        if missing.iter().all(|row| *row) && self.run.state.is_terminal() {
+            return Ok(());
+        }
         // Publish catalog rows and the run together only when every required row is available.
-        if (stored.workflow.is_none() && frame.workflow.is_none())
-            || (stored.version.is_none() && frame.version.is_none())
-            || (stored.source.is_none() && frame.source.is_none())
-        {
+        if missing.iter().any(|row| *row) {
             return Err(CatalogError::NotFound);
         }
         let effective_ver = match stored.version.as_deref() {
