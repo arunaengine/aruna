@@ -437,6 +437,56 @@ async fn listing_pages_limits() {
 }
 
 #[tokio::test]
+async fn listing_retry_resumes() {
+    let (mut client, _harness, backend) = logged_in().await;
+    backend.put("dir", ObjectKind::Directory, b"");
+    for name in ["a", "b", "c", "d"] {
+        backend.put(&format!("dir/{name}"), ObjectKind::File, b"");
+    }
+    backend.state.lock().page_size = 1;
+    let lister = open_directory(&mut client, "dir", FILE_LIST_DIRECTORY).await;
+    let single = client
+        .call(
+            Command::QueryDirectory,
+            &directory_body(
+                class::ID_BOTH_DIRECTORY,
+                messages::SINGLE_ENTRY,
+                lister,
+                "*",
+                LIMIT,
+            ),
+        )
+        .await;
+    let mut delivered = names(&single.output());
+    // The request buffers "b" from the second page before the third page fails.
+    backend.state.lock().failing_page = Some("b".to_owned());
+    let failed = client
+        .call(
+            Command::QueryDirectory,
+            &directory_body(class::ID_BOTH_DIRECTORY, 0, lister, "*", LIMIT),
+        )
+        .await;
+    assert_eq!(failed.status(), status::INSUFFICIENT_RESOURCES);
+    backend.state.lock().failing_page = None;
+    let retried = client
+        .call(
+            Command::QueryDirectory,
+            &directory_body(class::ID_BOTH_DIRECTORY, 0, lister, "*", LIMIT),
+        )
+        .await;
+    assert_eq!(retried.status(), status::SUCCESS);
+    delivered.extend(names(&retried.output()));
+    assert_eq!(delivered, vec!["a", "b", "c", "d"], "each name once");
+    let done = client
+        .call(
+            Command::QueryDirectory,
+            &directory_body(class::ID_BOTH_DIRECTORY, 0, lister, "*", LIMIT),
+        )
+        .await;
+    assert_eq!(done.status(), status::NO_MORE_FILES);
+}
+
+#[tokio::test]
 async fn listing_relists_live() {
     let (mut client, _harness, backend) = logged_in().await;
     backend.put("dir", ObjectKind::Directory, b"");

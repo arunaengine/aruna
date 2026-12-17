@@ -93,7 +93,7 @@ impl Session {
 
 /// Directory enumeration state kept on an open between QUERY_DIRECTORY requests. It holds no
 /// entry: `cursor` starts the current page and `emitted` names what it already returned.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Listing {
     pub pattern: String,
     pub emitted: HashSet<String>,
