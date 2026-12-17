@@ -812,6 +812,40 @@ fn existing_version_skips() {
 }
 
 #[test]
+fn pending_copy_confirmed() {
+    // A pending replica with the claimed hash is delivered only while its archive is there.
+    use aruna_core::structs::storage::blob::ArchiveKey;
+    for exists in [true, false] {
+        let manifest = make_manifest(ReplicationItemKind::Materialized);
+        let (created, writer) = (manifest.created_at, manifest.created_by);
+        let mut op = IncomingVersionOperation::new(
+            Ulid::from_parts(6, 9),
+            iroh::SecretKey::from_bytes(&[69; 32]).public(),
+            test_realm_id(),
+            manifest,
+        );
+        let _effects = advance_version_lookup(&mut op, test_group_id());
+        let archive = make_location();
+        let version = BlobVersion::pending(ArchiveKey::of(&archive), created, writer, None);
+        op.next(row(Some(version.to_bytes().unwrap().into())))
+            .unwrap();
+        let claim = Some(vec![1u8; 32].into());
+        let effects = op.next(rows(vec![claim, Some(archive.to_bytes().unwrap().into())]));
+        assert!(matches!(
+            asked(&effects).as_blob(),
+            Some(BlobEffect::StatCopy { .. })
+        ));
+        op.next(blob(BlobEvent::CopyStat { exists })).unwrap();
+        let reason = IncomingVersionError::EncryptedVersion.to_string();
+        let expected = match exists {
+            true => ReplicationNegotiationResult::AlreadyReplicatedVersion,
+            false => ReplicationNegotiationResult::Rejected(reason),
+        };
+        assert_eq!(op.negotiation_result, Some(expected));
+    }
+}
+
+#[test]
 fn missing_key_skipped() {
     // A routed key whose copy was just reported missing is not looked up again.
     let (mut op, effects) = probe_backend(Vec::new(), GroupRoutingInputs::default());

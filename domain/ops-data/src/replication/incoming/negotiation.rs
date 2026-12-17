@@ -17,7 +17,7 @@ use aruna_core::errors::BlobError;
 use aruna_core::events::{BlobEvent, Event, SubOperationEvent};
 use aruna_core::keyspaces::{
     BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE,
-    BUCKET_KEY_KEYSPACE, PENDING_CLAIM_KEYSPACE, S3_BUCKET_KEYSPACE,
+    BUCKET_KEY_KEYSPACE, PENDING_CLAIM_KEYSPACE, PENDING_LOCATION_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
 use aruna_core::operation::boxed_suboperation;
 use aruna_core::replication_protocol::VersionReplicationMessage;
@@ -565,11 +565,12 @@ impl IncomingVersionOperation {
                 BlobVersionState::PendingContent { archive, .. }
                     if self.manifest.blob.is_some() && !self.is_reference_item() =>
                 {
-                    return self.read(
-                        IncomingVersionState::ReadExistingClaim,
-                        PENDING_CLAIM_KEYSPACE,
-                        archive.to_bytes(),
-                    );
+                    let key: Key = archive.to_bytes().into();
+                    let reads = vec![
+                        (PENDING_CLAIM_KEYSPACE, key.clone()),
+                        (PENDING_LOCATION_KEYSPACE, key),
+                    ];
+                    return self.reads(IncomingVersionState::ReadExistingClaim, reads);
                 }
                 BlobVersionState::PendingContent { .. } => {
                     return self.reject_negotiation(IncomingVersionError::EncryptedVersion);
@@ -585,12 +586,37 @@ impl IncomingVersionOperation {
         }
     }
 
-    pub(super) fn accept_existing_claim(&mut self, value: Option<Value>) -> Turn {
+    /// The same content is already here only while the pending archive of the claim is.
+    pub(super) fn accept_existing_claim(&mut self, values: Vec<Option<Value>>) -> Turn {
+        let mut values = values.into_iter();
+        let (claim, pending) = (values.next().flatten(), values.next().flatten());
         let claimed = self.manifest.blob.as_ref().map(|blob| blob.hash.to_vec());
-        if value.is_some_and(|value| Some(value.to_vec()) == claimed) {
-            return self.send_negotiation(ReplicationNegotiationResult::AlreadyReplicatedVersion);
+        let same = claim.is_some_and(|value| Some(value.to_vec()) == claimed);
+        match pending
+            .map(|value| BackendLocation::from_bytes(&value))
+            .transpose()
+        {
+            Ok(Some(location)) if same => {
+                let stat = BlobEffect::StatCopy { location };
+                self.blob(IncomingVersionState::StatPendingCopy, stat)
+            }
+            Ok(_) => self.reject_negotiation(IncomingVersionError::EncryptedVersion),
+            Err(error) => self.fail(error.into()),
         }
-        self.reject_negotiation(IncomingVersionError::EncryptedVersion)
+    }
+
+    /// A pending archive the backend does not confirm is no replica, so the transfer is refused.
+    pub(super) fn accept_pending_stat(&mut self, event: Event) -> Turn {
+        let received = event.label();
+        match event.into_blob() {
+            Ok(BlobEvent::CopyStat { exists: true }) => {
+                self.send_negotiation(ReplicationNegotiationResult::AlreadyReplicatedVersion)
+            }
+            Ok(BlobEvent::CopyStat { exists: false } | BlobEvent::Error(_)) => {
+                self.reject_negotiation(IncomingVersionError::EncryptedVersion)
+            }
+            _ => self.invalid("Event::Blob(BlobEvent::CopyStat)", received),
+        }
     }
 
     pub(super) fn accept_replaced_blob(&mut self, value: Option<Value>) -> Turn {
