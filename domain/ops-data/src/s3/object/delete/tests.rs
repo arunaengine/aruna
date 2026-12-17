@@ -2251,7 +2251,10 @@ fn shared_parts_kept() {
     let mut kept = delete_pending(Ulid::nil(), version_id);
     let version = VersionKey::new("bucket", "sealed", version_id);
     let rows = vec![
-        (BLOB_VERSIONS_KEYSPACE, Key::from(version.to_bytes().unwrap())),
+        (
+            BLOB_VERSIONS_KEYSPACE,
+            Key::from(version.to_bytes().unwrap()),
+        ),
         (OBJECT_METADATA_KEYSPACE, Key::from(own)),
     ];
     assert_eq!(call(kept.delete_version_record()), IoCall::Delete(rows));

@@ -1426,7 +1426,11 @@ fn preserves_reference_source() {
 
     let manifest = op.manifest.expect("manifest built");
     assert!(manifest.blob.is_none());
-    assert!(manifest.multipart.is_some_and(|multipart| multipart.parts.len() == 1));
+    assert!(
+        manifest
+            .multipart
+            .is_some_and(|multipart| multipart.parts.len() == 1)
+    );
     assert_eq!(manifest.reference_metadata, Some(cached_metadata));
     assert_eq!(
         manifest.source.expect("reference binding").descriptor.kind,
