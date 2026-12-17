@@ -499,7 +499,10 @@ async fn completion_persists_parts() {
     let owner = MultipartObjectKey::owner(version).to_bytes().unwrap();
     let storage = &context.driver.storage_handle;
     let owner = read_value(storage, OBJECT_METADATA_KEYSPACE, owner).await;
-    assert!(owner.is_some_and(|value| value.is_empty()), "missing owner row");
+    assert!(
+        owner.is_some_and(|value| value.is_empty()),
+        "missing owner row"
+    );
 
     let Event::Storage(StorageEvent::ReadResult {
         value: Some(dht_value),

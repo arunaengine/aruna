@@ -923,8 +923,7 @@ fn decodes_object_owner() {
     );
     match decoded.value {
         DecodedValue::Raw {
-            decode_error: None,
-            ..
+            decode_error: None, ..
         } => {}
         other => panic!("expected an empty owner value, got {other:?}"),
     }

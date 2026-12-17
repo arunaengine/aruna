@@ -2255,7 +2255,10 @@ fn shared_parts_kept() {
     assert_eq!(call(kept.next(IoResult::Done)), owner_scan);
     let others = owners(vec![(other.into(), Value::from(Vec::new()))]);
     let after = call(kept.next(others));
-    assert!(!matches!(after, IoCall::Delete(_)), "the other owner keeps the rows");
+    assert!(
+        !matches!(after, IoCall::Delete(_)),
+        "the other owner keeps the rows"
+    );
     assert_ne!(kept.state, DeleteObjectState::DeleteMultipartSummary);
 
     let mut last = delete_pending(Ulid::nil(), version_id);

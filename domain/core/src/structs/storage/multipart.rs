@@ -343,10 +343,18 @@ impl MultipartPart {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum MultipartObjectKey {
-    Summary { version_id: Ulid },
-    Part { version_id: Ulid, part_number: u16 },
+    Summary {
+        version_id: Ulid,
+    },
+    Part {
+        version_id: Ulid,
+        part_number: u16,
+    },
     /// A version that shares the summary and parts; the last owner's delete removes them.
-    Owner { version_id: Ulid, version: VersionKey },
+    Owner {
+        version_id: Ulid,
+        version: VersionKey,
+    },
 }
 
 impl MultipartObjectKey {
@@ -550,7 +558,9 @@ mod test {
         assert!(!owner("a", Ulid::from_bytes([4u8; 16])).starts_with(&prefix));
 
         let summary = MultipartObjectKey::summary(version_id).to_bytes().unwrap();
-        let part = MultipartObjectKey::part(version_id, 65535).to_bytes().unwrap();
+        let part = MultipartObjectKey::part(version_id, 65535)
+            .to_bytes()
+            .unwrap();
         let part_prefix = MultipartObjectKey::part_prefix(version_id).unwrap();
         assert!(!summary.starts_with(&prefix) && !part.starts_with(&prefix));
         assert!(!owner("a", version_id).starts_with(&part_prefix));

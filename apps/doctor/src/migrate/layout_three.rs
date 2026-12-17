@@ -5,7 +5,9 @@
 use std::collections::BTreeSet;
 
 use aruna_core::errors::ConversionError;
-use aruna_core::keyspaces::{BLOB_VERSIONS_KEYSPACE, FILE_PROOF_KEYSPACE, OBJECT_METADATA_KEYSPACE};
+use aruna_core::keyspaces::{
+    BLOB_VERSIONS_KEYSPACE, FILE_PROOF_KEYSPACE, OBJECT_METADATA_KEYSPACE,
+};
 use aruna_core::structs::storage::blob::VersionKey;
 use aruna_core::structs::storage::multipart::MultipartObjectKey;
 use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};

@@ -427,7 +427,10 @@ async fn moves_multipart_owner() {
     drive(rename, &context).await.unwrap();
     let old = get(&context, space, owner("x")).await;
     let new = get(&context, space, owner("archive/x")).await;
-    assert!(old.is_none() && new.is_some(), "the owner row moves with its version");
+    assert!(
+        old.is_none() && new.is_some(),
+        "the owner row moves with its version"
+    );
 }
 
 #[tokio::test]
