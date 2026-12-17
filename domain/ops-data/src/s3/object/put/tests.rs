@@ -2183,6 +2183,8 @@ fn table_retry_replays() {
     let child = |config: PutObjectConfig| {
         let output = hashed(test_location(config.user_id));
         let mut child = publishing(config, output).create_only();
+        // The lookup found the copy's row and the backend confirmed it.
+        child.new_blob = false;
         child.table = Some(TableWrite {
             class: TableClass::DataOrMetadata,
             incarnation: 1,
@@ -2210,6 +2212,11 @@ fn table_retry_replays() {
         (output.version_id, output.location),
         (head, repair.output.unwrap())
     );
+    // A head whose row is gone gets that row for the retry's bytes as well.
+    let mut absent = child(config());
+    absent.new_blob = true;
+    let turn = absent.liveness_read(live([7; 32]));
+    assert_eq!(written(&turn)[0].0, BLOB_LOCATIONS_KEYSPACE);
     let refused = child(config()).liveness_read(live([8; 32]));
     assert_eq!(refused.err(), Some(PutObjectError::ObjectExists));
     // A retry that also names an ETag to match is refused, even with the same bytes.

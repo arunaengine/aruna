@@ -376,7 +376,7 @@ impl PutObjectOperation {
 
     /// A retried table file write of the bytes the live head already holds is that version when
     /// both name one location key: a confirmed copy answers the head and commits nothing, and an
-    /// unconfirmed one is to be repaired (`true`). A head under another key is not confirmed.
+    /// unconfirmed or absent one is to be repaired (`true`). A head under another key is not.
     fn same_object(&self, head: Option<&BlobVersion>) -> Result<bool, PutObjectError> {
         let written = self.get_output();
         let key = head.and_then(BlobVersion::location_key);
@@ -387,7 +387,7 @@ impl PutObjectOperation {
         if written.location_key().ok() != Some(key) {
             return Ok(false);
         }
-        if self.replaced {
+        if self.replaced || self.new_blob {
             return Ok(true);
         }
         Err(PutObjectError::SameObject(Box::new(PutObjectResult {
