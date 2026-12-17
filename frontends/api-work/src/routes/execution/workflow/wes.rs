@@ -492,7 +492,11 @@ pub async fn run_status(
 
 **Behavior**
 - The run turns `CANCELING` and then `CANCELED` once its tasks stopped; an ended run stays as it
-  is."#,
+  is.
+
+**Errors**
+- 503 when a child job could not be stopped; the run stays `CANCELING`, and a repeated cancel
+  stops the children again."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
     responses(
         (status = 200, description = "The cancel was asked for", body = WesRunId, example = json!({
@@ -503,6 +507,9 @@ pub async fn run_status(
         })),
         (status = 404, description = "Unknown, or not visible to the caller", body = WesErrorBody, example = json!({
             "msg": "Not found", "status_code": 404
+        })),
+        (status = 503, description = "A child job was not stopped", body = WesErrorBody, example = json!({
+            "msg": "a child job was not stopped; repeat the cancel", "status_code": 503
         }))
     ),
     security(("bearer_auth" = []))

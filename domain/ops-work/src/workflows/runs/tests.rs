@@ -1148,6 +1148,66 @@ async fn cancels_children() {
     ));
 }
 
+// A child that was not stopped is kept through the other child stops: the cancel answers
+// unavailable and leaves the run cancelling, even when its job already ended, so a repeated
+// cancel stops the children again.
+#[test]
+fn keeps_failed_stop() {
+    use super::RunTasksOperation;
+    use crate::jobs::job::cancel::{CancelJobOutcome, CancelReport};
+    use crate::jobs::job::reads::JobReadError;
+    use crate::jobs::route::JobRouteError;
+
+    let mut record = sample_run();
+    record.parent_job_id = Some(JobId::from_bytes([8; 16]));
+    let serving = (record.node_id, record.realm_id);
+    let auth = super::creator_auth(&record);
+    let mut cancel = CancelRunOperation::new(&auth, record.run_id, serving);
+    assert!(matches!(cancel.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let access = crate::workflows::Access {
+        read: true,
+        write: true,
+    };
+    let marking = cancel.next(child(Ok::<_, CatalogError>((record.clone(), access))));
+    assert!(matches!(marking, Ok(Next::Call(_))), "{marking:?}");
+    record.state = RunState::Cancelling;
+    let parent = cancel.next(child(Ok::<_, CatalogError>(record.clone())));
+    assert!(
+        matches!(parent, Ok(Next::Call(IoCall::Child(_)))),
+        "{parent:?}"
+    );
+    let ended = CancelReport {
+        outcome: CancelJobOutcome::NotFound,
+        running: Vec::new(),
+    };
+    let tasks = cancel.next(child(Ok::<_, JobReadError>(ended)));
+    let read = IoCall::child(RunTasksOperation::new(record.run_id));
+    assert_eq!(tasks, Ok(Next::Call(read)));
+    let children: Vec<WorkflowTaskRecord> = [7, 9]
+        .map(|seed| {
+            let mut task = changed_task(&record, RunState::Running);
+            task.child_job_id = Some(JobId::from_bytes([seed; 16]));
+            task
+        })
+        .into();
+    let first = cancel.next(child(Ok::<_, CatalogError>(children)));
+    assert!(
+        matches!(first, Ok(Next::Call(IoCall::Child(_)))),
+        "{first:?}"
+    );
+    let refused = Err::<Option<()>, _>(JobRouteError::Unavailable("down".into()));
+    let second = cancel.next(child(refused));
+    assert!(
+        matches!(second, Ok(Next::Call(IoCall::Child(_)))),
+        "{second:?}"
+    );
+    let answer = cancel.next(child(Ok::<Option<()>, JobRouteError>(Some(()))));
+    assert!(
+        matches!(answer, Err(CatalogError::Unavailable(_))),
+        "{answer:?}"
+    );
+}
+
 // Unknown, missing, and exhausted workflow runs never collapse into permanent Failed outcomes.
 #[test]
 fn undecided_outcomes_preserved() {
@@ -1170,6 +1230,19 @@ fn undecided_outcomes_preserved() {
     ));
     assert!(matches!(
         interrupt_outcome(run_id, Ok(Interrupted::Exhausted), "lost".into()),
+        JobRunOutcome::Undecided(_)
+    ));
+    // A stopped run whose child tasks were not all stopped stays cancelling, its job undecided.
+    let unstopped = RunFinishedPayload {
+        success: false,
+        error: None,
+        retryable: true,
+        stopped: true,
+        final_summary_json: json!({}),
+    };
+    assert_eq!(super::run::finished_state(&unstopped), RunState::Cancelling);
+    assert!(matches!(
+        ended_outcome(run_id, RunState::Cancelling, None),
         JobRunOutcome::Undecided(_)
     ));
     assert!(matches!(

@@ -534,7 +534,9 @@ pub async fn run_origin(
 
 **Errors**
 - 404 for an unknown run or one the caller cannot read.
-- 409 when the run already ended."#,
+- 409 when the run already ended.
+- 503 when a child job could not be stopped; the run stays `cancelling`, and a repeated cancel
+  stops the children again."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
     responses(
         (status = 202, description = "The run as it stands", body = WorkflowRunBody, example = json!({
@@ -548,7 +550,8 @@ pub async fn run_origin(
         })),
         (status = 403, description = "No WRITE on the group's workflows", body = ErrorResponse),
         (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse),
-        (status = 409, description = "The run already ended", body = ErrorResponse)
+        (status = 409, description = "The run already ended", body = ErrorResponse),
+        (status = 503, description = "A child job was not stopped", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

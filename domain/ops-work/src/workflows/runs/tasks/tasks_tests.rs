@@ -882,6 +882,7 @@ fn classifies_submit_refusals() {
 #[test]
 fn follows_child_here() {
     use crate::jobs::lifecycle::cancel::CancelFamilyOperation;
+    use aruna_core::metadata::AuthToken;
     use aruna_core::structs::execution::job::family::SubmissionId;
 
     let (run, start) = (sample_run(), start_task());
@@ -926,7 +927,9 @@ fn follows_child_here() {
     let serving = (run.node_id, run.realm_id);
     let mut stop = StopTasksOperation::new(run.clone(), serving, Some(start.name.clone()));
     assert!(matches!(stop.first(), Ok(Next::Call(IoCall::Child(_)))));
-    let cancel = CancelFamilyOperation::new(&creator_auth(&run), job_id, None, Some(serving), 0);
+    let auth = creator_auth(&run);
+    let token = Some(AuthToken::internal(auth.clone()));
+    let cancel = CancelFamilyOperation::new(&auth, job_id, token, Some(serving), 0);
     let tasks = child(Ok::<_, CatalogError>(vec![stored]));
     assert_eq!(stop.next(tasks), Ok(Next::Call(IoCall::child(cancel))));
 }
@@ -1037,6 +1040,74 @@ fn stop_reaches_holders() {
         .with_responder(Some(holder));
     let config = child(Ok::<_, GetConfigError>(fixture.config.clone()));
     assert_eq!(publish.next(config), Ok(Next::Call(IoCall::child(route))));
+}
+
+// A bulk stop asks every executor of an unfinished child to stop as the run's creator, so an
+// executor that holds no shard of the child's family stops its run as well.
+#[test]
+fn stop_reaches_executor() {
+    use crate::jobs::lifecycle::cancel::CancelFamilyOperation;
+    use crate::jobs::records::project::ProjectedFamily;
+    use crate::jobs::route::JobRouteOperation;
+    use aruna_core::jobs::JobRequest;
+    use aruna_core::metadata::AuthToken;
+
+    let fixture = Family::new([1; 32]);
+    let mut run = sample_run();
+    run.created_by = fixture.spec().created_by;
+    let start = start_task();
+    let key = task_key_of(&start.task_key_seed);
+    let mut stored = task_record(&run, &start, &key, RunState::Running);
+    stored.child_job_id = Some(fixture.job_id);
+    let serving = (run.node_id, run.realm_id);
+    let mut stop = StopTasksOperation::new(run.clone(), serving, None);
+    assert!(matches!(stop.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let auth = creator_auth(&run);
+    let token = AuthToken::internal(auth.clone());
+    let family_cancel =
+        || CancelFamilyOperation::new(&auth, fixture.job_id, Some(token.clone()), Some(serving), 0);
+    let tasks = child(Ok::<_, CatalogError>(vec![stored]));
+    assert_eq!(
+        stop.next(tasks),
+        Ok(Next::Call(IoCall::child(family_cancel())))
+    );
+
+    let mut cancel = family_cancel();
+    assert!(matches!(cancel.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let alias = child(Ok::<_, JobRouteError>(Some(fixture.family())));
+    assert!(matches!(
+        cancel.next(alias),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let executor = node(9);
+    let mut running = projection(&fixture, executor, Vec::new());
+    running.state = LogicalJobState::Running;
+    running.executions[0].state = PhysicalExecutionState::Running;
+    let projected = ProjectedFamily {
+        family: fixture.family(),
+        revision: 0,
+        projection: Some(running),
+        truncated: false,
+        cached: false,
+    };
+    let view = child(Ok::<_, JobRouteError>(Some((projected, fixture.spec()))));
+    assert!(matches!(
+        cancel.next(view),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let published = child(Ok::<(), JobRouteError>(()));
+    assert!(matches!(
+        cancel.next(published),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let request = JobRequest::Cancel {
+        auth_token: token.clone(),
+        job_id: fixture.job_id,
+    };
+    let route = JobRouteOperation::new(run.realm_id, run.node_id, fixture.job_id, Some(request))
+        .with_responder(Some(executor));
+    let flagged = child(Ok::<(), IoError>(()));
+    assert_eq!(cancel.next(flagged), Ok(Next::Call(IoCall::child(route))));
 }
 
 // A task submits its child as the run's creator, session included: the realm path names that

@@ -43,23 +43,29 @@ pub async fn run_workflow(
     let cancel = rpc.cancel_token();
     let ended = prepare_and_run(&rpc, run_id.clone(), payload, secrets_file).await;
     let stopped = cancel.is_cancelled();
+    // A stopped run whose tasks the host could not all stop stays cancelling until a repeat.
+    let mut stop_failed = false;
     if stopped {
         let request = aruna_workflow_contract::HostRpcRequest::StopOrphans { run_id };
         if let Err(error) = rpc.call(request).await {
             tracing::warn!(%error, "the host did not stop the tasks of the run");
+            stop_failed = true;
         }
     }
     match ended {
         Ok(ran) => RunFinishedPayload {
             success: ran.error.is_none() && !stopped,
             error: ran.error,
-            retryable: false,
+            retryable: stop_failed,
             stopped,
             final_summary_json: ran.summary,
         },
         Err(error) => RunFinishedPayload {
             success: false,
-            retryable: matches!(error, ContractError::Internal { .. }),
+            retryable: match stopped {
+                true => stop_failed,
+                false => matches!(error, ContractError::Internal { .. }),
+            },
             error: Some(error.to_string()),
             stopped,
             final_summary_json: json!({}),

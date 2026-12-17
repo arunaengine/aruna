@@ -10,6 +10,7 @@ use crate::jobs::route::JobRouteError;
 use crate::workflows::CatalogError;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
+use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, WorkflowTaskRecord};
@@ -71,6 +72,10 @@ impl StopTasksOperation {
                     "the child task could not be cancelled",
                 )),
                 Some(name) => HostRpcResult::TaskCancelled { name },
+                // The coordinator then keeps the run cancelling until a repeat stops them all.
+                None if self.failed => HostRpcResult::Failed(ContractError::internal(
+                    "a child task could not be stopped",
+                )),
                 None => HostRpcResult::StopOrphans { stopped },
             };
             if calls.is_empty() {
@@ -89,13 +94,11 @@ impl StopTasksOperation {
             self.step = StopStep::LocalCancel(task.name, tasks);
             return Ok(Next::Call(IoCall::child(cancel)));
         }
-        let cancel = CancelFamilyOperation::new(
-            &creator_auth(&self.run),
-            job_id,
-            None,
-            Some(self.serving),
-            self.now_ms,
-        );
+        let auth = creator_auth(&self.run);
+        // An executor outside the child's family hears of the stop only through this request.
+        let token = Some(AuthToken::internal(auth.clone()));
+        let cancel =
+            CancelFamilyOperation::new(&auth, job_id, token, Some(self.serving), self.now_ms);
         self.step = StopStep::Cancel(task.name, tasks);
         Ok(Next::Call(IoCall::child(cancel)))
     }
