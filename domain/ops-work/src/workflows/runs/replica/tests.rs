@@ -202,7 +202,7 @@ fn reads_page_range() {
 }
 
 /// The holder, first page and encoded pages of the store request in `next`.
-fn store_request(next: Result<Next<u32>, CatalogError>) -> (NodeId, u32, Vec<Vec<u8>>) {
+fn store_request(next: Result<Next<SendReport>, CatalogError>) -> (NodeId, u32, Vec<Vec<u8>>) {
     let Ok(Next::Call(IoCall::Effect(effect))) = next else {
         panic!("a peer request");
     };
