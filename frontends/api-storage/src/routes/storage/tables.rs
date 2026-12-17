@@ -543,7 +543,9 @@ bucket and the table's group.
 - The rows are sorted by `sort_by`, written in the table's schema with Bloom filters on `lookup`,
   and appended in one snapshot once the job finished, at most once however often it is retried.
 - Columns are matched by name and cast to the table's types; every table column must be present.
-- A `vault_locked` bucket is refused."#,
+- A `vault_locked` bucket is refused.
+- A workspace that is missing or belongs to another group is not found; a table bucket as
+  the workspace is refused with `table_bucket`."#,
     params(
         ("bucket" = String, Path, description = "Table bucket name"),
         ("namespace" = String, Path, description = "Namespace name"),
@@ -565,8 +567,8 @@ bucket and the table's group.
         })),
         (status = 400, description = "The request, a column or the source is not valid", body = ErrorResponse),
         (status = 403, description = "A permission is missing or a bucket is vault locked", body = ErrorResponse),
-        (status = 404, description = "No such table", body = ErrorResponse),
-        (status = 409, description = "The table's node has no executor", body = ErrorResponse)
+        (status = 404, description = "No such table, or no such workspace in the table's group", body = ErrorResponse),
+        (status = 409, description = "The table's node has no executor, or the workspace is a table bucket", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -577,6 +579,14 @@ pub async fn ingest_table(
     Path((bucket, namespace, table)): Path<(String, String, String)>,
     Json(request): Json<TableIngestRequest>,
 ) -> ServerResult<(StatusCode, Json<QueryJobAccepted>)> {
+    // A workspace named as the source too is checked before the source is read, so the source
+    // read cannot tell a bucket of another group from a missing one.
+    if request.source_bucket == request.workspace {
+        let names = (bucket.as_str(), namespace.as_str(), table.as_str());
+        let target = job_target(&state, &auth, names).await?;
+        group_write(&state, &auth, target.info.group_id).await?;
+        output_bucket(&state, &auth, target.info.group_id, &request.workspace).await?;
+    }
     let sources = BTreeMap::from([("source".to_string(), request.source)]);
     let source = admit_tables(&state, &auth, &request.source_bucket, &sources).await?;
     let source_table = source.tables.into_iter().next();
@@ -620,7 +630,9 @@ table's group.
 - The job is pinned by the server to the table's node; a node without an executor refuses it.
 - The snapshot and the files it replaces are captured at admission. The replacement commits only
   while none of them was removed and no delete file was added meanwhile.
-- A `vault_locked` bucket is refused."#,
+- A `vault_locked` bucket is refused.
+- A workspace that is missing or belongs to another group is not found; a table bucket as
+  the workspace is refused with `table_bucket`."#,
     params(
         ("bucket" = String, Path, description = "Table bucket name"),
         ("namespace" = String, Path, description = "Namespace name"),
@@ -639,8 +651,8 @@ table's group.
         })),
         (status = 400, description = "The table has nothing to compact", body = ErrorResponse),
         (status = 403, description = "A permission is missing or a bucket is vault locked", body = ErrorResponse),
-        (status = 404, description = "No such table", body = ErrorResponse),
-        (status = 409, description = "The table's node has no executor", body = ErrorResponse)
+        (status = 404, description = "No such table, or no such workspace in the table's group", body = ErrorResponse),
+        (status = 409, description = "The table's node has no executor, or the workspace is a table bucket", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -724,4 +736,95 @@ async fn table_job(
         resources,
     };
     submit(state, (auth, bearer), draft, planned).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::storage::writes::{WriteObjectInput, store_text};
+    use crate::tests::distributed::{BUCKET, bucket_info, node_state, write};
+    use aruna_core::keyspaces::{
+        BUCKET_ENCRYPTION_KEYSPACE, S3_BUCKET_KEYSPACE, TABLE_BUCKET_KEYSPACE,
+    };
+    use aruna_core::structs::storage::encryption::{BucketEncryption, EncryptionMode};
+    use aruna_core::structs::storage::table_bucket::{TablePointer, bucket_key, pointer_key};
+    use axum::response::IntoResponse;
+
+    // An ingest that names one bucket as its source and its workspace checks the workspace
+    // first, so a vault locked bucket of another group answers exactly as a missing one.
+    #[tokio::test]
+    async fn shared_source_hidden() {
+        let node = node_state().await;
+        let pointer = TablePointer {
+            table_uuid: "0198a5b2-7c1e-7000-8000-000000000002".to_string(),
+            format_version: 2,
+            sequence_number: 1,
+            metadata_location: format!("s3://{BUCKET}/_tables/lab/runs/metadata/00001.json"),
+            updated_at_ms: 1,
+        };
+        let written = WriteObjectInput {
+            bucket: BUCKET.into(),
+            key: pointer_key("lab", "runs"),
+            text: String::from_utf8(pointer.to_json().unwrap()).unwrap(),
+            content_type: None,
+            node_id: None,
+        };
+        let info = bucket_info(node.group_id, None);
+        let stored = store_text(&node.state, &node.owner, &info, written, Default::default());
+        stored.await.unwrap();
+        let row = TableBucket {
+            incarnation: 1,
+            created_at_ms: 1,
+            created_by: node.owner.user_id,
+        };
+        let (key, value) = (bucket_key(BUCKET), row.to_bytes().unwrap());
+        write(&node.state, TABLE_BUCKET_KEYSPACE, key, value).await;
+        let other = bucket_info(Ulid::from_bytes([40; 16]), None)
+            .to_bytes()
+            .unwrap();
+        write(&node.state, S3_BUCKET_KEYSPACE, "locked".into(), other).await;
+        let locked = BucketEncryption {
+            mode: EncryptionMode::VaultLocked,
+            bucket_id: Some(Ulid::from_bytes([30; 16])),
+            key_generation: 1,
+            ..BucketEncryption::default()
+        };
+        let locked = locked.to_bytes().unwrap();
+        write(
+            &node.state,
+            BUCKET_ENCRYPTION_KEYSPACE,
+            "locked".into(),
+            locked,
+        )
+        .await;
+        let mut answers = Vec::new();
+        for bucket in ["absent", "locked"] {
+            let request = TableIngestRequest {
+                source_bucket: bucket.into(),
+                source: TableSource::Key {
+                    key: "rows.parquet".into(),
+                    version_id: None,
+                },
+                sort_by: Vec::new(),
+                lookup: Vec::new(),
+                target_bytes: None,
+                workspace: bucket.into(),
+                resources: JobResources::default(),
+            };
+            let path = Path((BUCKET.to_string(), "lab".to_string(), "runs".to_string()));
+            let bearer = Extension(Some(ValidatedBearer::new_for_test("caller-token")));
+            let (state, auth) = (State(node.state.clone()), RealmAuth(node.owner.clone()));
+            let answer = ingest_table(state, auth, bearer, path, Json(request)).await;
+            let response = answer.expect_err("refused").into_response();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+            answers.push((status, body.unwrap()));
+        }
+        // The answer of a missing workspace, not the one of a missing table.
+        let missing = ServerError::NotFound.into_response();
+        let status = missing.status();
+        let body = axum::body::to_bytes(missing.into_body(), usize::MAX).await;
+        assert_eq!(answers[0], (status, body.unwrap()));
+        assert_eq!(answers[1], answers[0]);
+    }
 }

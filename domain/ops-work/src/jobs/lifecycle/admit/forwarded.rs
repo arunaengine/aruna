@@ -19,7 +19,7 @@ use aruna_core::structs::execution::job::pages::{InputPage, PageManifest, spec_e
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
-use aruna_core::structs::storage::blob::group_permission_path;
+use aruna_core::structs::storage::blob::{BucketInfo, group_permission_path};
 use aruna_core::types::GroupId;
 use aruna_ops_data::s3::bucket::write_guard::{BucketGuardError, BucketGuardOperation};
 use tracing::warn;
@@ -31,7 +31,7 @@ use super::super::submission_rules::{
 use super::super::submit_external::IngressNode;
 use super::here::{AcceptedSubmission, placement_failure};
 use crate::jobs::lifecycle::screen::{ScreenError, ScreenTask};
-use crate::jobs::output_access::OutputWriter;
+use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 use crate::jobs::records::pages::{LoadChainOperation, PageReadError, StoreEntriesOperation};
 use crate::jobs::records::verify::FamilyView;
 use aruna_core::job_request::{RequestIdentity, SubmissionRequest, SubmitJobError};
@@ -70,6 +70,12 @@ enum ForwardedStep {
     Screen(Box<RealmConfigDocument>),
     /// A plugin task's grants checked again on the inputs its pages brought.
     Rescreen(Box<RealmConfigDocument>),
+    /// The group of the next written bucket is confirmed before the bucket is guarded.
+    Owner(
+        Box<(RealmConfigDocument, RequestIdentity)>,
+        VecDeque<String>,
+        String,
+    ),
     Guard(
         Box<(RealmConfigDocument, RequestIdentity)>,
         VecDeque<String>,
@@ -126,11 +132,22 @@ impl Operation for AdmitForwardedOperation {
                 let resolved = result.child::<ResolvedInputs, SubmitJobError>()?;
                 self.device_resolved(*config, resolved.map_err(device_refusal)?)
             }
+            ForwardedStep::Owner(state, buckets, bucket) => {
+                match result.child::<BucketInfo, OutputAccessError>()? {
+                    Ok(_) => {
+                        self.step = ForwardedStep::Guard(state, buckets);
+                        Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))))
+                    }
+                    // Another group's bucket is refused as a missing one, never as what it is.
+                    Err(error @ OutputAccessError::NotFound(_)) => Err(refusal_of(error.into())),
+                    Err(_) => Err(SubmissionRefusal::Unavailable),
+                }
+            }
             ForwardedStep::Guard(state, buckets) => match result.child::<(), BucketGuardError>()? {
                 // Offered directories keep the write rules of their own paths.
                 Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.guard(state, buckets),
                 Err(BucketGuardError::TableBucket(bucket)) => {
-                    Err(refused(SubmitJobError::TableBucket(bucket)))
+                    Err(SubmissionRefusal::TableBucket { bucket })
                 }
                 Err(BucketGuardError::Storage(_) | BucketGuardError::Conversion(_)) => {
                     Err(SubmissionRefusal::Unavailable)
@@ -372,15 +389,18 @@ impl AdmitForwardedOperation {
         self.guard(Box::new((config, identity)), written)
     }
 
-    /// Checks one written bucket per turn, then stores the request's input entries.
+    /// Checks one written bucket per turn, its owner before its kind, then stores the request's
+    /// input entries.
     fn guard(
         &mut self,
         state: Box<(RealmConfigDocument, RequestIdentity)>,
         mut buckets: VecDeque<String>,
     ) -> ForwardedNext {
         if let Some(bucket) = buckets.pop_front() {
-            self.step = ForwardedStep::Guard(state, buckets);
-            return Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))));
+            let scope = (self.request.spec.group_id, self.node()?.local);
+            let owner = OutputAccessOperation::new(None, scope, &bucket);
+            self.step = ForwardedStep::Owner(state, buckets, bucket);
+            return Ok(Next::Call(IoCall::child(owner)));
         }
         let store = StoreEntriesOperation::request(
             state.1.submission_id,
@@ -545,9 +565,7 @@ fn admission_refusal(error: SubmitJobError, plugin_task: bool) -> SubmissionRefu
         error @ (SubmitJobError::QuotaDenied(_) | SubmitJobError::InvalidWorkspace(_))
             if plugin_task =>
         {
-            SubmissionRefusal::Invalid {
-                reason: error.to_string(),
-            }
+            refusal_of(error)
         }
         error => {
             warn!(error = %error, "Forwarded submission could not be admitted");
@@ -798,18 +816,134 @@ mod tests {
         );
     }
 
-    // When the holder is the ingress node, its workspace and outputs are its own and guarded.
+    // When the holder is the ingress node, its workspace and outputs are its own and guarded,
+    // each once the run's group is known to own it.
     #[test]
     fn holder_buckets_guarded() {
         let mut config = Family::new([4; 32]).config;
         config.seed_job_control(node(1), 0);
         let mut admit = written_on(node(1));
-        let guard = IoCall::child(BucketGuardOperation::new("work"));
-        assert_eq!(admit.check_request(config, node(1)), Ok(Next::Call(guard)));
-        let ForwardedStep::Guard(_, rest) = &admit.step else {
-            panic!("the outputs wait for their guard, at {:?}", admit.step);
+        let scope = (admit.request.spec.group_id, node(1));
+        let owner = IoCall::child(OutputAccessOperation::new(None, scope, "work"));
+        assert_eq!(admit.check_request(config, node(1)), Ok(Next::Call(owner)));
+        let ForwardedStep::Owner(_, rest, bucket) = &admit.step else {
+            panic!(
+                "the outputs wait for their owner check, at {:?}",
+                admit.step
+            );
         };
+        assert_eq!(bucket, "work");
         assert_eq!(rest, &VecDeque::from(["results".to_string()]));
+    }
+
+    /// A holder of a run of the payload's group waiting for the owner check of bucket `lake`.
+    fn owner_waiting() -> AdmitForwardedOperation {
+        let mut admit = operation(Some(local_ingress()));
+        let state = (Family::new([4; 32]).config, request().identity().unwrap());
+        let bucket = "lake".to_string();
+        admit.step = ForwardedStep::Owner(Box::new(state), VecDeque::new(), bucket);
+        admit
+    }
+
+    /// The record of a bucket of `group_id`.
+    fn bucket_of(group_id: GroupId) -> BucketInfo {
+        BucketInfo {
+            group_id,
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            created_by: user(),
+            cors_configuration: None,
+            storage_routing: Vec::new(),
+            placement_policies: Vec::new(),
+            placement_policy_generation: 0,
+            compression: aruna_core::structs::storage::format::Compression::Off,
+            distribution: None,
+        }
+    }
+
+    /// What the asking node makes of `refusal` from its one holder: the error its caller gets.
+    fn asked_answer(refusal: SubmissionRefusal) -> SubmitJobError {
+        use crate::jobs::lifecycle::forward::ForwardSubmissionOperation;
+        use aruna_core::events::{Event, MetadataAnswer, NetEvent};
+        use aruna_core::metadata::protocol::{MetadataTransportMessage, encode_message};
+
+        let request = request();
+        let identity = request.identity().unwrap();
+        let token = Some(AuthToken::bearer("token").unwrap());
+        let holders = vec![node(2)];
+        let mut forward = ForwardSubmissionOperation::new(&request, &identity, holders, token);
+        forward.first().expect("the holder is asked");
+        let reply = MetadataTransportMessage::ForwardedJobSubmission {
+            result: Err(refusal),
+        };
+        let answer = MetadataAnswer {
+            peer: node(2),
+            elapsed: std::time::Duration::ZERO,
+            result: Ok(encode_message(&reply).unwrap()),
+        };
+        let event = Event::Net(NetEvent::MetadataAnswer(Box::new(answer)));
+        let refused = forward.next(IoResult::Event(Box::new(event)));
+        refused.expect_err("the holder refused")
+    }
+
+    // A written bucket of another group, a table bucket among them, is refused as a missing one
+    // before its kind is read; a bucket of the run's group goes on to its guard.
+    #[test]
+    fn foreign_table_hidden() {
+        let missing = || OutputAccessError::NotFound("lake".to_string());
+        let reason = missing().to_string();
+        assert_eq!(reason, "s3://lake: output bucket not found");
+        assert_eq!(
+            owner_waiting().next(child(Err::<BucketInfo, _>(missing()))),
+            Err(SubmissionRefusal::Invalid { reason })
+        );
+        let mut admit = owner_waiting();
+        let guard = IoCall::child(BucketGuardOperation::new("lake"));
+        let owned = bucket_of(payload().group_id);
+        let answer = admit.next(child(Ok::<_, OutputAccessError>(owned)));
+        assert_eq!(answer, Ok(Next::Call(guard)));
+        assert!(
+            matches!(admit.step, ForwardedStep::Guard(..)),
+            "{:?}",
+            admit.step
+        );
+    }
+
+    // Through the asking node, a missing bucket and one of another group refused by the owner
+    // check or by a device's resolution read as the local refusal of a missing bucket, and the
+    // group's own table bucket as the local table refusal.
+    #[test]
+    fn matches_local_answers() {
+        use aruna_core::bucket_read::GetBucketError;
+
+        let local = SubmitJobError::from(OutputAccessError::NotFound("lake".to_string()));
+        let checked = |missing: bool| {
+            let found = match missing {
+                true => Err(GetBucketError::NotFound),
+                false => Ok(bucket_of(ulid::Ulid::from_bytes([9; 16]))),
+            };
+            let scope = (payload().group_id, node(1));
+            let mut check = OutputAccessOperation::new(None, scope, "lake");
+            check.first().expect("the bucket is read");
+            check
+                .next(child(found))
+                .expect_err("no bucket of the group")
+        };
+        for missing in [true, false] {
+            let refused = owner_waiting().next(child(Err::<BucketInfo, _>(checked(missing))));
+            let refusal = refused.expect_err("the holder refuses");
+            assert_eq!(asked_answer(refusal), local);
+            // A device's output fails earlier, while the holder resolves the device's request.
+            let mut device = operation(Some(local_ingress()));
+            device.step = ForwardedStep::Device(Box::new(Family::new([4; 32]).config));
+            let resolved = SubmitJobError::from(checked(missing));
+            let refused = device.next(child(Err::<ResolvedInputs, _>(resolved)));
+            let refusal = refused.expect_err("the holder refuses");
+            assert_eq!(asked_answer(refusal), local);
+        }
+        // The group's own table bucket reads as the local table refusal.
+        let refusal = table_refusal().expect_err("the holder refuses");
+        let local = SubmitJobError::TableBucket("lake".to_string());
+        assert_eq!(asked_answer(refusal), local);
     }
 
     // A device holds no output bucket: the holder pins its outputs here and checks each write
@@ -909,18 +1043,23 @@ mod tests {
         );
     }
 
-    // A run that writes a table bucket is refused before its inputs are stored.
-    #[test]
-    fn table_writes_refused() {
+    /// The holder's refusal of a run that writes the table bucket `lake` of its group.
+    fn table_refusal() -> ForwardedNext {
         let config = Family::new([4; 32]).config;
         let identity = request().identity().unwrap();
         let mut admit = operation(Some(local_ingress()));
         admit.step = ForwardedStep::Guard(Box::new((config, identity)), VecDeque::new());
         let refused = BucketGuardError::TableBucket("lake".to_string());
-        let reason = SubmitJobError::TableBucket("lake".to_string()).to_string();
+        admit.next(child(Err::<(), _>(refused)))
+    }
+
+    // A run that writes a table bucket is refused as one before its inputs are stored.
+    #[test]
+    fn table_writes_refused() {
+        let bucket = "lake".to_string();
         assert_eq!(
-            admit.next(child(Err::<(), _>(refused))),
-            Err(SubmissionRefusal::Invalid { reason })
+            table_refusal(),
+            Err(SubmissionRefusal::TableBucket { bucket })
         );
     }
 }

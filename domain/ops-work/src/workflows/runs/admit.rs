@@ -30,9 +30,11 @@ use aruna_core::structs::execution::workflow_run::{
 use aruna_core::structs::identity::auth::{AuthContext, Permission, SessionRef};
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
-use aruna_core::structs::storage::blob::object_permission_path;
+use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
 use aruna_core::structs::storage::encryption::BucketEncryption;
+use aruna_core::structs::storage::table_bucket::TableBucket;
 use aruna_core::types::{GroupId, Key};
+use aruna_ops_data::s3::bucket::table::{ReadTableError, ReadTableOperation};
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
@@ -51,6 +53,7 @@ use super::data::ObjectAccessOperation;
 use super::run::merge_run_inputs;
 use super::{RunChange, change_call, changed, events};
 use crate::jobs::lifecycle::remote_inputs::{RemoteInputsOperation, ResolveCaller};
+use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation};
 use crate::jobs::submit::SubmitJobSpec;
 use crate::jobs::submit::local::{DedupJobOperation, SubmitLocalOperation};
 use crate::workflows::versions::{GetVersionOperation, VersionView};
@@ -436,8 +439,16 @@ impl Operation for StartRunOperation {
             AdmitStep::DirBucket { view, bucket, key } => self.open_dir(view, bucket, key, result),
             AdmitStep::DirList { view, scan } => self.queue_listed(view, *scan, result),
             AdmitStep::DirAuth { view, scan } => self.check_entry(view, *scan, result),
+            AdmitStep::Owner(view) => {
+                require_owner(result)?;
+                self.next_input(*view)
+            }
             AdmitStep::Output(view) => {
-                require_bucket(result, "the output bucket does not exist")?;
+                require_bucket(result, MISSING_OUTPUT)?;
+                self.check_table(*view)
+            }
+            AdmitStep::Table { view, bucket } => {
+                refuse_table(result, bucket)?;
                 self.encryption(*view)
             }
             AdmitStep::Encryption(view) => {
@@ -493,6 +504,7 @@ impl Operation for StartRunOperation {
                 | CatalogError::Invalid(_)
                 | CatalogError::Conflict(_)
                 | CatalogError::Capacity(_)
+                | CatalogError::TableBucket(_)
         )
     }
 }
@@ -533,7 +545,7 @@ impl StartRunOperation {
 
     fn after_version(&mut self, view: VersionView) -> AdmitNext {
         let Some(key) = self.request.idempotency_key.clone() else {
-            return self.next_input(view);
+            return self.check_owner(view);
         };
         self.step = AdmitStep::Key(Box::new(view));
         let row = self.key_row(&key);
@@ -546,7 +558,7 @@ impl StartRunOperation {
     /// Reads the run a stored idempotency key started; an unknown key admits a new run.
     fn find_key(&mut self, view: Box<VersionView>, result: IoResult) -> AdmitNext {
         let Some(value) = result.value()? else {
-            return self.next_input(*view);
+            return self.check_owner(*view);
         };
         let known = RunKeyRecord::from_bytes(&value)?;
         self.step = AdmitStep::Existing {
@@ -572,7 +584,7 @@ impl StartRunOperation {
             Some(_) => Err(CatalogError::Conflict(
                 "the idempotency key started another run with other values".into(),
             )),
-            None => self.next_input(*view),
+            None => self.check_owner(*view),
         }
     }
 
@@ -602,6 +614,18 @@ impl StartRunOperation {
             )),
             ReconciledRun::Missing(_) | ReconciledRun::Deferred => Err(gone()),
         }
+    }
+
+    /// The run's group must own the output bucket before any input is read, also one naming the
+    /// same bucket, so another group's bucket answers as a missing one.
+    fn check_owner(&mut self, view: VersionView) -> AdmitNext {
+        let Some(output) = self.request.output.clone() else {
+            return self.next_input(view);
+        };
+        let scope = (self.request.group_id, self.node.0);
+        let owner = OutputAccessOperation::new(None, scope, &output.bucket);
+        self.step = AdmitStep::Owner(Box::new(view));
+        Ok(Next::Call(IoCall::child(owner)))
     }
 
     /// Checks READ on the next pinned input this node holds; inputs of other nodes are read
@@ -756,18 +780,37 @@ impl StartRunOperation {
             };
             return Ok(Next::Call(IoCall::child(access)));
         }
-        let local = self.node.0;
+        self.check_output(view)
+    }
+
+    /// Checks that the caller may write the output below its prefix.
+    fn check_output(&mut self, view: VersionView) -> AdmitNext {
         let Some(output) = self.request.output.clone() else {
             return self.encryption(view);
         };
         let access = ObjectAccessOperation::new(
             &self.auth,
-            local,
+            self.node.0,
             (&output.bucket, output.prefix.trim_end_matches('/')),
             Permission::WRITE,
         );
         self.step = AdmitStep::Output(Box::new(view));
         Ok(Next::Call(IoCall::child(access)))
+    }
+
+    /// Reads whether the output bucket is a table bucket, only once the caller may write the
+    /// output, so the answer never tells another caller what the bucket is.
+    fn check_table(&mut self, view: VersionView) -> AdmitNext {
+        let Some(output) = self.request.output.clone() else {
+            return self.encryption(view);
+        };
+        let read = ReadTableOperation::new(output.bucket.clone());
+        let view = Box::new(view);
+        self.step = AdmitStep::Table {
+            view,
+            bucket: output.bucket,
+        };
+        Ok(Next::Call(IoCall::child(read)))
     }
 
     /// Records a directory parameter the caller may read as a root and lists its entries; a
@@ -1351,6 +1394,8 @@ impl StartRunOperation {
 const MAX_DIR_PINS: usize = 4096;
 /// Objects requested per listing page while capturing local directory parameters.
 const DIR_LIST_PAGE: usize = 256;
+/// The refusal of an output bucket that is missing or of another group.
+const MISSING_OUTPUT: &str = "the output bucket does not exist";
 
 #[derive(Debug, PartialEq)]
 struct DirScan {
@@ -1397,7 +1442,12 @@ enum AdmitStep {
         view: Box<VersionView>,
         scan: Box<DirScan>,
     },
+    Owner(Box<VersionView>),
     Output(Box<VersionView>),
+    Table {
+        view: Box<VersionView>,
+        bucket: String,
+    },
     Encryption(Box<VersionView>),
     Config {
         view: Box<VersionView>,
@@ -1513,6 +1563,26 @@ fn require_bucket(result: IoResult, missing: &str) -> Result<(), CatalogError> {
         other => other,
     })?;
     Ok(())
+}
+
+/// The owner answer of the output bucket; one of another group is refused as a missing one.
+fn require_owner(result: IoResult) -> Result<(), CatalogError> {
+    match result.child::<BucketInfo, OutputAccessError>()? {
+        Ok(_) => Ok(()),
+        Err(OutputAccessError::NotFound(_)) => Err(CatalogError::Invalid(MISSING_OUTPUT.into())),
+        Err(OutputAccessError::Io(error)) => Err(CatalogError::Io(error)),
+        Err(error) => Err(CatalogError::Storage(error.to_string())),
+    }
+}
+
+/// The table registration of the output bucket; a table bucket takes no run output, because
+/// its files change only through its catalog.
+fn refuse_table(result: IoResult, bucket: String) -> Result<(), CatalogError> {
+    match result.child::<Option<TableBucket>, ReadTableError>()? {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(CatalogError::TableBucket(bucket)),
+        Err(error) => Err(CatalogError::Storage(error.to_string())),
+    }
 }
 
 /// Stores a new run with its first event and its idempotency row in one transaction; a key that

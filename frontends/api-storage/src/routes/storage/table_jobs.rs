@@ -29,7 +29,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use super::query::{PlanReads, TableSource, admit_tables, readable_bucket, run_planning};
-use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission};
+use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission, permission_granted};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::jobs::{JobRequestError, RealmSubmit, submit_realm};
 use crate::routes::iceberg::refuse_table;
@@ -37,7 +37,7 @@ use crate::routes::storage::writes::store_stream;
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::features::Feature;
 use aruna_ops_data::s3::object::delete::{DeleteObjectInput, DeleteObjectOperation};
-use aruna_ops_work::jobs::output_access::{OutputAccessOperation, OutputWriter};
+use aruna_ops_work::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new().routes(routes!(submit_sql_job))
@@ -115,13 +115,17 @@ pub(super) async fn output_bucket(
     group_id: Ulid,
     bucket: &str,
 ) -> ServerResult<()> {
-    refuse_table(state, bucket).await?;
-    readable_bucket(state, bucket).await?;
     // The run's own check, made here as well so a refused caller gets nothing planned or stored.
+    // It comes first, so another group's bucket answers as a missing one, whatever its kind.
     let writer = OutputWriter::submitter(auth.clone());
     let check = OutputAccessOperation::new(Some(writer), (group_id, state.get_node_id()), bucket);
     let checked = aruna_runner::driver::drive(check, state.get_ctx().as_ref()).await;
-    checked.map_err(|error| job_error(JobRequestError::from_submit(error.into())))?;
+    checked.map_err(|error| match error {
+        OutputAccessError::NotFound(_) => ServerError::NotFound,
+        error => job_error(JobRequestError::from_submit(error.into())),
+    })?;
+    refuse_table(state, bucket).await?;
+    readable_bucket(state, bucket).await?;
     Ok(())
 }
 
@@ -376,7 +380,9 @@ WRITE on its group.
   reach, is captured at admission and staged into the job, so a later change does not move it.
 - The job runs `aruna query-job` from the node's digest-pinned image; the result files land below
   `output_prefix` with the job's spec.
-- A `vault_locked` bucket is refused."#,
+- A `vault_locked` bucket is refused.
+- An output bucket that is missing, or whose group the caller may neither write nor read, is not
+  found; a table bucket as the output is refused with `table_bucket`."#,
     request_body(content = SqlJobRequest, example = json!({
         "bucket": "sensors",
         "sql": "SELECT site, count(*) AS n FROM readings GROUP BY site",
@@ -392,6 +398,8 @@ WRITE on its group.
         })),
         (status = 400, description = "The request or a table is not valid", body = ErrorResponse),
         (status = 403, description = "A permission is missing or a bucket is vault locked", body = ErrorResponse),
+        (status = 404, description = "The output bucket is missing or the caller has neither WRITE nor READ on its group", body = ErrorResponse),
+        (status = 409, description = "The output bucket is a table bucket", body = ErrorResponse),
         (status = 503, description = "This node runs no query workers or has no job image", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -403,7 +411,17 @@ pub async fn submit_sql_job(
     Json(request): Json<SqlJobRequest>,
 ) -> ServerResult<(StatusCode, Json<QueryJobAccepted>)> {
     let output = crate::lookup::bucket_info(&state, &request.output_bucket).await?;
-    group_write(&state, &auth, output.group_id).await?;
+    let written = group_write(&state, &auth, output.group_id).await;
+    // A caller refused the group's WRITE who cannot read the group either gets the answer of a
+    // missing bucket; READ is asked only then, as a request policy may deny it to a writer.
+    if matches!(written, Err(ServerError::Forbidden)) {
+        let (realm, node) = (state.get_realm_id(), state.get_node_id());
+        let group = group_permission_path(realm, output.group_id, node);
+        if !permission_granted(&state, &auth, group, Permission::READ).await? {
+            return Err(ServerError::NotFound);
+        }
+    }
+    written?;
     output_bucket(&state, &auth, output.group_id, &request.output_bucket).await?;
     let admitted = admit_tables(&state, &auth, &request.bucket, &request.tables).await?;
     let plan = JobPlan::Sql {
@@ -470,5 +488,136 @@ mod tests {
         let spec = job_spec(&draft(), "query@sha256:0", Vec::new(), BTreeMap::new());
         assert_eq!(spec.entrypoint, Some(vec![binary.to_string()]));
         assert_eq!(spec.command, ["query-job", SPEC_PATH]);
+    }
+
+    // A workspace bucket of another group, a table bucket among them, answers exactly as a
+    // missing one; the caller's own table bucket is refused as a table bucket.
+    #[tokio::test]
+    async fn hides_foreign_buckets() {
+        use crate::tests::distributed::{bucket_info, node_state, write};
+        use aruna_core::keyspaces::{S3_BUCKET_KEYSPACE, TABLE_BUCKET_KEYSPACE};
+        use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
+        use axum::response::IntoResponse;
+
+        let node = node_state().await;
+        let other = Ulid::from_bytes([40; 16]);
+        for (bucket, group) in [("plain", other), ("lake", other), ("tables", node.group_id)] {
+            let info = bucket_info(group, None).to_bytes().unwrap();
+            write(&node.state, S3_BUCKET_KEYSPACE, bucket.into(), info).await;
+        }
+        let row = TableBucket {
+            incarnation: 1,
+            created_at_ms: 1,
+            created_by: node.owner.user_id,
+        };
+        for bucket in ["lake", "tables"] {
+            let value = row.to_bytes().unwrap();
+            write(
+                &node.state,
+                TABLE_BUCKET_KEYSPACE,
+                bucket_key(bucket),
+                value,
+            )
+            .await;
+        }
+        let mut answers = Vec::new();
+        for bucket in ["absent", "plain", "lake"] {
+            let refused = output_bucket(&node.state, &node.owner, node.group_id, bucket).await;
+            let response = refused.expect_err("refused").into_response();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+            answers.push((status, body.unwrap()));
+        }
+        assert_eq!(answers[0].0, StatusCode::NOT_FOUND);
+        assert_eq!(answers[1], answers[0]);
+        assert_eq!(answers[2], answers[0]);
+        let own = output_bucket(&node.state, &node.owner, node.group_id, "tables").await;
+        let refused = own.expect_err("a table bucket");
+        assert!(
+            matches!(
+                refused,
+                ServerError::Refused(StatusCode::CONFLICT, "table_bucket", _)
+            ),
+            "{refused:?}"
+        );
+    }
+
+    /// The status and body a SQL job that reads and writes `bucket` gets as `auth`.
+    async fn sql_answer(
+        node: &crate::tests::distributed::Node,
+        auth: &AuthContext,
+        bucket: &str,
+    ) -> (StatusCode, Bytes) {
+        use axum::response::IntoResponse;
+
+        let request = SqlJobRequest {
+            bucket: bucket.to_string(),
+            sql: "SELECT 1".to_string(),
+            tables: BTreeMap::new(),
+            output_bucket: bucket.to_string(),
+            output_prefix: None,
+            resources: JobResources::default(),
+        };
+        let bearer = Extension(Some(ValidatedBearer::new_for_test("caller-token")));
+        let (state, auth) = (State(node.state.clone()), RealmAuth(auth.clone()));
+        let refused = submit_sql_job(state, auth, bearer, Json(request)).await;
+        let response = refused.expect_err("refused").into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        (status, body.unwrap())
+    }
+
+    // The SQL job route answers a bucket of a group the caller cannot read exactly as a missing
+    // one, refuses a caller who reads the group but may not write it, and lets a writer whom a
+    // request policy refuses READ on the group go on as before.
+    #[tokio::test]
+    async fn sql_hides_groups() {
+        use crate::tests::distributed::{BUCKET, LOCAL, PEER, node_state, write};
+        use crate::tests::routes::open_paths;
+        use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+        use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+        use aruna_core::structs::identity::auth::Actor;
+        use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNode, RealmNodeKind};
+
+        let node = node_state().await;
+        let missing = sql_answer(&node, &node.stranger, "absent").await;
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
+        assert_eq!(sql_answer(&node, &node.stranger, BUCKET).await, missing);
+        let (realm_id, node_id) = (node.state.get_realm_id(), node.state.get_node_id());
+        let actor = Actor {
+            node_id,
+            user_id: node.owner.user_id,
+            realm_id,
+        };
+        let group = group_permission_path(realm_id, node.group_id, node_id);
+        let open = [group.clone()];
+        open_paths(&node.state.get_ctx(), &actor, node.group_id, &open).await;
+        let denied = sql_answer(&node, &node.stranger, BUCKET).await;
+        assert_eq!(denied.0, StatusCode::FORBIDDEN);
+
+        let before = sql_answer(&node, &node.owner, BUCKET).await;
+        let refused = matches!(before.0, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN);
+        assert!(!refused, "the owner passes the group check: {before:?}");
+        let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+        config.nodes = [LOCAL, PEER]
+            .map(|seed| RealmNode {
+                node_id: crate::tests::distributed::node_id(seed).to_string(),
+                kind: RealmNodeKind::Server,
+            })
+            .to_vec();
+        config.request_policies.push(RequestPolicy {
+            policy_id: Ulid::from_bytes([7; 16]),
+            name: "no-group-reads".to_string(),
+            kind: PolicyKind::Deny,
+            when: None,
+            expression: format!("permission == 'read' && path == '{group}'"),
+            enabled: true,
+        });
+        let (key, value) = (
+            realm_id.as_bytes().to_vec(),
+            config.to_bytes(&actor).unwrap(),
+        );
+        write(&node.state, REALM_CONFIG_KEYSPACE, key, value).await;
+        assert_eq!(sql_answer(&node, &node.owner, BUCKET).await, before);
     }
 }
