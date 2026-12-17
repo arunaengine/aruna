@@ -344,6 +344,19 @@ fn proof_binds_bytes() {
     assert_ne!(proof_id(&written), proof_id(&renamed));
 }
 
+// A re-import of the same file and bytes moves its proof to the older location; a proof of
+// another file with the same bytes never moves.
+#[test]
+fn proof_follows_file() {
+    let written = written_at("raw/x/one.csv".to_string(), Ulid::from_parts(1, 1));
+    let key = proof_key(proof_id(&written), 3);
+    let older = written_at("raw/x/one.csv".to_string(), Ulid::from_parts(3, 3));
+    let moved = Some(proof_key(proof_id(&older), 3));
+    assert_eq!(adopted_key(&key, &written, &older), moved);
+    let other = written_at("raw/x/two.csv".to_string(), Ulid::from_parts(3, 3));
+    assert_eq!(adopted_key(&key, &written, &other), None);
+}
+
 #[test]
 fn records_own_write() {
     let records = |rule: bool, deduplicated: bool| {

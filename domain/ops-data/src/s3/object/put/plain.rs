@@ -11,7 +11,7 @@ use aruna_core::errors::{BlobError, ConversionError, StorageError};
 use aruna_core::events::{BlobEvent, Event};
 use aruna_core::keyspaces::{
     BACKEND_IMPORT_KEYSPACE, BACKEND_VERSION_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
-    IMPORT_INTENT_KEYSPACE, IMPORTED_OBJECT_KEYSPACE,
+    FILE_PROOF_KEYSPACE, IMPORT_INTENT_KEYSPACE, IMPORTED_OBJECT_KEYSPACE,
 };
 use aruna_core::rows::read_row;
 use aruna_core::structs::storage::backend_import::{
@@ -22,6 +22,7 @@ use aruna_core::structs::storage::blob::{
     BackendLocation, BlobHeadKey, BlobVersion, CurrentVersionPointer, ResolvedBackend,
 };
 use aruna_core::structs::storage::distribution::hint::mint_version;
+use aruna_core::structs::storage::proof::adopted_key;
 use aruna_core::structs::storage::routing::PlainTarget;
 use aruna_core::types::{Key, Value};
 use tracing::warn;
@@ -501,11 +502,20 @@ impl PutObjectOperation {
             if self.rule_exists != Some(true) {
                 return Some(Err(PutObjectError::ImportRemoved));
             }
-            let rows = rows.writes.iter();
-            writes.extend(
-                rows.filter(|(space, ..)| fresh || *space != BACKEND_VERSION_KEYSPACE)
-                    .cloned(),
-            );
+            for (space, key, value) in rows.writes.iter().cloned() {
+                match space {
+                    _ if fresh => writes.push((space, key, value)),
+                    BACKEND_VERSION_KEYSPACE => {}
+                    // A proof follows only onto an older location of the same file and bytes.
+                    FILE_PROOF_KEYSPACE => {
+                        let moved = output
+                            .zip(written)
+                            .and_then(|(adopted, file)| adopted_key(&key, file, adopted));
+                        writes.extend(moved.map(|key| (space, key, value)));
+                    }
+                    _ => writes.push((space, key, value)),
+                }
+            }
         }
         if let Some(plain) = self.plain.as_ref() {
             let (Some(_), Some(written)) = (output, written) else {

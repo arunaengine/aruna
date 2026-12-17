@@ -43,6 +43,14 @@ pub fn proof_id(location: &BackendLocation) -> Ulid {
     named_id(hash, &location.ulid.to_string())
 }
 
+/// The key a proof row of `written` takes for `adopted`, an older location of the same file and
+/// bytes; `None` for another file, whose proof never covers this one.
+pub fn adopted_key(key: &Key, written: &BackendLocation, adopted: &BackendLocation) -> Option<Key> {
+    let same = adopted.same_object(written) && adopted.get_blake3() == written.get_blake3();
+    let page = key.get(16..).filter(|_| same)?;
+    Some([&proof_id(adopted).to_bytes()[..], page].concat().into())
+}
+
 /// The key of page `page` of the proof kept under `location`, a [`proof_id`].
 pub fn proof_key(location: Ulid, page: u64) -> Key {
     let mut key = location.to_bytes().to_vec();
