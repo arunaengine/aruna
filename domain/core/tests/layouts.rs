@@ -799,12 +799,7 @@ fn proof_rows() -> Vec<Sample> {
     let id = proof_id(&location());
     let row = |(name, page, proof): (&str, u64, FileProof)| {
         let value = proof.to_bytes().expect("proof encodes");
-        sample(
-            name,
-            FILE_PROOF_KEYSPACE,
-            &proof_key(id, page),
-            &value,
-        )
+        sample(name, FILE_PROOF_KEYSPACE, &proof_key(id, page), &value)
     };
     pages.into_iter().map(row).collect()
 }
