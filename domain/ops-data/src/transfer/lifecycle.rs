@@ -1289,6 +1289,12 @@ impl ReclaimOperation {
         let Some(member) = snapshot.member(self.scope.member.member_id) else {
             return Ok(worked(Left::Waiting, self.budget));
         };
+        // A member leaving, or replaced, releases its bucket with the data it keeps: the marker
+        // stays for the departure the next pass reads.
+        let bound = (self.scope.binding.as_ref()).map(|binding| binding.incarnation);
+        if member.state == MemberState::Leaving || member.incarnation != bound {
+            return Ok(worked(Left::Waiting, self.budget));
+        }
         let given = given_away(snapshot, &self.fence, member);
         let ranges = self.ranges.get_or_insert_with(|| {
             let ids = given.iter().map(|(range, _)| range.range_id);
@@ -2065,6 +2071,23 @@ mod tests {
         assert!(paged_more(&mut reclaim), "the record is read again");
         let skipped = reclaim.next(view_answer(&held));
         assert_eq!(skipped, Ok(worked(Left::Settled, 3)));
+    }
+
+    #[test]
+    fn leaving_member_kept() {
+        // A leaving revision installed between the pass's record read and the reclaim's own
+        // leaves the member's data alone and keeps the marker for its departure.
+        let (held, _) = record(true);
+        let mut leaving = given_lower(&held);
+        leaving.config.members[0].state = MemberState::Leaving;
+        let mut reclaim = started_reclaim(&held, 4);
+        let kept = reclaim.next(view_answer(&leaving));
+        assert_eq!(kept, Ok(worked(Left::Waiting, 4)), "nothing is purged");
+        let mut replaced = given_lower(&held);
+        replaced.config.members[0].incarnation = Some(6);
+        let mut reclaim = started_reclaim(&held, 4);
+        let kept = reclaim.next(view_answer(&replaced));
+        assert_eq!(kept, Ok(worked(Left::Waiting, 4)), "nor when replaced");
     }
 
     #[test]
