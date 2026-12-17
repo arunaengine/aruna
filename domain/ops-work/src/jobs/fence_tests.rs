@@ -109,7 +109,10 @@ fn raises_and_reads() {
         let mark = IoCall::Read(vec![restored_row()]);
         assert_eq!(raise.first(), Ok(Next::Call(mark)));
         let read = IoCall::child(GetConfigOperation::new(REALM));
-        assert_eq!(raise.next(IoResult::Values(vec![None])), Ok(Next::Call(read)));
+        assert_eq!(
+            raise.next(IoResult::Values(vec![None])),
+            Ok(Next::Call(read))
+        );
         let next = raise.next(answer);
         let Ok(Next::Call(IoCall::Write(rows))) = next else {
             return false;

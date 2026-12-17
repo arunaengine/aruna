@@ -310,7 +310,9 @@ fn queue_checks(main: &OptimisticTxDatabase) -> Result<(), SnapshotError> {
 /// start fence until an operator undrains compute.
 fn mark_restored(main: &OptimisticTxDatabase) -> Result<(), SnapshotError> {
     let (space, key) = restored_row();
-    let rows = main.inner().keyspace(space, KeyspaceCreateOptions::default)?;
+    let rows = main
+        .inner()
+        .keyspace(space, KeyspaceCreateOptions::default)?;
     rows.insert(&*key, &aruna_clock::unix_timestamp_millis().to_be_bytes())?;
     Ok(())
 }
@@ -528,7 +530,11 @@ mod tests {
         // The node keeps its start fence while this mark exists.
         let (space, key) = aruna_core::node::state::restored_row();
         let mark = read_value(main.inner(), space, std::str::from_utf8(&key).unwrap());
-        assert_eq!(mark.map(|bytes| bytes.len()), Some(8), "the restore time is marked");
+        assert_eq!(
+            mark.map(|bytes| bytes.len()),
+            Some(8),
+            "the restore time is marked"
+        );
         let sync = OptimisticTxDatabase::builder(target.join("document-sync"))
             .open()
             .unwrap();
