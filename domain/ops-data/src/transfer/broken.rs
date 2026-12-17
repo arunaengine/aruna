@@ -63,9 +63,9 @@ pub struct Cleaned {
     pub exhausted: bool,
 }
 
-/// Deletes up to `limit` recorded broken versions after `after`, authorized for `auth` per path,
-/// each only while its record is still the recorded one, its copy is still broken and no release
-/// pins it. At most `scan` rows are read; denied rows do not count toward `limit` nor name `next`.
+/// Deletes up to `limit` recorded broken versions after `after`, authorized per path for `auth`,
+/// each only while still broken, unchanged, held by no other copy or release and not on a User
+/// node. At most `scan` rows are read; denied rows do not count toward `limit` nor name `next`.
 #[derive(Debug, PartialEq)]
 pub struct CleanBrokenOperation {
     scope: CleanScope,
@@ -426,8 +426,8 @@ impl CleanBrokenOperation {
 }
 
 /// Whether a version has a registered copy besides the object its location row names: a local
-/// placement copy, or a linked file an import registered for it. Without a location row every
-/// registered copy counts, since any of them may hold the bytes.
+/// copy on another place, or a linked file an import registered for it. Without a location row
+/// every registered copy counts, its own included, since no check saw any of them gone.
 #[derive(Debug, PartialEq)]
 struct OtherCopiesOperation {
     routing: NodeRouting,

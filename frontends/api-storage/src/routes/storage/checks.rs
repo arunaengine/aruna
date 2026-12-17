@@ -398,7 +398,9 @@ on the owning group's admin path, as for the bucket's storage settings.
   storage has at its place again is not deleted and leaves the list (`healed`); the existence
   request reads no bytes. A file whose storage cannot answer stays listed and counts in `kept`.
 - A version with another registered copy is not deleted: a local copy of the version, or a file
-  a linked storage import registered for it. It stays listed and counts in `kept`.
+  a linked storage import registered for it. Without a record of its copy (`missing_record`) any
+  registered copy keeps it, its own included, since no check saw that file gone. It stays listed
+  and counts in `kept`.
 - A User node (a device) deletes no version: a realm holder may serve it. Its broken files stay
   listed and count in `kept`.
 - Only versions whose record did not change since the check are deleted, decided in the delete's
