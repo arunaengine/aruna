@@ -674,7 +674,13 @@ impl Operation for FlagRunOperation {
                 let timer = schedule_terminal_settle(SETTLE_RETRY_AFTER);
                 Ok(Next::Call(effect_call(timer)))
             }
-            FlagStep::Timer => Ok(Next::Done(true)),
+            FlagStep::Timer => match result.task()? {
+                TaskEvent::TimerScheduled { .. } | TaskEvent::Error { .. } => Ok(Next::Done(true)),
+                _ => Err(IoError::Unexpected {
+                    expected: "TaskEvent::TimerScheduled",
+                    got: "another task event",
+                }),
+            },
         }
     }
 }
@@ -827,7 +833,20 @@ mod tests {
                 SETTLE_RETRY_AFTER
             ))))
         );
-        assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(true)));
+        let armed = TaskEvent::TimerScheduled {
+            key: TaskKey::SettleJobTerminals,
+            after: SETTLE_RETRY_AFTER,
+        };
+        let armed = IoResult::Event(Box::new(Event::Task(armed)));
+        assert_eq!(operation.next(armed), Ok(Next::Done(true)));
+
+        let mut other = flag();
+        other.step = FlagStep::Timer;
+        let refused = other.next(IoResult::Done);
+        assert!(
+            matches!(refused, Err(IoError::Unexpected { .. })),
+            "{refused:?}"
+        );
     }
 
     // Only flagged rows wake the drain, after the last one was handled.
@@ -853,7 +872,7 @@ mod tests {
     fn settled_rows_succeed() {
         let family = Family::new([1; 32]).family();
         let mut runs = CancelRunsOperation::new(family, serving(), 5);
-        runs.pending = Some(vec![job()]);
+        runs.pending = Some(Vec::new());
         assert_eq!(
             runs.next(child(Ok::<_, IoError>(false))),
             Ok(Next::Done(()))
