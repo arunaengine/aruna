@@ -706,6 +706,7 @@ mod pure_tests {
     use crate::jobs::store::mutation_error::JobMutationError;
     use crate::jobs::submit::schedule_drain_effect;
     use crate::tests::records::{Family, node};
+    use aruna_core::jobs::JobEvent;
     use aruna_core::structs::execution::job::family::JobRecordBody;
     use aruna_core::structs::execution::job::identity::JobId;
     use aruna_core::task::{TaskEvent, TaskKey};
@@ -906,14 +907,23 @@ mod pure_tests {
             family.sign(&family.target, JobFamilyRecord::Receipt(Box::new(receipt)))
         };
         let receipts = child(Ok::<_, FamilyReadError>(vec![receipt(1), receipt(2)]));
+        let stops = LoadFamilyOperation::kind(family.family(), JobRecordKind::Stop);
+        assert_eq!(runs.next(receipts), Ok(Next::Call(IoCall::child(stops))));
         let (first, second) = (JobId::from_bytes([31; 16]), JobId::from_bytes([32; 16]));
         let flag_first = IoCall::child(FlagRunOperation::new(first, local, 5));
-        assert_eq!(runs.next(receipts), Ok(Next::Call(flag_first)));
+        let unstopped = child(Ok::<_, FamilyReadError>(Vec::new()));
+        assert_eq!(runs.next(unstopped), Ok(Next::Call(flag_first)));
 
         let mut flag = FlagRunOperation::new(first, local, 5);
         flag.first().expect("the request starts");
         let lost = JobMutationError::Storage("job mutation exhausted conflict retries".into());
-        let failed = flag.next(child(Err::<CancelRequestOutcome, _>(lost)));
+        let signal = flag.next(child(Err::<CancelRequestOutcome, _>(lost)));
+        assert!(
+            matches!(signal, Ok(Next::Call(IoCall::Effect(_)))),
+            "{signal:?}"
+        );
+        let signalled = Event::Job(JobEvent::CancelRequested { signalled: false });
+        let failed = flag.next(IoResult::Event(Box::new(signalled)));
         let failed = failed.expect_err("the failed write is passed on");
         let flag_second = IoCall::child(FlagRunOperation::new(second, local, 5));
         let next = runs.next(child(Err::<bool, _>(failed.clone())));
