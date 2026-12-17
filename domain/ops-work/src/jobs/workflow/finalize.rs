@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::effect::{ComputeAnswer, ComputeRequest};
@@ -20,6 +21,7 @@ use aruna_core::structs::execution::job::local::{
     AttemptControl, JobError, JobErrorKind, JobProgress, JobRecord, JobResultPayload, OutputObject,
 };
 use aruna_core::structs::storage::table_job::{FinishError, TableFinish};
+use aruna_ops_identity::queue_backoff::retry_delay_ms;
 use tracing::{info, warn};
 
 use super::attempt::{AttemptScope, stops_call};
@@ -61,6 +63,9 @@ pub enum FinalizeGoal {
 
 type FinalNext = Result<Next<()>, IoError>;
 
+/// Reads of the logs of an ended attempt before its known result is written without them.
+const LOG_TRIES: u32 = 3;
+
 /// Settles an attempt from the evidence of its end: exports and records its outputs when it
 /// succeeded, and writes the terminal state. Whatever cannot be decided yet parks the attempt
 /// for a later reconcile pass.
@@ -74,6 +79,7 @@ pub struct FinalizeOperation {
     inventoried: Vec<OutputObject>,
     outputs: Vec<OutputObject>,
     logs: LogTails,
+    log_failures: u32,
     control: Option<AttemptControl>,
     control_failure: Option<JobError>,
     /// The job's cancel intent while its start evidence is written.
@@ -120,6 +126,7 @@ impl Operation for FinalizeOperation {
             Step::Control => self.control_answered(result),
             Step::Collect => self.outputs_collected(result),
             Step::Logs => self.logs_fetched(result),
+            Step::LogsWait => self.logs_waited(result),
             Step::Report => self.report_answered(result),
             Step::StoreRecord => self.store_record_read(result),
             Step::Store(record) => self.outputs_stored(result, &record),
@@ -146,6 +153,7 @@ impl FinalizeOperation {
             inventoried: Vec::new(),
             outputs: Vec::new(),
             logs: LogTails::default(),
+            log_failures: 0,
             control: None,
             control_failure: None,
             pending_cancel: false,
@@ -774,20 +782,38 @@ impl FinalizeOperation {
         }
     }
 
+    /// Logs are read only once the result is known, so logs that stay unreadable are noted in
+    /// it instead of parking the attempt. The cleanup comes with the terminal write after this.
     fn logs_fetched(&mut self, result: IoResult) -> FinalNext {
-        match compute_answer(result)? {
+        let error = match compute_answer(result)? {
             ComputeAnswer::Logs(Ok(logs)) => {
                 self.logs = logs;
+                return self.next_task();
+            }
+            ComputeAnswer::Logs(Err(error)) => error.to_string(),
+            _ => "backend unavailable".to_string(),
+        };
+        self.log_failures += 1;
+        let failures = self.log_failures;
+        warn!(job_id = %self.scope.job_id, error = %error, failures, "Container log capture failed");
+        if failures < LOG_TRIES {
+            let wait = Duration::from_millis(retry_delay_ms(failures));
+            return self.call(Step::LogsWait, IoCall::Delay(wait));
+        }
+        self.logs = missing_logs(&error);
+        self.next_task()
+    }
+
+    fn logs_waited(&mut self, result: IoResult) -> FinalNext {
+        match result {
+            IoResult::Woke => {
+                self.plan.push_front(Task::Logs);
                 self.next_task()
             }
-            ComputeAnswer::Logs(Err(error)) => {
-                warn!(job_id = %self.scope.job_id, error = %error, "Container log capture failed");
-                let message = format!("container log capture failed: {error}");
-                self.park(JobError::retryable(message))
-            }
-            _ => self.park(JobError::retryable(
-                "container log capture failed: backend unavailable",
-            )),
+            other => Err(IoError::Unexpected {
+                expected: "IoResult::Woke",
+                got: other.label(),
+            }),
         }
     }
 
@@ -1016,6 +1042,8 @@ enum Step {
     Control,
     Collect,
     Logs,
+    /// The pause before the logs are read again.
+    LogsWait,
     Report,
     StoreRecord,
     Store(Arc<JobRecord>),
@@ -1043,6 +1071,17 @@ enum StopFor {
 /// A job row that could not be read is a fault for a later pass, never an absent row.
 fn unreadable(error: JobMutationError) -> JobError {
     JobError::retryable(format!("the job record is not readable: {error}"))
+}
+
+/// Log tails that say the logs could not be collected, in place of both streams.
+fn missing_logs(error: &str) -> LogTails {
+    let error = tail_str(error, MAX_MESSAGE_BYTES);
+    let note = format!("[logs not collected: {error}]");
+    LogTails {
+        stdout: note.clone().into_bytes(),
+        stderr: note.into_bytes(),
+        ..LogTails::default()
+    }
 }
 
 /// Name the durable output record on a terminal success result.

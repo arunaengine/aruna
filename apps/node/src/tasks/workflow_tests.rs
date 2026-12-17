@@ -811,53 +811,60 @@ async fn cancel_lost_evidence() {
     assert!(stored.finished_at_ms.is_some());
 }
 
-// A retryably failing capture must terminalize at the attempt cap; without the
-// charge it parks Indeterminate and the lease sweep re-drives it forever.
+// A clean exit whose logs cannot be read still succeeds in one pass, with no attempt charged
+// and a note in place of the logs; it is never parked or published as an error.
 #[tokio::test]
-async fn capture_failure_caps() {
+async fn log_failure_succeeds() {
     let dir = tempdir().unwrap();
     let storage = FjallStorage::open(dir.path().to_str().unwrap()).unwrap();
-    let mut ctx = task_context(storage.clone());
-    Arc::get_mut(&mut ctx).unwrap().task_handle = None;
-    let (record, token, attempt) = ready_with_intent(&ctx).await;
+    let context = aruna_runner::testing::test_context(storage.clone());
+    let (ctx, net) = net_context(storage.clone()).await;
+    let (record, token, attempt) = ready_with_intent(&context).await;
     let job_id = record.job_id;
-    begin_external_running(&ctx, job_id, token, Some(1), 6)
+    begin_external_running(&context, job_id, token, Some(1), 6)
         .await
         .unwrap();
     let stub = StubBackend::new(StubReconcile::NotFound);
     stub.logs_fail.store(true, Ordering::Relaxed);
     let backend: Arc<dyn ExecutorBackend> = stub;
 
-    for _ in 0..JOB_MAX_ATTEMPTS {
-        Box::pin(finalize_attempt(
-            &ctx,
-            job_id,
-            token,
-            &backend,
-            &fence(&attempt),
-            &execution_spec(),
-            "ws-test",
-            Ok(AttemptStatus {
-                phase: AttemptPhase::Exited { code: 0 },
-                backend_ref: "c1".to_string(),
-                started_at_ms: Some(1),
-                finished_at_ms: Some(2),
-                detail: None,
-            }),
-            &CancellationToken::new(),
-        ))
-        .await;
-    }
+    Box::pin(finalize_attempt(
+        &ctx,
+        job_id,
+        token,
+        &backend,
+        &fence(&attempt),
+        &execution_spec(),
+        "ws-test",
+        exited_zero(),
+        &CancellationToken::new(),
+    ))
+    .await;
 
-    let stored = read_job_record(&ctx, job_id, None).await.unwrap().unwrap();
-    assert_eq!(stored.state, JobState::Indeterminate);
-    assert!(stored.locally_exhausted);
-    assert_eq!(stored.attempts, JOB_MAX_ATTEMPTS);
+    let stored = read_job_record(&context, job_id, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, JobState::Succeeded);
+    assert!(!stored.locally_exhausted);
+    assert_eq!(stored.attempts, record.attempts, "no attempt is charged");
+    assert!(stored.last_error.is_none());
     assert!(stored.claim.is_none());
-    assert!(
-        matches!(stored.result, Some(JobResultPayload::Execution { .. })),
-        "cleanup and the run crate need a result"
-    );
+    let note = "[logs not collected: backend api error: log stream truncated]";
+    let Some(JobResultPayload::Execution {
+        exit_code,
+        stdout,
+        stderr,
+        output_digest,
+        ..
+    }) = stored.result
+    else {
+        panic!("a succeeded execution keeps its result");
+    };
+    assert_eq!(exit_code, Some(0));
+    assert_eq!((stdout.as_str(), stderr.as_str()), (note, note));
+    assert!(output_digest.is_some());
+    net.shutdown().await;
 }
 
 /// A run that exited 0 and captures one wildcard output.

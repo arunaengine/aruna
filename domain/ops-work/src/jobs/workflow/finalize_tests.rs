@@ -261,18 +261,113 @@ fn backend_failure_fails() {
     );
 }
 
-// Logs that cannot be read park the attempt, so the evidence is not lost.
+fn logs_failed() -> IoResult {
+    let error = BackendError::Api("no log endpoint".to_string());
+    compute(ComputeAnswer::Logs(Err(error)))
+}
+
+fn log_wait(millis: u64) -> Next<()> {
+    Next::Call(IoCall::Delay(Duration::from_millis(millis)))
+}
+
+/// `result` with the note of logs that could not be collected in both tails.
+fn noted(mut result: JobResultPayload) -> JobResultPayload {
+    let note = "[logs not collected: backend api error: no log endpoint]";
+    if let JobResultPayload::Execution { stdout, stderr, .. } = &mut result {
+        *stdout = note.to_string();
+        *stderr = note.to_string();
+    }
+    result
+}
+
+/// A finalization of exit `code` that has just asked for the logs.
+fn reading_logs(code: i32) -> FinalizeOperation {
+    let (mut finalize, next) = judged(Ok(exited(code)));
+    assert_eq!(next, read_control());
+    assert_eq!(finalize.next(control_read()), Ok(collect()));
+    assert_eq!(finalize.next(outputs_found()), Ok(fetch_logs()));
+    finalize
+}
+
+/// Answers each of the bounded log reads with a failure, through the pauses between them.
+fn fail_reads(finalize: &mut FinalizeOperation) -> FinalNext {
+    let unreachable = compute(ComputeAnswer::NoBackend);
+    assert_eq!(finalize.next(unreachable), Ok(log_wait(500)));
+    assert_eq!(finalize.next(IoResult::Woke), Ok(fetch_logs()));
+    assert_eq!(finalize.next(logs_failed()), Ok(log_wait(1_000)));
+    assert_eq!(finalize.next(IoResult::Woke), Ok(fetch_logs()));
+    finalize.next(logs_failed())
+}
+
+// A known exit whose logs fail once reads them again after a pause and keeps both.
 #[test]
-fn unread_logs_park() {
+fn logs_retried_once() {
+    let mut unwoken = reading_logs(3);
+    assert_eq!(unwoken.next(logs_failed()), Ok(log_wait(500)));
+    assert!(
+        unwoken.next(logs_read()).is_err(),
+        "only the wake ends the pause"
+    );
+    let mut finalize = reading_logs(3);
+    finalize.next(logs_failed()).unwrap();
+    assert_eq!(finalize.next(IoResult::Woke), Ok(fetch_logs()));
+    let logs = LogTails {
+        stdout: b"done".to_vec(),
+        ..LogTails::default()
+    };
+    let read = compute(ComputeAnswer::Logs(Ok(logs.clone())));
+    let error = JobError::permanent("container exited with code 3");
+    let result = execution_result(BUCKET, Some(3), Vec::new(), logs);
+    assert_eq!(
+        finalize.next(read),
+        Ok(ended(RunEnding::Fail { error, result }))
+    );
+}
+
+// Logs that stay unreadable never park a clean exit: its success is written and announced,
+// with a note in place of both log tails.
+#[test]
+fn unread_logs_noted() {
+    let mut finalize = reading_logs(0);
+    assert_eq!(fail_reads(&mut finalize), Ok(read_job()));
+    assert!(is_child(&finalize.next(job_read(record()))));
+    let digest = child(Ok::<_, JobError>([5u8; 32]));
+    assert_eq!(finalize.next(digest), Ok(read_job()));
+    let kept = noted(digested(Some(0)));
+    assert_eq!(finalize.step, Step::Progress(Box::new(kept.clone())));
+    let success = RunSuccess {
+        result: kept,
+        progress: record().progress,
+        now_ms: NOW,
+    };
+    let write = complete_execution(job(), token(), success);
+    assert_eq!(
+        finalize.next(job_read(record())),
+        Ok(Next::Call(IoCall::child(write)))
+    );
+    let announce = AnnounceTerminalOperation::new(record(), scope().settle(NOW));
+    let completed = ExecutionCompleteOutcome::Completed(record());
+    assert_eq!(
+        finalize.next(child(Ok::<_, JobMutationError>(completed))),
+        Ok(Next::Call(IoCall::child(announce)))
+    );
+}
+
+// A permanent backend failure stays failed when its logs cannot be read.
+#[test]
+fn failure_keeps_verdict() {
     let phase = AttemptPhase::Failed {
         reason: "oom".to_string(),
     };
-    let (mut finalize, _) = judged(Ok(status(phase)));
-    let message = "container log capture failed: backend unavailable";
-    assert_eq!(
-        finalize.next(compute(ComputeAnswer::NoBackend)),
-        Ok(parked(JobError::retryable(message)))
-    );
+    let (mut finalize, next) = judged(Ok(status(phase)));
+    assert_eq!(next, fetch_logs());
+    let error = JobError::permanent("backend failure: oom");
+    let kept = noted(result(None));
+    let ending = RunEnding::Fail {
+        error,
+        result: kept,
+    };
+    assert_eq!(fail_reads(&mut finalize), Ok(ended(ending)));
 }
 
 // An attempt whose container is gone settles as cancelled with what it left.
