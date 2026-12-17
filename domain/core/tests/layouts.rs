@@ -26,7 +26,9 @@ use aruna_core::onboarding::OnboardingPhase;
 use aruna_core::reducer::AdminDocumentState;
 use aruna_core::storage_entries::{reducer_state_entry, registry_write_entries};
 use aruna_core::structs::checksum::{HASH_CRC32, HASH_MD5};
-use aruna_core::structs::identity::auth::{Actor, PathRestriction, Permission, Role, SessionKind};
+use aruna_core::structs::identity::auth::{
+    Actor, AuthContext, PathRestriction, Permission, Role, SessionKind,
+};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument, owner_group_key};
 use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
 use aruna_core::structs::identity::node_state::{
@@ -54,6 +56,7 @@ use aruna_core::structs::storage::multipart::{
 };
 use aruna_core::structs::storage::proof::{FileProof, proof_id, proof_key};
 use aruna_core::structs::storage::routing::{RoutingTarget, StorageRoutingRule};
+use aruna_core::structs::sync_relationship::SyncRelationship;
 use aruna_core::user::id::UserId;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
@@ -85,7 +88,11 @@ const STRATEGY: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000e);
 const POLICY: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000f);
 const RUN: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0010);
 const WORKFLOW: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0011);
+const RELATIONSHIP: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0012);
+const QUEUED: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0013);
+const MEMBER: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0014);
 const BUCKET: &str = "upgrade-check";
+const MIRROR: &str = "upgrade-mirror";
 const OBJECT: &str = "objects/sample.bin";
 const BLAKE3: [u8; 32] = [0x77; 32];
 
@@ -116,6 +123,7 @@ fn rows_match_golden() {
         metadata_rows(),
         job_rows(),
         proof_rows(),
+        replication_rows(),
     ]
     .concat();
     let produced: HashMap<&str, &Sample> = samples
@@ -812,6 +820,107 @@ fn proof_rows() -> Vec<Sample> {
     pages.into_iter().map(row).collect()
 }
 
+/// A queued replication job and a live obligation for one version, both rows of a sync
+/// relationship, and the repair row that mirrors the relationship on its target.
+fn replication_rows() -> Vec<Sample> {
+    use aruna_core::keyspaces::{RELATIONSHIP_IN_KEYSPACE, RELATIONSHIP_OUT_KEYSPACE};
+    use aruna_core::structs::storage::mirror_repair::{
+        SyncMirrorIntent, SyncMirrorRecord, repair_entry,
+    };
+    use aruna_core::structs::storage::replication::ArunaArn;
+    use aruna_core::structs::storage::replication_queue::{
+        BlobJobRecord, LiveObligationRecord, LiveReplicationContinuation, MemberTarget,
+        ReferenceAdvance, ReplicateScopeInput, ReplicateScopeTarget, ReplicationMode, SyncOrigin,
+        blob_job_entry, live_obligation_entry,
+    };
+    use aruna_core::structs::sync_relationship::sync_relationship_key;
+
+    let upstream = ArunaArn::s3_bucket(REALM, peer(), MIRROR).expect("upstream arn");
+    let origin = SyncOrigin {
+        relationship_id: RELATIONSHIP,
+        hop_count: 1,
+    };
+    let advance = ReferenceAdvance {
+        generation: 2,
+        predecessor: LAST_EVENT,
+    };
+    let input = ReplicateScopeInput {
+        bucket: BUCKET.to_string(),
+        target: ReplicateScopeTarget::Version {
+            key: OBJECT.to_string(),
+            version_id: VERSION,
+        },
+        target_node_id: peer(),
+        auth_context: auth_context(),
+        replicate_delete_markers: true,
+        mode: ReplicationMode::Live,
+    };
+    let mut job = BlobJobRecord::new_relationship(
+        input,
+        Some(false),
+        RELATIONSHIP,
+        1_790_006_000_000,
+        QUEUED,
+    )
+    .with_origin(Some(origin.clone()))
+    .with_sources(vec![upstream.clone()])
+    .with_writer_auth(auth_context())
+    .with_reference_advance(advance)
+    .with_member(MemberTarget {
+        set_id: GROUP,
+        member_id: MEMBER,
+    });
+    job.attempts = 3;
+    job.last_error = Some("sample replication error".to_string());
+    job.enqueued_at_ms = 1_790_005_900_000;
+    let mut obligation = LiveObligationRecord::new(
+        node(),
+        auth_context(),
+        BUCKET.to_string(),
+        OBJECT.to_string(),
+        VERSION,
+        false,
+    )
+    .with_origin(Some(origin))
+    .with_sources(vec![upstream])
+    .with_reference_advance(advance);
+    obligation.continuation = Some(LiveReplicationContinuation {
+        relationship_after: Some(vec![0x31; 4]),
+        relationships_complete: false,
+        members_done: true,
+    });
+    let mut repair = SyncMirrorRecord::new(
+        relationship(),
+        SyncMirrorIntent::Reconcile,
+        1_790_006_100_000,
+    );
+    repair.attempts = 2;
+    repair.last_error = Some("sample mirror error".to_string());
+    repair.rollback = true;
+    let (job_space, job_key, job_value) = blob_job_entry(&job).expect("job encodes");
+    let (live_space, live_key, live_value) =
+        live_obligation_entry(&obligation).expect("obligation encodes");
+    let (repair_space, repair_key, repair_value) = repair_entry(repair).expect("repair encodes");
+    let value = relationship().to_bytes().expect("relationship encodes");
+    vec![
+        sample("replication job", job_space, &job_key, &job_value),
+        sample("live obligation", live_space, &live_key, &live_value),
+        sample(
+            "outgoing sync relationship",
+            RELATIONSHIP_OUT_KEYSPACE,
+            &sync_relationship_key(BUCKET, RELATIONSHIP),
+            &value,
+        ),
+        sample(
+            "incoming sync relationship",
+            RELATIONSHIP_IN_KEYSPACE,
+            &sync_relationship_key(MIRROR, RELATIONSHIP),
+            &value,
+        ),
+        sample("sync mirror repair", repair_space, &repair_key, &repair_value),
+    ]
+}
+
 /// Writes the golden file of the current number on request, and never over an existing one.
 fn write_golden(path: &Path, samples: &[Sample]) {
     assert!(
@@ -892,8 +1001,62 @@ fn actor() -> Actor {
     }
 }
 
+/// The user acting through a portal session under one path restriction.
+fn auth_context() -> AuthContext {
+    use aruna_core::structs::identity::auth::SessionRef;
+
+    AuthContext {
+        user_id: USER,
+        realm_id: REALM,
+        path_restrictions: Some(vec![restriction()]),
+        session: Some(SessionRef {
+            sid: SESSION.to_string(),
+            kind: SessionKind::Portal,
+            name: Some("Sample Admin".to_string()),
+            via: Some(ALIAS),
+        }),
+    }
+}
+
+/// A relationship from a prefix of the sample bucket to a bucket on the peer, which failed once.
+fn relationship() -> SyncRelationship {
+    use aruna_core::structs::storage::replication::ArunaArn;
+    use aruna_core::structs::sync_relationship::{
+        ReferenceHandling, SyncCounters, SyncMode, SyncState, SyncStatusSnapshot,
+    };
+
+    SyncRelationship {
+        id: RELATIONSHIP,
+        source: ArunaArn::s3_object_prefix(REALM, node(), BUCKET, "raw/").expect("source arn"),
+        target: ArunaArn::s3_bucket(REALM, peer(), MIRROR).expect("target arn"),
+        mode: SyncMode::Continuous,
+        reference_handling: ReferenceHandling::Materialize,
+        reference_serving: true,
+        replicate_deletes: true,
+        created_by: USER,
+        created_at: at(1_790_006_000),
+        state: SyncState::Failed {
+            reason: "sample sync failure".to_string(),
+        },
+        status: SyncStatusSnapshot {
+            last_synced_at: Some(at(1_790_006_050)),
+            last_error: Some("sample sync error".to_string()),
+            counters: SyncCounters {
+                versions_synced: 1,
+                bytes_synced: 2,
+                failures: 3,
+                consecutive_failures: 4,
+            },
+        },
+    }
+}
+
 fn node() -> NodeId {
     iroh::SecretKey::from_bytes(&[0x22; 32]).public()
+}
+
+fn peer() -> NodeId {
+    iroh::SecretKey::from_bytes(&[0x23; 32]).public()
 }
 
 fn at(seconds: u64) -> SystemTime {
