@@ -19,8 +19,8 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::storage_purge::StoragePurgeSpec;
 use aruna_core::user::id::UserId;
 use aruna_ops_work::jobs::job::artifacts::{ArtifactRouteOperation, RoutedArtifact};
+use aruna_ops_work::jobs::job::cancel::CancelOwnedOperation;
 use aruna_ops_work::jobs::job::cancel::{CancelJobOutcome, RoutedCancelOutcome};
-use aruna_ops_work::jobs::job::cancel::{CancelOwnedOperation, RoutedCancelOperation};
 use aruna_ops_work::jobs::job::delete::DeleteOwnedOperation;
 use aruna_ops_work::jobs::job::reads::{JobOwnerOperation, OwnedJobOperation};
 use aruna_ops_work::jobs::job::reports::{JobReportLookup, ReportQuery};
@@ -33,6 +33,7 @@ use aruna_ops_work::jobs::store::list_jobs::ListJobsOperation;
 use aruna_ops_work::jobs::store::mutation_error::JobMutationError;
 use aruna_ops_work::jobs::store::row_calls;
 use aruna_ops_work::jobs::submit::local::{DedupLookupOperation, SubmitLocalOperation};
+use aruna_ops_work::workflows::runs::cancel::CancelJobOperation;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::jobs::runtime::JobsRuntime;
 
@@ -195,7 +196,8 @@ pub async fn cancel_owned_job(
     Ok(report.outcome)
 }
 
-/// Cancels a job where it is answered for and signals the attempts running here.
+/// Cancels a job where it is answered for, with the run of a workflow run's job held here, and
+/// signals the attempts running here.
 pub async fn cancel_job_routed(
     context: &DriverContext,
     runtime: &JobsRuntime,
@@ -203,7 +205,7 @@ pub async fn cancel_job_routed(
     job_id: JobId,
     auth_token: Option<AuthToken>,
 ) -> Result<RoutedCancelOutcome, JobRouteError> {
-    let cancel = RoutedCancelOperation::new(
+    let cancel = CancelJobOperation::new(
         user_id,
         job_id,
         auth_token,

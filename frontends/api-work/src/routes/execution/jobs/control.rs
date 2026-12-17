@@ -107,7 +107,9 @@ Self-scoped like the status read: only the submitter may cancel, and anybody els
   claims that a partitioned execution stopped.
 - An execution that already holds a receipt may still finish, and that late success stays visible
   with `cancel_requested` true rather than being erased.
-- Cancellation of any other job stays anchored to the node that owns it."#,
+- Cancellation of any other job stays anchored to the node that owns it.
+- Cancelling a workflow run's job on the node that coordinates the run also cancels the run and
+  stops its child jobs, as `POST /compute/workflow-runs/{run_id}/cancel` does."#,
     params(("job_id" = String, Path, description = "Job id as returned by submission: a 26-character ULID; an unparseable id is 404")),
     responses(
         (
@@ -154,7 +156,7 @@ Self-scoped like the status read: only the submitter may cancel, and anybody els
         (status = 400, description = "The bearer token cannot be forwarded to the owning node", body = ErrorResponse),
         (status = 403, description = "The token is path-restricted or belongs to another realm", body = ErrorResponse),
         (status = 404, description = "No such job, or it was submitted by somebody else; absence and foreign ownership are deliberately indistinguishable", body = ErrorResponse),
-        (status = 503, description = "The node owning this job could not be reached, so no cancellation was recorded, or the cancellation was recorded but this node could not stop its own runs yet. Retryable: a repeated request reuses the recorded cancellation and only retries the stops. The answer repeats while the node cannot read or write the job's rows; if it persists, an operator has to check that node's job storage", body = ErrorResponse)
+        (status = 503, description = "The node owning this job could not be reached, so no cancellation was recorded, or the cancellation was recorded but this node could not stop its own runs or a workflow run's child jobs yet. Retryable: a repeated request reuses the recorded cancellation and only retries the stops. The answer repeats while the node cannot read or write the job's rows; if it persists, an operator has to check that node's job storage", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

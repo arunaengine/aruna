@@ -1202,6 +1202,58 @@ async fn cancels_for_job() {
     assert_eq!(CancelRunOperation::for_job(&local), None);
 }
 
+// A cancel of a queued run's job through the jobs route ends the run cancelled and stops the
+// child job of its task, as a run cancel does. A device run's child is a local job read back here.
+#[tokio::test]
+async fn cancels_through_job() {
+    use super::cancel::CancelJobOperation;
+    use crate::jobs::job::cancel::RoutedCancelOutcome;
+    use crate::jobs::store::row_calls::{insert_job, read_job_record};
+    use aruna_core::structs::execution::job::identity::JobState;
+    use aruna_core::structs::execution::job::input::JobPayload;
+    use aruna_core::structs::execution::job::local::JobRecord;
+
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let alice = runs.fixture.alice.user_id;
+    let mut record = runs.started().await;
+    let parent = run_job(&runs, &record).await.expect("the run's job");
+    record = stored_run(&runs, record.run_id).await;
+    record.local_only = true;
+    write(
+        context,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(record.run_id).to_vec(),
+        record.to_bytes().unwrap(),
+    )
+    .await;
+    let child_id = JobId::from_bytes([7; 16]);
+    let probe = JobPayload::Probe {
+        steps: 1,
+        step_sleep_ms: 0,
+        fail_at: None,
+        panic_at: None,
+        cleanup_marker: None,
+    };
+    let local = JobRecord::new(child_id, probe, alice, runs.fixture.node, 1, 1, None);
+    drive(insert_job(&local), context).await.unwrap();
+    let mut task = changed_task(&record, RunState::Running);
+    task.child_job_id = Some(child_id);
+    let change = ChangeRunOperation::new(record.run_id, vec![RunChange::Task(Box::new(task))]);
+    drive(change, context).await.unwrap();
+
+    let cancel = CancelJobOperation::new(alice, parent, None, None, 5);
+    let report = drive(cancel, context).await.unwrap();
+    let RoutedCancelOutcome::Requested(job) = &report.outcome else {
+        panic!("the job cancel is recorded: {report:?}");
+    };
+    assert_eq!(job.state, JobState::Cancelled);
+    let run = stored_run(&runs, record.run_id).await;
+    assert_eq!(run.state, RunState::Cancelled);
+    let stopped = drive(read_job_record(child_id), context).await.unwrap();
+    assert_eq!(stopped.map(|job| job.state), Some(JobState::Cancelled));
+}
+
 // A child that was not stopped is kept through the other stops, which include a cancelled task's
 // child and skip a succeeded one: the cancel answers unavailable and leaves the run cancelling,
 // even when its job already ended, so a repeated cancel stops the children again.
