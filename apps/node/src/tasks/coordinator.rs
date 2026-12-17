@@ -72,7 +72,7 @@ async fn replicate(
 ) {
     let send = ReplicateLogOperation::new(run_id, local, sent.load(Ordering::Relaxed));
     match drive(send, &driver).await {
-        Ok(pages) => sent.store(pages, Ordering::Relaxed),
+        Ok((pages, _)) => sent.store(pages, Ordering::Relaxed),
         Err(error) => warn!(%error, run = %run_id, "the run log was not copied"),
     }
 }

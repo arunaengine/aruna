@@ -388,12 +388,13 @@ async fn replicates_workflow_run() -> TestResult<()> {
         .await?;
     }
 
-    let next_page = drive(
+    let (next_page, missed) = drive(
         ReplicateLogOperation::new(run_id, coord_serving, 0),
         &coord_ctx,
     )
     .await?;
     assert_eq!(next_page, 0, "cursor stays on the mutable tail page");
+    assert!(missed.is_empty(), "every holder took the copy: {missed:?}");
 
     let coord_pages = drive(LoadLogOperation::new(run_id), &coord_ctx).await?;
     let replica_pages = drive(LoadLogOperation::new(run_id), &surviving_ctx).await?;

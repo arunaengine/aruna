@@ -35,20 +35,21 @@ use crate::workflows::{CatalogError, ScanOperation, scan_answer};
 
 /// Sends the run and its log pages from `from_page` on to every holder of the run group's
 /// records. A replacement holder that lacks earlier pages or workflow metadata receives a full
-/// backfill from page 0. Answers the page the next pass starts from.
+/// backfill from page 0. Answers the next pass's first page and the holders that missed a frame.
 #[derive(Debug, PartialEq)]
 pub struct ReplicateLogOperation {
     run_id: Ulid,
     local: (NodeId, RealmId),
     from_page: u32,
+    peers: Option<BTreeSet<NodeId>>,
     run: Option<WorkflowRunRecord>,
     log_pages: Vec<RunLogPage>,
     workflow: Option<ReplicatedWorkflow>,
     sends: Vec<(NodeId, Vec<u8>)>,
     backfill: Vec<NodeId>,
     backfilled: BTreeSet<NodeId>,
-    /// A holder missed a frame, so the next pass sends from the same page again.
-    missed: bool,
+    /// The holders that missed a frame, so the next pass sends from the same page again.
+    missed: BTreeSet<NodeId>,
     pages: u32,
     transfer: u64,
     step: SendStep,
@@ -64,10 +65,10 @@ enum SendStep {
     Send(NodeId),
 }
 
-type SendNext = Result<Next<u32>, CatalogError>;
+type SendNext = Result<Next<(u32, BTreeSet<NodeId>)>, CatalogError>;
 
 impl Operation for ReplicateLogOperation {
-    type Output = u32;
+    type Output = (u32, BTreeSet<NodeId>);
     type Error = CatalogError;
 
     fn seed(&mut self, entropy: u128) {
@@ -84,7 +85,7 @@ impl Operation for ReplicateLogOperation {
                 let run = run_answer(result)?.ok_or(CatalogError::NotFound)?;
                 // Only the run's own realm node hands out copies; copies and local runs stay.
                 if run.node_id != self.local.0 || run.local_only {
-                    return Ok(Next::Done(self.from_page));
+                    return Ok(Next::Done((self.from_page, BTreeSet::new())));
                 }
                 self.run = Some(run);
                 self.step = SendStep::Config;
@@ -98,9 +99,12 @@ impl Operation for ReplicateLogOperation {
                 let Some(run) = &self.run else {
                     return Err(CatalogError::NotFound);
                 };
-                let holders = record_holders(&config, run.group_id, self.local.0);
+                let mut holders = record_holders(&config, run.group_id, self.local.0);
+                if let Some(peers) = &self.peers {
+                    holders.retain(|node| peers.contains(node));
+                }
                 if holders.is_empty() {
-                    return Ok(Next::Done(self.from_page));
+                    return Ok(Next::Done((self.from_page, BTreeSet::new())));
                 }
                 if self.from_page == 0 {
                     return self.read_workflow(holders, true);
@@ -195,7 +199,7 @@ impl Operation for ReplicateLogOperation {
                         warn!(run = %self.run_id, %peer, ?other, "a run log copy was not stored");
                         // The other frames for this holder would land after a gap; skip them.
                         self.sends.retain(|(node, _)| *node != peer);
-                        self.missed = true;
+                        self.missed.insert(peer);
                     }
                 }
                 self.send_next()
@@ -210,17 +214,24 @@ impl ReplicateLogOperation {
             run_id,
             local,
             from_page,
+            peers: None,
             run: None,
             log_pages: Vec::new(),
             workflow: None,
             sends: Vec::new(),
             backfill: Vec::new(),
             backfilled: BTreeSet::new(),
-            missed: false,
+            missed: BTreeSet::new(),
             pages: 0,
             transfer: 0,
             step: SendStep::Run,
         }
+    }
+
+    /// Sends only to those of `peers` that hold the run group's records now.
+    pub fn with_peers(mut self, peers: BTreeSet<NodeId>) -> Self {
+        self.peers = Some(peers);
+        self
     }
 
     /// The store requests of the pages from `from_page` on, each inside the batch bound.
@@ -674,10 +685,10 @@ impl ReplicateLogOperation {
             return self.read_workflow(peers, false);
         }
         // Keep the cursor on the last transmitted page because that page remains mutable.
-        let next = match self.missed {
-            true => self.from_page,
-            false => self.pages.saturating_sub(1),
+        let next = match self.missed.is_empty() {
+            false => self.from_page,
+            true => self.pages.saturating_sub(1),
         };
-        Ok(Next::Done(next))
+        Ok(Next::Done((next, std::mem::take(&mut self.missed))))
     }
 }

@@ -1,11 +1,13 @@
 //! Tests of run copies on the holders of a group's records: the frames the run's node sends,
-//! what a holder keeps or refuses, and the resume of a copy on the surviving node.
+//! what a holder keeps or refuses, the resume of a copy and the resend of a missed final copy.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{RUN_LOG_KEYSPACE, WORKFLOW_SOURCE_KEYSPACE, WORKFLOW_TOOL_KEYSPACE};
+use aruna_core::keyspaces::{
+    RUN_DELIVERY_KEYSPACE, RUN_LOG_KEYSPACE, WORKFLOW_SOURCE_KEYSPACE, WORKFLOW_TOOL_KEYSPACE,
+};
 use aruna_core::metadata::protocol::{MetadataReadError, MetadataTransportMessage, decode_message};
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::workflow::{
@@ -13,9 +15,12 @@ use aruna_core::structs::execution::workflow::{
     version_key,
 };
 use aruna_core::structs::execution::workflow_run::{
-    ChunkKind, ReplicatedWorkflow, RunState, WorkflowRunRecord, encode_page, head_key,
+    ChunkKind, ReplicatedWorkflow, RunState, WorkflowRunRecord, encode_owed, encode_page, head_key,
+    run_key,
 };
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::identity::realm::RealmNodeKind;
+use aruna_ops_identity::document_repository::GetConfigError;
 use aruna_runner::driver::drive;
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage};
 use serde_json::json;
@@ -23,6 +28,7 @@ use ulid::Ulid;
 
 use super::super::control::{Follow, FollowRunOperation};
 use super::super::log::{LineageLogOperation, LoadLogOperation};
+use super::super::run::FinalizeRunOperation;
 use super::super::tests::runs;
 use super::write::WriteStep;
 use super::*;
@@ -91,14 +97,15 @@ fn frames_log_pages() {
     );
     copy.first().unwrap();
     let stored = IoResult::Values(vec![Some(record.to_bytes().unwrap().into())]);
-    assert_eq!(copy.next(stored).unwrap(), Next::Done(0));
+    let nothing = Next::Done((0, BTreeSet::new()));
+    assert_eq!(copy.next(stored).unwrap(), nothing);
     // A local device run never replicates and a holder refuses it.
     let mut local_run = record.clone();
     local_run.local_only = true;
     let mut send_local = ReplicateLogOperation::new(local_run.run_id, local, 0);
     send_local.first().unwrap();
     let stored = IoResult::Values(vec![Some(local_run.to_bytes().unwrap().into())]);
-    assert_eq!(send_local.next(stored).unwrap(), Next::Done(0));
+    assert_eq!(send_local.next(stored).unwrap(), nothing);
     let mut store_local = StoreReplicaOperation::new(
         local_run.node_id,
         local,
@@ -1102,4 +1109,93 @@ fn copies_keep_session() {
         panic!("a store request");
     };
     assert_eq!(run.session, record.session);
+}
+
+// A finalize that misses a holder writes the run's delivery row with that holder; one that
+// reaches every holder writes no row.
+#[test]
+fn finalize_owes_copy() {
+    let record = super::super::tests::sample_run();
+    let local = (record.node_id, record.realm_id);
+    let away = BTreeSet::from([aruna_ops_identity::testing::node(7)]);
+    for missed in [away.clone(), BTreeSet::new()] {
+        let mut finalize = FinalizeRunOperation::new(record.run_id, local);
+        assert!(matches!(finalize.first(), Ok(Next::Call(IoCall::Child(_)))));
+        let written = ChildOutcome::new(Ok::<_, CatalogError>(record.clone()));
+        let sent = finalize.next(IoResult::Child(written));
+        assert!(matches!(sent, Ok(Next::Call(IoCall::Child(_)))), "{sent:?}");
+        let copied = ChildOutcome::new(Ok::<_, CatalogError>((0_u32, missed.clone())));
+        let owed = finalize.next(IoResult::Child(copied)).unwrap();
+        if missed.is_empty() {
+            assert_eq!(owed, Next::Done(()));
+            continue;
+        }
+        let value = ByteView::from(encode_owed(&away));
+        let row = (RUN_DELIVERY_KEYSPACE, run_key(record.run_id), value);
+        assert_eq!(owed, Next::Call(IoCall::Write(vec![row])));
+        assert_eq!(finalize.next(IoResult::Done).unwrap(), Next::Done(()));
+    }
+}
+
+// The prune pass sends each owed copy again: a row keeps only the holders that still lack it, a
+// holder that missed one in this pass is skipped for later rows, and an empty row is deleted.
+#[test]
+fn resends_owed_copies() {
+    let node = aruna_ops_identity::testing::node;
+    let (away, took) = (node(7), node(8));
+    let local = (node(3), aruna_core::structs::identity::realm::RealmId([5; 32]));
+    let runs: Vec<Ulid> = (1..=4).map(|run| Ulid::from_parts(run, 0)).collect();
+    let owed = |peers: BTreeSet<NodeId>| ByteView::from(encode_owed(&peers));
+    let lacking = [vec![away, took], vec![away], vec![took], vec![took]];
+    let rows = (runs.iter().zip(lacking))
+        .map(|(run, peers)| (run_key(*run), owed(peers.into_iter().collect())))
+        .collect();
+    let sent = |missed: Result<BTreeSet<NodeId>, CatalogError>| {
+        IoResult::Child(ChildOutcome::new(missed.map(|missed| (0_u32, missed))))
+    };
+    let gone = |run: Ulid| Next::Call(IoCall::Delete(vec![(RUN_DELIVERY_KEYSPACE, run_key(run))]));
+    let mut resend = ResendOwedOperation::new(local);
+    assert!(matches!(resend.first(), Ok(Next::Call(IoCall::Page { .. }))));
+    let page = IoResult::Page { rows, next: None };
+    assert!(matches!(resend.next(page), Ok(Next::Call(IoCall::Child(_)))));
+    // The first run reached `took` only, so its row keeps `away`.
+    let kept = (RUN_DELIVERY_KEYSPACE, run_key(runs[0]), owed(BTreeSet::from([away])));
+    let answer = resend.next(sent(Ok(BTreeSet::from([away])))).unwrap();
+    assert_eq!(answer, Next::Call(IoCall::Write(vec![kept])));
+    // The second run owes only `away`, which missed this pass; the third reaches `took`.
+    assert!(matches!(resend.next(IoResult::Done), Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(resend.next(sent(Ok(BTreeSet::new()))).unwrap(), gone(runs[2]));
+    // The fourth run was deleted meanwhile, so it owes nothing any more.
+    assert!(matches!(resend.next(IoResult::Done), Ok(Next::Call(IoCall::Child(_)))));
+    let deleted = sent(Err(CatalogError::NotFound));
+    assert_eq!(resend.next(deleted).unwrap(), gone(runs[3]));
+    assert_eq!(resend.next(IoResult::Done).unwrap(), Next::Done(()));
+}
+
+// A resend goes only to holders of the group's records now: a peer that left the realm gets no
+// copy and does not count as missed, so the delivery row lets it go.
+#[test]
+fn drops_departed_peer() {
+    let record = super::super::tests::sample_run();
+    let local = (record.node_id, record.realm_id);
+    let holder = aruna_ops_identity::testing::node(4);
+    let departed = aruna_ops_identity::testing::node(5);
+    let mut config = RealmConfigDocument::default_for_realm(record.realm_id, Vec::new());
+    config.ensure_node(local.0, RealmNodeKind::Server);
+    config.ensure_node(holder, RealmNodeKind::Server);
+    config.seed_default_placement();
+    assert!(record_holders(&config, record.group_id, local.0).contains(&holder));
+    for (peers, sends) in [(vec![departed], false), (vec![holder, departed], true)] {
+        let peers = peers.into_iter().collect();
+        let mut send = ReplicateLogOperation::new(record.run_id, local, 0).with_peers(peers);
+        send.first().unwrap();
+        let stored = IoResult::Values(vec![Some(record.to_bytes().unwrap().into())]);
+        assert!(matches!(send.next(stored), Ok(Next::Call(IoCall::Child(_)))));
+        let configured = ChildOutcome::new(Ok::<_, GetConfigError>(config.clone()));
+        let next = send.next(IoResult::Child(configured)).unwrap();
+        match sends {
+            false => assert_eq!(next, Next::Done((0, BTreeSet::new()))),
+            true => assert!(matches!(next, Next::Call(IoCall::Read(_))), "{next:?}"),
+        }
+    }
 }

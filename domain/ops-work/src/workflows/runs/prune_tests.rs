@@ -1,4 +1,4 @@
-//! Tests workflow run pruning: expired rows, run row order, caps and bounded scans.
+//! Tests workflow run pruning: expired rows, run row order, caps, bounded scans and resends.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -497,4 +497,22 @@ fn bounds_unexpired_scans() {
     );
     assert_eq!(report_two.next_run_cursor, None);
     assert_eq!(report_two.next_cache_cursor, None);
+}
+
+// A sweep that starts afresh on a serving node first sends owed final run copies again; one that
+// goes on from its cursors does not.
+#[test]
+fn sweep_resends_first() {
+    let serving = Some((aruna_ops_identity::testing::node(3), RealmId([5; 32])));
+    let mut fresh = PruneRunsOperation::new(10_000).with_serving(serving);
+    assert!(matches!(fresh.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let resent = aruna_core::calls::ChildOutcome::new(Ok::<_, CatalogError>(()));
+    let scan = fresh.next(IoResult::Child(resent)).unwrap();
+    let runs = |next: &Next<PruneReport>| {
+        matches!(next, Next::Call(IoCall::Page { space, .. }) if *space == WORKFLOW_RUN_KEYSPACE)
+    };
+    assert!(runs(&scan), "{scan:?}");
+    let resumed = PruneRunsOperation::new(10_000).with_serving(serving);
+    let mut resumed = resumed.with_cursors(Some(Key::from(vec![1])), None);
+    assert!(runs(&resumed.first().unwrap()));
 }

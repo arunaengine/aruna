@@ -1,5 +1,5 @@
-//! Prunes expired terminal workflow runs with their task, event, log and crate rows, and drops
-//! expired entries from the workflow task cache during node upkeep.
+//! Prunes expired terminal workflow runs with their task, event, log and crate rows, drops
+//! expired task cache entries and sends owed final run copies again during node upkeep.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use aruna_core::automation::keys::active_key;
 use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     APPLETS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, RUN_EVENT_KEYSPACE, RUN_LOG_KEYSPACE,
     WORKFLOW_CACHE_KEYSPACE, WORKFLOW_CRATE_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
@@ -18,9 +19,12 @@ use aruna_core::structs::execution::job::identity::RETENTION_MS;
 use aruna_core::structs::execution::workflow_run::{
     WorkflowCacheRecord, WorkflowRunRecord, run_key, run_prefix,
 };
+use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::types::{Key, KeySpace};
+use tracing::warn;
 use ulid::Ulid;
 
+use super::replica::ResendOwedOperation;
 use crate::workflows::CatalogError;
 
 /// Rows one storage page scans or deletes.
@@ -47,9 +51,11 @@ pub struct PruneReport {
 }
 
 /// Drops expired terminal workflow runs and expired cache entries in bounded cursor-resumed passes.
+/// A sweep that starts afresh on a serving node first sends owed final run copies again.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PruneRunsOperation {
     now_ms: u64,
+    serving: Option<(NodeId, RealmId)>,
     retention_ms: u64,
     run_cap: usize,
     cache_cap: usize,
@@ -71,6 +77,7 @@ pub struct PruneRunsOperation {
 
 #[derive(Clone, Debug, PartialEq)]
 enum PruneStep {
+    Resend,
     ScanRuns,
     CheckFiring(Ulid, Option<Key>),
     DropRows,
@@ -86,6 +93,14 @@ impl Operation for PruneRunsOperation {
     type Error = CatalogError;
 
     fn first(&mut self) -> PruneNext {
+        if self.run_cursor.is_none()
+            && self.cache_cursor.is_none()
+            && let Some(serving) = self.serving
+        {
+            self.step = PruneStep::Resend;
+            let resend = ResendOwedOperation::new(serving);
+            return Ok(Next::Call(IoCall::child(resend)));
+        }
         if self.run_cursor.is_none() && self.cache_cursor.is_some() {
             self.runs_exhausted = true;
             let cache_after = self.cache_cursor.take();
@@ -97,6 +112,12 @@ impl Operation for PruneRunsOperation {
 
     fn next(&mut self, result: IoResult) -> PruneNext {
         match std::mem::replace(&mut self.step, PruneStep::ScanCache) {
+            PruneStep::Resend => {
+                if let Err(error) = result.child::<(), CatalogError>()? {
+                    warn!(%error, "owed final run copies were not sent again");
+                }
+                self.scan_runs(None)
+            }
             PruneStep::ScanRuns => {
                 let (rows, next) = result.page()?;
                 self.run_pages += 1;
@@ -189,6 +210,7 @@ impl PruneRunsOperation {
     pub fn new(now_ms: u64) -> Self {
         Self {
             now_ms,
+            serving: None,
             retention_ms: RETENTION_MS,
             run_cap: RUN_CAP,
             cache_cap: CACHE_CAP,
@@ -213,6 +235,12 @@ impl PruneRunsOperation {
     pub fn with_cursors(mut self, run_cursor: Option<Key>, cache_cursor: Option<Key>) -> Self {
         self.run_cursor = run_cursor;
         self.cache_cursor = cache_cursor;
+        self
+    }
+
+    /// Names this node and its realm, which owed final run copies are sent again from.
+    pub fn with_serving(mut self, serving: Option<(NodeId, RealmId)>) -> Self {
+        self.serving = serving;
         self
     }
 

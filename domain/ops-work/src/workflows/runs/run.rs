@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -12,12 +12,13 @@ use aruna_core::effects::Effect;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::jobs::{JobEffect, JobRunOutcome};
+use aruna_core::keyspaces::RUN_DELIVERY_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::{JobError, JobResultPayload};
 use aruna_core::structs::execution::workflow::{StoredWorkflowLanguage, ToolRecord};
 use aruna_core::structs::execution::workflow_run::{
-    RunState, WorkflowRunRecord, WorkflowRunSpec, WorkflowTaskRecord,
+    RunState, WorkflowRunRecord, WorkflowRunSpec, WorkflowTaskRecord, encode_owed, run_key,
 };
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::routing::NodeRouting;
@@ -1304,9 +1305,11 @@ impl Operation for FinishRunOperation {
 enum FinalizeStep {
     Provenance,
     Replicate,
+    Owe,
 }
 
 /// Writes the run's provenance crate (if terminal) and replicates its final run log to holders.
+/// The holders that missed it go into the run's delivery row, which the prune pass works off.
 #[derive(Debug, PartialEq)]
 pub struct FinalizeRunOperation {
     run_id: Ulid,
@@ -1344,9 +1347,24 @@ impl Operation for FinalizeRunOperation {
                 Ok(Next::Call(IoCall::child(replicate)))
             }
             FinalizeStep::Replicate => {
-                if let Err(error) = result.child::<u32, CatalogError>()? {
-                    warn!(%error, run = %self.run_id, "the run log was not copied");
+                let missed = match result.child::<(u32, BTreeSet<NodeId>), CatalogError>()? {
+                    Ok((_, missed)) => missed,
+                    Err(error) => {
+                        warn!(%error, run = %self.run_id, "the run log was not copied");
+                        BTreeSet::new()
+                    }
+                };
+                if missed.is_empty() {
+                    return Ok(Next::Done(()));
                 }
+                // Written before the job settles: a crash before it reruns the job and this step.
+                self.step = FinalizeStep::Owe;
+                let owed = encode_owed(&missed).into();
+                let row = (RUN_DELIVERY_KEYSPACE, run_key(self.run_id), owed);
+                Ok(Next::Call(IoCall::Write(vec![row])))
+            }
+            FinalizeStep::Owe => {
+                result.done()?;
                 Ok(Next::Done(()))
             }
         }

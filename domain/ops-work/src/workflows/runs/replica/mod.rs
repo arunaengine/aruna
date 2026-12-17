@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+mod resend;
 mod send;
 mod serve;
 mod store;
@@ -11,6 +12,7 @@ mod write;
 #[cfg(test)]
 mod tests;
 
+pub(super) use resend::ResendOwedOperation;
 pub use send::ReplicateLogOperation;
 pub use serve::ServeRunOperation;
 pub use store::StoreReplicaOperation;
