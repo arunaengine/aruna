@@ -5,7 +5,7 @@
 
 use super::{JsonPayload, McpServer, bad_request, internal_error, request_auth, tool_extras};
 use crate::auth::RealmAuth;
-use crate::error::ServerResult;
+use crate::error::{JsonBody, ServerResult};
 use crate::routes::execution::workflow::run_wire::TaskLogQuery;
 use crate::routes::execution::workflow::wire::WorkflowQuery;
 use crate::routes::execution::workflow::{plan, registry, reports, runs, tasks, tools, versions};
@@ -205,7 +205,7 @@ impl McpServer {
             .await?;
         let body = body_of(input.body)?;
         payload(
-            registry::validate_workflow(self.handler_state(), RealmAuth(auth), axum::Json(body))
+            registry::validate_workflow(self.handler_state(), RealmAuth(auth), JsonBody(body))
                 .await,
         )
     }
@@ -233,7 +233,7 @@ impl McpServer {
                 self.handler_state(),
                 RealmAuth(auth),
                 bearer,
-                axum::Json(body),
+                JsonBody(body),
             )
             .await,
         )
@@ -263,7 +263,7 @@ impl McpServer {
             RealmAuth(auth),
             bearer,
             headers,
-            axum::Json(body),
+            JsonBody(body),
         );
         payload(started.await.map(|(_, body)| body))
     }
@@ -408,7 +408,7 @@ impl McpServer {
         let auth = self
             .checked(&parts, "create_workflow", &input, Permission::WRITE)
             .await?;
-        let body = axum::Json(body_of(input.body)?);
+        let body = JsonBody(body_of(input.body)?);
         let created = registry::create_workflow(self.handler_state(), RealmAuth(auth), body);
         payload(created.await.map(|(_, body)| body))
     }
@@ -434,7 +434,7 @@ impl McpServer {
                 Permission::WRITE,
             )
             .await?;
-        let body = axum::Json(body_of(input.body)?);
+        let body = JsonBody(body_of(input.body)?);
         let path = Path(input.workflow_id);
         let created = versions::create_version(self.handler_state(), RealmAuth(auth), path, body);
         payload(created.await.map(|(_, body)| body))

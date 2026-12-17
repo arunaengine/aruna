@@ -21,7 +21,7 @@ use utoipa_axum::routes;
 use super::wire::{DomainBody, domain_body};
 use super::{applet_error, applet_id, effective_hosting, require_feature};
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -95,7 +95,7 @@ on the applet's host node.
             example = json!({"host": "bakta.lab.example.org", "state": "pending",
             "txt_value": "aruna-applet=9f86d081884c7d659a2feaa0c55ad015",
             "checked_at": "2026-11-24T08:00:00+00:00"})),
-        (status = 400, description = "Not an isolated subdomain outside the applet and node domains", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or not an isolated subdomain outside the applet and node domains", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's data", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
         (status = 409, description = "Already added, custom domains or applets off, or hosted elsewhere", body = ErrorResponse),
@@ -107,7 +107,7 @@ pub async fn add_domain(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-    Json(body): Json<DomainRequest>,
+    JsonBody(body): JsonBody<DomainRequest>,
 ) -> ServerResult<(StatusCode, Json<DomainBody>)> {
     let settings = effective_hosting(&state).await?;
     if !settings.custom_domains {

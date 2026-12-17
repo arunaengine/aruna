@@ -20,7 +20,7 @@ use super::{
     applet_error, applet_id, effective_hosting, group_id, limit, require_feature, serving,
 };
 use crate::auth::{RealmAuth, UnrestrictedAuth};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -124,7 +124,7 @@ this node.
             "pending": null, "account": null, "created_by": "01K8W1A0000000000000000000",
             "created_at": "2026-11-24T08:00:00+00:00", "revision": 1
         })),
-        (status = 400, description = "A malformed group id, name, slug or repository", body = ErrorResponse),
+        (status = 400, description = "Malformed body, a malformed group id, name, slug or repository", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's data, or a path-restricted token", body = ErrorResponse),
         (status = 409, description = "The host is taken, or applets are off for the group", body = ErrorResponse),
         (status = 503, description = "This node hosts no applets", body = ErrorResponse)
@@ -134,7 +134,7 @@ this node.
 pub async fn create_applet(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(request): Json<CreateAppletRequest>,
+    JsonBody(request): JsonBody<CreateAppletRequest>,
 ) -> ServerResult<(StatusCode, Json<AppletBody>)> {
     let group = group_id(&request.group_id)?;
     let repository = (request.repository.as_deref())

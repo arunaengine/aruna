@@ -36,7 +36,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::server::state::ServerState;
 use aruna_ops_identity::auth::enforcement::EnforcePolicyOperation;
@@ -244,7 +244,7 @@ The caller needs READ on the target, or WRITE for `read_upload` and `upload`.
     ),
     responses(
         (status = 201, description = "The link and its token", body = ShareDetails, example = json!({"share": {"id": "01JSHARE0123456789ABCDEFGH", "target": {"kind": "folder", "bucket": "project-data", "prefix": "results/"}, "mode": "read", "label": "Results for reviewers", "created_at": "2026-10-31T09:00:00Z", "expires_at": "2026-11-30T00:00:00Z", "password": true, "revoked_at": null, "status": "active", "downloads": 12, "uploads": 0, "last_access_at": "2026-10-31T10:00:00.000Z"}, "token": "01JSHARE0123456789ABCDEFGH.<link-secret-shown-to-the-owner-only>"})),
-        (status = 400, description = "Malformed target, upload mode on an object or dataset, an expiry in the past, or a label or password that is too long", body = ErrorResponse),
+        (status = 400, description = "Malformed body, malformed target, upload mode on an object or dataset, an expiry in the past, or a label or password that is too long", body = ErrorResponse),
         (status = 403, description = "The caller lacks access to the target, holds a restricted, assistant or federated session, or a policy denies the link", body = ErrorResponse),
         (status = 404, description = "No such bucket or dataset on this node", body = ErrorResponse),
         (status = 409, description = "`dataset_not_here` when this node holds no copy of the dataset", body = ErrorResponse)
@@ -254,7 +254,7 @@ The caller needs READ on the target, or WRITE for `read_upload` and `upload`.
 pub async fn create_share(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(request): Json<CreateShareRequest>,
+    JsonBody(request): JsonBody<CreateShareRequest>,
 ) -> ServerResult<(StatusCode, Json<ShareDetails>)> {
     let auth = require_creator(auth)?;
     let now = unix_timestamp_secs();

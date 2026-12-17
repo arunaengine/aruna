@@ -767,3 +767,20 @@ async fn triggers_and_save() {
         .expect("429 replay must return positive integer Retry-After");
     assert!(replay_retry >= 1);
 }
+
+#[tokio::test]
+async fn missing_field_rejected() {
+    // A create body without the required `name` answers 400 with an ErrorResponse that names it.
+    let h = Harness::new().await;
+    let body = json!({ "group_id": h.group.to_string(), "spec": h.base_spec() });
+    let (status, error) = h
+        .call(&h.owner, "POST", "/compute/automations", Some(body))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error: crate::error::ErrorResponse = serde_json::from_value(error).unwrap();
+    assert!(
+        error.error.contains("missing field `name`"),
+        "{}",
+        error.error
+    );
+}
