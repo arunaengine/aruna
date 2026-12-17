@@ -79,7 +79,7 @@ impl From<StorageCheck> for CheckProgress {
 pub enum BrokenCause {
     /// Aruna has no record of the stored copy.
     MissingRecord,
-    /// The group storage holding the copy was removed or disabled.
+    /// The group storage holding the copy was removed.
     StorageRemoved,
     /// The storage has no file at the copy's path.
     MissingBlob,
@@ -166,8 +166,9 @@ async fn ensure_bucket(
 
 **Behavior**
 - A file is broken when its current version cannot be served: Aruna has no record of the stored
-  copy (`missing_record`), its group storage was removed or disabled (`storage_removed`), or the
-  storage has no file at its path (`missing_blob`).
+  copy (`missing_record`), its group storage was removed (`storage_removed`), or the storage has
+  no file at its path (`missing_blob`). A disabled storage still serves its copies, so its files
+  are checked like any other.
 - The list is kept until the next check or a cleanup. A storage move also records a version it
   cannot read because its copy is broken.
 - Only versions that are still the current version of their key are listed, and only for
