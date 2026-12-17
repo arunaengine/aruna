@@ -510,7 +510,8 @@ impl Operation for OtherCopiesOperation {
                 let own = own.map(|value| BackendLocation::from_bytes(value.as_ref()));
                 self.own = own.transpose()?;
                 // The file the version was imported from may still hold its bytes.
-                if self.origin.as_ref().is_some_and(|origin| !self.own_file(origin)) {
+                let origin = self.origin.as_ref();
+                if origin.is_some_and(|origin| !self.own_file(origin)) {
                     return Ok(Next::Done(true));
                 }
                 let scope = version_scope(&self.key).map_err(MigrationError::failed)?;
@@ -820,7 +821,8 @@ mod tests {
 
     /// Answers the page of the version's local registrations at `places`.
     fn managed(copies: &mut OtherCopiesOperation, places: Vec<BackendLocation>) -> Turn<bool> {
-        let (key, node) = (version_key(7), iroh::SecretKey::from_bytes(&[6; 32]).public());
+        let key = version_key(7);
+        let node = iroh::SecretKey::from_bytes(&[6; 32]).public();
         let rows = (places.into_iter())
             .map(|place| {
                 let state = ManagedCopyState::Registered;
