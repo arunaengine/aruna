@@ -877,6 +877,31 @@ fn classifies_submit_refusals() {
     }
 }
 
+// A child that asks for more than one job may ever use ends the task on both paths at once, for
+// good and with the limit in its reason, where a group quota only makes the realm path wait.
+#[test]
+fn refuses_job_quota() {
+    use aruna_core::compute::quota::{QuotaDenied, QuotaDimension, QuotaScope};
+
+    let denied = QuotaDenied {
+        scope: QuotaScope::Job,
+        dimension: QuotaDimension::CpuCores,
+        observed: 0,
+        requested: 8,
+        limit: 4,
+    };
+    let text =
+        "compute quota denied: Job CpuCores quota exceeded: 8 requested, 0 in use, 4 allowed";
+    for local_only in [false, true] {
+        let refusal = SubmitJobError::QuotaDenied(denied);
+        let TaskStep::Finished(finished) = refused_step(local_only, refusal) else {
+            panic!("a job quota ends the task, local {local_only}");
+        };
+        assert_eq!(finished.error.as_deref(), Some(text));
+        assert!(!finished.retryable, "a job quota is final, local {local_only}");
+    }
+}
+
 // A task submits its child into a family this coordinator holds, whatever family the child's own
 // key falls into, then polls the child in its own projection and cancels it as the run's creator.
 #[test]

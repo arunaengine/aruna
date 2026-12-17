@@ -35,6 +35,7 @@ use crate::jobs::store::mutation_error::JobMutationError;
 use crate::jobs::store::row_calls;
 use crate::workflows::CatalogError;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::compute::quota::QuotaScope;
 use aruna_core::id::NodeId;
 use aruna_core::job_request::{SubmissionScope, SubmitJobError, SubmitJobResult};
 use aruna_core::keyspaces::{BUCKET_ENCRYPTION_KEYSPACE, RUN_LOG_KEYSPACE, WORKFLOW_TASK_KEYSPACE};
@@ -651,8 +652,8 @@ impl RunTaskOperation {
             Ok(accepted) => accepted.job_id,
             // Another attempt of this node submitted the child already; it is the same task.
             Err(SubmitJobError::JobPlanConflict { existing_job_id }) => existing_job_id,
-            Err(SubmitJobError::QuotaDenied(denied)) => {
-                // A refused quota is a wait, never a failure of the task.
+            Err(SubmitJobError::QuotaDenied(denied)) if denied.scope == QuotaScope::Group => {
+                // A group quota frees up as other jobs end; a limit for one job never does.
                 self.waits += 1;
                 let delay = POLL_DELAY.saturating_mul(1 << self.waits.min(5));
                 warn!(run = %self.run.run_id, task = %self.request.name, %denied, "waiting for quota");
@@ -1241,6 +1242,7 @@ fn retryable_refusal(error: &SubmitJobError) -> bool {
         | SubmitJobError::AuthorityDenied
         | SubmitJobError::InputDenied(_)
         | SubmitJobError::OutputDenied(_) => false,
+        SubmitJobError::QuotaDenied(denied) => denied.scope == QuotaScope::Group,
         SubmitJobError::GroupWrite(_)
         | SubmitJobError::Storage(_)
         | SubmitJobError::Conversion(_)
@@ -1251,7 +1253,6 @@ fn retryable_refusal(error: &SubmitJobError) -> bool {
         | SubmitJobError::DocumentMissing
         | SubmitJobError::JobPlanConflict { .. }
         | SubmitJobError::TooManyOutputs { .. }
-        | SubmitJobError::QuotaDenied(_)
         | SubmitJobError::Composition(_)
         | SubmitJobError::ActiveJobLimit { .. }
         | SubmitJobError::Upload(_)
