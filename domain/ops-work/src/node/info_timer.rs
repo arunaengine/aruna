@@ -8,6 +8,7 @@ use aruna_core::heartbeat::{INFO_PUBLISH_INTERVAL, RunningJobs};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
 use aruna_core::node::facts::NodeFacts;
+use aruna_core::node::state::HEARTBEAT_FLOOR_KEY;
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::types::{Key, KeySpace, Value};
@@ -17,10 +18,8 @@ use crate::node::info::flows::RefreshInfoOperation;
 use crate::node::info::inputs::InfoFlowError;
 use crate::triggers::{TimerInput, TimerMemory, TimerPlan};
 
-/// The sequence floor of this node's latest process, eight big-endian bytes. Each start raises it
-/// durably before its first heartbeat, so peers order that heartbeat above all earlier ones.
-const SEQUENCE_FLOOR_KEY: &[u8] = b"heartbeat_floor";
-/// How far a start raises the floor; one process sends far fewer heartbeats than this.
+/// How far a start raises the stored floor, durably before its first heartbeat, so peers order
+/// that heartbeat above all earlier ones. One process sends far fewer heartbeats than this.
 const SEQUENCE_BLOCK: u64 = 1 << 32;
 
 /// One heartbeat run. The first run of a process raises the floor and starts right above it;
@@ -130,7 +129,7 @@ impl Operation for InfoTimerOperation {
 }
 
 fn floor_row() -> (KeySpace, Key) {
-    (COMPUTE_DEPARTURE_KEYSPACE, Key::from(SEQUENCE_FLOOR_KEY))
+    (COMPUTE_DEPARTURE_KEYSPACE, Key::from(HEARTBEAT_FLOOR_KEY))
 }
 
 #[cfg(test)]

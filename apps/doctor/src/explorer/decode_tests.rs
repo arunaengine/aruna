@@ -22,6 +22,7 @@ use aruna_core::keyspaces::{
     S3_BUCKET_KEYSPACE, SYNC_PLACEMENT_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE,
     WITNESS_DEADLINE_KEYSPACE,
 };
+use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, START_FENCE_KEY};
 use aruna_core::onboarding::{OnboardingMode, OnboardingPurpose, OnboardingSecretRecord};
 use aruna_core::structs::execution::job::family::{JobFamilyId, JobRecordEnvelope};
 use aruna_core::structs::execution::job::record_rows::{
@@ -670,6 +671,30 @@ fn decodes_layout_number() {
         DecodedValue::Raw { decode_error, .. } => assert!(decode_error.is_some()),
         other => panic!("expected raw bytes, got {other:?}"),
     }
+}
+
+#[test]
+fn decodes_heartbeat_floor() {
+    // The floor shares its keyspace with the departure report and must never read as one.
+    let floor = 3_u64 << 32;
+    let decoded = decode_entry(
+        COMPUTE_DEPARTURE_KEYSPACE,
+        HEARTBEAT_FLOOR_KEY,
+        &floor.to_be_bytes(),
+    );
+    assert_eq!(decoded.value, DecodedValue::HeartbeatFloor { data: floor });
+    let damaged = decode_entry(COMPUTE_DEPARTURE_KEYSPACE, HEARTBEAT_FLOOR_KEY, &[1; 7]);
+    match damaged.value {
+        DecodedValue::Raw { decode_error, .. } => assert!(decode_error.is_some()),
+        other => panic!("expected raw bytes, got {other:?}"),
+    }
+    // A flag row is shown as its bytes.
+    let fence = decode_entry(COMPUTE_DEPARTURE_KEYSPACE, START_FENCE_KEY, &[]);
+    let expected = DecodedValue::Raw {
+        hex: String::new(),
+        decode_error: None,
+    };
+    assert_eq!(fence.value, expected);
 }
 
 #[test]

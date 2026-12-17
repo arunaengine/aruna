@@ -174,6 +174,9 @@ pub const LAST_CONTACT_KEY: &[u8] = b"last_contact";
 /// Written first in a discard and deleted with the first contact refresh after no reservation is
 /// left. While it exists every start discards again.
 pub const DISCARD_KEY: &[u8] = b"discard";
+/// The sequence floor of this node's heartbeats, eight big-endian bytes. Each process start raises
+/// it before its first heartbeat.
+pub const HEARTBEAT_FLOOR_KEY: &[u8] = b"heartbeat_floor";
 
 #[derive(Debug, Error, PartialEq)]
 pub enum DrainStateError {

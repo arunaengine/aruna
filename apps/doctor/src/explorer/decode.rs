@@ -20,6 +20,7 @@ use aruna_core::keyspaces::{
     UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE, USER_ACCESS_KEYSPACE, VFS_WATCH_KEYSPACE,
     WITNESS_DEADLINE_KEYSPACE,
 };
+use aruna_core::node::state::{DEPARTURE_KEY, HEARTBEAT_FLOOR_KEY};
 use aruna_core::onboarding::OnboardingSecretRecord;
 use aruna_core::structs::execution::job::family::{JobFamilyId, JobRecordEnvelope, JobRecordKey};
 use aruna_core::structs::execution::job::record_keys::alias_family;
@@ -354,11 +355,18 @@ fn decode_value(keyspace_name: &str, key: &[u8], value: &[u8]) -> DecodedValue {
                 stored_at_ms: data.stored_at_ms,
             },
         ),
-        COMPUTE_DEPARTURE_KEYSPACE => decode_value_with(
+        COMPUTE_DEPARTURE_KEYSPACE if key == DEPARTURE_KEY => decode_value_with(
             value,
             |bytes| postcard::from_bytes::<ComputeDepartureReport>(bytes),
             |data| DecodedValue::ComputeDepartureReport { data },
         ),
+        COMPUTE_DEPARTURE_KEYSPACE if key == HEARTBEAT_FLOOR_KEY => decode_value_with(
+            value,
+            |bytes| <[u8; 8]>::try_from(bytes).map(u64::from_be_bytes),
+            |data| DecodedValue::HeartbeatFloor { data },
+        ),
+        // The drain, fence and discard flags and the contact time stay raw bytes.
+        COMPUTE_DEPARTURE_KEYSPACE => raw_value(value, None),
         PLACEMENT_POLICY_KEYSPACE => {
             decode_value_with(value, PlacementPolicyDocument::from_bytes, |data| {
                 DecodedValue::PlacementPolicyDocument {
