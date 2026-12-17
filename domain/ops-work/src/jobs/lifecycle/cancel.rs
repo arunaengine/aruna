@@ -108,9 +108,7 @@ impl Operation for CancelFamilyOperation {
             },
             CancelStep::Publish(target) => {
                 result.child::<(), JobRouteError>()??;
-                let local = CancelRunsOperation::new(target.family, self.serving, self.now_ms);
-                self.step = CancelStep::Local(Box::new(target.projection));
-                Ok(Next::Call(IoCall::child(local)))
+                self.stop_local(target)
             }
             CancelStep::Local(projection) => {
                 let _ = result.child::<(), IoError>()?;
@@ -188,6 +186,10 @@ impl CancelFamilyOperation {
     }
 
     fn publish(&mut self, target: Box<CancelTarget>, authority: CancelAuthority) -> CancelNext {
+        // A repeat reuses the cancel the family admitted, so only the stops run again.
+        if target.projection.cancel_requested {
+            return self.stop_local(target);
+        }
         let publish = PublishCancelOperation::new(
             target.spec.clone(),
             &self.auth,
@@ -197,6 +199,12 @@ impl CancelFamilyOperation {
         );
         self.step = CancelStep::Publish(target);
         Ok(Next::Call(IoCall::child(publish)))
+    }
+
+    fn stop_local(&mut self, target: Box<CancelTarget>) -> CancelNext {
+        let local = CancelRunsOperation::new(target.family, self.serving, self.now_ms);
+        self.step = CancelStep::Local(Box::new(target.projection));
+        Ok(Next::Call(IoCall::child(local)))
     }
 
     fn stop_next(&mut self, mut executors: Vec<NodeId>) -> CancelNext {
@@ -732,6 +740,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::jobs::records::project::ProjectedFamily;
+    use crate::jobs::records::reduce::reduce_family;
     use crate::tests::records::{Family, REALM, node};
     use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::execution::job::local::JobRecord;
@@ -1045,6 +1055,39 @@ mod tests {
         cancel.first().expect("the alias is read");
         let none = child(Ok::<Option<JobFamilyId>, JobRouteError>(None));
         assert_eq!(cancel.next(none), Ok(Next::Done(None)));
+    }
+
+    // A family that admitted a cancel gets no second record: a repeat only stops the runs.
+    #[test]
+    fn repeat_reuses_intent() {
+        let family = Family::new([1; 32]);
+        let spec = family.spec();
+        let auth = AuthContext::new(spec.created_by, REALM);
+        let mut cancel = CancelFamilyOperation::new(&auth, job(), None, serving(), 5);
+        cancel.step = CancelStep::Projection(family.family());
+        let read = Some((projected(&family), spec));
+        let stop = IoCall::child(CancelRunsOperation::new(family.family(), serving(), 5));
+        assert_eq!(
+            cancel.next(child(Ok::<_, JobRouteError>(read))),
+            Ok(Next::Call(stop))
+        );
+    }
+
+    /// The family as read after its cancel was admitted.
+    fn projected(family: &Family) -> ProjectedFamily {
+        let spec = family.spec();
+        let records = [
+            family.sign(&family.holder, JobFamilyRecord::Claim(family.claim(&spec))),
+            family.sign(&family.holder, JobFamilyRecord::Cancel(family.cancel(&spec))),
+        ];
+        let projection = reduce_family(family.family(), &records).expect("the records reduce");
+        ProjectedFamily {
+            family: family.family(),
+            revision: 0,
+            projection,
+            truncated: false,
+            cached: false,
+        }
     }
 
     // A plugin task's account cancels only through the receiver that admission checked.
