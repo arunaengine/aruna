@@ -277,7 +277,7 @@ impl BlobHandler {
         let capability = operator.info().capability();
         let opened = match (&version, &etag) {
             (Some(version), _) if capability.read_with_version() => reader.version(version),
-            (None, Some(etag)) if capability.read_with_if_match() => reader.if_match(etag),
+            (None, Some(tag)) if holds_etag(&operator, Some(tag.as_str())) => reader.if_match(tag),
             _ => reader,
         };
         let reader = timeout(self.io_timeout(), opened)
