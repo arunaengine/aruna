@@ -824,9 +824,11 @@ What stays:
 - Every object a job wrote, and the run crate documents of finished runs.
 - Workflow runs keep everything they stored, with their outputs; their task jobs read as pruned.
   A run started before the upgrade holds no session, so its tasks read without one, as before. A
-  resume or repeat of such a run reuses the read grants of its remote inputs. Those grants no
-  longer verify, so the remote inputs are refused until the grants expire, after at most seven
-  days. A new run is not affected.
+  resume or repeat of such a run reuses the old read grants of its remote inputs only when its
+  caller has no session, as applet and automation accounts have none. Those grants no longer
+  verify, so the remote inputs are refused until the grants expire, after at most seven days. A
+  caller with a session never gets the old grants: with a bearer token its remote inputs are
+  resolved again with new grants, without one they are refused. A new run is not affected.
 
 #### A migrate that does not finish
 
