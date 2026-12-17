@@ -325,6 +325,7 @@ pub(crate) fn catalog_error(error: CatalogError) -> AppletError {
             AppletError::Conflict(reason)
         }
         error @ CatalogError::TableBucket(_) => AppletError::Conflict(error.to_string()),
+        CatalogError::Unavailable(reason) => AppletError::Unavailable(reason),
         other => AppletError::Storage(other.to_string()),
     }
 }

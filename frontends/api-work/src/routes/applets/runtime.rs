@@ -388,7 +388,7 @@ pub async fn list_runs(
         (status = 403, description = "No granted workflow, another visitor's input, no sandbox, or no access", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
         (status = 409, description = "No submission folder, a table bucket as the submission folder, or a tool grant", body = ErrorResponse),
-        (status = 503, description = "The applet is paused", body = ErrorResponse)
+        (status = 503, description = "The applet is paused, or this node cannot admit the run's tasks", body = ErrorResponse)
     )
 )]
 pub async fn start_run(
@@ -802,5 +802,8 @@ mod tests {
             applet_error(AppletError::NotFound),
             ServerError::NotFound
         ));
+        // A node that cannot admit the run says why, as a 503.
+        let reason = applet_error(AppletError::Unavailable("busy".into()));
+        assert!(matches!(reason, ServerError::ServiceUnavailableReason(text) if text == "busy"));
     }
 }
