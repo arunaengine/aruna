@@ -249,7 +249,7 @@ task, a task outside the group of the basic credential and an id that does not p
         (status = 400, description = "The final path segment lacks the `:cancel` action suffix", body = TesErrorPayload),
         (status = 401, description = "Missing or invalid bearer token or basic credential", body = TesErrorPayload),
         (status = 404, description = "No such task for this caller; also returned for another user's task, a task outside the credential's group and an unparsable id", body = TesErrorPayload),
-        (status = 503, description = "The node owning the task is unreachable, so the cancellation was not delivered anywhere; the caller may retry", body = TesErrorPayload)
+        (status = 503, description = "The node owning the task is unreachable, so the cancellation was not delivered anywhere, or this node recorded it but could not stop its own runs yet; the caller may retry", body = TesErrorPayload)
     ),
     security(("bearer_auth" = []), ("basic_auth" = []))
 )]
