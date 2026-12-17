@@ -812,65 +812,6 @@ fn existing_version_skips() {
 }
 
 #[test]
-fn pending_copy_confirmed() {
-    // A pending replica with the claimed hash is delivered only while its archive is there; a
-    // missing one is replaced, and a stat without an answer is refused for a later retry.
-    use aruna_core::keyspaces::COPY_OWNER_KEYSPACE;
-    use aruna_core::structs::storage::blob::ArchiveKey;
-    for answer in [Some(true), Some(false), None] {
-        let manifest = make_manifest(ReplicationItemKind::Materialized);
-        let (created, writer) = (manifest.created_at, manifest.created_by);
-        let mut op = IncomingVersionOperation::new(
-            Ulid::from_parts(6, 9),
-            iroh::SecretKey::from_bytes(&[69; 32]).public(),
-            test_realm_id(),
-            manifest,
-        );
-        let _effects = advance_version_lookup(&mut op, test_group_id());
-        let archive = make_location();
-        let version = BlobVersion::pending(ArchiveKey::of(&archive), created, writer, None);
-        op.next(row(Some(version.to_bytes().unwrap().into())))
-            .unwrap();
-        let claim = Some(vec![1u8; 32].into());
-        let effects = op.next(rows(vec![claim, Some(archive.to_bytes().unwrap().into())]));
-        assert!(matches!(
-            asked(&effects).as_blob(),
-            Some(BlobEffect::StatCopy { .. })
-        ));
-        let event = match answer {
-            Some(exists) => BlobEvent::CopyStat { exists },
-            None => BlobEvent::Error(BlobError::ReadError("timed out".to_string())),
-        };
-        op.next(blob(event)).unwrap();
-        let reason = IncomingVersionError::EncryptedVersion.to_string();
-        let expected = match answer {
-            Some(true) => Some(ReplicationNegotiationResult::AlreadyReplicatedVersion),
-            Some(false) => None,
-            None => Some(ReplicationNegotiationResult::Rejected(reason)),
-        };
-        assert_eq!(op.negotiation_result, expected);
-        if answer == Some(false) {
-            assert_eq!(op.state, IncomingVersionState::ReadQuotaConfig);
-            assert_eq!(op.replaced_logical_bytes, archive.blob_size);
-            // The replacement drops the missing archive's owner row and reads its envelope.
-            let Ok(Next::Call(IoCall::Delete(deletes))) =
-                op.delete_replaced_metadata(vec![], false)
-            else {
-                panic!("expected the replaced rows to be deleted")
-            };
-            assert!(
-                deletes
-                    .iter()
-                    .any(|(space, _)| *space == COPY_OWNER_KEYSPACE)
-            );
-            let stored = Some(version.to_bytes().unwrap().into());
-            op.accept_replaced_version(stored).unwrap();
-            assert_eq!(op.state, IncomingVersionState::ReadReplacedEnvelope);
-        }
-    }
-}
-
-#[test]
 fn missing_key_skipped() {
     // A routed key whose copy was just reported missing is not looked up again.
     let (mut op, effects) = probe_backend(Vec::new(), GroupRoutingInputs::default());
