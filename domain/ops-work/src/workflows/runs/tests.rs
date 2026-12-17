@@ -1532,6 +1532,14 @@ fn session_checks_answer() {
     let gone = WorkflowError::UnknownSession(super::run::session_name(run_id));
     let failed = WorkflowAnswer::Closed(Err(gone.clone()));
     assert_eq!(reply(close(), failed), Err(CatalogError::Coordinator(gone)));
+    let crashed = WorkflowError::Crashed("channel broke".to_string());
+    let failed = WorkflowAnswer::Received(Err(crashed.clone()));
+    let error = reply(receive(), failed);
+    assert_eq!(error, Err(CatalogError::Coordinator(crashed)));
+    let late = WorkflowError::Timeout { seconds: 30 };
+    let failed = WorkflowAnswer::Sent(Err(late.clone()));
+    let error = reply(send(), failed);
+    assert_eq!(error, Err(CatalogError::Coordinator(late)));
 
     let sent = WorkflowAnswer::Sent(Ok(()));
     let error = reply(receive(), sent).unwrap_err();
