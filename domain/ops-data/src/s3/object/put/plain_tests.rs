@@ -391,8 +391,15 @@ fn repeat_import_adopts() {
     for row in [version.to_bytes().unwrap(), kept.to_bytes().unwrap()] {
         operation.next(values(vec![Some(row.into())])).unwrap();
     }
-    assert_eq!(operation.output, Some(kept));
+    // Neither the import nor the kept file names a provider version, so they match.
+    operation.next(values(vec![None])).unwrap();
+    assert_eq!(operation.output, Some(kept.clone()));
     assert_eq!(operation.dedup, None);
+    // The kept file pinned to another provider version is not adopted; the fresh lookup runs.
+    (operation.state, operation.output) = (PutObjectState::ReadDedupProvider, Some(kept));
+    let turn = operation.next(values(vec![Some(Value::from(b"v1".to_vec()))]));
+    assert_eq!(read_spaces(&turn), [BLOB_LOCATIONS_KEYSPACE]);
+    assert_eq!(operation.output, None);
 }
 
 #[test]

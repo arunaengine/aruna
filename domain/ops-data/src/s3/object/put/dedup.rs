@@ -98,18 +98,25 @@ impl PutObjectOperation {
                     && !existing.staging
                     && !existing.partial
                     && existing.blob_size == written.blob_size;
-                // A re-import of the file the head reads keeps its location and releases nothing.
-                if usable && self.import_rows.is_some() && existing.same_object(&written) {
-                    self.output = Some(existing);
-                    return self.read_object_lookup();
-                }
-                if !usable || self.import_rows.is_some() {
+                // A re-import may keep only the location of the file it reads.
+                if !usable || (self.import_rows.is_some() && !existing.same_object(&written)) {
                     return self.start_hash_lookup();
                 }
                 // The kept file's backend version decides a same-path reuse and its claim.
                 let read = read_row(BACKEND_VERSION_KEYSPACE, version_key(existing.ulid));
                 self.output = Some(existing);
                 self.call(PutObjectState::ReadDedupProvider, read)
+            }
+            // A re-import keeps the location and releases nothing only at the provider version
+            // the location is pinned to, also when neither names one.
+            (PutObjectState::ReadDedupProvider, stored) if self.import_rows.is_some() => {
+                let rows = self.import_rows.iter().flat_map(|rows| rows.writes.iter());
+                let mut fresh = rows.filter(|(space, ..)| *space == BACKEND_VERSION_KEYSPACE);
+                if stored.as_deref() == fresh.next().map(|(.., version)| &version[..]) {
+                    return self.read_object_lookup();
+                }
+                self.output = None;
+                self.start_hash_lookup()
             }
             (PutObjectState::ReadDedupProvider, value) => {
                 let kept = self.get_output().cloned();

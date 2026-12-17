@@ -211,6 +211,10 @@ impl PutObjectOperation {
                 }
             }
             None => {
+                // An import may still own its file's location after the raw copy was reclaimed.
+                if let Some(turn) = self.read_expected() {
+                    return turn;
+                }
                 self.new_blob = true;
                 self.output = Some(written);
             }
