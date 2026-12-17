@@ -164,6 +164,10 @@ impl PutObjectOperation {
     /// Looks up only the copy on the backend this write resolved to, so identical content on
     /// another backend never overrides the placement.
     pub(super) fn start_hash_lookup(&mut self) -> Turn {
+        // Before publication the linked reads only look for a candidate to ask the backend about.
+        if self.probing {
+            return self.start_publish();
+        }
         if let Some(turn) = self.read_current() {
             return turn;
         }

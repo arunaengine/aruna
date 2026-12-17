@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{CompleteUploadError, CompleteUploadOperation, CompleteUploadState, Turn};
+use aruna_core::effects::{BlobEffect, Effect};
 use aruna_core::keyspaces::{
     BACKEND_VERSION_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
     BLOB_VERSIONS_KEYSPACE, DELETE_CLAIM_KEYSPACE,
@@ -74,7 +75,13 @@ impl CompleteUploadOperation {
                     && !existing.staging
                     && !existing.partial
                     && existing.blob_size == written.blob_size;
-                if !usable {
+                if usable && self.probing {
+                    self.stored_copy = Some(existing.clone());
+                    let stat = BlobEffect::StatCopy { location: existing };
+                    return self.effect(CompleteUploadState::StatStoredCopy, Effect::blob(stat));
+                }
+                // An upload reuses only a file the backend confirmed before the finalize.
+                if !usable || self.stored_copy.as_ref() != Some(&existing) {
                     return self.check_hash_lookup();
                 }
                 // The kept file's backend version decides a same-path reuse and its claim.

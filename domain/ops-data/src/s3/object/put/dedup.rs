@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{PutObjectError, PutObjectOperation, PutObjectState, Turn};
+use aruna_core::effects::{BlobEffect, Effect};
 use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::{
     BACKEND_VERSION_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
@@ -98,8 +99,16 @@ impl PutObjectOperation {
                     && !existing.staging
                     && !existing.partial
                     && existing.blob_size == written.blob_size;
-                // A re-import may keep only the location of the file it reads.
-                if !usable || (self.import_rows.is_some() && !existing.same_object(&written)) {
+                if usable && self.probing {
+                    self.stored_copy = Some(existing.clone());
+                    let stat = BlobEffect::StatCopy { location: existing };
+                    return self.effect(PutObjectState::StatStoredCopy, Effect::blob(stat));
+                }
+                // A re-import may keep only the location of the file it reads, an upload only
+                // a file the backend confirmed before publication.
+                let import = self.import_rows.is_some();
+                let confirmed = import || self.stored_copy.as_ref() == Some(&existing);
+                if !usable || !confirmed || (import && !existing.same_object(&written)) {
                     return self.start_hash_lookup();
                 }
                 // The kept file's backend version decides a same-path reuse and its claim.

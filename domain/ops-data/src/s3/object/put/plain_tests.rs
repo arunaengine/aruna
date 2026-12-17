@@ -953,7 +953,9 @@ fn rewritten(hash: u8) -> PutObjectOperation {
 
 /// Answers the reads of the current version, whose file holds bytes with hash 7.
 fn current(operation: &mut PutObjectOperation, old: &BackendLocation) -> Turn {
-    let turn = operation.start_hash_lookup();
+    // The probe before publication found the older file.
+    operation.stored_copy = Some(old.clone());
+    let turn = operation.read_current().unwrap();
     assert_eq!(read_spaces(&turn), [BLOB_HEAD_KEYSPACE]);
     let head = CurrentVersionPointer::new(Ulid::from_parts(8, 1));
     operation.next(row(Some(head.to_bytes().unwrap()))).unwrap();
@@ -1002,6 +1004,26 @@ fn reuses_same_file() {
         (import_id, version_id, version.as_str()),
         (Ulid::from_bytes([4u8; 16]), Ulid::from_parts(9, 1), "v2")
     );
+}
+
+#[test]
+fn unconfirmed_file_kept() {
+    // Before publication the older file is asked for at the backend; a transaction that has no
+    // confirmed file keeps the written one and releases nothing.
+    let mut old = written_at("raw/x/one.csv~old".to_string(), Ulid::from_parts(4, 4));
+    old.format.layout = StoredLayout::Plain(old.ulid);
+    let mut parent = rewritten(7);
+    parent.probing = true;
+    current(&mut parent, &old).unwrap();
+    let turn = parent.next(row(Some(old.to_bytes().unwrap())));
+    let stat = asked(&turn).as_blob();
+    assert!(matches!(stat, Some(BlobEffect::StatCopy { location }) if *location == old));
+    let mut operation = rewritten(7);
+    current(&mut operation, &old).unwrap();
+    operation.stored_copy = None;
+    let turn = operation.next(row(Some(old.to_bytes().unwrap())));
+    assert_eq!(read_spaces(&turn), [BLOB_LOCATIONS_KEYSPACE]);
+    assert!(operation.dedup_release(Ulid::from_bytes([9; 16])).is_none());
 }
 
 #[test]
