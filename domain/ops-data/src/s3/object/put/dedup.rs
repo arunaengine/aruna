@@ -47,7 +47,10 @@ impl PutObjectOperation {
     /// Reads the version an import expects as the key's head, so a re-import of the file that
     /// version reads keeps its location instead of recording another copy of it.
     pub(super) fn read_expected(&mut self) -> Option<Turn> {
-        let head = self.expected_head.flatten().filter(|_| self.import_rows.is_some());
+        let head = self
+            .expected_head
+            .flatten()
+            .filter(|_| self.import_rows.is_some());
         let version_id = head.filter(|_| !self.dedup_checked)?;
         self.dedup_checked = true;
         let request = &self.config.request;
