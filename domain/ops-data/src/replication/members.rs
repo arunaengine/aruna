@@ -941,6 +941,41 @@ mod tests {
         }
 
         #[test]
+        fn seek_bounds_lengths() {
+            // Key lengths of one and two varint bytes, the empty key, keys at both bounds, and a
+            // lower bound of several UTF-8 bytes.
+            fn row(key: &str) -> Vec<u8> {
+                let encoded = postcard::to_allocvec(key).unwrap();
+                [vec![7], encoded, vec![1]].concat()
+            }
+            fn seek_key(range: &KeyRange, key: &str) -> Option<Vec<u8>> {
+                seek(range, 1, &row(key))
+            }
+            fn at(length: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+                Some([vec![7], length.to_vec(), key.to_vec()].concat())
+            }
+            fn next(key: &str) -> Option<Vec<u8>> {
+                Some([row(key), vec![0]].concat())
+            }
+            let range = crate::distribution::test_store::range(1, "m", Some("t"));
+            assert_eq!(seek_key(&range, &"a".repeat(127)), at(&[0x7f], b"m"));
+            assert_eq!(seek_key(&range, &"z".repeat(128)), at(&[0x80, 0x02], b""));
+            let inside = "p".repeat(255);
+            assert_eq!(seek_key(&range, &inside), next(&inside));
+            assert_eq!(seek_key(&range, &"a".repeat(256)), at(&[0x80, 0x02], b"m"));
+            assert_eq!(seek_key(&range, &"z".repeat(1024)), at(&[0x80, 0x09], b""));
+            assert_eq!(seek_key(&range, ""), at(&[0x01], b""));
+            assert_eq!(seek_key(&range, "m"), next("m"));
+            assert_eq!(seek_key(&range, "t"), at(&[0x02], b""));
+            let whole = crate::distribution::test_store::range(2, "", Some("m"));
+            assert_eq!(seek_key(&whole, ""), next(""));
+            let accent = crate::distribution::test_store::range(3, "é", None);
+            assert_eq!(seek_key(&accent, "a"), at(&[0x01], &[0xc4]));
+            assert_eq!(seek_key(&accent, "zz"), at(&[0x02], "é".as_bytes()));
+            assert_eq!(seek_key(&accent, "éa"), next("éa"));
+        }
+
+        #[test]
         fn unreadable_row_fails() {
             // An obligation of the range that does not decode fails the check; one of another
             // range is passed over.
