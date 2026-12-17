@@ -64,12 +64,17 @@ pub enum AdmissionError {
     Deleting(Ulid),
     #[error("a version of epoch {epoch} is above the publication epoch {publication}")]
     FutureEpoch { epoch: u64, publication: u64 },
+    #[error("this member's node has not admitted its new copy of range {0} yet")]
+    Unadmitted(Ulid),
 }
 
 impl AdmissionError {
     /// Refusals a sender retries after either side read a newer record.
     pub fn retryable(&self) -> bool {
-        matches!(self, Self::RecordBehind { .. } | Self::Stale { .. })
+        matches!(
+            self,
+            Self::RecordBehind { .. } | Self::Stale { .. } | Self::Unadmitted(_)
+        )
     }
 }
 
@@ -185,6 +190,16 @@ impl DistributionSnapshot {
                 range_id: range.range_id,
                 epoch: range.epoch,
             });
+        }
+        // A copy the member gains, or takes back, waits for its node's admission, which runs
+        // only once no reclaim of the range runs there.
+        let unadmitted = (self.lifecycle.fills.iter()).any(|fill| {
+            fill.member_id == member.member_id
+                && !fill.admitted
+                && self.descends(range, fill.range_id)
+        });
+        if unadmitted {
+            return Err(AdmissionError::Unadmitted(range.range_id));
         }
         match holds(range, member) {
             None => Err(AdmissionError::NotHolder),
@@ -365,6 +380,36 @@ mod tests {
             leaving.admit(&receiver, node(1), "a", &publication),
             Err(AdmissionError::Fenced)
         );
+    }
+
+    #[test]
+    fn waits_for_copy() {
+        // Member 3 takes the lower range back as a new copy: nothing of it is admitted before its
+        // node admitted the copy, and the sender retries.
+        use crate::structs::storage::distribution::snapshot::RangeFill;
+        let mut head = snapshot();
+        let range_id = head.config.ranges[0].range_id;
+        head.config.ranges[0].replicas.push(member(3));
+        head.lifecycle.fills.push(RangeFill {
+            fill_id: Ulid::from_bytes([40; 16]),
+            range_id,
+            member_id: member(3),
+            admitted: false,
+        });
+        let publication = sent(&head, "a", 3);
+        let receiver = binding(&head, 3);
+        let refused = head.admit(&receiver, node(1), "a", &publication);
+        assert_eq!(refused, Err(AdmissionError::Unadmitted(range_id)));
+        assert!(AdmissionError::Unadmitted(range_id).retryable());
+        let other = sent(&head, "a", 2);
+        let admitted = head.admit(&binding(&head, 2), node(1), "a", &other);
+        assert_eq!(
+            admitted,
+            Ok(()),
+            "another holder of the range is not held back"
+        );
+        head.lifecycle.fills[0].admitted = true;
+        assert_eq!(head.admit(&receiver, node(1), "a", &publication), Ok(()));
     }
 
     #[test]

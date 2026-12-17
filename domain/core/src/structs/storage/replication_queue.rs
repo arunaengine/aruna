@@ -30,6 +30,8 @@ pub enum ReplicationMode {
 /// Hard bound on automatic successors per explicit binding: the interval only
 /// slows growth, this stops it. Only a WRITE or rebind starts a fresh count.
 pub const MAX_AUTO_ADVANCES: u16 = 100;
+/// The postcard variant index of [`ReplicateScopeTarget::Version`] in a job key.
+const VERSION_TAG: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReferenceAdvance {
@@ -308,6 +310,14 @@ pub fn queued_prefixes(bucket: &str) -> Result<[(&'static str, Vec<u8>); 3], Con
     ])
 }
 
+/// Key prefixes of the live obligations and the live version jobs queued for `bucket`. The
+/// object key follows each prefix, length first, so the rows of one key length sort together.
+pub fn version_prefixes(bucket: &str) -> Result<[(&'static str, Vec<u8>); 2], ConversionError> {
+    let [(jobs, mut live), _, obligations] = queued_prefixes(bucket)?;
+    live.extend(postcard::to_allocvec(&VERSION_TAG)?);
+    Ok([obligations, (jobs, live)])
+}
+
 pub fn blob_job_entry(
     record: &BlobJobRecord,
 ) -> Result<(&'static str, Key, ByteView), ConversionError> {
@@ -527,4 +537,41 @@ pub fn schedule_blob_drain() -> Effect {
         key: TaskKey::DrainReplicationQueue,
         after: Duration::ZERO,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::structs::identity::realm::RealmId;
+
+    #[test]
+    fn prefixes_precede_keys() {
+        // Both queue keys carry the object key, length first, right after the version prefixes.
+        let [(_, owed), (_, jobs)] = version_prefixes("spire").unwrap();
+        let auth = AuthContext::anonymous(RealmId::from_bytes([9; 32]));
+        let node_id = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let (key, version_id) = ("ab".to_string(), Ulid::from_parts(1, 1));
+        let bucket = "spire".to_string();
+        let obligation = LiveObligationRecord::new(
+            node_id,
+            auth.clone(),
+            bucket.clone(),
+            key.clone(),
+            version_id,
+            false,
+        );
+        let input = ReplicateScopeInput {
+            bucket,
+            target: ReplicateScopeTarget::Version { key, version_id },
+            target_node_id: node_id,
+            auth_context: auth,
+            replicate_delete_markers: true,
+            mode: ReplicationMode::Live,
+        };
+        let job = BlobJobRecord::new(input, Some(false), 0, Ulid::nil());
+        let row = live_obligation_key(&obligation).unwrap().to_vec();
+        assert!(row.starts_with(&[owed, vec![2], b"ab".to_vec()].concat()));
+        let row = blob_job_key(&job).unwrap().to_vec();
+        assert!(row.starts_with(&[jobs, vec![2], b"ab".to_vec()].concat()));
+    }
 }
