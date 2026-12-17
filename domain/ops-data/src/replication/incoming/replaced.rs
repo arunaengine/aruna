@@ -8,11 +8,11 @@ use aruna_core::calls::IoCall;
 use aruna_core::errors::StorageError;
 use aruna_core::keyspaces::{
     ABE_ARCHIVE_KEYSPACE, ABE_COPY_KEYSPACE, ABE_ENVELOPE_KEYSPACE, ABE_VERSION_KEYSPACE,
-    BLOB_RECLAIM_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE,
+    BLOB_RECLAIM_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, COPY_OWNER_KEYSPACE,
     OBJECT_METADATA_KEYSPACE, PATHS_INDEX_KEYSPACE,
 };
 use aruna_core::structs::storage::abe::envelope_charge;
-use aruna_core::structs::storage::blob::{BlobLocationKey, BlobVersion, VersionKey};
+use aruna_core::structs::storage::blob::{BlobLocationKey, BlobVersion, CopyOwner, VersionKey};
 use aruna_core::structs::storage::cleanup::{ReclaimCandidate, ReclaimCandidateKey};
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::multipart::MultipartObjectKey;
@@ -95,7 +95,7 @@ impl IncomingVersionOperation {
         }
         let id = self.manifest.version_id;
         let own = VersionKey::new(&self.manifest.bucket, &self.manifest.key, id);
-        let owner_key = match MultipartObjectKey::owner(own).to_bytes() {
+        let owner_key = match MultipartObjectKey::owner(own.clone()).to_bytes() {
             Ok(key) => key.into(),
             Err(error) => return self.fail(error.into()),
         };
@@ -106,6 +106,14 @@ impl IncomingVersionOperation {
                 .map(|(key, _)| (OBJECT_METADATA_KEYSPACE, key)),
         );
         deletes.append(&mut self.replaced_envelope);
+        // A replaced pending version gives up the owner row of its archive.
+        let pending = self.replaced_version.as_ref();
+        if let Some(archive) = pending.and_then(|version| version.state.pending_archive()) {
+            match CopyOwner::new(archive.clone(), own).key() {
+                Ok(key) => deletes.push((COPY_OWNER_KEYSPACE, key.into())),
+                Err(error) => return self.fail(error.into()),
+            }
+        }
         if let Some(hash) = self
             .replaced_version
             .as_ref()
@@ -173,7 +181,8 @@ impl IncomingVersionOperation {
         if self.advance_version_exists {
             return self.write_hash_lookup();
         }
-        if current.is_some_and(|version| version.location_key().is_some()) {
+        let pending = |version: &BlobVersion| version.state.pending_archive().is_some();
+        if current.is_some_and(|version| version.location_key().is_some() || pending(&version)) {
             return self.read_replaced_envelope();
         }
         self.read_replaced_metadata()

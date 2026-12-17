@@ -587,9 +587,7 @@ impl IncomingVersionOperation {
     }
 
     /// The same content is already here only while the pending archive of the claim is.
-    pub(super) fn accept_existing_claim(&mut self, values: Vec<Option<Value>>) -> Turn {
-        let mut values = values.into_iter();
-        let (claim, pending) = (values.next().flatten(), values.next().flatten());
+    pub(super) fn accept_existing_claim(&mut self, [claim, pending]: [Option<Value>; 2]) -> Turn {
         let claimed = self.manifest.blob.as_ref().map(|blob| blob.hash.to_vec());
         let same = claim.is_some_and(|value| Some(value.to_vec()) == claimed);
         match pending
@@ -597,6 +595,8 @@ impl IncomingVersionOperation {
             .transpose()
         {
             Ok(Some(location)) if same => {
+                // A replacement of a missing archive releases its logical size.
+                self.replaced_logical_bytes = location.blob_size;
                 let stat = BlobEffect::StatCopy { location };
                 self.blob(IncomingVersionState::StatPendingCopy, stat)
             }
@@ -605,14 +605,15 @@ impl IncomingVersionOperation {
         }
     }
 
-    /// A pending archive the backend does not confirm is no replica, so the transfer is refused.
+    /// A missing pending archive is replaced like other content; an unanswered stat is retried.
     pub(super) fn accept_pending_stat(&mut self, event: Event) -> Turn {
         let received = event.label();
         match event.into_blob() {
             Ok(BlobEvent::CopyStat { exists: true }) => {
                 self.send_negotiation(ReplicationNegotiationResult::AlreadyReplicatedVersion)
             }
-            Ok(BlobEvent::CopyStat { exists: false } | BlobEvent::Error(_)) => {
+            Ok(BlobEvent::CopyStat { exists: false }) => self.replace_version(),
+            Ok(BlobEvent::Error(_)) => {
                 self.reject_negotiation(IncomingVersionError::EncryptedVersion)
             }
             _ => self.invalid("Event::Blob(BlobEvent::CopyStat)", received),

@@ -813,9 +813,11 @@ fn existing_version_skips() {
 
 #[test]
 fn pending_copy_confirmed() {
-    // A pending replica with the claimed hash is delivered only while its archive is there.
+    // A pending replica with the claimed hash is delivered only while its archive is there; a
+    // missing one is replaced, and a stat without an answer is refused for a later retry.
+    use aruna_core::keyspaces::COPY_OWNER_KEYSPACE;
     use aruna_core::structs::storage::blob::ArchiveKey;
-    for exists in [true, false] {
+    for answer in [Some(true), Some(false), None] {
         let manifest = make_manifest(ReplicationItemKind::Materialized);
         let (created, writer) = (manifest.created_at, manifest.created_by);
         let mut op = IncomingVersionOperation::new(
@@ -835,13 +837,31 @@ fn pending_copy_confirmed() {
             asked(&effects).as_blob(),
             Some(BlobEffect::StatCopy { .. })
         ));
-        op.next(blob(BlobEvent::CopyStat { exists })).unwrap();
-        let reason = IncomingVersionError::EncryptedVersion.to_string();
-        let expected = match exists {
-            true => ReplicationNegotiationResult::AlreadyReplicatedVersion,
-            false => ReplicationNegotiationResult::Rejected(reason),
+        let event = match answer {
+            Some(exists) => BlobEvent::CopyStat { exists },
+            None => BlobEvent::Error(BlobError::ReadError("timed out".to_string())),
         };
-        assert_eq!(op.negotiation_result, Some(expected));
+        op.next(blob(event)).unwrap();
+        let reason = IncomingVersionError::EncryptedVersion.to_string();
+        let expected = match answer {
+            Some(true) => Some(ReplicationNegotiationResult::AlreadyReplicatedVersion),
+            Some(false) => None,
+            None => Some(ReplicationNegotiationResult::Rejected(reason)),
+        };
+        assert_eq!(op.negotiation_result, expected);
+        if answer == Some(false) {
+            assert_eq!(op.state, IncomingVersionState::ReadQuotaConfig);
+            assert_eq!(op.replaced_logical_bytes, archive.blob_size);
+            // The replacement drops the missing archive's owner row and reads its envelope.
+            let Ok(Next::Call(IoCall::Delete(deletes))) = op.delete_replaced_metadata(vec![], false)
+            else {
+                panic!("expected the replaced rows to be deleted")
+            };
+            assert!(deletes.iter().any(|(space, _)| *space == COPY_OWNER_KEYSPACE));
+            let stored = Some(version.to_bytes().unwrap().into());
+            op.accept_replaced_version(stored).unwrap();
+            assert_eq!(op.state, IncomingVersionState::ReadReplacedEnvelope);
+        }
     }
 }
 
