@@ -11,7 +11,9 @@ use crate::tasks::incoming::restore::install_with_retention;
 use aruna_api::monitoring::{MonitoringState, Readiness, serve_ops};
 use aruna_blob::blob::registry::BackendRegistry;
 use aruna_blob::blob::{BlobHandle, BlobHandler};
+use aruna_core::calls::IoError;
 use aruna_core::egress::EgressPolicy;
+use aruna_core::errors::StorageError;
 use aruna_core::id::NodeId;
 use aruna_core::metrics::NodeMetrics;
 use aruna_core::structs::identity::realm::RealmId;
@@ -22,6 +24,7 @@ use aruna_ops_data::transfer::sharding::begin_range_rebuilds;
 use aruna_ops_data::usage_publish::PublishUsageOperation;
 use aruna_ops_identity::groups::deletion::coordinator::InstallOnboardingOperation;
 use aruna_ops_identity::shard::recovery::RecoveryStatus;
+use aruna_ops_work::jobs::fence::RaiseFenceOperation;
 use aruna_ops_work::node::counter_check::CounterCheckOperation;
 use aruna_p2p::NetHandle;
 use aruna_p2p::config::NetConfig;
@@ -51,6 +54,8 @@ const RECORD_LIMITS: aruna_runner::recorder::RecordLimits = aruna_runner::record
 };
 /// Pause before a failed background usage rebuild starts again from a new snapshot.
 const REBUILD_RETRY_PAUSE: Duration = Duration::from_secs(30);
+/// Tries of the start fence raise when storage does not answer in time.
+const FENCE_TRIES: u32 = 3;
 
 /// The node resources a running process owns. This is not the Tokio runtime.
 pub struct NodeResources {
@@ -457,9 +462,7 @@ async fn fill(
     // After every start no job work is admitted until the node caught up; the fence is durable
     // before any peer can reach this node.
     let fence = DriverContext::storage_only(acquired.storage_handle.clone());
-    let raise =
-        aruna_ops_work::jobs::fence::RaiseFenceOperation::new(config.node_id, config.realm_id);
-    drive(raise, &fence)
+    raise_fence(&fence, config.node_id, config.realm_id)
         .await
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     if matches!(
@@ -672,6 +675,29 @@ async fn fill(
     checkpoint(StartupStage::TaskQueues)?;
 
     Ok(())
+}
+
+/// Raises the start fence. A storage call that timed out, as on a slow disk, is tried again
+/// right away, since the timeout already waited; every other error fails the start at once.
+async fn raise_fence(
+    context: &DriverContext,
+    node_id: NodeId,
+    realm_id: RealmId,
+) -> Result<(), IoError> {
+    let mut tries = 1;
+    loop {
+        match drive(RaiseFenceOperation::new(node_id, realm_id), context).await {
+            Err(IoError::Storage(StorageError::Timeout)) if tries < FENCE_TRIES => {
+                warn!(
+                    tries,
+                    limit = FENCE_TRIES,
+                    "Raising the start fence timed out; trying again"
+                );
+                tries += 1;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Opens the stage folder when SMB or NFS is on, or when an earlier run left it on disk.

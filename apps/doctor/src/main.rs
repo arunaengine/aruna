@@ -7,8 +7,8 @@
 use crate::backup::{backup, restore};
 use crate::bundle::{BundleSources, bundle};
 use crate::cli::{
-    Cli, Commands, ExploreCommands, IrohCommands, MetadataCommands, PortalCommands,
-    ReclaimCommands, TopicCommands, TopicsCommands,
+    Cli, Commands, ExploreCommands, HeartbeatCommands, IrohCommands, MetadataCommands,
+    PortalCommands, ReclaimCommands, TopicCommands, TopicsCommands,
 };
 use crate::error::{CliError, error_text};
 use crate::explorer::commands::{
@@ -19,6 +19,7 @@ use crate::export::export_bucket;
 use crate::info::print_info;
 use crate::iroh_check::print_iroh_check;
 use crate::migrate::cursor_repair::{CursorRepair, repair_cursor};
+use crate::migrate::floor_repair::repair_floor;
 use crate::migrate::migrate;
 use crate::migrate::topic_purge::purge_topic;
 use crate::portal::update_portal;
@@ -138,6 +139,12 @@ async fn run_command() -> Result<(), CliError> {
                 })
                 .await?
             }
+        },
+        Commands::Heartbeat { command } => match command {
+            HeartbeatCommands::RepairFloor {
+                database_path,
+                apply,
+            } => repair_floor(database_path, apply).await?,
         },
         Commands::NodeState { database_path } => print_node_state(database_path).await?,
         Commands::Import {
