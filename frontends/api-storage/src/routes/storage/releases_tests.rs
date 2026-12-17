@@ -674,14 +674,19 @@ async fn cleanup_keeps_crate() {
     use aruna_core::keyspaces::BLOB_VERSIONS_KEYSPACE;
 
     let node = node_state().await;
-    store(&node, "db/a.fasta", ">a").await;
-    store(&node, "db/z.fasta", ">z").await;
+    // Version rows sort by key length first, so the members have the crate key's length.
+    store(&node, "db/a_seqs.fasta", ">a").await;
+    store(&node, "db/z_seqs.fasta", ">z").await;
     let doi = "https://doi.org/10.5281/zenodo.1";
     publish(&node, &node.owner, request(doi)).await.unwrap();
     let mut lost = Vec::new();
-    for key in ["db/a.fasta", "db/release.json", "db/z.fasta"] {
+    for key in ["db/a_seqs.fasta", "db/release.json", "db/z_seqs.fasta"] {
         lost.push(lose_record(&node, key).await);
     }
+    assert!(
+        lost[0] < lost[1] && lost[1] < lost[2],
+        "the cleanup meets them in this order"
+    );
 
     let Json(cleaned) = clean_bucket_check(
         State(node.state.clone()),
