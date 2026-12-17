@@ -46,7 +46,7 @@ use manifest::{
 };
 use status::{
     disruption_reason, job_pending, job_status, newest_pod, pod_started, pod_stuck_reason,
-    task_state, termination_detail, time_ms,
+    task_started, task_state, termination_detail, time_ms,
 };
 
 pub const EPOCH_ANNOTATION: &str = "aruna-engine.org/attempt-epoch";
@@ -77,6 +77,8 @@ const CONFLICT_ATTEMPTS: u32 = 5;
 const PROTECTION_FINALIZER: &str = "aruna-engine.org/attempt-protection";
 /// Bounds the termination evidence kept on a terminal status.
 const MAX_TERMINATION_DETAIL: usize = 2048;
+/// The key of the logs record that keeps why the task logs could not be read.
+const UNREAD_KEY: &str = "unread";
 
 /// The API server a kubeconfig context names, or the in-cluster one without a
 /// kubeconfig. Without a context the kubeconfig's current context applies.
@@ -775,7 +777,7 @@ impl KubernetesBackend {
             return Ok(());
         }
         let pods = self.task_pods(context).await?;
-        let Some(pod) = pods.first() else {
+        let Some(pod) = pods.first().filter(|pod| task_started(pod)) else {
             return Ok(());
         };
         let logs = self
@@ -788,12 +790,16 @@ impl KubernetesBackend {
                     ..LogParams::default()
                 },
             )
-            .await
-            .map_err(kube_error)?;
+            .await;
+        // The pods go after this save, so a failed read is kept for the later log fetch.
+        let data = match logs {
+            Ok(logs) => json!({"stdout": logs}),
+            Err(error) => json!({UNREAD_KEY: kube_error(error).to_string()}),
+        };
         let marker: ConfigMap = serde_json::from_value(json!({
             "apiVersion":"v1","kind":"ConfigMap",
             "metadata":{"name":name,"namespace":self.config.namespace},
-            "data":{"stdout":logs}
+            "data":data
         }))
         .map_err(|error| BackendError::Api(format!("build log record: {error}")))?;
         self.markers()

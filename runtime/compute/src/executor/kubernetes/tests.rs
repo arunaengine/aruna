@@ -1791,6 +1791,84 @@ async fn skips_unstarted_logs() {
     assert_eq!(tails.stdout_total, 0);
 }
 
+/// A completed Job that declares one literal output and one output pattern.
+fn completed_job() -> Value {
+    let mut job = job_json("running");
+    job["metadata"]["annotations"]["aruna-engine.org/output-paths"] =
+        json!(r#"["/out/result.txt","/out/*.csv"]"#);
+    job["status"] = json!({"conditions": [{"type": "Complete", "status": "True"}]});
+    job
+}
+
+// An export whose log read fails keeps that failure in the logs record, then removes the task
+// pods and goes on, for a literal output and for a pattern.
+#[tokio::test]
+async fn export_keeps_unread() {
+    for literal in [true, false] {
+        let started = ended_pod(0, "Completed", json!({}));
+        let (client, seen) = body_client(move |method, path, _| match (method, path) {
+            ("GET", "/apis/batch/v1/namespaces/compute/jobs/aruna-job-a1") => {
+                (200, completed_job())
+            }
+            ("GET", "/api/v1/namespaces/compute/pods") => (
+                200,
+                json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":[started.clone()]}),
+            ),
+            ("GET", "/api/v1/namespaces/compute/pods/task-pod/log") => (503, status_json(503)),
+            ("POST", "/api/v1/namespaces/compute/configmaps") => {
+                (201, core_object("ConfigMap", "aruna-job-a1-logs"))
+            }
+            _ => (404, status_json(404)),
+        });
+        let backend = fake_backend(client);
+        let outcome = match literal {
+            true => (backend.fetch_output(&context(), "/out/result.txt").await).map(drop),
+            false => (backend.list_outputs(&context(), "/out/*.csv").await).map(drop),
+        };
+
+        assert!(
+            matches!(outcome, Err(BackendError::NotFound(_))),
+            "only the refused helper pod ends the export"
+        );
+        let seen = seen.lock().expect("read requests");
+        let position = |method: &str, path: &str| {
+            (seen.iter()).position(|(known, at, _)| known == method && at == path)
+        };
+        let saved = position("POST", "/api/v1/namespaces/compute/configmaps");
+        let removed = position("DELETE", "/api/v1/namespaces/compute/pods/task-pod");
+        let (Some(saved), Some(removed)) = (saved, removed) else {
+            panic!("the failure is kept and the pods are removed: {seen:?}");
+        };
+        assert!(saved < removed, "the failure is kept before the pods go");
+        let record: Value = serde_json::from_str(&seen[saved].2).expect("a logs record");
+        assert!(record["data"][UNREAD_KEY].as_str().is_some_and(|text| !text.is_empty()));
+        assert!(record["data"].get("stdout").is_none(), "no empty logs are kept");
+    }
+}
+
+// A logs record that kept a failed read answers as an error, never as empty logs.
+#[tokio::test]
+async fn reports_kept_unread() {
+    let client = fake_client(|method, path| match (method, path) {
+        ("GET", "/api/v1/namespaces/compute/configmaps/aruna-job-a1-logs") => {
+            let mut record = core_object("ConfigMap", "aruna-job-a1-logs");
+            record["data"] = json!({UNREAD_KEY: "Kubernetes API: unavailable"});
+            (200, record)
+        }
+        _ => (404, status_json(404)),
+    });
+
+    let error = fake_backend(client)
+        .fetch_logs(&context(), &LogLimits::default())
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, BackendError::Unavailable(reason) if reason.contains("unavailable")),
+        "{error}"
+    );
+}
+
 async fn drain_stream(
     mut rx: mpsc::Receiver<Result<Bytes, BackendError>>,
 ) -> Vec<Result<Bytes, BackendError>> {
