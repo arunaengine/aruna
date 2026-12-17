@@ -77,7 +77,8 @@ async fn renews_other_session() {
                     matches!(stored, Ok(Next::Call(IoCall::Child(_)))),
                     "{stored:?}"
                 );
-                assert_eq!(start.captured, [fresh.clone()], "resumes {resumes}");
+                let renewed = std::slice::from_ref(&fresh);
+                assert_eq!(start.captured, renewed, "resumes {resumes}");
             } else {
                 assert_eq!(stored, Err(CatalogError::Forbidden), "resumes {resumes}");
                 assert!(start.captured.is_empty(), "resumes {resumes}");
