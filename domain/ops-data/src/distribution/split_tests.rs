@@ -214,7 +214,10 @@ async fn lone_child_activates() {
     let upper = account(&handle, set(), id(3)).await.unwrap();
     assert!(upper.is_complete());
     assert_eq!(charged(&handle, id(3)).await, exact(2, 12));
-    assert!(account(&handle, set(), id(1)).await.is_none(), "the parent goes");
+    assert!(
+        account(&handle, set(), id(1)).await.is_none(),
+        "the parent goes"
+    );
     for row in [
         generation_key(set(), id(1), 1),
         pending_key(set(), id(2)),
@@ -237,13 +240,25 @@ async fn lost_rebuild_restarts() {
     let mut lower = account(&handle, set(), id(2)).await.unwrap();
     lower.rebuild = None;
     let row = account_key(set(), id(2));
-    put(&handle, RANGE_ACCOUNT_KEYSPACE, row, lower.to_bytes().unwrap()).await;
+    put(
+        &handle,
+        RANGE_ACCOUNT_KEYSPACE,
+        row,
+        lower.to_bytes().unwrap(),
+    )
+    .await;
     let stale = RangeCounters {
         versions: 9,
         ..RangeCounters::default()
     };
     let key = generation_key(set(), id(2), 1);
-    put(&handle, RANGE_COUNTER_KEYSPACE, key, stale.to_bytes().unwrap()).await;
+    put(
+        &handle,
+        RANGE_COUNTER_KEYSPACE,
+        key,
+        stale.to_bytes().unwrap(),
+    )
+    .await;
 
     assert_eq!(rebuild(&handle, id(2)).await, RebuildOutcome::Waiting);
     assert_eq!(rebuild(&handle, id(3)).await, RebuildOutcome::Done);
@@ -263,11 +278,18 @@ async fn leftover_parent_cleared() {
     let clear = || ClearRetiredOperation::new(set(), id(1), retired.clone());
     remove(&handle, RANGE_ACCOUNT_KEYSPACE, account_key(set(), id(3))).await;
     assert_eq!(drive(clear(), &context(&handle)).await, Ok(false));
-    assert!(account(&handle, set(), id(1)).await.is_some(), "a child still waits");
+    assert!(
+        account(&handle, set(), id(1)).await.is_some(),
+        "a child still waits"
+    );
     remove(&handle, RANGE_ACCOUNT_KEYSPACE, account_key(set(), id(2))).await;
     assert_eq!(drive(clear(), &context(&handle)).await, Ok(true));
     assert!(account(&handle, set(), id(1)).await.is_none());
-    assert!(counters(&handle, generation_key(set(), id(1), 1)).await.is_zero());
+    assert!(
+        counters(&handle, generation_key(set(), id(1), 1))
+            .await
+            .is_zero()
+    );
 }
 
 async fn put(handle: &StorageHandle, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {

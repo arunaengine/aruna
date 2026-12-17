@@ -132,7 +132,10 @@ fn reclaiming_names_range() {
     let Ok(Next::Call(IoCall::Write(rows))) = marked else {
         panic!("expected the set's lifecycle marker");
     };
-    assert_eq!(rows[0].0, DISTRIBUTION_LIFECYCLE_KEYSPACE, "this node retries by itself");
+    assert_eq!(
+        rows[0].0, DISTRIBUTION_LIFECYCLE_KEYSPACE,
+        "this node retries by itself"
+    );
     let refused = admit.next(IoResult::Done);
     let Err(SyncRefusal::Invalid(reason)) = refused else {
         panic!("expected a refusal with its reason");
@@ -155,11 +158,19 @@ fn serves_range_sizes() {
     let viewed = || IoResult::Child(ChildOutcome::new(Ok::<_, StatusError>(Some(view.clone()))));
     let local = Some(secret(1).public());
     let ask = |peer: u8| {
-        ServeSizesOperation::new(local, secret(peer).public(), record.set_id(), vec![range_id])
+        ServeSizesOperation::new(
+            local,
+            secret(peer).public(),
+            record.set_id(),
+            vec![range_id],
+        )
     };
     let mut member = ask(2);
     assert!(matches!(member.first(), Ok(Next::Call(IoCall::Child(_)))));
-    assert!(matches!(member.next(viewed()), Ok(Next::Call(IoCall::Child(_)))));
+    assert!(matches!(
+        member.next(viewed()),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
     let counters = RangeCounters {
         versions: 3,
         delete_markers: 1,

@@ -94,8 +94,8 @@ impl Watermark {
     /// epoch is a history maximum a split child inherits, so it decides only for a copy that
     /// holds more than the range: equal counts with every delivery made are the same content.
     pub fn reached_by(&self, counters: &RangeCounters) -> bool {
-        let same = counters.versions == self.versions
-            && counters.delete_markers == self.delete_markers;
+        let same =
+            counters.versions == self.versions && counters.delete_markers == self.delete_markers;
         counters.versions >= self.versions
             && counters.delete_markers >= self.delete_markers
             && (same || counters.max_epoch.0 >= self.max_epoch)
@@ -2576,12 +2576,22 @@ mod tests {
         install(&node.handle, set_id, &[parent.clone()]).await;
         let mut first = write_change(set_id, "a", 1, 1);
         first.added[0].epoch = OriginalEpoch(7);
-        assert!(apply(&node.handle, InventoryUpdate::new(first)).await.unwrap());
+        assert!(
+            apply(&node.handle, InventoryUpdate::new(first))
+                .await
+                .unwrap()
+        );
         for (key, seed, size) in [("h", 2, 2), ("k", 3, 4)] {
-            assert!(apply(&node.handle, write(set_id, key, seed, size)).await.unwrap());
+            assert!(
+                apply(&node.handle, write(set_id, key, seed, size))
+                    .await
+                    .unwrap()
+            );
         }
         let (split, _) = crate::distribution::test_record::split_lower(1, "g");
-        let ranges: Vec<KeyRange> = (split.held_ranges(member(1)).into_iter()).cloned().collect();
+        let ranges: Vec<KeyRange> = (split.held_ranges(member(1)).into_iter())
+            .cloned()
+            .collect();
         let size = |range: &KeyRange| RangeSize {
             range_id: range.range_id,
             ..RangeSize::default()
@@ -2597,7 +2607,11 @@ mod tests {
         let retired = split.retired_range(parent.range_id).unwrap().clone();
         let (left, right) = (retired.lower_id, retired.upper_id);
         let waiting = admit_member(&node.handle, config.clone()).await;
-        assert_eq!(waiting, Err(AdmitError::Reclaiming(left)), "the parent is not split here");
+        assert_eq!(
+            waiting,
+            Err(AdmitError::Reclaiming(left)),
+            "the parent is not split here"
+        );
 
         let split_here = SplitOperation::new(SplitConfig {
             set_id,
@@ -2609,7 +2623,11 @@ mod tests {
         drive(split_here, &node.context).await.unwrap();
         let before = account(&node.handle, set_id, right).await;
         admit_member(&node.handle, config).await.unwrap();
-        assert_eq!(account(&node.handle, set_id, right).await, before, "nothing reopens");
+        assert_eq!(
+            account(&node.handle, set_id, right).await,
+            before,
+            "nothing reopens"
+        );
         assert!(apply(&node.handle, write(set_id, "j", 4, 8)).await.unwrap());
 
         let rebuild = |range_id| {
@@ -2630,8 +2648,16 @@ mod tests {
             panic!("the child is active");
         };
         let held = counters(&node.handle, generation_key(set_id, right, generation)).await;
-        assert_eq!((held.versions, held.logical_bytes), (3, 14), "each version counts once");
-        assert_eq!(held.max_epoch, OriginalEpoch(7), "the child inherits the parent's epoch");
+        assert_eq!(
+            (held.versions, held.logical_bytes),
+            (3, 14),
+            "each version counts once"
+        );
+        assert_eq!(
+            held.max_epoch,
+            OriginalEpoch(7),
+            "the child inherits the parent's epoch"
+        );
         let fresh = RangeCounters {
             versions: 3,
             logical_bytes: 14,
@@ -2643,7 +2669,10 @@ mod tests {
             delete_markers: held.delete_markers,
             max_epoch: held.max_epoch.0,
         };
-        assert!(watermark.reached_by(&fresh), "a fresh copy of the child can take over");
+        assert!(
+            watermark.reached_by(&fresh),
+            "a fresh copy of the child can take over"
+        );
     }
 
     /// Runs an admission on `handle`; node 1 signs its statement.
@@ -2996,12 +3025,17 @@ mod tests {
                 elapsed: Duration::ZERO,
                 result: Ok(encode_message(&reply).unwrap()),
             };
-            IoResult::Event(Box::new(Event::Net(NetEvent::MetadataAnswer(Box::new(answer)))))
+            IoResult::Event(Box::new(Event::Net(NetEvent::MetadataAnswer(Box::new(
+                answer,
+            )))))
         };
         let asked = |retry: &mut RetryAdmissionOperation| {
             assert!(matches!(retry.first(), Ok(Next::Call(IoCall::Effect(_)))));
             let admit = retry.next(answer());
-            assert!(matches!(admit, Ok(Next::Call(IoCall::Child(_)))), "then it admits");
+            assert!(
+                matches!(admit, Ok(Next::Call(IoCall::Child(_)))),
+                "then it admits"
+            );
             assert_eq!(retry.sizes, vec![size]);
         };
         let mut waiting = RetryAdmissionOperation::new(scope.clone(), None, 4);
@@ -3017,7 +3051,10 @@ mod tests {
         let statement = Statement::admit(realm(), record.set_id(), member(1), 5, [7; 32]);
         let signed = Ok::<_, AdmitError>(statement.sign(&secret(1)));
         let submit = taken.next(IoResult::Child(ChildOutcome::new(signed)));
-        assert!(matches!(submit, Ok(Next::Call(IoCall::Child(_)))), "it is submitted");
+        assert!(
+            matches!(submit, Ok(Next::Call(IoCall::Child(_)))),
+            "it is submitted"
+        );
         let accepted = IoResult::Child(ChildOutcome::new(Ok::<(), PublishRefusal>(())));
         assert_eq!(taken.next(accepted), Ok(worked(Left::Settled, 4)));
     }
@@ -3031,7 +3068,10 @@ mod tests {
         let work = SetWorkOperation::new(ids, record.set_id(), 4, BTreeMap::new());
         let mut work = work.with_admission(None, record.number + 1);
         assert!(matches!(work.first(), Ok(Next::Call(IoCall::Child(_)))));
-        assert_eq!(work.next(view_answer(&record)), Ok(worked(Left::Waiting, 4)));
+        assert_eq!(
+            work.next(view_answer(&record)),
+            Ok(worked(Left::Waiting, 4))
+        );
     }
 
     #[test]
@@ -3053,7 +3093,10 @@ mod tests {
             max_epoch: 7,
             ..Watermark::of(&lower)
         };
-        assert!(inherited.reached_by(&lower), "versions of lower epochs only");
+        assert!(
+            inherited.reached_by(&lower),
+            "versions of lower epochs only"
+        );
         let short = RangeCounters {
             versions: 1,
             ..lower

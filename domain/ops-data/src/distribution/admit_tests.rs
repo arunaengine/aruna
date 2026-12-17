@@ -338,7 +338,13 @@ async fn grandparent_waits() {
     (config.ranges, config.sizes) = (vec![child.clone()], vec![empty(child.range_id)]);
     config.ancestors = vec![(child.range_id, vec![parent, grandparent])];
     let unsplit = stored_account(Charge::Active(1));
-    put(&handle, RANGE_ACCOUNT_KEYSPACE, account_key(set_id(), grandparent), unsplit).await;
+    put(
+        &handle,
+        RANGE_ACCOUNT_KEYSPACE,
+        account_key(set_id(), grandparent),
+        unsplit,
+    )
+    .await;
     let waiting = run_with(&handle, config.clone(), true).await;
     assert_eq!(waiting, Err(AdmitError::Reclaiming(child.range_id)));
     assert!(!opened(&handle, Some("m")).await, "nothing opens");
@@ -348,8 +354,20 @@ async fn grandparent_waits() {
         right: Ulid::from_bytes([left + 1; 16]),
     };
     let row = |id| account_key(set_id(), id);
-    put(&handle, RANGE_ACCOUNT_KEYSPACE, row(grandparent), stored_account(split(21))).await;
-    put(&handle, RANGE_ACCOUNT_KEYSPACE, row(parent), stored_account(split(12))).await;
+    put(
+        &handle,
+        RANGE_ACCOUNT_KEYSPACE,
+        row(grandparent),
+        stored_account(split(21)),
+    )
+    .await;
+    put(
+        &handle,
+        RANGE_ACCOUNT_KEYSPACE,
+        row(parent),
+        stored_account(split(12)),
+    )
+    .await;
     run_with(&handle, config, true).await.unwrap();
     assert!(
         opened(&handle, Some("m")).await,

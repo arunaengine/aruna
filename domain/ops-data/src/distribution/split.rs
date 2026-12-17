@@ -307,7 +307,12 @@ impl Operation for ClearRetiredOperation {
         let Charge::Retired { left, right, .. } = self.retired.charge else {
             return Ok(Next::Done(false));
         };
-        let read = |id| (RANGE_ACCOUNT_KEYSPACE, Key::from(account_key(self.set_id, id)));
+        let read = |id| {
+            (
+                RANGE_ACCOUNT_KEYSPACE,
+                Key::from(account_key(self.set_id, id)),
+            )
+        };
         let reads = vec![read(self.range_id), read(left), read(right)];
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -341,7 +346,10 @@ impl Operation for ClearRetiredOperation {
         let (set_id, range_id) = (self.set_id, self.range_id);
         let counters = |key: Vec<u8>| (RANGE_COUNTER_KEYSPACE, Key::from(key));
         let deletes = vec![
-            (RANGE_ACCOUNT_KEYSPACE, Key::from(account_key(set_id, range_id))),
+            (
+                RANGE_ACCOUNT_KEYSPACE,
+                Key::from(account_key(set_id, range_id)),
+            ),
             counters(generation_key(set_id, range_id, generation)),
             counters(pending_key(set_id, left)),
             counters(pending_key(set_id, right)),

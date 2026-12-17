@@ -372,7 +372,9 @@ fn range_accounts(database: &Database, report: &mut Report) -> Result<(), CliErr
                 let retired = split_ranges(&snapshot, records.as_ref(), set_id)?;
                 splits.insert(set_id, retired);
             }
-            let split = splits.get(&set_id).is_some_and(|ids| ids.contains(&range_id));
+            let split = splits
+                .get(&set_id)
+                .is_some_and(|ids| ids.contains(&range_id));
             if let Some(state) = unsettled(&account, split) {
                 section.unsettled.push(UnsettledRange {
                     set_id: set_id.to_string(),
@@ -408,7 +410,9 @@ fn split_ranges(
     };
     let stored = snapshot.get(records, set_id.to_bytes())?;
     let view = stored.and_then(|value| DistributionView::from_bytes(value.as_ref()).ok());
-    let retired = view.map(|view| view.head.snapshot.retired).unwrap_or_default();
+    let retired = view
+        .map(|view| view.head.snapshot.retired)
+        .unwrap_or_default();
     Ok(retired.iter().map(|range| range.range_id).collect())
 }
 

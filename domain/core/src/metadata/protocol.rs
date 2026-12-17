@@ -796,7 +796,10 @@ pub enum MetadataTransportMessage {
     },
     /// A member's node asks a coordinator for the sizes of ranges of a set, to admit itself
     /// again without a caller; answered by `RangeSizes`.
-    FetchRangeSizes { set_id: Ulid, ranges: Vec<Ulid> },
+    FetchRangeSizes {
+        set_id: Ulid,
+        ranges: Vec<Ulid>,
+    },
     /// The sizes of the asked ranges the node coordinates with complete counters.
     RangeSizes {
         result: Result<Vec<RangeSize>, SyncRefusal>,

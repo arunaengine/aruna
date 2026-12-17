@@ -110,7 +110,9 @@ fn alone(
 }
 
 fn optional_account(value: Option<Value>) -> Result<Option<RangeAccount>, HandoffError> {
-    Ok(value.map(|value| RangeAccount::from_bytes(&value)).transpose()?)
+    Ok(value
+        .map(|value| RangeAccount::from_bytes(&value))
+        .transpose()?)
 }
 
 fn epoch_of(value: Option<Value>) -> Result<OriginalEpoch, HandoffError> {
@@ -177,9 +179,7 @@ pub fn plan_activation(
             let frozen = epoch_of(values.next().flatten())?;
             let own = frozen.max(epoch_of(values.next().flatten())?);
             let other = frozen.max(epoch_of(values.next().flatten())?);
-            let waits = |account: &RangeAccount| {
-                matches!(account.charge, Charge::Child { parent: of, .. } if of == parent)
-            };
+            let waits = |account: &RangeAccount| matches!(account.charge, Charge::Child { parent: of, .. } if of == parent);
             let generation = match parent_account.map(|account| account.charge) {
                 Some(Charge::Retired { generation, .. }) => Some(generation),
                 _ => None,

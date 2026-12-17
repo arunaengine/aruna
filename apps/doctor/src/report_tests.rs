@@ -400,5 +400,9 @@ fn reports_range_accounts() {
         .collect();
     assert_eq!(states.len(), 2, "the settled account is left out");
     assert!(states.contains(&(child.to_string(), "split child counting until its handoff")));
-    assert!(states.iter().any(|(_, state)| *state == "unreadable account row"));
+    assert!(
+        states
+            .iter()
+            .any(|(_, state)| *state == "unreadable account row")
+    );
 }

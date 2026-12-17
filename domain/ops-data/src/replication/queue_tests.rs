@@ -2649,7 +2649,11 @@ async fn passes_corrupt_page() {
     )
     .await
     .expect("obligations read");
-    assert_eq!(kept.len(), OBLIGATION_BATCH_SIZE, "only the corrupt rows stay");
+    assert_eq!(
+        kept.len(),
+        OBLIGATION_BATCH_SIZE,
+        "only the corrupt rows stay"
+    );
 
     let idle = process_live_obligations(&context)
         .await
