@@ -312,19 +312,36 @@ impl OwesFanoutOperation {
         }
     }
 
-    fn owed(&self, key_space: &str, value: &[u8]) -> bool {
-        if key_space == REPLICATION_OBLIGATION_KEYSPACE {
-            return LiveObligationRecord::from_bytes(value)
-                .is_ok_and(|obligation| self.range.contains(&obligation.key));
+    /// Whether a queue row owes a publication of a key in the range. A row that may belong to
+    /// the range and does not decode fails the check, so the range keeps waiting.
+    fn owed(
+        &self,
+        key_space: &str,
+        prefix: usize,
+        (row, value): &(Key, Value),
+    ) -> Result<bool, RecordError> {
+        let owed = if key_space == REPLICATION_OBLIGATION_KEYSPACE {
+            let obligation = LiveObligationRecord::from_bytes(value);
+            obligation.map(|obligation| self.range.contains(&obligation.key))
+        } else {
+            BlobJobRecord::from_bytes(value).map(|job| {
+                let key = match &job.input.target {
+                    ReplicateScopeTarget::Version { key, .. } => Some(key),
+                    _ => None,
+                };
+                let member = (job.distribution.as_ref()).is_some_and(|t| t.set_id == self.set_id);
+                member && key.is_some_and(|key| self.range.contains(key))
+            })
+        };
+        let error = match owed {
+            Ok(owed) => return Ok(owed),
+            Err(error) => error,
+        };
+        let key = object_key(row, prefix).map(|(key, _)| key);
+        match key.is_some_and(|key| !self.range.contains(&key)) {
+            true => Ok(false),
+            false => Err(error.into()),
         }
-        BlobJobRecord::from_bytes(value).is_ok_and(|job| {
-            let key = match &job.input.target {
-                ReplicateScopeTarget::Version { key, .. } => Some(key),
-                _ => None,
-            };
-            let member = (job.distribution.as_ref()).is_some_and(|t| t.set_id == self.set_id);
-            member && key.is_some_and(|key| self.range.contains(key))
-        })
     }
 
     /// Reads the next page of the current queue, or answers once every queue was read.
@@ -348,8 +365,10 @@ impl OwesFanoutOperation {
         let Some((key_space, prefix)) = self.queues.front() else {
             return Err(IoError::Unfinished.into());
         };
-        if values.iter().any(|(_, value)| self.owed(key_space, value)) {
-            return Ok(Next::Done(true));
+        for row in &values {
+            if self.owed(key_space, prefix.len(), row)? {
+                return Ok(Next::Done(true));
+            }
         }
         let last = values.last().filter(|_| more);
         match last.and_then(|(row, _)| seek(&self.range, prefix.len(), row)) {
@@ -498,8 +517,7 @@ impl Operation for CopyLagOperation {
 /// same length, or the next length once the key is above the range.
 fn seek(range: &KeyRange, prefix: usize, row: &[u8]) -> Option<Vec<u8>> {
     let next_row = || Some([row, &[0]].concat());
-    let tail = row.get(prefix..).unwrap_or_default();
-    let Ok((key, rest)) = postcard::take_from_bytes::<String>(tail) else {
+    let Some((key, rest)) = object_key(row, prefix) else {
         return next_row();
     };
     // The row up to its object key: the queue prefix and the key's length.
@@ -520,6 +538,13 @@ fn seek(range: &KeyRange, prefix: usize, row: &[u8]) -> Option<Vec<u8>> {
         Some(start) => Some([length, start.as_slice()].concat()),
         None => prefix_upper_bound(length),
     }
+}
+
+/// The object key of a queue row whose key follows its first `prefix` bytes, and the row's
+/// bytes after the object key.
+fn object_key(row: &[u8], prefix: usize) -> Option<(String, &[u8])> {
+    let tail = row.get(prefix..)?;
+    postcard::take_from_bytes::<String>(tail).ok()
 }
 
 #[cfg(test)]
@@ -913,6 +938,25 @@ mod tests {
             let long = crate::distribution::test_store::range(2, "mmm", None);
             assert_eq!(seek(&long, 1, &row("a")), Some(vec![7, 1, b'n']));
             assert_eq!(seek(&long, 1, &row("m")), Some(vec![7, 1, b'n']));
+        }
+
+        #[test]
+        fn unreadable_row_fails() {
+            // An obligation of the range that does not decode fails the check; one of another
+            // range is passed over.
+            let [(_, owed), _] = version_prefixes("spire").unwrap();
+            let encoded = postcard::to_allocvec("a").unwrap();
+            let row: Key = [owed, encoded, vec![1]].concat().into();
+            let check = |range: KeyRange| {
+                let mut check = OwesFanoutOperation::new("spire", Ulid::from_parts(1, 1), range);
+                check.first().unwrap();
+                let rows = vec![(row.clone(), Value::from(vec![0xff]))];
+                check.next(IoResult::Page { rows, next: None })
+            };
+            let lower = crate::distribution::test_store::range(1, "", Some("m"));
+            assert!(matches!(check(lower), Err(RecordError::Conversion(_))));
+            let upper = crate::distribution::test_store::range(2, "m", None);
+            assert!(matches!(check(upper), Ok(Next::Call(IoCall::Effect(_)))));
         }
 
         #[test]
