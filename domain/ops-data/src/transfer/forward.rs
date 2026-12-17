@@ -388,11 +388,13 @@ impl AdmitMemberOperation {
                 | AdmitError::InsufficientCapacity { .. }
                 | AdmitError::SizeUnknown(_)
         );
+        // A refusal with a reason tells the administrator what the retry waits for.
         let refusal = match error {
             AdmitError::BindingChanged(_)
             | AdmitError::CapacityUnknown
             | AdmitError::InsufficientCapacity { .. }
-            | AdmitError::SizeUnknown(_) => SyncRefusal::Invalid(error.to_string()),
+            | AdmitError::SizeUnknown(_)
+            | AdmitError::Reclaiming(_) => SyncRefusal::Invalid(error.to_string()),
             _ => SyncRefusal::Unavailable,
         };
         if !capacity_refused || self.member()?.incarnation.is_some() {

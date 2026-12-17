@@ -91,8 +91,8 @@ pub enum AdmitError {
     )]
     SizeUnknown(Ulid),
     #[error(
-        "this node may still reclaim range {0}; it takes the range back once its own record shows \
-         the member holding it, retry the admission shortly"
+        "the member's admission of range {0} waits: this node may still reclaim the range, or its \
+         own record does not show the new copy yet; retry the set's admission route shortly"
     )]
     Reclaiming(Ulid),
 }

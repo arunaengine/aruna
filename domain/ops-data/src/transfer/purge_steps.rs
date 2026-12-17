@@ -283,31 +283,49 @@ impl PurgeKeysOperation {
 
     fn plan(&mut self) -> Result<(), PurgeError> {
         let set_id = self.target.binding.set_id;
+        // The version a key's head names goes after the key's older versions, so a purge cut
+        // short inside the page leaves the key its head and current version.
+        let mut named: Option<(String, Ulid)> = None;
+        let mut current: Vec<KeyStep> = Vec::new();
         for (row, value) in std::mem::take(&mut self.rows) {
             let position = Position::decode(&row).map_err(fault)?;
+            if named.as_ref().is_some_and(|(key, _)| *key != position.key) {
+                self.steps.extend(current.drain(..));
+                named = None;
+            }
             if let Entry::Head = position.entry {
                 let feed = head_position(set_id, &position.key).into();
                 self.deletes.push((SEARCH_FEED_KEYSPACE, feed));
+                let head = HeadEntry::from_bytes(&value).map_err(fault)?;
+                named = Some((position.key.clone(), head.version_id));
             }
             if let Entry::Version { version_id, .. } = position.entry {
-                self.steps.push_back(KeyStep::Version {
-                    key: position.key,
-                    version_id,
-                });
-                self.steps.push_back(KeyStep::Attachment(version_id));
+                let latest = named.as_ref().is_some_and(|(_, id)| *id == version_id);
+                let mut steps = vec![
+                    KeyStep::Version {
+                        key: position.key,
+                        version_id,
+                    },
+                    KeyStep::Attachment(version_id),
+                ];
                 let entry = VersionEntry::from_bytes(&value).map_err(fault)?;
                 if let Some(identity) = entry.identity {
-                    self.steps.push_back(KeyStep::Cached(identity));
+                    steps.push(KeyStep::Cached(identity));
                     let content = content_key(set_id, &identity, version_id).into();
                     self.deletes.push((CONTENT_INDEX_KEYSPACE, content));
                 }
                 let index = index_key(set_id, version_id).into();
                 self.deletes.push((VERSION_INDEX_KEYSPACE, index));
+                match latest {
+                    true => current.extend(steps),
+                    false => self.steps.extend(steps),
+                }
             }
             let inventory = Key::from(row.clone());
             self.deletes.push((INVENTORY_KEYSPACE, inventory));
             self.left.push(row);
         }
+        self.steps.extend(current);
         self.steps.push_back(KeyStep::Debit);
         Ok(())
     }
