@@ -654,7 +654,9 @@ impl Operation for FlagRunOperation {
                 }
                 Err(error) => {
                     warn!(job_id = %physical, error = %error, "Local execution cancel flag failed");
-                    Err(IoError::Storage(StorageError::WriteError(error.to_string())))
+                    Err(IoError::Storage(StorageError::WriteError(
+                        error.to_string(),
+                    )))
                 }
             },
             FlagStep::Publish => {
