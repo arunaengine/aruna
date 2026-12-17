@@ -326,13 +326,11 @@ pub(crate) async fn run_job(
     }
 
     let job_id = record.job_id;
-    // These jobs settle their own cancellation: an import cleans up, a purge hands over files,
-    // and a workflow run that ran before ends its run and sends the final copy.
+    // These jobs settle their own cancellation: an import cleans up, a purge hands over files.
     let import_cleanup = matches!(
         &record.payload,
         JobPayload::ImportRoCrate(_) | JobPayload::StoragePurgeFiles(_)
-    ) || (record.has_run
-        && matches!(record.payload, JobPayload::WorkflowRun(_)));
+    );
 
     if record.cancel_requested && !import_cleanup {
         run_cleanup(&record.payload);
