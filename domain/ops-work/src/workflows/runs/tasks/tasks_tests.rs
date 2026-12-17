@@ -898,7 +898,7 @@ fn refuses_job_quota() {
             panic!("a job quota ends the task, local {local_only}");
         };
         assert_eq!(finished.error.as_deref(), Some(text));
-        assert!(!finished.retryable, "a job quota is final, local {local_only}");
+        assert!(!finished.retryable, "final, local {local_only}");
     }
 }
 
@@ -979,31 +979,41 @@ fn refreshes_peer_demand() {
         fresh: BTreeMap::from([(peer, busy)]),
         ..ingress()
     };
-    let denied = judge(&first.fresh).expect_err("the first view holds the peer's job");
+    let denied = judge(&first.fresh).unwrap_err();
     let mut task = RunTaskOperation::new(run.clone(), first, Box::new(start_task()));
     task.stamp(5);
     task.step = TaskStep::Submit;
-    let refused = task.next(child(Err::<AcceptedSubmission, _>(SubmitJobError::from(denied))));
-    assert!(matches!(refused, Ok(Next::Call(IoCall::Delay(_)))), "{refused:?}");
+    let refusal = Err::<AcceptedSubmission, _>(SubmitJobError::from(denied));
+    let refused = task.next(child(refusal));
+    assert!(
+        matches!(refused, Ok(Next::Call(IoCall::Delay(_)))),
+        "{refused:?}"
+    );
     let read = GetConfigOperation::new(ingress().realm_id);
-    assert_eq!(task.next(IoResult::Woke), Ok(Next::Call(IoCall::child(read))));
+    let woke = task.next(IoResult::Woke);
+    assert_eq!(woke, Ok(Next::Call(IoCall::child(read))));
     let ask = HeartbeatEffect::Holders {
         holders: members.clone(),
         now_ms: 5,
     };
+    let heartbeats = IoCall::net(NetEffect::Heartbeat(Box::new(ask)));
     let asked = task.next(child(Ok::<_, GetConfigError>(config)));
-    assert_eq!(asked, Ok(Next::Call(IoCall::net(NetEffect::Heartbeat(Box::new(ask))))));
+    assert_eq!(asked, Ok(Next::Call(heartbeats)));
     let facts = HolderFacts {
         local: ingress().local,
         realm_id: ingress().realm_id,
         held: vec![idle.clone()],
         avoided: Vec::new(),
     };
-    let event = Event::Net(NetEvent::Heartbeat(HeartbeatEvent::Holders(Box::new(facts))));
+    let holders = HeartbeatEvent::Holders(Box::new(facts));
+    let event = Event::Net(NetEvent::Heartbeat(holders));
     let resent = task.next(IoResult::Event(Box::new(event)));
-    assert!(matches!(resent, Ok(Next::Call(IoCall::Read(_)))), "{resent:?}");
+    assert!(
+        matches!(resent, Ok(Next::Call(IoCall::Read(_)))),
+        "{resent:?}"
+    );
     assert_eq!(task.node.fresh, BTreeMap::from([(peer, idle)]));
-    assert_eq!(judge(&task.node.fresh), Ok(()), "the retry sees the peer's job ended");
+    assert_eq!(judge(&task.node.fresh), Ok(()));
 }
 
 // A task submits its child into a family this coordinator holds, whatever family the child's own

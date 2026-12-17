@@ -728,7 +728,7 @@ impl RunTaskOperation {
     /// Asks for the members' heartbeats; an unread config leaves the view as it is.
     fn ask_peers(&mut self, result: IoResult) -> TaskNext {
         let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-        let Some(holders) = config.ok().and_then(|config| config.sync_eligible_nodes().ok()) else {
+        let Ok(Ok(holders)) = config.map(|config| config.sync_eligible_nodes()) else {
             return self.submit();
         };
         self.step = TaskStep::Demand;
@@ -736,7 +736,8 @@ impl RunTaskOperation {
             holders,
             now_ms: self.now_ms,
         };
-        Ok(Next::Call(IoCall::net(NetEffect::Heartbeat(Box::new(ask)))))
+        let effect = NetEffect::Heartbeat(Box::new(ask));
+        Ok(Next::Call(IoCall::net(effect)))
     }
 
     /// Keeps the fresh heartbeats as the coordinator does when a call arrives; without a network
