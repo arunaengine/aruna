@@ -23,7 +23,9 @@ use aruna_core::structs::storage::distribution::capacity::{
     MemberNeed, MemberReservation, RangeSize, member_need,
 };
 use aruna_core::structs::storage::distribution::fence::LocalFence;
-use aruna_core::structs::storage::distribution::snapshot::{DistributionView, RangeFill};
+use aruna_core::structs::storage::distribution::snapshot::{
+    DistributionSnapshot, DistributionView, RangeFill,
+};
 use aruna_core::structs::storage::distribution::statement::{
     SignedStatement, Statement, StatementClaim,
 };
@@ -61,6 +63,9 @@ pub struct AdmitConfig {
     pub capacity: Option<u64>,
     /// The member's new copies not admitted yet; the admission then states them instead.
     pub fills: Vec<RangeFill>,
+    /// Each range's ancestors as the verified admission snapshot names them, nearest first;
+    /// they add to those this node's own record names.
+    pub ancestors: Vec<(Ulid, Vec<Ulid>)>,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -97,6 +102,11 @@ pub enum AdmitError {
          route shortly"
     )]
     Reclaiming(Ulid),
+    #[error(
+        "the admission names range {0}, which this node's record shows as split; retry the \
+         admission with the current record"
+    )]
+    Retired(Ulid),
 }
 
 impl From<IoError> for AdmitError {
@@ -275,6 +285,14 @@ impl AdmitOperation {
         let needed = [missing.as_slice(), grown.as_slice()].concat();
         let view = record.as_deref().map(DistributionView::from_bytes);
         let view = view.transpose()?;
+        let snapshot = view.as_ref().map(|view| &view.head.snapshot);
+        // A split here already replaced the range; opening it again would recount its children.
+        let retired = needed.iter().find(|range| {
+            snapshot.is_some_and(|snapshot| snapshot.retired_range(range.range_id).is_some())
+        });
+        if let Some(range) = retired {
+            return Err(AdmitError::Retired(range.range_id));
+        }
         if let Some(range_id) = self.reclaimed(view.as_ref(), fence, &needed)? {
             return Err(AdmitError::Reclaiming(range_id));
         }
@@ -287,9 +305,8 @@ impl AdmitOperation {
         self.grown = grown.iter().map(|range| range.range_id).collect();
         self.pending = Some(claim);
         // A missing range opens only once no range it was split from waits for its split here.
-        let snapshot = view.as_ref().map(|view| &view.head.snapshot);
         self.lineages = (missing.iter())
-            .map(|range| (range.range_id, lineage(snapshot, range).split_off(1)))
+            .map(|range| (range.range_id, self.ancestors(snapshot, range)))
             .filter(|(_, ancestors)| !ancestors.is_empty())
             .collect();
         self.missing = missing;
@@ -302,6 +319,19 @@ impl AdmitOperation {
             .map(|id| (RANGE_ACCOUNT_KEYSPACE, Key::from(account_key(set_id, *id))))
             .collect();
         self.call(AdmitState::Lineage, IoCall::Read(reads))
+    }
+
+    /// The ranges `range` was split from, from this node's record and the admission snapshot, so
+    /// a record that lags the admission still finds every ancestor account to check.
+    fn ancestors(&self, snapshot: Option<&DistributionSnapshot>, range: &KeyRange) -> Vec<Ulid> {
+        let mut ids = lineage(snapshot, range).split_off(1);
+        let named = (self.config.ancestors.iter()).find(|(id, _)| *id == range.range_id);
+        for id in named.into_iter().flat_map(|(_, ancestors)| ancestors) {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        ids
     }
 
     /// Refuses a missing range while an ancestor account here is not split yet: the later local

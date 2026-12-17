@@ -59,6 +59,7 @@ fn config() -> AdmitConfig {
         sizes: ranges().iter().map(|range| empty(range.range_id)).collect(),
         capacity: None,
         fills: Vec::new(),
+        ancestors: Vec::new(),
     }
 }
 
@@ -321,6 +322,51 @@ async fn split_parent_waits() {
     put(&handle, RANGE_ACCOUNT_KEYSPACE, row, account(split)).await;
     run_with(&handle, config, true).await.unwrap();
     assert!(opened(&handle, Some("m")).await, "the child opens");
+}
+
+/// A record that lags the admission names only the direct parent of a range; the admission's
+/// own ancestry still finds the unsplit grandparent here, so nothing opens.
+#[tokio::test]
+async fn grandparent_waits() {
+    use aruna_core::structs::storage::distribution::accounting::Charge;
+    let (_dir, handle) = open();
+    bucket(&handle, member_id(), 42, 42).await;
+    let (grandparent, parent) = (Ulid::from_bytes([20; 16]), Ulid::from_bytes([21; 16]));
+    let mut child = range(12, "", Some("m"));
+    child.lineage = Some(parent);
+    let mut config = config();
+    (config.ranges, config.sizes) = (vec![child.clone()], vec![empty(child.range_id)]);
+    config.ancestors = vec![(child.range_id, vec![parent, grandparent])];
+    let unsplit = stored_account(Charge::Active(1));
+    put(&handle, RANGE_ACCOUNT_KEYSPACE, account_key(set_id(), grandparent), unsplit).await;
+    let waiting = run_with(&handle, config.clone(), true).await;
+    assert_eq!(waiting, Err(AdmitError::Reclaiming(child.range_id)));
+    assert!(!opened(&handle, Some("m")).await, "nothing opens");
+    let split = |left: u8| Charge::Retired {
+        generation: 1,
+        left: Ulid::from_bytes([left; 16]),
+        right: Ulid::from_bytes([left + 1; 16]),
+    };
+    let row = |id| account_key(set_id(), id);
+    put(&handle, RANGE_ACCOUNT_KEYSPACE, row(grandparent), stored_account(split(21))).await;
+    put(&handle, RANGE_ACCOUNT_KEYSPACE, row(parent), stored_account(split(12))).await;
+    run_with(&handle, config, true).await.unwrap();
+    assert!(
+        opened(&handle, Some("m")).await,
+        "the range opens once both are split here"
+    );
+}
+
+fn stored_account(
+    charge: aruna_core::structs::storage::distribution::accounting::Charge,
+) -> Vec<u8> {
+    let account = RangeAccount {
+        lower: String::new(),
+        upper: None,
+        charge,
+        rebuild: None,
+    };
+    account.to_bytes().unwrap()
 }
 
 /// A copy replica of both ranges; the first holds one object of 1000 bytes.
@@ -621,6 +667,27 @@ fn returning_copy_matches() {
     assert_eq!(conflicted, reclaiming, "a conflicted record is not enough");
     let written = admit(&record, false);
     assert!(matches!(written, Ok(Next::Call(IoCall::Write(_)))));
+}
+
+// A delayed admission that names a range this node's record shows as split opens nothing:
+// its children already count its versions here.
+#[test]
+fn retired_range_refused() {
+    use aruna_core::structs::storage::distribution::split::RetiredRange;
+    let (mut record, _) = crate::distribution::test_record::record(true);
+    record.config.ranges = ranges();
+    record.retired = vec![RetiredRange {
+        range_id: ranges()[0].range_id,
+        lineage: None,
+        split_key: "f".to_string(),
+        lower_id: Ulid::from_bytes([40; 16]),
+        upper_id: Ulid::from_bytes([41; 16]),
+    }];
+    let mut admission = AdmitOperation::new(config());
+    admission.first().unwrap();
+    let answer = record_answer(&config(), &record, false, &LocalFence::default());
+    let refused = Err(AdmitError::Retired(ranges()[0].range_id));
+    assert_eq!(admission.next(answer), refused);
 }
 
 /// A fence row of this node with the lower range fenced for a transfer.

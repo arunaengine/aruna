@@ -2285,6 +2285,7 @@ mod tests {
                 sizes: vec![size],
                 capacity: None,
                 fills: Vec::new(),
+                ancestors: Vec::new(),
             };
             let context = context(&handle);
             Self {
