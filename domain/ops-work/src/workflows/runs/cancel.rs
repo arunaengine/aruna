@@ -10,6 +10,7 @@ use aruna_core::keyspaces::{
     APPLETS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, RUN_EVENT_KEYSPACE, RUN_LOG_KEYSPACE,
     WORKFLOW_CRATE_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
 };
+use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::workflow_run::{
@@ -126,13 +127,11 @@ impl CancelRunOperation {
             self.step = CancelStep::LocalChild(record, jobs);
             return Ok(Next::Call(IoCall::child(cancel)));
         }
-        let cancel = CancelFamilyOperation::new(
-            &creator_auth(&record),
-            job_id,
-            None,
-            Some(self.serving),
-            self.now_ms,
-        );
+        let auth = creator_auth(&record);
+        // An executor outside the child's family hears of the cancel only through this request.
+        let token = Some(AuthToken::internal(auth.clone()));
+        let cancel =
+            CancelFamilyOperation::new(&auth, job_id, token, Some(self.serving), self.now_ms);
         self.step = CancelStep::Child(record, jobs);
         Ok(Next::Call(IoCall::child(cancel)))
     }
