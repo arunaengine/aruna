@@ -133,6 +133,8 @@ pub struct BucketCleanupResponse {
     pub healed: u64,
     /// Recorded versions the caller may not delete by object permission or policy; they stay.
     pub denied: u64,
+    /// This node's kind in the realm config could not be confirmed, so it deleted nothing.
+    pub role_unknown: bool,
     /// Pass as `after` to clean the next page; absent after the last page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
@@ -403,7 +405,8 @@ on the owning group's admin path, as for the bucket's storage settings.
   it. Without a record of its copy (`missing_record`) any registered copy keeps it, its own
   included, since no check saw that file gone. It stays listed and counts in `kept`.
 - A User node (a device) deletes no version: a realm holder may serve it. Its broken files stay
-  listed and count in `kept`.
+  listed and count in `kept`. A node the realm config does not list, or whose config cannot be
+  read, deletes none either and answers with `role_unknown` set.
 - Only versions whose record did not change since the check are deleted, decided in the delete's
   own transaction. Others stay recorded until the next check. A version already deleted
   otherwise only loses its record and does not count in `deleted`.
@@ -431,7 +434,8 @@ on the owning group's admin path, as for the bucket's storage settings.
                 "kept": 1,
                 "pinned": 1,
                 "healed": 0,
-                "denied": 0
+                "denied": 0,
+                "role_unknown": false
             })
         ),
         (status = 400, description = "Invalid `after`", body = ErrorResponse),
@@ -474,6 +478,7 @@ pub async fn clean_bucket_check(
         pinned: cleaned.pinned,
         healed: cleaned.healed,
         denied: cleaned.denied,
+        role_unknown: cleaned.role_unknown,
         next: cleaned.next.map(|key| hex::encode(key.as_ref() as &[u8])),
     }))
 }

@@ -16,7 +16,7 @@ use aruna_core::operation::Operation;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::rows::{PrefixPages, read_row};
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
-use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::identity::realm::{RealmId, RealmNodeKind};
 use aruna_core::structs::storage::backend_import::BackendImport;
 use aruna_core::structs::storage::blob::{
     BackendLocation, BlobLocationKey, BlobVersion, BucketInfo, ManagedCopyRecord, VersionKey,
@@ -35,7 +35,7 @@ use crate::blob::migration::broken::{broken_page, broken_rows};
 use crate::blob::migration::check::{CheckOutcome, CheckVersionError, CheckVersionOperation};
 use crate::blob::migration::shared::MigrationError;
 use crate::blob::unify::{Duplicate, DuplicatesOperation};
-use crate::replication::managed_read::LocalUserOperation;
+use crate::replication::managed_read::LocalRoleOperation;
 use crate::s3::imports::{ImportRuleError, ListImportsOperation};
 use crate::s3::object::delete::{
     DeleteObjectError, DeleteObjectInput, DeleteObjectOperation, DeleteObjectResult,
@@ -63,6 +63,8 @@ pub struct Cleaned {
     pub healed: u64,
     /// Recorded versions the caller may not delete; their rows stay.
     pub denied: u64,
+    /// This node's kind in the realm config could not be confirmed, so it deleted nothing.
+    pub role_unknown: bool,
     /// The key the next request starts after; `None` after the last page.
     pub next: Option<Key>,
     /// The scan budget ran out before one row the caller may delete was found.
@@ -80,8 +82,8 @@ pub struct CleanBrokenOperation {
     limit: usize,
     scan: usize,
     now_ms: u64,
-    /// Whether this node is a User node, read once before the first check.
-    device: Option<bool>,
+    /// This node's role in the realm, read once before the first check.
+    role: Option<NodeRole>,
     /// The bucket's record, read once before the first release check.
     info: Option<BucketInfo>,
     step: CleanStep,
@@ -147,8 +149,10 @@ impl Operation for CleanBrokenOperation {
                 Err(error) => Err(MigrationError::failed(error)),
             },
             CleanStep::Role(key, row) => {
-                let device = result.child::<bool, IoError>()?;
-                self.device = Some(device.map_err(MigrationError::failed)?);
+                let kind = result.child::<Option<RealmNodeKind>, IoError>()?;
+                let role = NodeRole::of(kind.map_err(MigrationError::failed)?);
+                self.cleaned.role_unknown = role == NodeRole::Unknown;
+                self.role = Some(role);
                 self.recheck(key, row)
             }
             CleanStep::Recheck(key, row) => self.rechecked(key, row, result.child()?),
@@ -190,7 +194,7 @@ impl CleanBrokenOperation {
             limit,
             scan,
             now_ms: 0,
-            device: None,
+            role: None,
             info: None,
             step: CleanStep::Page,
             rows: VecDeque::new(),
@@ -253,15 +257,15 @@ impl CleanBrokenOperation {
     }
 
     fn recheck(&mut self, key: VersionKey, row: BrokenVersion) -> Turn<Cleaned> {
-        let Some(device) = self.device else {
-            let role = LocalUserOperation::new(self.scope.realm_id);
+        let Some(role) = self.role else {
+            let role = LocalRoleOperation::new(self.scope.realm_id);
             self.step = CleanStep::Role(key, row);
             return Ok(Next::Call(IoCall::child(role)));
         };
         let check = CheckVersionOperation::new(key.clone(), self.now_ms);
-        let check = match device {
-            true => check.for_device(),
-            false => check,
+        let check = match role {
+            NodeRole::Device => check.for_device(),
+            NodeRole::Server | NodeRole::Unknown => check,
         };
         self.step = CleanStep::Recheck(key, row);
         Ok(Next::Call(IoCall::child(check)))
@@ -275,8 +279,11 @@ impl CleanBrokenOperation {
         checked: Result<CheckOutcome, CheckVersionError>,
     ) -> Turn<Cleaned> {
         match checked {
-            // A realm holder may serve a device's version, and only a routed read could tell.
-            Ok(CheckOutcome::Broken(_)) if self.device == Some(true) => self.cleaned.kept += 1,
+            // Only a confirmed server deletes: a realm holder may serve a device's version, and
+            // a node of unknown role may be a device.
+            Ok(CheckOutcome::Broken(_)) if self.role != Some(NodeRole::Server) => {
+                self.cleaned.kept += 1;
+            }
             // A crate goes only by its own explicit delete, so the pin checks of its members
             // never depend on the order of the rows.
             Ok(CheckOutcome::Broken(_)) if row.version.metadata.contains_key(RELEASE_TAG) => {
@@ -419,6 +426,25 @@ impl CleanBrokenOperation {
         let row = (BROKEN_VERSION_KEYSPACE, key.to_bytes()?.into());
         self.step = CleanStep::Cleared(key, deleted);
         Ok(Next::Call(IoCall::Delete(vec![row])))
+    }
+}
+
+/// What this node may do with a broken version, by its kind in the realm config.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NodeRole {
+    Server,
+    Device,
+    /// Not confirmed: no net handle, no readable config, or a node the config does not list.
+    Unknown,
+}
+
+impl NodeRole {
+    fn of(kind: Option<RealmNodeKind>) -> Self {
+        match kind {
+            Some(RealmNodeKind::User { .. }) => Self::Device,
+            Some(RealmNodeKind::Server | RealmNodeKind::Management) => Self::Server,
+            None => Self::Unknown,
+        }
     }
 }
 
@@ -625,6 +651,17 @@ mod tests {
         IoResult::Child(ChildOutcome::new(result))
     }
 
+    /// The answer to the node role lookup.
+    fn role(kind: Option<RealmNodeKind>) -> IoResult {
+        answer::<_, IoError>(Ok(kind))
+    }
+
+    fn device() -> RealmNodeKind {
+        RealmNodeKind::User {
+            owner: Default::default(),
+        }
+    }
+
     fn bucket() -> BucketInfo {
         BucketInfo {
             group_id: Ulid::from_bytes([5; 16]),
@@ -674,7 +711,7 @@ mod tests {
     /// The same cleaner on a server node, now checking the copy again.
     fn rechecking(reason: BrokenReason) -> (CleanBrokenOperation, VersionKey) {
         let (mut clean, key) = authorized(broken_row(reason));
-        let turn = clean.next(answer::<_, IoError>(Ok(false)));
+        let turn = clean.next(role(Some(RealmNodeKind::Server)));
         assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
         (clean, key)
     }
@@ -840,13 +877,30 @@ mod tests {
     fn device_broken_kept() {
         // On a device a realm holder may serve the version, so nothing is deleted.
         let (mut clean, key) = authorized(broken_row(BrokenReason::MissingBlob));
-        let turn = clean.next(answer::<_, IoError>(Ok(true)));
+        let turn = clean.next(role(Some(device())));
         let check = CheckVersionOperation::new(key, 0).for_device();
         assert_eq!(turn, Ok(Next::Call(IoCall::child(check))));
         let broken = Ok(CheckOutcome::Broken(BrokenReason::MissingBlob));
         let turn = clean.next(answer::<_, CheckVersionError>(broken));
         let expected = Cleaned {
             kept: 1,
+            ..Cleaned::default()
+        };
+        assert_eq!(turn, Ok(Next::Done(expected)));
+    }
+
+    #[test]
+    fn unknown_role_kept() {
+        // A node the realm config does not list may be a device, so nothing is deleted.
+        let (mut clean, key) = authorized(broken_row(BrokenReason::MissingBlob));
+        let turn = clean.next(role(None));
+        let check = CheckVersionOperation::new(key, 0);
+        assert_eq!(turn, Ok(Next::Call(IoCall::child(check))));
+        let broken = Ok(CheckOutcome::Broken(BrokenReason::MissingBlob));
+        let turn = clean.next(answer::<_, CheckVersionError>(broken));
+        let expected = Cleaned {
+            kept: 1,
+            role_unknown: true,
             ..Cleaned::default()
         };
         assert_eq!(turn, Ok(Next::Done(expected)));
@@ -860,7 +914,7 @@ mod tests {
             .metadata
             .insert(RELEASE_TAG.to_string(), "6.0".to_string());
         let (mut clean, _) = authorized(row);
-        let turn = clean.next(answer::<_, IoError>(Ok(false)));
+        let turn = clean.next(role(Some(RealmNodeKind::Server)));
         assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
         let broken = Ok(CheckOutcome::Broken(BrokenReason::MissingBlob));
         let turn = clean.next(answer::<_, CheckVersionError>(broken));

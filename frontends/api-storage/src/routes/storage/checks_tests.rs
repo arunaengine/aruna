@@ -5,7 +5,7 @@
 use super::{BucketCheckQuery, CleanupQuery, clean_bucket_check, get_bucket_check, visible_page};
 use crate::auth::RealmAuth;
 use crate::error::ServerError;
-use crate::tests::storage_routing::{TestState, setup_state};
+use crate::tests::distributed::{BUCKET, Node, node_state};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BROKEN_VERSION_KEYSPACE};
@@ -20,6 +20,28 @@ use aruna_runner::driver::drive;
 use axum::extract::{Path, Query, State};
 use std::time::SystemTime;
 use ulid::Ulid;
+
+/// One node whose realm config lists it as a server, so its cleanup may delete.
+struct TestState {
+    state: std::sync::Arc<crate::server::state::ServerState>,
+    auth: AuthContext,
+    other_auth: AuthContext,
+    group_id: Ulid,
+    bucket: String,
+    _node: Node,
+}
+
+async fn setup_state() -> TestState {
+    let node = node_state().await;
+    TestState {
+        state: node.state.clone(),
+        auth: node.owner.clone(),
+        other_auth: node.stranger.clone(),
+        group_id: node.group_id,
+        bucket: BUCKET.to_string(),
+        _node: node,
+    }
+}
 
 async fn write(test: &TestState, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
     let event = (test.state.get_ctx().storage_handle)

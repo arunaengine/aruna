@@ -8,8 +8,7 @@ use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
 
 use crate::blob_node::{
-    BUCKET, TestContext, blob_files, put, read, realm_id, run, seed_config, setup_context, version,
-    write_value,
+    BUCKET, TestContext, blob_files, put, read, realm_id, run, setup_context, version, write_value,
 };
 use aruna_core::effects::StorageEffect;
 use aruna_core::keyspaces::{
@@ -66,7 +65,7 @@ async fn start_check(context: &TestContext) {
 async fn seed_owner(context: &TestContext) -> AuthContext {
     let storage = &context.driver.storage_handle;
     let actor = owner(context);
-    seed_config(storage, &actor).await.unwrap();
+    seed_role(context, RealmNodeKind::Server).await;
     let (group_id, realm) = (context.group_id, actor.realm_id);
     let realm_doc = RealmAuthorizationDocument::default_realm_doc(realm);
     let rules = GroupAuthorizationDocument::default_group_doc(actor.user_id, realm, group_id);
@@ -104,19 +103,14 @@ fn owner(context: &TestContext) -> Actor {
     }
 }
 
-/// Records this node in the realm config as a device of the bucket's creator.
-async fn seed_device(context: &TestContext) {
+/// Records this node in the realm config as `kind`, beside the fixture's server node.
+async fn seed_role(context: &TestContext, kind: RealmNodeKind) {
     let actor = owner(context);
     let node = context.driver.net_handle.as_ref().unwrap().node_id();
     let mut config = RealmConfigDocument::new(actor.realm_id, Vec::new(), 3);
     config.seed_default_placement();
     config.ensure_node(actor.node_id, RealmNodeKind::Server);
-    config.ensure_node(
-        node,
-        RealmNodeKind::User {
-            owner: actor.user_id,
-        },
-    );
+    config.ensure_node(node, kind);
     config.seed_job_control(actor.node_id, 0);
     let key = actor.realm_id.as_bytes().to_vec();
     let value = config.to_bytes(&actor).unwrap();
@@ -411,7 +405,10 @@ async fn device_keeps_versions() {
     assert_eq!(rows.len(), 2);
 
     let auth = seed_owner(&context).await;
-    seed_device(&context).await;
+    let device = RealmNodeKind::User {
+        owner: context.user_id,
+    };
+    seed_role(&context, device).await;
     let cleaned = drive(
         CleanBrokenOperation::new(&template(&context), &auth, None, (10, 100)),
         &context.driver,
