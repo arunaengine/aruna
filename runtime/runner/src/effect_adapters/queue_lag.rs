@@ -7,6 +7,8 @@ use std::future::Future;
 use std::time::Duration;
 
 use aruna_clock::unix_timestamp_millis;
+use aruna_core::admin_documents::AdminDocumentOperation;
+use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
 use aruna_core::effects::{IterStart, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
@@ -22,10 +24,11 @@ use aruna_storage::storage::handle::StorageHandle;
 const SCAN_SIZE: usize = 1_024;
 const SCAN_PAGE_LIMIT: usize = 8;
 const QUEUE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const ADMIN_PREFIX: &[u8] = b"document-sync-outbox-v1/admin-operation/";
 // Key prefixes of `outbox_key` (aruna-ops-identity), each with the bytes before the record's ULID:
 // admin keys put the origin node id (32 bytes) and the origin sequence (8 bytes) there.
 const OUTBOX_LAYOUTS: [(&[u8], usize); 3] = [
-    (b"document-sync-outbox-v1/admin-operation/", 32 + 8),
+    (ADMIN_PREFIX, 32 + 8),
     (b"document-sync-outbox-v1/delete/", 0),
     (b"document-sync-outbox-v1/upsert/", 0),
 ];
@@ -182,16 +185,16 @@ pub async fn probe_outbox_lag(
     let mut depth = 0usize;
     let mut capped = false;
     let mut oldest_record_ms: Option<u64> = None;
-    let mut unknown_keys = 0usize;
+    let mut skipped_rows = 0usize;
     let mut start_after: Option<ByteView> = None;
     for page in 0..SCAN_PAGE_LIMIT {
         let limit = first_page_limit(page, assume_active);
-        let (keys, next) =
+        let (rows, next) =
             iter_page(storage, SYNC_OUTBOX_KEYSPACE, start_after.take(), limit).await?;
-        depth += keys.len();
-        for key in &keys {
-            let Some(record_ms) = outbox_enqueued_ms(key) else {
-                unknown_keys += 1;
+        depth += rows.len();
+        for (key, value) in &rows {
+            let Some(record_ms) = row_enqueued_ms(key, value) else {
+                skipped_rows += 1;
                 continue;
             };
             oldest_record_ms =
@@ -201,14 +204,14 @@ pub async fn probe_outbox_lag(
             break;
         }
     }
-    // An age read from no key at all would look healthy, so the probe reports a failure.
-    if unknown_keys > 0 && oldest_record_ms.is_none() {
-        return Err(format!("no known layout in {unknown_keys} outbox keys"));
+    // An age read from no row at all would look healthy, so the probe reports a failure.
+    if skipped_rows > 0 && oldest_record_ms.is_none() {
+        return Err(format!("no enqueue time in {skipped_rows} outbox rows"));
     }
-    if unknown_keys > 0 {
+    if skipped_rows > 0 {
         warn!(
-            unknown_keys,
-            "Skipped document sync outbox keys of unknown layout"
+            skipped_rows,
+            "Skipped document sync outbox rows without an enqueue time"
         );
     }
     Ok(QueueLagSnapshot {
@@ -235,15 +238,15 @@ pub async fn probe_materialization_lag(
     let mut start_after: Option<ByteView> = None;
     for page in 0..SCAN_PAGE_LIMIT {
         let limit = first_page_limit(page, assume_active);
-        let (keys, next) = iter_page(
+        let (rows, next) = iter_page(
             storage,
             MATERIALIZATION_JOB_KEYSPACE,
             start_after.take(),
             limit,
         )
         .await?;
-        depth += keys.len();
-        for key in &keys {
+        depth += rows.len();
+        for (key, _) in &rows {
             // Job keys are prefixed with the big-endian due timestamp.
             let Some(due_at_ms) = due_prefix_ms(key) else {
                 continue;
@@ -327,7 +330,7 @@ async fn iter_page(
     key_space: &'static str,
     start_after: Option<ByteView>,
     limit: usize,
-) -> Result<(Vec<ByteView>, Option<ByteView>), String> {
+) -> Result<(Vec<(ByteView, ByteView)>, Option<ByteView>), String> {
     match storage
         .send_storage_effect(StorageEffect::Iter {
             key_space,
@@ -341,13 +344,31 @@ async fn iter_page(
         Event::Storage(StorageEvent::IterResult {
             values,
             next_start_after,
-        }) => Ok((
-            values.into_iter().map(|(key, _)| key).collect(),
-            next_start_after,
-        )),
+        }) => Ok((values, next_start_after)),
         Event::Storage(StorageEvent::Error { error }) => Err(error.to_string()),
         other => Err(format!("unexpected storage event: {other:?}")),
     }
+}
+
+/// The enqueue time of an outbox row. Upsert and delete keys hold a minted ULID. Admin rows are
+/// decoded: a recovered row was enqueued at its incarnation, and a distribution row an older
+/// release queued under its event's hashed id holds no time.
+fn row_enqueued_ms(key: &[u8], value: &[u8]) -> Option<u64> {
+    let key_ms = outbox_enqueued_ms(key)?;
+    if !key.starts_with(ADMIN_PREFIX) {
+        return Some(key_ms);
+    }
+    let record: DocumentOutboxRecord = postcard::from_bytes(value).ok()?;
+    if let Some(incarnation) = record.incarnation {
+        return Some(incarnation.timestamp_ms());
+    }
+    let DocumentOutboxEvent::AdminOperation { event, .. } = &record.event else {
+        return Some(key_ms);
+    };
+    let AdminDocumentOperation::DistributionPublished { .. } = event.op else {
+        return Some(key_ms);
+    };
+    (event.event_id != record.outbox_id).then_some(key_ms)
 }
 
 /// The enqueue time of an outbox key: the timestamp of the record's ULID, which follows the

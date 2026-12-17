@@ -632,7 +632,9 @@ async fn probe_ignores_target() {
     );
     let mut unknown = b"unknown-layout/".to_vec();
     unknown.extend_from_slice(&Ulid::from_parts(2, 0).to_bytes());
-    write_raw_record(&storage, outbox_key(&admin).to_vec(), Vec::new()).await;
+    // The probe decodes admin rows, so this one holds its real value.
+    let admin_row = postcard::to_allocvec(&admin).expect("admin row encodes");
+    write_raw_record(&storage, outbox_key(&admin).to_vec(), admin_row).await;
     write_raw_record(&storage, unknown, Vec::new()).await;
 
     let first = probe_outbox_lag(&storage, true)
