@@ -30,6 +30,7 @@ fn asked<T: std::fmt::Debug, E: std::fmt::Debug>(turn: &Result<Next<T>, E>) -> &
     }
 }
 
+use super::fingerprint::reference_fingerprint;
 use super::scope::{MAX_SCOPE_VERSIONS, ReplicateScopeState, SavedPlace, ScopeResume};
 use super::sync::{SyncTransferContext, target_key};
 use super::{
@@ -1656,6 +1657,54 @@ fn read_drift_skips() {
         effects,
         Ok(Next::Done(ReplicationSuboperationResult::Skipped))
     );
+}
+
+// A delivery row with an unchanged fingerprint ends live replication, while a backfill goes on
+// to materialize the reference and ask the target, which may have lost its copy.
+#[test]
+fn backfill_asks_target() {
+    let delivered = |mode| {
+        let mut sync = reference_sync();
+        sync.reference_intent = false;
+        let request = request_with_mode(Ulid::generate(), mode);
+        let mut op = ReplicateObjectOperation::new(request).with_sync(sync);
+        op.first().unwrap();
+        op.next(row(Some(
+            reference_blob_version().to_bytes().unwrap().into(),
+        )))
+        .unwrap();
+        let access = ResolvedSourceAccess::OpenDal {
+            kind: SourceConnectorKind::Http,
+            config: HashMap::new(),
+            path: "ref/file.txt".to_string(),
+            version: None,
+        };
+        op.next(event_result(Event::SubOperation(
+            SubOperationEvent::VersionAccessResolved {
+                result: Box::new(Ok(access)),
+            },
+        )))
+        .unwrap();
+        op.next(plain_settings()).unwrap();
+        let metadata = reference_cached_metadata();
+        let handling = ReferenceHandling::Materialize;
+        let fingerprint = reference_fingerprint(&metadata, handling).unwrap();
+        let state = op.next(event_result(Event::staging(
+            StagingSourceEvent::HeadResult { metadata },
+        )));
+        assert!(matches!(&state, Ok(Next::Call(IoCall::Read(_)))));
+        op.next(row(Some(fingerprint.to_vec().into())))
+    };
+
+    assert_eq!(
+        delivered(ReplicationMode::Live),
+        Ok(Next::Done(ReplicationSuboperationResult::Skipped))
+    );
+    // The routing load that leads to reading the source and negotiating with the target.
+    assert!(matches!(
+        delivered(ReplicationMode::OnDemand),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
 }
 
 // A source without validators is still materialized when recorded digests check the write.

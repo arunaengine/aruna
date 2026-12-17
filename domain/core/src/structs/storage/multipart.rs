@@ -71,6 +71,7 @@ pub struct MultipartUpload {
     pub created_at: SystemTime,
     pub status: MultipartUploadStatus,
     pub checksum_hint: Option<MultipartChecksumHint>,
+    #[serde(serialize_with = "crate::ordered::map")]
     pub metadata: HashMap<String, String>,
     /// Refs inherited from the sources parts were copied from, canonically
     /// sorted. The completed object unions them with the destination default,
@@ -419,6 +420,7 @@ impl MultipartObjectSummary {
         struct StoredSummary<'a> {
             checksum_type: MultipartChecksumType,
             part_count: usize,
+            #[serde(serialize_with = "crate::ordered::map")]
             composite_hashes: &'a HashMap<String, Vec<u8>>,
         }
 
@@ -452,6 +454,7 @@ impl MultipartObjectSummary {
 pub struct MultipartObjectPart {
     pub part_number: u16,
     pub size: u64,
+    #[serde(serialize_with = "crate::ordered::map")]
     pub hashes: HashMap<String, Vec<u8>>,
 }
 

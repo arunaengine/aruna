@@ -772,7 +772,9 @@ impl fmt::Display for RealmId {
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct RealmAuthorizationDocument {
     pub realm_id: RealmId,
+    #[serde(serialize_with = "crate::ordered::map")]
     pub roles: HashMap<RoleId, Role>,
+    #[serde(serialize_with = "crate::ordered::map_of_sets")]
     pub operation_restrictions: HashMap<RealmLevelOperation, HashSet<Ulid>>,
 }
 
@@ -805,7 +807,7 @@ impl RealmAuthorizationDocument {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RealmLevelOperation {
     CreateGroup,
     ListGroups,

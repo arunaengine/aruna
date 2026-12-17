@@ -21,7 +21,9 @@ pub struct User {
     pub user_id: UserId,
     pub name: String,
     pub subject_ids: Vec<String>,
+    #[serde(serialize_with = "crate::ordered::set")]
     pub alias_user_ids: HashSet<UserId>,
+    #[serde(serialize_with = "crate::ordered::map")]
     pub attributes: HashMap<String, String>,
 }
 

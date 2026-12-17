@@ -18,6 +18,7 @@ pub struct Group {
     pub display_name: String,
     pub group_id: GroupId,
     pub realm_id: RealmId,
+    #[serde(serialize_with = "crate::ordered::set")]
     pub roles: HashSet<RoleId>,
     pub owner: UserId,
 }
@@ -46,6 +47,7 @@ pub fn owner_group_prefix(owner: UserId) -> Vec<u8> {
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct GroupAuthorizationDocument {
     pub group_id: GroupId,
+    #[serde(serialize_with = "crate::ordered::map")]
     pub roles: HashMap<RoleId, Role>,
     /// Deny-only CEL request policies scoped to this group, evaluated after the
     /// realm set. Either scope may deny; neither may grant.

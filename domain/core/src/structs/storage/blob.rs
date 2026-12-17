@@ -453,6 +453,7 @@ pub struct BackendLocation {
     pub partial: bool,
     /// Size of the original bytes; `stored_size` is what the backend holds.
     pub blob_size: u64,
+    #[serde(serialize_with = "crate::ordered::map")]
     pub hashes: HashMap<String, Vec<u8>>,
 }
 
@@ -1224,6 +1225,7 @@ pub struct BlobVersion {
     pub created_at: SystemTime,
     pub created_by: UserId,
     pub state: BlobVersionState,
+    #[serde(serialize_with = "crate::ordered::map")]
     pub metadata: HashMap<String, String>,
     /// The authenticated node that published this version. Set for replicated
     /// versions so the record is accountable to the asserting node rather than
