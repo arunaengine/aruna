@@ -365,8 +365,8 @@ async fn second_copy_kept() {
 
 #[tokio::test]
 async fn disabled_link_kept() {
-    // The linked second file of a lost version stays readable on its disabled storage. The test
-    // node holds no credentials for that storage, so the probe cannot tell and the version stays.
+    // The linked second file of a lost version stays readable on its disabled storage; its
+    // registration alone keeps the version.
     let context = setup_context().await;
     let lost = put(&context, "genes/b.faa.gz", b"lost research data").await;
     lose_blob(&context, "genes/b.faa.gz", lost).await;

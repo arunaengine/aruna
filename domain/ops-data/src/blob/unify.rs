@@ -528,9 +528,11 @@ impl DuplicatesOperation {
         }
     }
 
-    fn twins_of(&self, content: &([u8; 32], Vec<u8>)) -> Vec<SecondCopy> {
+    fn twins_of(&self, (hash, backend): &([u8; 32], Vec<u8>)) -> Vec<SecondCopy> {
         (self.twins.iter())
-            .filter(|(file, ..)| holds_content(file, content))
+            .filter(|(file, ..)| {
+                file.get_blake3() == Some(&hash[..]) && file.backend.key_bytes() == *backend
+            })
             .cloned()
             .collect()
     }
@@ -576,7 +578,7 @@ impl DuplicatesOperation {
                 continue;
             };
             let location = BackendLocation::from_bytes(&row)?;
-            if !usable_file(&location) {
+            if !location.is_external() || location.staging || location.partial {
                 continue;
             }
             let known = files
@@ -739,43 +741,25 @@ fn content_groups(versions: Vec<Reader>) -> Result<Groups, MigrationError> {
     let mut groups: Groups = BTreeMap::new();
     for (id, value) in versions {
         let version = BlobVersion::from_bytes(&value)?;
-        let Some((group, file)) = linked_content(&version) else {
+        let BlobVersionState::Materialized {
+            blob_hash,
+            backend: backend @ BackendRef::Group(_),
+            encoding,
+            ..
+        } = &version.state
+        else {
             continue;
         };
+        // An import's shared raw copy is one file for all its readers.
+        let file = match encoding {
+            EncodingClass::Plain { location } => *location,
+            EncodingClass::Raw => Ulid::nil(),
+            _ => continue,
+        };
+        let group = (*blob_hash, backend.key_bytes());
         groups.entry(group).or_default().push((id, value, file));
     }
     Ok(groups)
-}
-
-/// The content and tenant storage of a version with a linked or shared raw file, and the file
-/// it reads: nil for an import's shared raw copy, which is one file for all its readers.
-pub(crate) fn linked_content(version: &BlobVersion) -> Option<(([u8; 32], Vec<u8>), Ulid)> {
-    let BlobVersionState::Materialized {
-        blob_hash,
-        backend: backend @ BackendRef::Group(_),
-        encoding,
-        ..
-    } = &version.state
-    else {
-        return None;
-    };
-    let file = match encoding {
-        EncodingClass::Plain { location } => *location,
-        EncodingClass::Raw => Ulid::nil(),
-        _ => return None,
-    };
-    Some(((*blob_hash, backend.key_bytes()), file))
-}
-
-/// Whether a version's location names a finished linked file the copy unification may use.
-pub(crate) fn usable_file(location: &BackendLocation) -> bool {
-    location.is_external() && !location.staging && !location.partial
-}
-
-/// Whether `file` holds the content's hash on the storage it names.
-pub(crate) fn holds_content(file: &BackendLocation, content: &([u8; 32], Vec<u8>)) -> bool {
-    let (hash, backend) = content;
-    file.get_blake3() == Some(&hash[..]) && file.backend.key_bytes() == *backend
 }
 
 /// The file a key keeps. A plain name is kept, one a version read before a second copy first; a
