@@ -50,6 +50,8 @@ pub(crate) fn read_error(error: GetObjectError) -> VfsError {
         GetObjectError::GovernedUnavailable | GetObjectError::HolderAccessDenied => {
             VfsError::Denied
         }
+        // A linked file with other bytes than the version stays so; no retry clears it.
+        error @ GetObjectError::FileChanged => VfsError::Storage(error.to_string()),
         // A quarantined copy fails closed inside the read; its refusal names it.
         other => match other.to_string() {
             text if text.to_ascii_lowercase().contains("quarantin") => VfsError::Quarantined,

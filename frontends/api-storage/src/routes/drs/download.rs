@@ -71,7 +71,7 @@ redirected here stands in for the caller's bearer token.
         (status = 403, description = "An authenticated caller lacks READ, or the download ticket is refused; an anonymous caller gets 404 instead, so existence stays hidden", body = DrsErrorPayload),
         (status = 404, description = "No such object, an anonymous caller may not read it, or the recorded reference observation is no longer served by its source", body = DrsErrorPayload),
         (status = 409, description = "Reference binding reached its automatic advance limit, or more than one distributed bucket holds the version id", body = DrsErrorPayload),
-        (status = 412, description = "The recorded reference source no longer matches its checksum", body = DrsErrorPayload),
+        (status = 412, description = "The recorded reference source no longer matches its checksum, or a linked file changed outside Aruna", body = DrsErrorPayload),
         (
             status = 429,
             description = "The caller's per-user or per-IP download slots are exhausted; retry",
@@ -132,7 +132,7 @@ no-store`) to the holder chosen to serve them. Bucket and prefix ids name no obj
         (status = 403, description = "An authenticated caller lacks READ, or the download ticket is refused", body = DrsErrorPayload),
         (status = 404, description = "No such object, an anonymous caller may not read it, or the recorded reference observation is no longer served by its source", body = DrsErrorPayload),
         (status = 409, description = "Reference binding reached its automatic advance limit, or more than one distributed bucket holds the version id", body = DrsErrorPayload),
-        (status = 412, description = "The recorded reference source no longer matches its checksum", body = DrsErrorPayload),
+        (status = 412, description = "The recorded reference source no longer matches its checksum, or a linked file changed outside Aruna", body = DrsErrorPayload),
         (
             status = 429,
             description = "The caller's per-user or per-IP download slots are exhausted; retry",
@@ -310,6 +310,10 @@ pub(super) fn download_error(error: GetObjectError) -> Response {
         GetObjectError::ReferenceChecksumMismatch => drs_error(
             StatusCode::PRECONDITION_FAILED,
             "the reference source no longer matches its recorded checksum",
+        ),
+        GetObjectError::FileChanged => drs_error(
+            StatusCode::PRECONDITION_FAILED,
+            "the linked file changed outside Aruna",
         ),
         GetObjectError::ReferenceAdvanceExhausted => drs_error(
             StatusCode::CONFLICT,
