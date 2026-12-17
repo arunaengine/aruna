@@ -325,6 +325,22 @@ async fn split_parent_waits() {
     assert!(opened(&handle, Some("m")).await, "the child opens");
 }
 
+/// A delayed admission names a parent whose children a later admission already opened here;
+/// the parent's upper index slot names its upper child, so the parent does not open again.
+#[tokio::test]
+async fn split_parent_stays() {
+    let (_dir, handle) = open();
+    bucket(&handle, member_id(), 42, 42).await;
+    run(&handle, true).await.unwrap();
+    let parent = range(12, "", None);
+    let mut delayed = config();
+    (delayed.ranges, delayed.sizes) = (vec![parent.clone()], vec![empty(parent.range_id)]);
+    let refused = run_with(&handle, delayed, true).await;
+    assert_eq!(refused, Err(AdmitError::Retired(parent.range_id)));
+    let row = account_key(set_id(), parent.range_id);
+    assert!(get(&handle, RANGE_ACCOUNT_KEYSPACE, row).await.is_none(), "nothing reopens");
+}
+
 /// A record that lags the admission names only the direct parent of a range; the admission's
 /// own ancestry still finds the unsplit grandparent here, so nothing opens.
 #[tokio::test]
@@ -615,7 +631,7 @@ fn first_read(config: &AdmitConfig, member: Ulid) -> IoResult {
     let mut values: Vec<Option<Value>> =
         vec![Some(info.to_bytes().unwrap().into()), Some(creation.into())];
     values.extend([None, None]);
-    values.extend(config.ranges.iter().map(|_| None));
+    values.extend(config.ranges.iter().flat_map(|_| [None, None]));
     values.push(None);
     IoResult::Values(values)
 }

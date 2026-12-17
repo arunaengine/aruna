@@ -13,12 +13,15 @@ use aruna_core::events::{Event, NetEvent, StatementSignEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     BUCKET_CREATION_KEYSPACE, CAPACITY_RESERVATION_KEYSPACE, DISTRIBUTION_FENCE_KEYSPACE,
-    DISTRIBUTION_KEYSPACE, RANGE_ACCOUNT_KEYSPACE, S3_BUCKET_KEYSPACE, USAGE_STATS_KEYSPACE,
+    DISTRIBUTION_KEYSPACE, RANGE_ACCOUNT_KEYSPACE, RANGE_INDEX_KEYSPACE, S3_BUCKET_KEYSPACE,
+    USAGE_STATS_KEYSPACE,
 };
 use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BucketInfo, incarnation};
-use aruna_core::structs::storage::distribution::accounting::{RangeAccount, account_key};
+use aruna_core::structs::storage::distribution::accounting::{
+    RangeAccount, RangeSlot, account_key, slot_key,
+};
 use aruna_core::structs::storage::distribution::capacity::{
     MemberNeed, MemberReservation, RangeSize, member_need,
 };
@@ -100,8 +103,8 @@ pub enum AdmitError {
     )]
     Reclaiming(Ulid),
     #[error(
-        "the admission names range {0}, which this node's record shows as split; retry the \
-         admission with the current record"
+        "the admission names range {0}, which this node already split; retry the admission \
+         with the current record"
     )]
     Retired(Ulid),
 }
@@ -220,6 +223,10 @@ impl AdmitOperation {
             let key = account_key(self.config.set_id, range.range_id);
             (RANGE_ACCOUNT_KEYSPACE, Key::from(key))
         }));
+        reads.extend(self.config.ranges.iter().map(|range| {
+            let key = slot_key(self.config.set_id, range.upper.as_deref());
+            (RANGE_INDEX_KEYSPACE, Key::from(key))
+        }));
         // Incomplete usage counters never count as free capacity.
         reads.push((USAGE_STATS_KEYSPACE, Key::from(USAGE_REBUILD_KEY.to_vec())));
         IoCall::Read(reads)
@@ -250,11 +257,19 @@ impl AdmitOperation {
         let config = &self.config;
         let copied = |range: &KeyRange| (config.fills.iter()).any(|f| f.range_id == range.range_id);
         let (mut missing, mut grown) = (Vec::new(), Vec::new());
-        for (range, account) in config.ranges.iter().zip(values) {
+        for (range, account) in config.ranges.iter().zip(values.by_ref()) {
             match account {
                 None => missing.push(range.clone()),
                 Some(_) if copied(range) => grown.push(range.clone()),
                 Some(_) => {}
+            }
+        }
+        // A missing range whose upper index slot names a narrower range was split here already.
+        for (range, slot) in config.ranges.iter().zip(values) {
+            let slot = slot.as_deref().map(RangeSlot::from_bytes).transpose()?;
+            let split = slot.is_some_and(|slot| slot.lower > range.lower);
+            if split && missing.contains(range) {
+                return Err(AdmitError::Retired(range.range_id));
             }
         }
         let statement = match config.fills.is_empty() {
