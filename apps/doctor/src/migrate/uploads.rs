@@ -14,8 +14,15 @@ use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
 use std::collections::BTreeSet;
 use ulid::Ulid;
 
-/// Upload records before the seal plan of encrypted uploads, and before the provider upload.
-const UPLOAD_LAYOUTS: [Layout; 2] = [&[("MultipartUpload", 15)], &[("MultipartUpload", 14)]];
+/// Upload records before the seal plan of encrypted uploads, the provider upload, the completion
+/// lease, the subject generation and the placement policies.
+const UPLOAD_LAYOUTS: [Layout; 5] = [
+    &[("MultipartUpload", 15)],
+    &[("MultipartUpload", 14)],
+    &[("MultipartUpload", 13)],
+    &[("MultipartUpload", 12)],
+    &[("MultipartUpload", 11)],
+];
 /// Part records before the sealed piece, and before the provider ETag.
 const PART_LAYOUTS: [Layout; 2] = [&[("MultipartPart", 4)], &[("MultipartPart", 3)]];
 
@@ -183,12 +190,13 @@ mod tests {
         assert_eq!(again.unknown_rows, output.unknown_rows);
     }
 
-    // Uploads before the seal plan or the provider upload and parts before the sealed piece or
-    // the provider ETag are stale: they go with their blobs, and the run takes the new number.
+    // Uploads and parts of older known layouts are stale: they go with the blobs of the parts,
+    // and the run takes the new layout number.
     #[test]
     fn deletes_older_uploads() {
         let (before_seal, before_provider) = (Ulid::from(7), Ulid::from(8));
-        // Each field a layout lacks is a trailing `None` here, one zero byte.
+        let before_policy = Ulid::from(9);
+        // Each field a layout lacks is a trailing none, zero or empty value here, one zero byte.
         let older = |mut bytes: Vec<u8>, lacking: usize| {
             bytes.truncate(bytes.len() - lacking);
             bytes
@@ -196,6 +204,7 @@ mod tests {
         let encoded = |upload_id| upload(upload_id).to_bytes().expect("encodes");
         let seal_row = older(encoded(before_seal), 1);
         let provider_row = older(encoded(before_provider), 2);
+        let policy_row = older(encoded(before_policy), 5);
         let temp = tempfile::tempdir().expect("temporary directory");
         let path = temp.path().join("db");
         write(
@@ -204,6 +213,7 @@ mod tests {
             vec![
                 (&before_seal.to_bytes(), seal_row),
                 (&before_provider.to_bytes(), provider_row),
+                (&before_policy.to_bytes(), policy_row),
             ],
         );
         let part = MultipartPart {
@@ -230,7 +240,7 @@ mod tests {
         assert_eq!(output.layout_after, Some(LAYOUT_NUMBER));
         assert_eq!(
             (output.uploads_deleted, output.upload_parts_deleted),
-            (2, 2)
+            (3, 2)
         );
         assert!(read(&path, UPLOAD_KEYSPACE).is_empty());
         assert!(read(&path, UPLOAD_PART_KEYSPACE).is_empty());
