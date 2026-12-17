@@ -408,7 +408,9 @@ on the owning group's admin path, as for the bucket's storage settings.
   registrations are found among the import rows a key rename moved to the key, and among the rows
   of the bucket's linked storages whose path starts with a path the rule gives the key: its
   imported file, or a file of its current or an earlier write pattern, so a tagged copy counts as
-  well. A key inside a folder of a discovery mapping keeps its versions, because its files may
+  well. A path comes from the key without the rule's key prefix, as for an upload, and from the
+  whole key, as for a file the import found.
+  A key inside a folder of a discovery mapping keeps its versions, because its files may
   have any path. Without a record of its copy (`missing_record`) any registration keeps it, its
   own included. The cleanup asks no storage about these places, and a lookup that fails keeps the
   version. The lookup runs again in the delete's own transaction, so a place an import records

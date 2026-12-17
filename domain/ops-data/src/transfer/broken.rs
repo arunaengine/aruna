@@ -637,10 +637,9 @@ impl OtherCopiesOperation {
         }
     }
 
-    /// Reads the mapping and the earlier patterns of each rule that may hold a file of the key.
+    /// Reads the mapping and the earlier patterns of each rule of the bucket, as discovery may
+    /// give any of them a file of the key.
     fn read_layouts(&mut self) -> Turn<bool> {
-        let key = &self.key.key;
-        self.rules.retain(|rule| key.starts_with(&rule.key_prefix));
         if self.rules.is_empty() {
             return Ok(Next::Done(false));
         }
@@ -664,22 +663,31 @@ impl OtherCopiesOperation {
         let (key, id) = (self.key.key.as_str(), self.key.version_id);
         let (pairs, _) = values.as_chunks::<2>();
         for (rule, stored) in self.rules.iter().zip(pairs) {
-            let rest = key.strip_prefix(&rule.key_prefix).unwrap_or_default();
+            // An upload's path drops the rule's key prefix; discovery names a key without it.
+            let rests: Vec<&str> = [key.strip_prefix(&rule.key_prefix), Some(key)]
+                .into_iter()
+                .flatten()
+                .collect();
             let mapping = stored[0].as_deref().map(DiscoveryRules::from_bytes);
             let mapping = mapping.transpose()?.unwrap_or_default().rules;
-            if mapping.iter().any(|item| rest.starts_with(&item.folder)) {
+            let mapped = |rest: &&str| mapping.iter().any(|item| rest.starts_with(&item.folder));
+            if rests.iter().any(mapped) {
                 return Ok(Next::Done(true));
             }
-            let imported = format!("{}{rest}", rule.backend_prefix);
-            let mut paths = vec![(imported, rule.backend_id)];
+            let imported =
+                |rest: &&str| (format!("{}{rest}", rule.backend_prefix), rule.backend_id);
+            let mut paths: Vec<_> = rests.iter().map(imported).collect();
             let earlier = read_patterns(stored[1].as_deref())?;
             for write_pattern in std::iter::once(rule.write_pattern.clone()).chain(earlier) {
                 let written = BackendImport {
                     write_pattern,
+                    key_prefix: String::new(),
                     ..rule.clone()
                 };
-                if let Some(path) = written.plain_path(key, id) {
-                    paths.push((path, written.write_backend()));
+                for rest in &rests {
+                    if let Some(path) = written.plain_path(rest, id) {
+                        paths.push((path, written.write_backend()));
+                    }
                 }
             }
             for (path, backend) in paths {
@@ -1395,6 +1403,27 @@ mod tests {
         ];
         assert_eq!(turn, Ok(Next::Call(IoCall::Read(reads))));
         layouts(&mut copies, None).unwrap();
+        let copied = format!("raw/genes/a.faa~{}", Ulid::from_bytes([7; 16]));
+        let found = imported(&mut copies, vec!["raw/genes/a.faa", copied.as_str()]);
+        assert_eq!(found, Ok(Next::Done(true)));
+    }
+
+    #[test]
+    fn discovered_copy_kept() {
+        // Discovery found a tagged copy and named its key without the rule's upload prefix.
+        let own = location("raw/genes/a.faa", 7);
+        let mut rule = import_rule();
+        rule.key_prefix = "uploads/".to_string();
+        let version = linked_version(4, Some("raw/genes/a.faa"));
+        let mut copies = OtherCopiesOperation::new(&version_key(7), &version, vec![rule]);
+        copies.first().unwrap();
+        let row = Value::from(own.to_bytes().unwrap());
+        copies.next(IoResult::Values(vec![Some(row)])).unwrap();
+        managed(&mut copies, vec![own.clone()]).unwrap();
+        linked(&mut copies, Vec::new()).unwrap();
+        paged(&mut copies, vec![(7, version)], None).unwrap();
+        let turn = layouts(&mut copies, None);
+        assert_eq!(turn, Ok(Next::Call(scan("raw/genes/a.faa"))));
         let copied = format!("raw/genes/a.faa~{}", Ulid::from_bytes([7; 16]));
         let found = imported(&mut copies, vec!["raw/genes/a.faa", copied.as_str()]);
         assert_eq!(found, Ok(Next::Done(true)));
