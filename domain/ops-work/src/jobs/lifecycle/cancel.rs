@@ -8,7 +8,7 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, ExecutionSignEvent, NetEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::jobs::{JobRequest, JobResponse};
+use aruna_core::jobs::{JobEffect, JobEvent, JobRequest, JobResponse};
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::family::{
@@ -632,8 +632,8 @@ impl CancelRunsOperation {
 }
 
 /// Requests cancellation of one local physical row and answers whether the drain must look at
-/// it. A settled or pruned row is a no-op, a repeated request leaves the row untouched, and a
-/// failed write is an error. A pending terminal publication is retried by the settle timer.
+/// it. A settled or pruned row is a no-op and a repeat leaves the row untouched. A failed write
+/// signals the row's running attempt, then fails. The settle timer retries a publication.
 #[derive(Debug, PartialEq)]
 pub struct FlagRunOperation {
     physical: JobId,
@@ -647,6 +647,8 @@ enum FlagStep {
     Request,
     Publish,
     Timer,
+    /// The runtime signal of a row whose flag was lost, then that failure.
+    Signal(IoError),
 }
 
 impl Operation for FlagRunOperation {
@@ -660,7 +662,7 @@ impl Operation for FlagRunOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
         let physical = self.physical;
-        match self.step {
+        match std::mem::replace(&mut self.step, FlagStep::Request) {
             FlagStep::Request => match result.child::<CancelRequestOutcome, JobMutationError>()? {
                 Ok(CancelRequestOutcome::Cancelled(record)) => {
                     self.step = FlagStep::Publish;
@@ -676,7 +678,7 @@ impl Operation for FlagRunOperation {
                 }
                 Err(error) => {
                     warn!(job_id = %physical, error = %error, "Local execution cancel flag failed");
-                    Err(IoError::Storage(StorageError::WriteError(
+                    self.signal(IoError::Storage(StorageError::WriteError(
                         error.to_string(),
                     )))
                 }
@@ -703,6 +705,13 @@ impl Operation for FlagRunOperation {
                     got: "another task event",
                 }),
             },
+            FlagStep::Signal(error) => match result.event()? {
+                Event::Job(JobEvent::CancelRequested { .. }) => Err(error),
+                _ => Err(IoError::Unexpected {
+                    expected: "JobEvent::CancelRequested",
+                    got: "another event",
+                }),
+            },
         }
     }
 }
@@ -715,6 +724,15 @@ impl FlagRunOperation {
             now_ms,
             step: FlagStep::Request,
         }
+    }
+
+    /// No lease renewal sees a flag that was not written, so the running attempt is signalled.
+    fn signal(&mut self, error: IoError) -> Result<Next<bool>, IoError> {
+        self.step = FlagStep::Signal(error);
+        let request = JobEffect::RequestCancel {
+            job_id: self.physical,
+        };
+        Ok(Next::Call(effect_call(Effect::Job(request))))
     }
 }
 
@@ -821,7 +839,7 @@ mod tests {
         );
     }
 
-    // A cancel write that lost every conflict retry is passed on as a failure.
+    // A cancel write that lost every conflict retry signals the running attempt, then fails.
     #[test]
     fn flag_failure_passed() {
         let mut store = set_cancel_requested(job(), 5);
@@ -838,10 +856,19 @@ mod tests {
         let mut operation = flag();
         operation.first().expect("the request starts");
         let failed = Err::<CancelRequestOutcome, _>(exhausted);
-        assert_eq!(
-            operation.next(child(failed)),
-            Err(IoError::Storage(written))
-        );
+        let signal = operation.next(child(failed));
+        assert_eq!(signal, Ok(Next::Call(signal_call())));
+        let failure = Err(IoError::Storage(written));
+        assert_eq!(operation.next(signalled()), failure);
+    }
+
+    fn signal_call() -> IoCall {
+        effect_call(Effect::Job(JobEffect::RequestCancel { job_id: job() }))
+    }
+
+    fn signalled() -> IoResult {
+        let answer = JobEvent::CancelRequested { signalled: true };
+        IoResult::Event(Box::new(Event::Job(answer)))
     }
 
     // A terminal row is published, and a pending publication arms the settle timer.
