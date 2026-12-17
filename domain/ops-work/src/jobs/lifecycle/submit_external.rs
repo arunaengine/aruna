@@ -12,6 +12,7 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::FAMILY_RECORD_KEYSPACE;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
+use aruna_core::placement::holds_placement;
 use aruna_core::structs::execution::job::family::{JobFamilyId, SubmissionId};
 use aruna_core::structs::execution::job::input::ExecutionSpec;
 use aruna_core::structs::execution::job::local::WorkspaceMode;
@@ -21,7 +22,7 @@ use aruna_core::structs::execution::workflow_run::PrecapturedInput;
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, SessionRef};
 use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
-use aruna_core::structs::placement::record::LabelMatch;
+use aruna_core::structs::placement::record::{LabelMatch, PlacementRef};
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::user::id::UserId;
 
@@ -50,6 +51,10 @@ use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation
 /// The key namespace of workflow task children. Only a workflow task submits a key in it, so no
 /// caller's request is ever adopted as a task's child.
 pub const WORKFLOW_KEY_PREFIX: &str = "workflow-task/";
+
+/// Why a realm server refuses a run, or the child of a run's task, when it holds no family shard.
+pub(crate) const NO_FAMILY_SHARD: &str =
+    "this node holds no job family shard; start the run on another realm server";
 
 /// This node as a submission sees it: its identity, its clock and its fresh heartbeats.
 #[derive(Clone, Debug, PartialEq)]
@@ -386,6 +391,7 @@ impl SubmitExternalOperation {
 
     /// Takes the first variant that names a family here already, as an earlier submission
     /// admitted it under the placement of its time, else the first variant this node holds.
+    /// A node that holds none refuses the child, which no other node takes without a token.
     fn find_variant(
         &mut self,
         config: RealmConfigDocument,
@@ -394,8 +400,10 @@ impl SubmitExternalOperation {
     ) -> SubmitNext {
         let Some((_, submission_id)) = variants.get(index) else {
             let local = self.node()?.local;
-            if let Some(held) = held_key(&config, local, &variants) {
-                self.submission.scope = SubmissionScope::Keyed(held);
+            match held_key(&config, local, &variants) {
+                Some(held) => self.submission.scope = SubmissionScope::Keyed(held),
+                None if !variants.is_empty() => return Err(unavailable(NO_FAMILY_SHARD)),
+                None => {}
             }
             return self.guard_writes(config);
         };
@@ -599,6 +607,21 @@ fn held_key(
         view.is_some_and(|view| view.holds(local))
     });
     held.map(|(key, _)| key.clone())
+}
+
+/// Whether the realm places job families and `local` holds none of their shards, so a workflow
+/// task here could not admit its child.
+pub(crate) fn lacks_family_shard(config: &RealmConfigDocument, local: NodeId) -> bool {
+    let Some(strategy) = config.strategy(&config.family_strategy_id) else {
+        return false;
+    };
+    !(0..strategy.shard_count).any(|shard| {
+        let placement = PlacementRef {
+            strategy_id: strategy.strategy_id,
+            shard,
+        };
+        holds_placement(config, &placement, local)
+    })
 }
 
 #[cfg(test)]
@@ -1269,7 +1292,8 @@ mod tests {
     }
 
     // A node outside the family of a key forwards it, and without the caller's token the forward
-    // refuses; a local family moves the key to a variant held here and admits it here.
+    // refuses; a local family moves the key to a variant held here and admits it here, and a
+    // node that holds no family shard refuses the child with the reason.
     #[test]
     fn prefers_held_family() {
         let mut config = realm(&(1..=5).map(node).collect::<Vec<_>>());
@@ -1330,9 +1354,16 @@ mod tests {
         let admit = ingress.admission(&request, &identity, &config, &mut mint, None);
         let admit = admit.expect("this node admits");
         assert_eq!(held.next(manifest()), Ok(Next::Call(IoCall::child(admit))));
-        // A node that holds no family shard keeps the key and forwards as before.
-        let variants = key_variants(&config, user(), "k");
-        assert_eq!(held_key(&config, node(9), &variants), None);
+        let outside = IngressNode {
+            local: node(9),
+            ..local_ingress()
+        };
+        let mut outsider =
+            SubmitExternalOperation::new(submission(None), Some(outside)).local_family(true);
+        calls_child(outsider.first());
+        let asked = outsider.next(child(Ok::<_, GetConfigError>(config.clone())));
+        let refused = lookups(&mut outsider, asked, None);
+        assert_eq!(refused, Err(unavailable(NO_FAMILY_SHARD)));
     }
 
     // A caller's key in the workflow task namespace is refused before anything is read, so no

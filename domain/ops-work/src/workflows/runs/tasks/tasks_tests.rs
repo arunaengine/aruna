@@ -931,6 +931,114 @@ fn follows_child_here() {
     assert_eq!(stop.next(tasks), Ok(Next::Call(IoCall::child(cancel))));
 }
 
+// A coordinator that no longer holds its child's family pulls the family's records from the
+// holders before each wait, and reads the child's end from them as a holder reads its own.
+#[test]
+fn follows_remote_child() {
+    use crate::jobs::records::project::ProjectedFamily;
+
+    let fixture = Family::new([1; 32]);
+    let run = sample_run();
+    let outside = IngressNode {
+        local: node(9),
+        ..ingress()
+    };
+    let mut task = RunTaskOperation::new(run.clone(), outside, Box::new(start_task()));
+    task.stamp(5);
+    assert!(matches!(task.first(), Ok(Next::Call(IoCall::Read(_)))));
+    let job_id = JobId::from_bytes([9; 16]);
+    let mut stored = task_record(&run, &start_task(), &task.task_key, RunState::Running);
+    stored.child_job_id = Some(job_id);
+    let row = stored.to_bytes().expect("a task row");
+    let read = || FamilyProjectionOperation::new(job_id, 5).for_reader(run.created_by);
+    let poll = task.next(IoResult::Values(vec![Some(row.into())]));
+    assert_eq!(poll, Ok(Next::Call(IoCall::child(read()))));
+    let view = |state: LogicalJobState| {
+        let mut current = projection(&fixture, node(4), Vec::new());
+        current.state = state;
+        let projected = ProjectedFamily {
+            family: fixture.family(),
+            revision: 0,
+            projection: Some(current),
+            truncated: false,
+            cached: false,
+        };
+        child(Ok::<_, JobRouteError>(Some((projected, fixture.spec()))))
+    };
+
+    let holders = task.next(view(LogicalJobState::Queued));
+    let config = GetConfigOperation::new(ingress().realm_id);
+    assert_eq!(holders, Ok(Next::Call(IoCall::child(config))));
+    let ids = (fixture.submission_id, Some(fixture.request_digest));
+    let pull = PullFamilyOperation::new(&fixture.config, node(9), ids, 5).expect("a pull");
+    let pulled = task.next(child(Ok::<_, GetConfigError>(fixture.config.clone())));
+    assert_eq!(pulled, Ok(Next::Call(IoCall::child(pull))));
+    let waited = task.next(child(Ok::<(), IoError>(())));
+    assert_eq!(waited, Ok(Next::Call(IoCall::Delay(POLL_DELAY))));
+    let polled = task.next(IoResult::Woke);
+    assert_eq!(polled, Ok(Next::Call(IoCall::child(read()))));
+    let ended = task.next(view(LogicalJobState::Succeeded));
+    assert!(
+        matches!(ended, Ok(Next::Call(IoCall::Child(_)))),
+        "{ended:?}"
+    );
+    assert!(matches!(task.step, TaskStep::Control(_)), "{:?}", task.step);
+}
+
+// A stop of a child whose family this coordinator no longer holds finds the alias in the pulled
+// records and forwards the cancel, in the run creator's name, to a holder of the family.
+#[test]
+fn stop_reaches_holders() {
+    use crate::jobs::lifecycle::cancel::{CancelFamilyOperation, PublishCancelOperation};
+    use crate::jobs::records::project::ProjectedFamily;
+    use crate::jobs::route::JobRouteOperation;
+    use crate::tests::records::REALM;
+    use aruna_core::jobs::JobRequest;
+    use aruna_core::metadata::AuthToken;
+    use aruna_core::structs::execution::job::family::CancelAuthority;
+
+    let fixture = Family::new([1; 32]);
+    let mut run = sample_run();
+    run.created_by = fixture.spec().created_by;
+    let auth = creator_auth(&run);
+    let serving = Some((node(9), REALM));
+    let mut cancel = CancelFamilyOperation::new(&auth, fixture.job_id, None, serving, 5);
+    assert!(matches!(cancel.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let alias = child(Ok::<_, JobRouteError>(Some(fixture.family())));
+    assert!(matches!(
+        cancel.next(alias),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let mut running = projection(&fixture, node(4), Vec::new());
+    running.state = LogicalJobState::Running;
+    let projected = ProjectedFamily {
+        family: fixture.family(),
+        revision: 0,
+        projection: Some(running),
+        truncated: false,
+        cached: false,
+    };
+    let view = child(Ok::<_, JobRouteError>(Some((projected, fixture.spec()))));
+    let authority = CancelAuthority::Submitter;
+    let publishing = || PublishCancelOperation::new(fixture.spec(), &auth, authority, serving, 5);
+    assert_eq!(
+        cancel.next(view),
+        Ok(Next::Call(IoCall::child(publishing())))
+    );
+
+    let mut publish = publishing();
+    assert!(matches!(publish.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let request = JobRequest::Cancel {
+        auth_token: AuthToken::internal(auth.clone()),
+        job_id: fixture.job_id,
+    };
+    let holder = fixture.view().holders()[0];
+    let route = JobRouteOperation::new(REALM, node(9), fixture.job_id, Some(request))
+        .with_responder(Some(holder));
+    let config = child(Ok::<_, GetConfigError>(fixture.config.clone()));
+    assert_eq!(publish.next(config), Ok(Next::Call(IoCall::child(route))));
+}
+
 // A task submits its child as the run's creator, session included: the realm path names that
 // writer, whose session the admitted spec keeps, and the local path hands it to the device run.
 #[test]

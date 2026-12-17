@@ -1,19 +1,28 @@
-//! Fetches one bounded page of a job family from its current holders, one holder after another.
+//! Fetches one bounded page of a job family from its current holders, one holder after another,
+//! and pulls such a page into this node's records.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
-use aruna_core::calls::{IoCall, IoResult, Next};
-use aruna_core::effects::{Effect, JobRecordFrame, NetEffect, PageLimit};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::effects::{Effect, JobRecordFrame, MAX_RECORD_HOLDERS, NetEffect, PageLimit};
 use aruna_core::events::{Event, MetadataAnswer, NetEvent, PeerRequestError};
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
+use aruna_core::placement::resolve_shard_holders;
 use aruna_core::structs::execution::job::family::SubmissionId;
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::PlacementRef;
 use tracing::{debug, warn};
 
 use super::LifecycleError;
+use super::closure::ASK_DEADLINE;
+use crate::jobs::records::RecordStoreError;
+use crate::jobs::records::append::{
+    AppendOutcome, AppendRecordConfig, AppendRecordOperation, RecordOrigin,
+};
 use aruna_core::metadata::protocol::{
     JobPageReply, MetadataTransportMessage, decode_message, encode_message, metadata_request,
 };
@@ -23,7 +32,7 @@ pub(crate) type FetchedFamily = (Option<NodeId>, Vec<JobRecordFrame>);
 
 /// Asks the holders in order for one page of a family, or of the submission without a digest.
 /// The first page ends it; a holder that refuses or fails is passed over until the deadline.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FetchFamilyOperation {
     holders: Vec<NodeId>,
     frame: Option<Vec<u8>>,
@@ -137,6 +146,92 @@ impl Operation for FetchFamilyOperation {
                 Ok(self.ask())
             }
         }
+    }
+}
+
+/// Fetches one page of a family from its holders and appends its records here, so a node that
+/// does not hold the family reads it locally. A failed fetch or append keeps what is here.
+#[derive(Debug, PartialEq)]
+pub(crate) struct PullFamilyOperation {
+    fetch: FetchFamilyOperation,
+    realm_id: RealmId,
+    local: NodeId,
+    now_ms: u64,
+    /// The fetched records still to append and their origin, once the fetch answered.
+    appending: Option<(VecDeque<JobRecordFrame>, RecordOrigin)>,
+}
+
+type PullNext = Result<Next<()>, IoError>;
+
+impl Operation for PullFamilyOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> PullNext {
+        Ok(Next::Call(IoCall::child(self.fetch.clone())))
+    }
+
+    fn next(&mut self, result: IoResult) -> PullNext {
+        let (frames, origin) = match self.appending.take() {
+            None => {
+                let fetched = result.child::<FetchedFamily, LifecycleError>()?;
+                let (source, frames) = fetched.unwrap_or_default();
+                let origin = source.map_or(RecordOrigin::Local, RecordOrigin::Peer);
+                (frames.into(), origin)
+            }
+            Some(appending) => {
+                if let Err(error) = result.child::<AppendOutcome, RecordStoreError>()? {
+                    warn!(%error, "A pulled job record was not appended");
+                }
+                appending
+            }
+        };
+        self.append_next(frames, origin)
+    }
+}
+
+impl PullFamilyOperation {
+    /// `None` when this node holds the family, whose records are then current here, or when its
+    /// placement is unknown.
+    pub(crate) fn new(
+        config: &RealmConfigDocument,
+        local: NodeId,
+        family: (SubmissionId, Option<[u8; 32]>),
+        now_ms: u64,
+    ) -> Option<Self> {
+        let placement = config.family_placement(family.0).ok()?;
+        let mut holders = resolve_shard_holders(config, &placement);
+        if holders.contains(&local) {
+            return None;
+        }
+        holders.truncate(MAX_RECORD_HOLDERS);
+        Some(Self {
+            fetch: FetchFamilyOperation::new(placement, holders, family, ASK_DEADLINE),
+            realm_id: config.realm_id,
+            local,
+            now_ms,
+            appending: None,
+        })
+    }
+
+    fn append_next(
+        &mut self,
+        mut frames: VecDeque<JobRecordFrame>,
+        origin: RecordOrigin,
+    ) -> PullNext {
+        let Some(record) = frames.pop_front() else {
+            return Ok(Next::Done(()));
+        };
+        let append = AppendRecordOperation::new(AppendRecordConfig {
+            realm_id: self.realm_id,
+            local_node_id: self.local,
+            record,
+            local: None,
+            origin,
+            now_ms: self.now_ms,
+        });
+        self.appending = Some((frames, origin));
+        Ok(Next::Call(IoCall::child(append)))
     }
 }
 

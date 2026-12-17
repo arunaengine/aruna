@@ -341,7 +341,8 @@ pub async fn list_runs(
 - 400 for a `workflow_url` that names no version, a `workflow_attachment`, a missing `group_id`,
   or any request `POST /compute/workflow-runs` refuses with 400.
 - 403 and 404 as for `POST /compute/workflow-runs`.
-- 409 when the output is a table bucket of the group."#,
+- 409 when the output is a table bucket of the group.
+- 503 when this realm server holds no job family shard, so it cannot admit the run's tasks."#,
     request_body(content = WesRunRequest, description = "The run request, as form fields or as one JSON object", example = json!({
         "workflow_url": "01K8W1B3D5F7H9KMQ1S3V5X7Z2/versions/1",
         "workflow_params": {"message": "Hola"}, "workflow_type": "CWL",
@@ -365,6 +366,10 @@ pub async fn list_runs(
         (status = 409, description = "The output is a table bucket", body = WesErrorBody, example = json!({
             "msg": "results is a table bucket; its tables change through the Iceberg catalog",
             "status_code": 409
+        })),
+        (status = 503, description = "This node holds no job family shard", body = WesErrorBody, example = json!({
+            "msg": "this node holds no job family shard; start the run on another realm server",
+            "status_code": 503
         }))
     ),
     security(("bearer_auth" = []))

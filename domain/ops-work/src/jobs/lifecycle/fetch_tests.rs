@@ -1,4 +1,4 @@
-//! Call and result tests of the family fetch from its holders.
+//! Call and result tests of the family fetch from its holders and of the pull into this node.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -141,4 +141,44 @@ fn rejects_unfit_result() {
         fetch.next(IoResult::Done),
         Err(LifecycleError::UnexpectedEvent { .. })
     ));
+}
+
+// A node outside the family fetches a page from the holders and appends each record as relayed
+// by the holder that answered, going on past a record that does not append; a holder pulls nothing.
+#[test]
+fn pulls_into_records() {
+    use super::PullFamilyOperation;
+    use crate::jobs::lifecycle::closure::ASK_DEADLINE;
+    use crate::jobs::records::RecordStoreError;
+    use crate::jobs::records::append::{
+        AppendOutcome, AppendRecordConfig, AppendRecordOperation, RecordOrigin,
+    };
+    use aruna_core::calls::ChildOutcome;
+    use aruna_core::placement::resolve_shard_holders;
+
+    let family = Family::new([8u8; 32]);
+    let ids = (family.submission_id, Some(family.request_digest));
+    assert!(PullFamilyOperation::new(&family.config, node(1), ids, 5).is_none());
+    let mut pull = PullFamilyOperation::new(&family.config, node(9), ids, 5).expect("a pull");
+    let holders = resolve_shard_holders(&family.config, &family.placement);
+    let fetch = super::FetchFamilyOperation::new(family.placement, holders, ids, ASK_DEADLINE);
+    assert_eq!(pull.first(), Ok(Next::Call(IoCall::child(fetch))));
+
+    let record = spec_record(&family);
+    let page = Ok::<_, LifecycleError>((Some(node(2)), vec![record.clone()]));
+    let append = AppendRecordOperation::new(AppendRecordConfig {
+        realm_id: family.config.realm_id,
+        local_node_id: node(9),
+        record,
+        local: None,
+        origin: RecordOrigin::Peer(node(2)),
+        now_ms: 5,
+    });
+    let appended = pull.next(IoResult::Child(ChildOutcome::new(page)));
+    assert_eq!(appended, Ok(Next::Call(IoCall::child(append))));
+    let failed = Err::<AppendOutcome, _>(RecordStoreError::RealmConfigMissing);
+    assert_eq!(
+        pull.next(IoResult::Child(ChildOutcome::new(failed))),
+        Ok(Next::Done(()))
+    );
 }
