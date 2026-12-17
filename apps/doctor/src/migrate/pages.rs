@@ -103,12 +103,14 @@ pub(super) fn stale_pages(
 
 /// A stored page read into the current shape, and whether layout 1 stored it before the session
 /// of its read grants. All its stored bytes must hash to the digest it is kept under, and either
-/// shape must read all of them.
+/// shape must read all of them. The current shape must also encode back to that digest.
 fn known_page(row: &[u8], digest: &[u8; 32]) -> Option<(InputPage, bool)> {
     if encoded_digest(row) != *digest {
         return None;
     }
-    if let Some(page) = exact::<InputPage>(row) {
+    if let Some(page) = exact::<InputPage>(row)
+        && page.digest().is_ok_and(|canonical| canonical == *digest)
+    {
         return Some((page, false));
     }
     let page = session_refs::decode::<InputPage>(row, session_refs::LAYOUT_ONE).ok()?;
