@@ -863,9 +863,7 @@ async fn imported(
         .hash_external(resolved, "a.txt".to_string(), test_user_id())
         .await;
     let BlobEvent::ExternalHashed {
-        location,
-        blocks,
-        ..
+        location, blocks, ..
     } = event
     else {
         panic!("hash failed: {event:?}")
@@ -875,7 +873,9 @@ async fn imported(
 
 /// Two and a half proof blocks of bytes that differ from block to block.
 fn sample_body() -> Vec<u8> {
-    (0..PROOF_BLOCK * 5 / 2).map(|at| (at % 251) as u8).collect()
+    (0..PROOF_BLOCK * 5 / 2)
+        .map(|at| (at % 251) as u8)
+        .collect()
 }
 
 /// The first proof page the node keeps for `location`.

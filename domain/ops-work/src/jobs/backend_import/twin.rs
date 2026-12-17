@@ -183,11 +183,7 @@ impl RegisterTwinOperation {
         )))
     }
 
-    fn add_version(
-        &mut self,
-        object: &ExternalObject,
-        file: HashedFile,
-    ) -> Turn {
+    fn add_version(&mut self, object: &ExternalObject, file: HashedFile) -> Turn {
         let run = self.run.clone();
         let at = object.modified_ms.unwrap_or(self.now_ms);
         let ids = (self.index, self.now_ms);

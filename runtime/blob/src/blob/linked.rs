@@ -67,7 +67,9 @@ impl BlobHandler {
             // The proof goes on when this read is dropped, so a slow file is proven only once.
             let (handler, owned) = (self.clone(), location.clone());
             let proving = tokio::spawn(async move { handler.prove_once(&owned).await });
-            proving.await.map_err(|error| BlobError::ReadError(error.to_string()))??;
+            proving
+                .await
+                .map_err(|error| BlobError::ReadError(error.to_string()))??;
             proof = self.proof_page(location.ulid, 0).await?;
         }
         match proof {
@@ -91,7 +93,9 @@ impl BlobHandler {
         let class = location.storage_class.clone();
         let resolved = ResolvedBackend::new(location.backend.clone(), class);
         let path = location.backend_path.clone();
-        let hashed = self.external_hash(resolved, path, location.created_by).await?;
+        let hashed = self
+            .external_hash(resolved, path, location.created_by)
+            .await?;
         let BlobEvent::ExternalHashed {
             location: found,
             etag,
@@ -99,7 +103,10 @@ impl BlobHandler {
             ..
         } = hashed
         else {
-            return Err(BlobError::ReadError(format!("unexpected {}", hashed.label())));
+            return Err(BlobError::ReadError(format!(
+                "unexpected {}",
+                hashed.label()
+            )));
         };
         let same = found.get_blake3() == location.get_blake3();
         let rows = match same && found.blob_size == location.blob_size {
@@ -118,7 +125,11 @@ impl BlobHandler {
         };
         match self.storage.send_storage_effect(write).await {
             Event::Storage(StorageEvent::BatchWriteResult { .. }) => {
-                tracing::info!(size = location.blob_size, same, "Kept a linked file's proof");
+                tracing::info!(
+                    size = location.blob_size,
+                    same,
+                    "Kept a linked file's proof"
+                );
                 Ok(())
             }
             other => Err(BlobError::WriteError(format!(

@@ -80,7 +80,11 @@ mod tests {
     fn rows_follow_kind() {
         let location = Ulid::from_bytes([7; 16]);
         let etag = || Some("\"tag\"".to_string());
-        assert!(proof_rows(location, Some("v1"), etag(), None).unwrap().is_empty());
+        assert!(
+            proof_rows(location, Some("v1"), etag(), None)
+                .unwrap()
+                .is_empty()
+        );
         let held = proof_rows(location, None, etag(), None).unwrap();
         let stored = FileProof::ETag("\"tag\"".to_string()).to_bytes().unwrap();
         assert_eq!(held, vec![(proof_key(location, 0), Value::from(stored))]);
@@ -92,6 +96,9 @@ mod tests {
         let last = FileProof::from_bytes(&pages[1].1).unwrap();
         assert_eq!(last, FileProof::Blocks(vec![[1; 32]]));
         assert_eq!(proof_keys(location, 0).count(), 1);
-        assert_eq!(proof_keys(location, PROOF_BLOCK * PAGE_BLOCKS + 1).count(), 2);
+        assert_eq!(
+            proof_keys(location, PROOF_BLOCK * PAGE_BLOCKS + 1).count(),
+            2
+        );
     }
 }

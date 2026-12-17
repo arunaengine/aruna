@@ -426,7 +426,10 @@ impl BlobHandler {
             .await
             .map_err(|err| BlobEvent::Error(BlobError::OutboardCreationFailed(err.to_string())))?;
         let root = Some(outboard.root.as_bytes().as_slice());
-        let raw = matches!(sent.format.layout, StoredLayout::Raw | StoredLayout::Plain(_));
+        let raw = matches!(
+            sent.format.layout,
+            StoredLayout::Raw | StoredLayout::Plain(_)
+        );
         // A linked file is announced only with the bytes its location recorded.
         if sent.is_external() && raw && sent.get_blake3() != root {
             return Err(BlobEvent::Error(BlobError::FileChanged));

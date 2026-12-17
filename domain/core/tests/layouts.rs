@@ -784,13 +784,26 @@ fn job_rows() -> Vec<Sample> {
 /// The proof pages of a linked file: an ETag, a page of block hashes, and a changed file.
 fn proof_rows() -> Vec<Sample> {
     let pages = [
-        ("file proof etag", 0, FileProof::ETag("\"upgrade-check\"".to_string())),
-        ("file proof blocks", 1, FileProof::Blocks(vec![[0x3c; 32], [0x3d; 32]])),
+        (
+            "file proof etag",
+            0,
+            FileProof::ETag("\"upgrade-check\"".to_string()),
+        ),
+        (
+            "file proof blocks",
+            1,
+            FileProof::Blocks(vec![[0x3c; 32], [0x3d; 32]]),
+        ),
         ("file proof changed", 0, FileProof::Changed),
     ];
     let row = |(name, page, proof): (&str, u64, FileProof)| {
         let value = proof.to_bytes().expect("proof encodes");
-        sample(name, FILE_PROOF_KEYSPACE, &proof_key(LOCATION, page), &value)
+        sample(
+            name,
+            FILE_PROOF_KEYSPACE,
+            &proof_key(LOCATION, page),
+            &value,
+        )
     };
     pages.into_iter().map(row).collect()
 }

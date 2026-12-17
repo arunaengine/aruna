@@ -614,7 +614,9 @@ fn import_rows(
 
 /// The proof rows of a hashed file as writes of the file proof keyspace.
 fn proof_writes(proof: Vec<(Key, Value)>) -> impl Iterator<Item = (&'static str, Key, Value)> {
-    proof.into_iter().map(|(key, value)| (FILE_PROOF_KEYSPACE, key, value))
+    proof
+        .into_iter()
+        .map(|(key, value)| (FILE_PROOF_KEYSPACE, key, value))
 }
 
 /// Whether the key's range of a distributed bucket is another coordinator's, or moves there;

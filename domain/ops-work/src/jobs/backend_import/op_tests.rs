@@ -200,7 +200,10 @@ fn hash_keeps_proof() {
     let result = answer(Ok::<_, BlobError>(hashed));
     let (_, _, _, proof) = super::reads::hashed_of(result, &object("raw/a")).unwrap();
     let page = FileProof::Blocks(vec![[9; 32]]).to_bytes().unwrap();
-    assert_eq!(proof, vec![(proof_key(location.ulid, 0), Value::from(page))]);
+    assert_eq!(
+        proof,
+        vec![(proof_key(location.ulid, 0), Value::from(page))]
+    );
 }
 
 // A listed file without a page decision reads its row first.
