@@ -8,6 +8,7 @@ use aruna_core::heartbeat::{INFO_PUBLISH_INTERVAL, RunningJobs};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
 use aruna_core::node::facts::NodeFacts;
+use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, decode_floor, encode_floor};
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::types::{Key, KeySpace, Value};
@@ -17,10 +18,8 @@ use crate::node::info::flows::RefreshInfoOperation;
 use crate::node::info::inputs::InfoFlowError;
 use crate::triggers::{TimerInput, TimerMemory, TimerPlan};
 
-/// The sequence floor of this node's latest process, eight big-endian bytes. Each start raises it
-/// durably before its first heartbeat, so peers order that heartbeat above all earlier ones.
-const SEQUENCE_FLOOR_KEY: &[u8] = b"heartbeat_floor";
-/// How far a start raises the floor; one process sends far fewer heartbeats than this.
+/// How far a start raises the stored floor, durably before its first heartbeat, so peers order
+/// that heartbeat above all earlier ones. One process sends far fewer heartbeats than this.
 const SEQUENCE_BLOCK: u64 = 1 << 32;
 
 /// One heartbeat run. The first run of a process raises the floor and starts right above it;
@@ -68,16 +67,20 @@ impl InfoTimerOperation {
         TimerPlan::keep(Some(INFO_PUBLISH_INTERVAL), memory)
     }
 
-    /// Writes the floor one block above the stored one and starts right above it. An unreadable
-    /// floor counts as zero, as a missing one does.
+    /// Writes the floor one block above the stored one and starts right above it. Only a missing
+    /// floor counts as zero; a malformed one fails the run before anything is written or sent.
     fn raise(&mut self, stored: Option<Value>) -> Result<Next<TimerPlan>, IoError> {
-        let floor = (stored.and_then(|bytes| <[u8; 8]>::try_from(bytes.as_ref()).ok()))
-            .map_or(0, u64::from_be_bytes)
-            .saturating_add(SEQUENCE_BLOCK);
+        let stored = match stored.map(|row| decode_floor(row.as_ref())) {
+            None => 0,
+            Some(Ok(floor)) => floor,
+            // Read as zero, it would restart below the blocks that peers may hold already.
+            Some(Err(_)) => return Err(IoError::Codec("malformed heartbeat floor".into())),
+        };
+        let floor = stored.saturating_add(SEQUENCE_BLOCK);
         self.sequence = floor.saturating_add(1);
         self.step = Step::Raise;
         let (space, key) = floor_row();
-        let row = (space, key, Value::from(floor.to_be_bytes().to_vec()));
+        let row = (space, key, Value::from(&encode_floor(floor)[..]));
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 
@@ -126,7 +129,7 @@ impl Operation for InfoTimerOperation {
 }
 
 fn floor_row() -> (KeySpace, Key) {
-    (COMPUTE_DEPARTURE_KEYSPACE, Key::from(SEQUENCE_FLOOR_KEY))
+    (COMPUTE_DEPARTURE_KEYSPACE, Key::from(HEARTBEAT_FLOOR_KEY))
 }
 
 #[cfg(test)]
@@ -136,6 +139,8 @@ mod tests {
     use aruna_core::compute::quota::{ComputeDemandSnapshot, ComputeReservationSnapshot};
     use aruna_core::heartbeat::NodeHeartbeat;
     use aruna_core::structs::storage::node_info::{AdvertisementEpoch, NodeUtilization};
+    use aruna_runner::driver::{DriverContext, drive};
+    use aruna_storage::storage::worker::FjallStorage;
 
     /// The floor written and the sequence planned by the first run of a process that finds
     /// `stored`. The run syncs the floor before its refresh.
@@ -218,6 +223,54 @@ mod tests {
         let held = heartbeat(third);
         assert!(held.order() > long_run.order());
         assert!(before.order() < held.order() && heartbeat(first).order() < held.order());
+    }
+
+    /// Runs the first heartbeat of one process on the store at `path`, then closes the store.
+    /// Without a stored node info row the refresh ends right after its read.
+    async fn start_process(path: &str) -> u64 {
+        let context = DriverContext {
+            storage_handle: FjallStorage::open(path).unwrap(),
+            net_handle: None,
+            blob_handle: None,
+            graph_handle: None,
+            task_handle: None,
+            compute_handle: None,
+            outbound_handle: None,
+            vfs_handle: None,
+            jobs_runtime: None,
+            query_handle: None,
+        };
+        let node_id = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let input = TimerInput::new(1_000, None);
+        let run = InfoTimerOperation::new(node_id, RealmId::from_bytes([2; 32]), &input);
+        let plan = drive(run, &context).await.unwrap();
+        context.storage_handle.close().await;
+        plan.memory.sequence
+    }
+
+    #[tokio::test]
+    async fn floor_survives_reopen() {
+        // The floor written by one process is read back from disk by the next start.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().to_str().unwrap();
+        assert_eq!(start_process(path).await, SEQUENCE_BLOCK + 1);
+        assert_eq!(start_process(path).await, 2 * SEQUENCE_BLOCK + 1);
+    }
+
+    // A present floor of another length fails the run, so nothing is written or sent.
+    #[test]
+    fn rejects_malformed_floor() {
+        let node_id = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let input = TimerInput::new(1_000, None);
+        for length in [0, 7, 9] {
+            let mut run = InfoTimerOperation::new(node_id, RealmId::from_bytes([2; 32]), &input);
+            assert!(matches!(run.first(), Ok(Next::Call(IoCall::Read(_)))));
+            let stored = Some(Value::from(vec![0u8; length]));
+            assert!(matches!(
+                run.next(IoResult::Values(vec![stored])),
+                Err(IoError::Codec(_))
+            ));
+        }
     }
 
     // A failed publish still plans the next heartbeat, which goes on from this run's sequence.

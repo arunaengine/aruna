@@ -446,7 +446,7 @@ impl Operation for DepartureStateOperation {
             }
             DepartureStep::Drain => {
                 let drain = child_answer::<DrainState, DrainStateError>(result)?;
-                self.draining = drain.operator_draining;
+                self.draining = drain.operator_draining || drain.start_fenced;
                 self.compare()
             }
             DepartureStep::Inputs => {
@@ -508,8 +508,8 @@ impl DepartureStateOperation {
         }
     }
 
-    /// An operator drain outlives a placement observation: returning to the placement map must
-    /// not undrain a node somebody drained deliberately.
+    /// An operator drain and the start fence outlive a placement observation: returning to the
+    /// placement map must not undrain a node somebody drained or that has not caught up yet.
     fn compare(&mut self) -> Result<Next<bool>, InfoFlowError> {
         let stored = self.stored.take().ok_or_else(unfinished)?;
         if stored.leaving == self.departing && stored.compute_draining == self.draining {
