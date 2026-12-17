@@ -1085,10 +1085,8 @@ fn passes_finished_attempts() {
     assert!(read(&path, JOB_KEYSPACE).is_empty());
 }
 
-/// The old family of [`attempt_family`] with a failed execution whose cleanup of its Slurm attempt
-/// failed too, as when the executor refused the removal. Returns the physical job.
-fn failed_cleanup(path: &Path) -> JobId {
-    let (_, physical) = attempt_family(path, JobState::Failed, false);
+/// Stores the cleanup in `state` that the settled job `physical` owes for its Slurm attempt.
+fn store_cleanup(path: &Path, physical: JobId, state: JobState) {
     let cleanup = JobPayload::TerminalCleanup {
         for_job: physical,
         attempt: Some(intent("slurm")),
@@ -1097,8 +1095,15 @@ fn failed_cleanup(path: &Path) -> JobId {
     let node = secret().public();
     let id = cleanup_job_id(physical);
     let mut record = JobRecord::new(id, cleanup, user(), node, 1_000, 1_000, None);
-    record.state = JobState::Failed;
+    record.state = state;
     store_sessionless(path, &record);
+}
+
+/// The old family of [`attempt_family`] with a failed execution whose cleanup of its Slurm attempt
+/// failed too, as when the executor refused the removal. Returns the physical job.
+fn failed_cleanup(path: &Path) -> JobId {
+    let (_, physical) = attempt_family(path, JobState::Failed, false);
+    store_cleanup(path, physical, JobState::Failed);
     physical
 }
 
@@ -1170,4 +1175,55 @@ fn passes_tombstoned_cleanup() {
 
     assert!(output.abandoned_attempts.is_empty());
     assert_eq!(output.old_families_deleted, 1);
+}
+
+/// The old family of [`attempt_family`] with an execution that spent its local attempts on its
+/// Slurm attempt, and the cleanup in `cleanup` that the exhaustion queued. Returns the job.
+fn exhausted(path: &Path, cleanup: JobState) -> JobId {
+    let (_, physical) = attempt_family(path, JobState::Indeterminate, false);
+    let payload = JobPayload::Execution(execution());
+    let node = secret().public();
+    let mut record = JobRecord::new(physical, payload, user(), node, 1_000, 1_000, None);
+    (record.state, record.attempt_intent) = (JobState::Indeterminate, Some(intent("slurm")));
+    record.locally_exhausted = true;
+    store_sessionless(path, &record);
+    store_cleanup(path, physical, cleanup);
+    physical
+}
+
+#[test]
+fn refuses_exhausted_attempt() {
+    // An execution that spent its local attempts is settled: its pending cleanup stops the run,
+    // and the attempt is listed once, not again for the execution.
+    use crate::migrate::migrate_checked;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let physical = exhausted(&path, JobState::Queued);
+
+    let error = migrate_checked(path.to_str().unwrap()).unwrap_err();
+
+    let ExplorerError::Refused(text) = error else {
+        panic!("the migration refuses: {error}");
+    };
+    assert!(text.starts_with("1 job attempts"), "{text}");
+    let owed = format!("job {physical} (cleanup owed): slurm executor");
+    assert!(text.contains(&owed), "{text}");
+}
+
+#[test]
+fn passes_cleaned_attempt() {
+    // Once the cleanup of an exhausted execution succeeded, nothing is left behind, so the run
+    // goes on without the switch.
+    use crate::migrate::migrate_checked;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    exhausted(&path, JobState::Succeeded);
+
+    let output = migrate_checked(path.to_str().unwrap()).unwrap();
+
+    assert!(output.abandoned_attempts.is_empty());
+    assert_eq!(output.old_families_deleted, 1);
+    assert!(read(&path, JOB_KEYSPACE).is_empty());
 }

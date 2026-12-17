@@ -3,6 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
+
 use aruna_core::keyspaces::ATTEMPT_CONTROL_KEYSPACE;
 use aruna_core::structs::execution::job::identity::{JobExecutionClass, JobId, JobState};
 use aruna_core::structs::execution::job::input::JobPayload;
@@ -16,27 +18,28 @@ use super::{compute, jobs};
 use crate::explorer::ExplorerError;
 
 /// One line per attempt that a job of `removal` holds on an outside executor and that has not
-/// finished: an execution that ran or may run there, or a cleanup of one that did not succeed
-/// and left no tombstone. Work that ends with the node process does not count.
+/// finished: an execution that ran or may run there, or, once it settled, the cleanup it owes
+/// while that did not succeed and left no tombstone. Each job and attempt epoch is listed once.
 pub(super) fn left_behind(
     db: &OptimisticTxDatabase,
     keyspace: &OptimisticTxKeyspace,
     removal: &Removal,
 ) -> Result<Vec<String>, ExplorerError> {
     let mut left = Vec::new();
+    let mut listed = BTreeSet::new();
     for entry in db.read_tx().iter(keyspace) {
         let (_, value) = entry.into_inner()?;
         let Some(record) = jobs::any_record(&value) else {
             continue;
         };
         let external = record.execution_class == JobExecutionClass::ExternalAttempt;
-        match (&record.payload, &record.attempt_intent) {
-            (JobPayload::Execution(_), Some(intent)) if external && !record.state.is_terminal() => {
+        let attempt = match (&record.payload, &record.attempt_intent) {
+            // A settled execution queued its cleanup in the same write, which answers for it.
+            (JobPayload::Execution(_), Some(intent)) if external && !record.is_settled() => {
                 // An execution of alpha.206 goes even when no removed family names it.
                 let gone = removal.deletes(record.job_id) || compute::old_job(&value).is_some();
-                if gone {
-                    left.push(line(record.job_id, record.state.name(), intent));
-                }
+                let state = record.state.name().to_string();
+                gone.then_some((record.job_id, state, intent))
             }
             // A cleanup that failed or was cancelled is not run again and still owes the removal.
             (
@@ -54,9 +57,14 @@ pub(super) fn left_behind(
                     true => format!("cleanup {}", record.state.name()),
                     false => "cleanup owed".to_string(),
                 };
-                left.push(line(*for_job, &state, intent));
+                Some((*for_job, state, intent))
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some((job_id, state, intent)) = attempt
+            && listed.insert((job_id, intent.attempt_epoch))
+        {
+            left.push(line(job_id, &state, intent));
         }
     }
     Ok(left)
