@@ -213,7 +213,10 @@ mod pure_tests {
     #[test]
     fn success_note_retryable() {
         // A success reports its note as no verdict; only a signed failure reports a verdict.
-        let note = ended(PhysicalExecutionState::Succeeded, "logs not collected: down");
+        let note = ended(
+            PhysicalExecutionState::Succeeded,
+            "logs not collected: down",
+        );
         let note = terminal_error(&note);
         assert_eq!(note, Some(JobError::retryable("logs not collected: down")));
         let failure = terminal_error(&ended(PhysicalExecutionState::Failed, "exit 3"));

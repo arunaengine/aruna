@@ -1841,8 +1841,15 @@ async fn export_keeps_unread() {
         };
         assert!(saved < removed, "the failure is kept before the pods go");
         let record: Value = serde_json::from_str(&seen[saved].2).expect("a logs record");
-        assert!(record["data"][UNREAD_KEY].as_str().is_some_and(|text| !text.is_empty()));
-        assert!(record["data"].get("stdout").is_none(), "no empty logs are kept");
+        assert!(
+            record["data"][UNREAD_KEY]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
+        assert!(
+            record["data"].get("stdout").is_none(),
+            "no empty logs are kept"
+        );
     }
 }
 
