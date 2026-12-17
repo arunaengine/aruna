@@ -403,7 +403,11 @@ mod tests {
         assert!(AdmissionError::Unadmitted(range_id).retryable());
         let other = sent(&head, "a", 2);
         let admitted = head.admit(&binding(&head, 2), node(1), "a", &other);
-        assert_eq!(admitted, Ok(()), "another holder of the range is not held back");
+        assert_eq!(
+            admitted,
+            Ok(()),
+            "another holder of the range is not held back"
+        );
         head.lifecycle.fills[0].admitted = true;
         assert_eq!(head.admit(&receiver, node(1), "a", &publication), Ok(()));
     }
