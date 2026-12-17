@@ -319,7 +319,7 @@ impl AdmitOperation {
         };
         let shown = |range: &KeyRange| {
             let fill = (self.config.fills.iter()).find(|fill| fill.range_id == range.range_id);
-            holds(range) && fill.is_none_or(&filled)
+            holds(range) && fill.is_none_or(filled)
         };
         let missing = ranges.iter().find(|range| !shown(range));
         Ok(missing.map(|range| range.range_id))
