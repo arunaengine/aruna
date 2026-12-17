@@ -36,7 +36,11 @@ mod tests {
 
         let numbers = (output.layout_before, output.layout_after);
         assert_eq!(numbers, (Some(2), Some(LAYOUT_NUMBER)));
-        assert!(keyspace_names(&path).contains(&FILE_PROOF_KEYSPACE.to_string()));
+        assert!(
+            keyspace_names(&path)
+                .iter()
+                .any(|name| name == FILE_PROOF_KEYSPACE)
+        );
         assert!(read(&path, FILE_PROOF_KEYSPACE).is_empty());
     }
 }
