@@ -351,7 +351,7 @@ impl OwesFanoutOperation {
         };
         let end = prefix_upper_bound(prefix).ok_or(IoError::Unfinished)?;
         let read = StorageEffect::IterRange {
-            key_space: *key_space,
+            key_space,
             start: IterStart::At(self.at.clone().into()),
             end: IterEnd::Before(end.into()),
             limit: FANOUT_PAGE,
