@@ -13,14 +13,15 @@ use aruna_core::operation::Operation;
 use aruna_core::structs::storage::backend_import::{
     ExternalObject, ImportedObject, claim_key, object_key, version_key,
 };
-use aruna_core::structs::storage::blob::{BackendLocation, ResolvedBackend, VersionKey};
+use aruna_core::structs::storage::blob::{ResolvedBackend, VersionKey};
 use aruna_core::structs::storage::format::StoredLayout;
 use ulid::Ulid;
 
 use super::reads::{Candidate, CandidatesOperation, hash_call, listed_hash, note_call, noted};
 use super::{
-    Fence, ImportJob, ImportRun, ItemError, Outcome, complete_call, encode, import_version, item,
-    moved_away, observed, put_failure, put_operation, rule_guard, shared_guards, sharing,
+    Fence, HashedFile, ImportJob, ImportRun, ItemError, Outcome, complete_call, encode,
+    import_version, item, moved_away, observed, proof_writes, put_failure, put_operation,
+    rule_guard, shared_guards, sharing,
 };
 use crate::jobs::import_listing::ListingNote;
 use aruna_ops_data::s3::object::put::{PutObjectError, PutObjectResult};
@@ -74,16 +75,16 @@ impl Operation for RegisterTwinOperation {
                 Ok(Next::Call(hash_call(&self.job, resolved, &self.object)))
             }
             Step::Hash(candidates) => {
-                let (location, version, verified) = listed_hash(result, &self.object)?;
+                let (location, version, verified, proof) = listed_hash(result, &self.object)?;
                 let object = observed(&self.object, verified);
                 let same = (candidates.into_iter())
                     .find(|(.., hash)| location.get_blake3() == Some(&hash[..]));
                 match same {
                     Some((stored, value, version_id, _)) => {
                         let found = (stored, value, version_id);
-                        self.second_copy(&object, found, (location, version))
+                        self.second_copy(&object, found, (location, version, proof))
                     }
-                    None => self.add_version(&object, (location, version)),
+                    None => self.add_version(&object, (location, version, proof)),
                 }
             }
             Step::Note => Ok(Next::Done(match noted(result)? {
@@ -125,7 +126,7 @@ impl RegisterTwinOperation {
         &mut self,
         object: &ExternalObject,
         (stored, value, version_id): (aruna_core::types::Key, aruna_core::types::Value, Ulid),
-        (mut location, version): (BackendLocation, Option<String>),
+        (mut location, version, proof): HashedFile,
     ) -> Turn {
         let run = self.run.clone();
         let rule = &run.rule;
@@ -162,6 +163,7 @@ impl RegisterTwinOperation {
                 version.into_bytes().into(),
             ));
         }
+        writes.extend(proof_writes(proof));
         let note = ListingNote {
             guards,
             retired: Vec::new(),
@@ -184,7 +186,7 @@ impl RegisterTwinOperation {
     fn add_version(
         &mut self,
         object: &ExternalObject,
-        file: (BackendLocation, Option<String>),
+        file: HashedFile,
     ) -> Turn {
         let run = self.run.clone();
         let at = object.modified_ms.unwrap_or(self.now_ms);

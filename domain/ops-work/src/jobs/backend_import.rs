@@ -17,7 +17,7 @@ use std::sync::Arc;
 use aruna_core::calls::{IoCall, IoError};
 use aruna_core::errors::BlobError;
 use aruna_core::keyspaces::{
-    BACKEND_IMPORT_KEYSPACE, BACKEND_VERSION_KEYSPACE, DELETE_CLAIM_KEYSPACE,
+    BACKEND_IMPORT_KEYSPACE, BACKEND_VERSION_KEYSPACE, DELETE_CLAIM_KEYSPACE, FILE_PROOF_KEYSPACE,
     IMPORTED_OBJECT_KEYSPACE, RENAMED_ROW_KEYSPACE,
 };
 use aruna_core::structs::execution::job::identity::JobId;
@@ -528,8 +528,12 @@ enum Exact {
     Incompatible,
 }
 
-/// A hashed file, its backend version, and whether its read showed the listing's ETag.
-type Hashed = (BackendLocation, Option<String>, bool);
+/// A hashed file, its backend version, whether its read showed the listing's ETag, and the rows
+/// that prove its bytes.
+type Hashed = (BackendLocation, Option<String>, bool, Vec<(Key, Value)>);
+
+/// A hashed file as a version commits it: its location, backend version and proof rows.
+type HashedFile = (BackendLocation, Option<String>, Vec<(Key, Value)>);
 
 /// `None` when the hashed read answered with another ETag than the listing; else whether it
 /// showed the listing's ETag, which only then may be recorded for the hashed bytes.
@@ -608,6 +612,11 @@ fn import_rows(
     Ok(rows)
 }
 
+/// The proof rows of a hashed file as writes of the file proof keyspace.
+fn proof_writes(proof: Vec<(Key, Value)>) -> impl Iterator<Item = (&'static str, Key, Value)> {
+    proof.into_iter().map(|(key, value)| (FILE_PROOF_KEYSPACE, key, value))
+}
+
 /// Whether the key's range of a distributed bucket is another coordinator's, or moves there;
 /// that coordinator's run imports it.
 fn moved_away(error: &PutObjectError) -> bool {
@@ -658,7 +667,7 @@ fn encode(row: &ImportedObject) -> Result<Vec<u8>, ItemError> {
 fn put_operation(
     (job, run): (&ImportJob, &ImportRun),
     key: String,
-    (location, version): (BackendLocation, Option<String>),
+    (location, version, proof): HashedFile,
     row: ImportedObject,
     fence: Fence,
 ) -> Result<PutObjectOperation, PutObjectError> {
@@ -670,6 +679,7 @@ fn put_operation(
     let claim = aruna_core::structs::storage::backend_import::claim_key(&location, deleting)?;
     guards.push((DELETE_CLAIM_KEYSPACE, claim, None));
     let mut rows = import_rows(&run.rule, &location, version, &row, fence.keep_row)?;
+    rows.extend(proof_writes(proof));
     // The file is the new version's own now: its index row names no second copy any more.
     if let Some(index) = fence.copy_index {
         rows.push((RENAMED_ROW_KEYSPACE, index, Value::from(Vec::new())));

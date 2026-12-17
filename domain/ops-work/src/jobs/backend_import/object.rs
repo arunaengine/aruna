@@ -14,7 +14,7 @@ use aruna_core::operation::Operation;
 use aruna_core::rows::values;
 use aruna_core::structs::storage::backend_import::{ExternalObject, ImportedObject, object_key};
 use aruna_core::structs::storage::blob::{
-    BackendLocation, BackendRef, ResolvedBackend, VersionKey, ensure_confined_path,
+    BackendRef, ResolvedBackend, VersionKey, ensure_confined_path,
 };
 use aruna_core::structs::storage::routing::{RoutingTarget, RuleSource};
 use aruna_core::types::{Key, Value};
@@ -27,10 +27,10 @@ use super::reads::{
 use super::recover::RecoverOperation;
 use super::twin::RegisterTwinOperation;
 use super::{
-    Decision, Fence, Hashed, ImportJob, ImportRun, ItemError, Outcome, bucket_key, claimed,
-    complete_call, decide, encode, etag_differs, import_version, item, moved_away, needs_lookup,
-    observed, page_skip, parse, put_failure, put_operation, reserved, shared_guards, taken,
-    trusted_listing,
+    Decision, Fence, Hashed, HashedFile, ImportJob, ImportRun, ItemError, Outcome, bucket_key,
+    claimed, complete_call, decide, encode, etag_differs, import_version, item, moved_away,
+    needs_lookup, observed, page_skip, parse, put_failure, put_operation, reserved, shared_guards,
+    taken, trusted_listing,
 };
 use crate::jobs::import_listing::ListingNote;
 use aruna_ops_data::s3::object::put::{PutObjectError, PutObjectResult};
@@ -52,7 +52,7 @@ pub(super) struct ImportObjectOperation {
     head: Option<Ulid>,
     version_id: Option<Ulid>,
     committed: Option<ImportedObject>,
-    hashed: Option<(BackendLocation, Option<String>)>,
+    hashed: Option<HashedFile>,
     step: Step,
 }
 
@@ -344,14 +344,14 @@ impl ImportObjectOperation {
     }
 
     fn hashed(&mut self, hashed: Hashed) -> Turn {
-        let (location, version, verified) = hashed;
+        let (location, version, verified, proof) = hashed;
         if location.blob_size != self.object.size {
             return Err(item("the object changed while it was read"));
         }
         if let Some(committed) = self.committed.as_mut() {
             committed.etag = observed(&self.object, verified).etag;
         }
-        self.hashed = Some((location, version));
+        self.hashed = Some((location, version, proof));
         // The key index row of `path` when its row records a second copy, which this version
         // retires.
         let Some(key) = self.row.as_ref().and_then(|row| row.key.clone()) else {

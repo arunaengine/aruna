@@ -425,6 +425,12 @@ impl BlobHandler {
         let mut outboard = PreOrderOutboard::<BytesMut>::create(&mut reader, BAO_BLOCK_SIZE)
             .await
             .map_err(|err| BlobEvent::Error(BlobError::OutboardCreationFailed(err.to_string())))?;
+        let root = Some(outboard.root.as_bytes().as_slice());
+        let raw = matches!(sent.format.layout, StoredLayout::Raw | StoredLayout::Plain(_));
+        // A linked file is announced only with the bytes its location recorded.
+        if sent.is_external() && raw && sent.get_blake3() != root {
+            return Err(BlobEvent::Error(BlobError::FileChanged));
+        }
 
         let stream = self.connection_handle(stream_id).await?;
         let mut stream = stream.lock().await;
