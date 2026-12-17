@@ -202,7 +202,10 @@ pub async fn probe_outbox_lag(
         }
     }
     if unknown_keys > 0 {
-        warn!(unknown_keys, "Skipped document sync outbox keys of unknown layout");
+        warn!(
+            unknown_keys,
+            "Skipped document sync outbox keys of unknown layout"
+        );
     }
     Ok(QueueLagSnapshot {
         depth,
@@ -382,7 +385,10 @@ mod tests {
         assert_eq!(outbox_enqueued_ms(&upsert), Some(1_750_000_000_000));
         assert_eq!(outbox_enqueued_ms(&admin), Some(1_750_000_000_000));
         assert_eq!(outbox_enqueued_ms(&unknown), None);
-        assert_eq!(outbox_enqueued_ms(b"document-sync-outbox-v1/delete/short"), None);
+        assert_eq!(
+            outbox_enqueued_ms(b"document-sync-outbox-v1/delete/short"),
+            None
+        );
     }
 
     #[test]
