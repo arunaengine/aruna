@@ -22,6 +22,13 @@ use aruna_storage::storage::handle::StorageHandle;
 const SCAN_SIZE: usize = 1_024;
 const SCAN_PAGE_LIMIT: usize = 8;
 const QUEUE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+// Key prefixes of `outbox_key` (aruna-ops-identity), each with the bytes before the record's ULID:
+// admin keys put the origin node id (32 bytes) and the origin sequence (8 bytes) there.
+const OUTBOX_LAYOUTS: [(&[u8], usize); 3] = [
+    (b"document-sync-outbox-v1/admin-operation/", 32 + 8),
+    (b"document-sync-outbox-v1/delete/", 0),
+    (b"document-sync-outbox-v1/upsert/", 0),
+];
 
 /// Depth and age of a durable work queue at one probe instant.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -175,6 +182,7 @@ pub async fn probe_outbox_lag(
     let mut depth = 0usize;
     let mut capped = false;
     let mut oldest_record_ms: Option<u64> = None;
+    let mut unknown_keys = 0usize;
     let mut start_after: Option<ByteView> = None;
     for page in 0..SCAN_PAGE_LIMIT {
         let limit = first_page_limit(page, assume_active);
@@ -182,16 +190,19 @@ pub async fn probe_outbox_lag(
             iter_page(storage, SYNC_OUTBOX_KEYSPACE, start_after.take(), limit).await?;
         depth += keys.len();
         for key in &keys {
-            // Outbox keys end in the record's ULID, whose timestamp is the
-            // enqueue time.
-            if let Some(record_ms) = ulid_timestamp_ms(key) {
-                oldest_record_ms =
-                    Some(oldest_record_ms.map_or(record_ms, |oldest| oldest.min(record_ms)));
-            }
+            let Some(record_ms) = outbox_enqueued_ms(key) else {
+                unknown_keys += 1;
+                continue;
+            };
+            oldest_record_ms =
+                Some(oldest_record_ms.map_or(record_ms, |oldest| oldest.min(record_ms)));
         }
         if !advance(&mut start_after, next, page, &mut capped) {
             break;
         }
+    }
+    if unknown_keys > 0 {
+        warn!(unknown_keys, "Skipped document sync outbox keys of unknown layout");
     }
     Ok(QueueLagSnapshot {
         depth,
@@ -332,11 +343,14 @@ async fn iter_page(
     }
 }
 
-fn ulid_timestamp_ms(key: &[u8]) -> Option<u64> {
-    if key.len() < 16 {
-        return None;
-    }
-    let bytes: [u8; 16] = key[key.len() - 16..].try_into().ok()?;
+/// The enqueue time of an outbox key: the timestamp of the record's ULID, which follows the
+/// key's prefix and, in admin keys, the origin. A key of no known layout gives `None`.
+fn outbox_enqueued_ms(key: &[u8]) -> Option<u64> {
+    let &(prefix, origin) = OUTBOX_LAYOUTS
+        .iter()
+        .find(|(prefix, _)| key.starts_with(prefix))?;
+    let start = prefix.len() + origin;
+    let bytes: [u8; 16] = key.get(start..start + 16)?.try_into().ok()?;
     Some(Ulid::from_bytes(bytes).timestamp_ms())
 }
 
@@ -351,12 +365,24 @@ mod tests {
     use aruna_storage::storage::memory::MemoryStorage;
 
     #[test]
-    fn ulid_suffix_trips() {
+    fn reads_outbox_layouts() {
         let ulid = Ulid::from_parts(1_750_000_000_000, 42);
-        let mut key = b"document-sync-outbox-v1/upsert/".to_vec();
-        key.extend_from_slice(&ulid.to_bytes());
-        assert_eq!(ulid_timestamp_ms(&key), Some(1_750_000_000_000));
-        assert_eq!(ulid_timestamp_ms(b"short"), None);
+        let target = Ulid::from_parts(1, 7).to_bytes();
+        let mut upsert = b"document-sync-outbox-v1/upsert/".to_vec();
+        upsert.extend_from_slice(&ulid.to_bytes());
+        upsert.extend_from_slice(&target);
+        let mut admin = b"document-sync-outbox-v1/admin-operation/".to_vec();
+        admin.extend_from_slice(&[3u8; 32]);
+        admin.extend_from_slice(&9u64.to_be_bytes());
+        admin.extend_from_slice(&ulid.to_bytes());
+        admin.extend_from_slice(&target);
+        let mut unknown = b"upsert/".to_vec();
+        unknown.extend_from_slice(&ulid.to_bytes());
+
+        assert_eq!(outbox_enqueued_ms(&upsert), Some(1_750_000_000_000));
+        assert_eq!(outbox_enqueued_ms(&admin), Some(1_750_000_000_000));
+        assert_eq!(outbox_enqueued_ms(&unknown), None);
+        assert_eq!(outbox_enqueued_ms(b"document-sync-outbox-v1/delete/short"), None);
     }
 
     #[test]
@@ -392,7 +418,7 @@ mod tests {
         let old = Ulid::from_parts(unix_timestamp_millis().saturating_sub(5_000), 1);
         let recent = Ulid::from_parts(unix_timestamp_millis(), 2);
         for ulid in [old, recent] {
-            let mut key = b"upsert/".to_vec();
+            let mut key = b"document-sync-outbox-v1/upsert/".to_vec();
             key.extend_from_slice(&ulid.to_bytes());
             write_key(&storage, SYNC_OUTBOX_KEYSPACE, key).await;
         }
