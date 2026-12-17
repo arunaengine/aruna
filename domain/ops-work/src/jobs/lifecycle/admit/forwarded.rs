@@ -870,7 +870,8 @@ mod tests {
         let identity = request.identity().unwrap();
         let token = Some(AuthToken::bearer("token").unwrap());
         let holders = vec![node(2)];
-        let mut forward = ForwardSubmissionOperation::new(&request, &identity, holders, token);
+        let mut forward =
+            ForwardSubmissionOperation::new(&request, &identity, holders, token, "rest");
         forward.first().expect("the holder is asked");
         let reply = MetadataTransportMessage::ForwardedJobSubmission {
             result: Err(refusal),
