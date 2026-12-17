@@ -35,7 +35,6 @@ use crate::jobs::store::mutation_error::JobMutationError;
 use crate::jobs::store::row_calls;
 use crate::workflows::CatalogError;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
-use aruna_core::compute::quota::QuotaScope;
 use aruna_core::effects::NetEffect;
 use aruna_core::events::{Event, NetEvent};
 use aruna_core::heartbeat::{HeartbeatEffect, HeartbeatEvent, MAX_HEARTBEAT_AGE};
@@ -671,8 +670,8 @@ impl RunTaskOperation {
             Ok(accepted) => accepted.job_id,
             // Another attempt of this node submitted the child already; it is the same task.
             Err(SubmitJobError::JobPlanConflict { existing_job_id }) => existing_job_id,
-            Err(SubmitJobError::QuotaDenied(denied)) if denied.scope == QuotaScope::Group => {
-                // A group quota frees up as other jobs end; a limit for one job never does.
+            Err(SubmitJobError::QuotaDenied(denied)) if denied.requested <= denied.limit => {
+                // Demand frees up as other jobs end; a request above the limit itself never fits.
                 self.waits += 1;
                 let delay = POLL_DELAY.saturating_mul(1 << self.waits.min(5));
                 warn!(run = %self.run.run_id, task = %self.request.name, %denied, "waiting for quota");
@@ -725,10 +724,12 @@ impl RunTaskOperation {
         Ok(Next::Call(IoCall::child(read)))
     }
 
-    /// Asks for the members' heartbeats; an unread config leaves the view as it is.
+    /// Asks for the members' heartbeats; an unread config empties the view, so a group cap
+    /// refuses until the members can be read again.
     fn ask_peers(&mut self, result: IoResult) -> TaskNext {
         let config = result.child::<RealmConfigDocument, GetConfigError>()?;
         let Ok(Ok(holders)) = config.map(|config| config.sync_eligible_nodes()) else {
+            self.node.fresh.clear();
             return self.submit();
         };
         self.step = TaskStep::Demand;
@@ -1306,7 +1307,7 @@ fn retryable_refusal(error: &SubmitJobError) -> bool {
         | SubmitJobError::AuthorityDenied
         | SubmitJobError::InputDenied(_)
         | SubmitJobError::OutputDenied(_) => false,
-        SubmitJobError::QuotaDenied(denied) => denied.scope == QuotaScope::Group,
+        SubmitJobError::QuotaDenied(denied) => denied.requested <= denied.limit,
         SubmitJobError::GroupWrite(_)
         | SubmitJobError::Storage(_)
         | SubmitJobError::Conversion(_)
