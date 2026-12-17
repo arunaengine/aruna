@@ -13,6 +13,7 @@ use aruna_core::id::NodeId;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::JobId;
+use aruna_core::structs::execution::workflow_run::RunState;
 use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, WorkflowTaskRecord};
 use aruna_workflow_contract::{ContractError, HostRpcResult};
 use tracing::warn;
@@ -122,8 +123,12 @@ impl Operation for StopTasksOperation {
         match std::mem::replace(&mut self.step, StopStep::Tasks) {
             StopStep::Tasks => {
                 let name = self.name.clone();
+                // A cancelled task keeps its child when the task's own stop did not reach it.
                 let tasks = (tasks_answer(result)?.into_iter())
-                    .filter(|task| !task.state.is_terminal())
+                    .filter(|task| {
+                        !task.state.is_terminal()
+                            || (name.is_none() && task.state == RunState::Cancelled)
+                    })
                     .filter(|task| name.as_ref().is_none_or(|name| *name == task.name))
                     .collect();
                 self.cancel_next(tasks)

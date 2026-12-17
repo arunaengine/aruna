@@ -1148,9 +1148,9 @@ async fn cancels_children() {
     ));
 }
 
-// A child that was not stopped is kept through the other child stops: the cancel answers
-// unavailable and leaves the run cancelling, even when its job already ended, so a repeated
-// cancel stops the children again.
+// A child that was not stopped is kept through the other stops, which include a cancelled task's
+// child and skip a succeeded one: the cancel answers unavailable and leaves the run cancelling,
+// even when its job already ended, so a repeated cancel stops the children again.
 #[test]
 fn keeps_failed_stop() {
     use super::RunTasksOperation;
@@ -1183,13 +1183,17 @@ fn keeps_failed_stop() {
     let tasks = cancel.next(child(Ok::<_, JobReadError>(ended)));
     let read = IoCall::child(RunTasksOperation::new(record.run_id));
     assert_eq!(tasks, Ok(Next::Call(read)));
-    let children: Vec<WorkflowTaskRecord> = [7, 9]
-        .map(|seed| {
-            let mut task = changed_task(&record, RunState::Running);
-            task.child_job_id = Some(JobId::from_bytes([seed; 16]));
-            task
-        })
-        .into();
+    let children: Vec<WorkflowTaskRecord> = [
+        (7, RunState::Cancelled),
+        (8, RunState::Succeeded),
+        (9, RunState::Running),
+    ]
+    .map(|(seed, state)| {
+        let mut task = changed_task(&record, state);
+        task.child_job_id = Some(JobId::from_bytes([seed; 16]));
+        task
+    })
+    .into();
     let first = cancel.next(child(Ok::<_, CatalogError>(children)));
     assert!(
         matches!(first, Ok(Next::Call(IoCall::Child(_)))),

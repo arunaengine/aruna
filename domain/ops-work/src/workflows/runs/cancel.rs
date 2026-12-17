@@ -217,8 +217,9 @@ impl Operation for CancelRunOperation {
                 self.next_child(record, Vec::new())
             }
             CancelStep::Tasks(record) => {
+                // A cancelled task keeps its child when the task's own stop did not reach it.
                 let jobs = (tasks_answer(result)?.into_iter())
-                    .filter(|task| !task.state.is_terminal())
+                    .filter(|task| !task.state.is_terminal() || task.state == RunState::Cancelled)
                     .filter_map(|task: WorkflowTaskRecord| task.child_job_id)
                     .collect();
                 self.next_child(record, jobs)

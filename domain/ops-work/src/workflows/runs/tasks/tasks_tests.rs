@@ -1042,8 +1042,8 @@ fn stop_reaches_holders() {
     assert_eq!(publish.next(config), Ok(Next::Call(IoCall::child(route))));
 }
 
-// A bulk stop asks every executor of an unfinished child to stop as the run's creator, so an
-// executor that holds no shard of the child's family stops its run as well.
+// A bulk stop asks the executors of a child, even one of a cancelled task, to stop as the run's
+// creator, so an executor that holds no shard of the family stops its run as well.
 #[test]
 fn stop_reaches_executor() {
     use crate::jobs::lifecycle::cancel::CancelFamilyOperation;
@@ -1057,7 +1057,7 @@ fn stop_reaches_executor() {
     run.created_by = fixture.spec().created_by;
     let start = start_task();
     let key = task_key_of(&start.task_key_seed);
-    let mut stored = task_record(&run, &start, &key, RunState::Running);
+    let mut stored = task_record(&run, &start, &key, RunState::Cancelled);
     stored.child_job_id = Some(fixture.job_id);
     let serving = (run.node_id, run.realm_id);
     let mut stop = StopTasksOperation::new(run.clone(), serving, None);
