@@ -169,6 +169,24 @@ fn attempt_ends_finalize() {
     }
 }
 
+// A wait the cancel token interrupted answers a live attempt: a cancel stops the backend, and
+// any other interruption is judged from that status.
+#[test]
+fn interrupted_wait_cancels() {
+    let running = || Ok(status(AttemptPhase::Running));
+    let cases = [
+        (true, FinalizeGoal::Cancel),
+        (false, FinalizeGoal::Attempt(running())),
+    ];
+    for (cancelled, goal) in cases {
+        let mut supervise = waiting();
+        let woken = supervise.next(ended(AttemptEnd::Attempt(running())));
+        assert_eq!(woken, Ok(Next::Call(stops_call())));
+        let finalize = supervise.next(stops(cancelled));
+        assert_eq!(finalize, Ok(finalized(limited(), goal)));
+    }
+}
+
 // A failed finalization is logged; supervision still ends.
 #[test]
 fn failed_finalize_ends() {
