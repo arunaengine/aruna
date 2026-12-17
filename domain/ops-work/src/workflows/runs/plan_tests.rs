@@ -336,6 +336,35 @@ fn separates_distinct_resources() {
     assert_eq!(plan.tasks[1].mode, DATA_TO_COMPUTE);
 }
 
+// A restricted caller's preview pins each task to this node, as the launch pins the tasks of its
+// run, so the plan shows where they can run; an unrestricted preview leaves the node open.
+#[test]
+fn pins_restricted_previews() {
+    use aruna_core::structs::identity::auth::PathRestriction;
+
+    let reads = pin("reads", 1, node(1));
+    let mut train = task(2, "train", &[&reads]);
+    train["task"]["resources"]["gpus"] = json!(1);
+    let graph = json!({"nodes": [task(1, "align", &[&reads]), train], "edges": []});
+    for (restricted, target) in [(false, None), (true, Some(node(1)))] {
+        let mut planning = operation(vec![reads.clone()]);
+        if restricted {
+            planning.auth.path_restrictions = Some(vec![PathRestriction {
+                pattern: "/realm/g/group/data/node/results/**".into(),
+                permission: Permission::WRITE,
+            }]);
+        }
+        planning.simulated(&graph, &[]).unwrap();
+        assert_eq!(
+            planning.previews.len(),
+            1,
+            "the GPU task waits for its round"
+        );
+        let spec = &planning.previews[0].1;
+        assert_eq!(spec.target_node_id, target, "restricted {restricted}");
+    }
+}
+
 // Vault secret bindings propagate onto preview specs and keys, and fall back to runtime placement
 // when simulation cannot identify per-task secret bindings.
 #[test]

@@ -16,6 +16,7 @@ use aruna_core::operation::Operation;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::checksum::HASH_SHA256;
+use aruna_core::structs::execution::job::input::{AREA_FOLDER, is_run_area};
 use aruna_core::structs::execution::workflow_run::{RunFile, RunOrigin, WorkflowRunRecord};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
@@ -55,15 +56,6 @@ use crate::workflows::CatalogError;
 
 /// The scheme of uploads only the coordinator held; they land in the run's area.
 pub const STAGING_SCHEME: &str = "aruna-staging://";
-/// The folder below the output prefix that holds the task files of every run.
-pub const AREA_FOLDER: &str = ".uwe/runs";
-
-/// Whether `key` sits inside any run's internal `.uwe/runs/` area.
-pub fn is_run_area(key: &str) -> bool {
-    let prefix = format!("{AREA_FOLDER}/");
-    let nested = format!("/{AREA_FOLDER}/");
-    key.starts_with(&prefix) || key.contains(&nested)
-}
 /// Keys one listing page of a data call reads.
 const LIST_KEYS: usize = 1000;
 
@@ -1260,7 +1252,10 @@ impl WriteObjectOperation {
         Ok(Next::Done(HostRpcResult::Failed(error)))
     }
 
+    /// A restricted creator's write is checked also in the run's own area, which its paths may
+    /// not cover, like the staging folder below an output prefix granted exactly.
     fn access(&self, target: &Target, permission: Permission) -> IoCall {
+        let checked = permission == Permission::WRITE && self.run.path_restrictions.is_some();
         IoCall::child(
             ObjectAccessOperation::new(
                 &creator_auth(&self.run),
@@ -1268,7 +1263,7 @@ impl WriteObjectOperation {
                 (&target.bucket, &target.key),
                 permission,
             )
-            .owned(target.owned),
+            .owned(target.owned && !checked),
         )
     }
 
@@ -1314,6 +1309,7 @@ impl WriteObjectOperation {
             quota_ceiling: ceiling,
             routing,
         })
+        .with_restrictions(self.run.path_restrictions.clone())
         .with_version_origin(Some(VersionOrigin::Job {
             run_id: self.run.run_id,
             started_by: Some(self.run.created_by),
