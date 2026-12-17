@@ -3279,6 +3279,9 @@ fn stats_skip_unreadable() {
         operation.first().unwrap();
         operation.next(IoResult::Page { rows, next: None })
     };
-    assert_eq!(stats(Some(Ulid::from_parts(8, 8))), Ok(Next::Done((0, None))));
+    assert_eq!(
+        stats(Some(Ulid::from_parts(8, 8))),
+        Ok(Next::Done((0, None)))
+    );
     assert!(stats(Some(asked)).is_err());
 }

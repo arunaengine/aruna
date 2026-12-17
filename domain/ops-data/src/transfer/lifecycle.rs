@@ -2392,7 +2392,7 @@ mod tests {
         node.install(&node.record).await;
         let set_id = node.record.set_id();
         let parent = node.record.config.ranges[0].clone();
-        install(&node.handle, set_id, &[parent.clone()]).await;
+        install(&node.handle, set_id, std::slice::from_ref(&parent)).await;
         let mut first = write_change(set_id, "a", 1, 1);
         first.added[0].epoch = OriginalEpoch(7);
         assert!(
