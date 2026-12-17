@@ -2157,7 +2157,11 @@ fn sealed_retry_replays() {
         child.stored_copy = Some(head.clone()).filter(|_| confirmed);
         (child.state, child.dedup_checked) = (PutObjectState::ReadDedupLocation, true);
         let turn = child.next(values(vec![Some(head.to_bytes().unwrap().into())]));
-        let next = if confirmed { BLOB_HEAD_KEYSPACE } else { BLOB_LOCATIONS_KEYSPACE };
+        let next = if confirmed {
+            BLOB_HEAD_KEYSPACE
+        } else {
+            BLOB_LOCATIONS_KEYSPACE
+        };
         assert_eq!(read_spaces(&turn)[0], next);
         assert_eq!(child.output.as_ref() == Some(&head), confirmed);
     }

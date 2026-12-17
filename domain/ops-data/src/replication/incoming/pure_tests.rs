@@ -853,11 +853,16 @@ fn pending_copy_confirmed() {
             assert_eq!(op.state, IncomingVersionState::ReadQuotaConfig);
             assert_eq!(op.replaced_logical_bytes, archive.blob_size);
             // The replacement drops the missing archive's owner row and reads its envelope.
-            let Ok(Next::Call(IoCall::Delete(deletes))) = op.delete_replaced_metadata(vec![], false)
+            let Ok(Next::Call(IoCall::Delete(deletes))) =
+                op.delete_replaced_metadata(vec![], false)
             else {
                 panic!("expected the replaced rows to be deleted")
             };
-            assert!(deletes.iter().any(|(space, _)| *space == COPY_OWNER_KEYSPACE));
+            assert!(
+                deletes
+                    .iter()
+                    .any(|(space, _)| *space == COPY_OWNER_KEYSPACE)
+            );
             let stored = Some(version.to_bytes().unwrap().into());
             op.accept_replaced_version(stored).unwrap();
             assert_eq!(op.state, IncomingVersionState::ReadReplacedEnvelope);

@@ -896,7 +896,11 @@ fn reuses_current_file() {
     (old.ulid, old.backend_path) = (Ulid::from_parts(8, 8), "raw/object~old".to_string());
     old.format.layout = StoredLayout::Plain(old.ulid);
     operation.plain_version = Some("v2".to_string());
-    (operation.dedup, operation.dedup_checked, operation.finalizing) = (None, false, true);
+    (
+        operation.dedup,
+        operation.dedup_checked,
+        operation.finalizing,
+    ) = (None, false, true);
     // The probe before the finalize found the older file.
     operation.stored_copy = Some(old.clone());
     let turn = operation.check_hash_lookup();
