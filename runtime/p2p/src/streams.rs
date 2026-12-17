@@ -729,7 +729,7 @@ impl RecvStream {
             return stream.read_to_end(size_limit).await;
         }
         let mut bytes = Vec::new();
-        AsyncReadExt::take(&mut *self, size_limit as u64 + 1)
+        AsyncReadExt::take(&mut *self, (size_limit as u64).saturating_add(1))
             .read_to_end(&mut bytes)
             .await
             .map_err(|_| ReadToEndError::Read(ReadError::ClosedStream))?;
@@ -1212,6 +1212,28 @@ fn cancelled_pipe() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::BrokenPipe, "local stream cancelled")
 }
 
+/// The accepting end of an in-process stream whose dialer sent `bytes` and finished.
+#[cfg(test)]
+pub(crate) async fn sent_stream(bytes: &[u8]) -> BiStream {
+    use tokio::io::AsyncWriteExt;
+
+    // The dialer writes everything before a reader exists, so the bytes must fit the pipe.
+    assert!(bytes.len() <= LOOPBACK_PIPE_SIZE);
+    let (stream_tx, mut stream_rx) = mpsc::channel(1);
+    let cancellation = Arc::new(StreamCancellation::new());
+    let node = iroh::SecretKey::from_bytes(&[1; 32]).public();
+    let mut dialed = open_loopback(Alpn::Bao, node, &stream_tx, &cancellation)
+        .expect("an empty queue takes the dial");
+    dialed
+        .0
+        .write_all(bytes)
+        .await
+        .expect("the pipe holds the bytes");
+    dialed.0.finish().expect("a local stream finishes");
+    let (_, accepted, _) = stream_rx.try_recv().expect("the dial is queued");
+    accepted
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1299,6 +1321,88 @@ mod tests {
         let state = budget.state.lock();
         assert_eq!(state.global, 0);
         assert!(state.per_peer.is_empty());
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 64,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(0xb0d6_2026),
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        // Steps 0-2 accept a peer and 3 closes a connection.
+        #[test]
+        fn budgets_release_exactly(
+            steps in proptest::collection::vec(
+                (0u8..4, 0usize..64, proptest::prelude::any::<usize>()),
+                1..1500,
+            ),
+        ) {
+            let peers: Vec<NodeId> = (0..64).map(peer).collect();
+            let budget = Arc::new(InboundConnectionBudget::default());
+            let mut admitted: Vec<(InboundConnectionPermit, NodeId)> = Vec::new();
+            for (step, index, pick) in steps {
+                match step {
+                    0..=2 => {
+                        let held = admitted.iter().filter(|(_, owner)| *owner == peers[index]);
+                        let free = held.count() < CONNECTION_PEER_LIMIT;
+                        match budget.acquire() {
+                            None => proptest::prop_assert_eq!(
+                                admitted.len(),
+                                INBOUND_CONNECTION_LIMIT
+                            ),
+                            Some(mut permit) => {
+                                proptest::prop_assert!(admitted.len() < INBOUND_CONNECTION_LIMIT);
+                                proptest::prop_assert_eq!(permit.admit(peers[index]), free);
+                                if free {
+                                    admitted.push((permit, peers[index]));
+                                }
+                            }
+                        }
+                    }
+                    3 if !admitted.is_empty() => {
+                        drop(admitted.swap_remove(pick % admitted.len()));
+                    }
+                    _ => {}
+                }
+                budget_matches(&budget, &admitted);
+            }
+            admitted.clear();
+            budget_matches(&budget, &admitted);
+        }
+    }
+
+    fn budget_matches(
+        budget: &InboundConnectionBudget,
+        admitted: &[(InboundConnectionPermit, NodeId)],
+    ) {
+        let mut expected = BTreeMap::new();
+        for (_, owner) in admitted {
+            *expected.entry(*owner).or_insert(0) += 1;
+        }
+        let state = budget.state.lock();
+        assert_eq!(state.global, admitted.len());
+        assert_eq!(state.per_peer, expected);
+    }
+
+    #[tokio::test]
+    async fn local_read_limit() {
+        // A profile export reads its body without a limit, `usize::MAX`; one past it must not
+        // overflow, and a limit only refuses bytes beyond it.
+        let bytes: Vec<u8> = (0..16).collect();
+        let mut unlimited = sent_stream(&bytes).await;
+        assert_eq!(
+            unlimited.1.read_to_end(usize::MAX).await.ok(),
+            Some(bytes.clone())
+        );
+        let mut exact = sent_stream(&bytes).await;
+        assert_eq!(exact.1.read_to_end(16).await.ok(), Some(bytes.clone()));
+        let mut over = sent_stream(&bytes).await;
+        assert!(matches!(
+            over.1.read_to_end(15).await,
+            Err(ReadToEndError::TooLong)
+        ));
     }
 
     #[test]

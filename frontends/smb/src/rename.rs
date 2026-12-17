@@ -58,7 +58,9 @@ pub fn parse_rename(buffer: &[u8]) -> Result<RenameTarget, u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{mutation, seeded};
     use crate::wire::utf16_bytes;
+    use proptest::prelude::*;
 
     fn buffer(replace: u8, root: u64, name: &str) -> Vec<u8> {
         let encoded = utf16_bytes(name);
@@ -142,5 +144,25 @@ mod tests {
         let mut bad = buffer(0, 0, "ab");
         bad[20..22].copy_from_slice(&0xD800u16.to_le_bytes());
         assert_eq!(parse_rename(&bad), Err(status::NAME_INVALID));
+    }
+
+    proptest! {
+        #![proptest_config(seeded(256))]
+
+        // Any change to a rename buffer, FileNameLength included, fails or decodes to components
+        // that are not empty, `.` or `..` and hold no separator or character below U+0020.
+        #[test]
+        fn rename_never_escapes(name in "[a-zA-Z .:/\\\\\\x01\\x7f]{0,12}", change in mutation()) {
+            let changed = change.apply(&buffer(0, 0, &name), &[(16, 4)]);
+            if let Ok(target) = parse_rename(&changed) {
+                prop_assert!(!target.components.is_empty());
+                for component in &target.components {
+                    let relative = component.is_empty() || component == "." || component == "..";
+                    let separator = component.contains(['/', '\\', ':']);
+                    let control = component.chars().any(|character| character < ' ');
+                    prop_assert!(!relative && !separator && !control, "{:?}", component);
+                }
+            }
+        }
     }
 }

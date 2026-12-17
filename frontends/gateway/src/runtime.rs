@@ -199,6 +199,11 @@ fn client_ip(gateway: &Gateway, request: &Request) -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{NAMES, seeded, spelled};
+    use axum::http::header::HOST;
+    use proptest::option;
+    use proptest::prelude::*;
+    use proptest::sample::select;
 
     #[test]
     fn runtime_paths_allowed() {
@@ -234,5 +239,36 @@ mod tests {
         assert!(!same_origin(&headers, "b.apps.test"));
         headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(!same_origin(&headers, "a.apps.test"));
+    }
+
+    proptest! {
+        #![proptest_config(seeded(512))]
+
+        // A state-changing call passes with the routed host's own origin or a same-origin fetch
+        // site only, never with the origin of another applet host.
+        #[test]
+        fn origins_match_route(
+            index in 0..NAMES.len(),
+            other in 0..NAMES.len(),
+            upper in any::<u64>(),
+            dots in 0usize..3,
+            site in option::of(select(vec!["same-origin", "same-site", "cross-site", "none"])),
+        ) {
+            let request = Request::builder()
+                .uri("/")
+                .header(HOST, spelled(NAMES[index], upper, dots, None, 0))
+                .body(Body::empty())
+                .map_err(|error| TestCaseError::fail(error.to_string()))?;
+            let host = crate::request_host(&request).unwrap_or_default();
+            let origin = HeaderValue::from_str(&format!("https://{}", NAMES[other]))
+                .map_err(|error| TestCaseError::fail(error.to_string()))?;
+            let mut headers = HeaderMap::new();
+            headers.insert("origin", origin);
+            if let Some(site) = site {
+                headers.insert("sec-fetch-site", HeaderValue::from_static(site));
+            }
+            let expected = site.map_or(index == other, |site| site == "same-origin");
+            prop_assert_eq!(same_origin(&headers, &host), expected);
+        }
     }
 }

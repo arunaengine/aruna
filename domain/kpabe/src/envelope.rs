@@ -1,4 +1,5 @@
 //! Object envelopes: a KEM ciphertext plus an authenticated, sealed object private key.
+//! Known limit: attribute labels and rows a key does not select are not authenticated.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 

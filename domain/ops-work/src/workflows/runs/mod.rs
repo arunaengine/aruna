@@ -401,7 +401,6 @@ fn keep_known(task: &mut WorkflowTaskRecord, old: &WorkflowTaskRecord) {
     };
     take(&mut task.task_key, &old.task_key);
     take(&mut task.name, &old.name);
-    task.child_job_id = task.child_job_id.or(old.child_job_id);
     task.started_at_ms = task.started_at_ms.or(old.started_at_ms);
     task.finished_at_ms = task.finished_at_ms.or(old.finished_at_ms);
     task.exit_code = task.exit_code.or(old.exit_code);
@@ -412,6 +411,8 @@ fn keep_known(task: &mut WorkflowTaskRecord, old: &WorkflowTaskRecord) {
     task.deterministic = task.deterministic.or(old.deterministic);
     task.error = task.error.take().or_else(|| old.error.clone());
     if task.attempt == old.attempt {
+        // A retry takes no child of an earlier attempt along, or its task would adopt that child.
+        task.child_job_id = task.child_job_id.or(old.child_job_id);
         if task.command.is_empty() {
             task.command.clone_from(&old.command);
         }

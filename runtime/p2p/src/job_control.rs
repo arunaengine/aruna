@@ -163,3 +163,25 @@ pub async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<T,
         .map_err(|error| error.to_string())?;
     postcard::from_bytes(&bytes).map_err(|error| error.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_FRAME_SIZE, read_frame};
+    use crate::streams::sent_stream;
+
+    #[tokio::test]
+    async fn frame_limit_exact() {
+        let too_large = Err("job-control frame exceeds maximum size".to_string());
+        let limit = MAX_FRAME_SIZE as u32;
+        let mut over = sent_stream(&(limit + 1).to_be_bytes()).await;
+        assert_eq!(read_frame::<u32>(&mut over.1).await, too_large);
+        let mut huge = sent_stream(&u32::MAX.to_be_bytes()).await;
+        assert_eq!(read_frame::<u32>(&mut huge.1).await, too_large);
+        // At the limit the reader takes the length and fails only because the body ends early.
+        let mut at = sent_stream(&limit.to_be_bytes()).await;
+        assert_ne!(read_frame::<u32>(&mut at.1).await, too_large);
+
+        let mut framed = sent_stream(&[&1u32.to_be_bytes()[..], &[7u8][..]].concat()).await;
+        assert_eq!(read_frame::<u32>(&mut framed.1).await, Ok(7));
+    }
+}

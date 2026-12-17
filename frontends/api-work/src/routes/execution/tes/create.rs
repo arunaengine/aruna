@@ -98,6 +98,8 @@ belong to that group. Basic authentication takes the group from the credential a
   matches is never captured. A `DIRECTORY` output captures every file below its path under its url.
   Within a pattern, brace alternatives such as `*.{bam,bai}` select each listed form and a `**`
   component spans any number of directories, as in Nextflow.
+- An `aruna-engine.org/idempotency-key` tag value that starts with `workflow-task/`, which only a
+  workflow run's tasks use.
 - Unsupported: inline input content, wildcards in an input path, volumes,
   executor stdin/stdout/stderr redirection and resource zones."#,
     request_body(

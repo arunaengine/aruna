@@ -187,3 +187,7 @@ where
         Err(postcard::Error::DeserializeBadEncoding)
     }
 }
+
+#[cfg(test)]
+#[path = "dht_protocol_tests.rs"]
+mod tests;

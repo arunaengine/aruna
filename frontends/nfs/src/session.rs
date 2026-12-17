@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -20,6 +20,11 @@ pub const SLOT_LIMIT: u32 = 64;
 pub const OPERATION_LIMIT: u32 = 64;
 /// Largest reply a slot keeps for replay, in bytes.
 pub const CACHED_LIMIT: u32 = 64 * 1024;
+/// Reply cache bytes the sessions of one host may reserve together. A new session past it drops
+/// the oldest sessions of its host that are safe to drop, then gets fewer slots, or waits.
+pub const CACHE_BUDGET: usize = 64 * 1024 * 1024;
+/// Client records one host may hold; a host has about one per network namespace that mounts.
+pub const CLIENT_LIMIT: usize = 32;
 /// RFC 8881 `EXCHGID4_FLAG_*` values this server sets.
 pub const CONFIRMED_FLAG: u32 = 0x8000_0000;
 pub const NON_PNFS_FLAG: u32 = 0x0001_0000;
@@ -27,10 +32,15 @@ pub const NON_PNFS_FLAG: u32 = 0x0001_0000;
 pub struct SessionTable {
     boot: u32,
     next_client: u32,
+    next_session: u64,
     clients: HashMap<u64, Client>,
     /// The newest client record of each host and owner; owners never cross hosts.
     owners: HashMap<(Ulid, Bytes), u64>,
     sessions: HashMap<[u8; 16], Session>,
+    /// Sessions by host and creation number, so a host past its budget finds its oldest.
+    created: BTreeMap<(Ulid, u64), [u8; 16]>,
+    /// The reply cache bytes the sessions of each host reserve against CACHE_BUDGET.
+    reserved: HashMap<Ulid, usize>,
 }
 
 impl SessionTable {
@@ -39,9 +49,12 @@ impl SessionTable {
         Self {
             boot,
             next_client: 0,
+            next_session: 0,
             clients: HashMap::new(),
             owners: HashMap::new(),
             sessions: HashMap::new(),
+            created: BTreeMap::new(),
+            reserved: HashMap::new(),
         }
     }
 
@@ -56,7 +69,8 @@ impl SessionTable {
     }
 
     /// EXCHANGE_ID: finds or records the client of `owner` on the sending host. A changed
-    /// verifier is a client restart and starts a new unconfirmed record.
+    /// verifier is a client restart and starts a new unconfirmed record. A host at
+    /// CLIENT_LIMIT records loses its oldest unconfirmed one, or waits when all are confirmed.
     pub fn exchange(
         &mut self,
         sender: Sender<'_>,
@@ -74,7 +88,11 @@ impl SessionTable {
                 if existing.confirmed && existing.principal != *sender.principal {
                     return Err(NfsStat4::ClientInUse);
                 }
-                existing.renewed = now;
+                // Only SEQUENCE and a new session renew a confirmed record, so a client whose
+                // setup keeps failing cannot keep its idle sessions from the sweeper.
+                if !existing.confirmed {
+                    existing.renewed = now;
+                }
                 return Ok(ExchangeResult {
                     client_id: existing.client_id,
                     sequence: existing.sequence,
@@ -85,6 +103,9 @@ impl SessionTable {
                 let stale = existing.client_id;
                 self.clients.remove(&stale);
             }
+        }
+        if !self.client_room(sender.host_id) {
+            return Err(NfsStat4::Delay);
         }
         let client_id = self.new_client_id();
         let client = Client {
@@ -109,7 +130,8 @@ impl SessionTable {
     }
 
     /// CREATE_SESSION. Returns the result and the ids of older records it replaced, whose
-    /// state the caller drops.
+    /// state the caller drops. A session past CACHE_BUDGET first gets room or fewer slots, or
+    /// DELAY.
     pub fn create_session(
         &mut self,
         sender: Sender<'_>,
@@ -129,11 +151,15 @@ impl SessionTable {
         if request.sequence != client.sequence {
             return Err(NfsStat4::SequenceMisordered);
         }
-        let fore = ChannelAttributes::negotiate(
+        let proposed = ChannelAttributes::negotiate(
             &request.fore,
             request.limits.max_request,
             request.limits.max_response,
         );
+        let replaced = self.replaced_by(request.client_id);
+        // Nothing changes before the session fits, so a DELAY confirms nothing.
+        let (fore, dropped) =
+            self.fit_budget(sender.host_id, request.client_id, proposed, &replaced)?;
         let back = ChannelAttributes {
             max_requests: 1,
             ..ChannelAttributes::negotiate(
@@ -149,14 +175,27 @@ impl SessionTable {
             fore,
             back,
         };
+        let client = self
+            .clients
+            .get_mut(&request.client_id)
+            .ok_or(NfsStat4::StaleClient)?;
         client.sequence = client.sequence.wrapping_add(1);
         client.created = Some(created.clone());
         client.confirmed = true;
         client.renewed = now;
-        let replaced = self.replaced_by(request.client_id);
         for old in &replaced {
             self.drop_client(*old);
         }
+        self.remove_session(&request.session_id);
+        for id in &dropped {
+            self.remove_session(id);
+        }
+        let reserved = reservation(&fore);
+        let number = self.next_session;
+        self.next_session += 1;
+        self.created
+            .insert((sender.host_id, number), request.session_id);
+        *self.reserved.entry(sender.host_id).or_default() += reserved;
         let slot = Slot {
             sequence: 0,
             busy: false,
@@ -170,6 +209,8 @@ impl SessionTable {
                 fore,
                 slots: vec![slot; fore.max_requests as usize],
                 connections: HashSet::from([sender.connection]),
+                number,
+                reserved,
             },
         );
         Ok((created, replaced))
@@ -198,8 +239,107 @@ impl SessionTable {
                 self.owners.remove(&key);
             }
         }
-        self.sessions
-            .retain(|_, session| session.client_id != client_id);
+        let dropped: Vec<[u8; 16]> = (self.sessions.iter())
+            .filter(|(_, session)| session.client_id == client_id)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &dropped {
+            self.remove_session(id);
+        }
+    }
+
+    /// Whether the host of a new client record has room, after dropping its oldest unconfirmed
+    /// record when it holds CLIENT_LIMIT.
+    fn client_room(&mut self, host_id: Ulid) -> bool {
+        let mut held = 0;
+        let mut oldest: Option<(Instant, u64)> = None;
+        for client in self
+            .clients
+            .values()
+            .filter(|client| client.host_id == host_id)
+        {
+            held += 1;
+            let age = (client.renewed, client.client_id);
+            if !client.confirmed && oldest.is_none_or(|first| age < first) {
+                oldest = Some(age);
+            }
+        }
+        if held < CLIENT_LIMIT {
+            return true;
+        }
+        match oldest {
+            Some((_, client_id)) => {
+                self.drop_client(client_id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The fore channel a new session of `client_id` gets within CACHE_BUDGET and the sessions it
+    /// drops for room: sessions safe to drop that are not another client's saved CREATE_SESSION
+    /// result, oldest first, then fewer slots, or DELAY. Sessions of `replaced` records are free.
+    fn fit_budget(
+        &self,
+        host_id: Ulid,
+        client_id: u64,
+        fore: ChannelAttributes,
+        replaced: &[u64],
+    ) -> Result<(ChannelAttributes, Vec<[u8; 16]>), NfsStat4> {
+        let mut held = self.reserved.get(&host_id).copied().unwrap_or(0);
+        for session in self.sessions.values() {
+            if replaced.contains(&session.client_id) {
+                held = held.saturating_sub(session.reserved);
+            }
+        }
+        let mut dropped = Vec::new();
+        for (_, id) in self.created.range((host_id, 0)..=(host_id, u64::MAX)) {
+            if held + reservation(&fore) <= CACHE_BUDGET {
+                break;
+            }
+            if let Some(session) = self.sessions.get(id)
+                && !replaced.contains(&session.client_id)
+                && safe_to_drop(session)
+                && (session.client_id == client_id || !self.replayable(session.client_id, id))
+            {
+                held -= session.reserved;
+                dropped.push(*id);
+            }
+        }
+        let slot = size_of::<Slot>() + fore.max_cached as usize;
+        let room = CACHE_BUDGET.saturating_sub(held + size_of::<Session>());
+        let slots = u32::try_from(room / slot).unwrap_or(u32::MAX);
+        let max_requests = slots.min(fore.max_requests);
+        if max_requests == 0 {
+            return Err(NfsStat4::Delay);
+        }
+        let fore = ChannelAttributes {
+            max_requests,
+            ..fore
+        };
+        Ok((fore, dropped))
+    }
+
+    /// Whether `session_id` is the saved CREATE_SESSION result of `client_id`. That client gets it
+    /// again when it retries a CREATE_SESSION whose reply it lost, so the session must stay.
+    fn replayable(&self, client_id: u64, session_id: &[u8; 16]) -> bool {
+        self.clients
+            .get(&client_id)
+            .and_then(|client| client.created.as_ref())
+            .is_some_and(|created| created.session_id == *session_id)
+    }
+
+    /// Removes one session with its place in the creation order and its reservation.
+    fn remove_session(&mut self, session_id: &[u8; 16]) {
+        let Some(session) = self.sessions.remove(session_id) else {
+            return;
+        };
+        self.created.remove(&(session.host_id, session.number));
+        let held = self.reserved.remove(&session.host_id).unwrap_or(0);
+        let left = held.saturating_sub(session.reserved);
+        if left > 0 {
+            self.reserved.insert(session.host_id, left);
+        }
     }
 
     /// SEQUENCE: checks the session, its host and limits, then the slot sequence. A session
@@ -291,7 +431,7 @@ impl SessionTable {
     ) -> Result<(), NfsStat4> {
         match self.sessions.get(session) {
             Some(found) if found.host_id == sender.host_id => {
-                self.sessions.remove(session);
+                self.remove_session(session);
                 Ok(())
             }
             _ => Err(NfsStat4::BadSession),
@@ -398,8 +538,12 @@ impl ChannelAttributes {
     pub fn negotiate(proposed: &Self, max_request: u32, max_response: u32) -> Self {
         Self {
             header_pad: 0,
-            max_request: proposed.max_request.clamp(1024, max_request),
-            max_response: proposed.max_response.clamp(1024, max_response),
+            max_request: proposed
+                .max_request
+                .clamp(1024.min(max_request), max_request),
+            max_response: proposed
+                .max_response
+                .clamp(1024.min(max_response), max_response),
             max_cached: proposed.max_cached.min(CACHED_LIMIT),
             max_operations: proposed.max_operations.clamp(2, OPERATION_LIMIT),
             max_requests: proposed.max_requests.clamp(1, SLOT_LIMIT),
@@ -467,6 +611,10 @@ pub struct Session {
     pub fore: ChannelAttributes,
     pub slots: Vec<Slot>,
     pub connections: HashSet<u64>,
+    /// Its place in the creation order of its host.
+    pub number: u64,
+    /// The bytes it reserves against CACHE_BUDGET.
+    pub reserved: usize,
 }
 
 /// What SEQUENCE decided for one slot.
@@ -534,6 +682,22 @@ pub struct CreateRequest {
 pub struct ServerLimits {
     pub max_request: u32,
     pub max_response: u32,
+}
+
+/// The bytes a session may hold: its slot table with a full cached reply in every slot.
+fn reservation(fore: &ChannelAttributes) -> usize {
+    let slot = size_of::<Slot>() + fore.max_cached as usize;
+    size_of::<Session>() + slot * fore.max_requests as usize
+}
+
+/// Whether a session can go without loss: no slot runs a request or keeps the reply of its last
+/// one, cached or not, which the client may retry until it moves that slot on (RFC 8881 section
+/// 2.10.6). Dropping a used session would lose that reply or let the request run twice.
+fn safe_to_drop(session: &Session) -> bool {
+    session
+        .slots
+        .iter()
+        .all(|slot| !slot.busy && matches!(slot.reply, SlotReply::Empty))
 }
 
 #[cfg(test)]

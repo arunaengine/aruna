@@ -9,11 +9,14 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::heartbeat::HeldHeartbeat;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
+use aruna_core::keyspaces::FAMILY_RECORD_KEYSPACE;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
+use aruna_core::structs::execution::job::family::{JobFamilyId, SubmissionId};
 use aruna_core::structs::execution::job::input::ExecutionSpec;
 use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::execution::job::pages::PageManifest;
+use aruna_core::structs::execution::job::record_keys::submission_prefix;
 use aruna_core::structs::execution::workflow_run::PrecapturedInput;
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, SessionRef};
 use aruna_core::structs::identity::features::{Feature, resolve};
@@ -39,10 +42,14 @@ use crate::jobs::records::verify::FamilyView;
 use crate::jobs::submit::execution::validate_execution;
 use aruna_core::job_request::{
     self, RequestIdentity, SubmissionRequest, SubmissionScope, SubmitJobError, mint_configured_job,
-    store_workspace,
+    store_workspace, submission_of,
 };
 use aruna_ops_data::s3::bucket::write_guard::{BucketGuardError, BucketGuardOperation};
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
+
+/// The key namespace of workflow task children. Only a workflow task submits a key in it, so no
+/// caller's request is ever adopted as a task's child.
+pub const WORKFLOW_KEY_PREFIX: &str = "workflow-task/";
 
 /// This node as a submission sees it: its identity, its clock and its fresh heartbeats.
 #[derive(Clone, Debug, PartialEq)]
@@ -137,6 +144,8 @@ pub struct SubmitExternalOperation {
     disabled: BTreeSet<Feature>,
     /// Who writes the outputs; `None` is the submitter under its path restrictions.
     writer: Option<OutputWriter>,
+    /// Moves a keyed submission to a variant of its key whose job family this node holds.
+    local_family: bool,
     /// The session the inputs were read with, which the admitted spec keeps.
     session: Option<SessionRef>,
     ids: IdMint,
@@ -146,6 +155,8 @@ pub struct SubmitExternalOperation {
 #[derive(Debug, PartialEq)]
 enum SubmitStep {
     Config,
+    /// Looks for a family admitted here under the variant of the key at this index.
+    Variants(Box<RealmConfigDocument>, Vec<(String, SubmissionId)>, usize),
     /// The group of the next bucket the run writes is confirmed before the bucket is guarded.
     Owner(Box<RealmConfigDocument>, VecDeque<String>, String),
     Guard(Box<RealmConfigDocument>, VecDeque<String>),
@@ -166,6 +177,9 @@ impl Operation for SubmitExternalOperation {
     }
 
     fn first(&mut self) -> SubmitNext {
+        if !self.local_family {
+            check_namespace(&self.submission.scope)?;
+        }
         let submission = &mut self.submission;
         let bucket = submission.workspace_bucket.clone();
         let mode = submission.workspace_mode;
@@ -184,6 +198,19 @@ impl Operation for SubmitExternalOperation {
                 let config = result.child::<RealmConfigDocument, GetConfigError>()?;
                 let config = config.map_err(|_| unavailable("realm config unavailable"))?;
                 self.configured(config)
+            }
+            SubmitStep::Variants(config, variants, index) => {
+                let (rows, _) = result
+                    .page()
+                    .map_err(SubmitJobError::from)
+                    .map_err(placement_failure)?;
+                if rows.is_empty() {
+                    return self.find_variant(*config, variants, index + 1);
+                }
+                let found = variants.into_iter().nth(index);
+                let (key, _) = found.ok_or_else(|| unavailable("key variant missing"))?;
+                self.submission.scope = SubmissionScope::Keyed(key);
+                self.guard_writes(*config)
             }
             SubmitStep::Owner(config, buckets, bucket) => {
                 match result.child::<BucketInfo, OutputAccessError>()? {
@@ -242,6 +269,7 @@ impl SubmitExternalOperation {
             disallow_encrypted: false,
             disabled: BTreeSet::new(),
             writer: None,
+            local_family: false,
             session: None,
             ids: IdMint::default(),
             step: SubmitStep::Config,
@@ -276,6 +304,14 @@ impl SubmitExternalOperation {
     /// the submitter also reads the inputs with its own session and path restrictions.
     pub fn with_writer(mut self, writer: Option<OutputWriter>) -> Self {
         self.writer = writer;
+        self
+    }
+
+    /// Admits a keyed submission here under the first variant of its key whose family this node
+    /// holds, so it needs no caller's token. A variant that already names a family here comes
+    /// first, so a repeated submission names the same family after a placement change too.
+    pub fn local_family(mut self, local: bool) -> Self {
+        self.local_family = local;
         self
     }
 
@@ -338,6 +374,42 @@ impl SubmitExternalOperation {
         if !resolve(&config, &self.disabled, Feature::Runs, Some(&group)).on {
             return Err(SubmitJobError::RunsOff);
         }
+        // The key is fixed before the inputs resolve, as their capture is bound to the submission.
+        if let SubmissionScope::Keyed(key) = &self.submission.scope
+            && self.local_family
+        {
+            let variants = key_variants(&config, self.submission.created_by, key);
+            return self.find_variant(config, variants, 0);
+        }
+        self.guard_writes(config)
+    }
+
+    /// Takes the first variant that names a family here already, as an earlier submission
+    /// admitted it under the placement of its time, else the first variant this node holds.
+    fn find_variant(
+        &mut self,
+        config: RealmConfigDocument,
+        variants: Vec<(String, SubmissionId)>,
+        index: usize,
+    ) -> SubmitNext {
+        let Some((_, submission_id)) = variants.get(index) else {
+            let local = self.node()?.local;
+            if let Some(held) = held_key(&config, local, &variants) {
+                self.submission.scope = SubmissionScope::Keyed(held);
+            }
+            return self.guard_writes(config);
+        };
+        let page = IoCall::Page {
+            space: FAMILY_RECORD_KEYSPACE,
+            prefix: submission_prefix(*submission_id),
+            after: None,
+            limit: 1,
+        };
+        self.step = SubmitStep::Variants(Box::new(config), variants, index);
+        Ok(Next::Call(page))
+    }
+
+    fn guard_writes(&mut self, config: RealmConfigDocument) -> SubmitNext {
         let submission = &self.submission;
         let written = written_buckets(
             &submission.spec,
@@ -461,6 +533,74 @@ fn unavailable(reason: &str) -> SubmitJobError {
     SubmitJobError::PlacementUnavailable(reason.to_string())
 }
 
+/// Refuses a key in the workflow task namespace. A workflow task's own submission, the only one
+/// that may use it, is admitted where it is made and never forwarded.
+pub(super) fn check_namespace(scope: &SubmissionScope) -> Result<(), SubmitJobError> {
+    if let SubmissionScope::Keyed(key) = scope
+        && key.starts_with(WORKFLOW_KEY_PREFIX)
+    {
+        return Err(SubmitJobError::InvalidWorkspace(format!(
+            "the idempotency key prefix `{WORKFLOW_KEY_PREFIX}` is reserved for workflow tasks"
+        )));
+    }
+    Ok(())
+}
+
+/// Key variants tried per family shard: with one shard held here, all of them miss with a chance
+/// below e^-64.
+const KEY_ROUNDS: u64 = 64;
+
+/// The variants of `key` a family choice can take, at most one per job family shard: `key`
+/// itself, then `key/1`, `key/2` and on, each where it falls into a shard no earlier one did.
+/// Empty while the family placement is undecided.
+fn key_variants(
+    config: &RealmConfigDocument,
+    created_by: UserId,
+    key: &str,
+) -> Vec<(String, SubmissionId)> {
+    let Some(strategy) = config.strategy(&config.family_strategy_id) else {
+        return Vec::new();
+    };
+    let shards = u64::from(strategy.shard_count);
+    let mut seen = BTreeSet::new();
+    let mut variants = Vec::new();
+    for variant in 0..shards.saturating_mul(KEY_ROUNDS) {
+        let candidate = match variant {
+            0 => key.to_owned(),
+            n => format!("{key}/{n}"),
+        };
+        let submission_id = submission_of(created_by, &SubmissionScope::Keyed(candidate.clone()));
+        let Ok(placement) = config.family_placement(submission_id) else {
+            return Vec::new();
+        };
+        if seen.insert(placement.shard) {
+            variants.push((candidate, submission_id));
+        }
+        if seen.len() as u64 >= shards {
+            break;
+        }
+    }
+    variants
+}
+
+/// The first of `variants` whose job family `local` holds; `None` when it holds none of them.
+fn held_key(
+    config: &RealmConfigDocument,
+    local: NodeId,
+    variants: &[(String, SubmissionId)],
+) -> Option<String> {
+    let held = variants.iter().find(|(_, submission_id)| {
+        // Placement follows the submission alone, so any digest names the same holders.
+        let family = JobFamilyId {
+            submission_id: *submission_id,
+            request_digest: [0; 32],
+        };
+        let view = FamilyView::resolve(config, config.realm_id, family);
+        view.is_some_and(|view| view.holds(local))
+    });
+    held.map(|(key, _)| key.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,6 +609,9 @@ mod tests {
     use aruna_core::errors::StorageError;
     use aruna_core::request_policy::PolicyRequestExtras;
     use aruna_core::structs::execution::job::input::{OutputDestination, OutputSelection};
+    use aruna_core::structs::identity::realm::RealmNodeKind;
+    use aruna_core::structs::placement::record::DEFAULT_SHARD_COUNT;
+    use aruna_core::types::Value;
 
     fn submission(token: Option<AuthToken>) -> ExternalSubmission {
         ExternalSubmission {
@@ -1061,5 +1204,211 @@ mod tests {
             Err(SubmitJobError::InvalidWorkspace(_))
         ));
         calls_child(answer(true));
+    }
+
+    /// Whether `local` holds the job family that `key` of the test user falls into.
+    fn holds(config: &RealmConfigDocument, local: NodeId, key: &str) -> bool {
+        let submission_id = submission_of(user(), &SubmissionScope::Keyed(key.to_string()));
+        let family = JobFamilyId {
+            submission_id,
+            request_digest: [0; 32],
+        };
+        FamilyView::resolve(config, REALM, family).is_some_and(|view| view.holds(local))
+    }
+
+    /// A realm of these server nodes, each job family held by two of them.
+    fn realm(nodes: &[NodeId]) -> RealmConfigDocument {
+        let mut config = RealmConfigDocument::new(REALM, Vec::new(), 2);
+        for member in nodes {
+            config.ensure_node(*member, RealmNodeKind::Server);
+        }
+        config.seed_default_placement();
+        config.snapshot_candidate_map();
+        config
+    }
+
+    /// Answers the lookups of the variants of the test key `k`, each a one-row read below the
+    /// variant's submission in the family records, in variant order, with a family found only
+    /// under the key `found`, and gives the call that follows them.
+    fn lookups(
+        submit: &mut SubmitExternalOperation,
+        mut next: SubmitNext,
+        found: Option<&str>,
+    ) -> SubmitNext {
+        let prefix_of = |key: &str| {
+            let scope = SubmissionScope::Keyed(key.to_string());
+            submission_prefix(submission_of(user(), &scope))
+        };
+        let rounds = KEY_ROUNDS * u64::from(DEFAULT_SHARD_COUNT);
+        let mut variants = vec![prefix_of("k")];
+        variants.extend((1..rounds).map(|n| prefix_of(&format!("k/{n}"))));
+        let found = found.map(prefix_of);
+        let mut last = None;
+        loop {
+            let prefix = match &next {
+                Ok(Next::Call(IoCall::Page { prefix, .. })) => prefix.clone(),
+                _ => return next,
+            };
+            let page = IoCall::Page {
+                space: FAMILY_RECORD_KEYSPACE,
+                prefix: prefix.clone(),
+                after: None,
+                limit: 1,
+            };
+            assert_eq!(next, Ok(Next::Call(page)));
+            let variant = variants.iter().position(|candidate| *candidate == prefix);
+            assert!(variant.is_some() && variant > last, "{prefix:?}");
+            last = variant;
+            let rows = if found.as_ref() == Some(&prefix) {
+                vec![(prefix, Value::from(b"claim".as_slice()))]
+            } else {
+                Vec::new()
+            };
+            next = submit.next(IoResult::Page { rows, next: None });
+        }
+    }
+
+    // A node outside the family of a key forwards it, and without the caller's token the forward
+    // refuses; a local family moves the key to a variant held here and admits it here.
+    #[test]
+    fn prefers_held_family() {
+        let mut config = realm(&(1..=5).map(node).collect::<Vec<_>>());
+        let local = (1..=5)
+            .map(node)
+            .find(|candidate| !holds(&config, *candidate, "k"));
+        let local = local.expect("two of five nodes hold each family");
+        config.seed_job_control(local, 0);
+        let ingress = IngressNode {
+            local,
+            ..local_ingress()
+        };
+        let stored = |local_family: bool| {
+            let mut submit = SubmitExternalOperation::new(submission(None), Some(ingress.clone()))
+                .local_family(local_family);
+            calls_child(submit.first());
+            let asked = submit.next(child(Ok::<_, GetConfigError>(config.clone())));
+            calls_child(lookups(&mut submit, asked, None));
+            let resolved = ResolvedInputs {
+                inputs: Vec::new(),
+                captured: Vec::new(),
+                policies: Vec::new(),
+            };
+            calls_child(submit.next(child(Ok::<_, SubmitJobError>(resolved))));
+            submit
+        };
+        let manifest = || child(Ok::<Option<PageManifest>, PageReadError>(None));
+
+        let mut plain = stored(false);
+        let request = plain.request(local);
+        let identity = request.identity().expect("identity derives");
+        let view = family_view(&config, &identity).expect("family view");
+        let holders: Vec<NodeId> = (view.holders().iter())
+            .copied()
+            .filter(|holder| *holder != local)
+            .collect();
+        let expected = ForwardSubmissionOperation::new(&request, &identity, holders, None, "rest");
+        assert_eq!(
+            plain.next(manifest()),
+            Ok(Next::Call(IoCall::child(expected)))
+        );
+        let mut refused =
+            ForwardSubmissionOperation::new(&request, &identity, Vec::new(), None, "rest");
+        assert!(matches!(
+            refused.first(),
+            Err(SubmitJobError::PlacementUnavailable(_))
+        ));
+
+        let mut held = stored(true);
+        let SubmissionScope::Keyed(key) = held.submission.scope.clone() else {
+            panic!("the submission stays keyed");
+        };
+        assert!(key.starts_with("k/"), "{key}");
+        assert!(holds(&config, local, &key), "{key}");
+        let request = held.request(local);
+        let identity = request.identity().expect("identity derives");
+        let mut mint = held.ids;
+        let admit = ingress.admission(&request, &identity, &config, &mut mint, None);
+        let admit = admit.expect("this node admits");
+        assert_eq!(held.next(manifest()), Ok(Next::Call(IoCall::child(admit))));
+        // A node that holds no family shard keeps the key and forwards as before.
+        let variants = key_variants(&config, user(), "k");
+        assert_eq!(held_key(&config, node(9), &variants), None);
+    }
+
+    // A caller's key in the workflow task namespace is refused before anything is read, so no
+    // request is adopted as a task's child; the task's own submission and other keys pass.
+    #[test]
+    fn reserves_workflow_keys() {
+        let keyed = |key: &str| ExternalSubmission {
+            scope: SubmissionScope::Keyed(key.to_string()),
+            ..submission(None)
+        };
+        let reserved = format!("{WORKFLOW_KEY_PREFIX}run/task/1/1");
+        for key in [reserved.clone(), format!("{reserved}/3")] {
+            let mut submit = SubmitExternalOperation::new(keyed(&key), Some(local_ingress()));
+            assert!(matches!(
+                submit.first(),
+                Err(SubmitJobError::InvalidWorkspace(_))
+            ));
+        }
+        let mut task = SubmitExternalOperation::new(keyed(&reserved), Some(local_ingress()))
+            .local_family(true);
+        calls_child(task.first());
+        let own = keyed("runs/workflow-task/1");
+        let mut own = SubmitExternalOperation::new(own, Some(local_ingress()));
+        calls_child(own.first());
+    }
+
+    // A replay after a placement change keeps the variant of its first admission, where a fresh
+    // choice now takes the key itself, so both name one family and the attempt keeps one child.
+    #[test]
+    fn replay_keeps_variant() {
+        let mut before = realm(&(1..=5).map(node).collect::<Vec<_>>());
+        let local = (1..=5)
+            .map(node)
+            .find(|candidate| !holds(&before, *candidate, "k"));
+        let local = local.expect("two of five nodes hold each family");
+        before.seed_job_control(local, 0);
+        // Two nodes with two replicas each hold every family, the key's too.
+        let other = (1..=5).map(node).find(|candidate| *candidate != local);
+        let mut after = realm(&[local, other.expect("a second node")]);
+        after.seed_job_control(local, 0);
+        assert!(holds(&after, local, "k"));
+        let ingress = IngressNode {
+            local,
+            ..local_ingress()
+        };
+        let admitted = |config: &RealmConfigDocument, found: Option<&str>| {
+            let mut submit = SubmitExternalOperation::new(submission(None), Some(ingress.clone()))
+                .local_family(true);
+            calls_child(submit.first());
+            let asked = submit.next(child(Ok::<_, GetConfigError>(config.clone())));
+            calls_child(lookups(&mut submit, asked, found));
+            let resolved = ResolvedInputs {
+                inputs: Vec::new(),
+                captured: Vec::new(),
+                policies: Vec::new(),
+            };
+            calls_child(submit.next(child(Ok::<_, SubmitJobError>(resolved))));
+            let SubmissionScope::Keyed(key) = submit.submission.scope.clone() else {
+                panic!("the submission stays keyed");
+            };
+            let request = submit.request(local);
+            let identity = request.identity().expect("identity derives");
+            let mut mint = submit.ids;
+            let admit = ingress.admission(&request, &identity, config, &mut mint, None);
+            let admit = admit.expect("this node admits");
+            let manifest = child(Ok::<Option<PageManifest>, PageReadError>(None));
+            assert_eq!(submit.next(manifest), Ok(Next::Call(IoCall::child(admit))));
+            (key, identity)
+        };
+
+        let (key, first) = admitted(&before, None);
+        assert_ne!(key, "k");
+        // The child's id was never stored: a fresh choice after the change takes another family,
+        assert_eq!(admitted(&after, None).0, "k");
+        // but the replay finds the first admission's family here and admits under it again.
+        let replay = admitted(&after, Some(key.as_str()));
+        assert_eq!(replay, (key, first));
     }
 }

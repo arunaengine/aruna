@@ -700,7 +700,8 @@ async fn plans_multi_node() -> TestResult<()> {
     };
     let accepted = drive(
         SubmitExternalOperation::new(submission, Some(ingress))
-            .with_precaptured(admitted.record.captured_remote.clone()),
+            .with_precaptured(admitted.record.captured_remote.clone())
+            .local_family(true),
         &ctx,
     )
     .await?;

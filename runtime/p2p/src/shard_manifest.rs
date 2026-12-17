@@ -81,34 +81,9 @@ impl NetHandle {
             .map_err(|_| "timed out writing shard message".to_string())??;
         stream.0.finish().map_err(|error| error.to_string())?;
 
-        let deadline = Instant::now() + SHARD_IO_TIMEOUT;
-        let mut assembler = ManifestAssembler::new(node_id, placement);
-        loop {
-            let response = match read_response_before(&mut stream, deadline).await {
-                Ok(response) => response,
-                Err(error) => {
-                    close_shard_stream(&mut stream).await;
-                    return Err(error);
-                }
-            };
-            match response {
-                ShardTransportResponse::ManifestPage(page) => match assembler.push(*page) {
-                    Ok(Some(manifest)) => {
-                        close_shard_stream(&mut stream).await;
-                        return validate_manifest_response(manifest, node_id, placement);
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        close_shard_stream(&mut stream).await;
-                        return Err(error);
-                    }
-                },
-                ShardTransportResponse::Reject(reason) => {
-                    close_shard_stream(&mut stream).await;
-                    return Err(reason);
-                }
-            }
-        }
+        let manifest = receive_manifest(&mut stream, node_id, placement).await;
+        close_shard_stream(&mut stream).await;
+        manifest
     }
 
     /// The shard topic's fingerprint and encoded clock. Irokle returns empty facts for a
@@ -341,6 +316,26 @@ fn root_hasher(genesis: &irokle::OpId, positions: u64) -> blake3::Hasher {
     hasher
 }
 
+/// Reads pages up to the final one and assembles them, all within one deadline.
+async fn receive_manifest(
+    stream: &mut BiStream,
+    node_id: NodeId,
+    placement: PlacementRef,
+) -> Result<ShardManifest, String> {
+    let deadline = Instant::now() + SHARD_IO_TIMEOUT;
+    let mut assembler = ManifestAssembler::new(node_id, placement);
+    loop {
+        match read_response_before(stream, deadline).await? {
+            ShardTransportResponse::ManifestPage(page) => {
+                if let Some(manifest) = assembler.push(*page)? {
+                    return validate_manifest_response(manifest, node_id, placement);
+                }
+            }
+            ShardTransportResponse::Reject(reason) => return Err(reason),
+        }
+    }
+}
+
 fn validate_manifest_response(
     manifest: ShardManifest,
     node_id: NodeId,
@@ -567,7 +562,7 @@ async fn write_frame(stream: &mut BiStream, bytes: &[u8]) -> Result<(), String> 
     stream.0.flush().await.map_err(|error| error.to_string())
 }
 
-async fn read_frame<T: DeserializeOwned>(
+pub(crate) async fn read_frame<T: DeserializeOwned>(
     stream: &mut BiStream,
     max_size: usize,
 ) -> Result<T, String> {

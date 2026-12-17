@@ -1,5 +1,5 @@
-//! Test support: an in-memory `SmbBackend` and an SMB 3.1.1 client with an NTLMv2
-//! initiator that drives the engine over an in-process duplex stream.
+//! Test support: an in-memory `SmbBackend`, an SMB 3.1.1 client with an NTLMv2 initiator over an
+//! in-process duplex stream, and the seed, runtime and mutations of property tests.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -12,6 +12,9 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::user::id::UserId;
 use bytes::Bytes;
 use parking_lot::Mutex;
+use proptest::prelude::{ProptestConfig, Strategy, any};
+use proptest::sample::Index;
+use proptest::test_runner::RngSeed;
 use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
@@ -85,11 +88,15 @@ pub(crate) struct MockState {
     pub page_size: usize,
     pub fail_close: bool,
     pub adopted: Vec<u64>,
+    /// A path whose lookup and close wait for `gate` after notifying `reached`.
+    pub gated: Option<String>,
 }
 
 /// An in-memory backend with one bucket named `data` and configurable job views.
 pub(crate) struct MockBackend {
     pub state: Mutex<MockState>,
+    pub gate: Notify,
+    pub reached: Notify,
     revocations: broadcast::Sender<Revocation>,
     released: Notify,
 }
@@ -128,7 +135,10 @@ impl MockBackend {
                 page_size: 100,
                 fail_close: false,
                 adopted: Vec::new(),
+                gated: None,
             }),
+            gate: Notify::new(),
+            reached: Notify::new(),
             revocations,
             released: Notify::new(),
         })
@@ -158,6 +168,15 @@ impl MockBackend {
         let _ = self.revocations.send(Revocation {
             access_key: access_key.to_owned(),
         });
+    }
+
+    /// Holds a call on the gated path until the test notifies `gate`.
+    async fn pause(&self, path: &str) {
+        let gated = self.state.lock().gated.as_deref() == Some(path);
+        if gated {
+            self.reached.notify_one();
+            self.gate.notified().await;
+        }
     }
 
     fn rights_for(state: &MockState, path: &str) -> Rights {
@@ -239,6 +258,7 @@ impl SmbBackend for MockBackend {
     }
 
     async fn lookup(&self, _scope: &Scope, path: &str) -> Result<Lookup, BackendError> {
+        self.pause(path).await;
         let state = self.state.lock();
         let kind = state.entries.get(path).map(|entry| entry.kind);
         if kind.is_none() && !state.entries.contains_key(parent_of(path)) {
@@ -313,6 +333,10 @@ impl SmbBackend for MockBackend {
     }
 
     async fn close(&self, _scope: &Scope, handle: u64) -> Result<FileInfo, BackendError> {
+        let path = Self::handle_path(&self.state.lock(), handle);
+        if let Ok(path) = path {
+            self.pause(&path).await;
+        }
         let mut state = self.state.lock();
         if state.fail_close && state.handles.contains_key(&handle) {
             return Err(BackendError::Internal("simulated handoff failure".into()));
@@ -577,6 +601,79 @@ pub(crate) fn tight_limits(burst: u32) -> Arc<RateLimits> {
             handshake_burst: burst,
         }),
     )
+}
+
+/// A runtime for property runs, which drive async harnesses from synchronous cases.
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a test runtime")
+}
+
+/// A proptest configuration with a fixed seed that writes no regression files.
+pub(crate) fn seeded(cases: u32) -> ProptestConfig {
+    ProptestConfig {
+        rng_seed: RngSeed::Fixed(0x5eed_0511),
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(cases)
+    }
+}
+
+/// One change a property case makes to a valid message.
+#[derive(Clone, Debug)]
+pub(crate) enum Mutation {
+    /// XORs one byte with a nonzero mask.
+    Flip(Index, u8),
+    /// Drops at least the last byte.
+    Truncate(Index),
+    Extend(Vec<u8>),
+    /// Sets one listed little-endian field to a boundary value.
+    Field(Index, Index),
+}
+
+pub(crate) fn mutation() -> impl Strategy<Value = Mutation> {
+    proptest::prop_oneof![
+        (any::<Index>(), 1..=u8::MAX).prop_map(|(at, mask)| Mutation::Flip(at, mask)),
+        any::<Index>().prop_map(Mutation::Truncate),
+        proptest::collection::vec(any::<u8>(), 1..24).prop_map(Mutation::Extend),
+        (any::<Index>(), any::<Index>()).prop_map(|(field, kind)| Mutation::Field(field, kind)),
+    ]
+}
+
+impl Mutation {
+    /// The changed copy of `message`. `fields` holds the (offset, width) of its length, count
+    /// and offset fields; `Field` sets one to 0, 1, its value +-1, len - 1, len, len + 1 or MAX.
+    pub fn apply(&self, message: &[u8], fields: &[(usize, usize)]) -> Vec<u8> {
+        let mut out = message.to_vec();
+        match self {
+            Self::Flip(at, mask) => out[at.index(message.len())] ^= mask,
+            Self::Truncate(at) => out.truncate(at.index(message.len())),
+            Self::Extend(tail) => out.extend_from_slice(tail),
+            Self::Field(field, kind) if !fields.is_empty() => {
+                let (offset, width) = fields[field.index(fields.len())];
+                let mut current = [0u8; 8];
+                current[..width].copy_from_slice(&message[offset..offset + width]);
+                let value = u64::from_le_bytes(current);
+                let length = message.len() as u64;
+                let maximum = u64::MAX >> (64 - 8 * width);
+                let choices = [
+                    0,
+                    1,
+                    value.wrapping_sub(1),
+                    value.wrapping_add(1),
+                    length - 1,
+                    length,
+                    length + 1,
+                    maximum,
+                ];
+                let chosen = choices[kind.index(choices.len())].min(maximum);
+                out[offset..offset + width].copy_from_slice(&chosen.to_le_bytes()[..width]);
+            }
+            Self::Field(..) => {}
+        }
+        out
+    }
 }
 
 /// One running in-process connection and the tokens that stop it.
@@ -1162,6 +1259,40 @@ pub(crate) fn create_body(name: &str, desired: u32, disposition: u32, options: u
     } else {
         body.extend_from_slice(&name);
     }
+    body
+}
+
+/// A SESSION_SETUP request body carrying `security`.
+pub(crate) fn setup_body(security: &[u8]) -> Vec<u8> {
+    let mut body = vec![25, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    body.extend_from_slice(&((HEADER_SIZE + 24) as u16).to_le_bytes());
+    body.extend_from_slice(&(security.len() as u16).to_le_bytes());
+    body.extend_from_slice(&7u64.to_le_bytes());
+    body.extend_from_slice(security);
+    body
+}
+
+/// A TREE_CONNECT request body for the UTF-16LE `path`.
+pub(crate) fn connect_body(path: &[u8]) -> Vec<u8> {
+    let mut body = vec![9, 0, 0, 0];
+    body.extend_from_slice(&((HEADER_SIZE + 8) as u16).to_le_bytes());
+    body.extend_from_slice(&(path.len() as u16).to_le_bytes());
+    body.extend_from_slice(path);
+    body
+}
+
+/// An FSCTL request body for `control` carrying `input`, on no particular open.
+pub(crate) fn ioctl_body(control: u32, input: &[u8]) -> Vec<u8> {
+    let mut body = vec![57, 0, 0, 0];
+    body.extend_from_slice(&control.to_le_bytes());
+    wire::RELATED_FILE.write(&mut body);
+    body.extend_from_slice(&((HEADER_SIZE + 56) as u32).to_le_bytes());
+    body.extend_from_slice(&(input.len() as u32).to_le_bytes());
+    body.extend_from_slice(&[0u8; 12]);
+    body.extend_from_slice(&65_536u32.to_le_bytes());
+    body.extend_from_slice(&crate::messages::IOCTL_FSCTL.to_le_bytes());
+    body.extend_from_slice(&[0u8; 4]);
+    body.extend_from_slice(input);
     body
 }
 
