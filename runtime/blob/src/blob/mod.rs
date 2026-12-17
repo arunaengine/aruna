@@ -26,6 +26,7 @@ pub mod group;
 mod in_place;
 pub mod inbound;
 mod io;
+mod linked;
 mod local_spool;
 pub mod pithos;
 mod plain;

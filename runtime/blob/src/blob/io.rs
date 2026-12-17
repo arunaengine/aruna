@@ -8,6 +8,7 @@ use super::backend::{
     split_location,
 };
 use super::group::GROUP_WRITE_CHUNK;
+use super::linked::{FileKey, FileState, file_key, held_reader, open_failure, remember_hash};
 use super::pithos::{ArchiveEncoder, Share, working_set};
 use super::plain::Held;
 use crate::codec::{FrameEncoder, Guard};
@@ -34,7 +35,7 @@ use aruna_core::structs::storage::group_backend::GroupBackendKind;
 use aruna_core::structs::storage::multipart::MultipartPartKey;
 use aruna_core::user::id::UserId;
 use bytes::Bytes;
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, Either};
 use futures::{StreamExt, TryStreamExt, stream};
 use opendal::{EntryMode, ErrorKind, Operator};
 use serde::{Deserialize, Serialize};
@@ -1388,14 +1389,23 @@ impl BlobHandler {
             Ok(version) => version,
             Err(error) => return BlobEvent::Error(error),
         };
-        let opened = reader_at(&operator, &storage_path, version.as_deref());
-        let reader = match timeout(self.io_timeout(), opened).await {
+        let checked = (version.as_deref(), false);
+        let state = match self
+            .linked_check(&operator, &storage_path, &location, checked)
+            .await
+        {
+            Ok(state) => state,
+            Err(error) => return BlobEvent::Error(error),
+        };
+        let opened = match &state {
+            Some(state) => Either::Left(held_reader(&operator, &storage_path, state)),
+            None => Either::Right(reader_at(&operator, &storage_path, version.as_deref())),
+        };
+        let mut reader = match timeout(self.io_timeout(), opened).await {
             Ok(Ok(reader)) => {
                 match timeout(self.io_timeout(), reader.into_bytes_stream(..)).await {
                     Ok(Ok(stream)) => stream,
-                    Ok(Err(error)) => {
-                        return BlobEvent::Error(BlobError::ReadError(error.to_string()));
-                    }
+                    Ok(Err(error)) => return BlobEvent::Error(open_failure(error)),
                     Err(_) => {
                         return BlobEvent::Error(BlobError::ReadError(
                             "timed out starting blob reader".to_string(),
@@ -1403,45 +1413,35 @@ impl BlobHandler {
                     }
                 }
             }
-            Ok(Err(error)) => return BlobEvent::Error(BlobError::ReadError(error.to_string())),
+            Ok(Err(error)) => return BlobEvent::Error(open_failure(error)),
             Err(_) => {
                 return BlobEvent::Error(BlobError::ReadError(
                     "timed out opening blob reader".to_string(),
                 ));
             }
         };
+        if state.is_some()
+            && let Err(error) = self.confirm_open(&mut reader).await
+        {
+            return BlobEvent::Error(error);
+        }
 
         let expected_size = location.blob_size;
-        let idle_timeout = self.transfer_idle_timeout();
-        let blob = BackendStream::new(stream::try_unfold(
-            (BackendStream::new(reader), blake3::Hasher::new(), 0u64),
-            move |(mut stream, mut hasher, bytes_read)| async move {
-                match next_chunk(&mut stream, idle_timeout).await? {
-                    Some(Ok(bytes)) => {
-                        hasher.update(&bytes);
-                        let next_bytes_read = bytes_read + bytes.len() as u64;
-                        Ok(Some((bytes, (stream, hasher, next_bytes_read))))
-                    }
-                    Some(Err(err)) => Err(BlobError::ReadError(err.to_string())),
-                    None => {
-                        if bytes_read != expected_size {
-                            return Err(BlobError::IntegrityCheckFailed(format!(
-                                "expected {} bytes but streamed {} bytes",
-                                expected_size, bytes_read
-                            )));
-                        }
-
-                        if hasher.finalize().as_bytes() != &expected_blake3 {
-                            return Err(BlobError::IntegrityCheckFailed(
-                                "blake3 hash mismatch".to_string(),
-                            ));
-                        }
-
-                        Ok(None)
-                    }
-                }
-            },
-        ));
+        let verified = Verified {
+            stream: BackendStream::new(reader),
+            hasher: blake3::Hasher::new(),
+            read: 0,
+            held: None,
+            ended: false,
+            expected: (expected_size, expected_blake3),
+            idle_timeout: self.transfer_idle_timeout(),
+            linked: state.map(|state| (file_key(&location), state)),
+        };
+        let pulled = stream::try_unfold(verified, |mut verified| async move {
+            let bytes = verified.pull().await?;
+            Ok::<_, BlobError>(bytes.map(|bytes| (bytes, verified)))
+        });
+        let blob = BackendStream::new(pulled);
 
         BlobEvent::ReadFinished {
             blob,
@@ -1478,14 +1478,23 @@ impl BlobHandler {
             Ok(version) => version,
             Err(error) => return BlobEvent::Error(error),
         };
-        let opened = reader_at(&operator, &storage_path, version.as_deref());
-        let reader = match timeout(self.io_timeout(), opened).await {
+        let checked = (version.as_deref(), true);
+        let state = match self
+            .linked_check(&operator, &storage_path, &location, checked)
+            .await
+        {
+            Ok(state) => state,
+            Err(error) => return BlobEvent::Error(error),
+        };
+        let opened = match &state {
+            Some(state) => Either::Left(held_reader(&operator, &storage_path, state)),
+            None => Either::Right(reader_at(&operator, &storage_path, version.as_deref())),
+        };
+        let mut reader = match timeout(self.io_timeout(), opened).await {
             Ok(Ok(reader)) => {
                 match timeout(self.io_timeout(), reader.into_bytes_stream(range)).await {
                     Ok(Ok(stream)) => stream,
-                    Ok(Err(error)) => {
-                        return BlobEvent::Error(BlobError::ReadError(error.to_string()));
-                    }
+                    Ok(Err(error)) => return BlobEvent::Error(open_failure(error)),
                     Err(_) => {
                         return BlobEvent::Error(BlobError::ReadError(
                             "timed out starting blob reader".to_string(),
@@ -1493,13 +1502,18 @@ impl BlobHandler {
                     }
                 }
             }
-            Ok(Err(error)) => return BlobEvent::Error(BlobError::ReadError(error.to_string())),
+            Ok(Err(error)) => return BlobEvent::Error(open_failure(error)),
             Err(_) => {
                 return BlobEvent::Error(BlobError::ReadError(
                     "timed out opening blob reader".to_string(),
                 ));
             }
         };
+        if state.is_some()
+            && let Err(error) = self.confirm_open(&mut reader).await
+        {
+            return BlobEvent::Error(error);
+        }
 
         let idle_timeout = self.transfer_idle_timeout();
         BlobEvent::ReadFinished {
@@ -2274,6 +2288,73 @@ impl Drop for HiddenReservation {
             }
             drop(permit);
         });
+    }
+}
+
+/// A whole read that passes each chunk on only once the next one arrived. The last chunk
+/// leaves only after the size and BLAKE3 matched, so a client that stops at the announced
+/// length never takes every byte of a copy that fails its check.
+struct Verified {
+    stream: BackendStream<Result<Bytes, StreamError>>,
+    hasher: blake3::Hasher,
+    read: u64,
+    held: Option<Bytes>,
+    ended: bool,
+    /// The recorded size and BLAKE3.
+    expected: (u64, [u8; 32]),
+    idle_timeout: Duration,
+    /// A linked file and the state its check saw; the hash found is kept for later reads.
+    linked: Option<(FileKey, FileState)>,
+}
+
+impl Verified {
+    async fn pull(&mut self) -> Result<Option<Bytes>, BlobError> {
+        while !self.ended {
+            match next_chunk(&mut self.stream, self.idle_timeout).await? {
+                Some(Ok(bytes)) => {
+                    self.hasher.update(&bytes);
+                    self.read += bytes.len() as u64;
+                    if self.read > self.expected.0 {
+                        return Err(self.failure(self.streamed()));
+                    }
+                    if let Some(previous) = self.held.replace(bytes) {
+                        return Ok(Some(previous));
+                    }
+                }
+                Some(Err(error)) => return Err(BlobError::ReadError(error.to_string())),
+                None => {
+                    self.ended = true;
+                    self.finish()?;
+                }
+            }
+        }
+        Ok(self.held.take())
+    }
+
+    fn finish(&self) -> Result<(), BlobError> {
+        if self.read != self.expected.0 {
+            return Err(self.failure(self.streamed()));
+        }
+        let found = *self.hasher.finalize().as_bytes();
+        if let Some((key, state)) = &self.linked {
+            remember_hash(key.clone(), state, found);
+        }
+        match found == self.expected.1 {
+            true => Ok(()),
+            false => Err(self.failure("blake3 hash mismatch".to_string())),
+        }
+    }
+
+    fn streamed(&self) -> String {
+        format!("expected {} bytes but streamed {} bytes", self.expected.0, self.read)
+    }
+
+    /// A linked file changed outside Aruna; any other copy failed its integrity check.
+    fn failure(&self, reason: String) -> BlobError {
+        match self.linked {
+            Some(_) => BlobError::FileChanged,
+            None => BlobError::IntegrityCheckFailed(reason),
+        }
     }
 }
 

@@ -425,6 +425,8 @@ impl IntoS3Error for GetObjectError {
                     "A holder returned object bytes that failed integrity verification."
                 )
             }
+            // Not a fault a retry clears: the file at the path holds other bytes than the version.
+            error @ GetObjectError::FileChanged => s3_error!(PreconditionFailed, "{}", error),
             GetObjectError::DeleteMarker => delete_marker_error(),
             GetObjectError::NoSuchKey => missing_key_error(),
             GetObjectError::InvalidRange => {
