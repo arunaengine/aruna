@@ -271,6 +271,53 @@ fn materialized_range_reads() {
 }
 
 #[test]
+fn changed_file_refused() {
+    // A linked file with other bytes than the version ends the read with an error, never with a
+    // result that carries the version's ETag.
+    for range in [None, Some(ObjectRangeRequest::StartEnd { start: 2, end: 4 })] {
+        let mut operation = GetObjectOperation::new(GetObjectInput {
+            bucket: "s3test".to_string(),
+            key: "linked.txt".to_string(),
+            version_id: None,
+            range,
+            group_id: Ulid::generate(),
+            user_identity: UserId::local(Ulid::generate(), RealmId([0u8; 32])),
+            realm_id: RealmId([0u8; 32]),
+            node_id: test_node_id(),
+        });
+        operation.location = Some(BackendLocation {
+            backend: BackendRef::Group(Ulid::generate()),
+            storage_class: None,
+            root: "raw/".to_string(),
+            storage_bucket: String::new(),
+            backend_path: "linked.txt".to_string(),
+            ulid: Ulid::generate(),
+            format: StoredFormat::default(),
+            created_by: Default::default(),
+            created_at: SystemTime::UNIX_EPOCH,
+            staging: false,
+            partial: false,
+            blob_size: 10,
+            hashes: HashMap::from([(HASH_MD5.to_string(), vec![7u8; 16])]),
+        });
+
+        operation.read_blob().unwrap();
+        let unencrypted = Event::Storage(StorageEvent::ReadResult {
+            key: b"s3test".to_vec().into(),
+            value: None,
+        });
+        let turn = step(&mut operation, unencrypted);
+        assert!(matches!(
+            asked(&turn).as_blob(),
+            Some(BlobEffect::Read { .. } | BlobEffect::ReadRange { .. })
+        ));
+        let changed = Event::blob(BlobEvent::Error(BlobError::FileChanged));
+        let turn = step(&mut operation, changed);
+        assert!(matches!(turn, Err(GetObjectError::FileChanged)), "{turn:?}");
+    }
+}
+
+#[test]
 fn reference_range_reads() {
     let mut operation = GetObjectOperation::new(GetObjectInput {
         bucket: "s3test".to_string(),
@@ -830,7 +877,8 @@ pub async fn hash_mismatch_rejected() {
         }
     }
 
-    assert_eq!(read_buffer, tampered.as_bytes());
+    // The last chunk waits for the hash check, so the reader never takes every tampered byte.
+    assert!(read_buffer.len() < tampered.len(), "{read_buffer:?}");
     assert!(read_error.is_some());
     assert!(read_error.unwrap().contains("Integrity check failed"));
 }

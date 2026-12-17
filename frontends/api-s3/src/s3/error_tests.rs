@@ -179,6 +179,22 @@ fn refuses_governed_read() {
     assert_eq!(refused.status_code(), Some(http::StatusCode::FORBIDDEN));
 }
 
+// A linked file that changed outside Aruna is refused for good and says so, never as a fault
+// a client retries.
+#[test]
+fn refuses_changed_file() {
+    let error = GetObjectError::FileChanged.into_s3_error();
+    assert_eq!(*error.code(), S3ErrorCode::PreconditionFailed);
+    assert_eq!(
+        error.status_code(),
+        Some(http::StatusCode::PRECONDITION_FAILED)
+    );
+    assert_eq!(
+        error.message(),
+        Some("The stored file changed outside Aruna and no longer holds this version's bytes.")
+    );
+}
+
 #[test]
 fn maps_holder_failures() {
     let denied = GetObjectError::HolderAccessDenied.into_s3_error();

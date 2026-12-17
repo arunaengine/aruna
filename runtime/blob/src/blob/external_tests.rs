@@ -6,7 +6,8 @@ use super::{read_back, setup_two_backends, test_user_id};
 use aruna_core::errors::BlobError;
 use aruna_core::events::BlobEvent;
 use aruna_core::structs::checksum::HASH_BLAKE3;
-use aruna_core::structs::storage::blob::{BackendRef, ResolvedBackend};
+use aruna_core::structs::storage::blob::{BackendLocation, BackendRef, ResolvedBackend};
+use futures::{StreamExt, TryStreamExt};
 
 fn place(root: &std::path::Path, path: &str, body: &[u8]) {
     let path = root.join(path);
@@ -846,4 +847,127 @@ async fn refuses_unwritable_folder() {
         .collect();
     names.sort();
     assert_eq!(names, ["a.txt"]);
+}
+
+/// The location an import records for `a.txt` of the folder storage `backend`.
+async fn imported(handler: &crate::blob::BlobHandler, backend: &BackendRef) -> BackendLocation {
+    let resolved = ResolvedBackend::new(backend.clone(), None);
+    let event = handler
+        .hash_external(resolved, "a.txt".to_string(), test_user_id())
+        .await;
+    let BlobEvent::ExternalHashed { location, .. } = event else {
+        panic!("hash failed: {event:?}")
+    };
+    location
+}
+
+/// The bytes of `range` a read serves, or the error it refuses with.
+async fn ranged(
+    handler: &crate::blob::BlobHandler,
+    location: BackendLocation,
+    range: std::ops::Range<u64>,
+) -> Result<Vec<u8>, BlobError> {
+    match handler.read_blob_range(location, range).await {
+        BlobEvent::ReadFinished { blob, .. } => {
+            let chunks: Vec<bytes::Bytes> = blob.try_collect().await.unwrap();
+            Ok(chunks.concat())
+        }
+        BlobEvent::Error(error) => Err(error),
+        other => panic!("unexpected read event {other:?}"),
+    }
+}
+
+/// The bytes a read stream passed on, and the error that ended it.
+async fn drained(mut blob: aruna_core::stream::ByteStream) -> (Vec<u8>, Option<String>) {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = blob.next().await {
+        match chunk {
+            Ok(chunk) => bytes.extend_from_slice(&chunk),
+            Err(error) => return (bytes, Some(error.to_string())),
+        }
+    }
+    (bytes, None)
+}
+
+#[tokio::test]
+async fn reads_unchanged_file() {
+    // An unchanged linked file reads whole and in ranges, also once its hash is known.
+    let context = setup_two_backends().await;
+    let share = tempfile::tempdir().unwrap();
+    place(share.path(), "raw/a.txt", b"recorded");
+    let (handler, backend) = folder_backend(&context.blob_handle.handler, share.path(), false);
+    let location = imported(&handler, &backend).await;
+
+    assert_eq!(read_back(&handler, location.clone()).await, b"recorded");
+    for _ in 0..2 {
+        let read = ranged(&handler, location.clone(), 2..5).await;
+        assert_eq!(read, Ok(b"cor".to_vec()));
+    }
+}
+
+#[tokio::test]
+async fn refuses_changed_file() {
+    // Other bytes of the same length: a whole read never passes its last byte on, and once
+    // their hash is known every read is refused before its first byte.
+    let context = setup_two_backends().await;
+    let share = tempfile::tempdir().unwrap();
+    place(share.path(), "raw/a.txt", b"recorded");
+    let (handler, backend) = folder_backend(&context.blob_handle.handler, share.path(), false);
+    let location = imported(&handler, &backend).await;
+    place(share.path(), "raw/a.txt", b"replaced");
+
+    let BlobEvent::ReadFinished { blob, .. } = handler.read_blob(location.clone()).await else {
+        panic!("the first whole read was refused before its stream")
+    };
+    let (bytes, error) = drained(blob).await;
+    assert!(bytes.len() < b"replaced".len(), "{bytes:?}");
+    assert_eq!(error, Some(BlobError::FileChanged.to_string()));
+    let whole = handler.read_blob(location.clone()).await;
+    assert!(
+        matches!(whole, BlobEvent::Error(BlobError::FileChanged)),
+        "{whole:?}"
+    );
+    let read = ranged(&handler, location, 4..8).await;
+    assert_eq!(read, Err(BlobError::FileChanged));
+}
+
+#[tokio::test]
+async fn refuses_resized_file() {
+    // A file that grew or shrank is refused before the first byte of any read.
+    let context = setup_two_backends().await;
+    let share = tempfile::tempdir().unwrap();
+    let (handler, backend) = folder_backend(&context.blob_handle.handler, share.path(), false);
+    for body in [b"recorded and more".as_slice(), b"rec".as_slice()] {
+        place(share.path(), "raw/a.txt", b"recorded");
+        let location = imported(&handler, &backend).await;
+        place(share.path(), "raw/a.txt", body);
+
+        let whole = handler.read_blob(location.clone()).await;
+        assert!(
+            matches!(whole, BlobEvent::Error(BlobError::FileChanged)),
+            "{whole:?}"
+        );
+        let read = ranged(&handler, location, 0..3).await;
+        assert_eq!(read, Err(BlobError::FileChanged));
+    }
+}
+
+#[tokio::test]
+async fn refuses_later_change() {
+    // A ranged read trusts a known hash only while the file shows the state it was found under.
+    let context = setup_two_backends().await;
+    let share = tempfile::tempdir().unwrap();
+    place(share.path(), "raw/a.txt", b"recorded");
+    let (handler, backend) = folder_backend(&context.blob_handle.handler, share.path(), false);
+    let location = imported(&handler, &backend).await;
+    let read = ranged(&handler, location.clone(), 0..4).await;
+    assert_eq!(read, Ok(b"reco".to_vec()));
+
+    place(share.path(), "raw/a.txt", b"replaced");
+    // The rewrite may land in the same clock tick, so its time is set apart explicitly.
+    let path = share.path().join("raw/a.txt");
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    let read = ranged(&handler, location, 0..4).await;
+    assert_eq!(read, Err(BlobError::FileChanged));
 }
