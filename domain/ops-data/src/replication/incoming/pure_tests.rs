@@ -812,6 +812,20 @@ fn existing_version_skips() {
 }
 
 #[test]
+fn missing_key_skipped() {
+    // A routed key whose copy was just reported missing is not looked up again.
+    let (mut op, effects) = probe_backend(Vec::new(), GroupRoutingInputs::default());
+    op.missing_key = Some(BlobLocationKey::from_bytes(&probed_key(&effects)).unwrap());
+    let effects = op.read_existing_blob();
+    assert!(matches!(
+        message_from_effect(asked(&effects)),
+        VersionReplicationMessage::VersionNegotiationResponse(
+            ReplicationNegotiationResult::NeedBlobVersion
+        )
+    ));
+}
+
+#[test]
 fn missing_copy_transfers() {
     // A version and a location row whose file is gone hold no copy, so the bytes are asked for.
     let manifest = make_manifest(ReplicationItemKind::Materialized);
@@ -822,9 +836,10 @@ fn missing_copy_transfers() {
         manifest.clone(),
     );
     let _effects = advance_version_lookup(&mut op, test_group_id());
+    // Off the routed backend, so the routed key is looked up after the version's key.
     let version = BlobVersion::materialized(
         manifest.blob.as_ref().unwrap().hash,
-        BackendRef::node_default(),
+        BackendRef::Node("old".to_string()),
         EncodingClass::Raw,
         manifest.created_at,
         manifest.created_by,
