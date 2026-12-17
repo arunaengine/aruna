@@ -126,7 +126,9 @@ pub struct BucketCleanupResponse {
     /// holder may serve, that a release pins, whose storage could not answer again, or that
     /// could not be deleted; they stay listed.
     pub kept: u64,
-    /// The kept versions a release holds: release crates and the versions they pin.
+    /// The kept versions this cleanup confirmed a release holds: release crates and versions the
+    /// release check found pinned. A version kept earlier, on a device or for another copy, is
+    /// not checked and not counted here.
     pub pinned: u64,
     /// Recorded versions whose storage has a file at the copy's place again, found by an existence
     /// request that reads no bytes; they leave the list and are not deleted.
