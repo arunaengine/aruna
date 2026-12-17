@@ -1159,6 +1159,8 @@ struct ReclaimOperation {
     closed: VecDeque<Ulid>,
     /// The ranges still to purge, from the first record read under the hold.
     ranges: Option<VecDeque<Ulid>>,
+    /// The range whose local accounts are read before its next page.
+    checking: Option<KeyRange>,
     left: Left,
 }
 
@@ -1168,6 +1170,7 @@ enum ReclaimStep {
     Fence,
     Drop,
     View,
+    Accounts,
     Purge,
 }
 
@@ -1214,6 +1217,22 @@ impl Operation for ReclaimOperation {
                 let view = result.child::<Option<DistributionView>, StatusError>()?;
                 self.next_page(view.map_err(failed)?)
             }
+            ReclaimStep::Accounts => {
+                let range = self.checking.take().ok_or(IoError::Unfinished)?;
+                let accounts = (result.values()?.into_iter())
+                    .map(|value| value.as_deref().map(RangeAccount::from_bytes).transpose())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(failed)?;
+                if purgeable(&accounts) {
+                    return self.purge(&range);
+                }
+                // A split child waits until this node's accounting activated it and its sibling.
+                self.left = Left::Waiting;
+                if let Some(ranges) = self.ranges.as_mut() {
+                    ranges.pop_front();
+                }
+                self.read_view()
+            }
             ReclaimStep::Purge => {
                 let (left, rest) = cleared(result)?;
                 self.budget += rest;
@@ -1235,6 +1254,7 @@ impl ReclaimOperation {
             fence: LocalFence::default(),
             closed: VecDeque::new(),
             ranges: None,
+            checking: None,
             left: Left::Settled,
         }
     }
@@ -1262,7 +1282,6 @@ impl ReclaimOperation {
     /// Purges one page of the next range the record just read still shows given away; a range
     /// the member holds again is left alone. An unusable record purges nothing.
     fn next_page(&mut self, view: Option<DistributionView>) -> Working {
-        let binding = self.scope.binding.clone().ok_or(IoError::Unfinished)?;
         let Some(view) = view.filter(|view| !view.conflicted()) else {
             return Ok(worked(Left::Waiting, self.budget));
         };
@@ -1279,11 +1298,10 @@ impl ReclaimOperation {
             let judged = given.iter().find(|(range, _)| range.range_id == range_id);
             match judged {
                 Some((range, true)) if self.budget > 0 => {
-                    self.budget -= 1;
-                    let target = self.scope.target(&binding, range);
-                    self.step = ReclaimStep::Purge;
-                    let purge = PurgeRangeOperation::new(target, 1);
-                    return Ok(Next::Call(IoCall::child(purge)));
+                    let read = lineage_accounts(snapshot, range);
+                    self.checking = Some(KeyRange::clone(range));
+                    self.step = ReclaimStep::Accounts;
+                    return Ok(Next::Call(read));
                 }
                 Some((_, true)) => return Ok(worked(Left::Waiting, 0)),
                 Some((_, false)) => self.left = Left::Waiting,
@@ -1294,6 +1312,15 @@ impl ReclaimOperation {
             ranges.pop_front();
         }
         Ok(worked(self.left, self.budget))
+    }
+
+    fn purge(&mut self, range: &KeyRange) -> Working {
+        let binding = self.scope.binding.clone().ok_or(IoError::Unfinished)?;
+        self.budget = self.budget.saturating_sub(1);
+        let target = self.scope.target(&binding, range);
+        self.step = ReclaimStep::Purge;
+        let purge = PurgeRangeOperation::new(target, 1);
+        Ok(Next::Call(IoCall::child(purge)))
     }
 }
 
@@ -1558,6 +1585,35 @@ fn given_away<'a>(
     given
 }
 
+/// Reads the local accounts of `range` and of each range it was split from, nearest first.
+fn lineage_accounts(snapshot: &DistributionSnapshot, range: &KeyRange) -> IoCall {
+    let mut ids = vec![range.range_id];
+    let mut next = range.lineage;
+    while let Some(id) = next.filter(|id| !ids.contains(id)) {
+        ids.push(id);
+        next = snapshot.retired_range(id).and_then(|retired| retired.lineage);
+    }
+    let set_id = snapshot.set_id();
+    let reads = (ids.into_iter())
+        .map(|id| (RANGE_ACCOUNT_KEYSPACE, Key::from(account_key(set_id, id))))
+        .collect();
+    IoCall::Read(reads)
+}
+
+/// Whether this node's accounting lets a reclaim purge a range, from the accounts of the range
+/// and its ancestors: its own is active and not rebuilt, or it has none and every ancestor is
+/// split here or gone. A purge before that would delete an account a sibling still needs.
+fn purgeable(accounts: &[Option<RangeAccount>]) -> bool {
+    let Some((own, ancestors)) = accounts.split_first() else {
+        return false;
+    };
+    let retired = |account: &RangeAccount| matches!(account.charge, Charge::Retired { .. });
+    match own {
+        Some(account) => account.is_complete(),
+        None => ancestors.iter().flatten().all(retired),
+    }
+}
+
 /// Whether `binding` names a former member of this node that a join replaced.
 fn replaced(
     snapshot: &DistributionSnapshot,
@@ -1596,6 +1652,7 @@ mod tests {
     use crate::distribution::test_record::{binding, member, realm, record, secret};
     use aruna_core::effects::StorageEffect;
     use aruna_core::structs::storage::distribution::OriginalEpoch;
+    use aruna_core::structs::storage::distribution::accounting::Rebuild;
     use aruna_core::structs::storage::distribution::snapshot::{RangeFill, SignedSnapshot};
     use aruna_core::structs::storage::distribution::statement::SignedStatement;
     use aruna_runner::driver::drive;
@@ -1894,7 +1951,13 @@ mod tests {
         let scope = reclaim.scope.clone();
         let target = scope.target(&binding(&held, 1, 5), &away.config.ranges[0]);
         let purge = IoCall::child(PurgeRangeOperation::new(target, 1));
-        assert_eq!(reclaim.next(view_answer(&away)), Ok(Next::Call(purge)));
+        let read = reclaim.next(view_answer(&away));
+        assert!(
+            matches!(read, Ok(Next::Call(IoCall::Read(_)))),
+            "the accounts go first"
+        );
+        let active = accounts_answer(vec![account(Charge::Active(1), None)]);
+        assert_eq!(reclaim.next(active), Ok(Next::Call(purge)));
         assert!(paged_more(&mut reclaim), "the record is read again");
         let skipped = reclaim.next(view_answer(&held));
         assert_eq!(skipped, Ok(worked(Left::Settled, 3)));
@@ -1913,11 +1976,76 @@ mod tests {
             }
         }
         let mut reclaim = started_reclaim(&held, 4);
-        let purged = reclaim.next(view_answer(&given_lower(&held)));
+        reclaim.next(view_answer(&given_lower(&held))).unwrap();
+        let active = accounts_answer(vec![account(Charge::Active(1), None)]);
+        let purged = reclaim.next(active);
         assert!(matches!(purged, Ok(Next::Call(IoCall::Child(_)))));
         assert!(paged_more(&mut reclaim));
         let waiting = reclaim.next(view_answer(&split));
         assert_eq!(waiting, Ok(worked(Left::Waiting, 3)));
+    }
+
+    #[test]
+    fn split_child_waits() {
+        // One child of a split range is reclaimed while the member takes the other back: the
+        // child is purged only once this node's accounting activated both, so no rebuild loses
+        // its sibling's account.
+        let (held, _) = record(true);
+        let parent = held.config.ranges[0].range_id;
+        let (mut split, _) = crate::distribution::test_record::split_lower(0, "g");
+        let child = split.config.ranges[0].range_id;
+        let sibling = split.config.ranges[1].range_id;
+        for range in &mut split.config.ranges[..2] {
+            range.coordinator = member(2);
+        }
+        split.config.ranges[1].replicas = vec![member(1)];
+        let pending = Charge::Child {
+            parent,
+            sibling,
+            frozen: 1,
+        };
+        let split_here = Charge::Retired {
+            generation: 1,
+            left: child,
+            right: sibling,
+        };
+        let retired = account(split_here, None);
+        let rebuilding = account(pending, Some(Rebuild::new(1)));
+        // A child still rebuilding, and one whose parent this node has not split yet.
+        let unsplit = account(Charge::Active(1), None);
+        for accounts in [vec![rebuilding, retired.clone()], vec![None, unsplit]] {
+            let mut reclaim = started_reclaim(&held, 4);
+            let read = reclaim.next(view_answer(&split));
+            assert!(matches!(read, Ok(Next::Call(IoCall::Read(_)))));
+            let again = reclaim.next(accounts_answer(accounts));
+            assert!(matches!(again, Ok(Next::Call(IoCall::Child(_)))));
+            let waiting = reclaim.next(view_answer(&split));
+            assert_eq!(waiting, Ok(worked(Left::Waiting, 4)), "nothing is purged");
+        }
+        let mut reclaim = started_reclaim(&held, 4);
+        reclaim.next(view_answer(&split)).unwrap();
+        let active = accounts_answer(vec![account(Charge::Active(2), None), retired]);
+        let bound = binding(&held, 1, 5);
+        let target = reclaim.scope.target(&bound, &split.config.ranges[0]);
+        let purge = IoCall::child(PurgeRangeOperation::new(target, 1));
+        assert_eq!(reclaim.next(active), Ok(Next::Call(purge)));
+    }
+
+    /// A local range account of `charge`, being rebuilt when `rebuild` is given.
+    fn account(charge: Charge, rebuild: Option<Rebuild>) -> Option<RangeAccount> {
+        let (lower, upper) = (String::new(), None);
+        Some(RangeAccount {
+            lower,
+            upper,
+            charge,
+            rebuild,
+        })
+    }
+
+    /// The answer to a read of range accounts, in the order they were asked for.
+    fn accounts_answer(accounts: Vec<Option<RangeAccount>>) -> IoResult {
+        let encode = |account: RangeAccount| Value::from(account.to_bytes().unwrap());
+        IoResult::Values(accounts.into_iter().map(|row| row.map(encode)).collect())
     }
 
     /// The record `held` once member 1 transferred its lower range to member 2.
