@@ -762,6 +762,9 @@ of another layout in the same way as the node. They work only on a node that has
 they refuse a folder without a node database, such as an empty one, and write nothing there. Check
 `DATABASE_DIR` when they report that no node database was found. `topic purge`,
 `metadata repair-cursor` and `reclaim seed` refuse a database that a newer release wrote.
+`heartbeat repair-floor` refuses it too; it replaces an unreadable heartbeat floor row, which stops
+the node's heartbeats, with a value from the wall clock that is safe when the host clock is about
+right.
 
 #### Upgrading to storage layout 2
 
