@@ -1147,7 +1147,10 @@ containers reach S3 on an internal address.
 
 Workflow execution requires both an active compute executor and `ARUNA_WORKFLOW_COORDINATOR_IMAGE`
 pointing to the matching `ghcr.io/arunaengine/aruna-coordinator:v<version>` image (or
-`ARUNA_WORKFLOW_COORDINATOR_BIN` in local development).
+`ARUNA_WORKFLOW_COORDINATOR_BIN` in local development). Under `docker` the coordinator's working
+folder `/tmp`, which also holds the task outputs it downloads, is a memory-backed tmpfs sized by
+`ARUNA_WORKFLOW_DISK_BYTES` (4 GiB by default) that counts against `ARUNA_WORKFLOW_MEMORY_BYTES`
+(2 GiB by default), so raise the memory for workflows with large outputs.
 
 Realm admins enable or disable portal and node features in the portal or via
 `PUT /api/v1/system/realm/features` (applets and automations are disabled by default; automations

@@ -1332,7 +1332,8 @@ fn build_config(
 }
 
 /// The working directory that gets a writable tmpfs: only a session task's below a read-only root,
-/// which the workflow coordinator asks for, and never over a file staged below it.
+/// which the workflow coordinator asks for, and never over a file staged below it. Its size is the
+/// disk request, but its pages count against the memory limit, which the coordinator shares.
 fn writable_workdir(spec: &TaskSpec) -> Result<Option<PathBuf>, BackendError> {
     if !spec.session || !spec.security.read_only_rootfs {
         return Ok(None);
