@@ -1110,7 +1110,9 @@ fn cleanup_rows() -> Vec<Sample> {
 /// with the journal rows of that plugin event.
 fn outbox_rows() -> Vec<Sample> {
     use aruna_core::keyspaces::{FAMILY_OUTBOX_KEYSPACE, PLUGIN_OUTBOX_KEYSPACE};
-    use aruna_core::plugin_runs::{ForwardRow, SourceEvent, SourceKind, journal_entries, outbox_key};
+    use aruna_core::plugin_runs::{
+        ForwardRow, SourceEvent, SourceKind, journal_entries, outbox_key,
+    };
     use aruna_core::storage_entries::outbox_write_entry;
     use aruna_core::structs::execution::job::family::{
         JobFamilyId, JobRecordKey, JobRecordKind, SubmissionId,
@@ -1656,8 +1658,8 @@ fn inventory_rows() -> Vec<Sample> {
         generation_key, pending_key, refill_key, sample_count_key, slot_key,
     };
     use aruna_core::structs::storage::distribution::inventory::{
-        HeadEntry, IndexEntry, VersionEntry, content_key, head_position, index_key, upload_position,
-        version_position,
+        HeadEntry, IndexEntry, VersionEntry, content_key, head_position, index_key,
+        upload_position, version_position,
     };
     use aruna_core::structs::storage::distribution::search::{IndexState, feed_value};
 
