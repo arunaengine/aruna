@@ -69,7 +69,9 @@ fn changed_file_fails() {
     assert!(matches!(error, VfsError::Storage(_)), "{error:?}");
     // Also when the change shows only while the stream is collected.
     let bytes = Err(aruna_core::errors::BlobError::FileChanged.to_string());
-    let answer = Box::new(aruna_core::events::Event::blob(BlobEvent::StreamCollected { bytes }));
+    let answer = Box::new(aruna_core::events::Event::blob(
+        BlobEvent::StreamCollected { bytes },
+    ));
     let error = collected(IoResult::Event(answer)).unwrap_err();
     assert!(matches!(error, VfsError::Storage(_)), "{error:?}");
 }

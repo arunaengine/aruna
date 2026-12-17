@@ -366,7 +366,9 @@ fn keeps_own_path() {
     let current = written_at("raw/x/current.csv".to_string(), Ulid::from_parts(3, 3));
     let turn = operation.hash_checked(Some(Value::from(current.to_bytes().unwrap())));
     assert_eq!(read_spaces(&turn), [BLOB_LOCATIONS_KEYSPACE]);
-    let layout = operation.written_location.map(|location| location.format.layout);
+    let layout = operation
+        .written_location
+        .map(|location| location.format.layout);
     assert_eq!(layout, Some(StoredLayout::Plain(archive.ulid)));
 }
 
