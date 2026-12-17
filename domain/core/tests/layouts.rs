@@ -501,6 +501,14 @@ fn upload_rows() -> Vec<Sample> {
             &part.to_bytes().expect("part encodes"),
         ),
         sample(
+            "multipart owner",
+            OBJECT_METADATA_KEYSPACE,
+            &MultipartObjectKey::owner(VersionKey::new(BUCKET, OBJECT, VERSION))
+                .to_bytes()
+                .expect("owner key"),
+            &[],
+        ),
+        sample(
             "open upload",
             UPLOAD_KEYSPACE,
             &UPLOAD.to_bytes(),

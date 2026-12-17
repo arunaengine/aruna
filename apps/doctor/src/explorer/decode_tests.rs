@@ -45,7 +45,7 @@ use aruna_core::structs::placement::policy::document::{
 use aruna_core::structs::placement::policy::{PlacementPolicy, PlacementPolicyRef};
 use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobHeadKey, BlobLocationKey, BlobVersion, BucketInfo,
-    CurrentVersionPointer, HashIndex,
+    CurrentVersionPointer, HashIndex, VersionKey,
 };
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::format::EncodingClass;
@@ -908,6 +908,25 @@ fn decodes_object_part() {
     match decoded.value {
         DecodedValue::MultipartObjectPart { data } => assert_eq!(data, part),
         other => panic!("expected multipart object part, got {other:?}"),
+    }
+}
+
+#[test]
+fn decodes_object_owner() {
+    let version = VersionKey::new("bucket", "key", Ulid::from_bytes([6_u8; 16]));
+    let key = MultipartObjectKey::owner(version);
+
+    let decoded = decode_entry(OBJECT_METADATA_KEYSPACE, &key.to_bytes().unwrap(), &[]);
+    assert_eq!(
+        decoded.key,
+        DecodedField::MultipartObjectKey { value: key.clone() }
+    );
+    match decoded.value {
+        DecodedValue::Raw {
+            decode_error: None,
+            ..
+        } => {}
+        other => panic!("expected an empty owner value, got {other:?}"),
     }
 }
 
