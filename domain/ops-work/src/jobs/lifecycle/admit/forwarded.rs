@@ -12,9 +12,9 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::jobs::{SubmissionAck, SubmissionRefusal};
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
-use aruna_core::plugin_installs::PluginInstall;
+use aruna_core::plugin_installs::{InstallState, PluginInstall};
 use aruna_core::structs::execution::job::family::SubmissionId;
-use aruna_core::structs::execution::job::input::{plugin_tag, tagged};
+use aruna_core::structs::execution::job::input::{Tagged, plugin_tag, tagged};
 use aruna_core::structs::execution::job::pages::{InputPage, PageManifest, spec_entries};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::features::{Feature, resolve};
@@ -264,7 +264,11 @@ impl AdmitForwardedOperation {
         let extras = writer.extras.clone();
         self.writer = Some(writer);
         // A plugin task passes the replicated task check, sent by its install's receiver only.
-        if tagged(&self.request.spec).is_some() {
+        if let Some(named) = tagged(&self.request.spec) {
+            // A new install turns active in a later config revision; the sender asks again.
+            if named.is_ok_and(|named| preparing(&config, named)) {
+                return Err(SubmissionRefusal::Unavailable);
+            }
             let request = &self.request;
             let task = (&request.spec, request.created_by, request.ingress_node_id);
             let screen = ScreenTask::new(std::sync::Arc::new(config.clone()), task);
@@ -541,6 +545,16 @@ fn screen_refusal(error: ScreenError) -> SubmissionRefusal {
     }
 }
 
+/// Whether this node's config shows the task's install preparing with no failed step, which a
+/// config one revision behind the receiver's does while a new install settles.
+fn preparing(config: &RealmConfigDocument, named: Tagged) -> bool {
+    (config.installs.iter()).any(|install| {
+        install.install_id == named.install_id
+            && install.state == InstallState::Preparing
+            && install.failed.is_none()
+    })
+}
+
 /// A device's caller who may not write an output is refused as unauthorized, so the device
 /// answers it as forbidden; every other failure keeps the ordinary refusal.
 fn device_refusal(error: SubmitJobError) -> SubmissionRefusal {
@@ -745,6 +759,42 @@ mod tests {
         let mut plain = operation(Some(local_ingress()));
         let _ = plain.with_pages(config, Vec::new());
         assert!(!matches!(plain.step, ForwardedStep::Rescreen(_)));
+    }
+
+    // A holder whose config still shows a new install preparing answers unavailable, which the
+    // sender keeps and sends again instead of failing the task; a failed preparation is screened.
+    #[test]
+    fn preparing_install_waits() {
+        use crate::jobs::lifecycle::screen::tests::{install, with_output};
+        use crate::plugins::task::change::SendOutcome;
+        use crate::plugins::task::send::{classify, decide};
+        use aruna_core::structs::execution::job::input::{PLUGIN_INSTALL_TAG, PLUGIN_WORK_TAG};
+        let mut preparing = install();
+        (preparing.state, preparing.active_since_ms) = (InstallState::Preparing, None);
+        let family = Family::new([4; 32]);
+        let mut config = family.config.clone();
+        config.installs.push(preparing.clone());
+        let mut admit = operation(Some(local_ingress()));
+        admit.request.spec = with_output();
+        let tags = &mut admit.request.spec.tags;
+        tags.insert(
+            PLUGIN_INSTALL_TAG.to_string(),
+            preparing.install_id.to_string(),
+        );
+        tags.insert(
+            PLUGIN_WORK_TAG.to_string(),
+            Ulid::from_parts(2, 2).to_string(),
+        );
+        let answer = admit.configured(&auth(user()), config.clone());
+        assert_eq!(answer, Err(SubmissionRefusal::Unavailable));
+        // No holder took it, so the forward ends unplaced and the row stays for a resend.
+        let unplaced = SubmitJobError::PlacementUnavailable("no holder accepted".to_string());
+        let sent = classify(Err(unplaced), family.family());
+        assert_eq!(decide(1, false, sent), SendOutcome::Keep);
+        // A failed preparation goes to the task check, whose refusal stays final.
+        config.installs[0].failed = Some("account".to_string());
+        calls_child(admit.configured(&auth(user()), config));
+        assert!(matches!(admit.step, ForwardedStep::Screen(_)));
     }
 
     // Missing grant rows deny the write; a caller is never allowed by default.
