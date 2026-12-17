@@ -1096,18 +1096,7 @@ impl TakeOverOperation {
         let Some(counters) = counters else {
             return self.waiting();
         };
-        if self.scope.binding.is_none() {
-            return self.waiting();
-        }
-        if !wanted.reached_by(&counters) {
-            // Every delivery was made before the fence, so a difference is damage to look at.
-            let (set_id, transfer_id) = (self.scope.set_id, self.open.transfer_id);
-            let held = (counters.versions, counters.delete_markers);
-            let fenced = (wanted.versions, wanted.delete_markers);
-            warn!(
-                %set_id, %transfer_id, ?held, ?fenced,
-                "A transfer waits: this copy does not hold what the fenced range held"
-            );
+        if !wanted.reached_by(&counters) || self.scope.binding.is_none() {
             return self.waiting();
         }
         // A holder's version at the new epoch or above would outrank the new coordinator.
