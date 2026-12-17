@@ -180,10 +180,14 @@ pub(super) fn known_record<Tail: Serialize + DeserializeOwned>(value: &[u8]) -> 
         || session_refs::decode::<(Envelope, Tail)>(value, UNNAMED_PRE_GPU).is_ok()
 }
 
-/// Physical job and execution an alpha.206 receipt names on this node.
-pub(super) fn receipt_jobs(value: &[u8]) -> Option<(JobId, Ulid)> {
+/// Physical job and execution an alpha.206 receipt names on this node, and the submitted job.
+pub(super) fn receipt_jobs(value: &[u8]) -> Option<(JobId, Ulid, JobId)> {
     match exact::<Envelope>(value)?.record {
-        Record::Receipt(receipt) => Some((receipt.physical_job_id, receipt.execution_id)),
+        Record::Receipt(receipt) => Some((
+            receipt.physical_job_id,
+            receipt.execution_id,
+            receipt.job_id,
+        )),
         _ => None,
     }
 }

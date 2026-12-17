@@ -8,7 +8,7 @@ use super::jobs::LegacyInput;
 use super::prune_index::family_of;
 use super::session_refs;
 use super::tombstones::{Remains, Stated};
-use super::{Rewrites, decode_error, rewritten};
+use super::{Rewrites, decode_error, existing, rewritten};
 use crate::explorer::ExplorerError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
@@ -102,6 +102,8 @@ pub(super) struct Removal {
     families: BTreeSet<[u8; 64]>,
     jobs: BTreeSet<JobId>,
     executions: BTreeSet<Ulid>,
+    /// The submitted job of each physical job a receipt names.
+    submitted: BTreeMap<JobId, JobId>,
     /// What each removed family with records leaves, as a finished prune leaves it.
     remains: BTreeMap<[u8; 64], Remains>,
     /// Stored keys to delete, by keyspace.
@@ -110,14 +112,17 @@ pub(super) struct Removal {
     pub(super) run_crates: usize,
 }
 
-/// The spec and launch rows of one family keyspace; every current row adds its evidence.
+/// The spec and launch rows of family keyspace `name`; every current row adds its evidence.
 pub(super) fn scan<T: Held>(
     db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    name: &str,
     evidence: &mut Evidence,
 ) -> Result<Vec<Candidate>, ExplorerError> {
     let mut candidates = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    let Some(keyspace) = existing(db, name)? else {
+        return Ok(candidates);
+    };
+    for entry in db.read_tx().iter(&keyspace) {
         let (key, value) = entry.into_inner()?;
         let current = exact::<T>(&value).map(|held| held.envelope().clone());
         if let Some(envelope) = &current {
@@ -193,7 +198,9 @@ impl Removal {
         if self.is_empty() {
             return Ok(());
         }
-        let keyspace = db.keyspace(name, KeyspaceCreateOptions::default)?;
+        let Some(keyspace) = existing(db, name)? else {
+            return Ok(());
+        };
         for entry in db.read_tx().iter(&keyspace) {
             let (key, value) = entry.into_inner()?;
             let family = key.get(offset..offset + 64);
@@ -319,6 +326,11 @@ impl Removal {
         self.jobs.contains(&job_id)
     }
 
+    /// The job that physical job `job_id` was submitted as, when a removed receipt names it.
+    pub(super) fn submitted(&self, job_id: JobId) -> Option<JobId> {
+        self.submitted.get(&job_id).copied()
+    }
+
     /// Deleted rows by keyspace.
     pub(super) fn counts(&self) -> BTreeMap<String, usize> {
         self.rows
@@ -397,9 +409,10 @@ impl Removal {
 
     /// Claims name a logical job; receipts name the physical job and execution on this node.
     fn record_jobs(&mut self, value: &[u8]) {
-        if let Some((physical_job_id, execution_id)) = compute::receipt_jobs(value) {
+        if let Some((physical_job_id, execution_id, job_id)) = compute::receipt_jobs(value) {
             self.jobs.insert(physical_job_id);
             self.executions.insert(execution_id);
+            self.submitted.insert(physical_job_id, job_id);
             return;
         }
         let Ok(envelope) = postcard::from_bytes::<JobRecordEnvelope>(value) else {
@@ -412,6 +425,8 @@ impl Removal {
             JobFamilyRecord::Receipt(receipt) => {
                 self.jobs.insert(receipt.physical_job_id);
                 self.executions.insert(receipt.execution_id);
+                self.submitted
+                    .insert(receipt.physical_job_id, receipt.job_id);
             }
             _ => {}
         }

@@ -40,7 +40,7 @@ impl Unread {
 pub(super) fn unread_ops(
     db: &OptimisticTxDatabase,
     storage: Option<&FjallStorage>,
-    applied: &OptimisticTxKeyspace,
+    applied: Option<&OptimisticTxKeyspace>,
 ) -> Result<(), ExplorerError> {
     let Some(storage) = storage else {
         return Ok(());
@@ -52,7 +52,10 @@ pub(super) fn unread_ops(
         if topic.event_type_id != DocumentEvent::TYPE_ID {
             continue;
         }
-        let stored = read.get(applied, cursor_key(&topic.topic_id))?;
+        let stored = match applied {
+            Some(applied) => read.get(applied, cursor_key(&topic.topic_id))?,
+            None => None,
+        };
         let cursor = applied_clock(storage, &topic.topic_id, topic.genesis, stored.as_deref())?;
         for (actor_id, tip) in storage.actor_clock(&topic.topic_id)?.iter() {
             for actor_seq in cursor.get(actor_id) + 1..=*tip {

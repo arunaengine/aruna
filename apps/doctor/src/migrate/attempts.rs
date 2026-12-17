@@ -3,41 +3,47 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::structs::execution::job::identity::{JobExecutionClass, JobId};
+use std::collections::BTreeSet;
+
+use aruna_core::keyspaces::{ATTEMPT_CONTROL_KEYSPACE, JOB_KEYSPACE};
+use aruna_core::structs::execution::job::identity::{JobExecutionClass, JobId, JobState};
 use aruna_core::structs::execution::job::input::JobPayload;
-use aruna_core::structs::execution::job::local::AttemptIntent;
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use aruna_core::structs::execution::job::local::{
+    AttemptControl, AttemptIntent, attempt_control_key,
+};
+use fjall::{OptimisticTxDatabase, Readable};
 
 use super::families::Removal;
-use super::{compute, jobs};
+use super::{compute, existing, jobs};
 use crate::explorer::ExplorerError;
 
 /// One line per attempt that a job of `removal` holds on an outside executor and that has not
-/// finished: an execution that ran or may run there, or a cleanup of one still owed. Work that
-/// ends with the node process does not count.
+/// finished: an execution that ran or may run there, or, once it settled, the cleanup it owes
+/// while that did not succeed and left no tombstone. Each job and attempt epoch is listed once.
 pub(super) fn left_behind(
     db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
     removal: &Removal,
 ) -> Result<Vec<String>, ExplorerError> {
     let mut left = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    let mut listed = BTreeSet::new();
+    let Some(keyspace) = existing(db, JOB_KEYSPACE)? else {
+        return Ok(left);
+    };
+    for entry in db.read_tx().iter(&keyspace) {
         let (_, value) = entry.into_inner()?;
         let Some(record) = jobs::any_record(&value) else {
             continue;
         };
-        if record.state.is_terminal() {
-            continue;
-        }
         let external = record.execution_class == JobExecutionClass::ExternalAttempt;
-        match (&record.payload, &record.attempt_intent) {
-            (JobPayload::Execution(_), Some(intent)) if external => {
+        let attempt = match (&record.payload, &record.attempt_intent) {
+            // A settled execution queued its cleanup in the same write, which answers for it.
+            (JobPayload::Execution(_), Some(intent)) if external && !record.is_settled() => {
                 // An execution of alpha.206 goes even when no removed family names it.
                 let gone = removal.deletes(record.job_id) || compute::old_job(&value).is_some();
-                if gone {
-                    left.push(line(record.job_id, record.state.name(), intent));
-                }
+                let state = record.state.name().to_string();
+                gone.then_some((record.job_id, state, intent))
             }
+            // A cleanup that failed or was cancelled is not run again and still owes the removal.
             (
                 JobPayload::TerminalCleanup {
                     for_job,
@@ -45,8 +51,22 @@ pub(super) fn left_behind(
                     ..
                 },
                 _,
-            ) if removal.deletes(*for_job) => left.push(line(*for_job, "cleanup owed", intent)),
-            _ => {}
+            ) if removal.deletes(*for_job) && record.state != JobState::Succeeded => {
+                if tombstoned(db, *for_job, intent.attempt_epoch)? {
+                    continue;
+                }
+                let state = match record.state.is_terminal() {
+                    true => format!("cleanup {}", record.state.name()),
+                    false => "cleanup owed".to_string(),
+                };
+                Some((*for_job, state, intent))
+            }
+            _ => None,
+        };
+        if let Some((job_id, state, intent)) = attempt
+            && listed.insert((job_id, intent.attempt_epoch))
+        {
+            left.push(line(job_id, removal.submitted(job_id), &state, intent));
         }
     }
     Ok(left)
@@ -59,16 +79,34 @@ pub(super) fn refusal(left: &[String]) -> ExplorerError {
          their job families at this upgrade, and no node adopts or cleans them up afterwards. \
          Nothing was changed.\n{}\nStart the previous release again, drain the compute plane of \
          every node, let these attempts finish or cancel their jobs, and wait until their cleanup \
-         finished. Then stop the nodes and run `aruna-doctor migrate` again. To leave the \
-         attempts behind instead, run it with `--abandon-attempts`.",
+         finished. Then stop the nodes and run `aruna-doctor migrate` again. A cleanup that \
+         failed or was cancelled does not run again: remove its attempt on the executor by hand. \
+         To leave the attempts behind, run it with `--abandon-attempts`.",
         left.len(),
         left.join("\n")
     ))
 }
 
-/// How an attempt of job `job_id` in `state` is listed: its executor, backend and handle, and
-/// where Apptainer and Slurm keep its files.
-fn line(job_id: JobId, state: &str, intent: &AttemptIntent) -> String {
+/// Whether the attempt control row of `job_id` at `epoch` holds the tombstone a cleanup records
+/// once the attempt is gone from its executor.
+fn tombstoned(db: &OptimisticTxDatabase, job_id: JobId, epoch: u64) -> Result<bool, ExplorerError> {
+    let Some(rows) = existing(db, ATTEMPT_CONTROL_KEYSPACE)? else {
+        return Ok(false);
+    };
+    let Some(value) = db
+        .read_tx()
+        .get(&rows, attempt_control_key(job_id, epoch))?
+    else {
+        return Ok(false);
+    };
+    let control = AttemptControl::from_bytes(&value);
+    Ok(control.is_ok_and(|control| control.tombstone_ref.is_some()))
+}
+
+/// How an attempt of physical job `job_id` in `state` is listed: the job it was submitted as, if
+/// known, its executor, backend and handle, the Slurm job name, and where Apptainer and Slurm keep
+/// its files.
+fn line(job_id: JobId, submitted: Option<JobId>, state: &str, intent: &AttemptIntent) -> String {
     let AttemptIntent {
         executor_kind,
         backend,
@@ -76,15 +114,21 @@ fn line(job_id: JobId, state: &str, intent: &AttemptIntent) -> String {
         attempt_epoch,
         ..
     } = intent;
+    let submitted = submitted
+        .map(|job| format!(", submitted as job {job}"))
+        .unwrap_or_default();
     let attempt = format!(
-        "job {job_id} ({state}): {executor_kind} executor of backend {backend}, handle \
+        "job {job_id} ({state}){submitted}: {executor_kind} executor of backend {backend}, handle \
          {external_name}, attempt epoch {attempt_epoch}"
     );
+    let workspace =
+        format!("workspace attempts/{external_name}/workspace below the backend's state root");
     match executor_kind.as_str() {
-        "apptainer" | "slurm" => format!(
-            "{attempt}, workspace attempts/{external_name}/workspace below the backend's state \
-             root"
-        ),
+        "apptainer" => format!("{attempt}, {workspace}"),
+        // Slurm names the job of each attempt epoch after the handle.
+        "slurm" => {
+            format!("{attempt}, Slurm job name {external_name}-e{attempt_epoch}, {workspace}")
+        }
         _ => attempt,
     }
 }

@@ -860,6 +860,40 @@ fn deletes_granted_pages() {
 }
 
 #[test]
+fn notes_longer_pages() {
+    // A page with one byte more than its shape, under the key of the page's own bytes, matches no
+    // known shape, in the current shape as in the layout 1 one: it is noted and kept.
+    use aruna_core::keyspaces::INPUT_PAGE_KEYSPACE;
+    use aruna_core::structs::execution::job::pages::{InputPage, PageEntries};
+    use aruna_ops_work::jobs::records::pages::page_key;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    layout_one(&path);
+    let launch = InputPage {
+        index: 0,
+        entries: PageEntries::Launch(Vec::new()),
+        next: None,
+    };
+    let current_key = page_key(&KEPT.submission_id, &launch.digest().unwrap()).to_vec();
+    let current = [postcard::to_allocvec(&launch).unwrap(), vec![0]].concat();
+    let (old, old_digest) = granted_page(3, None);
+    let old_key = page_key(&KEPT.submission_id, &old_digest).to_vec();
+    let old = [old, vec![0]].concat();
+    let left = BTreeMap::from([(current_key, current), (old_key, old)]);
+    let pages = left
+        .iter()
+        .map(|(key, value)| (key.as_slice(), value.clone()));
+    write(&path, INPUT_PAGE_KEYSPACE, pages.collect());
+
+    let output = migrate_output(path.to_str().unwrap()).unwrap();
+
+    assert_eq!(output.unknown_rows.len(), 2, "{:?}", output.unknown_rows);
+    assert_eq!(output.layout_after, Some(1));
+    assert_eq!(read(&path, INPUT_PAGE_KEYSPACE), left);
+}
+
+#[test]
 fn refuses_broken_siblings() {
     // A row of a removed family is deleted only once it reads in a known shape. A truncated
     // claim beside a layout 1 spec stops the run before any write, also on a second run.
@@ -1018,8 +1052,9 @@ fn attempt_family(path: &Path, state: JobState, owed: bool) -> (JobId, JobId) {
 #[test]
 fn refuses_left_attempts() {
     // A running attempt on an outside executor and a cleanup still owed of a removed family stop
-    // the run before it changes anything; the refusal lists both and names the switch.
+    // the run before it changes anything, also no empty keyspace; the refusal lists both.
     use crate::migrate::migrate_checked;
+    use crate::migrate::node_layout::tests::keyspace_names;
     use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
 
     let temp = tempdir().unwrap();
@@ -1028,15 +1063,19 @@ fn refuses_left_attempts() {
     let before = snapshot(&path);
     let records = read(&path, FAMILY_RECORD_KEYSPACE);
     let state = read(&path, NODE_STATE_KEYSPACE);
+    let names = keyspace_names(&path);
 
     let error = migrate_checked(path.to_str().unwrap()).unwrap_err();
+
+    assert_eq!(keyspace_names(&path), names);
 
     let ExplorerError::Refused(text) = error else {
         panic!("the migration refuses: {error}");
     };
     let running = format!(
-        "job {physical} (running): slurm executor of backend lab, handle slurm-attempt, attempt \
-         epoch 1, workspace attempts/slurm-attempt/workspace below the backend's state root"
+        "job {physical} (running), submitted as job {logical}: slurm executor of backend lab, \
+         handle slurm-attempt, attempt epoch 1, Slurm job name slurm-attempt-e1, workspace \
+         attempts/slurm-attempt/workspace below the backend's state root"
     );
     let owed = format!(
         "job {logical} (cleanup owed): docker executor of backend lab, handle docker-attempt, \
@@ -1077,6 +1116,148 @@ fn passes_finished_attempts() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("db");
     attempt_family(&path, JobState::Succeeded, false);
+
+    let output = migrate_checked(path.to_str().unwrap()).unwrap();
+
+    assert!(output.abandoned_attempts.is_empty());
+    assert_eq!(output.old_families_deleted, 1);
+    assert!(read(&path, JOB_KEYSPACE).is_empty());
+}
+
+/// Stores the cleanup in `state` that the settled job `physical` owes for its Slurm attempt.
+fn store_cleanup(path: &Path, physical: JobId, state: JobState) {
+    let cleanup = JobPayload::TerminalCleanup {
+        for_job: physical,
+        attempt: Some(intent("slurm")),
+        access_key: "workspace-key".to_string(),
+    };
+    let node = secret().public();
+    let id = cleanup_job_id(physical);
+    let mut record = JobRecord::new(id, cleanup, user(), node, 1_000, 1_000, None);
+    record.state = state;
+    store_sessionless(path, &record);
+}
+
+/// The old family of [`attempt_family`] with a failed execution whose cleanup of its Slurm attempt
+/// failed too, as when the executor refused the removal. Returns the logical and physical job.
+fn failed_cleanup(path: &Path) -> (JobId, JobId) {
+    let (logical, physical) = attempt_family(path, JobState::Failed, false);
+    store_cleanup(path, physical, JobState::Failed);
+    (logical, physical)
+}
+
+#[test]
+fn refuses_failed_cleanup() {
+    // A failed cleanup is not run again, so its attempt stops the run like a running one, even
+    // though its execution and the cleanup job both ended.
+    use crate::migrate::migrate_checked;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let (logical, physical) = failed_cleanup(&path);
+    let before = snapshot(&path);
+
+    let error = migrate_checked(path.to_str().unwrap()).unwrap_err();
+
+    let ExplorerError::Refused(text) = error else {
+        panic!("the migration refuses: {error}");
+    };
+    let failed = format!(
+        "job {physical} (cleanup failed), submitted as job {logical}: slurm executor of backend \
+         lab, handle slurm-attempt, attempt epoch 1, Slurm job name slurm-attempt-e1"
+    );
+    assert!(text.starts_with("1 job attempts"), "{text}");
+    assert!(text.contains(&failed), "{text}");
+    assert_eq!(snapshot(&path), before);
+}
+
+#[test]
+fn abandons_failed_cleanup() {
+    // With the switch the run deletes the family with both jobs and lists the attempt.
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    failed_cleanup(&path);
+
+    let output = migrate_output(path.to_str().unwrap()).unwrap();
+
+    assert_eq!(output.abandoned_attempts.len(), 1);
+    assert_eq!(output.old_families_deleted, 1);
+    assert!(read(&path, JOB_KEYSPACE).is_empty());
+}
+
+#[test]
+fn passes_tombstoned_cleanup() {
+    // A failed cleanup whose attempt control row holds the tombstone removed the attempt before
+    // it failed, so nothing is left behind and the run goes on without the switch.
+    use crate::migrate::migrate_checked;
+    use aruna_core::keyspaces::ATTEMPT_CONTROL_KEYSPACE;
+    use aruna_core::structs::execution::job::local::{AttemptControl, attempt_control_key};
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let (_, physical) = failed_cleanup(&path);
+    let control = AttemptControl {
+        attempt_epoch: 1,
+        execution_id: Ulid::from_bytes([23u8; 16]),
+        controller_generation: 2,
+        bound_token: None,
+        tombstone_ref: Some("slurm-attempt-e1".to_string()),
+        output_commits: Vec::new(),
+        output_record: None,
+    };
+    let key = attempt_control_key(physical, 1);
+    let rows = vec![(key.as_slice(), control.to_bytes().unwrap())];
+    write(&path, ATTEMPT_CONTROL_KEYSPACE, rows);
+
+    let output = migrate_checked(path.to_str().unwrap()).unwrap();
+
+    assert!(output.abandoned_attempts.is_empty());
+    assert_eq!(output.old_families_deleted, 1);
+}
+
+/// The old family of [`attempt_family`] with an execution that spent its local attempts on its
+/// Slurm attempt, and the cleanup in `cleanup` that the exhaustion queued. Returns both jobs.
+fn exhausted(path: &Path, cleanup: JobState) -> (JobId, JobId) {
+    let (logical, physical) = attempt_family(path, JobState::Indeterminate, false);
+    let payload = JobPayload::Execution(execution());
+    let node = secret().public();
+    let mut record = JobRecord::new(physical, payload, user(), node, 1_000, 1_000, None);
+    (record.state, record.attempt_intent) = (JobState::Indeterminate, Some(intent("slurm")));
+    record.locally_exhausted = true;
+    store_sessionless(path, &record);
+    store_cleanup(path, physical, cleanup);
+    (logical, physical)
+}
+
+#[test]
+fn refuses_exhausted_attempt() {
+    // An execution that spent its local attempts is settled: its pending cleanup stops the run,
+    // and the attempt is listed once, not again for the execution.
+    use crate::migrate::migrate_checked;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let (logical, physical) = exhausted(&path, JobState::Queued);
+
+    let error = migrate_checked(path.to_str().unwrap()).unwrap_err();
+
+    let ExplorerError::Refused(text) = error else {
+        panic!("the migration refuses: {error}");
+    };
+    assert!(text.starts_with("1 job attempts"), "{text}");
+    let owed = format!("job {physical} (cleanup owed), submitted as job {logical}: slurm");
+    assert!(text.contains(&owed), "{text}");
+}
+
+#[test]
+fn passes_cleaned_attempt() {
+    // Once the cleanup of an exhausted execution succeeded, nothing is left behind, so the run
+    // goes on without the switch.
+    use crate::migrate::migrate_checked;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    exhausted(&path, JobState::Succeeded);
 
     let output = migrate_checked(path.to_str().unwrap()).unwrap();
 

@@ -364,6 +364,45 @@ fn run_steps(
     let found_sync = sync_storage
         .as_ref()
         .map(|_| sync_path.display().to_string());
+    // The checks that may refuse the run only look keyspaces up, so a refused run creates none.
+    let applied = existing(&db, APPLIED_OPS_KEYSPACE)?;
+    sync_ops::unread_ops(&db, sync_storage.as_ref(), applied.as_ref())?;
+    // Old families are read before any write, so an unreadable one stops the run unchanged.
+    let mut evidence = families::Evidence::default();
+    let specs = [
+        (
+            FAMILY_RECORD_KEYSPACE,
+            families::scan::<JobRecordEnvelope>(&db, FAMILY_RECORD_KEYSPACE, &mut evidence)?,
+        ),
+        (
+            FAMILY_PENDING_KEYSPACE,
+            families::scan::<PendingRecord>(&db, FAMILY_PENDING_KEYSPACE, &mut evidence)?,
+        ),
+        (
+            FAMILY_CONFLICT_KEYSPACE,
+            families::scan::<ConflictRecord>(&db, FAMILY_CONFLICT_KEYSPACE, &mut evidence)?,
+        ),
+    ];
+    let mut removal = families::old_families(&specs, &evidence)?;
+    // Family keyspaces with the byte offset of the family in their keys.
+    for (name, offset) in [
+        (FAMILY_RECORD_KEYSPACE, 0),
+        (FAMILY_PENDING_KEYSPACE, 0),
+        (FAMILY_CONFLICT_KEYSPACE, 0),
+        (FAMILY_OUTBOX_KEYSPACE, 0),
+        (FAMILY_ALIAS_KEYSPACE, 16),
+        (WITNESS_DEADLINE_KEYSPACE, 8),
+        (DEADLINE_INDEX_KEYSPACE, 0),
+        (PLAN_EXPLAIN_KEYSPACE, 0),
+    ] {
+        removal.family_rows(&db, name, offset)?;
+    }
+    // An attempt on an outside executor runs on without its node. Once its job goes nothing
+    // adopts or cleans it up, so it stops the run before any write unless it is left behind.
+    let abandoned_attempts = attempts::left_behind(&db, &removal)?;
+    if !abandon && !abandoned_attempts.is_empty() {
+        return Err(attempts::refusal(&abandoned_attempts));
+    }
     let record_rows = db.keyspace(FAMILY_RECORD_KEYSPACE, KeyspaceCreateOptions::default)?;
     let pending_rows = db.keyspace(FAMILY_PENDING_KEYSPACE, KeyspaceCreateOptions::default)?;
     let conflict_rows = db.keyspace(FAMILY_CONFLICT_KEYSPACE, KeyspaceCreateOptions::default)?;
@@ -435,43 +474,6 @@ fn run_steps(
     let onboarding_rows = db.keyspace(ONBOARDING_KEYSPACE, KeyspaceCreateOptions::default)?;
     let document_rows = db.keyspace(DOCUMENT_STATE_KEYSPACE, KeyspaceCreateOptions::default)?;
 
-    sync_ops::unread_ops(&db, sync_storage.as_ref(), &applied_rows)?;
-    // Old families are read before any write, so an unreadable one stops the run unchanged.
-    let mut evidence = families::Evidence::default();
-    let specs = [
-        (
-            FAMILY_RECORD_KEYSPACE,
-            families::scan::<JobRecordEnvelope>(&db, &record_rows, &mut evidence)?,
-        ),
-        (
-            FAMILY_PENDING_KEYSPACE,
-            families::scan::<PendingRecord>(&db, &pending_rows, &mut evidence)?,
-        ),
-        (
-            FAMILY_CONFLICT_KEYSPACE,
-            families::scan::<ConflictRecord>(&db, &conflict_rows, &mut evidence)?,
-        ),
-    ];
-    let mut removal = families::old_families(&specs, &evidence)?;
-    // Family keyspaces with the byte offset of the family in their keys.
-    for (name, offset) in [
-        (FAMILY_RECORD_KEYSPACE, 0),
-        (FAMILY_PENDING_KEYSPACE, 0),
-        (FAMILY_CONFLICT_KEYSPACE, 0),
-        (FAMILY_OUTBOX_KEYSPACE, 0),
-        (FAMILY_ALIAS_KEYSPACE, 16),
-        (WITNESS_DEADLINE_KEYSPACE, 8),
-        (DEADLINE_INDEX_KEYSPACE, 0),
-        (PLAN_EXPLAIN_KEYSPACE, 0),
-    ] {
-        removal.family_rows(&db, name, offset)?;
-    }
-    // An attempt on an outside executor runs on without its node. Once its job goes nothing
-    // adopts or cleans it up, so it stops the run before any write unless it is left behind.
-    let abandoned_attempts = attempts::left_behind(&db, &job_rows, &removal)?;
-    if !abandon && !abandoned_attempts.is_empty() {
-        return Err(attempts::refusal(&abandoned_attempts));
-    }
     // Queued publishes gain their incarnation first, so every outbox step below reads them.
     let mut unknown_rows = Vec::new();
     let mut outbox_unknown = Vec::new();
@@ -763,7 +765,8 @@ fn run_steps(
     }
     let now_ms = aruna_clock::unix_timestamp_millis();
     let tombstones = removal.tombstones(now_ms)?;
-    let tasks = recipes::outstanding_tasks(&db, &work_rows, layout_before, now_ms)?;
+    let tasks =
+        recipes::outstanding_tasks(&db, &work_rows, layout_before, now_ms, &mut unknown_rows)?;
 
     let mut txn = db.write_tx()?;
     for (keyspace, rows) in [
@@ -796,7 +799,7 @@ fn run_steps(
         (&staging_rows, &staged.rewrites.rows),
         (&owner_rows, &stale.owner_writes),
         (&cleanup_rows, &old_uploads.blob_deletes),
-        (&work_rows, &tasks),
+        (&work_rows, &tasks.rows),
     ]
     .into_iter()
     .chain(
@@ -1051,7 +1054,7 @@ fn run_steps(
         import_intents_rewritten: import_intents.rewritten,
         task_rows_scanned: task_rows.scanned,
         task_rows_rewritten: task_rows.rewritten,
-        tasks_settled: tasks.len(),
+        tasks_settled: tasks.rows.len(),
         onboarding_secrets_scanned: expiries.scanned,
         expiry_rows_written: expiries.rows.len(),
         unknown_rows,
@@ -1120,6 +1123,17 @@ fn sync_ran(db: &OptimisticTxDatabase) -> Result<bool, ExplorerError> {
     }
     let applied = db.keyspace(APPLIED_OPS_KEYSPACE, KeyspaceCreateOptions::default)?;
     Ok(!db.read_tx().is_empty(&applied)?)
+}
+
+/// The keyspace `name` when the database holds it, looked up without creating a missing one.
+fn existing(
+    db: &OptimisticTxDatabase,
+    name: &str,
+) -> Result<Option<OptimisticTxKeyspace>, ExplorerError> {
+    if !db.keyspace_exists(name) {
+        return Ok(None);
+    }
+    Ok(Some(db.keyspace(name, KeyspaceCreateOptions::default)?))
 }
 
 /// Node info documents in their older padded shape. An alpha.206 document is deleted instead.
