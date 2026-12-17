@@ -323,10 +323,13 @@ impl PutObjectOperation {
         let head = value.and_then(|value| BlobVersion::from_bytes(value.as_ref()).ok());
         self.was_live = head.as_ref().is_some_and(|version| !version.is_deleted());
         // A write that names an ETag to match gets its own answer, never the replay of a head.
-        if self.create_only && self.was_live && self.table.is_some() && self.if_match.is_none() {
-            if self.same_object(head.as_ref())? {
-                return self.repair_head();
-            }
+        if self.create_only
+            && self.was_live
+            && self.table.is_some()
+            && self.if_match.is_none()
+            && self.same_object(head.as_ref())?
+        {
+            return self.repair_head();
         }
         let request = &self.config.request;
         // A history write leaves the head charged as it is.
