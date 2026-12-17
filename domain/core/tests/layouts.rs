@@ -94,6 +94,9 @@ const MEMBER: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0014);
 const CLEANUP: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0015);
 const IMPORT: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0016);
 const ATTEMPT: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0017);
+const OUTBOX: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0018);
+const NOTICE: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0019);
+const INSTALL: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_001a);
 const BUCKET: &str = "upgrade-check";
 const MIRROR: &str = "upgrade-mirror";
 const OBJECT: &str = "objects/sample.bin";
@@ -128,6 +131,7 @@ fn rows_match_golden() {
         proof_rows(),
         replication_rows(),
         cleanup_rows(),
+        outbox_rows(),
     ]
     .concat();
     let produced: HashMap<&str, &Sample> = samples
@@ -921,7 +925,12 @@ fn replication_rows() -> Vec<Sample> {
             &sync_relationship_key(MIRROR, RELATIONSHIP),
             &value,
         ),
-        sample("sync mirror repair", repair_space, &repair_key, &repair_value),
+        sample(
+            "sync mirror repair",
+            repair_space,
+            &repair_key,
+            &repair_value,
+        ),
     ]
 }
 
@@ -1065,6 +1074,139 @@ fn cleanup_rows() -> Vec<Sample> {
         &cleanup_key(BUCKET, &copy.to_bytes()),
         &[],
     ));
+    rows
+}
+
+/// The outbox rows of a notification, a watch event, a job family record and a plugin event,
+/// with the journal rows of that plugin event.
+fn outbox_rows() -> Vec<Sample> {
+    use aruna_core::keyspaces::{FAMILY_OUTBOX_KEYSPACE, PLUGIN_OUTBOX_KEYSPACE};
+    use aruna_core::plugin_runs::{ForwardRow, SourceEvent, SourceKind, journal_entries, outbox_key};
+    use aruna_core::storage_entries::outbox_write_entry;
+    use aruna_core::structs::execution::job::family::{
+        JobFamilyId, JobRecordKey, JobRecordKind, SubmissionId,
+    };
+    use aruna_core::structs::execution::job::record_keys::record_key;
+    use aruna_core::structs::execution::job::record_rows::{OutboxEntry, to_bytes};
+    use aruna_core::structs::execution::notification::{
+        NotificationClass, NotificationKind, NotificationRecord, new_outbox_record,
+    };
+    use aruna_core::structs::execution::notification_watch::{
+        QueuedWatchEvent, WatchAuthorizationBinding, WatchEvent, WatchEventDetail, WatchEventKind,
+        WatchRetry,
+    };
+
+    let notice = NotificationRecord {
+        notification_id: NOTICE,
+        recipient: USER,
+        class: NotificationClass::Direct,
+        kind: NotificationKind::SyncFailed {
+            path: format!("data/{GROUP}/{BUCKET}"),
+            group_id: GROUP,
+            node_id: node(),
+            bucket: BUCKET.to_string(),
+            relationship_id: RELATIONSHIP,
+            error: "sample sync error".to_string(),
+            actor_user_id: ALIAS,
+        },
+        created_at_ms: 1_790_008_000_000,
+        read_at_ms: Some(1_790_008_100_000),
+        watch_authorization: Some(WatchAuthorizationBinding {
+            token_hash: "ab".repeat(32),
+            expires_at_secs: 1_800_000_000,
+            path_restrictions: Some(vec![restriction()]),
+            watch_path_prefix: format!("data/{GROUP}/"),
+        }),
+    };
+    let (notice_space, notice_key, notice_value) =
+        outbox_write_entry(&new_outbox_record(OUTBOX, notice)).expect("notice encodes");
+    let queued = QueuedWatchEvent {
+        event: WatchEvent {
+            event_id: EVENT,
+            realm_id: REALM,
+            kind: WatchEventKind::DataUploaded,
+            path: format!("data/{GROUP}/{BUCKET}/{OBJECT}"),
+            actor: USER,
+            occurred_at_ms: 1_790_008_200_000,
+            detail: WatchEventDetail::DataUploaded {
+                group_id: GROUP,
+                node_id: node(),
+                bucket: BUCKET.to_string(),
+                key: OBJECT.to_string(),
+                size_bytes: 1_024,
+            },
+        },
+        retry: Some(WatchRetry {
+            due_at_ms: 1_790_008_300_000,
+            attempts: 2,
+            holders: Some(vec![peer()]),
+        }),
+    };
+    let (watch_space, watch_key, watch_value) = queued.entry().expect("watch event encodes");
+    let record = JobRecordKey {
+        family: JobFamilyId {
+            submission_id: SubmissionId([0x13; 32]),
+            request_digest: [0x14; 32],
+        },
+        kind: JobRecordKind::Spec,
+        subject: [0x12; 32],
+        sequence: 0,
+    };
+    let entry = OutboxEntry {
+        queued_at_ms: 1_790_008_400_000,
+        delivered: vec![peer()],
+        next_holder: 1,
+        rejections: 1,
+    };
+    let event = SourceEvent {
+        kind: SourceKind::DataUploaded,
+        group_id: GROUP,
+        path: format!("/{REALM}/g/{GROUP}/data/{BUCKET}/{OBJECT}"),
+        resource: OBJECT.to_string(),
+        revision: VERSION.to_string(),
+        source: format!("data_uploaded/{BUCKET}/{OBJECT}/{VERSION}"),
+        anchor_ms: 1_790_008_500_000,
+        journaled_ms: 1_790_008_500_100,
+        actor: Some(USER),
+    };
+    let journal = journal_entries(&event).expect("journal rows encode");
+    let forward = ForwardRow {
+        install_id: INSTALL,
+        revision: 4,
+        event,
+        queued_ms: 1_790_008_600_000,
+    };
+    let names = [
+        "plugin event journal",
+        "plugin event pending",
+        "plugin event automation",
+        "plugin event source",
+    ];
+    assert_eq!(journal.len(), names.len(), "one name per journal row");
+    let mut rows = vec![
+        sample(
+            "notification outbox",
+            notice_space,
+            &notice_key,
+            &notice_value,
+        ),
+        sample("watch event outbox", watch_space, &watch_key, &watch_value),
+        sample(
+            "job family outbox",
+            FAMILY_OUTBOX_KEYSPACE,
+            &record_key(&record),
+            &to_bytes(&entry).expect("outbox entry encodes"),
+        ),
+        sample(
+            "plugin event outbox",
+            PLUGIN_OUTBOX_KEYSPACE,
+            &outbox_key(INSTALL, &journal[1].1),
+            &postcard::to_allocvec(&forward).expect("forward row encodes"),
+        ),
+    ];
+    for (name, (space, key, value)) in names.into_iter().zip(&journal) {
+        rows.push(sample(name, space, key, value));
+    }
     rows
 }
 
