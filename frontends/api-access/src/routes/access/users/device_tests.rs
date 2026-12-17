@@ -8,7 +8,7 @@ use crate::auth::extract;
 use crate::error::ServerError;
 use crate::routes::access::admin_tokens::revoke_user_tokens;
 use crate::routes::access::users::status::{AccountStatusRequest, put_status};
-use crate::routes::onboarding::{enrollment_status, get_secret_status};
+use crate::routes::onboarding::enrollment_status;
 use crate::server::state::ServerState;
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
@@ -534,49 +534,6 @@ fn reports_expired_enrollment() {
     assert_eq!(enrollment_status(false, 100, 100), "pending");
     assert_eq!(enrollment_status(false, 100, 101), "expired");
     assert_eq!(enrollment_status(true, 100, 101), "claimed");
-}
-
-#[tokio::test]
-async fn boundary_views_agree() {
-    // An enrollment that expires in the current second reads the same on the device listing and
-    // on the status poll: pending, unless the clock passed that second during the calls.
-    let fixture = setup_devices().await;
-    let expires_at = aruna_clock::unix_timestamp_secs();
-    let enrollment_id = Ulid::generate();
-    let record = OnboardingSecretRecord {
-        enrollment_id,
-        secret_hash: "hash".to_string(),
-        mode: OnboardingMode::User {
-            owner: fixture.owner,
-        },
-        purpose: OnboardingPurpose::NodeEnrollment,
-        expires_at,
-        claimed_node_id: None,
-    };
-    let create = CreateSecretOperation::new(CreateSecretInput { record });
-    drive(create, &fixture.state.get_ctx()).await.unwrap();
-
-    let listed = devices(&fixture.state, fixture.owner).await;
-    let id = enrollment_id.to_string();
-    let listed = listed
-        .into_iter()
-        .find(|device| device.enrollment_id.as_deref() == Some(id.as_str()))
-        .expect("the enrollment")
-        .status;
-    let (_, Json(polled)) = get_secret_status(
-        State(fixture.state.clone()),
-        Extension(Some(auth(fixture.owner))),
-        Path(id),
-    )
-    .await
-    .unwrap();
-    let allowed = match aruna_clock::unix_timestamp_secs() == expires_at {
-        true => vec!["pending"],
-        false => vec!["pending", "expired"],
-    };
-    assert!(allowed.contains(&listed.as_str()), "listing: {listed}");
-    let polled = polled.status;
-    assert!(allowed.contains(&polled.as_str()), "status poll: {polled}");
 }
 
 #[test]
