@@ -10,7 +10,7 @@ use aruna_runner::driver::drive;
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::middleware::{Next, from_fn_with_state};
+use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use rmcp::ServerHandler;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -307,14 +307,8 @@ pub fn router(state: Arc<ServerState>, cors: &CorsConfig, api_public_url: Option
             state.clone(),
             crate::rate_limit::principal_middleware,
         ))
-        .route_layer(from_fn_with_state(
-            state.clone(),
-            crate::auth::auth_middleware,
-        ))
-        .route_layer(from_fn_with_state(
-            state,
-            crate::telemetry::request_tracing_middleware,
-        ))
+        .route_layer(from_fn_with_state(state, crate::auth::auth_middleware))
+        .route_layer(from_fn(crate::telemetry::request_tracing_middleware))
 }
 
 fn allowed_hosts(api_public_url: Option<&str>) -> Vec<String> {

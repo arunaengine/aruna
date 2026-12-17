@@ -104,11 +104,16 @@ impl Server {
         if let Some(cors_layer) = self.config.cors.rest_layer() {
             router = router.layer(cors_layer);
         }
-        // Outermost: the IP limiter runs before CORS, auth, and extraction so an
-        // invalid or expensive attempt still consumes IP capacity.
-        router.layer(from_fn_with_state(
+        // The IP limiter runs before CORS, auth, and extraction so an invalid or
+        // expensive attempt still consumes IP capacity.
+        let router = router.layer(from_fn_with_state(
             self.state.clone(),
             crate::rate_limit::ip_middleware,
+        ));
+        // Outermost, so the limiter's refusals and the deadline's timeouts are counted too.
+        router.layer(from_fn_with_state(
+            self.state.clone(),
+            crate::telemetry::request_metrics_middleware,
         ))
     }
 
@@ -422,5 +427,90 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::OK);
         assert!(is_exempt(seen.lock().unwrap().as_deref()));
+    }
+
+    #[tokio::test]
+    async fn counts_limiter_refusals() {
+        // The address limiter answers before any traced route layer; its 429 is still counted
+        // once, under the route it refused, and the admitted request is not counted twice.
+        use crate::rate_limit::ApiRateLimits;
+        let (state, router) = node_router(false, ApiRateLimits::new(1, 1, 60, 60)).await;
+        let request = || {
+            Request::builder()
+                .uri("/api/v1/system/info")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let admitted = router.clone().oneshot(request()).await.unwrap();
+        let refused = router.oneshot(request()).await.unwrap();
+        assert_ne!(admitted.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let body = state.metrics().render();
+        let counted = |code: u16| {
+            format!(
+                "aruna_http_requests_total\
+                 {{interface=\"rest\",method=\"GET\",code=\"{code}\"}} 1"
+            )
+        };
+        assert!(body.contains(&counted(admitted.status().as_u16())), "{body}");
+        assert!(body.contains(&counted(429)), "{body}");
+        let duration = "aruna_http_request_duration_seconds_count\
+                        {interface=\"rest\",op=\"/api/v1/system/info\"} 2";
+        assert!(body.contains(duration), "{body}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn counts_request_timeouts() {
+        // The body never ends, so the handler waits until the deadline answers 408 in its place.
+        use crate::rate_limit::ApiRateLimits;
+        let (state, router) = node_router(true, ApiRateLimits::default()).await;
+        let (_writer, reader) = tokio::io::duplex(1);
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/access/onboarding/bootstrap")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from_stream(tokio_util::io::ReaderStream::new(reader)))
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+
+        let body = state.metrics().render();
+        let timeout = "aruna_http_requests_total\
+                       {interface=\"rest\",method=\"POST\",code=\"408\"} 1";
+        assert!(body.contains(timeout), "{body}");
+        let duration = "aruna_http_request_duration_seconds_count\
+                        {interface=\"rest\",op=\"/api/v1/access/onboarding/bootstrap\"} 1";
+        assert!(body.contains(duration), "{body}");
+    }
+
+    /// The composed router of a fresh in-memory node, a management node when `management` is set.
+    async fn node_router(
+        management: bool,
+        limits: crate::rate_limit::ApiRateLimits,
+    ) -> (Arc<crate::server::state::ServerState>, Router) {
+        use aruna_core::structs::identity::auth::NodeCapabilities;
+        use aruna_core::structs::identity::realm::RealmId;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
+        let realm_id = RealmId::from_bytes(key.verifying_key().to_bytes());
+        let capabilities = match management {
+            true => NodeCapabilities::management_node(key).unwrap(),
+            false => NodeCapabilities::user_node(realm_id).unwrap(),
+        };
+        let storage = aruna_storage::storage::memory::MemoryStorage::open();
+        let state = aruna_api_core::tests::routes::test_state(
+            Arc::new(aruna_runner::testing::test_context(storage)),
+            realm_id,
+            iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
+            capabilities,
+        )
+        .await;
+        let state = Arc::new(state.with_rate_limits(limits));
+        let config = ServerConfig {
+            http_addr: "127.0.0.1:0".parse().unwrap(),
+            max_body_size: MAX_BODY_SIZE,
+            cors: crate::cors::CorsConfig::default(),
+        };
+        (state.clone(), Server::new(state, config).build_router())
     }
 }
