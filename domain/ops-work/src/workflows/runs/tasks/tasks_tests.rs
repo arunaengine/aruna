@@ -1128,7 +1128,8 @@ fn follows_remote_child() {
 }
 
 // A device task waits while its local child is queued. A child that spent its attempts without a
-// verdict, or whose record is gone after it was read, ends the task failed with an unknown outcome.
+// verdict, or whose record is gone, also one adopted after a restart, ends the task failed with an
+// unknown outcome.
 #[test]
 fn fails_undecided_child() {
     use crate::jobs::store::row_calls::read_job_record;
@@ -1165,6 +1166,24 @@ fn fails_undecided_child() {
         assert!(error.ends_with("its outcome is unknown"), "{error}");
         assert!(finished.retryable && finished.exit_code.is_none());
     }
+
+    let mut adopted = RunTaskOperation::new(run.clone(), ingress(), Box::new(start_task()));
+    assert!(matches!(adopted.first(), Ok(Next::Call(IoCall::Read(_)))));
+    let mut stored = task_record(&run, &start_task(), &adopted.task_key, RunState::Running);
+    stored.child_job_id = Some(job_id);
+    let stored = stored.to_bytes().expect("a task row");
+    let polled = adopted.next(IoResult::Values(vec![Some(stored.into())]));
+    assert_eq!(polled, read());
+    let ended = adopted.next(row(None));
+    assert!(
+        matches!(ended, Ok(Next::Call(IoCall::Child(_)))),
+        "{ended:?}"
+    );
+    let TaskStep::Finished(finished) = &adopted.step else {
+        panic!("the adopted task ends: {:?}", adopted.step);
+    };
+    let error = finished.error.as_deref().unwrap_or_default();
+    assert!(error.contains("gone"), "{error}");
 }
 
 // A stop of a child whose family this coordinator no longer holds finds the alias in the pulled
