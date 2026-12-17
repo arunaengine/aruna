@@ -63,8 +63,8 @@ use super::{ChangeRunOperation, RunChange};
 use crate::jobs::lifecycle::admit::here::AcceptedSubmission;
 use crate::jobs::lifecycle::family_reads::{FamilyProjectionOperation, FamilyView};
 use crate::jobs::lifecycle::submit_external::IngressNode;
-use crate::workflows::{CatalogError, unexpected};
 use crate::workflows::tests::{Fixture, answer, fixture, new_workflow, upload, write};
+use crate::workflows::{CatalogError, unexpected};
 
 const CWL: &str = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\n";
 
