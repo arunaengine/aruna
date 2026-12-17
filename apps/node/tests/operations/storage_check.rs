@@ -21,7 +21,7 @@ use aruna_core::structs::identity::realm::{
     RealmAuthorizationDocument, RealmConfigDocument, RealmId, RealmNodeKind,
 };
 use aruna_core::structs::storage::blob::{
-    BackendLocation, ManagedCopyRecord, ManagedCopyState, VersionKey,
+    BackendLocation, BackendRef, ManagedCopyRecord, ManagedCopyState, VersionKey,
 };
 use aruna_core::structs::storage::broken::BrokenReason;
 use aruna_core::structs::storage::format::Compression;
@@ -125,16 +125,13 @@ async fn drop_location(context: &TestContext, key: &str, version_id: Ulid) {
     context.driver.storage_handle.send_storage_effect(delete).await;
 }
 
-/// Registers `second-copy` beside the stored file of a version as another local copy of it.
+/// Registers a copy of a version on another local backend, `archive`.
 async fn register_copy(context: &TestContext, key: &str, version_id: Ulid) {
     let version = version(context, key, version_id).await;
     let row = version.location_key().unwrap().to_bytes();
     let row = read(context, BLOB_LOCATIONS_KEYSPACE, row).await.unwrap();
     let mut location = BackendLocation::from_bytes(&row).unwrap();
-    location.backend_path = match location.backend_path.rsplit_once('/') {
-        Some((folder, _)) => format!("{folder}/second-copy"),
-        None => "second-copy".to_string(),
-    };
+    location.backend = BackendRef::Node("archive".to_string());
     let version = VersionKey::new(BUCKET, key, version_id);
     let node = iroh::SecretKey::from_bytes(&[8u8; 32]).public();
     let state = ManagedCopyState::Registered;
@@ -284,12 +281,10 @@ async fn cleanup_rechecks_copies() {
 
 #[tokio::test]
 async fn second_copy_kept() {
-    // A lost file whose version has an intact registered second copy keeps its version.
+    // A lost file whose version has a copy registered on another backend keeps its version.
     let context = setup_context().await;
     let lost = put(&context, "genes/b.faa.gz", b"lost research data").await;
-    let (file, bytes) = lose_blob(&context, "genes/b.faa.gz", lost).await;
-    let copy = file.with_file_name("second-copy");
-    std::fs::write(&copy, bytes).unwrap();
+    lose_blob(&context, "genes/b.faa.gz", lost).await;
     register_copy(&context, "genes/b.faa.gz", lost).await;
     start_check(&context).await;
     assert!(run(&context).await.is_none());

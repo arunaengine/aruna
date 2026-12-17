@@ -590,13 +590,14 @@ async fn stored(node: &Node, key_space: &'static str, key: &[u8]) -> Option<Vec<
     value.map(|value| value.to_vec())
 }
 
-/// Drops the location row of the current version of `key` and records it broken, as a check
-/// does; returns its version key.
+/// Drops the location row and the copy registration of the current version of `key` and records
+/// it broken, as a check does; returns its version key.
 async fn lose_record(node: &Node, key: &str) -> Vec<u8> {
     use aruna_core::keyspaces::{
         BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BROKEN_VERSION_KEYSPACE,
+        MANAGED_COPY_KEYSPACE,
     };
-    use aruna_core::structs::storage::blob::{BlobVersion, VersionKey};
+    use aruna_core::structs::storage::blob::{BlobVersion, ManagedCopyKey, VersionKey};
     use aruna_core::structs::storage::broken::{BrokenReason, BrokenVersion};
 
     let version_id = origin(node, key).await.version_id.parse().unwrap();
@@ -605,12 +606,20 @@ async fn lose_record(node: &Node, key: &str) -> Vec<u8> {
     let value = stored(node, BLOB_VERSIONS_KEYSPACE, &row_key).await;
     let version = BlobVersion::from_bytes(&value.unwrap()).unwrap();
     let context = node.state.get_ctx();
-    let delete = StorageEffect::Delete {
-        key_space: BLOB_LOCATIONS_KEYSPACE,
-        key: version.location_key().unwrap().to_bytes().into(),
-        txn_id: None,
-    };
-    context.storage_handle.send_storage_effect(delete).await;
+    let location = version.location_key().unwrap();
+    let copy = ManagedCopyKey::new(version_key, location.backend.clone());
+    let rows = [
+        (BLOB_LOCATIONS_KEYSPACE, location.to_bytes()),
+        (MANAGED_COPY_KEYSPACE, copy.to_bytes().unwrap()),
+    ];
+    for (key_space, key) in rows {
+        let delete = StorageEffect::Delete {
+            key_space,
+            key: key.into(),
+            txn_id: None,
+        };
+        context.storage_handle.send_storage_effect(delete).await;
+    }
     let row = BrokenVersion {
         reason: BrokenReason::MissingRecord,
         version,
