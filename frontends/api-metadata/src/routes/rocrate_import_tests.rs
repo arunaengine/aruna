@@ -77,7 +77,7 @@ async fn invenio_denies_connector() {
     let result = import_record(
         State(state),
         UnrestrictedAuth(auth(user).expect("a signed-in caller")),
-        Json(request),
+        JsonBody(request),
     )
     .await;
     assert!(matches!(result, Err(ServerError::Forbidden)));
@@ -111,7 +111,7 @@ async fn one_record_required() {
         let result = import_record(
             State(state.clone()),
             UnrestrictedAuth(auth(user).expect("a signed-in caller")),
-            Json(request(record_id, doi)),
+            JsonBody(request(record_id, doi)),
         )
         .await;
         assert!(matches!(result, Err(ServerError::BadRequestReason(_))));
@@ -177,7 +177,7 @@ async fn update_needs_write() {
         import_record(
             State(state.clone()),
             UnrestrictedAuth(auth(user).expect("a signed-in caller")),
-            Json(request(keep_updated)),
+            JsonBody(request(keep_updated)),
         )
     };
     let once = import(false).await;
@@ -759,7 +759,7 @@ async fn submit_accepts_upload() {
     let (status, Json(response)) = submit_import(
         State(state),
         UnrestrictedAuth(auth(user).expect("a signed-in caller")),
-        Json(submit_request(upload_id, group, "crate", None)),
+        JsonBody(submit_request(upload_id, group, "crate", None)),
     )
     .await
     .unwrap();
@@ -781,7 +781,7 @@ async fn submit_missing_upload() {
     let result = submit_import(
         State(state),
         UnrestrictedAuth(auth(user).expect("a signed-in caller")),
-        Json(submit_request(Ulid::generate(), group, "crate", None)),
+        JsonBody(submit_request(Ulid::generate(), group, "crate", None)),
     )
     .await;
     assert!(matches!(result, Err(ServerError::NotFound)));
@@ -803,7 +803,7 @@ async fn submit_foreign_upload() {
     let result = submit_import(
         State(state),
         UnrestrictedAuth(auth(user).expect("a signed-in caller")),
-        Json(submit_request(upload_id, group, "crate", None)),
+        JsonBody(submit_request(upload_id, group, "crate", None)),
     )
     .await;
     assert!(matches!(result, Err(ServerError::Forbidden)));
@@ -819,7 +819,7 @@ async fn submit_expired_upload() {
     let result = submit_import(
         State(state),
         UnrestrictedAuth(auth(user).expect("a signed-in caller")),
-        Json(submit_request(upload_id, group, "crate", None)),
+        JsonBody(submit_request(upload_id, group, "crate", None)),
     )
     .await;
     assert!(matches!(result, Err(ServerError::BadRequestReason(_))));
@@ -836,7 +836,7 @@ async fn submit_oversized_upload() {
     let result = submit_import(
         State(state),
         UnrestrictedAuth(auth(user).expect("a signed-in caller")),
-        Json(submit_request(upload_id, group, "crate", None)),
+        JsonBody(submit_request(upload_id, group, "crate", None)),
     )
     .await;
     assert!(matches!(result, Err(ServerError::BadRequestReason(_))));
@@ -861,7 +861,7 @@ async fn submit_target_forbidden() {
     let result = submit_import(
         State(state),
         UnrestrictedAuth(auth(user).expect("a signed-in caller")),
-        Json(submit_request(upload_id, group, "crate", None)),
+        JsonBody(submit_request(upload_id, group, "crate", None)),
     )
     .await;
     assert!(matches!(result, Err(ServerError::Forbidden)));
@@ -883,7 +883,7 @@ async fn submit_dedups_key() {
     let (_, Json(first)) = submit_import(
         State(state.clone()),
         UnrestrictedAuth(auth(user).expect("a signed-in caller")),
-        Json(submit_request(upload_id, group, "crate", Some("key"))),
+        JsonBody(submit_request(upload_id, group, "crate", Some("key"))),
     )
     .await
     .unwrap();
@@ -891,7 +891,7 @@ async fn submit_dedups_key() {
     let (_, Json(replay)) = submit_import(
         State(state.clone()),
         UnrestrictedAuth(auth(user).expect("a signed-in caller")),
-        Json(submit_request(upload_id, group, "crate", Some("key"))),
+        JsonBody(submit_request(upload_id, group, "crate", Some("key"))),
     )
     .await
     .unwrap();
@@ -900,7 +900,7 @@ async fn submit_dedups_key() {
     let conflict = submit_import(
         State(state),
         UnrestrictedAuth(auth(user).expect("a signed-in caller")),
-        Json(submit_request(upload_id, group, "other", Some("key"))),
+        JsonBody(submit_request(upload_id, group, "other", Some("key"))),
     )
     .await;
     assert!(matches!(conflict, Err(ServerError::JobPlanConflict(_))));
@@ -940,7 +940,7 @@ async fn submit_object_source() {
     let result = submit_import(
         State(state),
         UnrestrictedAuth(auth(user).expect("a signed-in caller")),
-        Json(request),
+        JsonBody(request),
     )
     .await;
     assert!(matches!(result, Err(ServerError::NotFound)));
@@ -972,7 +972,7 @@ async fn submit_connector_source() {
     let result = submit_import(
         State(state),
         UnrestrictedAuth(auth(user).expect("a signed-in caller")),
-        Json(request),
+        JsonBody(request),
     )
     .await;
     assert!(matches!(result, Err(ServerError::Forbidden)));

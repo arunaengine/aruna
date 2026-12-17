@@ -15,7 +15,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::links::{connector, metadata_json, parse_ulid, readable, requirements};
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ProfileFindingResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ProfileFindingResponse, ServerError, ServerResult};
 use crate::metadata::ensure_metadata_scope;
 use crate::server::state::ServerState;
 
@@ -230,7 +230,7 @@ pub async fn check_repository(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(document_id): Path<String>,
-    Json(request): Json<CheckRequest>,
+    JsonBody(request): JsonBody<CheckRequest>,
 ) -> ServerResult<Json<CheckResponse>> {
     let (auth, document_id) = readable(&state, auth, &document_id).await?;
     let group_id = parse_ulid(&request.group_id)?;

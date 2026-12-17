@@ -449,7 +449,8 @@ async fn import(
         secret: hex::encode(secret),
     };
     let state = State(fixture.state.clone());
-    let (_, Json(response)) = create_import(state, UnrestrictedAuth(auth), Json(request)).await?;
+    let (_, Json(response)) =
+        create_import(state, UnrestrictedAuth(auth), JsonBody(request)).await?;
     Ok(response)
 }
 
@@ -487,7 +488,8 @@ async fn submit(
         idempotency_key: Some(key.to_string()),
     };
     let state = State(fixture.state.clone());
-    let (_, Json(response)) = submit_import(state, UnrestrictedAuth(auth), Json(request)).await?;
+    let (_, Json(response)) =
+        submit_import(state, UnrestrictedAuth(auth), JsonBody(request)).await?;
     Ok(response)
 }
 

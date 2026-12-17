@@ -34,7 +34,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::auth::UnrestrictedAuth;
 use crate::auth::{ensure_permission, ensure_permission_with};
-use crate::error::{ErrorResponse, ProfileFindingResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ProfileFindingResponse, ServerError, ServerResult};
 use crate::jobs::job_urls;
 use crate::metadata::{ensure_metadata_scope, load_document_record, parse_document_id};
 use crate::server::state::ServerState;
@@ -574,7 +574,7 @@ An unknown dataset, or a connector that does not exist in the group, returns 404
     })),
     responses(
         (status = 201, description = "Link created and first push queued", body = RepositoryLinkResponse, example = json!(link_example())),
-        (status = 400, description = "Invalid token, metadata or identifier, a repository kind that cannot publish (code not_supported), or unmet repository requirements", body = ErrorResponse, example = json!({"error": "the dataset does not meet the repository's requirements", "code": "requirements_unmet", "findings": [{"code": "constraint_violation", "severity": "violation", "focus_node": "./", "path": "(<http://schema.org/author> | <http://schema.org/creator>)", "rule": "http://www.w3.org/ns/shacl#minCount", "message": "The dataset needs creators; each person needs a name or family name and each organization a name.", "profile_revision": "builtin", "completeness": "complete"}]})),
+        (status = 400, description = "Malformed body, invalid token, metadata or identifier, a repository kind that cannot publish (code not_supported), or unmet repository requirements", body = ErrorResponse, example = json!({"error": "the dataset does not meet the repository's requirements", "code": "requirements_unmet", "findings": [{"code": "constraint_violation", "severity": "violation", "focus_node": "./", "path": "(<http://schema.org/author> | <http://schema.org/creator>)", "rule": "http://www.w3.org/ns/shacl#minCount", "message": "The dataset needs creators; each person needs a name or family name and each organization a name.", "profile_revision": "builtin", "completeness": "complete"}]})),
         (status = 403, description = "Dataset or connector access denied", body = ErrorResponse),
         (status = 404, description = "Dataset or repository connector not found", body = ErrorResponse),
         (status = 409, description = "This node does not hold the dataset, or an enabled pull link follows the same record lineage", body = ErrorResponse),
@@ -585,7 +585,7 @@ pub async fn create_link(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(document_id): Path<String>,
-    Json(request): Json<CreateLinkRequest>,
+    JsonBody(request): JsonBody<CreateLinkRequest>,
 ) -> ServerResult<(StatusCode, Json<RepositoryLinkResponse>)> {
     let (auth, document_id) = readable(&state, auth, &document_id).await?;
     let group_id = parse_ulid(&request.group_id)?;

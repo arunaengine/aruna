@@ -27,7 +27,7 @@ use super::repository::links::{
     readable, seal_error, view,
 };
 use crate::auth::UnrestrictedAuth;
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -96,7 +96,7 @@ A metadata value that is not an object returns 400. auto_update on a push link, 
     request_body(content = PatchLinkRequest, example = json!({"paused": true})),
     responses(
         (status = 200, description = "The changed link", body = RepositoryLinkResponse, example = json!(link_example())),
-        (status = 400, description = "Invalid metadata overrides, or settings of the other link direction", body = ErrorResponse),
+        (status = 400, description = "Malformed body, invalid metadata overrides, or settings of the other link direction", body = ErrorResponse),
         (status = 403, description = "Not the creator or a group admin, or settings changed by someone else than the creator", body = ErrorResponse),
         (status = 404, description = "Dataset or link not found", body = ErrorResponse),
         (status = 409, description = "The link is managed on its owner node", body = ErrorResponse)
@@ -106,7 +106,7 @@ pub async fn patch_link(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path((document_id, link_id)): Path<(String, String)>,
-    Json(request): Json<PatchLinkRequest>,
+    JsonBody(request): JsonBody<PatchLinkRequest>,
 ) -> ServerResult<Json<RepositoryLinkResponse>> {
     let (auth, link) = managed(&state, auth, &document_id, &link_id).await?;
     let push_settings = request.auto_publish.is_some()
@@ -310,7 +310,7 @@ An empty token returns 400; a connector whose endpoint changed since the link wa
     request_body(content = RotateTokenRequest, example = json!({"access_token": "<personal-access-token>"})),
     responses(
         (status = 204, description = "Token replaced"),
-        (status = 400, description = "Invalid token", body = ErrorResponse),
+        (status = 400, description = "Malformed body, or invalid token", body = ErrorResponse),
         (status = 403, description = "Not the link creator", body = ErrorResponse),
         (status = 404, description = "Dataset, link or connector not found", body = ErrorResponse),
         (status = 409, description = "Connector endpoint changed or the link is managed on its owner node", body = ErrorResponse)
@@ -320,7 +320,7 @@ pub async fn rotate_token(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path((document_id, link_id)): Path<(String, String)>,
-    Json(request): Json<RotateTokenRequest>,
+    JsonBody(request): JsonBody<RotateTokenRequest>,
 ) -> ServerResult<StatusCode> {
     let (auth, link) = managed(&state, auth, &document_id, &link_id).await?;
     ensure_creator(&auth, &link)?;

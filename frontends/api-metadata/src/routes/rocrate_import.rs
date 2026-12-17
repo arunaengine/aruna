@@ -44,7 +44,7 @@ use utoipa_axum::routes;
 
 use crate::auth::UnrestrictedAuth;
 use crate::auth::{ensure_permission, require_unrestricted_auth};
-use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::jobs::job_urls;
 use crate::lookup::bucket_info;
 use crate::server::state::ServerState;
@@ -350,7 +350,7 @@ taken: READ on the source, WRITE on the target bucket, and WRITE on the metadata
                 "report_url": "https://node.example.test/api/v1/compute/jobs/01JJOB0123456789ABCDEFGHIJ/report"
             })
         ),
-        (status = 400, description = "Malformed ids, an empty or oversized bucket, prefix or metadata path, an unsafe path segment, an expired or oversized source, or a repository source whose kind cannot import (code not_supported) or does not accept the record id", body = ErrorResponse),
+        (status = 400, description = "Malformed body, malformed ids, an empty or oversized bucket, prefix or metadata path, an unsafe path segment, an expired or oversized source, or a repository source whose kind cannot import (code not_supported) or does not accept the record id", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, is a path-restricted delegated token, names another user's upload, or lacks READ on the source or WRITE on the target bucket or metadata path", body = ErrorResponse),
         (status = 404, description = "The upload, source object or version, connector source, repository connector, or target bucket does not exist", body = ErrorResponse),
         (status = 409, description = "Idempotency key bound to a different plan, an upload already claimed by another job, a reached active-job cap, or a standing compute quota refusal, which reports the exact scope, dimension and numbers in `quota`", body = ErrorResponse),
@@ -362,7 +362,7 @@ taken: READ on the source, WRITE on the target bucket, and WRITE on the metadata
 pub async fn submit_import(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Json(request): Json<SubmitImportRequest>,
+    JsonBody(request): JsonBody<SubmitImportRequest>,
 ) -> ServerResult<(StatusCode, Json<SubmitImportResponse>)> {
     let mut source = parse_import_source(request.source)?;
     Box::pin(repository_source(&state, &auth, &source)).await?;
