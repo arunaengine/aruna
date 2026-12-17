@@ -979,7 +979,7 @@ async fn keeps_external_bytes() {
         b"v1".to_vec(),
     )
     .await;
-    let proof = proof_keys(imported.ulid, imported.blob_size)
+    let proof = proof_keys(proof_id(&imported), imported.blob_size)
         .next()
         .unwrap();
     write(&context, FILE_PROOF_KEYSPACE, proof.to_vec(), vec![2]).await;

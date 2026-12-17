@@ -52,7 +52,7 @@ use aruna_core::structs::storage::multipart::{
     MultipartObjectSummary, MultipartPart, MultipartPartKey, MultipartUpload,
     MultipartUploadStatus,
 };
-use aruna_core::structs::storage::proof::{FileProof, proof_key};
+use aruna_core::structs::storage::proof::{FileProof, proof_id, proof_key};
 use aruna_core::structs::storage::routing::{RoutingTarget, StorageRoutingRule};
 use aruna_core::user::id::UserId;
 use serde::{Deserialize, Serialize};
@@ -796,12 +796,13 @@ fn proof_rows() -> Vec<Sample> {
         ),
         ("file proof changed", 0, FileProof::Changed),
     ];
+    let id = proof_id(&location());
     let row = |(name, page, proof): (&str, u64, FileProof)| {
         let value = proof.to_bytes().expect("proof encodes");
         sample(
             name,
             FILE_PROOF_KEYSPACE,
-            &proof_key(LOCATION, page),
+            &proof_key(id, page),
             &value,
         )
     };

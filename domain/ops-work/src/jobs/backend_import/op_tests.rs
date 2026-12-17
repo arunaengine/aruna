@@ -175,7 +175,7 @@ fn reservation_skipped() {
 // A hashed file brings its block hashes as the proof rows its version commits with.
 #[test]
 fn hash_keeps_proof() {
-    use aruna_core::structs::storage::proof::{FileProof, proof_key};
+    use aruna_core::structs::storage::proof::{FileProof, proof_id, proof_key};
     let location = BackendLocation {
         backend: BackendRef::Group(Ulid::from_bytes([3; 16])),
         storage_class: None,
@@ -202,7 +202,7 @@ fn hash_keeps_proof() {
     let page = FileProof::Blocks(vec![[9; 32]]).to_bytes().unwrap();
     assert_eq!(
         proof,
-        vec![(proof_key(location.ulid, 0), Value::from(page))]
+        vec![(proof_key(proof_id(&location), 0), Value::from(page))]
     );
 }
 

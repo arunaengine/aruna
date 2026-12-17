@@ -25,7 +25,7 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::delete_audit::BlobAuditRecord;
 use aruna_core::structs::storage::format::EncodingClass;
-use aruna_core::structs::storage::proof::proof_rows;
+use aruna_core::structs::storage::proof::{proof_id, proof_rows};
 use aruna_core::types::{Key, KeySpace, Value};
 use ulid::Ulid;
 
@@ -103,7 +103,7 @@ pub(super) fn hashed_of(result: IoResult, object: &ExternalObject) -> Result<Has
             blocks,
         }) => match read_listed(object.etag.as_deref(), etag.as_deref()) {
             Some(verified) => {
-                let proof = proof_rows(location.ulid, version.as_deref(), etag, blocks)
+                let proof = proof_rows(proof_id(&location), version.as_deref(), etag, blocks)
                     .map_err(|error| ItemError::System(error.to_string()))?;
                 Ok((location, version, verified, proof))
             }

@@ -13,7 +13,7 @@ use aruna_core::keyspaces::FILE_PROOF_KEYSPACE;
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::storage::blob::{BackendLocation, ResolvedBackend};
 use aruna_core::structs::storage::proof::{
-    FileProof, PAGE_BLOCKS, PROOF_BLOCK, proof_key, proof_rows,
+    FileProof, PAGE_BLOCKS, PROOF_BLOCK, proof_id, proof_key, proof_rows,
 };
 use aruna_core::types::Key;
 use bytes::{Bytes, BytesMut};
@@ -62,7 +62,7 @@ impl BlobHandler {
                 stream_size: 0,
             });
         }
-        let mut proof = self.proof_page(location.ulid, 0).await?;
+        let mut proof = self.proof_page(proof_id(location), 0).await?;
         if proof.is_none() {
             // The proof goes on when this read is dropped, so a slow file is proven only once.
             let (handler, owned) = (self.clone(), location.clone());
@@ -70,7 +70,7 @@ impl BlobHandler {
             proving
                 .await
                 .map_err(|error| BlobError::ReadError(error.to_string()))??;
-            proof = self.proof_page(location.ulid, 0).await?;
+            proof = self.proof_page(proof_id(location), 0).await?;
         }
         match proof {
             Some(FileProof::ETag(etag)) => self.held_read(file, location, &etag, range).await,
@@ -87,7 +87,7 @@ impl BlobHandler {
     async fn prove_once(&self, location: &BackendLocation) -> Result<(), BlobError> {
         let lock = proof_lock(location.ulid);
         let _proving = lock.lock().await;
-        if self.proof_page(location.ulid, 0).await?.is_some() {
+        if self.proof_page(proof_id(location), 0).await?.is_some() {
             return Ok(());
         }
         let class = location.storage_class.clone();
@@ -110,10 +110,10 @@ impl BlobHandler {
         };
         let same = found.get_blake3() == location.get_blake3();
         let rows = match same && found.blob_size == location.blob_size {
-            true => proof_rows(location.ulid, None, etag, blocks)?,
+            true => proof_rows(proof_id(location), None, etag, blocks)?,
             false => {
                 let changed = FileProof::Changed.to_bytes()?;
-                vec![(proof_key(location.ulid, 0), changed.into())]
+                vec![(proof_key(proof_id(location), 0), changed.into())]
             }
         };
         let writes = (rows.into_iter())
@@ -326,7 +326,7 @@ impl Checked {
         let index = self.at / PROOF_BLOCK;
         let number = index / PAGE_BLOCKS;
         if self.page.0 != number {
-            let key = proof_key(self.location.ulid, number);
+            let key = proof_key(proof_id(&self.location), number);
             // A spawned read keeps this stream free of the storage port's unshared future.
             let page = tokio::spawn(stored_page(self.storage.clone(), key)).await;
             self.page = match page.map_err(|error| BlobError::ReadError(error.to_string()))?? {

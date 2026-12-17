@@ -10,7 +10,7 @@ use aruna_core::handle::StoragePort;
 use aruna_core::keyspaces::FILE_PROOF_KEYSPACE;
 use aruna_core::structs::checksum::HASH_BLAKE3;
 use aruna_core::structs::storage::blob::{BackendLocation, BackendRef, ResolvedBackend};
-use aruna_core::structs::storage::proof::{FileProof, PROOF_BLOCK, proof_key};
+use aruna_core::structs::storage::proof::{FileProof, PROOF_BLOCK, proof_id, proof_key};
 use futures::{StreamExt, TryStreamExt};
 
 fn place(root: &std::path::Path, path: &str, body: &[u8]) {
@@ -883,7 +883,7 @@ async fn first_page(
     handler: &crate::blob::BlobHandler,
     location: &BackendLocation,
 ) -> Option<FileProof> {
-    let key = proof_key(location.ulid, 0);
+    let key = proof_key(proof_id(location), 0);
     let read = StorageEffect::Read {
         key_space: FILE_PROOF_KEYSPACE,
         key,

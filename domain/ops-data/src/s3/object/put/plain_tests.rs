@@ -18,6 +18,7 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::backend_import::{BackendImport, DEFAULT_PATTERN};
 use aruna_core::structs::storage::blob::{BackendRef, BlobCleanupWork};
 use aruna_core::structs::storage::format::{EncodingClass, StoredFormat, StoredLayout};
+use aruna_core::structs::storage::proof::{proof_id, proof_key};
 use aruna_core::structs::storage::routing::{
     BackendCatalog, GroupRoutingInputs, RoutingSnapshot, RoutingTarget,
 };
@@ -332,6 +333,15 @@ fn checks_delete_trail() {
     assert!(deleted(&checked(BlobAuditKind::DeleteMarker, false)));
     // Below a current head older history may join.
     assert!(!deleted(&checked(BlobAuditKind::DeleteVersion, true)));
+}
+
+// A location id that comes to name other bytes, as after a rename, finds no earlier proof.
+#[test]
+fn proof_binds_bytes() {
+    let written = written_at("raw/x/one.csv".to_string(), Ulid::from_parts(1, 1));
+    let mut renamed = written.clone();
+    renamed.hashes.insert(HASH_BLAKE3.to_string(), vec![8; 32]);
+    assert_ne!(proof_id(&written), proof_id(&renamed));
 }
 
 #[test]

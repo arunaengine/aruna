@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::errors::ConversionError;
+use crate::id_mint::named_id;
+use crate::structs::storage::blob::BackendLocation;
 use crate::types::{Key, Value};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
@@ -34,7 +36,14 @@ impl FileProof {
     }
 }
 
-/// The key of page `page` of the proof of the location `location`.
+/// The id a location's proof is kept under: its location id bound to its recorded BLAKE3, so an
+/// id that comes to name other bytes, as after a rename, finds no proof of the earlier ones.
+pub fn proof_id(location: &BackendLocation) -> Ulid {
+    let hash = location.get_blake3().unwrap_or_default();
+    named_id(hash, &location.ulid.to_string())
+}
+
+/// The key of page `page` of the proof kept under `location`, a [`proof_id`].
 pub fn proof_key(location: Ulid, page: u64) -> Key {
     let mut key = location.to_bytes().to_vec();
     key.extend_from_slice(&page.to_be_bytes());
