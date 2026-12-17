@@ -9,13 +9,13 @@ use aruna_core::install_work::{WORK_ROW, WorkRow, WorkState, index_key};
 use aruna_core::keyspaces::{
     ACTIVE_USER_KEYSPACE, ARTIFACT_TOMBSTONE_KEYSPACE, ATTEMPT_CONTROL_KEYSPACE,
     COMPUTE_DEPARTURE_KEYSPACE, DEADLINE_INDEX_KEYSPACE, DEDUP_INDEX_KEYSPACE,
-    DISTRIBUTION_KEYSPACE, FAMILY_ALIAS_KEYSPACE, FAMILY_CONFLICT_KEYSPACE, FAMILY_OUTBOX_KEYSPACE,
+    FAMILY_ALIAS_KEYSPACE, FAMILY_CONFLICT_KEYSPACE, FAMILY_OUTBOX_KEYSPACE,
     FAMILY_PENDING_KEYSPACE, FAMILY_PROJECTION_KEYSPACE, FAMILY_RECORD_KEYSPACE,
     INPUT_PAGE_KEYSPACE, JOB_CLAIM_KEYSPACE, JOB_ENTRY_KEYSPACE, JOB_INDEX_KEYSPACE, JOB_KEYSPACE,
     JOB_RESERVATION_KEYSPACE, JOB_STATE_KEYSPACE, LAUNCH_RECORD_KEYSPACE, OUTPUT_RECORD_KEYSPACE,
-    PLAN_EXPLAIN_KEYSPACE, PLUGIN_RUNS_KEYSPACE, PLUGIN_WORK_KEYSPACE, RANGE_ACCOUNT_KEYSPACE,
-    RUN_CRATE_KEYSPACE, RUN_LINK_KEYSPACE, SCHEDULE_INDEX_KEYSPACE, STAGING_MANIFEST_KEYSPACE,
-    STAGING_QUEUE_KEYSPACE, STAGING_STATE_KEYSPACE, WITNESS_DEADLINE_KEYSPACE,
+    PLAN_EXPLAIN_KEYSPACE, PLUGIN_RUNS_KEYSPACE, PLUGIN_WORK_KEYSPACE, RUN_CRATE_KEYSPACE,
+    RUN_LINK_KEYSPACE, SCHEDULE_INDEX_KEYSPACE, STAGING_MANIFEST_KEYSPACE, STAGING_QUEUE_KEYSPACE,
+    STAGING_STATE_KEYSPACE, WITNESS_DEADLINE_KEYSPACE,
 };
 use aruna_core::node::state::{DISCARD_KEY, LAST_CONTACT_KEY};
 use aruna_core::plugin_runs::{PluginRun, RUN_ROW};
@@ -30,14 +30,10 @@ use aruna_core::structs::execution::job::local::{
 use aruna_core::structs::execution::job::record_rows::{
     OutboxEntry, PendingRecord, ProjectionCache,
 };
-use aruna_core::structs::storage::distribution::accounting::{Charge, RangeAccount};
-use aruna_core::structs::storage::distribution::snapshot::DistributionView;
-use aruna_ops_data::distribution::rebuild::decode;
 use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
-use ulid::Ulid;
 
 /// Every keyspace whose rows the report counts.
 const COUNTED_KEYSPACES: &[&str] = &[
@@ -165,21 +161,6 @@ pub struct PluginRows {
     pub runs: BTreeMap<String, u64>,
 }
 
-/// The "Range accounts" section: every range account of a distributed bucket whose counters are
-/// not settled here, with the state it is in, so a range that keeps waiting shows why.
-#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct RangeAccounts {
-    pub accounts: u64,
-    pub unsettled: Vec<UnsettledRange>,
-}
-
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub struct UnsettledRange {
-    pub set_id: String,
-    pub range_id: String,
-    pub state: String,
-}
-
 pub async fn print_report(database_path: String) -> Result<(), CliError> {
     let now_ms = aruna_clock::unix_timestamp_millis();
     let output = tokio::task::spawn_blocking(move || build_report(&database_path, now_ms))
@@ -199,7 +180,6 @@ pub(crate) fn build_report(database_path: &str, now_ms: u64) -> Result<Report, C
         sections: Vec::new(),
     };
     job_records(&database, &mut report)?;
-    range_accounts(&database, &mut report)?;
     Ok(report)
 }
 
@@ -348,72 +328,6 @@ fn job_records(database: &Database, report: &mut Report) -> Result<(), CliError>
         }
     }
     report.add("Job records", &records)
-}
-
-/// Adds the "Range accounts" section; each set's record is read once, for the splits it names.
-fn range_accounts(database: &Database, report: &mut Report) -> Result<(), CliError> {
-    let snapshot = database.db.read_tx();
-    let mut section = RangeAccounts::default();
-    let records = database.keyspace(DISTRIBUTION_KEYSPACE)?;
-    let mut splits: BTreeMap<Ulid, BTreeSet<Ulid>> = BTreeMap::new();
-    if let Some(keyspace) = database.keyspace(RANGE_ACCOUNT_KEYSPACE)? {
-        for entry in snapshot.iter(&keyspace) {
-            let (key, value) = (entry.key()?, entry.value()?);
-            section.accounts += 1;
-            let Some((set_id, range_id, account)) = decode(key.as_ref(), value.as_ref()) else {
-                section.unsettled.push(UnsettledRange {
-                    set_id: hex::encode(key.get(..16).unwrap_or_default()),
-                    range_id: hex::encode(key.get(16..).unwrap_or_default()),
-                    state: "unreadable account row".to_string(),
-                });
-                continue;
-            };
-            if !splits.contains_key(&set_id) {
-                let retired = split_ranges(&snapshot, records.as_ref(), set_id)?;
-                splits.insert(set_id, retired);
-            }
-            let split = splits
-                .get(&set_id)
-                .is_some_and(|ids| ids.contains(&range_id));
-            if let Some(state) = unsettled(&account, split) {
-                section.unsettled.push(UnsettledRange {
-                    set_id: set_id.to_string(),
-                    range_id: range_id.to_string(),
-                    state: state.to_string(),
-                });
-            }
-        }
-    }
-    report.add("Range accounts", &section)
-}
-
-/// Why a range account's counters are not exact here, or `None` when they are.
-fn unsettled(account: &RangeAccount, split: bool) -> Option<&'static str> {
-    match (&account.charge, &account.rebuild) {
-        (Charge::Active(_), None) if split => Some("split in the record, not split here yet"),
-        (Charge::Active(_), None) => None,
-        (Charge::Active(_), Some(_)) => Some("counters being rebuilt"),
-        (Charge::Child { .. }, Some(_)) => Some("split child counting until its handoff"),
-        (Charge::Child { .. }, None) => Some("split child whose rebuild starts again"),
-        (Charge::Retired { .. }, _) => Some("split parent until its children hand off"),
-    }
-}
-
-/// The ranges the set's record names as split; none without a readable record.
-fn split_ranges(
-    snapshot: &impl Readable,
-    records: Option<&OptimisticTxKeyspace>,
-    set_id: Ulid,
-) -> Result<BTreeSet<Ulid>, CliError> {
-    let Some(records) = records else {
-        return Ok(BTreeSet::new());
-    };
-    let stored = snapshot.get(records, set_id.to_bytes())?;
-    let view = stored.and_then(|value| DistributionView::from_bytes(value.as_ref()).ok());
-    let retired = view
-        .map(|view| view.head.snapshot.retired)
-        .unwrap_or_default();
-    Ok(retired.iter().map(|range| range.range_id).collect())
 }
 
 /// The keyspaces the local prune holds read.
