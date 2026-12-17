@@ -110,7 +110,7 @@ impl BlobHandler {
         };
         let same = found.get_blake3() == location.get_blake3();
         let rows = match same && found.blob_size == location.blob_size {
-            true => proof_rows(proof_id(location), None, etag, blocks)?,
+            true => proof_rows(proof_id(location), etag, blocks)?,
             false => {
                 let changed = FileProof::Changed.to_bytes()?;
                 vec![(proof_key(proof_id(location), 0), changed.into())]
@@ -209,7 +209,7 @@ impl BlobHandler {
         let stream_size = range.end - range.start;
         let mut checked = Checked {
             storage: self.storage.clone(),
-            file: (operator.clone(), path.to_string()),
+            file: (operator.clone(), path.to_string(), self.io_timeout()),
             location: location.clone(),
             stream: BackendStream::new(stream),
             page,
@@ -278,8 +278,8 @@ pub(super) fn holds_etag(operator: &Operator, etag: Option<&str>) -> bool {
 /// BLAKE3 equals the proof's; another block ends the read with `FileChanged`.
 struct Checked {
     storage: Arc<dyn StoragePort>,
-    /// The storage and path of the file, to tell a shortened file from a failed read.
-    file: (Operator, String),
+    /// The storage, path and I/O timeout of the file, to tell a shortened file from a failed read.
+    file: (Operator, String, Duration),
     location: BackendLocation,
     stream: BackendStream<Result<Bytes, StreamError>>,
     /// The page of block hashes loaded last, by its number.
@@ -326,11 +326,11 @@ impl Checked {
 
     /// A failed read of a file now shorter than its recorded size is a change.
     async fn failed(&self, error: StreamError) -> BlobError {
-        let (operator, path) = self.file.clone();
+        let (operator, path, wait) = self.file.clone();
         // A spawned stat keeps this stream free of the storage's unshared future.
-        let stat = tokio::spawn(async move { operator.stat(&path).await }).await;
+        let stat = tokio::spawn(async move { timeout(wait, operator.stat(&path)).await }).await;
         match stat {
-            Ok(Ok(found)) if found.content_length() < self.location.blob_size => {
+            Ok(Ok(Ok(found))) if found.content_length() < self.location.blob_size => {
                 changed(&self.location)
             }
             _ => BlobError::ReadError(error.to_string()),

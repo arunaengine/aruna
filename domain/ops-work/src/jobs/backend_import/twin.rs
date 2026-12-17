@@ -156,14 +156,15 @@ impl RegisterTwinOperation {
             .to_bytes()
             .map_err(|error| ItemError::System(error.to_string()))?;
         let mut writes = vec![(RENAMED_ROW_KEYSPACE, index.into(), file.into())];
-        if let Some(version) = version {
-            writes.push((
+        // A provider version pins reads of the copy; only a copy without one needs a proof.
+        match version {
+            Some(version) => writes.push((
                 BACKEND_VERSION_KEYSPACE,
                 version_key(location.ulid),
                 version.into_bytes().into(),
-            ));
+            )),
+            None => writes.extend(proof_writes(proof)),
         }
-        writes.extend(proof_writes(proof));
         let note = ListingNote {
             guards,
             retired: Vec::new(),

@@ -44,7 +44,7 @@ use aruna_core::structs::storage::delete_audit::{
 use aruna_core::structs::storage::distribution::hint::mint_version;
 use aruna_core::structs::storage::distribution::inventory::VersionEntry;
 use aruna_core::structs::storage::encryption::{BucketEncryption, BucketKeyError};
-use aruna_core::structs::storage::format::EncodingClass;
+use aruna_core::structs::storage::format::{EncodingClass, StoredLayout};
 use aruna_core::structs::storage::group_backend::GroupStorage;
 use aruna_core::structs::storage::origin::VersionOrigin;
 use aruna_core::structs::storage::replication_queue::{
@@ -186,6 +186,14 @@ impl PutObjectOperation {
         match value {
             Some(value) => {
                 let existing = BackendLocation::from_bytes(value.as_ref())?;
+                // An import keeps its own location beside the same bytes at another tenant path,
+                // so each file keeps its own proof.
+                if self.adopted && existing.is_external() && !existing.same_object(&written) {
+                    if let Some(location) = self.written_location.as_mut() {
+                        location.format.layout = StoredLayout::Plain(written.ulid);
+                    }
+                    return self.start_hash_lookup();
+                }
                 let other = !self.adopted && existing != written;
                 // Only the copy the backend confirmed before this transaction replaces the
                 // written bytes; a row that names any other copy is rewritten to name them.

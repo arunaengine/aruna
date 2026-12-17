@@ -357,6 +357,21 @@ fn proof_follows_file() {
     assert_eq!(adopted_key(&key, &written, &other), None);
 }
 
+// An import of bytes another linked path holds keeps a location of its own, and its own proof.
+#[test]
+fn keeps_own_path() {
+    let mut operation = operation(DEFAULT_PATTERN);
+    let archive = written_at("raw/x/archive.csv".to_string(), Ulid::from_parts(1, 1));
+    (operation.adopted, operation.written_location) = (true, Some(archive.clone()));
+    let current = written_at("raw/x/current.csv".to_string(), Ulid::from_parts(3, 3));
+    let turn = operation.hash_checked(Some(Value::from(current.to_bytes().unwrap())));
+    assert_eq!(read_spaces(&turn), [BLOB_LOCATIONS_KEYSPACE]);
+    let layout = operation
+        .written_location
+        .map(|location| location.format.layout);
+    assert_eq!(layout, Some(StoredLayout::Plain(archive.ulid)));
+}
+
 #[test]
 fn records_own_write() {
     let records = |rule: bool, deduplicated: bool| {
@@ -479,23 +494,31 @@ fn drops_deduplicated_version() {
         version_key(Ulid::from_parts(5, 5)),
         Value::from(b"v1".to_vec()),
     );
+    let file = written_at("raw/a.csv".to_string(), Ulid::from_parts(5, 5));
+    let key = proof_key(proof_id(&file), 0);
+    let proof = (FILE_PROOF_KEYSPACE, key, Value::from(vec![1u8]));
     let rows = |committed: Ulid| {
         let import_id = Ulid::from_bytes([4u8; 16]);
-        let mut operation =
-            operation(DEFAULT_PATTERN).with_import_rows(import_id, vec![version_written.clone()]);
-        operation.written_location =
-            Some(written_at("raw/a.csv".to_string(), Ulid::from_parts(5, 5)));
+        let staged = vec![version_written.clone(), proof.clone()];
+        let mut operation = operation(DEFAULT_PATTERN).with_import_rows(import_id, staged);
+        operation.written_location = Some(file.clone());
         operation.output = Some(written_at("raw/a.csv".to_string(), committed));
         records(&mut operation, &[]).expect("a rule read").unwrap();
         operation.next(row(Some(vec![0u8])))
     };
 
+    // A kept provider version pins reads; the proof beside it is dropped.
     let turn = rows(Ulid::from_parts(5, 5));
     assert_eq!(written(&turn), std::slice::from_ref(&version_written));
-    // Dedup keeps an older location, so the new one gets no version row.
+    // Dedup keeps an older location, so the new one gets no version row; the older one takes
+    // the fresh proof, which replaces whatever it held before.
     let turn = rows(Ulid::from_parts(6, 6));
     let mut versions = written(&turn).iter();
     assert!(versions.all(|(space, ..)| *space != BACKEND_VERSION_KEYSPACE));
+    let older = written_at("raw/a.csv".to_string(), Ulid::from_parts(6, 6));
+    let key = proof_key(proof_id(&older), 0);
+    let moved = (FILE_PROOF_KEYSPACE, key, proof.2.clone());
+    assert!(written(&turn).contains(&moved));
 }
 
 #[test]
