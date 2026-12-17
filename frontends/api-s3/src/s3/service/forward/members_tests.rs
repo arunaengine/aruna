@@ -602,8 +602,54 @@ async fn create_upload(members: &Members, on: usize, key: &str) -> String {
     output.output.upload_id.expect("an upload id")
 }
 
+/// Opens an upload of `key` through node `on` with a composite SHA256 checksum.
+async fn create_checked(
+    members: &Members,
+    on: usize,
+    key: &str,
+) -> s3s::dto::CreateMultipartUploadOutput {
+    use s3s::dto::{ChecksumAlgorithm, ChecksumType, CreateMultipartUploadInput};
+    let node = &members.nodes[on];
+    let input = CreateMultipartUploadInput {
+        bucket: BUCKET.to_string(),
+        key: key.to_string(),
+        checksum_algorithm: Some(ChecksumAlgorithm::from_static(ChecksumAlgorithm::SHA256)),
+        checksum_type: Some(ChecksumType::from_static(ChecksumType::COMPOSITE)),
+        ..Default::default()
+    };
+    let user = members.user_on(on);
+    let mut create = at(
+        request(input, Method::POST, user, node.bucket().await),
+        key,
+        "uploads",
+    );
+    create.headers.insert(
+        "x-amz-checksum-algorithm",
+        http::HeaderValue::from_static("SHA256"),
+    );
+    create.headers.insert(
+        "x-amz-checksum-type",
+        http::HeaderValue::from_static("COMPOSITE"),
+    );
+    let output = node.service.create_multipart_upload(create).await.unwrap();
+    output.output
+}
+
 /// The part numbers and sizes node `on` lists for an upload.
 async fn listed(members: &Members, on: usize, key: &str, upload_id: &str) -> Vec<(i32, i64)> {
+    let parts = parts_of(members, on, key, upload_id).await.parts;
+    (parts.unwrap_or_default().into_iter())
+        .map(|part| (part.part_number.unwrap(), part.size.unwrap()))
+        .collect()
+}
+
+/// The ListParts answer node `on` gives for an upload.
+async fn parts_of(
+    members: &Members,
+    on: usize,
+    key: &str,
+    upload_id: &str,
+) -> s3s::dto::ListPartsOutput {
     use s3s::dto::ListPartsInput;
     let node = &members.nodes[on];
     let input = ListPartsInput {
@@ -617,10 +663,25 @@ async fn listed(members: &Members, on: usize, key: &str, upload_id: &str) -> Vec
         .service
         .list_parts(at(list, key, &upload_query(upload_id)))
         .await;
-    let parts = output.unwrap().output.parts.unwrap_or_default();
-    (parts.into_iter())
-        .map(|part| (part.part_number.unwrap(), part.size.unwrap()))
-        .collect()
+    output.unwrap().output
+}
+
+/// The open uploads under `prefix` that node `on` lists.
+async fn open_uploads(
+    members: &Members,
+    on: usize,
+    prefix: &str,
+) -> s3s::dto::ListMultipartUploadsOutput {
+    use s3s::dto::ListMultipartUploadsInput;
+    let node = &members.nodes[on];
+    let input = ListMultipartUploadsInput {
+        bucket: BUCKET.to_string(),
+        prefix: Some(prefix.to_string()),
+        ..Default::default()
+    };
+    let list = request(input, Method::GET, members.user_on(on), node.bucket().await);
+    let output = node.service.list_multipart_uploads(list).await.unwrap();
+    output.output
 }
 
 // An upload of a key another member coordinates lives there: its creation, parts, listing
@@ -629,6 +690,7 @@ async fn listed(members: &Members, on: usize, key: &str, upload_id: &str) -> Vec
 async fn upload_completes_remotely() {
     use s3s::dto::UploadPartInput;
     use s3s::dto::{CompleteMultipartUploadInput, CompletedMultipartUpload, CompletedPart};
+    use s3s::dto::{CreateMultipartUploadOutput, ListPartsOutput};
     let members = members(3, &["h", "p"], 0).await;
     let key = "k/big";
     let previous = put(&members, 0, key, b"before completion").await;
@@ -707,6 +769,34 @@ async fn upload_completes_remotely() {
     let (body, read) = read(&members, 1, key).await;
     assert_eq!(body, b"parts");
     assert_eq!(read.version_id, output.version_id);
+
+    // Answers through another member carry the checksum fields the coordinator answers.
+    let checked = "k/checked";
+    let forwarded = create_checked(&members, 0, checked).await;
+    assert!(forwarded.checksum_algorithm.is_some());
+    let upload_id = forwarded.upload_id.clone().expect("an upload id");
+    let direct = create_checked(&members, 1, "k/direct").await;
+    let unnamed = |output: CreateMultipartUploadOutput| CreateMultipartUploadOutput {
+        key: None,
+        upload_id: None,
+        ..output
+    };
+    assert_eq!(unnamed(forwarded), unnamed(direct));
+    let direct = parts_of(&members, 1, checked, &upload_id).await;
+    assert!(direct.checksum_algorithm.is_some());
+    // The forwarded part listing does not carry the initiator, owner and storage class.
+    let expected = ListPartsOutput {
+        initiator: None,
+        owner: None,
+        storage_class: None,
+        ..direct
+    };
+    assert_eq!(parts_of(&members, 0, checked, &upload_id).await, expected);
+    let forwarded = open_uploads(&members, 0, checked).await;
+    let uploads = forwarded.uploads.clone().unwrap_or_default();
+    assert_eq!(uploads.len(), 1);
+    assert!(uploads[0].checksum_algorithm.is_some());
+    assert_eq!(forwarded, open_uploads(&members, 1, checked).await);
 }
 
 // Parts copied into a remote upload take each copy path: streamed from this member, relayed

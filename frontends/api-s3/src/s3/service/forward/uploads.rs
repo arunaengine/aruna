@@ -14,8 +14,8 @@ use aruna_ops_data::s3::object::member::merge::{
 };
 use aruna_runner::driver::drive;
 use s3s::dto::{
-    CommonPrefix, Initiator, ListMultipartUploadsInput, ListMultipartUploadsOutput,
-    MultipartUpload as S3MultipartUpload, Owner, StorageClass,
+    ChecksumAlgorithm, ChecksumType, CommonPrefix, Initiator, ListMultipartUploadsInput,
+    ListMultipartUploadsOutput, MultipartUpload as S3MultipartUpload, Owner, StorageClass,
 };
 use s3s::{S3Response, S3Result, s3_error};
 use ulid::Ulid;
@@ -115,7 +115,8 @@ impl ArunaS3Service {
                         }),
                         owner: Some(owner.clone()),
                         storage_class: Some(StorageClass::from_static(StorageClass::STANDARD)),
-                        ..Default::default()
+                        checksum_algorithm: entry.checksum_algorithm.map(ChecksumAlgorithm::from),
+                        checksum_type: entry.checksum_type.map(ChecksumType::from),
                     }));
                 }
             }

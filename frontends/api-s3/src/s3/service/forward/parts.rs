@@ -5,8 +5,9 @@
 
 use aruna_core::member_read::MemberBody;
 use s3s::dto::{
-    CompleteMultipartUploadOutput, CompletedMultipartUpload, CreateMultipartUploadOutput, ETag,
-    ListPartsOutput, Part, Timestamp, TimestampFormat, UploadPartOutput,
+    ChecksumAlgorithm, ChecksumType, CompleteMultipartUploadOutput, CompletedMultipartUpload,
+    CreateMultipartUploadOutput, ETag, ListPartsOutput, Part, Timestamp, TimestampFormat,
+    UploadPartOutput,
 };
 use s3s::{S3Response, S3Result, s3_error};
 
@@ -82,6 +83,8 @@ impl ArunaS3Service {
         bucket: String,
         key: String,
     ) -> S3Result<S3Response<CreateMultipartUploadOutput>> {
+        let algorithm = header(&response, "x-amz-checksum-algorithm");
+        let checksum_type = header(&response, "x-amz-checksum-type");
         let body = self.answer_text(response).await?;
         let upload_id = xml_field(&body, "UploadId")
             .ok_or_else(|| s3_error!(InternalError, "The coordinator named no upload id"))?;
@@ -89,6 +92,8 @@ impl ArunaS3Service {
             bucket: Some(bucket),
             key: Some(key),
             upload_id: Some(upload_id),
+            checksum_algorithm: algorithm.map(ChecksumAlgorithm::from),
+            checksum_type: checksum_type.map(ChecksumType::from),
             ..Default::default()
         }))
     }
@@ -110,6 +115,8 @@ impl ArunaS3Service {
             next_part_number_marker: number("NextPartNumberMarker"),
             max_parts: number("MaxParts"),
             parts: Some(listed_parts(&body)),
+            checksum_algorithm: xml_field(&body, "ChecksumAlgorithm").map(ChecksumAlgorithm::from),
+            checksum_type: xml_field(&body, "ChecksumType").map(ChecksumType::from),
             ..Default::default()
         }))
     }
