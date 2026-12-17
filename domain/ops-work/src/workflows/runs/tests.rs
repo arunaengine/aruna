@@ -816,6 +816,39 @@ async fn recovers_from_log() {
     );
 }
 
+// An interrupted attempt ends on every close result, also one that finds no session or no
+// coordinator, and refuses an answer that no close gives.
+#[test]
+fn interrupt_checks_close() {
+    let mut record = sample_run();
+    record.state = RunState::Succeeded;
+    let row = record.to_bytes().unwrap();
+    let reply = |answer: WorkflowAnswer| {
+        let mut interrupt = InterruptRunOperation::new(record.run_id, false, "channel closed");
+        assert!(matches!(interrupt.first(), Ok(Next::Call(IoCall::Read(_)))));
+        let read = IoResult::Values(vec![Some(row.clone().into())]);
+        assert!(matches!(interrupt.next(read), Ok(Next::Call(IoCall::Effect(_)))));
+        interrupt.next(IoResult::Event(Box::new(Event::Workflow(Box::new(answer)))))
+    };
+    let ended: Result<_, CatalogError> = Ok(Next::Then {
+        output: Interrupted::Ended(RunState::Succeeded),
+        calls: vec![super::run::wake_call(record.run_id)],
+    });
+    let gone = WorkflowError::UnknownSession(super::run::session_name(record.run_id));
+    for closed in [Ok(()), Err(gone), Err(WorkflowError::Unavailable)] {
+        assert_eq!(reply(WorkflowAnswer::Closed(closed)), ended);
+    }
+    let others = [
+        WorkflowAnswer::Sent(Ok(())),
+        WorkflowAnswer::Received(Ok(None)),
+        WorkflowAnswer::RunWoken,
+    ];
+    for other in others {
+        let error = reply(other).unwrap_err();
+        assert_eq!(error, unexpected("WorkflowAnswer::Closed"));
+    }
+}
+
 // A delete stopped after its first page of child rows keeps the run, and a retry removes every
 // child row, then the run row and its visitor index.
 #[tokio::test]
