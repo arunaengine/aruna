@@ -545,13 +545,14 @@ fn screen_refusal(error: ScreenError) -> SubmissionRefusal {
     }
 }
 
-/// Whether this node's config shows the task's install preparing with no failed step, which a
-/// config one revision behind the receiver's does while a new install settles.
+/// Whether this node's config shows the task's install preparing, not paused and with no failed
+/// step, which a config one revision behind the receiver's does while a new install settles.
 fn preparing(config: &RealmConfigDocument, named: Tagged) -> bool {
     (config.installs.iter()).any(|install| {
         install.install_id == named.install_id
             && install.state == InstallState::Preparing
             && install.failed.is_none()
+            && !install.paused
     })
 }
 
