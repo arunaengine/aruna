@@ -43,7 +43,7 @@ pub(super) struct PlainWrite {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ImportRows {
     import_id: Ulid,
-    writes: Vec<(&'static str, Key, Value)>,
+    pub(super) writes: Vec<(&'static str, Key, Value)>,
     /// Values the transaction must still read, or the write fails with `HeadChanged`.
     guards: Vec<(&'static str, Key, Option<Value>)>,
     /// Write intents the committed version makes obsolete.
