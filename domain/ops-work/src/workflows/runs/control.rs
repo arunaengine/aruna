@@ -170,6 +170,7 @@ impl Operation for FollowRunOperation {
                 | CatalogError::FeatureOff(..)
                 | CatalogError::Conflict(_)
                 | CatalogError::Invalid(_)
+                | CatalogError::TableBucket(_)
         )
     }
 }

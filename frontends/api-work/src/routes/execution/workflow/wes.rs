@@ -339,8 +339,9 @@ pub async fn list_runs(
 
 **Errors**
 - 400 for a `workflow_url` that names no version, a `workflow_attachment`, a missing `group_id`,
-  or any request `POST /compute/workflow-runs` refuses.
-- 403 and 404 as for `POST /compute/workflow-runs`."#,
+  or any request `POST /compute/workflow-runs` refuses with 400.
+- 403 and 404 as for `POST /compute/workflow-runs`.
+- 409 when the output is a table bucket of the group."#,
     request_body(content = WesRunRequest, description = "The run request, as form fields or as one JSON object", example = json!({
         "workflow_url": "01K8W1B3D5F7H9KMQ1S3V5X7Z2/versions/1",
         "workflow_params": {"message": "Hola"}, "workflow_type": "CWL",
@@ -360,6 +361,10 @@ pub async fn list_runs(
         })),
         (status = 404, description = "The group or version is not visible", body = WesErrorBody, example = json!({
             "msg": "Not found", "status_code": 404
+        })),
+        (status = 409, description = "The output is a table bucket", body = WesErrorBody, example = json!({
+            "msg": "results is a table bucket; its tables change through the Iceberg catalog",
+            "status_code": 409
         }))
     ),
     security(("bearer_auth" = []))
@@ -375,9 +380,6 @@ pub async fn start_run(
     let token = crate::jobs::forwarded_job_auth(bearer)?;
     let form = run_form(request, &state).await?;
     let request = run_request(&state, workflow_request(form)?, None)?;
-    if let Some(output) = &request.output {
-        crate::routes::iceberg::refuse_table(&state, &output.bucket).await?;
-    }
     let node = (state.get_node_id(), state.get_realm_id());
     let start = StartRunOperation::new(&auth, node, request)
         .with_token(token)

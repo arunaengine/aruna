@@ -13,7 +13,7 @@ use aruna_core::install_work::{
 use aruna_core::install_work::{TaskRow, task_key};
 use aruna_core::job_request::{SubmissionScope, submission_of};
 use aruna_core::keyspaces::{AUTH_KEYSPACE, PLUGIN_WORK_KEYSPACE};
-use aruna_core::plugin_installs::PluginInstall;
+use aruna_core::plugin_installs::{InstallState, PluginInstall};
 use aruna_core::plugins::PublishedPlugin;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::ExecutionSpec;
@@ -126,9 +126,11 @@ async fn installed() -> TestResult<(Topology, PluginInstall)> {
     .await;
     let install = install.map_err(|error| format!("install: {error}"))?;
     let id = install.install_id;
-    let label = "the install never reached every node";
+    // The install is written as preparing first, and a holder refuses the tasks of such an install.
+    let label = "the install never became active on every node";
     let has = move |config: &aruna_core::structs::identity::realm::RealmConfigDocument| {
-        (config.installs.iter()).any(|install| install.install_id == id)
+        (config.installs.iter())
+            .any(|install| install.install_id == id && install.state == InstallState::Active)
     };
     realm.await_config(label, has).await?;
     // The task writes to a bucket of the group; every node has one, so a bystander's request
