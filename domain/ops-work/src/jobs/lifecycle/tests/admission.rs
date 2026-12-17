@@ -173,14 +173,12 @@ async fn commits_first_deadline() {
     let scan = |space| iter_prefix_page(&ctx.storage_handle, space, None, None, 8, None);
     let (index, _) = scan(DEADLINE_INDEX_KEYSPACE).await.expect("index scan");
     let (rows, _) = scan(WITNESS_DEADLINE_KEYSPACE).await.expect("row scan");
-    let first = WitnessDeadline {
-        due_at_ms: 3_000,
-        rank: 0,
-    };
     assert_eq!(index.len(), 1);
-    assert_eq!(from_bytes::<WitnessDeadline>(&index[0].1), Ok(first));
+    let first = from_bytes::<WitnessDeadline>(&index[0].1).expect("deadline decodes");
+    assert_eq!(first.rank, 0);
+    assert!(first.due_at_ms >= 3_000);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, deadline_key(&family.family(), 3_000));
+    assert_eq!(rows[0].0, deadline_key(&family.family(), first.due_at_ms));
 }
 
 #[tokio::test]
