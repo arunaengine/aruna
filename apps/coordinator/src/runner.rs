@@ -56,7 +56,7 @@ pub async fn run_workflow(
         Ok(ran) => RunFinishedPayload {
             success: ran.error.is_none() && !stopped,
             error: ran.error,
-            retryable: stop_failed,
+            retryable: stop_failed || (!stopped && ran.retryable),
             stopped,
             final_summary_json: ran.summary,
         },
@@ -76,6 +76,8 @@ pub async fn run_workflow(
 /// How a run that started ended: the error of the run, if any, and its summary.
 struct Ran {
     error: Option<String>,
+    /// The engine stopped on a failure of the machine, so the run's outcome is unknown.
+    retryable: bool,
     summary: serde_json::Value,
 }
 
@@ -168,8 +170,10 @@ async fn prepare_and_run(
     let failed = (nodes.iter())
         .filter(|node| node.exit_code.is_some_and(|code| code != 0))
         .count();
+    let error = run.execution.error.as_ref();
     Ok(Ran {
-        error: run.execution.error.as_ref().map(ToString::to_string),
+        error: error.map(ToString::to_string),
+        retryable: error.is_some_and(|failure| failure.retryable()),
         summary: json!({
             "run_id": run.id,
             "outputs": outputs,
