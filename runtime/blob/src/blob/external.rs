@@ -4,6 +4,7 @@
 
 use super::BlobHandler;
 use super::io::backend_version;
+use super::linked::{BlockHashes, holds_etag};
 use crate::s3::RESERVATION;
 use aruna_core::errors::BlobError;
 use aruna_core::events::BlobEvent;
@@ -240,7 +241,7 @@ impl BlobHandler {
     /// The location names the exact key with an empty storage bucket, which marks it as
     /// external; its hashes describe the bytes as they were read. A write's empty reservation
     /// is no file and unreadable.
-    async fn external_hash(
+    pub(super) async fn external_hash(
         &self,
         resolved: ResolvedBackend,
         path: String,
@@ -296,6 +297,8 @@ impl BlobHandler {
         };
         let mut stream = Box::pin(stream);
         let mut hasher = Hasher::new();
+        // Where reads cannot be held to the ETag, block hashes prove the bytes at later reads.
+        let mut blocks = (!holds_etag(&operator, etag.as_deref())).then(BlockHashes::default);
         let mut size = 0u64;
         while let Some(chunk) = timeout(self.transfer_idle_timeout(), stream.next())
             .await
@@ -304,6 +307,9 @@ impl BlobHandler {
             let chunk = chunk.map_err(|error| read_error(&error.to_string()))?;
             size = size.saturating_add(chunk.len() as u64);
             hasher.update(&chunk);
+            if let Some(blocks) = blocks.as_mut() {
+                blocks.update(&chunk);
+            }
         }
         // An empty file shares a reservation's ETag, so the read may find one the stat did not.
         if marked && size == 0 {
@@ -317,6 +323,7 @@ impl BlobHandler {
             },
             version,
             etag,
+            blocks: blocks.map(BlockHashes::finish),
         })
     }
 }
