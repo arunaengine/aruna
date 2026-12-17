@@ -242,6 +242,7 @@ fn map_applet(error: AppletError) -> AutomationError {
         AppletError::Elsewhere(node) => AutomationError::Conflict(format!(
             "the applet is hosted on node {node}; send changes there"
         )),
+        AppletError::Unavailable(reason) => AutomationError::Unavailable(reason),
         AppletError::Storage(reason) => AutomationError::Storage(reason),
     }
 }

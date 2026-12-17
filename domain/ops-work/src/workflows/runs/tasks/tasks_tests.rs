@@ -970,7 +970,7 @@ fn follows_remote_child() {
     let config = GetConfigOperation::new(ingress().realm_id);
     assert_eq!(holders, Ok(Next::Call(IoCall::child(config))));
     let ids = (fixture.submission_id, Some(fixture.request_digest));
-    let pull = PullFamilyOperation::new(&fixture.config, node(9), ids, 5).expect("a pull");
+    let pull = PullFamilyOperation::new(&fixture.config, node(9), ids, 5, 0).expect("a pull");
     let pulled = task.next(child(Ok::<_, GetConfigError>(fixture.config.clone())));
     assert_eq!(pulled, Ok(Next::Call(IoCall::child(pull))));
     let waited = task.next(child(Ok::<(), IoError>(())));

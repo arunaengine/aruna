@@ -67,6 +67,7 @@ pub(crate) fn applet_error(error: AppletError) -> ServerError {
         AppletError::Elsewhere(node) => ServerError::Conflict(format!(
             "the applet is hosted on node {node}; send changes there"
         )),
+        AppletError::Unavailable(reason) => ServerError::ServiceUnavailableReason(reason),
         AppletError::Storage(reason) => ServerError::InternalError(reason.into()),
     }
 }

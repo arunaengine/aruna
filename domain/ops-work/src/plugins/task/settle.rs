@@ -243,7 +243,7 @@ impl SettleTask {
     /// Pulls the family's records from its holders, unless this node holds them.
     fn pull(&mut self, digest: Option<[u8; 32]>, after: After) -> SettleNext {
         let family = (self.submission, digest);
-        let Some(pull) = PullFamilyOperation::new(&self.config, self.local, family, self.now_ms)
+        let Some(pull) = PullFamilyOperation::new(&self.config, self.local, family, self.now_ms, 0)
         else {
             return self.continue_after(after);
         };
