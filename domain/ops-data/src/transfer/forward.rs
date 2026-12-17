@@ -26,7 +26,7 @@ use aruna_core::structs::storage::distribution::snapshot::{
     DistributionSnapshot, DistributionView, SignedSnapshot,
 };
 use aruna_core::structs::storage::distribution::statement::SignedStatement;
-use aruna_core::structs::storage::distribution::{DistributionBinding, DistributionMember, KeyRange};
+use aruna_core::structs::storage::distribution::{DistributionBinding, DistributionMember};
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::synced_folder::SyncRefusal;
 use tracing::warn;
