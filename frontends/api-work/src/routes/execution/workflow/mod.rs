@@ -21,6 +21,7 @@ use std::sync::Arc;
 use aruna_core::workflow::WorkflowError;
 use aruna_ops_work::workflows::CatalogError;
 use aruna_ops_work::workflows::import::{GitInput, ObjectsInput, SourceInput};
+use axum::http::StatusCode;
 use ulid::Ulid;
 use utoipa_axum::router::OpenApiRouter;
 
@@ -79,6 +80,9 @@ fn catalog_error(error: CatalogError) -> ServerError {
         }
         CatalogError::Storage(message) => ServerError::InternalError(message.into()),
         CatalogError::Io(error) => ServerError::InternalError(error.to_string().into()),
+        error @ CatalogError::TableBucket(_) => {
+            ServerError::Refused(StatusCode::CONFLICT, "table_bucket", error.to_string())
+        }
     }
 }
 

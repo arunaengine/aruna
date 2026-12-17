@@ -478,6 +478,7 @@ pub(crate) fn map_catalog(error: CatalogError) -> AutomationError {
         CatalogError::Coordinator(error) => AutomationError::Unavailable(error.to_string()),
         CatalogError::Storage(message) => AutomationError::Storage(message),
         CatalogError::Io(error) => AutomationError::Io(error),
+        error @ CatalogError::TableBucket(_) => AutomationError::Conflict(error.to_string()),
     }
 }
 
