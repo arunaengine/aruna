@@ -67,10 +67,15 @@ pub async fn batch(
     let base = base_url(&state, id).await?;
     let mut output = Vec::new();
     for object in objects {
-        if !object.valid() || object.size > state.rocrate_limits().import_source_bytes {
+        if !object.valid() {
             return Err(ServerError::BadRequest);
         }
         let mut item = json!({"oid": object.oid, "size": object.size});
+        if object.size > state.rocrate_limits().import_source_bytes {
+            item["error"] = json!({"code":422,"message":"object exceeds the size limit"});
+            output.push(item);
+            continue;
+        }
         match drive(
             git::lfs::inspect(
                 state.get_ctx().node_id(),
@@ -175,3 +180,7 @@ pub async fn download(
         .body(Body::from_stream(blob))
         .map_err(|_| ServerError::ServiceUnavailable)
 }
+
+#[cfg(test)]
+#[path = "lfs_tests.rs"]
+mod tests;
