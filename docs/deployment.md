@@ -783,9 +783,10 @@ of the old release:
 
 `migrate` checks the last step. When a job it would delete still has an attempt on an outside
 executor that has not finished, or a cleanup of one that has not run, failed or was cancelled, it
-lists each one with its job, state, executor, backend, handle and, for Apptainer and Slurm, its
-workspace. It then stops before it changes anything, and the database keeps its layout number, so
-the new release keeps refusing it. Start the previous release on the same data again, do the steps
+lists each one with its job on this node, the job it was submitted as when the node holds its
+receipt, its state, executor, backend and handle, for Slurm the job name (the handle and `-e` with
+the attempt epoch), and for Apptainer and Slurm its workspace. It then stops before it changes
+anything, and the database keeps its layout number, so the new release keeps refusing it. Start the previous release on the same data again, do the steps
 above, then stop the nodes and run `migrate` again. Work that ends with the node process does not
 count. A cleanup that failed or was cancelled does not run again: remove its attempt on the
 backend by hand, then run `migrate` with `--abandon-attempts`.

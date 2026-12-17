@@ -1073,8 +1073,9 @@ fn refuses_left_attempts() {
         panic!("the migration refuses: {error}");
     };
     let running = format!(
-        "job {physical} (running): slurm executor of backend lab, handle slurm-attempt, attempt \
-         epoch 1, workspace attempts/slurm-attempt/workspace below the backend's state root"
+        "job {physical} (running), submitted as job {logical}: slurm executor of backend lab, \
+         handle slurm-attempt, attempt epoch 1, Slurm job name slurm-attempt-e1, workspace \
+         attempts/slurm-attempt/workspace below the backend's state root"
     );
     let owed = format!(
         "job {logical} (cleanup owed): docker executor of backend lab, handle docker-attempt, \
@@ -1138,11 +1139,11 @@ fn store_cleanup(path: &Path, physical: JobId, state: JobState) {
 }
 
 /// The old family of [`attempt_family`] with a failed execution whose cleanup of its Slurm attempt
-/// failed too, as when the executor refused the removal. Returns the physical job.
-fn failed_cleanup(path: &Path) -> JobId {
-    let (_, physical) = attempt_family(path, JobState::Failed, false);
+/// failed too, as when the executor refused the removal. Returns the logical and physical job.
+fn failed_cleanup(path: &Path) -> (JobId, JobId) {
+    let (logical, physical) = attempt_family(path, JobState::Failed, false);
     store_cleanup(path, physical, JobState::Failed);
-    physical
+    (logical, physical)
 }
 
 #[test]
@@ -1153,7 +1154,7 @@ fn refuses_failed_cleanup() {
 
     let temp = tempdir().unwrap();
     let path = temp.path().join("db");
-    let physical = failed_cleanup(&path);
+    let (logical, physical) = failed_cleanup(&path);
     let before = snapshot(&path);
 
     let error = migrate_checked(path.to_str().unwrap()).unwrap_err();
@@ -1162,9 +1163,8 @@ fn refuses_failed_cleanup() {
         panic!("the migration refuses: {error}");
     };
     let failed = format!(
-        "job {physical} (cleanup failed): slurm executor of backend lab, handle slurm-attempt, \
-         attempt epoch 1, workspace attempts/slurm-attempt/workspace below the backend's state \
-         root"
+        "job {physical} (cleanup failed), submitted as job {logical}: slurm executor of backend \
+         lab, handle slurm-attempt, attempt epoch 1, Slurm job name slurm-attempt-e1"
     );
     assert!(text.starts_with("1 job attempts"), "{text}");
     assert!(text.contains(&failed), "{text}");
@@ -1195,7 +1195,7 @@ fn passes_tombstoned_cleanup() {
 
     let temp = tempdir().unwrap();
     let path = temp.path().join("db");
-    let physical = failed_cleanup(&path);
+    let (_, physical) = failed_cleanup(&path);
     let control = AttemptControl {
         attempt_epoch: 1,
         execution_id: Ulid::from_bytes([23u8; 16]),
@@ -1216,9 +1216,9 @@ fn passes_tombstoned_cleanup() {
 }
 
 /// The old family of [`attempt_family`] with an execution that spent its local attempts on its
-/// Slurm attempt, and the cleanup in `cleanup` that the exhaustion queued. Returns the job.
-fn exhausted(path: &Path, cleanup: JobState) -> JobId {
-    let (_, physical) = attempt_family(path, JobState::Indeterminate, false);
+/// Slurm attempt, and the cleanup in `cleanup` that the exhaustion queued. Returns both jobs.
+fn exhausted(path: &Path, cleanup: JobState) -> (JobId, JobId) {
+    let (logical, physical) = attempt_family(path, JobState::Indeterminate, false);
     let payload = JobPayload::Execution(execution());
     let node = secret().public();
     let mut record = JobRecord::new(physical, payload, user(), node, 1_000, 1_000, None);
@@ -1226,7 +1226,7 @@ fn exhausted(path: &Path, cleanup: JobState) -> JobId {
     record.locally_exhausted = true;
     store_sessionless(path, &record);
     store_cleanup(path, physical, cleanup);
-    physical
+    (logical, physical)
 }
 
 #[test]
@@ -1237,7 +1237,7 @@ fn refuses_exhausted_attempt() {
 
     let temp = tempdir().unwrap();
     let path = temp.path().join("db");
-    let physical = exhausted(&path, JobState::Queued);
+    let (logical, physical) = exhausted(&path, JobState::Queued);
 
     let error = migrate_checked(path.to_str().unwrap()).unwrap_err();
 
@@ -1245,7 +1245,7 @@ fn refuses_exhausted_attempt() {
         panic!("the migration refuses: {error}");
     };
     assert!(text.starts_with("1 job attempts"), "{text}");
-    let owed = format!("job {physical} (cleanup owed): slurm executor");
+    let owed = format!("job {physical} (cleanup owed), submitted as job {logical}: slurm");
     assert!(text.contains(&owed), "{text}");
 }
 

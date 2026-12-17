@@ -66,7 +66,7 @@ pub(super) fn left_behind(
         if let Some((job_id, state, intent)) = attempt
             && listed.insert((job_id, intent.attempt_epoch))
         {
-            left.push(line(job_id, &state, intent));
+            left.push(line(job_id, removal.submitted(job_id), &state, intent));
         }
     }
     Ok(left)
@@ -100,9 +100,10 @@ fn tombstoned(db: &OptimisticTxDatabase, job_id: JobId, epoch: u64) -> Result<bo
     Ok(control.is_ok_and(|control| control.tombstone_ref.is_some()))
 }
 
-/// How an attempt of job `job_id` in `state` is listed: its executor, backend and handle, and
-/// where Apptainer and Slurm keep its files.
-fn line(job_id: JobId, state: &str, intent: &AttemptIntent) -> String {
+/// How an attempt of physical job `job_id` in `state` is listed: the job it was submitted as, if
+/// known, its executor, backend and handle, the Slurm job name, and where Apptainer and Slurm keep
+/// its files.
+fn line(job_id: JobId, submitted: Option<JobId>, state: &str, intent: &AttemptIntent) -> String {
     let AttemptIntent {
         executor_kind,
         backend,
@@ -110,14 +111,20 @@ fn line(job_id: JobId, state: &str, intent: &AttemptIntent) -> String {
         attempt_epoch,
         ..
     } = intent;
+    let submitted = submitted
+        .map(|job| format!(", submitted as job {job}"))
+        .unwrap_or_default();
     let attempt = format!(
-        "job {job_id} ({state}): {executor_kind} executor of backend {backend}, handle \
+        "job {job_id} ({state}){submitted}: {executor_kind} executor of backend {backend}, handle \
          {external_name}, attempt epoch {attempt_epoch}"
     );
+    let workspace =
+        format!("workspace attempts/{external_name}/workspace below the backend's state root");
     match executor_kind.as_str() {
-        "apptainer" | "slurm" => format!(
-            "{attempt}, workspace attempts/{external_name}/workspace below the backend's state \
-             root"
+        "apptainer" => format!("{attempt}, {workspace}"),
+        // Slurm names the job of each attempt epoch after the handle.
+        "slurm" => format!(
+            "{attempt}, Slurm job name {external_name}-e{attempt_epoch}, {workspace}"
         ),
         _ => attempt,
     }
