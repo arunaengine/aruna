@@ -48,6 +48,8 @@ the link's group, who may manage the link.
   `retention` (every execution stopped and retention passed), `stale_spec` (its spec was older
   than the horizon) or `budget_used` (no target accepted it within its launches). It is not a
   failure; submit the job again to run it.
+- An execution whose logs could not be read keeps its exit code, outputs and state. Its
+  `result.stdout` and `result.stderr` then hold a `[logs not collected: <reason>]` note.
 - A distributed execution job carries a `family` block reduced from the replicated records: the
   request's `submission_id`, the currently canonical alias, the canonical execution and its exact
   output VersionIds, how many physical executions and duplicate successes are known, the projection
