@@ -610,19 +610,24 @@ pub fn encode_owed(peers: &BTreeSet<NodeId>) -> Vec<u8> {
     peers.iter().flat_map(|peer| *peer.as_bytes()).collect()
 }
 
-/// The holders a delivery row names; a value that is no whole number of ids does not read.
+/// The holders a delivery row names. Only what [`encode_owed`] writes reads: at least one id, in
+/// strictly ascending order.
 pub fn decode_owed(bytes: &[u8]) -> Result<BTreeSet<NodeId>, ConversionError> {
     let invalid = || ConversionError::InvalidLength("a delivery row".to_string());
     let chunks = bytes.chunks_exact(32);
     if !chunks.remainder().is_empty() {
         return Err(invalid());
     }
-    chunks
+    let peers = chunks
         .map(|chunk| {
             let id = <[u8; 32]>::try_from(chunk).map_err(|_| invalid())?;
             NodeId::from_bytes(&id).map_err(|_| invalid())
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    if peers.is_empty() || peers.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(invalid());
+    }
+    Ok(peers.into_iter().collect())
 }
 
 /// The row of a run: its id.
@@ -736,6 +741,18 @@ mod tests {
     use aruna_workflow_contract::preflight::RunLogEntry;
 
     use super::*;
+
+    #[test]
+    fn reads_strict_rows() {
+        let peer = |seed: u8| iroh::SecretKey::from_bytes(&[seed; 32]).public();
+        let peers = BTreeSet::from([peer(1), peer(2)]);
+        let bytes = encode_owed(&peers);
+        assert_eq!(decode_owed(&bytes).unwrap(), peers);
+        let (low, high) = bytes.split_at(32);
+        assert!(decode_owed(&[]).is_err(), "an empty row");
+        assert!(decode_owed(&[high, low].concat()).is_err(), "a descending row");
+        assert!(decode_owed(&[low, low].concat()).is_err(), "a repeated id");
+    }
 
     #[test]
     fn orders_event_keys() {
