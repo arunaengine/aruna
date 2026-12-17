@@ -352,3 +352,53 @@ fn reports_discard_state() {
     assert_eq!(report.discard.orphan_reservations, 1);
     assert_eq!(report.held.get("reserved"), Some(&1));
 }
+
+// A range account whose counters are not settled shows with its state, a settled one does not,
+// and a row that does not decode shows as unreadable, so a range that keeps waiting is visible.
+#[test]
+fn reports_range_accounts() {
+    use super::RangeAccounts;
+    use aruna_core::keyspaces::RANGE_ACCOUNT_KEYSPACE;
+    use aruna_core::structs::storage::distribution::accounting::{
+        Charge, RangeAccount, Rebuild, account_key,
+    };
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let set_id = Ulid::from_bytes([1u8; 16]);
+    let (active, child) = (Ulid::from_bytes([2u8; 16]), Ulid::from_bytes([3u8; 16]));
+    {
+        let db = OptimisticTxDatabase::builder(&path).open().unwrap();
+        let accounts = db
+            .keyspace(RANGE_ACCOUNT_KEYSPACE, KeyspaceCreateOptions::default)
+            .unwrap();
+        let settled = RangeAccount::fresh(String::new(), Some("m".to_string()));
+        let counting = RangeAccount {
+            charge: Charge::Child {
+                parent: Ulid::from_bytes([4u8; 16]),
+                sibling: active,
+                frozen: 1,
+            },
+            rebuild: Some(Rebuild::new(1)),
+            ..RangeAccount::fresh("m".to_string(), None)
+        };
+        let mut txn = db.write_tx().unwrap();
+        let key = |range_id| account_key(set_id, range_id);
+        txn.insert(&accounts, key(active), settled.to_bytes().unwrap());
+        txn.insert(&accounts, key(child), counting.to_bytes().unwrap());
+        txn.insert(&accounts, key(Ulid::from_bytes([5u8; 16])), [0xffu8]);
+        txn.commit().unwrap().unwrap();
+    }
+
+    let report = build_report(path.to_str().unwrap(), NOW_MS).unwrap();
+
+    assert_eq!(report.sections[1].heading, "Range accounts");
+    let content = report.sections[1].content.clone();
+    let section: RangeAccounts = serde_json::from_value(content).unwrap();
+    assert_eq!(section.accounts, 3);
+    let states: Vec<_> = (section.unsettled.iter())
+        .map(|range| (range.range_id.clone(), range.state.as_str()))
+        .collect();
+    assert_eq!(states.len(), 2, "the settled account is left out");
+    assert!(states.contains(&(child.to_string(), "split child counting until its handoff")));
+    assert!(states.iter().any(|(_, state)| *state == "unreadable account row"));
+}

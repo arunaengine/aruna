@@ -85,6 +85,34 @@ pub fn activation_reads(
     }
 }
 
+/// A split child's activation on its own counters, when its sibling no longer waits for the
+/// handoff with it or its parent is not retired here: a purge took the sibling, or the parent
+/// went. A retired parent no waiting child needs goes too, with its frozen row and both pending.
+fn alone(
+    set_id: Ulid,
+    (range_id, account, rebuild): (Ulid, RangeAccount, &Rebuild),
+    (parent, sibling, generation): (Ulid, Ulid, Option<u64>),
+) -> Result<Activation, HandoffError> {
+    let counters = |key: Vec<u8>| (RANGE_COUNTER_KEYSPACE, Key::from(key));
+    let mut deletes = vec![counters(pending_key(set_id, range_id))];
+    if let Some(generation) = generation {
+        deletes.extend([
+            (RANGE_ACCOUNT_KEYSPACE, account_key(set_id, parent).into()),
+            counters(generation_key(set_id, parent, generation)),
+            counters(pending_key(set_id, sibling)),
+        ]);
+    }
+    Ok(Activation {
+        writes: vec![account_row(set_id, range_id, &activated(account, rebuild))?],
+        deletes,
+        counters: Vec::new(),
+    })
+}
+
+fn optional_account(value: Option<Value>) -> Result<Option<RangeAccount>, HandoffError> {
+    Ok(value.map(|value| RangeAccount::from_bytes(&value)).transpose()?)
+}
+
 fn epoch_of(value: Option<Value>) -> Result<OriginalEpoch, HandoffError> {
     let counters = value
         .map(|value| RangeCounters::from_bytes(&value))
@@ -144,23 +172,35 @@ pub fn plan_activation(
         Charge::Child {
             parent, sibling, ..
         } => {
-            let sibling_account = decode_account(values.next().flatten().as_ref(), sibling)?;
-            let parent_account = decode_account(values.next().flatten().as_ref(), parent)?;
+            let sibling_account = optional_account(values.next().flatten())?;
+            let parent_account = optional_account(values.next().flatten())?;
             let frozen = epoch_of(values.next().flatten())?;
             let own = frozen.max(epoch_of(values.next().flatten())?);
             let other = frozen.max(epoch_of(values.next().flatten())?);
-            let sibling_rebuild = match (&sibling_account.charge, &sibling_account.rebuild) {
-                (Charge::Child { parent: other, .. }, Some(done)) if *other == parent => {
-                    done.clone()
+            let waits = |account: &RangeAccount| {
+                matches!(account.charge, Charge::Child { parent: of, .. } if of == parent)
+            };
+            let generation = match parent_account.map(|account| account.charge) {
+                Some(Charge::Retired { generation, .. }) => Some(generation),
+                _ => None,
+            };
+            let (sibling_account, generation) = match (sibling_account, generation) {
+                (Some(waiting), Some(generation)) if waits(&waiting) => (waiting, generation),
+                // A retired parent here means the sibling no longer waits, so the parent goes.
+                (_, generation) => {
+                    let row = generation_key(set_id, range_id, rebuild.generation);
+                    let ids = (parent, sibling, generation);
+                    let mut plan = alone(set_id, (range_id, account, &rebuild), ids)?;
+                    plan.counters.push(carried(row, own));
+                    return Ok(Some(plan));
                 }
-                _ => return Err(invalid("the sibling is no child of the same parent")),
+            };
+            let Some(sibling_rebuild) = sibling_account.rebuild.clone() else {
+                return Ok(None);
             };
             if !sibling_rebuild.is_done() {
                 return Ok(None);
             }
-            let Charge::Retired { generation, .. } = parent_account.charge else {
-                return Err(invalid("the parent is not retired"));
-            };
             let parent_row = (RANGE_ACCOUNT_KEYSPACE, account_key(set_id, parent).into());
             let carry = vec![
                 carried(generation_key(set_id, range_id, rebuild.generation), own),

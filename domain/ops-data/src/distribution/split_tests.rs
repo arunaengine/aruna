@@ -197,6 +197,100 @@ async fn children_keep_epoch() {
     }
 }
 
+/// A child whose sibling account a purge took activates on its own counters, and the parent's
+/// charge goes with it; nothing waits for a sibling that never comes back.
+#[tokio::test]
+async fn lone_child_activates() {
+    let (_dir, handle) = open();
+    install(&handle, set(), &[range(1, "", None)]).await;
+    for (key, seed, size) in [("a", 1, 1), ("c", 2, 2), ("x", 3, 4)] {
+        assert!(apply(&handle, write(set(), key, seed, size)).await.unwrap());
+    }
+    drive(split_at("m"), &context(&handle)).await.unwrap();
+    assert!(apply(&handle, write(set(), "y", 4, 8)).await.unwrap());
+    remove(&handle, RANGE_ACCOUNT_KEYSPACE, account_key(set(), id(2))).await;
+
+    assert_eq!(rebuild(&handle, id(3)).await, RebuildOutcome::Done);
+    let upper = account(&handle, set(), id(3)).await.unwrap();
+    assert!(upper.is_complete());
+    assert_eq!(charged(&handle, id(3)).await, exact(2, 12));
+    assert!(account(&handle, set(), id(1)).await.is_none(), "the parent goes");
+    for row in [
+        generation_key(set(), id(1), 1),
+        pending_key(set(), id(2)),
+        pending_key(set(), id(3)),
+    ] {
+        assert!(counters(&handle, row).await.is_zero());
+    }
+}
+
+/// A child that lost its rebuild walks again into a cleared row, then hands off with its
+/// sibling at exact counts.
+#[tokio::test]
+async fn lost_rebuild_restarts() {
+    let (_dir, handle) = open();
+    install(&handle, set(), &[range(1, "", None)]).await;
+    for (key, seed, size) in [("a", 1, 1), ("c", 2, 2), ("x", 3, 4)] {
+        assert!(apply(&handle, write(set(), key, seed, size)).await.unwrap());
+    }
+    drive(split_at("m"), &context(&handle)).await.unwrap();
+    let mut lower = account(&handle, set(), id(2)).await.unwrap();
+    lower.rebuild = None;
+    let row = account_key(set(), id(2));
+    put(&handle, RANGE_ACCOUNT_KEYSPACE, row, lower.to_bytes().unwrap()).await;
+    let stale = RangeCounters {
+        versions: 9,
+        ..RangeCounters::default()
+    };
+    let key = generation_key(set(), id(2), 1);
+    put(&handle, RANGE_COUNTER_KEYSPACE, key, stale.to_bytes().unwrap()).await;
+
+    assert_eq!(rebuild(&handle, id(2)).await, RebuildOutcome::Waiting);
+    assert_eq!(rebuild(&handle, id(3)).await, RebuildOutcome::Done);
+    assert_eq!(charged(&handle, id(2)).await, exact(2, 3));
+    assert_eq!(charged(&handle, id(3)).await, exact(1, 4));
+}
+
+/// A parent whose children a purge took both is no longer charged; one with a waiting child
+/// stays for that child's handoff.
+#[tokio::test]
+async fn leftover_parent_cleared() {
+    let (_dir, handle) = open();
+    install(&handle, set(), &[range(1, "", None)]).await;
+    assert!(apply(&handle, write(set(), "a", 1, 1)).await.unwrap());
+    drive(split_at("m"), &context(&handle)).await.unwrap();
+    let retired = account(&handle, set(), id(1)).await.unwrap();
+    let clear = || ClearRetiredOperation::new(set(), id(1), retired.clone());
+    remove(&handle, RANGE_ACCOUNT_KEYSPACE, account_key(set(), id(3))).await;
+    assert_eq!(drive(clear(), &context(&handle)).await, Ok(false));
+    assert!(account(&handle, set(), id(1)).await.is_some(), "a child still waits");
+    remove(&handle, RANGE_ACCOUNT_KEYSPACE, account_key(set(), id(2))).await;
+    assert_eq!(drive(clear(), &context(&handle)).await, Ok(true));
+    assert!(account(&handle, set(), id(1)).await.is_none());
+    assert!(counters(&handle, generation_key(set(), id(1), 1)).await.is_zero());
+}
+
+async fn put(handle: &StorageHandle, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
+    use aruna_core::effects::{Effect, StorageEffect};
+    let write = StorageEffect::Write {
+        key_space,
+        key: key.into(),
+        value: value.into(),
+        txn_id: None,
+    };
+    crate::distribution::test_store::send(handle, Effect::Storage(write)).await;
+}
+
+async fn remove(handle: &StorageHandle, key_space: &'static str, key: Vec<u8>) {
+    use aruna_core::effects::{Effect, StorageEffect};
+    let delete = StorageEffect::Delete {
+        key_space,
+        key: key.into(),
+        txn_id: None,
+    };
+    crate::distribution::test_store::send(handle, Effect::Storage(delete)).await;
+}
+
 /// A sample larger than one read is refused, so no entry stays behind under the parent.
 #[tokio::test]
 async fn refuses_crowded_sample() {

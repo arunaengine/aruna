@@ -40,7 +40,9 @@ use crate::distribution::rebuild::{
     BeginRebuildsOperation, RebuildConfig, RebuildError, RebuildOperation, RebuildOutcome, decode,
 };
 use crate::distribution::refill::{RefillConfig, RefillError, RefillOperation, RefillOutcome};
-use crate::distribution::split::{SplitConfig, SplitError, SplitOperation};
+use crate::distribution::split::{
+    ClearRetiredOperation, SplitConfig, SplitError, SplitOperation,
+};
 use crate::distribution::submit::{StateOperation, Stated};
 use crate::s3::usage::{MarkDirtyError, MarkDirtyOperation};
 use aruna_core::structs::identity::realm::NodeRealm;
@@ -401,6 +403,7 @@ pub(super) struct TendRangeOperation {
 /// What the pending call of tending one range answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TendStep {
+    Clear,
     Split,
     Rebuild,
     Refill,
@@ -426,7 +429,13 @@ impl Operation for TendRangeOperation {
 
     fn first(&mut self) -> Tending {
         match (&self.account.charge, self.account.rebuild.is_some()) {
-            (Charge::Retired { .. }, _) => Ok(Next::Done(Tended::Idle)),
+            // A parent left behind by a purge of its children stops counting here.
+            (Charge::Retired { .. }, _) => {
+                let (set_id, account) = (self.set_id(), self.account.clone());
+                let clear = ClearRetiredOperation::new(set_id, self.range_id, account);
+                self.step = TendStep::Clear;
+                Ok(Next::Call(IoCall::child(clear)))
+            }
             (Charge::Active(_), false) => match self.snapshot.retired_range(self.range_id) {
                 // Splits this node's accounting the way the record split the range.
                 Some(retired) => {
@@ -449,6 +458,14 @@ impl Operation for TendRangeOperation {
     fn next(&mut self, result: IoResult) -> Tending {
         let (set_id, range_id) = (self.set_id(), self.range_id);
         match self.step {
+            TendStep::Clear => match result.child::<bool, SplitError>()? {
+                Ok(true) => self.republish(Tended::Idle),
+                Ok(false) => Ok(Next::Done(Tended::Idle)),
+                Err(error) => {
+                    warn!(%set_id, %range_id, %error, "A retired range account could not be read");
+                    Ok(Next::Done(Tended::Idle))
+                }
+            },
             TendStep::Split => match result.child::<(), SplitError>()? {
                 Ok(()) => self.republish(Tended::Busy),
                 // Concurrent writers left more sample entries than one split reads.
