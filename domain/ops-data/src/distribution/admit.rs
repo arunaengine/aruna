@@ -12,8 +12,8 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::{Event, NetEvent, StatementSignEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    BUCKET_CREATION_KEYSPACE, CAPACITY_RESERVATION_KEYSPACE, RANGE_ACCOUNT_KEYSPACE,
-    S3_BUCKET_KEYSPACE, USAGE_STATS_KEYSPACE,
+    BUCKET_CREATION_KEYSPACE, CAPACITY_RESERVATION_KEYSPACE, DISTRIBUTION_PURGE_KEYSPACE,
+    RANGE_ACCOUNT_KEYSPACE, S3_BUCKET_KEYSPACE, USAGE_STATS_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::identity::realm::RealmId;
@@ -22,6 +22,7 @@ use aruna_core::structs::storage::distribution::accounting::account_key;
 use aruna_core::structs::storage::distribution::capacity::{
     MemberNeed, MemberReservation, RangeSize, member_need,
 };
+use aruna_core::structs::storage::distribution::fence::PurgeCursor;
 use aruna_core::structs::storage::distribution::snapshot::RangeFill;
 use aruna_core::structs::storage::distribution::statement::{
     SignedStatement, Statement, StatementClaim,
@@ -354,9 +355,16 @@ impl AdmitOperation {
     }
 
     /// Opens the missing ranges and reserves what the member needs for them and its new copies.
+    /// A range this node reclaimed before comes back with its purge cursor reset.
     fn write(&mut self) -> AdmitNext {
         let set_id = self.config.set_id;
         let mut writes = open_ranges(set_id, &self.missing)?;
+        let reset = PurgeCursor::default().to_bytes()?;
+        let held = self.missing.iter().map(|range| range.range_id);
+        for range_id in held.chain(self.grown.iter().copied()) {
+            let cursor = Key::from(PurgeCursor::key(set_id, range_id));
+            writes.push((DISTRIBUTION_PURGE_KEYSPACE, cursor, Value::from(reset.clone())));
+        }
         let member = MemberReservation {
             bucket: self.config.bucket.clone(),
             cache_bytes: self.need.cache_bytes,

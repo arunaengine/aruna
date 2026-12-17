@@ -1683,6 +1683,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reclaim_after_return() {
+        // A range that comes back after its reclaim is purged again once it is given away again.
+        use crate::distribution::admit::AdmitConfig;
+        use crate::distribution::test_record::{binding, member, realm, record, secret};
+        use crate::distribution::test_store::{account, apply, context, has_row, open, write};
+        use aruna_core::keyspaces::BUCKET_CREATION_KEYSPACE;
+        use aruna_core::structs::storage::distribution::DataStrategy;
+        use aruna_core::structs::storage::distribution::capacity::RangeSize;
+        use aruna_core::structs::storage::distribution::fence::RangeFence;
+        use aruna_core::structs::storage::distribution::inventory::head_position;
+        use aruna_core::structs::storage::distribution::snapshot::RangeFill;
+        let (mut snapshot, _) = record(true);
+        let (set_id, held) = (snapshot.set_id(), snapshot.config.ranges[0].clone());
+        let bound = binding(&snapshot, 1, 5);
+        // Member 1 fenced the range and transferred it to member 2.
+        snapshot.config.ranges[0].coordinator = member(2);
+        let mut fence = LocalFence::default();
+        fence.fence_range(RangeFence {
+            range_id: held.range_id,
+            transfer_id: Ulid::from_bytes([61; 16]),
+            epoch: 1,
+            since_ms: 0,
+            uploads_open: false,
+        });
+        fence.copies.push((held.range_id, 1));
+        let info = BucketInfo {
+            group_id: snapshot.config.owner_group,
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            created_by: Default::default(),
+            cors_configuration: None,
+            storage_routing: Vec::new(),
+            placement_policies: Vec::new(),
+            placement_policy_generation: 0,
+            compression: Default::default(),
+            distribution: Some(bound.clone()),
+        };
+        let (_dir, handle) = open();
+        let bucket = info.to_bytes().unwrap();
+        let created = 5u128.to_be_bytes().to_vec();
+        let fence = fence.to_bytes().unwrap();
+        for (space, key, value) in [
+            (S3_BUCKET_KEYSPACE, b"spire".to_vec(), bucket),
+            (BUCKET_CREATION_KEYSPACE, b"spire".to_vec(), created),
+            (DISTRIBUTION_FENCE_KEYSPACE, LocalFence::key(set_id), fence),
+        ] {
+            aruna_runner::testing::write_value(&handle, space, key, value).await;
+        }
+        let size = RangeSize {
+            range_id: held.range_id,
+            ..RangeSize::default()
+        };
+        let admission = AdmitConfig {
+            realm_id: realm(),
+            node_id: secret(1).public(),
+            bucket: "spire".to_string(),
+            set_id,
+            member_id: member(1),
+            intent: [7; 32],
+            ranges: vec![held.clone()],
+            strategy: DataStrategy::Copy,
+            coverage: MetadataCoverage::Assigned,
+            sizes: vec![size],
+            capacity: None,
+            fills: Vec::new(),
+        };
+        let refill = RangeFill {
+            fill_id: Ulid::from_bytes([62; 16]),
+            range_id: held.range_id,
+            member_id: member(1),
+            admitted: false,
+        };
+        let scope = SetScope {
+            realm_id: realm(),
+            local: secret(1).public(),
+            set_id,
+            member: snapshot.member(member(1)).unwrap().clone(),
+            binding: Some(bound),
+            snapshot,
+        };
+        let context = context(&handle);
+        // The second round receives the range again as a new copy before it gives it away.
+        for (round, fills) in [(1, Vec::new()), (2, vec![refill])] {
+            let config = AdmitConfig {
+                fills,
+                ..admission.clone()
+            };
+            admit_member(&handle, config).await;
+            let key = format!("k{round}");
+            let added = apply(&handle, write(set_id, &key, round, 10)).await;
+            assert_eq!(added, Ok(true));
+            let reclaim = ReclaimOperation::new(scope.clone(), 64);
+            let worked = drive(reclaim, &context).await.unwrap();
+            assert_eq!(worked.left, Left::Settled, "reclaim {round} finishes");
+            let row = has_row(&handle, head_position(set_id, &key)).await;
+            assert!(!row, "reclaim {round} purges the new version");
+            let kept = account(&handle, set_id, held.range_id).await;
+            assert!(kept.is_none(), "reclaim {round} clears the account");
+        }
+    }
+
+    /// Runs an admission on `handle`; node 1 signs its statement.
+    async fn admit_member(
+        handle: &aruna_storage::storage::handle::StorageHandle,
+        config: crate::distribution::admit::AdmitConfig,
+    ) {
+        use crate::distribution::admit::AdmitOperation;
+        use crate::distribution::test_record::secret;
+        use crate::distribution::test_store::send;
+        use aruna_core::calls::CallRun;
+        use aruna_core::effects::{Effect, NetEffect};
+        use aruna_core::events::{Event, NetEvent, StatementSignEvent};
+        let mut run = CallRun::new(AdmitOperation::new(config));
+        let mut queue: VecDeque<Effect> = run.start().into_iter().collect();
+        while let Some(effect) = queue.pop_front() {
+            let event = match effect {
+                Effect::Net(NetEffect::StatementSign(claim)) => {
+                    let signed = claim.statement.sign(&secret(1));
+                    let reply = StatementSignEvent::Signed(Box::new(signed));
+                    Event::Net(NetEvent::StatementSign(reply))
+                }
+                effect => send(handle, effect).await,
+            };
+            queue.extend(run.step(event));
+        }
+        run.finalize().unwrap();
+    }
+
+    #[tokio::test]
     async fn replaced_member_departs() {
         // A join replaced this node's member 3 before its bucket was released.
         use crate::distribution::test_record::{realm, replicated, secret};
