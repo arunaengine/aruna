@@ -1899,7 +1899,7 @@ mod tests {
         let target = scope.target(&binding(&held, 1, 5), &away.config.ranges[0]);
         let purge = IoCall::child(PurgeRangeOperation::new(target, 1));
         assert_eq!(reclaim.next(view(&away)), Ok(Next::Call(purge)));
-        let paged = Ok::<_, PurgeError>((Purged::More, 0));
+        let paged = Ok::<_, PurgeError>((Purged::More, 0usize));
         // The record is read again before the next page.
         let read = reclaim.next(IoResult::Child(ChildOutcome::new(paged)));
         assert!(matches!(read, Ok(Next::Call(IoCall::Child(_)))));
