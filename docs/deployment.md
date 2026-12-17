@@ -765,10 +765,10 @@ A node of an older release and a node of this release refuse each other on these
 they exchange no jobs, no metadata requests and no granted reads. Update Aruna Desktop and
 `aruna-cli` to this release too.
 
-The upgrade deletes every job submitted before it (see below), and no node adopts an attempt on
-an outside executor (Docker, Apptainer, Kubernetes or Slurm) whose job is gone. A node that stops
-leaves such attempts running for the node to adopt after its restart. So before you stop the nodes
-of the old release:
+The upgrade deletes every compute job family submitted before it with its jobs (see below), and
+no node adopts an attempt on an outside executor (Docker, Apptainer, Kubernetes or Slurm) whose job
+is gone. A node that stops leaves such attempts running for the node to adopt after its restart.
+So before you stop the nodes of the old release:
 
 1. Drain the compute plane of every node with `POST /api/v1/compute/drain` and
    `{"draining": true}`. A draining node takes no new work, but draining alone leaves every
@@ -810,9 +810,12 @@ On each node, `migrate` does this at this upgrade:
 
 Users lose at this upgrade:
 
-- The status and history of every job submitted before it, finished or not. Its submitter reads
-  the job as pruned until the tombstone expires, anyone else reads that it was not found.
-- Every job that had not finished. It does not resume after the upgrade, so submit it again.
+- The status and history of every compute job of a deleted family, finished or not, with its
+  cleanup and run crate jobs. Its submitter reads the job as pruned until the tombstone expires,
+  anyone else reads that it was not found.
+- Every compute job of a deleted family that had not finished. It does not resume after the
+  upgrade, so submit it again. Other jobs, such as imports, exports, copies and staging, belong to
+  no job family. They stay, so do not submit them again.
 - Plugin tasks that were running or still being sent. `migrate` settles each one as unknown and
   counts it in `tasks_settled`, so its install can start new tasks.
 
