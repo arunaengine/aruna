@@ -12,11 +12,14 @@ use crate::blob_node::{
 };
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, GROUP_KEYSPACE,
+    MANAGED_COPY_KEYSPACE,
 };
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmId};
-use aruna_core::structs::storage::blob::{BackendLocation, VersionKey};
+use aruna_core::structs::storage::blob::{
+    BackendLocation, ManagedCopyRecord, ManagedCopyState, VersionKey,
+};
 use aruna_core::structs::storage::broken::BrokenReason;
 use aruna_core::structs::storage::format::Compression;
 use aruna_ops_data::blob::migration::broken::{ListBrokenOperation, ReadCheckOperation};
@@ -48,8 +51,9 @@ async fn start_check(context: &TestContext) {
     drive(operation, &context.driver).await.unwrap();
 }
 
-/// Makes the bucket's creator the admin of its group, so a cleanup may delete.
-async fn seed_owner(context: &TestContext) {
+/// Makes the bucket's creator the admin of its group, so a cleanup may delete; returns the
+/// creator's auth.
+async fn seed_owner(context: &TestContext) -> AuthContext {
     let storage = &context.driver.storage_handle;
     let actor = Actor {
         node_id: iroh::SecretKey::from_bytes(&[8u8; 32]).public(),
@@ -77,6 +81,34 @@ async fn seed_owner(context: &TestContext) {
         let value = value.unwrap();
         write_value(storage, space, key, value).await.unwrap();
     }
+    AuthContext {
+        user_id: context.user_id,
+        realm_id: realm,
+        path_restrictions: None,
+        session: None,
+    }
+}
+
+/// Registers `second-copy` beside the stored file of a version as another local copy of it.
+async fn register_copy(context: &TestContext, key: &str, version_id: Ulid) {
+    let version = version(context, key, version_id).await;
+    let row = version.location_key().unwrap().to_bytes();
+    let row = read(context, BLOB_LOCATIONS_KEYSPACE, row).await.unwrap();
+    let mut location = BackendLocation::from_bytes(&row).unwrap();
+    location.backend_path = match location.backend_path.rsplit_once('/') {
+        Some((folder, _)) => format!("{folder}/second-copy"),
+        None => "second-copy".to_string(),
+    };
+    let version = VersionKey::new(BUCKET, key, version_id);
+    let node = iroh::SecretKey::from_bytes(&[8u8; 32]).public();
+    let state = ManagedCopyState::Registered;
+    let record = ManagedCopyRecord::new(version, node, location, Vec::new(), 1, state).unwrap();
+    let row = record.key().to_bytes().unwrap();
+    let value = record.to_bytes().unwrap();
+    let storage = &context.driver.storage_handle;
+    write_value(storage, MANAGED_COPY_KEYSPACE, row, value)
+        .await
+        .unwrap();
 }
 
 fn template(context: &TestContext) -> DeleteObjectInput {
@@ -189,13 +221,7 @@ async fn cleanup_rechecks_copies() {
     assert_eq!(rows.len(), 2);
 
     std::fs::write(&file, bytes).unwrap();
-    seed_owner(&context).await;
-    let auth = AuthContext {
-        user_id: context.user_id,
-        realm_id: realm_id(),
-        path_restrictions: None,
-        session: None,
-    };
+    let auth = seed_owner(&context).await;
     let cleaned = drive(
         CleanBrokenOperation::new(&template(&context), &auth, None, (10, 100)),
         &context.driver,
@@ -218,6 +244,35 @@ async fn cleanup_rechecks_copies() {
     let gone = VersionKey::new(BUCKET, "genes/b.faa.gz", lost);
     let gone = read(&context, BLOB_VERSIONS_KEYSPACE, gone.to_bytes().unwrap()).await;
     assert!(gone.is_none(), "the lost version is deleted");
+}
+
+#[tokio::test]
+async fn second_copy_kept() {
+    // A lost file whose version has an intact registered second copy keeps its version.
+    let context = setup_context().await;
+    let lost = put(&context, "genes/b.faa.gz", b"lost research data").await;
+    let (file, bytes) = lose_blob(&context, "genes/b.faa.gz", lost).await;
+    let copy = file.with_file_name("second-copy");
+    std::fs::write(&copy, bytes).unwrap();
+    register_copy(&context, "genes/b.faa.gz", lost).await;
+    start_check(&context).await;
+    assert!(run(&context).await.is_none());
+
+    let auth = seed_owner(&context).await;
+    let cleaned = drive(
+        CleanBrokenOperation::new(&template(&context), &auth, None, (10, 100)),
+        &context.driver,
+    )
+    .await
+    .unwrap();
+    let expected = Cleaned {
+        kept: 1,
+        ..Cleaned::default()
+    };
+    assert_eq!(cleaned, expected);
+    let kept = VersionKey::new(BUCKET, "genes/b.faa.gz", lost);
+    let kept = read(&context, BLOB_VERSIONS_KEYSPACE, kept.to_bytes().unwrap()).await;
+    assert!(kept.is_some(), "the version stays for its second copy");
 }
 
 #[tokio::test]

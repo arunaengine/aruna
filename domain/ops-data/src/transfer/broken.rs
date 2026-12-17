@@ -1,5 +1,5 @@
 //! Deletes the broken versions a storage check recorded, each only while its copy is still
-//! broken, its record is unchanged and no release pins it.
+//! broken, no other registered copy may serve it, its record is unchanged and no release pins it.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -8,21 +8,30 @@ use std::collections::VecDeque;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::BROKEN_VERSION_KEYSPACE;
+use aruna_core::keyspaces::{
+    BLOB_LOCATIONS_KEYSPACE, BROKEN_VERSION_KEYSPACE, MANAGED_COPY_KEYSPACE,
+};
+use aruna_core::managed_copy::{COPY_PAGE_LIMIT, version_scope};
 use aruna_core::operation::Operation;
 use aruna_core::request_policy::PolicyRequestExtras;
+use aruna_core::rows::read_row;
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::storage::blob::{BucketInfo, VersionKey, object_permission_path};
+use aruna_core::structs::storage::blob::{
+    BackendLocation, BlobLocationKey, BlobVersion, BucketInfo, ManagedCopyRecord, VersionKey,
+    object_permission_path,
+};
 use aruna_core::structs::storage::broken::BrokenVersion;
+use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::types::{GroupId, Key};
 use aruna_core::user::id::UserId;
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 
+use crate::blob::import_rows::{ImportRowsError, SecondCopiesOperation, SecondCopy};
 use crate::blob::migration::broken::{broken_page, broken_rows};
 use crate::blob::migration::check::{CheckOutcome, CheckVersionError, CheckVersionOperation};
-use crate::blob::migration::shared::MigrationError;
+use crate::blob::migration::shared::{MigrationError, routing_call, routing_result};
 use crate::s3::object::delete::{
     DeleteObjectError, DeleteObjectInput, DeleteObjectOperation, DeleteObjectResult,
 };
@@ -35,8 +44,9 @@ type Turn<T> = Result<Next<T>, MigrationError>;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Cleaned {
     pub deleted: u64,
-    /// Recorded versions that changed since the check, that a release pins, whose storage could
-    /// not answer again, or whose delete failed; their rows stay.
+    /// Recorded versions that changed since the check, that another registered copy may serve,
+    /// that a release pins, whose storage could not answer again, or whose delete failed; their
+    /// rows stay.
     pub kept: u64,
     /// The kept versions a release pins.
     pub pinned: u64,
@@ -61,6 +71,8 @@ pub struct CleanBrokenOperation {
     limit: usize,
     scan: usize,
     now_ms: u64,
+    /// The node's routing, which names the import rules whose files may hold another copy.
+    routing: NodeRouting,
     /// The bucket's record, read once before the first release check.
     info: Option<BucketInfo>,
     step: CleanStep,
@@ -78,6 +90,7 @@ enum CleanStep {
     Authorize(VersionKey, BrokenVersion),
     /// Checks the copy again as the storage check does; the check writes or clears its row.
     Recheck(VersionKey, BrokenVersion),
+    Copies(VersionKey, BrokenVersion),
     Bucket(VersionKey, BrokenVersion),
     Pins(VersionKey, BrokenVersion),
     Delete(VersionKey),
@@ -124,6 +137,7 @@ impl Operation for CleanBrokenOperation {
                 Err(error) => Err(MigrationError::failed(error)),
             },
             CleanStep::Recheck(key, row) => self.rechecked(key, row, result.child()?),
+            CleanStep::Copies(key, row) => self.copies_checked(key, row, result.child()?),
             CleanStep::Bucket(key, row) => {
                 let info = result.child::<BucketInfo, GetBucketError>()?;
                 self.info = Some(info.map_err(MigrationError::failed)?);
@@ -161,6 +175,7 @@ impl CleanBrokenOperation {
             limit,
             scan,
             now_ms: 0,
+            routing: NodeRouting::default(),
             info: None,
             step: CleanStep::Page,
             rows: VecDeque::new(),
@@ -170,6 +185,12 @@ impl CleanBrokenOperation {
             last: None,
             cleaned: Cleaned::default(),
         }
+    }
+
+    /// Looks for other copies under the import rules `routing` resolves for the bucket.
+    pub fn with_routing(mut self, routing: NodeRouting) -> Self {
+        self.routing = routing;
+        self
     }
 
     fn finish(&mut self) -> Turn<Cleaned> {
@@ -236,7 +257,7 @@ impl CleanBrokenOperation {
         checked: Result<CheckOutcome, CheckVersionError>,
     ) -> Turn<Cleaned> {
         match checked {
-            Ok(CheckOutcome::Broken(_)) => return self.check_pins(key, row),
+            Ok(CheckOutcome::Broken(_)) => return self.other_copies(key, row),
             Ok(CheckOutcome::Healthy) => self.cleaned.healed += 1,
             Ok(CheckOutcome::Skipped) => {}
             Err(error) => {
@@ -248,6 +269,35 @@ impl CleanBrokenOperation {
                 self.cleaned.kept += 1;
             }
         }
+        self.handled_row(&key)
+    }
+
+    fn other_copies(&mut self, key: VersionKey, row: BrokenVersion) -> Turn<Cleaned> {
+        let copies = OtherCopiesOperation::new(self.routing.clone(), &key, &row.version);
+        self.step = CleanStep::Copies(key, row);
+        Ok(Next::Call(IoCall::child(copies)))
+    }
+
+    /// Keeps a version that another registered copy may still serve, or whose copies could not
+    /// all be read.
+    fn copies_checked(
+        &mut self,
+        key: VersionKey,
+        row: BrokenVersion,
+        found: Result<bool, MigrationError>,
+    ) -> Turn<Cleaned> {
+        match found {
+            Ok(false) => return self.check_pins(key, row),
+            Ok(true) => {}
+            Err(error) => {
+                tracing::warn!(
+                    bucket = %key.bucket,
+                    %error,
+                    "Failed to look for other copies of a broken version"
+                );
+            }
+        }
+        self.cleaned.kept += 1;
         self.handled_row(&key)
     }
 
@@ -346,15 +396,111 @@ impl CleanBrokenOperation {
     }
 }
 
+/// Whether a version has a registered copy besides the object its location row names: a local
+/// placement copy, or a linked file an import registered for it. Without a location row every
+/// registered copy counts, since any of them may hold the bytes.
+#[derive(Debug, PartialEq)]
+struct OtherCopiesOperation {
+    routing: NodeRouting,
+    key: VersionKey,
+    location: Option<BlobLocationKey>,
+    own: Option<BackendLocation>,
+    step: CopiesStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum CopiesStep {
+    Location,
+    Managed,
+    Routing,
+    Linked,
+}
+
+impl Operation for OtherCopiesOperation {
+    type Output = bool;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<bool> {
+        let Some(location) = self.location.take() else {
+            return Ok(Next::Done(true));
+        };
+        let read = read_row(BLOB_LOCATIONS_KEYSPACE, location.to_bytes());
+        Ok(Next::Call(read))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<bool> {
+        match self.step {
+            CopiesStep::Location => {
+                let own = result.value()?;
+                let own = own.map(|value| BackendLocation::from_bytes(value.as_ref()));
+                self.own = own.transpose()?;
+                let scope = version_scope(&self.key).map_err(MigrationError::failed)?;
+                self.step = CopiesStep::Managed;
+                Ok(Next::Call(IoCall::Page {
+                    space: MANAGED_COPY_KEYSPACE,
+                    prefix: scope,
+                    after: None,
+                    limit: COPY_PAGE_LIMIT,
+                }))
+            }
+            CopiesStep::Managed => {
+                let (rows, more) = result.page()?;
+                // A version with more registrations than one page surely has another copy.
+                let mut other = more.is_some();
+                for (_, value) in rows {
+                    let record = ManagedCopyRecord::from_bytes(value.as_ref())?;
+                    other |= self.other(&record.location);
+                }
+                if other {
+                    return Ok(Next::Done(true));
+                }
+                self.step = CopiesStep::Routing;
+                Ok(Next::Call(routing_call(self.routing.clone(), &self.key.bucket)))
+            }
+            CopiesStep::Routing => {
+                let snapshot = routing_result(result)?;
+                let place = (self.key.bucket.as_str(), self.key.key.as_str());
+                let ids = [self.key.version_id];
+                let copies = SecondCopiesOperation::new(snapshot.as_ref(), place, &ids)?;
+                self.step = CopiesStep::Linked;
+                Ok(Next::Call(IoCall::child(copies)))
+            }
+            CopiesStep::Linked => {
+                let copies = result.child::<Vec<SecondCopy>, ImportRowsError>()??;
+                Ok(Next::Done(copies.iter().any(|(file, ..)| self.other(file))))
+            }
+        }
+    }
+}
+
+impl OtherCopiesOperation {
+    fn new(routing: NodeRouting, key: &VersionKey, version: &BlobVersion) -> Self {
+        Self {
+            routing,
+            key: key.clone(),
+            location: version.location_key(),
+            own: None,
+            step: CopiesStep::Location,
+        }
+    }
+
+    fn other(&self, location: &BackendLocation) -> bool {
+        (self.own.as_ref()).is_none_or(|own| !location.same_object(own))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use aruna_core::calls::ChildOutcome;
     use aruna_core::errors::BlobError;
     use aruna_core::keyspaces::BUCKET_RELEASE_KEYSPACE;
-    use aruna_core::structs::storage::blob::{BackendRef, BlobVersion};
+    use aruna_core::structs::checksum::HASH_BLAKE3;
+    use aruna_core::structs::storage::blob::{BackendRef, ManagedCopyState};
     use aruna_core::structs::storage::broken::BrokenReason;
-    use aruna_core::structs::storage::format::{Compression, EncodingClass};
+    use aruna_core::structs::storage::format::{Compression, EncodingClass, StoredFormat};
+    use aruna_core::structs::storage::routing::RoutingSnapshot;
+    use std::collections::HashMap;
     use aruna_core::types::Value;
     use std::fmt::Debug;
     use std::time::SystemTime;
@@ -439,6 +585,85 @@ mod tests {
         (clean, key)
     }
 
+    /// A cleaner whose copy is still broken, has no other copy and now checks the releases.
+    fn pin_checking() -> (CleanBrokenOperation, VersionKey) {
+        let (mut clean, key) = rechecking(BrokenReason::MissingBlob);
+        let broken = Ok(CheckOutcome::Broken(BrokenReason::MissingBlob));
+        let turn = clean.next(answer::<_, CheckVersionError>(broken));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        let turn = clean.next(answer::<_, MigrationError>(Ok(false)));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        let turn = clean.next(answer::<_, GetBucketError>(Ok(bucket())));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        (clean, key)
+    }
+
+    /// A stored copy of the version at `path`.
+    fn location(path: &str) -> BackendLocation {
+        BackendLocation {
+            backend: BackendRef::node_default(),
+            storage_class: None,
+            root: "/data".to_string(),
+            storage_bucket: "store".to_string(),
+            backend_path: path.to_string(),
+            ulid: Ulid::from_bytes([8; 16]),
+            format: StoredFormat::default(),
+            created_by: Default::default(),
+            created_at: SystemTime::UNIX_EPOCH,
+            staging: false,
+            partial: false,
+            blob_size: 4,
+            hashes: HashMap::from([(HASH_BLAKE3.to_string(), vec![4u8; 32])]),
+        }
+    }
+
+    /// A copy lookup of the version with `own` as the object its location row names, and the
+    /// answer to its `managed` registrations.
+    fn looking(
+        own: Option<&BackendLocation>,
+        managed: Vec<BackendLocation>,
+    ) -> (OtherCopiesOperation, Turn<bool>) {
+        let key = VersionKey::new("bucket", "genes/a.faa", Ulid::from_bytes([7; 16]));
+        let version = BlobVersion::materialized(
+            [4; 32],
+            BackendRef::node_default(),
+            EncodingClass::Raw,
+            SystemTime::UNIX_EPOCH,
+            Default::default(),
+            None,
+        );
+        let mut copies = OtherCopiesOperation::new(NodeRouting::default(), &key, &version);
+        assert!(matches!(copies.first(), Ok(Next::Call(IoCall::Read(_)))));
+        let own = own.map(|own| Value::from(own.to_bytes().unwrap()));
+        let turn = copies.next(IoResult::Values(vec![own]));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Page { .. }))));
+        let node = iroh::SecretKey::from_bytes(&[6; 32]).public();
+        let rows = (managed.into_iter())
+            .map(|copy| {
+                let state = ManagedCopyState::Registered;
+                let record = ManagedCopyRecord::new(key.clone(), node, copy, Vec::new(), 1, state);
+                let record = record.unwrap();
+                let row = record.key().to_bytes().unwrap();
+                (Key::from(row), Value::from(record.to_bytes().unwrap()))
+            })
+            .collect();
+        let turn = copies.next(IoResult::Page { rows, next: None });
+        (copies, turn)
+    }
+
+    /// Answers the routing and the linked copies lookup with the registered `files`.
+    fn linked(mut copies: OtherCopiesOperation, files: Vec<BackendLocation>) -> Turn<bool> {
+        let routing = answer::<Option<RoutingSnapshot>, ImportRowsError>(Ok(None));
+        let turn = copies.next(routing);
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        let index = Key::from(b"index".to_vec());
+        let id = Ulid::from_bytes([7; 16]);
+        let found: Vec<SecondCopy> = (files.into_iter())
+            .map(|file| (file, index.clone(), id))
+            .collect();
+        copies.next(answer::<_, ImportRowsError>(Ok(found)))
+    }
+
     #[test]
     fn spent_scan_exhausted() {
         let done = cleaner(10, 0).first();
@@ -482,13 +707,55 @@ mod tests {
     }
 
     #[test]
-    fn pinned_version_kept() {
-        let (mut clean, key) = rechecking(BrokenReason::MissingBlob);
+    fn other_copy_kept() {
+        // A registered copy of the version may still hold its bytes, so nothing is deleted.
+        let (mut clean, _) = rechecking(BrokenReason::MissingBlob);
         let broken = Ok(CheckOutcome::Broken(BrokenReason::MissingBlob));
         let turn = clean.next(answer::<_, CheckVersionError>(broken));
         assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-        let turn = clean.next(answer::<_, GetBucketError>(Ok(bucket())));
+        let expected = Cleaned {
+            kept: 1,
+            ..Cleaned::default()
+        };
+        let found = answer::<_, MigrationError>(Ok(true));
+        assert_eq!(clean.next(found), Ok(Next::Done(expected)));
+    }
+
+    #[test]
+    fn linked_copy_found() {
+        // The import registered the missing file and an intact second file for the version.
+        let own = location("raw/01J_a.faa");
+        let (copies, turn) = looking(Some(&own), vec![own.clone()]);
         assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        let found = linked(copies, vec![own.clone(), location("raw/a.faa")]);
+        assert_eq!(found, Ok(Next::Done(true)));
+    }
+
+    #[test]
+    fn managed_copy_found() {
+        let own = location("raw/01J_a.faa");
+        let (_, turn) = looking(Some(&own), vec![own.clone(), location("other/01J_a.faa")]);
+        assert_eq!(turn, Ok(Next::Done(true)));
+    }
+
+    #[test]
+    fn own_copy_only() {
+        let own = location("raw/01J_a.faa");
+        let (copies, _) = looking(Some(&own), vec![own.clone()]);
+        assert_eq!(linked(copies, vec![own]), Ok(Next::Done(false)));
+    }
+
+    #[test]
+    fn unknown_place_counts() {
+        // Without a location row a registered file may be the version's own intact copy.
+        let (copies, _) = looking(None, Vec::new());
+        let found = linked(copies, vec![location("raw/01J_a.faa")]);
+        assert_eq!(found, Ok(Next::Done(true)));
+    }
+
+    #[test]
+    fn pinned_version_kept() {
+        let (mut clean, key) = pin_checking();
         let pinned = PinnedError::Version {
             key: key.key,
             version_id: key.version_id,
@@ -504,12 +771,7 @@ mod tests {
 
     #[test]
     fn unpinned_broken_deleted() {
-        let (mut clean, key) = rechecking(BrokenReason::MissingBlob);
-        let broken = Ok(CheckOutcome::Broken(BrokenReason::MissingBlob));
-        let turn = clean.next(answer::<_, CheckVersionError>(broken));
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-        let turn = clean.next(answer::<_, GetBucketError>(Ok(bucket())));
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        let (mut clean, key) = pin_checking();
         let marker = Key::from(b"bucket".to_vec());
         let guards: ReleaseGuards = vec![(BUCKET_RELEASE_KEYSPACE, marker, None)];
         let turn = clean.next(answer::<_, PinnedError>(Ok(guards)));

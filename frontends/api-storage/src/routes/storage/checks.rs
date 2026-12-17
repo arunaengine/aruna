@@ -17,7 +17,7 @@ use aruna_ops_data::blob::migration::broken::{
 use aruna_ops_data::s3::bucket::storage_check::{StartCheckError, StartCheckOperation};
 use aruna_ops_data::s3::object::delete::DeleteObjectInput;
 use aruna_ops_data::transfer::broken::CleanBrokenOperation;
-use aruna_runner::driver::drive;
+use aruna_runner::driver::{drive, node_routing};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -122,8 +122,9 @@ pub struct BucketCleanupResponse {
     pub bucket: String,
     /// Broken versions deleted by this request.
     pub deleted: u64,
-    /// Recorded versions that changed since the check, that a release pins, whose storage could
-    /// not answer again, or that could not be deleted; they stay listed.
+    /// Recorded versions that changed since the check, that another registered copy may serve,
+    /// that a release pins, whose storage could not answer again, or that could not be deleted;
+    /// they stay listed.
     pub kept: u64,
     /// The kept versions a release pins; delete the release crate version first.
     pub pinned: u64,
@@ -393,6 +394,8 @@ on the owning group's admin path, as for the bucket's storage settings.
 - Each file is first checked again, as the check does, which updates its record. A file that can
   be read again is not deleted and leaves the list (`healed`). A file whose storage cannot answer
   stays listed and counts in `kept`.
+- A version with another registered copy is not deleted: a local copy of the version, or a file
+  a linked storage import registered for it. It stays listed and counts in `kept`.
 - Only versions whose record did not change since the check are deleted, decided in the delete's
   own transaction. Others stay recorded until the next check. A version already deleted
   otherwise only loses its record and does not count in `deleted`.
@@ -446,8 +449,10 @@ pub async fn clean_bucket_check(
         node_id: state.get_node_id(),
         deleted_by: auth.user_id,
     };
-    let clean = CleanBrokenOperation::new(&template, &auth, after, (PAGE_MAX, SCAN_MAX));
-    let cleaned = drive(clean, &state.get_ctx())
+    let ctx = state.get_ctx();
+    let clean = CleanBrokenOperation::new(&template, &auth, after, (PAGE_MAX, SCAN_MAX))
+        .with_routing(node_routing(&ctx));
+    let cleaned = drive(clean, &ctx)
         .await
         .map_err(|error| ServerError::InternalError(error.into()))?;
     if cleaned.exhausted {
