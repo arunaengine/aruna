@@ -133,13 +133,15 @@ fn reads_log_tail() {
     let holders = record_holders(&config, record.group_id, record.node_id);
     assert!(!holders.is_empty(), "the run group has other holders");
     let pages = pages(9);
-    let child = |result: Result<Vec<RunLogPage>, CatalogError>| {
-        IoResult::Child(ChildOutcome::new(result))
-    };
+    let child =
+        |result: Result<Vec<RunLogPage>, CatalogError>| IoResult::Child(ChildOutcome::new(result));
     let mut send = ReplicateLogOperation::new(run_id, local, 3);
     send.first().unwrap();
     let stored = IoResult::Values(vec![Some(record.to_bytes().unwrap().into())]);
-    assert!(matches!(send.next(stored), Ok(Next::Call(IoCall::Child(_)))));
+    assert!(matches!(
+        send.next(stored),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
     let configured = IoResult::Child(ChildOutcome::new(Ok::<_, GetConfigError>(config)));
     let tail = LoadLogOperation::from_page(run_id, 3, None);
     assert_eq!(send.next(configured), Ok(Next::Call(IoCall::child(tail))));
@@ -151,7 +153,10 @@ fn reads_log_tail() {
             0 => Err(MetadataReadError::NotFound),
             _ => Ok(5),
         };
-        next = send.next(peer_answer(peer, &MetadataTransportMessage::RunLogStored { result }));
+        next = send.next(peer_answer(
+            peer,
+            &MetadataTransportMessage::RunLogStored { result },
+        ));
     }
     let prefix = LoadLogOperation::from_page(run_id, 0, Some(3));
     assert_eq!(next, Ok(Next::Call(IoCall::child(prefix))));
@@ -160,7 +165,10 @@ fn reads_log_tail() {
     let full = store_request(send.next(IoResult::Values(vec![None, None, None])));
     assert_eq!(full, (holders[0], 0, encoded(&pages)));
     let stored = MetadataTransportMessage::RunLogStored { result: Ok(5) };
-    assert_eq!(send.next(peer_answer(holders[0], &stored)), Ok(Next::Done(4)));
+    assert_eq!(
+        send.next(peer_answer(holders[0], &stored)),
+        Ok(Next::Done(4))
+    );
 }
 
 // A range read takes the head first, then only the pages of its range that the head names.
@@ -176,7 +184,10 @@ fn reads_page_range() {
         load.first().unwrap();
         let stored = IoResult::Values(vec![Some(head.to_bytes().unwrap().into())]);
         let keys = read.map(|page| (RUN_LOG_KEYSPACE, page_key(run_id, page)));
-        assert_eq!(load.next(stored), Ok(Next::Call(IoCall::Read(keys.collect()))));
+        assert_eq!(
+            load.next(stored),
+            Ok(Next::Call(IoCall::Read(keys.collect())))
+        );
     }
 }
 
@@ -189,7 +200,10 @@ fn store_request(next: Result<Next<u32>, CatalogError>) -> (NodeId, u32, Vec<Vec
         panic!("a metadata request");
     };
     let message = decode_message(&request.frame).unwrap();
-    let MetadataTransportMessage::StoreRunLog { first_page, pages, .. } = message else {
+    let MetadataTransportMessage::StoreRunLog {
+        first_page, pages, ..
+    } = message
+    else {
         panic!("a store request");
     };
     (request.peer, first_page, pages)
