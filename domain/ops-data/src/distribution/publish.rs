@@ -397,7 +397,7 @@ impl PublishOperation {
         let document = self.config_target();
         let placement = target_placement_ref(config, &document, Default::default());
         let record = new_identified_record(
-            event.event_id,
+            self.mint.mint(self.now_ms),
             self.config.node_id,
             document,
             Vec::new(),
@@ -461,7 +461,8 @@ fn accept_key(set_id: Ulid, request_id: Ulid) -> Vec<u8> {
     key
 }
 
-/// One event id per revision, so a retried publication rewrites one outbox row.
+/// One event id per revision, so every attempt at a revision carries the same event. The outbox
+/// row has its own minted id, whose time the lag probe reads as the enqueue time.
 fn revision_event(set_id: Ulid, number: u64) -> Ulid {
     let mut hasher = blake3::Hasher::new();
     hasher.update(EVENT_DOMAIN);

@@ -201,6 +201,10 @@ pub async fn probe_outbox_lag(
             break;
         }
     }
+    // An age read from no key at all would look healthy, so the probe reports a failure.
+    if unknown_keys > 0 && oldest_record_ms.is_none() {
+        return Err(format!("no known layout in {unknown_keys} outbox keys"));
+    }
     if unknown_keys > 0 {
         warn!(
             unknown_keys,
@@ -374,6 +378,9 @@ mod tests {
         let mut upsert = b"document-sync-outbox-v1/upsert/".to_vec();
         upsert.extend_from_slice(&ulid.to_bytes());
         upsert.extend_from_slice(&target);
+        let mut delete = b"document-sync-outbox-v1/delete/".to_vec();
+        delete.extend_from_slice(&ulid.to_bytes());
+        delete.extend_from_slice(&target);
         let mut admin = b"document-sync-outbox-v1/admin-operation/".to_vec();
         admin.extend_from_slice(&[3u8; 32]);
         admin.extend_from_slice(&9u64.to_be_bytes());
@@ -383,6 +390,7 @@ mod tests {
         unknown.extend_from_slice(&ulid.to_bytes());
 
         assert_eq!(outbox_enqueued_ms(&upsert), Some(1_750_000_000_000));
+        assert_eq!(outbox_enqueued_ms(&delete), Some(1_750_000_000_000));
         assert_eq!(outbox_enqueued_ms(&admin), Some(1_750_000_000_000));
         assert_eq!(outbox_enqueued_ms(&unknown), None);
         assert_eq!(
@@ -433,6 +441,22 @@ mod tests {
         assert_eq!(snapshot.depth, 2);
         assert!(!snapshot.depth_capped);
         assert!(snapshot.oldest_age_ms >= 5_000, "{snapshot:?}");
+    }
+
+    #[tokio::test]
+    async fn unknown_keys_fail() {
+        let storage = MemoryStorage::open();
+        let ulid = Ulid::from_parts(1_750_000_000_000, 1);
+        let mut unknown = b"upsert/".to_vec();
+        unknown.extend_from_slice(&ulid.to_bytes());
+        write_key(&storage, SYNC_OUTBOX_KEYSPACE, unknown).await;
+        assert!(probe_outbox_lag(&storage, false).await.is_err());
+
+        let mut known = b"document-sync-outbox-v1/delete/".to_vec();
+        known.extend_from_slice(&ulid.to_bytes());
+        write_key(&storage, SYNC_OUTBOX_KEYSPACE, known).await;
+        let snapshot = probe_outbox_lag(&storage, false).await.unwrap();
+        assert_eq!(snapshot.depth, 2);
     }
 
     #[tokio::test]
