@@ -48,7 +48,9 @@ impl fmt::Display for Permission {
 pub struct Role {
     pub role_id: RoleId,
     pub name: String,
+    #[serde(serialize_with = "crate::ordered::map")]
     pub permissions: HashMap<String, Permission>,
+    #[serde(serialize_with = "crate::ordered::set")]
     pub assigned_users: HashSet<UserId>,
 }
 

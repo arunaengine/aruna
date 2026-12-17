@@ -44,6 +44,7 @@ pub struct RepositoryConnector {
     pub name: String,
     pub kind: RepositoryConnectorKind,
     pub endpoint: String,
+    #[serde(serialize_with = "crate::ordered::map")]
     pub public_config: HashMap<String, String>,
     pub created_at: SystemTime,
     pub updated_at: SystemTime,
