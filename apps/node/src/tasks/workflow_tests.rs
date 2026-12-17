@@ -65,7 +65,8 @@ use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
 use super::workflow_fixtures::{execution_spec, node_id};
-use aruna_runner::testing::task_context;
+use aruna_runner::testing::{freeze_clock, task_context};
+use futures_util::FutureExt;
 
 /// The context of a call about `backend`: one whose registry holds it.
 fn with_backend(context: &DriverContext, backend: &Arc<dyn ExecutorBackend>) -> DriverContext {
@@ -333,6 +334,8 @@ struct StubBackend {
     logs_started: Notify,
     logs_release: Notify,
     logs_fail: AtomicBool,
+    /// Signalled by each log read that `logs_fail` failed.
+    logs_failed: Notify,
     cancel_lost: AtomicBool,
     cancels: AtomicUsize,
     reconcile_started: Notify,
@@ -354,6 +357,7 @@ impl StubBackend {
             logs_started: Notify::new(),
             logs_release: Notify::new(),
             logs_fail: AtomicBool::new(false),
+            logs_failed: Notify::new(),
             cancel_lost: AtomicBool::new(false),
             cancels: AtomicUsize::new(0),
             reconcile_started: Notify::new(),
@@ -465,6 +469,7 @@ impl ExecutorBackend for StubBackend {
         _limits: &LogLimits,
     ) -> Result<LogTails, BackendError> {
         if self.logs_fail.load(Ordering::Relaxed) {
+            self.logs_failed.notify_one();
             return Err(BackendError::Api("log stream truncated".to_string()));
         }
         self.logs_started.notify_one();
@@ -811,8 +816,8 @@ async fn cancel_lost_evidence() {
     assert!(stored.finished_at_ms.is_some());
 }
 
-// A clean exit whose logs cannot be read still succeeds in one pass, with no attempt charged
-// and a note in place of the logs; it is never parked or published as an error.
+// A clean exit whose logs cannot be read succeeds in one pass, with no attempt charged, empty
+// streams and the note beside them; it is never parked or published as an error.
 #[tokio::test]
 async fn log_failure_succeeds() {
     let dir = tempdir().unwrap();
@@ -826,20 +831,22 @@ async fn log_failure_succeeds() {
         .unwrap();
     let stub = StubBackend::new(StubReconcile::NotFound);
     stub.logs_fail.store(true, Ordering::Relaxed);
-    let backend: Arc<dyn ExecutorBackend> = stub;
+    let backend: Arc<dyn ExecutorBackend> = stub.clone();
 
-    Box::pin(finalize_attempt(
+    let (attempt_fence, spec) = (fence(&attempt), execution_spec());
+    let cancel = CancellationToken::new();
+    let run = finalize_attempt(
         &ctx,
         job_id,
         token,
         &backend,
-        &fence(&attempt),
-        &execution_spec(),
+        &attempt_fence,
+        &spec,
         "ws-test",
         exited_zero(),
-        &CancellationToken::new(),
-    ))
-    .await;
+        &cancel,
+    );
+    past_log_pauses(&stub, Box::pin(run)).await;
 
     let stored = read_job_record(&context, job_id, None)
         .await
@@ -848,9 +855,9 @@ async fn log_failure_succeeds() {
     assert_eq!(stored.state, JobState::Succeeded);
     assert!(!stored.locally_exhausted);
     assert_eq!(stored.attempts, record.attempts, "no attempt is charged");
-    assert!(stored.last_error.is_none());
+    let note = "logs not collected: backend api error: log stream truncated";
+    assert_eq!(stored.last_error, Some(JobError::retryable(note)));
     assert!(stored.claim.is_none());
-    let note = "[logs not collected: backend api error: log stream truncated]";
     let Some(JobResultPayload::Execution {
         exit_code,
         stdout,
@@ -862,9 +869,37 @@ async fn log_failure_succeeds() {
         panic!("a succeeded execution keeps its result");
     };
     assert_eq!(exit_code, Some(0));
-    assert_eq!((stdout.as_str(), stderr.as_str()), (note, note));
+    assert!(
+        stdout.is_empty() && stderr.is_empty(),
+        "no stream holds the note"
+    );
     assert!(output_digest.is_some());
     net.shutdown().await;
+}
+
+/// Drives `run` on a paused clock and moves the clock over each pause between failed log reads,
+/// only after the stub reported the read before it, so no storage call sees the clock move.
+async fn past_log_pauses<F: Future>(stub: &StubBackend, run: F) -> F::Output {
+    let _clock = freeze_clock();
+    tokio::time::pause();
+    let pass = async {
+        stub.logs_failed.notified().await;
+        // The finalizer pauses 500 ms after the first failed read and 1 s after the second.
+        for wait in [500, 1_000] {
+            let read = stub.logs_failed.notified();
+            tokio::pin!(read);
+            for spins in 0.. {
+                if read.as_mut().now_or_never().is_some() {
+                    break;
+                }
+                assert!(spins < 16, "the logs are read again after the pause");
+                tokio::time::advance(Duration::from_millis(wait)).await;
+            }
+        }
+    };
+    let (output, ()) = tokio::join!(run, pass);
+    tokio::time::resume();
+    output
 }
 
 /// A run that exited 0 and captures one wildcard output.
@@ -983,8 +1018,8 @@ async fn cancelled_capture_settles() {
     net.shutdown().await;
 }
 
-// A cancelled run whose last local attempt parks settles as cancelled, not as an
-// exhausted error the family would place on another node.
+// A cancelled run whose last attempt parks, here because no net handle signs its output record,
+// settles as cancelled, not as an exhausted error the family would place on another node.
 #[tokio::test]
 async fn cancelled_exhaustion_settles() {
     let dir = tempdir().unwrap();
@@ -1004,7 +1039,7 @@ async fn cancelled_exhaustion_settles() {
     .unwrap();
     set_cancel_requested(&ctx, job_id, 7).await.unwrap();
     let stub = StubBackend::new(StubReconcile::NotFound);
-    stub.logs_fail.store(true, Ordering::Relaxed);
+    stub.logs_release.notify_one();
     stub.cancel_exited.store(true, Ordering::Relaxed);
     let backend: Arc<dyn ExecutorBackend> = stub;
 
@@ -2208,7 +2243,7 @@ async fn recovery_wins_adoption() {
     let storage = FjallStorage::open(dir.path().to_str().unwrap()).unwrap();
     let context = aruna_runner::testing::test_context(storage.clone());
     let backend = StubBackend::new(StubReconcile::Adopted);
-    backend.logs_fail.store(true, Ordering::Relaxed);
+    backend.logs_release.notify_one();
     let (ctx, net, record, _token) = claimed_execution(&context, backend.clone()).await;
     let job_id = record.job_id;
 
