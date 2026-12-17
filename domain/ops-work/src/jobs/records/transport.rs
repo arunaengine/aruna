@@ -162,7 +162,14 @@ impl Operation for ServeRecordOperation {
                     Err(_) => self.fail(ServeError::Unavailable),
                 }
             }
-            ServeStep::Stopped => self.accepted_ok(),
+            ServeStep::Stopped => match result.child::<(), IoError>()? {
+                Ok(()) => self.accepted_ok(),
+                // Left unacknowledged, the publisher retries and the retry stops the runs again.
+                Err(error) => {
+                    warn!(error = %error, "Local runs of a cancelled family were not stopped");
+                    self.fail(ServeError::Unavailable)
+                }
+            },
             ServeStep::Audit => match result.child::<AuditPage, RecordStoreError>()? {
                 Ok(audit) => Ok(Next::Done(page_answer(audit_reply(audit)))),
                 Err(error) => {
@@ -802,6 +809,27 @@ mod pure_tests {
             serve.next(stopped).unwrap(),
             Next::Done(MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) })
         );
+    }
+
+    // A stop that failed leaves the record unacknowledged so the publisher retries it, and an
+    // answer that is not the stop's own result is refused.
+    #[test]
+    fn failed_stop_unavailable() {
+        let family = Family::new([21u8; 32]);
+        let stopping = || {
+            let mut serve =
+                ServeRecordOperation::new(node(2), record_request(&family), serving(), 5);
+            serve.step = ServeStep::Stopped;
+            serve
+        };
+        let failed = child(Err::<(), _>(IoError::Aborted));
+        let unavailable = MetadataTransportMessage::ForwardedWriteUnavailable;
+        assert_eq!(stopping().next(failed), Ok(Next::Done(unavailable)));
+        let other = child(Ok::<_, FamilyReadError>(Vec::<JobRecordEnvelope>::new()));
+        let refused = stopping().next(other);
+        assert!(matches!(refused, Err(IoError::Unexpected { .. })));
+        let refused = stopping().next(IoResult::Done);
+        assert!(matches!(refused, Err(IoError::Unexpected { .. })));
     }
 
     // A launch sent along with its receipt needs a scheduler that was a member at its clock; an
