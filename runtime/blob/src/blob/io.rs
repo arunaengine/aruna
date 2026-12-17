@@ -1388,6 +1388,11 @@ impl BlobHandler {
             Ok(version) => version,
             Err(error) => return BlobEvent::Error(error),
         };
+        let file = (&operator, storage_path.as_str(), version.as_deref());
+        let whole = 0..location.blob_size;
+        if let Some(event) = self.linked_read(file, &location, whole).await {
+            return event;
+        }
         let opened = reader_at(&operator, &storage_path, version.as_deref());
         let reader = match timeout(self.io_timeout(), opened).await {
             Ok(Ok(reader)) => {
@@ -1473,11 +1478,16 @@ impl BlobHandler {
             Ok(storage_path) => storage_path,
             Err(e) => return BlobEvent::Error(e),
         };
-        let stream_size = range_length(&range, location.blob_size);
+        let wanted = clamped_range(&range, location.blob_size);
+        let stream_size = wanted.end - wanted.start;
         let version = match self.read_version(&location).await {
             Ok(version) => version,
             Err(error) => return BlobEvent::Error(error),
         };
+        let file = (&operator, storage_path.as_str(), version.as_deref());
+        if let Some(event) = self.linked_read(file, &location, wanted).await {
+            return event;
+        }
         let opened = reader_at(&operator, &storage_path, version.as_deref());
         let reader = match timeout(self.io_timeout(), opened).await {
             Ok(Ok(reader)) => {
@@ -2277,13 +2287,6 @@ impl Drop for HiddenReservation {
     }
 }
 
-/// Resolves the requested bounds against the stored size so a range read can
-/// report how many bytes its stream yields.
-fn range_length(range: &impl RangeBounds<u64>, blob_size: u64) -> u64 {
-    let range = clamped_range(range, blob_size);
-    range.end - range.start
-}
-
 /// The requested bounds as a range inside `0..blob_size`.
 fn clamped_range(range: &impl RangeBounds<u64>, blob_size: u64) -> Range<u64> {
     let start = match range.start_bound() {
@@ -2340,7 +2343,7 @@ where
     }
 }
 
-async fn next_chunk(
+pub(super) async fn next_chunk(
     stream: &mut BackendStream<Result<Bytes, StreamError>>,
     idle_timeout: Duration,
 ) -> Result<Option<Result<Bytes, StreamError>>, BlobError> {

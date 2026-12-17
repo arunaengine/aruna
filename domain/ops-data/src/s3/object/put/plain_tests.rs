@@ -18,6 +18,7 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::backend_import::{BackendImport, DEFAULT_PATTERN};
 use aruna_core::structs::storage::blob::{BackendRef, BlobCleanupWork};
 use aruna_core::structs::storage::format::{EncodingClass, StoredFormat, StoredLayout};
+use aruna_core::structs::storage::proof::{proof_id, proof_key};
 use aruna_core::structs::storage::routing::{
     BackendCatalog, GroupRoutingInputs, RoutingSnapshot, RoutingTarget,
 };
@@ -334,6 +335,73 @@ fn checks_delete_trail() {
     assert!(!deleted(&checked(BlobAuditKind::DeleteVersion, true)));
 }
 
+// A location id that comes to name other bytes, as after a rename, finds no earlier proof.
+#[test]
+fn proof_binds_bytes() {
+    let written = written_at("raw/x/one.csv".to_string(), Ulid::from_parts(1, 1));
+    let mut renamed = written.clone();
+    renamed.hashes.insert(HASH_BLAKE3.to_string(), vec![8; 32]);
+    assert_ne!(proof_id(&written), proof_id(&renamed));
+}
+
+// A re-import of the same file and bytes moves its proof to the older location; a proof of
+// another file with the same bytes never moves.
+#[test]
+fn proof_follows_file() {
+    let written = written_at("raw/x/one.csv".to_string(), Ulid::from_parts(1, 1));
+    let key = proof_key(proof_id(&written), 3);
+    let older = written_at("raw/x/one.csv".to_string(), Ulid::from_parts(3, 3));
+    let moved = Some(proof_key(proof_id(&older), 3));
+    assert_eq!(adopted_key(&key, &written, &older), moved);
+    let other = written_at("raw/x/two.csv".to_string(), Ulid::from_parts(3, 3));
+    assert_eq!(adopted_key(&key, &written, &other), None);
+}
+
+// An import of bytes another linked path holds keeps a location of its own, and its own proof.
+#[test]
+fn keeps_own_path() {
+    let mut operation = operation(DEFAULT_PATTERN);
+    let archive = written_at("raw/x/archive.csv".to_string(), Ulid::from_parts(1, 1));
+    (operation.adopted, operation.written_location) = (true, Some(archive.clone()));
+    let current = written_at("raw/x/current.csv".to_string(), Ulid::from_parts(3, 3));
+    let turn = operation.hash_checked(Some(Value::from(current.to_bytes().unwrap())));
+    assert_eq!(read_spaces(&turn), [BLOB_LOCATIONS_KEYSPACE]);
+    let layout = operation
+        .written_location
+        .map(|location| location.format.layout);
+    assert_eq!(layout, Some(StoredLayout::Plain(archive.ulid)));
+}
+
+// A re-import of the file the expected head reads at its own location keeps that location.
+#[test]
+fn repeat_import_adopts() {
+    let import = Ulid::from_parts(9, 9);
+    let mut operation = operation(DEFAULT_PATTERN).with_import_rows(import, vec![]);
+    let archive = written_at("raw/x/archive.csv".to_string(), Ulid::from_parts(1, 1));
+    (operation.adopted, operation.written_location) = (true, Some(archive));
+    operation.expected_head = Some(Some(Ulid::from_parts(5, 5)));
+    let current = written_at("raw/x/current.csv".to_string(), Ulid::from_parts(3, 3));
+    let turn = operation.hash_checked(Some(Value::from(current.to_bytes().unwrap())));
+    assert_eq!(read_spaces(&turn), [BLOB_VERSIONS_KEYSPACE]);
+    let mut kept = written_at("raw/x/archive.csv".to_string(), Ulid::from_parts(4, 4));
+    kept.format.layout = StoredLayout::Plain(kept.ulid);
+    let (backend, encoding) = (kept.backend.clone(), kept.format.encoding());
+    let (at, user) = (SystemTime::UNIX_EPOCH, UserId::default());
+    let version = BlobVersion::materialized([7; 32], backend, encoding, at, user, None);
+    for row in [version.to_bytes().unwrap(), kept.to_bytes().unwrap()] {
+        operation.next(values(vec![Some(row.into())])).unwrap();
+    }
+    // Neither the import nor the kept file names a provider version, so they match.
+    operation.next(values(vec![None])).unwrap();
+    assert_eq!(operation.output, Some(kept.clone()));
+    assert_eq!(operation.dedup, None);
+    // The kept file pinned to another provider version is not adopted; the fresh lookup runs.
+    (operation.state, operation.output) = (PutObjectState::ReadDedupProvider, Some(kept));
+    let turn = operation.next(values(vec![Some(Value::from(b"v1".to_vec()))]));
+    assert_eq!(read_spaces(&turn), [BLOB_LOCATIONS_KEYSPACE]);
+    assert_eq!(operation.output, None);
+}
+
 #[test]
 fn records_own_write() {
     let records = |rule: bool, deduplicated: bool| {
@@ -456,23 +524,31 @@ fn drops_deduplicated_version() {
         version_key(Ulid::from_parts(5, 5)),
         Value::from(b"v1".to_vec()),
     );
+    let file = written_at("raw/a.csv".to_string(), Ulid::from_parts(5, 5));
+    let key = proof_key(proof_id(&file), 0);
+    let proof = (FILE_PROOF_KEYSPACE, key, Value::from(vec![1u8]));
     let rows = |committed: Ulid| {
         let import_id = Ulid::from_bytes([4u8; 16]);
-        let mut operation =
-            operation(DEFAULT_PATTERN).with_import_rows(import_id, vec![version_written.clone()]);
-        operation.written_location =
-            Some(written_at("raw/a.csv".to_string(), Ulid::from_parts(5, 5)));
+        let staged = vec![version_written.clone(), proof.clone()];
+        let mut operation = operation(DEFAULT_PATTERN).with_import_rows(import_id, staged);
+        operation.written_location = Some(file.clone());
         operation.output = Some(written_at("raw/a.csv".to_string(), committed));
         records(&mut operation, &[]).expect("a rule read").unwrap();
         operation.next(row(Some(vec![0u8])))
     };
 
+    // A kept provider version pins reads; the proof beside it is dropped.
     let turn = rows(Ulid::from_parts(5, 5));
     assert_eq!(written(&turn), std::slice::from_ref(&version_written));
-    // Dedup keeps an older location, so the new one gets no version row.
+    // Dedup keeps an older location, so the new one gets no version row; the older one takes
+    // the fresh proof, which replaces whatever it held before.
     let turn = rows(Ulid::from_parts(6, 6));
     let mut versions = written(&turn).iter();
     assert!(versions.all(|(space, ..)| *space != BACKEND_VERSION_KEYSPACE));
+    let older = written_at("raw/a.csv".to_string(), Ulid::from_parts(6, 6));
+    let key = proof_key(proof_id(&older), 0);
+    let moved = (FILE_PROOF_KEYSPACE, key, proof.2.clone());
+    assert!(written(&turn).contains(&moved));
 }
 
 #[test]

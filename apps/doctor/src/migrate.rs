@@ -92,6 +92,7 @@ mod history;
 mod info_topics;
 mod installs;
 mod jobs;
+mod layout_three;
 mod layouts;
 mod mappings;
 pub(crate) mod node_layout;
@@ -285,6 +286,10 @@ pub struct MigrateOutput {
     /// Onboarding secrets read, and the expiry index rows written for those that had none.
     pub onboarding_secrets_scanned: usize,
     pub expiry_rows_written: usize,
+    /// Owner rows written for the versions that name a stored multipart summary, and the
+    /// summaries no version names, which stay unchanged.
+    pub multipart_owners_written: usize,
+    pub ownerless_summaries: usize,
     /// Rows of those keyspaces that match no known shape, left unchanged, as
     /// `keyspace/key: reason`. Any such row makes the command fail after it prints this output.
     pub unknown_rows: Vec<String>,
@@ -943,6 +948,7 @@ fn run_steps(
         &[TASK_ROW],
         &mut unknown_rows,
     )?;
+    let (multipart_owners_written, ownerless_summaries) = layout_three::upgrade(&db)?;
     // Last, and only after a clean run: unknown rows or unopened secrets keep the old number.
     let layout_after = if unknown_rows.is_empty() && secrets_skipped.is_empty() {
         Some(node_layout::write_layout(&db, layout_before)?)
@@ -1058,6 +1064,8 @@ fn run_steps(
         tasks_settled: tasks.rows.len(),
         onboarding_secrets_scanned: expiries.scanned,
         expiry_rows_written: expiries.rows.len(),
+        multipart_owners_written,
+        ownerless_summaries,
         unknown_rows,
     })
 }

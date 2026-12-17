@@ -22,9 +22,9 @@ use aruna_core::events::{BlobEvent, Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
-    ABE_PENDING_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, PURGE_FENCE_KEYSPACE,
-    RECEIPT_EXPIRY_KEYSPACE, S3_BUCKET_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE,
-    UPLOAD_RECEIPT_KEYSPACE,
+    ABE_PENDING_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
+    BUCKET_ENCRYPTION_KEYSPACE, PURGE_FENCE_KEYSPACE, RECEIPT_EXPIRY_KEYSPACE, S3_BUCKET_KEYSPACE,
+    UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE,
 };
 use aruna_core::managed_copy::ManagedCopyError;
 use aruna_core::operation::{Operation, TransactionMode};
@@ -117,6 +117,10 @@ pub enum CompleteUploadState {
     MarkRefusedIntent,
     /// Syncs that mark to disk before the refusal answers.
     SyncRefusedIntent,
+    /// Reads the location row of the composed content before the finalize transaction.
+    ReadStoredCopy,
+    /// Asks the backend whether the copy that row names is still there.
+    StatStoredCopy,
     /// Publishes the composed object in the finalize transaction, run as a child.
     Finalize,
     /// Waits out a lost finalize conflict before the next finalize.
@@ -349,6 +353,10 @@ pub struct CompleteUploadOperation {
     version_created_at: Option<SystemTime>,
     existing_pointer: Option<CurrentVersionPointer>,
     new_blob: bool,
+    /// The stored copy of the composed content the backend confirmed before the finalize.
+    stored_copy: Option<BackendLocation>,
+    /// The location row named a copy nobody confirmed, so it is rewritten to the composed object.
+    replaced: bool,
     was_live: bool,
     /// Offered directory bytes the replaced head stops charging.
     released_bytes: u64,
@@ -463,6 +471,8 @@ impl Operation for CompleteUploadOperation {
             CompleteUploadState::DropIntent => self.intent_dropped(result),
             CompleteUploadState::SyncDroppedIntent => self.dropped_synced(result),
             CompleteUploadState::WriteEvidence => self.evidence_written(result),
+            CompleteUploadState::ReadStoredCopy => self.stored_copy_read(result.value()?),
+            CompleteUploadState::StatStoredCopy => self.stored_copy_stat(result.event()?),
             CompleteUploadState::MarkRefusedIntent => self.refused_intent_written(result),
             CompleteUploadState::SyncRefusedIntent => {
                 result.done()?;
@@ -474,7 +484,7 @@ impl Operation for CompleteUploadOperation {
             }
             CompleteUploadState::Finalize => self.finalized(result),
             CompleteUploadState::FinalizeBackoff => match result {
-                IoResult::Woke => self.start_finalize(),
+                IoResult::Woke => self.read_stored_copy(),
                 other => Err(IoError::Unexpected {
                     expected: "IoResult::Woke",
                     got: other.label(),
@@ -510,7 +520,7 @@ impl Operation for CompleteUploadOperation {
             CompleteUploadState::ReadRegistered => self.registered_read(result.value()?),
             CompleteUploadState::DropStagedLocation => {
                 result.done()?;
-                self.delete_upload_records()
+                self.write_object_metadata()
             }
             CompleteUploadState::ReadTrail => self.trail_read(result),
             CompleteUploadState::WritePathIndex => {
@@ -693,6 +703,8 @@ impl CompleteUploadOperation {
             version_created_at: None,
             existing_pointer: None,
             new_blob: false,
+            stored_copy: None,
+            replaced: false,
             was_live: false,
             released_bytes: 0,
             usage_update: None,
@@ -1376,6 +1388,45 @@ impl CompleteUploadOperation {
         if let Some(turn) = self.write_evidence() {
             return turn;
         }
+        self.read_stored_copy()
+    }
+
+    /// A location row is no proof of bytes, so the copy the composed object would give way to
+    /// is asked for at the backend before the finalize transaction. A tenant path has its own row.
+    fn read_stored_copy(&mut self) -> Turn {
+        let composed = self
+            .composed_location
+            .as_ref()
+            .filter(|location| !location.is_external());
+        let Some(key) = composed.and_then(|composed| composed.location_key().ok()) else {
+            return self.start_finalize();
+        };
+        let read = read_row(BLOB_LOCATIONS_KEYSPACE, key.to_bytes());
+        self.call(CompleteUploadState::ReadStoredCopy, read)
+    }
+
+    fn stored_copy_read(&mut self, value: Option<Value>) -> Turn {
+        let stored = value.map(|value| BackendLocation::from_bytes(value.as_ref()));
+        match stored.transpose()? {
+            Some(location) if Some(&location) != self.composed_location.as_ref() => {
+                self.stored_copy = Some(location.clone());
+                let stat = BlobEffect::StatCopy { location };
+                self.effect(CompleteUploadState::StatStoredCopy, Effect::blob(stat))
+            }
+            _ => self.start_finalize(),
+        }
+    }
+
+    /// A copy the backend reports missing, or cannot report on, never replaces the composed
+    /// object.
+    fn stored_copy_stat(&mut self, event: Event) -> Turn {
+        match event.into_blob() {
+            Ok(BlobEvent::CopyStat { exists: true }) => {}
+            Ok(BlobEvent::CopyStat { exists: false } | BlobEvent::Error(_)) => {
+                self.stored_copy = None;
+            }
+            _ => return Err(CompleteUploadError::InvalidOperationState),
+        }
         self.start_finalize()
     }
 
@@ -1390,6 +1441,7 @@ impl CompleteUploadOperation {
         child.upload_parts = self.upload_parts.clone();
         child.resolved_parts = self.resolved_parts.clone();
         child.composed_location = self.composed_location.clone();
+        child.stored_copy = self.stored_copy.clone();
         child.composite_hashes = self.composite_hashes.clone();
         child.version_id = self.version_id;
         child.rocrate_limits = self.rocrate_limits.clone();

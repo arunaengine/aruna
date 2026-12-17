@@ -410,6 +410,29 @@ async fn renames_into_folder() {
     );
 }
 
+// A renamed version takes its multipart owner row to the new key.
+#[tokio::test]
+async fn moves_multipart_owner() {
+    let (_directory, context) = setup().await;
+    let id = Ulid::from_parts(10, 1);
+    object(&context, "x", &[id], false).await;
+    let space = OBJECT_METADATA_KEYSPACE;
+    let owner = |key: &str| {
+        let version = VersionKey::new(BUCKET, key, id);
+        MultipartObjectKey::owner(version).to_bytes().unwrap()
+    };
+    put(&context, space, owner("x"), Vec::new()).await;
+
+    let rename = RenameKeysOperation::new(input("", "archive/", Some(vec!["x"]), true));
+    drive(rename, &context).await.unwrap();
+    let old = get(&context, space, owner("x")).await;
+    let new = get(&context, space, owner("archive/x")).await;
+    assert!(
+        old.is_none() && new.is_some(),
+        "the owner row moves with its version"
+    );
+}
+
 #[tokio::test]
 async fn refuses_collisions() {
     let (_directory, context) = setup().await;

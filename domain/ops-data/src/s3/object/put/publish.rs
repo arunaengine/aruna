@@ -44,7 +44,7 @@ use aruna_core::structs::storage::delete_audit::{
 use aruna_core::structs::storage::distribution::hint::mint_version;
 use aruna_core::structs::storage::distribution::inventory::VersionEntry;
 use aruna_core::structs::storage::encryption::{BucketEncryption, BucketKeyError};
-use aruna_core::structs::storage::format::EncodingClass;
+use aruna_core::structs::storage::format::{EncodingClass, StoredLayout};
 use aruna_core::structs::storage::group_backend::GroupStorage;
 use aruna_core::structs::storage::origin::VersionOrigin;
 use aruna_core::structs::storage::replication_queue::{
@@ -186,12 +186,35 @@ impl PutObjectOperation {
         match value {
             Some(value) => {
                 let existing = BackendLocation::from_bytes(value.as_ref())?;
-                if !self.adopted && existing != written {
-                    self.cleanup_location = Some(written);
+                // An import keeps its own location beside the same bytes at another tenant path,
+                // so each file keeps its own proof.
+                if self.adopted && existing.is_external() && !existing.same_object(&written) {
+                    if let Some(location) = self.written_location.as_mut() {
+                        location.format.layout = StoredLayout::Plain(written.ulid);
+                    }
+                    if let Some(turn) = self.read_expected() {
+                        return turn;
+                    }
+                    return self.start_hash_lookup();
                 }
-                self.output = Some(existing);
+                let other = !self.adopted && existing != written;
+                // Only the copy the backend confirmed before this transaction replaces the
+                // written bytes; a row that names any other copy is rewritten to name them.
+                self.replaced = other && self.stored_copy.as_ref() != Some(&existing);
+                if self.replaced {
+                    self.output = Some(written);
+                } else {
+                    if other {
+                        self.cleanup_location = Some(written);
+                    }
+                    self.output = Some(existing);
+                }
             }
             None => {
+                // An import may still own its file's location after the raw copy was reclaimed.
+                if let Some(turn) = self.read_expected() {
+                    return turn;
+                }
                 self.new_blob = true;
                 self.output = Some(written);
             }
@@ -200,10 +223,10 @@ impl PutObjectOperation {
     }
 
     /// The location row of new bytes, written with the head or the path index, so a version an
-    /// import registered meanwhile commits nothing. A row read in this transaction is not
-    /// rewritten: identical uploads would conflict on it, and its read already fences a reclaim.
+    /// import registered meanwhile commits nothing. A row read in this transaction stays unless
+    /// nobody confirmed its copy: identical uploads conflict on it, and its read fences a reclaim.
     pub(super) fn location_rows(&self) -> Result<Vec<(&'static str, Key, Value)>, PutObjectError> {
-        match self.new_blob {
+        match self.new_blob || self.replaced {
             true => Ok(vec![self.location_row()?]),
             false => Ok(Vec::new()),
         }

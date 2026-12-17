@@ -200,8 +200,18 @@ impl CompleteUploadOperation {
     pub(super) fn hash_checked(&mut self, value: Option<Value>) -> Turn {
         let composed = self.composed_location.clone();
         let composed = composed.ok_or(CompleteUploadError::CompleteUploadFailed)?;
-        self.final_location = match value {
-            Some(value) => Some(BackendLocation::from_bytes(value.as_ref())?),
+        let existing = value.map(|value| BackendLocation::from_bytes(value.as_ref()));
+        let existing = existing.transpose()?;
+        // Only the copy the backend confirmed before this transaction replaces the composed
+        // object; a row that names any other copy is rewritten to name it.
+        self.replaced = existing.as_ref().is_some_and(|existing| {
+            *existing != composed
+                && !composed.is_external()
+                && self.stored_copy.as_ref() != Some(existing)
+        });
+        self.final_location = match existing {
+            Some(existing) if !self.replaced => Some(existing),
+            Some(_) => Some(composed),
             None => {
                 self.new_blob = true;
                 Some(composed)
@@ -211,10 +221,10 @@ impl CompleteUploadOperation {
     }
 
     /// Keyed by the location's own backend, so a rewrite of identical content only ever
-    /// replaces the copy on the backend the write resolved to. A row this transaction read
-    /// stays as it is: rewriting it would conflict identical uploads, and the read fences a reclaim.
+    /// replaces the copy on the backend the write resolved to. A row this transaction read stays
+    /// unless nobody confirmed its copy: identical uploads conflict on it, and it fences a reclaim.
     pub(super) fn write_blob_location(&mut self) -> Turn {
-        if !self.new_blob {
+        if !self.new_blob && !self.replaced {
             return self.read_object_lookup();
         }
         let location = self.final_location.clone();
@@ -526,11 +536,17 @@ impl CompleteUploadOperation {
             part_count: self.resolved_parts.len(),
             composite_hashes: self.composite_hashes.clone(),
         };
-        let mut writes = Vec::with_capacity(self.resolved_parts.len() + 1);
+        let mut writes = Vec::with_capacity(self.resolved_parts.len() + 2);
         writes.push((
             OBJECT_METADATA_KEYSPACE,
             MultipartObjectKey::summary(version_id).to_bytes()?.into(),
             summary.to_bytes()?.into(),
+        ));
+        let version = VersionKey::new(&self.input.bucket, &self.input.key, version_id);
+        writes.push((
+            OBJECT_METADATA_KEYSPACE,
+            MultipartObjectKey::owner(version).to_bytes()?.into(),
+            Value::from(Vec::new()),
         ));
         for record in &self.resolved_parts {
             let object_part = MultipartObjectPart {

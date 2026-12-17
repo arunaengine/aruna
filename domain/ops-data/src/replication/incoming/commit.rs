@@ -579,7 +579,7 @@ impl IncomingVersionOperation {
             return self.write_live_obligation();
         };
 
-        let mut writes = Vec::with_capacity(multipart.parts.len() + 1);
+        let mut writes = Vec::with_capacity(multipart.parts.len() + 2);
 
         let summary_key = match MultipartObjectKey::summary(self.manifest.version_id).to_bytes() {
             Ok(key) => key,
@@ -593,6 +593,17 @@ impl IncomingVersionOperation {
             OBJECT_METADATA_KEYSPACE,
             summary_key.into(),
             summary_value.into(),
+        ));
+        let manifest = &self.manifest;
+        let version = VersionKey::new(&manifest.bucket, &manifest.key, manifest.version_id);
+        let owner_key = match MultipartObjectKey::owner(version).to_bytes() {
+            Ok(key) => key,
+            Err(err) => return self.fail(err.into()),
+        };
+        writes.push((
+            OBJECT_METADATA_KEYSPACE,
+            owner_key.into(),
+            Value::from(Vec::new()),
         ));
 
         for part in &multipart.parts {

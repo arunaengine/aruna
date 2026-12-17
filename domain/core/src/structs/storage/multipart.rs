@@ -6,7 +6,7 @@ use crate::errors::ConversionError;
 use crate::structs::checksum::{ChecksumAlgorithm, HASH_MD5};
 use crate::structs::placement::policy::{PlacementPolicyError, PlacementPolicyRef};
 use crate::structs::storage::blob::checked_refs;
-use crate::structs::storage::blob::{BackendLocation, BackendRef};
+use crate::structs::storage::blob::{BackendLocation, BackendRef, VersionKey};
 use crate::structs::storage::encryption::SealPlan;
 use crate::structs::storage::format::Compression;
 use crate::types::GroupId;
@@ -343,8 +343,18 @@ impl MultipartPart {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum MultipartObjectKey {
-    Summary { version_id: Ulid },
-    Part { version_id: Ulid, part_number: u16 },
+    Summary {
+        version_id: Ulid,
+    },
+    Part {
+        version_id: Ulid,
+        part_number: u16,
+    },
+    /// A version that shares the summary and parts; the last owner's delete removes them.
+    Owner {
+        version_id: Ulid,
+        version: VersionKey,
+    },
 }
 
 impl MultipartObjectKey {
@@ -367,6 +377,22 @@ impl MultipartObjectKey {
         .to_bytes()?;
         let part_number_len = postcard::to_allocvec(&0u16)?.len();
         prefix.truncate(prefix.len().saturating_sub(part_number_len));
+        Ok(prefix)
+    }
+
+    pub fn owner(version: VersionKey) -> Self {
+        Self::Owner {
+            version_id: version.version_id,
+            version,
+        }
+    }
+
+    /// The owner keys of one version id; its fixed width keeps other version ids out.
+    pub fn owner_prefix(version_id: Ulid) -> Result<Vec<u8>, ConversionError> {
+        let version = VersionKey::new("", "", version_id);
+        let version_len = postcard::to_allocvec(&version)?.len();
+        let mut prefix = Self::owner(version).to_bytes()?;
+        prefix.truncate(prefix.len().saturating_sub(version_len));
         Ok(prefix)
     }
 
@@ -442,7 +468,8 @@ impl MultipartObjectPart {
 #[cfg(test)]
 mod test {
     use super::{
-        MultipartChecksumType, MultipartObjectKey, MultipartObjectSummary, content_offset,
+        MultipartChecksumType, MultipartObjectKey, MultipartObjectSummary, VersionKey,
+        content_offset,
     };
     use serde::{Deserialize, Serialize};
     use std::collections::HashMap;
@@ -515,6 +542,33 @@ mod test {
         }
         let summary = MultipartObjectKey::summary(version_id).to_bytes().unwrap();
         assert!(!summary.starts_with(&prefix));
+    }
+
+    // Owner keys sort after every summary and part and scan only their own version id.
+    #[test]
+    fn owner_prefix_isolates() {
+        let version_id = Ulid::from_bytes([3u8; 16]);
+        let owner = |bucket: &str, id| {
+            let version = VersionKey::new(bucket, "key", id);
+            MultipartObjectKey::owner(version).to_bytes().unwrap()
+        };
+        let prefix = MultipartObjectKey::owner_prefix(version_id).unwrap();
+        assert!(owner("a", version_id).starts_with(&prefix));
+        assert!(owner("b", version_id).starts_with(&prefix));
+        assert!(!owner("a", Ulid::from_bytes([4u8; 16])).starts_with(&prefix));
+
+        let summary = MultipartObjectKey::summary(version_id).to_bytes().unwrap();
+        let part = MultipartObjectKey::part(version_id, 65535)
+            .to_bytes()
+            .unwrap();
+        let part_prefix = MultipartObjectKey::part_prefix(version_id).unwrap();
+        assert!(!summary.starts_with(&prefix) && !part.starts_with(&prefix));
+        assert!(!owner("a", version_id).starts_with(&part_prefix));
+        assert!(summary < part && part < owner("", version_id));
+
+        let decoded = MultipartObjectKey::from_bytes(&owner("a", version_id)).unwrap();
+        let expected = MultipartObjectKey::owner(VersionKey::new("a", "key", version_id));
+        assert_eq!(decoded, expected);
     }
 
     #[test]

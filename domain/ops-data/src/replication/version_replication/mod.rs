@@ -618,7 +618,11 @@ impl ReplicateObjectOperation {
         };
         if self.preserve_reference {
             self.replication_version = Some(version);
-            return self.read_current_lookup();
+            // A reference advance carries no multipart metadata; any other copy shares it.
+            if self.reference_advance.is_some() {
+                return self.read_current_lookup();
+            }
+            return self.read_multipart_summary();
         }
         let source = source.clone();
 
@@ -1009,7 +1013,7 @@ impl ReplicateObjectOperation {
                     source: Some(source),
                     metadata,
                 });
-                self.read_current_lookup()
+                self.read_multipart_summary()
             }
             Ok(BlobEvent::Error(BlobError::WriteCleanup { location, .. })) => {
                 self.cleanup_reference_blob = Some(location);

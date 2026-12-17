@@ -16,7 +16,7 @@ use aruna_core::structs::storage::blob::{BlobCleanupWork, CurrentVersionPointer}
 
 use aruna_core::structs::storage::format::{EncodingClass, StoredFormat};
 use aruna_core::structs::storage::multipart::{
-    MultipartChecksumType, MultipartUpload, MultipartUploadStatus,
+    MultipartChecksumType, MultipartObjectKey, MultipartUpload, MultipartUploadStatus,
 };
 use aruna_core::structs::storage::routing::{BackendCatalog, GroupRoutingInputs};
 use aruna_core::user::id::UserId;
@@ -326,8 +326,17 @@ fn adopts_registered_version() {
     let entry = (Vec::new().into(), record.to_bytes().unwrap().into());
     let turn = operation.next(page(vec![entry]));
     assert_eq!(turn.err(), Some(CompleteUploadError::HistoryDeleted));
-    // The same bytes registered by an import: only the upload is cleared, then committed.
-    let (mut operation, _) = found(Some([7u8; 32]), false);
+    // The same bytes registered by an import: the multipart rows with the owner are written,
+    // then the upload is cleared and committed.
+    let (mut operation, turn) = found(Some([7u8; 32]), false);
+    assert_eq!(operation.state, CompleteUploadState::WriteObjectMetadata);
+    let input = &operation.input;
+    let owner = VersionKey::new(&input.bucket, &input.key, operation.version_id.unwrap());
+    let owner = MultipartObjectKey::owner(owner).to_bytes().unwrap();
+    let space = aruna_core::keyspaces::OBJECT_METADATA_KEYSPACE;
+    let row = (space, Key::from(owner), Value::from(Vec::new()));
+    assert!(written(&turn).contains(&row));
+    operation.next(IoResult::Done).unwrap();
     assert_eq!(operation.state, CompleteUploadState::ReadUploadRecord);
     // A location the upload staged for that file goes, so the file counts once.
     let (mut staged, turn) = found(Some([7u8; 32]), true);
@@ -336,7 +345,7 @@ fn adopts_registered_version() {
     };
     assert_eq!(deletes[0].0, BLOB_LOCATIONS_KEYSPACE);
     staged.next(IoResult::Done).unwrap();
-    assert_eq!(staged.state, CompleteUploadState::ReadUploadRecord);
+    assert_eq!(staged.state, CompleteUploadState::WriteObjectMetadata);
     assert!(matches!(operation.write_obligation(), Ok(Next::Done(_))));
     let (_, turn) = found(Some([8u8; 32]), false);
     assert_eq!(turn.err(), Some(CompleteUploadError::VersionExists));

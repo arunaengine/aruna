@@ -850,6 +850,23 @@ What stays:
   caller with a session never gets the old grants: with a bearer token its remote inputs are
   resolved again with new grants, without one they are refused. A new run is not affected.
 
+#### Upgrading to storage layout 3
+
+Layout 3 adds two kinds of stored rows and changes no existing one. Stop the node, run `migrate`
+and start it again. No user data is deleted, and the step can be run again.
+
+- Linked files (files in an outside storage that Aruna imports by reference) get a stored proof of
+  their bytes in the new keyspace `file_proofs`: an ETag where the storage answers conditional
+  reads, block hashes otherwise. A storage with version ids needs none. `migrate` only creates the
+  keyspace. A file imported before the upgrade gets its proof at its first read, which hashes the
+  whole file once and so takes about as long as an import of it.
+- A linked file that was changed outside Aruna is refused under its old version id: S3, REST and
+  DRS answer 412, the file servers an I/O error. Import the file again to read its new bytes.
+- Each multipart version gets an owner row beside its part data, so two copies of one version on a
+  node keep their part data when one of them is deleted. `migrate` writes the owner rows and
+  counts them in `multipart_owners_written`. Part data that no version names is left in place and
+  counted in `ownerless_summaries`.
+
 #### A migrate that does not finish
 
 `migrate` stops on a record it cannot read. It also fails after its report when records match no

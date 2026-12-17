@@ -263,6 +263,9 @@ pub enum GetObjectError {
     /// A holder refused this caller access to the object.
     #[error("Access to the object was denied by its holder.")]
     HolderAccessDenied,
+    /// The linked file at the version's path no longer holds the bytes the version recorded.
+    #[error("The stored file changed outside Aruna and no longer holds this version's bytes.")]
+    FileChanged,
     /// Policy-covered content the holders will not serve to a device, which is
     /// never a legal destination for governed data. Terminal: the S3 answer is
     /// an honest 403, not a fault a retry could clear.
@@ -1574,6 +1577,9 @@ impl GetObjectOperation {
     fn handle_received_blob(&mut self, event: Event) -> Turn {
         let mut blob = match event.into_blob() {
             Ok(BlobEvent::ReadFinished { blob, .. }) => blob,
+            Ok(BlobEvent::Error(BlobError::FileChanged)) => {
+                return Err(GetObjectError::FileChanged);
+            }
             Ok(blob) => {
                 return Err(
                     self.unexpected("Event::Blob(BlobEvent::ReadFinished)", Event::blob(blob))

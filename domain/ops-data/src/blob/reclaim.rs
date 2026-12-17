@@ -9,8 +9,8 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::keyspaces::{
     BACKEND_VERSION_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
-    BLOB_RECLAIM_KEYSPACE, BLOB_VERSIONS_KEYSPACE, COPY_OWNER_KEYSPACE, PATHS_INDEX_KEYSPACE,
-    STORAGE_BACKEND_KEYSPACE,
+    BLOB_RECLAIM_KEYSPACE, BLOB_VERSIONS_KEYSPACE, COPY_OWNER_KEYSPACE, FILE_PROOF_KEYSPACE,
+    PATHS_INDEX_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::read_row;
@@ -21,6 +21,7 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::cleanup::{ReclaimCandidate, ReclaimCandidateKey};
 use aruna_core::structs::storage::group_backend::GroupStorage;
+use aruna_core::structs::storage::proof::{proof_id, proof_keys};
 use aruna_core::types::{Key, Value};
 use thiserror::Error;
 
@@ -325,6 +326,8 @@ impl ReclaimBlobOperation {
         if location.is_external() {
             let key = version_key(location.ulid);
             deletes.push((BACKEND_VERSION_KEYSPACE, key));
+            let proofs = proof_keys(proof_id(&location), location.blob_size);
+            deletes.extend(proofs.map(|key| (FILE_PROOF_KEYSPACE, key)));
         }
         self.call(ReclaimState::DeleteRows, IoCall::Delete(deletes))
     }

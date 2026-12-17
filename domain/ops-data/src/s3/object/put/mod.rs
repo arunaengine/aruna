@@ -96,6 +96,10 @@ pub enum PutObjectState {
     ReadSealSettings,
     ReadSealKey,
     WriteBlob,
+    /// Reads the location row of the written content before the version transaction.
+    ReadStoredCopy,
+    /// Asks the backend whether the copy that row names is still there.
+    StatStoredCopy,
     /// Publishes the written bytes in the version transaction, run as a child.
     Publish,
     /// Waits out a lost publish conflict before the next publish.
@@ -381,6 +385,10 @@ pub struct PutObjectOperation {
     adopt: Option<BackendLocation>,
     /// The written location belongs to another version; never delete it.
     adopted: bool,
+    /// The stored copy of the written content the backend confirmed before the publish.
+    stored_copy: Option<BackendLocation>,
+    /// The location row named a copy nobody confirmed, so it is rewritten to the written bytes.
+    replaced: bool,
     was_live: bool,
     /// Offered directory bytes the replaced head stops charging.
     released_bytes: u64,
@@ -533,9 +541,11 @@ impl Operation for PutObjectOperation {
                 self.write_copy_owner()
             }
             PutObjectState::WriteBlob => self.handle_write_finished(result.event()?),
+            PutObjectState::ReadStoredCopy => self.stored_copy_read(result.value()?),
+            PutObjectState::StatStoredCopy => self.stored_copy_stat(result.event()?),
             PutObjectState::Publish => self.published(result),
             PutObjectState::PublishBackoff => match result {
-                IoResult::Woke => self.start_publish(),
+                IoResult::Woke => self.read_stored_copy(),
                 other => Err(IoError::Unexpected {
                     expected: "IoResult::Woke",
                     got: other.label(),
@@ -747,6 +757,8 @@ impl PutObjectOperation {
             new_blob: false,
             adopt: None,
             adopted: false,
+            stored_copy: None,
+            replaced: false,
             was_live: false,
             released_bytes: 0,
             create_only: false,
@@ -1336,6 +1348,41 @@ impl PutObjectOperation {
         if let Some(turn) = self.write_evidence() {
             return turn;
         }
+        self.read_stored_copy()
+    }
+
+    /// A location row is no proof of bytes, so the copy the written bytes would give way to is
+    /// asked for at the backend before the version transaction.
+    fn read_stored_copy(&mut self) -> Turn {
+        let written = self.get_written_location().filter(|_| !self.adopted);
+        let Some(key) = written.and_then(|written| written.location_key().ok()) else {
+            return self.start_publish();
+        };
+        let read = read_row(BLOB_LOCATIONS_KEYSPACE, key.to_bytes());
+        self.call(PutObjectState::ReadStoredCopy, read)
+    }
+
+    fn stored_copy_read(&mut self, value: Option<Value>) -> Turn {
+        let stored = value.map(|value| BackendLocation::from_bytes(value.as_ref()));
+        match stored.transpose()? {
+            Some(location) if Some(&location) != self.get_written_location() => {
+                self.stored_copy = Some(location.clone());
+                let stat = BlobEffect::StatCopy { location };
+                self.effect(PutObjectState::StatStoredCopy, Effect::blob(stat))
+            }
+            _ => self.start_publish(),
+        }
+    }
+
+    /// A copy the backend reports missing, or cannot report on, never replaces the written bytes.
+    fn stored_copy_stat(&mut self, event: Event) -> Turn {
+        match event.into_blob() {
+            Ok(BlobEvent::CopyStat { exists: true }) => {}
+            Ok(BlobEvent::CopyStat { exists: false } | BlobEvent::Error(_)) => {
+                self.stored_copy = None;
+            }
+            _ => return Err(PutObjectError::InvalidOperationState),
+        }
         self.start_publish()
     }
 
@@ -1352,6 +1399,7 @@ impl PutObjectOperation {
         child.version_id = Some(version_id);
         child.written_location = self.written_location.clone();
         child.adopted = self.adopted;
+        child.stored_copy = self.stored_copy.clone();
         child.create_only = self.create_only;
         child.if_match = self.if_match.clone();
         child.expected_bucket = self.expected_bucket.clone();

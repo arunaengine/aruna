@@ -3,10 +3,15 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{read_back, setup_two_backends, test_user_id};
+use aruna_core::effects::StorageEffect;
 use aruna_core::errors::BlobError;
-use aruna_core::events::BlobEvent;
+use aruna_core::events::{BlobEvent, Event, StorageEvent};
+use aruna_core::handle::StoragePort;
+use aruna_core::keyspaces::FILE_PROOF_KEYSPACE;
 use aruna_core::structs::checksum::HASH_BLAKE3;
-use aruna_core::structs::storage::blob::{BackendRef, ResolvedBackend};
+use aruna_core::structs::storage::blob::{BackendLocation, BackendRef, ResolvedBackend};
+use aruna_core::structs::storage::proof::{FileProof, PROOF_BLOCK, proof_id, proof_key};
+use futures::{StreamExt, TryStreamExt};
 
 fn place(root: &std::path::Path, path: &str, body: &[u8]) {
     let path = root.join(path);
@@ -846,4 +851,168 @@ async fn refuses_unwritable_folder() {
         .collect();
     names.sort();
     assert_eq!(names, ["a.txt"]);
+}
+
+/// The location and the block hashes an import records for `a.txt` of the folder `backend`.
+async fn imported(
+    handler: &crate::blob::BlobHandler,
+    backend: &BackendRef,
+) -> (BackendLocation, Option<Vec<[u8; 32]>>) {
+    let resolved = ResolvedBackend::new(backend.clone(), None);
+    let event = handler
+        .hash_external(resolved, "a.txt".to_string(), test_user_id())
+        .await;
+    let BlobEvent::ExternalHashed {
+        location, blocks, ..
+    } = event
+    else {
+        panic!("hash failed: {event:?}")
+    };
+    (location, blocks)
+}
+
+/// Two and a half proof blocks of bytes that differ from block to block.
+fn sample_body() -> Vec<u8> {
+    (0..PROOF_BLOCK * 5 / 2)
+        .map(|at| (at % 251) as u8)
+        .collect()
+}
+
+/// The first proof page the node keeps for `location`.
+async fn first_page(
+    handler: &crate::blob::BlobHandler,
+    location: &BackendLocation,
+) -> Option<FileProof> {
+    let key = proof_key(proof_id(location), 0);
+    let read = StorageEffect::Read {
+        key_space: FILE_PROOF_KEYSPACE,
+        key,
+        txn_id: None,
+    };
+    let event = handler.storage.send_storage_effect(read).await;
+    let Event::Storage(StorageEvent::ReadResult { value, .. }) = event else {
+        panic!("proof read failed: {event:?}")
+    };
+    value.map(|value| FileProof::from_bytes(&value).unwrap())
+}
+
+/// The bytes of `range` a read serves, or the error it refuses with.
+async fn ranged(
+    handler: &crate::blob::BlobHandler,
+    location: BackendLocation,
+    range: std::ops::Range<u64>,
+) -> Result<Vec<u8>, BlobError> {
+    match handler.read_blob_range(location, range).await {
+        BlobEvent::ReadFinished { blob, .. } => {
+            let chunks: Vec<bytes::Bytes> = blob.try_collect().await.unwrap();
+            Ok(chunks.concat())
+        }
+        BlobEvent::Error(error) => Err(error),
+        other => panic!("unexpected read event {other:?}"),
+    }
+}
+
+/// The bytes a read stream passed on, and the error that ended it.
+async fn drained(mut blob: aruna_core::stream::ByteStream) -> (Vec<u8>, Option<String>) {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = blob.next().await {
+        match chunk {
+            Ok(chunk) => bytes.extend_from_slice(&chunk),
+            Err(error) => return (bytes, Some(error.to_string())),
+        }
+    }
+    (bytes, None)
+}
+
+#[tokio::test]
+async fn reads_unchanged_file() {
+    // The import hashes each block; the first read keeps the proof, and reads pass the recorded
+    // bytes, whole or from a range across two blocks.
+    let context = setup_two_backends().await;
+    let share = tempfile::tempdir().unwrap();
+    let body = sample_body();
+    place(share.path(), "raw/a.txt", &body);
+    let (handler, backend) = folder_backend(&context.blob_handle.handler, share.path(), false);
+    let (location, blocks) = imported(&handler, &backend).await;
+    let block = PROOF_BLOCK as usize;
+    let hash = |part: &[u8]| *blake3::hash(part).as_bytes();
+    let expected: Vec<[u8; 32]> = body.chunks(block).map(hash).collect();
+    assert_eq!(blocks, Some(expected.clone()));
+
+    assert_eq!(read_back(&handler, location.clone()).await, body);
+    let kept = first_page(&handler, &location).await;
+    assert_eq!(kept, Some(FileProof::Blocks(expected)));
+    let across = PROOF_BLOCK - 10..PROOF_BLOCK + 10;
+    let read = ranged(&handler, location, across).await;
+    assert_eq!(read, Ok(body[block - 10..block + 10].to_vec()));
+}
+
+#[tokio::test]
+async fn refuses_changed_block() {
+    // Other bytes in the second block of a proven file: the first block still reads, a range in
+    // the second is refused before its first byte, and a whole read stops after the first block.
+    let context = setup_two_backends().await;
+    let share = tempfile::tempdir().unwrap();
+    let body = sample_body();
+    place(share.path(), "raw/a.txt", &body);
+    let (handler, backend) = folder_backend(&context.blob_handle.handler, share.path(), false);
+    let (location, _) = imported(&handler, &backend).await;
+    let read = ranged(&handler, location.clone(), 0..4).await;
+    assert_eq!(read, Ok(body[..4].to_vec()));
+    let block = PROOF_BLOCK as usize;
+    let mut changed = body.clone();
+    changed[block + 5] ^= 0xff;
+    place(share.path(), "raw/a.txt", &changed);
+
+    let read = ranged(&handler, location.clone(), 4..8).await;
+    assert_eq!(read, Ok(body[4..8].to_vec()));
+    let second = PROOF_BLOCK..PROOF_BLOCK + 8;
+    let read = ranged(&handler, location.clone(), second).await;
+    assert_eq!(read, Err(BlobError::FileChanged));
+    let BlobEvent::ReadFinished { blob, .. } = handler.read_blob(location.clone()).await else {
+        panic!("the whole read was refused before its first block")
+    };
+    let (bytes, error) = drained(blob).await;
+    assert_eq!(bytes, body[..block]);
+    assert_eq!(error, Some(BlobError::FileChanged.to_string()));
+    // A file cut short is refused as changed, also where its read fails past the new end.
+    place(share.path(), "raw/a.txt", &body[..block + 10]);
+    let read = ranged(&handler, location, 2 * PROOF_BLOCK..2 * PROOF_BLOCK + 8).await;
+    assert_eq!(read, Err(BlobError::FileChanged));
+}
+
+#[tokio::test]
+async fn marks_changed_file() {
+    // A file changed between its import and its first read is refused and marked changed.
+    let context = setup_two_backends().await;
+    let share = tempfile::tempdir().unwrap();
+    place(share.path(), "raw/a.txt", b"recorded");
+    let (handler, backend) = folder_backend(&context.blob_handle.handler, share.path(), false);
+    let (location, _) = imported(&handler, &backend).await;
+    place(share.path(), "raw/a.txt", b"replaced");
+
+    let whole = handler.read_blob(location.clone()).await;
+    assert!(
+        matches!(whole, BlobEvent::Error(BlobError::FileChanged)),
+        "{whole:?}"
+    );
+    let kept = first_page(&handler, &location).await;
+    assert_eq!(kept, Some(FileProof::Changed));
+}
+
+#[tokio::test]
+async fn refuses_changed_replica() {
+    // A linked file with other bytes than its location recorded is never announced to a peer.
+    let context = setup_two_backends().await;
+    let share = tempfile::tempdir().unwrap();
+    place(share.path(), "raw/a.txt", b"recorded");
+    let (handler, backend) = folder_backend(&context.blob_handle.handler, share.path(), false);
+    let (location, _) = imported(&handler, &backend).await;
+    place(share.path(), "raw/a.txt", b"replaced");
+
+    let (replication, stream) = (ulid::Ulid::generate(), ulid::Ulid::generate());
+    let event = handler
+        .replicate_blob(replication, stream, location, false)
+        .await;
+    assert_eq!(event, BlobEvent::Error(BlobError::FileChanged));
 }

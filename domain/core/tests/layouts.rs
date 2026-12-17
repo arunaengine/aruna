@@ -17,9 +17,9 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
 use aruna_core::keyspaces::{
     BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BUCKET_CREATION_KEYSPACE,
-    NODE_STATE_KEY, NODE_STATE_KEYSPACE, OBJECT_METADATA_KEYSPACE, OWNER_INDEX_KEYSPACE,
-    S3_BUCKET_KEYSPACE, S3_SESSION_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE,
-    USER_ACCESS_KEYSPACE, USER_SESSION_KEYSPACE,
+    FILE_PROOF_KEYSPACE, NODE_STATE_KEY, NODE_STATE_KEYSPACE, OBJECT_METADATA_KEYSPACE,
+    OWNER_INDEX_KEYSPACE, S3_BUCKET_KEYSPACE, S3_SESSION_KEYSPACE, UPLOAD_KEYSPACE,
+    UPLOAD_PART_KEYSPACE, USER_ACCESS_KEYSPACE, USER_SESSION_KEYSPACE,
 };
 use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, encode_floor};
 use aruna_core::onboarding::OnboardingPhase;
@@ -52,6 +52,7 @@ use aruna_core::structs::storage::multipart::{
     MultipartObjectSummary, MultipartPart, MultipartPartKey, MultipartUpload,
     MultipartUploadStatus,
 };
+use aruna_core::structs::storage::proof::{FileProof, proof_id, proof_key};
 use aruna_core::structs::storage::routing::{RoutingTarget, StorageRoutingRule};
 use aruna_core::user::id::UserId;
 use serde::{Deserialize, Serialize};
@@ -114,6 +115,7 @@ fn rows_match_golden() {
         upload_rows(),
         metadata_rows(),
         job_rows(),
+        proof_rows(),
     ]
     .concat();
     let produced: HashMap<&str, &Sample> = samples
@@ -499,6 +501,14 @@ fn upload_rows() -> Vec<Sample> {
             &part.to_bytes().expect("part encodes"),
         ),
         sample(
+            "multipart owner",
+            OBJECT_METADATA_KEYSPACE,
+            &MultipartObjectKey::owner(VersionKey::new(BUCKET, OBJECT, VERSION))
+                .to_bytes()
+                .expect("owner key"),
+            &[],
+        ),
+        sample(
             "open upload",
             UPLOAD_KEYSPACE,
             &UPLOAD.to_bytes(),
@@ -777,6 +787,29 @@ fn job_rows() -> Vec<Sample> {
             &run.to_bytes().expect("run encodes"),
         ),
     ]
+}
+
+/// The proof pages of a linked file: an ETag, a page of block hashes, and a changed file.
+fn proof_rows() -> Vec<Sample> {
+    let pages = [
+        (
+            "file proof etag",
+            0,
+            FileProof::ETag("\"upgrade-check\"".to_string()),
+        ),
+        (
+            "file proof blocks",
+            1,
+            FileProof::Blocks(vec![[0x3c; 32], [0x3d; 32]]),
+        ),
+        ("file proof changed", 0, FileProof::Changed),
+    ];
+    let id = proof_id(&location());
+    let row = |(name, page, proof): (&str, u64, FileProof)| {
+        let value = proof.to_bytes().expect("proof encodes");
+        sample(name, FILE_PROOF_KEYSPACE, &proof_key(id, page), &value)
+    };
+    pages.into_iter().map(row).collect()
 }
 
 /// Writes the golden file of the current number on request, and never over an existing one.
