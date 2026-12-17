@@ -332,6 +332,9 @@ async fn refused_copy_absent() {
                     result: Box::new(Ok(GroupRoutingInputs::default())),
                 }));
             }
+            [effect] if matches!(effect.as_blob(), Some(BlobEffect::StatCopy { .. })) => {
+                effects = target.step(Event::blob(BlobEvent::CopyStat { exists: true }));
+            }
             _ => break,
         }
     }
@@ -791,7 +794,14 @@ fn existing_version_skips() {
         manifest.created_by,
         None,
     );
-    let effects = op.next(row(Some(version.to_bytes().unwrap().into())));
+    op.next(row(Some(version.to_bytes().unwrap().into())))
+        .unwrap();
+    let effects = op.next(row(Some(make_location().to_bytes().unwrap().into())));
+    assert!(matches!(
+        asked(&effects).as_blob(),
+        Some(BlobEffect::StatCopy { .. })
+    ));
+    let effects = op.next(blob(BlobEvent::CopyStat { exists: true }));
     assert_eq!(op.state, IncomingVersionState::SendNegotiation);
     assert!(matches!(
         message_from_effect(asked(&effects)),
@@ -799,6 +809,53 @@ fn existing_version_skips() {
             ReplicationNegotiationResult::AlreadyReplicatedVersion
         )
     ));
+}
+
+#[test]
+fn missing_copy_transfers() {
+    // A version and a location row whose file is gone hold no copy, so the bytes are asked for.
+    let manifest = make_manifest(ReplicationItemKind::Materialized);
+    let mut op = IncomingVersionOperation::new(
+        Ulid::from_parts(6, 7),
+        iroh::SecretKey::from_bytes(&[67; 32]).public(),
+        test_realm_id(),
+        manifest.clone(),
+    );
+    let _effects = advance_version_lookup(&mut op, test_group_id());
+    let version = BlobVersion::materialized(
+        manifest.blob.as_ref().unwrap().hash,
+        BackendRef::node_default(),
+        EncodingClass::Raw,
+        manifest.created_at,
+        manifest.created_by,
+        None,
+    );
+    op.next(row(Some(version.to_bytes().unwrap().into())))
+        .unwrap();
+    for state in [
+        IncomingVersionState::StatReplacedCopy,
+        IncomingVersionState::StatExistingCopy,
+    ] {
+        let effects = op.next(row(Some(make_location().to_bytes().unwrap().into())));
+        assert_eq!(op.state, state);
+        assert!(matches!(
+            asked(&effects).as_blob(),
+            Some(BlobEffect::StatCopy { .. })
+        ));
+        let effects = op.next(blob(BlobEvent::CopyStat { exists: false }));
+        if state == IncomingVersionState::StatReplacedCopy {
+            assert_eq!(op.state, IncomingVersionState::ReadQuotaConfig);
+            op.next(row(None)).unwrap();
+            continue;
+        }
+        assert_eq!(op.existing_blob_location, None);
+        assert!(matches!(
+            message_from_effect(asked(&effects)),
+            VersionReplicationMessage::VersionNegotiationResponse(
+                ReplicationNegotiationResult::NeedBlobVersion
+            )
+        ));
+    }
 }
 
 #[test]
@@ -1783,7 +1840,9 @@ fn full_backend_dedupes() {
 
     let _effects = advance_version_lookup(&mut op, group_id);
     advance_blob_lookup(&mut op).unwrap();
-    let effects = op.next(row(Some(existing.to_bytes().unwrap().into())));
+    op.next(row(Some(existing.to_bytes().unwrap().into())))
+        .unwrap();
+    let effects = op.next(blob(BlobEvent::CopyStat { exists: true }));
 
     assert_eq!(op.state, IncomingVersionState::SendNegotiation);
     assert!(matches!(
@@ -2364,6 +2423,7 @@ fn metadata_waits_approval() {
     let (mut op, _) = probe_backend(Vec::new(), GroupRoutingInputs::default());
     op.next(row(Some(make_location().to_bytes().unwrap().into())))
         .unwrap();
+    op.next(blob(BlobEvent::CopyStat { exists: true })).unwrap();
     let stream_id = op.stream_id;
     let effects = op.next(blob(BlobEvent::MessageSent { stream_id }));
     assert!(matches!(
@@ -2471,6 +2531,7 @@ fn keeps_loaded_inputs() {
 
     op.next(row(Some(location.to_bytes().unwrap().into())))
         .unwrap();
+    op.next(blob(BlobEvent::CopyStat { exists: true })).unwrap();
 
     assert_eq!(
         op.negotiation_result,

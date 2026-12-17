@@ -544,18 +544,7 @@ impl IncomingVersionOperation {
                             .send_negotiation(ReplicationNegotiationResult::NeedVersionOnly);
                     }
                 }
-                BlobVersionState::Materialized { blob_hash, .. } => {
-                    if !self.is_reference_item()
-                        && self
-                            .manifest
-                            .blob
-                            .as_ref()
-                            .is_some_and(|blob| blob.hash == *blob_hash)
-                    {
-                        return self.send_negotiation(
-                            ReplicationNegotiationResult::AlreadyReplicatedVersion,
-                        );
-                    }
+                BlobVersionState::Materialized { .. } => {
                     let Some(key) = existing.location_key() else {
                         return self.fail(IncomingVersionError::MissingBlobLocation);
                     };
@@ -601,14 +590,41 @@ impl IncomingVersionOperation {
     }
 
     pub(super) fn accept_replaced_blob(&mut self, value: Option<Value>) -> Turn {
-        self.replaced_logical_bytes = match value
+        let location = match value
             .as_ref()
             .map(|value| BackendLocation::from_bytes(value.as_ref()))
             .transpose()
         {
-            Ok(location) => location.map_or(0, |location| location.blob_size),
+            Ok(location) => location,
             Err(error) => return self.fail(error.into()),
         };
+        self.replaced_logical_bytes = location.as_ref().map_or(0, |location| location.blob_size);
+        // The same content is already here only while the backend still has its copy.
+        let incoming = self.manifest.blob.as_ref().map(|blob| &blob.hash);
+        let stored = self.replaced_version.as_ref().and_then(BlobVersion::blob_hash);
+        let same = stored.is_some() && stored == incoming;
+        if let Some(location) = location.filter(|_| same && !self.is_reference_item()) {
+            let stat = BlobEffect::StatCopy { location };
+            return self.blob(IncomingVersionState::StatReplacedCopy, stat);
+        }
+        self.replace_version()
+    }
+
+    /// A copy the backend reports missing, or cannot report on, is replaced like other content.
+    pub(super) fn accept_replaced_stat(&mut self, event: Event) -> Turn {
+        let received = event.label();
+        match event.into_blob() {
+            Ok(BlobEvent::CopyStat { exists: true }) => {
+                self.send_negotiation(ReplicationNegotiationResult::AlreadyReplicatedVersion)
+            }
+            Ok(BlobEvent::CopyStat { exists: false } | BlobEvent::Error(_)) => {
+                self.replace_version()
+            }
+            _ => self.invalid("Event::Blob(BlobEvent::CopyStat)", received),
+        }
+    }
+
+    fn replace_version(&mut self) -> Turn {
         self.defer_quota = self.seal_plan.is_some();
         if self.is_reference_item() {
             self.send_negotiation(ReplicationNegotiationResult::NeedVersionOnly)
@@ -678,15 +694,16 @@ impl IncomingVersionOperation {
                         );
                         return self.request_blob_version();
                     }
-                    self.existing_blob_location = Some(location);
+                    self.existing_blob_location = Some(location.clone());
                     debug!(
                         bucket = %self.manifest.bucket,
                         key = %self.manifest.key,
                         version_id = %self.manifest.version_id,
                         stream_id = %self.stream_id,
-                        "Existing destination blob matches manifest; requesting version only"
+                        "Existing destination blob matches manifest; checking its copy"
                     );
-                    self.send_negotiation(ReplicationNegotiationResult::NeedVersionOnly)
+                    let stat = BlobEffect::StatCopy { location };
+                    self.blob(IncomingVersionState::StatExistingCopy, stat)
                 }
                 Err(_) => {
                     debug!(
@@ -708,6 +725,21 @@ impl IncomingVersionOperation {
                 "Destination blob absent; requesting blob and version"
             );
             self.request_blob_version()
+        }
+    }
+
+    /// Only a copy the backend confirmed is reused; without that answer the bytes are sent.
+    pub(super) fn accept_existing_stat(&mut self, event: Event) -> Turn {
+        let received = event.label();
+        match event.into_blob() {
+            Ok(BlobEvent::CopyStat { exists: true }) => {
+                self.send_negotiation(ReplicationNegotiationResult::NeedVersionOnly)
+            }
+            Ok(BlobEvent::CopyStat { exists: false } | BlobEvent::Error(_)) => {
+                self.existing_blob_location = None;
+                self.request_blob_version()
+            }
+            _ => self.invalid("Event::Blob(BlobEvent::CopyStat)", received),
         }
     }
 

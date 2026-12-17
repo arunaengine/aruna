@@ -287,9 +287,11 @@ impl Operation for IncomingVersionOperation {
             State::LoadDestinationRouting => self.accept_routing_loaded(result.event()?),
             State::ReadExistingVersion => self.accept_existing_version(result.value()?),
             State::ReadReplacedBlob => self.accept_replaced_blob(result.value()?),
+            State::StatReplacedCopy => self.accept_replaced_stat(result.event()?),
             State::ReadQuotaConfig => self.accept_quota_config(result.value()?),
             State::EnforceQuota => self.accept_quota_probe(result.child::<bool, QuotaGateError>()?),
             State::ReadExistingBlob => self.accept_existing_blob(result.value()?),
+            State::StatExistingCopy => self.accept_existing_stat(result.event()?),
             State::ReadAbe => self.accept_abe(result.values()?),
             State::CreateEnvelope => self.accept_envelope(result.event()?),
             State::PolicyGate => {
@@ -629,9 +631,11 @@ impl IncomingVersionOperation {
             IncomingVersionState::LoadDestinationRouting => "LoadDestinationRouting",
             IncomingVersionState::ReadExistingVersion => "ReadExistingVersion",
             IncomingVersionState::ReadReplacedBlob => "ReadReplacedBlob",
+            IncomingVersionState::StatReplacedCopy => "StatReplacedCopy",
             IncomingVersionState::ReadQuotaConfig => "ReadQuotaConfig",
             IncomingVersionState::EnforceQuota => "EnforceQuota",
             IncomingVersionState::ReadExistingBlob => "ReadExistingBlob",
+            IncomingVersionState::StatExistingCopy => "StatExistingCopy",
             IncomingVersionState::ReadAbe => "ReadAbe",
             IncomingVersionState::CreateEnvelope => "CreateEnvelope",
             IncomingVersionState::PolicyGate => "PolicyGate",
@@ -1139,10 +1143,14 @@ enum IncomingVersionState {
     /// Reads the claimed content hash of a pending version with the same id.
     ReadExistingClaim,
     ReadReplacedBlob,
+    /// Asks the backend whether the copy of a version with the same content is still there.
+    StatReplacedCopy,
     ReadQuotaConfig,
     /// Waits for the child that sums the group's usage in one read snapshot.
     EnforceQuota,
     ReadExistingBlob,
+    /// Asks the backend whether the copy the location row names is still there.
+    StatExistingCopy,
     /// Reads the admitted ABE parameters and epoch of an encrypting destination.
     ReadAbe,
     CreateEnvelope,
