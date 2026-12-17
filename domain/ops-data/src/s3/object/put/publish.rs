@@ -1034,11 +1034,25 @@ impl PutObjectOperation {
     pub(super) fn marker_written(&mut self, event: Event) -> Turn {
         match event.into_blob() {
             Ok(BlobEvent::WriteFinished { location }) => {
+                let read = read_row(BLOB_LOCATIONS_KEYSPACE, location.location_key()?.to_bytes());
                 self.marker_location = Some(location);
-                self.start_publish()
+                self.call(PutObjectState::ReadMarkerCopy, read)
             }
             Ok(BlobEvent::Error(error)) => Err(PutObjectError::BlobWriteFailed(error)),
             _ => Err(PutObjectError::InvalidOperationState),
+        }
+    }
+
+    /// A stored copy the marker's bytes would share is asked for at the backend first.
+    pub(super) fn marker_copy_read(&mut self, value: Option<Value>) -> Turn {
+        let stored = value.map(|value| BackendLocation::from_bytes(value.as_ref()));
+        match stored.transpose()? {
+            Some(location) if Some(&location) != self.marker_location.as_ref() => {
+                self.marker_copy = Some(location.clone());
+                let stat = BlobEffect::StatCopy { location };
+                self.effect(PutObjectState::StatMarkerCopy, Effect::blob(stat))
+            }
+            _ => self.start_publish(),
         }
     }
 
@@ -1079,12 +1093,15 @@ impl PutObjectOperation {
         let written = self.marker_location.clone();
         let written = written.ok_or(PutObjectError::MissingOutput)?;
         self.marker_new = stored.is_none();
-        let output = match stored {
-            Some(value) => BackendLocation::from_bytes(value.as_ref())?,
-            None => written.clone(),
-        };
+        let stored = stored.map(|value| BackendLocation::from_bytes(value.as_ref()));
+        // A confirmed copy or this transaction's own bytes are shared, else the row is rewritten.
+        let own = self.get_output().filter(|_| self.new_blob || self.replaced);
+        let shared = stored.transpose()?.filter(|stored| {
+            [self.marker_copy.as_ref(), own].contains(&Some(stored))
+        });
+        let output = shared.unwrap_or_else(|| written.clone());
         let mut rows = Vec::new();
-        if self.marker_new {
+        if output == written {
             rows.push(stored_row(&output)?);
         }
         rows.extend(self.marker_entries(&marker, head.as_ref(), &output)?);

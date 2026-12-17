@@ -673,7 +673,14 @@ fn marker_written_first() {
         location: marker.clone(),
     }));
     let turn = parent.next(event(finished));
+    // The stored empty copy it would share is asked for at the backend; a missing one is not.
+    assert_eq!(read_spaces(&turn), [BLOB_LOCATIONS_KEYSPACE]);
+    let stored = hashed(test_location(UserId::default()));
+    let turn = parent.next(values(vec![Some(stored.to_bytes().unwrap().into())]));
+    assert!(matches!(asked(&turn).as_blob(), Some(BlobEffect::StatCopy { .. })));
+    let turn = parent.next(event(Event::blob(BlobEvent::CopyStat { exists: false })));
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(parent.marker_copy, None);
     // A refused publish rolls back both written blobs.
     parent.state = PutObjectState::Error;
     let calls = parent.abort();
@@ -712,6 +719,17 @@ fn marker_joins_publish() {
     let turn = kept.marker_rows_read(vec![Some(pointer_row(2, Some(4))), None, None]);
     assert_eq!(written(&turn)[0].0, BLOB_CLEANUP_KEYSPACE);
     assert!(kept.marker_skipped);
+    // A stored copy is shared only when confirmed; otherwise its row names the marker's bytes.
+    let stored = hashed(test_location(UserId::default()));
+    for confirmed in [false, true] {
+        let mut shared = child(&marker);
+        shared.marker_copy = Some(stored.clone()).filter(|_| confirmed);
+        let row = Some(stored.to_bytes().unwrap().into());
+        let turn = shared.marker_rows_read(vec![Some(pointer_row(2, None)), row, None]);
+        assert_eq!(written(&turn)[0].0 == BLOB_LOCATIONS_KEYSPACE, !confirmed);
+        let expected = if confirmed { &stored } else { &marker };
+        assert_eq!(shared.marker_output.as_ref(), Some(expected));
+    }
 }
 
 #[test]
