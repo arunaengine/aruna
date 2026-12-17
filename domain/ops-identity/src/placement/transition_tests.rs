@@ -190,7 +190,10 @@ fn unrelated_close_refused() {
         let mut operation = draining();
         operation.next(fence_closed()).unwrap();
         let refused = operation.next(shard_event(other));
-        assert!(matches!(refused, Err(IoError::Unexpected { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(IoError::Unexpected { .. })),
+            "{refused:?}"
+        );
     }
 }
 
@@ -285,7 +288,10 @@ fn offline_eviction_scans() {
     let mut operation = DrainBlockerOperation::new(&placement(), 3);
     operation.first().unwrap();
     let absent = shard_event(ShardNetEvent::NoNetwork);
-    assert!(matches!(called(operation.next(absent)), IoCall::Page { .. }));
+    assert!(matches!(
+        called(operation.next(absent)),
+        IoCall::Page { .. }
+    ));
 }
 
 // A shard answer that is no eviction flag is refused, not taken as permission to go on.
@@ -300,7 +306,10 @@ fn unrelated_flag_refused() {
         let mut operation = DrainBlockerOperation::new(&placement(), 3);
         operation.first().unwrap();
         let refused = operation.next(shard_event(other));
-        assert!(matches!(refused, Err(IoError::Unexpected { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(IoError::Unexpected { .. })),
+            "{refused:?}"
+        );
     }
 }
 

@@ -827,7 +827,10 @@ fn interrupt_checks_close() {
         let mut interrupt = InterruptRunOperation::new(record.run_id, false, "channel closed");
         assert!(matches!(interrupt.first(), Ok(Next::Call(IoCall::Read(_)))));
         let read = IoResult::Values(vec![Some(row.clone().into())]);
-        assert!(matches!(interrupt.next(read), Ok(Next::Call(IoCall::Effect(_)))));
+        assert!(matches!(
+            interrupt.next(read),
+            Ok(Next::Call(IoCall::Effect(_)))
+        ));
         interrupt.next(IoResult::Event(Box::new(Event::Workflow(Box::new(answer)))))
     };
     let ended: Result<_, CatalogError> = Ok(Next::Then {
