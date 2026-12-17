@@ -357,6 +357,19 @@ fn proof_follows_file() {
     assert_eq!(adopted_key(&key, &written, &other), None);
 }
 
+// An import of bytes another linked path holds keeps a location of its own, and its own proof.
+#[test]
+fn keeps_own_path() {
+    let mut operation = operation(DEFAULT_PATTERN);
+    let archive = written_at("raw/x/archive.csv".to_string(), Ulid::from_parts(1, 1));
+    (operation.adopted, operation.written_location) = (true, Some(archive.clone()));
+    let current = written_at("raw/x/current.csv".to_string(), Ulid::from_parts(3, 3));
+    let turn = operation.hash_checked(Some(Value::from(current.to_bytes().unwrap())));
+    assert_eq!(read_spaces(&turn), [BLOB_LOCATIONS_KEYSPACE]);
+    let layout = operation.written_location.map(|location| location.format.layout);
+    assert_eq!(layout, Some(StoredLayout::Plain(archive.ulid)));
+}
+
 #[test]
 fn records_own_write() {
     let records = |rule: bool, deduplicated: bool| {
