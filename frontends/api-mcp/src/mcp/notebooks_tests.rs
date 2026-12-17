@@ -5,7 +5,9 @@
 use super::*;
 use crate::mcp::caller;
 use crate::routes::storage::writes::{WriteObjectInput, store_text};
-use crate::tests::distributed::{BUCKET, node_state};
+use crate::tests::distributed::{
+    BUCKET, CLOSED_API, PEER, node_id, node_state, publish_api, replicate,
+};
 
 // Only keys ending in .ipynb are found, and a caller without sessions lists none.
 #[tokio::test]
@@ -46,6 +48,38 @@ async fn finds_bucket_notebooks() {
     let sessions = server.list_sessions(Extension(caller(&node.owner)), Parameters(input));
     let sessions = sessions.await.unwrap().0.0;
     assert_eq!(sessions["jobs"], serde_json::json!([]), "{sessions}");
+}
+
+// A search over a range a copy listed while its coordinator could not answer names that range.
+#[tokio::test]
+async fn notebook_search_stale() {
+    let node = node_state().await;
+    let info = crate::lookup::bucket_info(&node.state, BUCKET)
+        .await
+        .unwrap();
+    let input = WriteObjectInput {
+        node_id: None,
+        bucket: BUCKET.to_string(),
+        key: "one.ipynb".to_string(),
+        text: "{}".to_string(),
+        content_type: None,
+    };
+    store_text(&node.state, &node.owner, &info, input, Default::default())
+        .await
+        .unwrap();
+    let snapshot = replicate(&node.state, node.group_id, BUCKET).await;
+    publish_api(&node.state, node_id(PEER), CLOSED_API).await;
+    let server = McpServer::new(node.state.clone());
+    let input = ListNotebooksInput {
+        bucket: Some(BUCKET.to_string()),
+        prefix: None,
+        cursor: None,
+    };
+    let found = server.list_notebooks(Extension(caller(&node.owner)), Parameters(input));
+    let found = found.await.unwrap().0;
+    assert_eq!(found.notebooks[0].key, "one.ipynb");
+    let range_id = snapshot.config.ranges[0].range_id.to_string();
+    assert_eq!(found.stale_ranges, [range_id]);
 }
 
 #[test]

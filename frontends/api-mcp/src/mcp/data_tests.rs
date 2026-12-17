@@ -372,6 +372,45 @@ async fn lists_readable_objects() {
     assert_eq!(keys, vec!["a.md", "z.md"]);
 }
 
+// While the coordinator of the bucket's one range cannot answer, this node's copy lists it, and
+// the answer names the range as stale, as the REST listing does.
+#[tokio::test]
+async fn stale_copy_named() {
+    use crate::tests::distributed::{
+        BUCKET, CLOSED_API, PEER, node_id, node_state, publish_api, replicate,
+    };
+    use rmcp::handler::server::wrapper::Parameters;
+    let node = node_state().await;
+    let info = crate::lookup::bucket_info(&node.state, BUCKET)
+        .await
+        .unwrap();
+    let input = WriteObjectInput {
+        node_id: None,
+        bucket: BUCKET.to_string(),
+        key: "a.md".to_string(),
+        text: "x".to_string(),
+        content_type: None,
+    };
+    store_text(&node.state, &node.owner, &info, input, Default::default())
+        .await
+        .unwrap();
+    let snapshot = replicate(&node.state, node.group_id, BUCKET).await;
+    publish_api(&node.state, node_id(PEER), CLOSED_API).await;
+    let server = McpServer::new(node.state.clone());
+    let input = ListObjectsInput {
+        node_id: None,
+        bucket: BUCKET.to_string(),
+        prefix: None,
+        cursor: None,
+        limit: None,
+    };
+    let listed = server.list_objects(Extension(caller(&node.owner)), Parameters(input));
+    let listed = listed.await.unwrap().0;
+    assert_eq!(listed.objects[0].key, "a.md");
+    let range_id = snapshot.config.ranges[0].range_id.to_string();
+    assert_eq!(listed.stale_ranges, [range_id]);
+}
+
 mod distributed {
     //! The data tools on a member of a distributed bucket.
     use super::*;
