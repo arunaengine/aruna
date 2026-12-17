@@ -324,7 +324,9 @@ impl PutObjectOperation {
         self.was_live = head.as_ref().is_some_and(|version| !version.is_deleted());
         // A write that names an ETag to match gets its own answer, never the replay of a head.
         if self.create_only && self.was_live && self.table.is_some() && self.if_match.is_none() {
-            self.same_object(head.as_ref())?;
+            if self.same_object(head.as_ref())? {
+                return self.repair_head();
+            }
         }
         let request = &self.config.request;
         // A history write leaves the head charged as it is.
@@ -372,23 +374,39 @@ impl PutObjectOperation {
         self.write_current_lookup(existing.as_ref())
     }
 
-    /// A retried table file write of the bytes the live head already holds is that version: a
-    /// content hash match means the same size, so it answers the head and commits nothing.
-    fn same_object(&self, head: Option<&BlobVersion>) -> Result<(), PutObjectError> {
+    /// A retried table file write of the bytes the live head already holds is that version when
+    /// both name one location key: a confirmed copy answers the head and commits nothing, and an
+    /// unconfirmed one is to be repaired (`true`). A head under another key is not confirmed.
+    fn same_object(&self, head: Option<&BlobVersion>) -> Result<bool, PutObjectError> {
         let written = self.get_output();
-        let hash = head.and_then(BlobVersion::blob_hash);
+        let key = head.and_then(BlobVersion::location_key);
         let pointer = self.existing_pointer.as_ref();
-        let (Some(written), Some(hash), Some(pointer)) = (written, hash, pointer) else {
-            return Ok(());
+        let (Some(written), Some(key), Some(pointer)) = (written, key, pointer) else {
+            return Ok(false);
         };
-        if written.get_blake3() != Some(&hash[..]) {
-            return Ok(());
+        if written.location_key().ok() != Some(key) {
+            return Ok(false);
+        }
+        if self.replaced {
+            return Ok(true);
         }
         Err(PutObjectError::SameObject(Box::new(PutObjectResult {
             location: written.clone(),
             version_id: pointer.version_id,
             replayed: true,
         })))
+    }
+
+    /// Rewrites the location row the live head reads to this retry's bytes and answers the head.
+    fn repair_head(&mut self) -> Turn {
+        let written = self.get_output().cloned();
+        let written = written.ok_or(PutObjectError::MissingOutput)?;
+        let work = self.reconcile_work(written.clone())?;
+        let mut rows = self.location_rows()?;
+        let key = written.ulid.to_bytes().to_vec().into();
+        rows.push((BLOB_CLEANUP_KEYSPACE, key, work.to_bytes()?.into()));
+        self.version_id = self.existing_pointer.as_ref().map(|head| head.version_id);
+        self.call(PutObjectState::WriteRepair, IoCall::Write(rows))
     }
 
     pub(super) fn write_current_lookup(

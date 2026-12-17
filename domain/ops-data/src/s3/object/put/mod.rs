@@ -106,6 +106,8 @@ pub enum PutObjectState {
     PublishBackoff,
     /// Writes the reconcile row of the written blob in the version transaction.
     WriteCleanupRow,
+    /// Rewrites the location row of a table file's live head to a retry's bytes, then answers.
+    WriteRepair,
     CheckPurgeFence,
     CheckBucket,
     /// Reads the bucket's encryption settings in the version transaction.
@@ -597,7 +599,7 @@ impl Operation for PutObjectOperation {
             PutObjectState::ReadReaders => self.readers_read(result.page()?),
             PutObjectState::WriteEvidence => self.evidence_written(result),
             PutObjectState::ReadHistory => self.history_read(result.value()?),
-            PutObjectState::WriteCleanupRow => {
+            PutObjectState::WriteCleanupRow | PutObjectState::WriteRepair => {
                 result.done()?;
                 self.finish_publish()
             }

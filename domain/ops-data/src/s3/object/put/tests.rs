@@ -2146,6 +2146,16 @@ fn table_retry_replays() {
         panic!("expected the live head to answer the retry");
     };
     assert_eq!((result.version_id, result.replayed), (head, true));
+    // A copy under the head's key that nobody confirmed is replaced by the retry's bytes first.
+    let mut repair = child(config());
+    (repair.new_blob, repair.replaced) = (false, true);
+    let turn = repair.liveness_read(live([7; 32]));
+    let spaces: Vec<_> = written(&turn).iter().map(|(space, ..)| *space).collect();
+    assert_eq!(spaces, [BLOB_LOCATIONS_KEYSPACE, BLOB_CLEANUP_KEYSPACE]);
+    let Ok(Next::Then { output, .. }) = repair.next(IoResult::Done) else {
+        panic!("expected the head as the answer");
+    };
+    assert_eq!((output.version_id, output.location), (head, repair.output.unwrap()));
     let refused = child(config()).liveness_read(live([8; 32]));
     assert_eq!(refused.err(), Some(PutObjectError::ObjectExists));
     // A retry that also names an ETag to match is refused, even with the same bytes.
