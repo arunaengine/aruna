@@ -1,5 +1,5 @@
-//! An in-memory NFS backend for protocol tests: one host and export, a small file tree, share
-//! reservations, byte-range locks, a replay gate and a revocation channel.
+//! An in-memory NFS backend for protocol tests (one host and export, a file tree, reservations,
+//! locks, a replay gate, revocations) and the seed, runtime and mutations of property tests.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -11,6 +11,12 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::user::id::UserId;
 use bytes::Bytes;
 use parking_lot::Mutex;
+#[cfg(test)]
+use proptest::prelude::{ProptestConfig, Strategy, any};
+#[cfg(test)]
+use proptest::sample::Index;
+#[cfg(test)]
+use proptest::test_runner::RngSeed;
 use tokio::sync::broadcast;
 use ulid::Ulid;
 
@@ -25,6 +31,9 @@ use crate::types::{NfsStat4, NfsTime, NfsType4, StableHow, share};
 pub const ROOT: u64 = 1;
 pub const DIRECTORY_VERIFIER: [u8; 8] = [9; 8];
 pub const WRITE_VERIFIER: [u8; 8] = [5; 8];
+/// The most bytes one mock file holds; past it a size or a write answers FILE_TOO_BIG, so a
+/// small fuzz input cannot make the mock allocate a huge file.
+pub const DATA_LIMIT: usize = 1 << 20;
 
 pub struct Node {
     pub name: String,
@@ -58,6 +67,8 @@ pub struct MockState {
     pub writes: usize,
     pub creates: usize,
     pub closes: usize,
+    /// Calls of any backend method, for tests that require none.
+    pub calls: usize,
     /// Closes that still fail with DELAY before one ends its open.
     pub close_failures: usize,
 }
@@ -98,6 +109,14 @@ fn range_end(range: LockRange) -> u64 {
     } else {
         range.offset.saturating_add(range.length)
     }
+}
+
+/// The file length for a file that ends at `end`, or FILE_TOO_BIG past DATA_LIMIT.
+fn bounded_length(end: u64) -> Result<usize, NfsStat4> {
+    usize::try_from(end)
+        .ok()
+        .filter(|length| *length <= DATA_LIMIT)
+        .ok_or(NfsStat4::FileTooBig)
 }
 
 fn overlaps(first: LockRange, second: LockRange) -> bool {
@@ -273,6 +292,7 @@ impl MockBackend {
 
 impl NfsBackend for MockBackend {
     async fn enrolled_host(&self, fingerprint: [u8; 32], peer: IpAddr) -> Option<HostIdentity> {
+        self.state.lock().calls += 1;
         let state = self.state.lock();
         if state.blocked.contains(&peer) {
             return None;
@@ -281,6 +301,7 @@ impl NfsBackend for MockBackend {
     }
 
     async fn loopback_host(&self, _peer: IpAddr) -> Option<HostIdentity> {
+        self.state.lock().calls += 1;
         self.state.lock().loopback
     }
 
@@ -290,6 +311,7 @@ impl NfsBackend for MockBackend {
         _peer: IpAddr,
         mount_id: Ulid,
     ) -> Result<MountExport, NfsStat4> {
+        self.state.lock().calls += 1;
         self.state
             .lock()
             .exports
@@ -300,6 +322,7 @@ impl NfsBackend for MockBackend {
     }
 
     async fn recheck_replay(&self, grant: &ReplayGrant) -> Result<(), NfsStat4> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         state.replayed = Some(grant.clone());
         if state.replay_denied {
@@ -309,6 +332,7 @@ impl NfsBackend for MockBackend {
     }
 
     async fn resolve(&self, _caller: &Caller, object: ObjectRef) -> HandleStatus {
+        self.state.lock().calls += 1;
         let state = self.state.lock();
         if state.stale.contains(&object.object_id) {
             HandleStatus::Stale
@@ -330,6 +354,7 @@ impl NfsBackend for MockBackend {
         directory: ObjectRef,
         name: &str,
     ) -> Result<ObjectRef, NfsStat4> {
+        self.state.lock().calls += 1;
         let state = self.state.lock();
         let id = Self::child(&state, directory, name).ok_or(NfsStat4::NoEntry)?;
         Ok(ObjectRef {
@@ -339,6 +364,7 @@ impl NfsBackend for MockBackend {
     }
 
     async fn parent(&self, _caller: &Caller, object: ObjectRef) -> Result<ObjectRef, NfsStat4> {
+        self.state.lock().calls += 1;
         let state = self.state.lock();
         let node = state
             .nodes
@@ -355,6 +381,7 @@ impl NfsBackend for MockBackend {
         _caller: &Caller,
         object: ObjectRef,
     ) -> Result<ObjectAttributes, NfsStat4> {
+        self.state.lock().calls += 1;
         let state = self.state.lock();
         let node = state
             .nodes
@@ -369,6 +396,7 @@ impl NfsBackend for MockBackend {
         _object: ObjectRef,
         requested: u32,
     ) -> Result<u32, NfsStat4> {
+        self.state.lock().calls += 1;
         Ok(requested)
     }
 
@@ -379,16 +407,18 @@ impl NfsBackend for MockBackend {
         state: &IoState,
         change: &AttributeChange,
     ) -> Result<(), NfsStat4> {
+        self.state.lock().calls += 1;
         let mut locked = self.state.lock();
         if change.size.is_some() && Self::denied(&locked, object, state, share::WRITE) {
             return Err(NfsStat4::Locked);
         }
+        let size = change.size.map(bounded_length).transpose()?;
         let node = locked
             .nodes
             .get_mut(&(object.mount_id, object.object_id))
             .ok_or(NfsStat4::Stale)?;
-        if let Some(size) = change.size {
-            node.data.resize(size as usize, 0);
+        if let Some(size) = size {
+            node.data.resize(size, 0);
         }
         if let Some(mode) = change.mode {
             node.mode = mode;
@@ -405,6 +435,7 @@ impl NfsBackend for MockBackend {
         verifier: [u8; 8],
         limit: usize,
     ) -> Result<DirectoryPage, NfsStat4> {
+        self.state.lock().calls += 1;
         if cookie != 0 && verifier != DIRECTORY_VERIFIER {
             return Err(NfsStat4::NotSame);
         }
@@ -449,6 +480,7 @@ impl NfsBackend for MockBackend {
         object: ObjectRef,
         share: &ShareRequest,
     ) -> Result<(), NfsStat4> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         let node = state
             .nodes
@@ -474,6 +506,7 @@ impl NfsBackend for MockBackend {
         object: ObjectRef,
         owner: &OwnerKey,
     ) -> Result<(), NfsStat4> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         state.closes += 1;
         if state.close_failures > 0 {
@@ -494,6 +527,7 @@ impl NfsBackend for MockBackend {
         offset: u64,
         count: u32,
     ) -> Result<ReadReply, NfsStat4> {
+        self.state.lock().calls += 1;
         let locked = self.state.lock();
         if Self::denied(&locked, object, state, share::READ) {
             return Err(NfsStat4::Locked);
@@ -529,10 +563,12 @@ impl NfsBackend for MockBackend {
         data: Bytes,
         _stable: StableHow,
     ) -> Result<WriteReply, NfsStat4> {
+        self.state.lock().calls += 1;
         let mut locked = self.state.lock();
         if Self::denied(&locked, object, state, share::WRITE) {
             return Err(NfsStat4::Locked);
         }
+        let end = bounded_length(offset.saturating_add(data.len() as u64))?;
         if let IoState::Open { owner, lock_owner } = state {
             let writer = lock_owner.as_ref().unwrap_or(owner);
             locked.writers.push(writer.clone());
@@ -542,11 +578,10 @@ impl NfsBackend for MockBackend {
             .nodes
             .get_mut(&(object.mount_id, object.object_id))
             .ok_or(NfsStat4::Stale)?;
-        let start = offset as usize;
-        if node.data.len() < start + data.len() {
-            node.data.resize(start + data.len(), 0);
+        if node.data.len() < end {
+            node.data.resize(end, 0);
         }
-        node.data[start..start + data.len()].copy_from_slice(&data);
+        node.data[end - data.len()..end].copy_from_slice(&data);
         node.change += 1;
         Ok(WriteReply {
             count: data.len() as u32,
@@ -562,6 +597,7 @@ impl NfsBackend for MockBackend {
         _offset: u64,
         _count: u32,
     ) -> Result<[u8; 8], NfsStat4> {
+        self.state.lock().calls += 1;
         Ok(WRITE_VERIFIER)
     }
 
@@ -574,6 +610,7 @@ impl NfsBackend for MockBackend {
         share: &ShareRequest,
         change: &AttributeChange,
     ) -> Result<CreateReply, NfsStat4> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         state.created.push(share.clone());
         if let Some(id) = Self::child(&state, directory, name) {
@@ -593,7 +630,7 @@ impl NfsBackend for MockBackend {
                 CreateMode::Exclusive(_) => {}
                 CreateMode::Unchecked => {
                     if let Some(size) = change.size {
-                        node.data.resize(size as usize, 0);
+                        node.data.resize(bounded_length(size)?, 0);
                     }
                 }
             }
@@ -631,6 +668,7 @@ impl NfsBackend for MockBackend {
         name: &str,
         _change: &AttributeChange,
     ) -> Result<CreateReply, NfsStat4> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         if Self::child(&state, directory, name).is_some() {
             return Err(NfsStat4::Exist);
@@ -649,6 +687,7 @@ impl NfsBackend for MockBackend {
         directory: ObjectRef,
         name: &str,
     ) -> Result<ChangeInfo, NfsStat4> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         let id = Self::child(&state, directory, name).ok_or(NfsStat4::NoEntry)?;
         state.nodes.remove(&(directory.mount_id, id));
@@ -663,6 +702,7 @@ impl NfsBackend for MockBackend {
         target: ObjectRef,
         new: &str,
     ) -> Result<(ChangeInfo, ChangeInfo), NfsStat4> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         let id = Self::child(&state, source, old).ok_or(NfsStat4::NoEntry)?;
         if let Some(node) = state.nodes.get_mut(&(source.mount_id, id)) {
@@ -680,6 +720,7 @@ impl NfsBackend for MockBackend {
         kind: LockKind,
         range: LockRange,
     ) -> Result<(), LockError> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         if let Some(denial) = Self::conflict(&state, object, owner, kind, range) {
             return Err(LockError::Denied(denial));
@@ -696,6 +737,7 @@ impl NfsBackend for MockBackend {
         kind: LockKind,
         range: LockRange,
     ) -> Result<(), LockError> {
+        self.state.lock().calls += 1;
         let state = self.state.lock();
         match Self::conflict(&state, object, owner, kind, range) {
             Some(denial) => Err(LockError::Denied(denial)),
@@ -710,6 +752,7 @@ impl NfsBackend for MockBackend {
         owner: &OwnerKey,
         range: LockRange,
     ) -> Result<bool, NfsStat4> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         state
             .locks
@@ -723,6 +766,80 @@ impl NfsBackend for MockBackend {
     }
 
     fn revocations(&self) -> broadcast::Receiver<Revocation> {
+        self.state.lock().calls += 1;
         self.events.subscribe()
+    }
+}
+
+/// A proptest configuration with a fixed seed that writes no regression files.
+#[cfg(test)]
+pub fn seeded(cases: u32) -> ProptestConfig {
+    ProptestConfig {
+        rng_seed: RngSeed::Fixed(0x5eed_2049),
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(cases)
+    }
+}
+
+/// A runtime for property runs, which drive the async engine from synchronous cases.
+#[cfg(test)]
+pub fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a test runtime")
+}
+
+/// One change a property case makes to a valid XDR message.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub enum Mutation {
+    /// XORs one byte with a nonzero mask.
+    Flip(Index, u8),
+    /// Drops at least the last byte.
+    Truncate(Index),
+    Extend(Vec<u8>),
+    /// Sets one aligned word, where every XDR length and count sits, to a boundary value.
+    Word(Index, Index),
+}
+
+#[cfg(test)]
+pub fn mutation() -> impl Strategy<Value = Mutation> {
+    proptest::prop_oneof![
+        (any::<Index>(), 1..=u8::MAX).prop_map(|(at, mask)| Mutation::Flip(at, mask)),
+        any::<Index>().prop_map(Mutation::Truncate),
+        proptest::collection::vec(any::<u8>(), 1..24).prop_map(Mutation::Extend),
+        (any::<Index>(), any::<Index>()).prop_map(|(word, kind)| Mutation::Word(word, kind)),
+    ]
+}
+
+#[cfg(test)]
+impl Mutation {
+    /// The changed copy of `message`. `Word` sets a word to 0, 1, its value +-1, the number
+    /// of bytes after it, one more, or u32::MAX.
+    pub fn apply(&self, message: &[u8]) -> Bytes {
+        let mut out = message.to_vec();
+        match self {
+            Self::Flip(at, mask) => out[at.index(message.len())] ^= mask,
+            Self::Truncate(at) => out.truncate(at.index(message.len())),
+            Self::Extend(tail) => out.extend_from_slice(tail),
+            Self::Word(word, kind) if message.len() >= 4 => {
+                let at = 4 * word.index(message.len() / 4);
+                let value = u32::from_be_bytes([out[at], out[at + 1], out[at + 2], out[at + 3]]);
+                let rest = (message.len() - at - 4) as u32;
+                let choices = [
+                    0,
+                    1,
+                    value.wrapping_sub(1),
+                    value.wrapping_add(1),
+                    rest,
+                    rest + 1,
+                    u32::MAX,
+                ];
+                out[at..at + 4].copy_from_slice(&choices[kind.index(choices.len())].to_be_bytes());
+            }
+            Self::Word(..) => {}
+        }
+        Bytes::from(out)
     }
 }

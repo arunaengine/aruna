@@ -541,4 +541,71 @@ mod tests {
         );
         assert!(invalid.invalid_bucket.is_some());
     }
+
+    /// The bucket s3s routes a path to: `None` when s3s refuses it, `Some(None)` for the root.
+    fn routed_bucket(host: Option<&str>, path: &str, domain: &str) -> Option<Option<String>> {
+        let routed = match request_path(host, path, domain)? {
+            s3s::path::S3Path::Bucket { bucket } => Some(bucket.to_string()),
+            s3s::path::S3Path::Object { bucket, .. } => Some(bucket.to_string()),
+            s3s::path::S3Path::Root => None,
+        };
+        Some(routed)
+    }
+
+    // A percent-encoded bucket segment is classified as written and refused by the name rule,
+    // although s3s alone would route the decoded name. Refusing fails closed.
+    #[test]
+    fn encoded_bucket_refused() {
+        let classified = RequestClassification::classify(
+            &parts(
+                Method::GET,
+                "https://s3.example/%62ucket/key",
+                HeaderMap::new(),
+            ),
+            "s3.example",
+        );
+        assert_eq!(classified.bucket.as_deref(), Some("%62ucket"));
+        assert_eq!(
+            classified.invalid_bucket,
+            Some("Bucket names may only contain lowercase letters, digits, dots and dashes.")
+        );
+        assert_eq!(
+            routed_bucket(None, "/%62ucket/key", "s3.example"),
+            Some(Some("bucket".to_string()))
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(crate::tests::seeded(256))]
+
+        // Wherever s3s accepts a path-style or virtual-hosted request, the request is classified
+        // under the bucket s3s routes, with empty, dot and percent-encoded segments in the key.
+        #[test]
+        fn bucket_matches_route(
+            bucket in "[a-z0-9][a-z0-9.-]{1,20}[a-z0-9]",
+            segments in proptest::collection::vec(
+                proptest::prop_oneof![
+                    "[A-Za-z0-9._~-]{0,8}",
+                    proptest::strategy::Just(".".to_string()),
+                    proptest::strategy::Just("..".to_string()),
+                    proptest::strategy::Just("%2F".to_string()),
+                    proptest::strategy::Just("%20".to_string()),
+                ],
+                0..4,
+            ),
+            virtual_host in proptest::prelude::any::<bool>(),
+        ) {
+            let domain = "s3.example";
+            let key = segments.join("/");
+            let (host, path) = if virtual_host {
+                (Some(format!("{bucket}.{domain}")), format!("/{key}"))
+            } else {
+                (None, format!("/{bucket}/{key}"))
+            };
+            let classified = extract_bucket_name(host.as_deref(), &path, domain);
+            if let Some(routed) = routed_bucket(host.as_deref(), &path, domain) {
+                proptest::prop_assert_eq!(classified, routed, "{:?} {}", host, path);
+            }
+        }
+    }
 }

@@ -353,6 +353,9 @@ pub(crate) fn parse_reply(record: Bytes) -> (u32, bool, Bytes, u32, XdrReader) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock::{Mutation, mutation, seeded};
+    use proptest::collection::vec;
+    use proptest::prelude::*;
 
     fn sys() -> RpcCred {
         RpcCred::Sys(AuthSys {
@@ -418,5 +421,80 @@ mod tests {
         );
         let call = parse_call(encode_call(5, 1, &RpcCred::Gss(header.clone()), &[])).expect("gss");
         assert_eq!(call.cred, RpcCred::Gss(header));
+    }
+
+    /// Credentials of every accepted flavor within their limits.
+    fn credential() -> impl Strategy<Value = RpcCred> {
+        let words = (any::<u32>(), any::<u32>(), any::<u32>(), any::<u32>());
+        prop_oneof![
+            Just(RpcCred::None),
+            Just(RpcCred::Tls),
+            (words, "[a-z0-9.-]{0,64}", vec(any::<u32>(), 0..=16)).prop_map(
+                |((stamp, uid, gid, _), machine, groups)| {
+                    RpcCred::Sys(AuthSys {
+                        stamp,
+                        machine,
+                        uid,
+                        gid,
+                        groups,
+                    })
+                }
+            ),
+            (words, vec(any::<u8>(), 0..64)).prop_map(
+                |((version, procedure, sequence, service), context)| {
+                    RpcCred::Gss(GssHeader {
+                        version,
+                        procedure,
+                        sequence,
+                        service,
+                        context: Bytes::from(context),
+                    })
+                }
+            ),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(seeded(256))]
+
+        // Encoded calls decode to the same header, credential and body.
+        #[test]
+        fn calls_round_trip(
+            xid in any::<u32>(),
+            procedure in any::<u32>(),
+            cred in credential(),
+            body in vec(any::<u8>(), 0..64),
+        ) {
+            let call = parse_call(encode_call(xid, procedure, &cred, &body)).expect("a call");
+            let header = (call.xid, call.program, call.version, call.procedure);
+            prop_assert_eq!(header, (xid, NFS_PROGRAM, NFS_VERSION, procedure));
+            prop_assert_eq!((&call.cred, call.verifier_flavor), (&cred, flavor::NONE));
+            prop_assert_eq!(&call.body[..], &body[..]);
+        }
+
+        // Arbitrary records and changed valid calls decode to a call or a fault without a
+        // panic; appended bytes only extend the body, and a cut call keeps a body prefix.
+        #[test]
+        fn mutated_calls_bounded(
+            cred in credential(),
+            change in mutation(),
+            raw in vec(any::<u8>(), 0..96),
+        ) {
+            let _ = parse_call(Bytes::from(raw));
+            let record = encode_call(7, COMPOUND_PROCEDURE, &cred, b"body");
+            let result = parse_call(change.apply(&record));
+            match (&change, result) {
+                (Mutation::Extend(tail), result) => {
+                    let call = result.expect("an extended call decodes");
+                    prop_assert_eq!(&call.cred, &cred);
+                    prop_assert_eq!(&call.body[..], &[&b"body"[..], tail.as_slice()].concat()[..]);
+                }
+                (Mutation::Truncate(_), Ok(call)) => {
+                    prop_assert_eq!(&call.cred, &cred);
+                    prop_assert!(b"body".starts_with(&call.body));
+                }
+                _ => {}
+            }
+        }
     }
 }

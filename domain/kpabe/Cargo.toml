@@ -24,5 +24,6 @@ zeroize = { workspace = true, features = ["alloc"] }
 
 [dev-dependencies]
 hex = { workspace = true }
+proptest = { workspace = true }
 rand = { workspace = true }
 serde_json = { workspace = true }

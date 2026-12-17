@@ -208,6 +208,7 @@ impl AdmitForwardedOperation {
         if auth.user_id != self.request.created_by {
             return Err(SubmissionRefusal::Unauthorized);
         }
+        super::super::submit_external::check_namespace(&self.request.scope).map_err(refused)?;
         let read = GetConfigOperation::new(self.node()?.realm_id);
         self.step = ForwardedStep::Config(Box::new(auth));
         Ok(Next::Call(IoCall::child(read)))
@@ -635,6 +636,27 @@ mod tests {
             admit.check_request(config, node(2)),
             Err(SubmissionRefusal::IdentityMismatch)
         );
+    }
+
+    // A key in the workflow task namespace is refused before anything is written, as no workflow
+    // task forwards its child; a key that has the prefix only later in the string passes.
+    #[test]
+    fn reserves_workflow_keys() {
+        use crate::jobs::lifecycle::submit_external::WORKFLOW_KEY_PREFIX;
+        let forwarded = |key: String| {
+            let mut admit = operation(Some(local_ingress()));
+            admit.request.scope = SubmissionScope::Keyed(key);
+            calls_child(admit.first());
+            admit.next(child(Ok::<_, PeerAuthRefusal>(auth(user()))))
+        };
+        let reserved = format!("{WORKFLOW_KEY_PREFIX}run/task/1/1");
+        for key in [reserved.clone(), format!("{reserved}/3")] {
+            assert!(matches!(
+                forwarded(key),
+                Err(SubmissionRefusal::Invalid { .. })
+            ));
+        }
+        calls_child(forwarded("runs/workflow-task/1".to_string()));
     }
 
     // A plan conflict is told to the forwarder; other failures only say unavailable.

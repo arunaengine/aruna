@@ -96,6 +96,11 @@ impl PartChain {
             .map_or_else(Hasher::new, |last| self.links[last].after.clone());
         (state, offset, covered)
     }
+
+    /// Whether no hash state is saved at any part boundary.
+    pub fn is_empty(&self) -> bool {
+        self.links.is_empty()
+    }
 }
 
 #[cfg(test)]

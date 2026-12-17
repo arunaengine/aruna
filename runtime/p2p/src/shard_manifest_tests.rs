@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::config::{DiscoveryMethod, NetConfig, RelayMethod};
-use crate::streams::BiStream;
+use crate::streams::{BiStream, sent_stream};
 use crate::{InboundEventHandler, NetHandle};
 use aruna_core::alpn::Alpn;
 use aruna_core::document::{
@@ -293,6 +293,120 @@ async fn oversized_request_rejected() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn request_limit_exact() {
+    let limit = MAX_REQUEST_SIZE as u32;
+    let mut over = sent_stream(&(limit + 1).to_be_bytes()).await;
+    assert_eq!(
+        read_frame::<ShardTransportMessage>(&mut over, MAX_REQUEST_SIZE).await,
+        Err("shard frame exceeds maximum size".to_string())
+    );
+    // A body of the full size is read; its unknown variant then fails to decode.
+    let body = [0xffu8; MAX_REQUEST_SIZE];
+    let mut at = sent_stream(&[&limit.to_be_bytes()[..], &body[..]].concat()).await;
+    let error = read_frame::<ShardTransportMessage>(&mut at, MAX_REQUEST_SIZE)
+        .await
+        .unwrap_err();
+    assert_ne!(error, "shard frame exceeds maximum size");
+}
+
+#[tokio::test]
+async fn normal_manifest_assembles() {
+    let manifest = numbered_manifest(5);
+    let mut stream = sent_stream(&manifest_wire(&manifest)).await;
+    let (holder, placement) = (manifest.holder, manifest.placement);
+    assert_eq!(
+        receive_manifest(&mut stream, holder, placement).await,
+        Ok(manifest)
+    );
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig {
+        cases: 128,
+        rng_seed: proptest::test_runner::RngSeed::Fixed(0x54a2_2026),
+        failure_persistence: None,
+        ..proptest::prelude::ProptestConfig::default()
+    })]
+
+    // Edits: 0 sets the declared count, 1 the page index, 2 flips `last`, 3 drops a page and
+    // 4 repeats one. Only the unedited pages, read up to the final one, assemble.
+    #[test]
+    fn assembler_accepts_original(
+        count in 1u8..6,
+        edits in proptest::collection::vec((0usize..6, 0u8..5, 0usize..5), 0..3),
+    ) {
+        let manifest = numbered_manifest(count);
+        let entry_digest = manifest_entry_digest(&manifest.entries);
+        let declared = u64::from(count);
+        let one_entry = vec![manifest.entries[0].clone()];
+        let first = manifest_page(&manifest, declared, entry_digest, 0, false, one_entry);
+        let budget = encoded_page_size(&first).unwrap();
+        let original = partition_manifest(&manifest, budget).unwrap();
+        proptest::prop_assert_eq!(original.len(), usize::from(count));
+        let mut pages = original.clone();
+        for (index, field, choice) in edits {
+            let at = index % pages.len();
+            let page_index = pages[at].page_index;
+            match field {
+                0 => {
+                    let counts = [0, declared - 1, declared, declared + 1, u64::MAX];
+                    pages[at].entry_count = counts[choice];
+                }
+                1 => {
+                    let next = page_index.wrapping_add(1);
+                    let indexes = [0, page_index, next, page_index.wrapping_sub(1)];
+                    pages[at].page_index = indexes.get(choice).copied().unwrap_or(u32::MAX);
+                }
+                2 => pages[at].last = !pages[at].last,
+                3 if pages.len() > 1 => drop(pages.remove(at)),
+                _ => {
+                    let copy = pages[at].clone();
+                    pages.insert(at + 1, copy);
+                }
+            }
+        }
+
+        let mut assembler = ManifestAssembler::new(manifest.holder, manifest.placement);
+        for (position, page) in pages.iter().enumerate() {
+            match assembler.push(page.clone()) {
+                Ok(None) => {}
+                Ok(Some(assembled)) => {
+                    proptest::prop_assert_eq!(&assembled, &manifest);
+                    proptest::prop_assert_eq!(&pages[..=position], &original[..]);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn numbered_manifest(count: u8) -> ShardManifest {
+    let holder = iroh::SecretKey::from_bytes(&[1u8; 32]).public();
+    let entries = (1..=count)
+        .map(|seed| ShardManifestEntry {
+            target: DocumentTarget::MetadataDocumentLifecycle {
+                document_id: Ulid::from_bytes([seed; 16]),
+            },
+            revision: DocumentSyncRevision {
+                generation: u64::from(seed),
+                event_id: Ulid::from_bytes([seed + 4; 16]),
+                actor: holder,
+                updated_at_ms: u64::from(seed),
+            },
+        })
+        .collect();
+    ShardManifest {
+        placement: placement(),
+        holder,
+        cursor: vec![1, 2, 3],
+        digest: [7; 32],
+        updated_at_ms: 99,
+        entries,
+    }
+}
+
 fn partition_manifest(
     manifest: &ShardManifest,
     max_size: usize,
@@ -343,6 +457,21 @@ fn encoded_page_size(page: &ShardManifestPage) -> Result<usize, String> {
     )))
     .map(|bytes| bytes.len())
     .map_err(|error| error.to_string())
+}
+
+/// `manifest` as a co-holder sends it: one entry per page, each frame behind its length.
+fn manifest_wire(manifest: &ShardManifest) -> Vec<u8> {
+    let entry_digest = manifest_entry_digest(&manifest.entries);
+    let declared = manifest.entries.len() as u64;
+    let one_entry = vec![manifest.entries[0].clone()];
+    let first = manifest_page(manifest, declared, entry_digest, 0, false, one_entry);
+    let plan = plan_manifest_pages(manifest, encoded_page_size(&first).unwrap()).unwrap();
+    page_frames(manifest, &plan)
+        .flat_map(|frame| {
+            let frame = frame.unwrap();
+            [&(frame.len() as u32).to_be_bytes()[..], &frame[..]].concat()
+        })
+        .collect()
 }
 
 #[tokio::test]

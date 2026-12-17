@@ -1,0 +1,8 @@
+# Local cargo fuzz output: build files, grown corpora, crash artifacts and coverage data.
+# Copyright (c) 2026 The Aruna Contributors
+# SPDX-License-Identifier: MIT or Apache-2.0
+
+target/
+corpus/
+artifacts/
+coverage/

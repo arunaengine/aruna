@@ -1,0 +1,4 @@
+/bucket/key
+authorization: AWS4-HMAC-SHA256 Credential=KEYFUZZ/20261215/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-security-token, Signature=0000000000000000000000000000000000000000000000000000000000000000
+x-amz-security-token: token
+

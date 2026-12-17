@@ -244,6 +244,47 @@ mod tests {
         drop(second);
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 64,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(0x51a7_2026),
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        #[test]
+        fn slots_release_exactly(
+            steps in proptest::collection::vec(
+                (proptest::prelude::any::<bool>(), 0u8..40, proptest::prelude::any::<usize>()),
+                1..400,
+            ),
+        ) {
+            let table = Arc::new(HeartbeatTable::default());
+            let mut held: Vec<(HeartbeatSlot, u8)> = Vec::new();
+            for (take, seed, pick) in steps {
+                if take {
+                    let reading = held.iter().filter(|(_, owner)| *owner == seed).count();
+                    let free = reading < PEER_STREAMS && held.len() < TOTAL_STREAMS;
+                    let slot = table.slot(node(seed));
+                    proptest::prop_assert_eq!(slot.is_some(), free);
+                    held.extend(slot.map(|slot| (slot, seed)));
+                } else if !held.is_empty() {
+                    drop(held.swap_remove(pick % held.len()));
+                }
+                let state = table.state.lock();
+                proptest::prop_assert_eq!(state.total, held.len());
+                proptest::prop_assert_eq!(state.reading.values().sum::<usize>(), held.len());
+                proptest::prop_assert!(
+                    state.reading.values().all(|count| (1..=PEER_STREAMS).contains(count))
+                );
+            }
+            held.clear();
+            let state = table.state.lock();
+            proptest::prop_assert_eq!(state.total, 0);
+            proptest::prop_assert!(state.reading.is_empty());
+        }
+    }
+
     #[test]
     fn silence_from_start() {
         let table = HeartbeatTable::default();

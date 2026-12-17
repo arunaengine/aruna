@@ -52,7 +52,8 @@ impl EgressPolicy {
     }
 
     /// Screens a literal host. A name passes here and is screened again against its resolved
-    /// addresses when the connection opens.
+    /// addresses when the connection opens. The host must come from a parsed URL, which spells
+    /// every numeric form as an address and refuses a zone identifier.
     pub fn check_host(&self, host: &str) -> Result<(), EgressError> {
         let host = host.trim_start_matches('[').trim_end_matches(']');
         match host.parse::<IpAddr>() {
@@ -112,6 +113,9 @@ const DENIED_V4: &[Ipv4Net] = &[
     Ipv4Net::new_assert(Ipv4Addr::new(10, 0, 0, 0), 8),
     Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10),
     Ipv4Net::new_assert(Ipv4Addr::new(127, 0, 0, 0), 8),
+    // Public space, but inside every Azure machine it reaches the platform's own agent, DNS
+    // and health service, which a tenant URL must not reach through the node.
+    Ipv4Net::new_assert(Ipv4Addr::new(168, 63, 129, 16), 32),
     Ipv4Net::new_assert(Ipv4Addr::new(169, 254, 0, 0), 16),
     Ipv4Net::new_assert(Ipv4Addr::new(172, 16, 0, 0), 12),
     Ipv4Net::new_assert(Ipv4Addr::new(192, 0, 0, 0), 24),
@@ -157,6 +161,9 @@ const ALLOWED_V6: &[Ipv6Net] = &[
     Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0030, 0, 0, 0, 0, 0, 0), 28),
 ];
 
+/// IPv6 global unicast; every other IPv6 address is refused once embedded IPv4 is unwrapped.
+const GLOBAL_UNICAST: Ipv6Net = Ipv6Net::new_assert(Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0), 3);
+
 const NAT64_WELL_KNOWN: Ipv6Net =
     Ipv6Net::new_assert(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96);
 
@@ -177,8 +184,9 @@ fn denied(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => DENIED_V4.iter().any(|net| net.contains(&address)),
         IpAddr::V6(address) => {
-            !ALLOWED_V6.iter().any(|net| net.contains(&address))
-                && DENIED_V6.iter().any(|net| net.contains(&address))
+            !GLOBAL_UNICAST.contains(&address)
+                || (!ALLOWED_V6.iter().any(|net| net.contains(&address))
+                    && DENIED_V6.iter().any(|net| net.contains(&address)))
         }
     }
 }
@@ -188,11 +196,12 @@ mod tests {
     use super::*;
     use std::str::FromStr;
 
-    const V4_ROWS: [&str; 16] = [
+    const V4_ROWS: [&str; 17] = [
         "0.0.0.0/8",
         "10.0.0.0/8",
         "100.64.0.0/10",
         "127.0.0.0/8",
+        "168.63.129.16/32",
         "169.254.0.0/16",
         "172.16.0.0/12",
         "192.0.0.0/24",
@@ -285,6 +294,28 @@ mod tests {
                 Err(EgressError::BlockedAddress(normalized)),
                 "{row}"
             );
+        }
+    }
+
+    #[test]
+    fn refuses_outside_global() {
+        // Space outside `2000::/3` is refused whole, the IPv4-translated prefix included.
+        let policy = EgressPolicy::strict();
+        for row in ["::ffff:0:7f00:1", "1::1", "4000::1", "e000::1", "fbff::1"] {
+            let address = IpAddr::from_str(row).unwrap();
+            assert_eq!(
+                policy.check(address),
+                Err(EgressError::BlockedAddress(address)),
+                "{row}"
+            );
+        }
+        for row in [
+            "2000::1",
+            "3fff:1000::1",
+            "::ffff:1.1.1.1",
+            "64:ff9b::1.1.1.1",
+        ] {
+            policy.check(IpAddr::from_str(row).unwrap()).unwrap();
         }
     }
 

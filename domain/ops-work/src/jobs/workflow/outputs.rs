@@ -14,14 +14,18 @@ use aruna_core::effects::Effect;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::jobs::{JobEffect, JobEvent};
+use aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::execution::job::family::MAX_EXECUTION_OUTPUTS;
-use aruna_core::structs::execution::job::input::{ExecutionSpec, OutputSelection};
+use aruna_core::structs::execution::job::input::{
+    ExecutionSpec, OutputSelection, WORKFLOW_RUN_TAG, is_run_area,
+};
 use aruna_core::structs::execution::job::local::{
     AttemptControl, JobError, JobRecord, OutputObject,
 };
-use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, run_key};
+use aruna_core::structs::identity::auth::{AuthContext, PathRestriction};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::BucketInfo;
@@ -81,6 +85,9 @@ pub struct CaptureScope {
     /// A job stop ends the capture. The cancel path captures what finished before the cancel,
     /// so it runs without this.
     pub until_stop: bool,
+    /// The creator's path restrictions, which the capture reads from the run record of a
+    /// workflow child pinned to its run's node.
+    pub restrictions: Option<Vec<PathRestriction>>,
 }
 
 impl CaptureScope {
@@ -88,7 +95,7 @@ impl CaptureScope {
         AuthContext {
             user_id: self.run.user_id,
             realm_id: self.run.realm_id,
-            path_restrictions: None,
+            path_restrictions: self.restrictions.clone(),
             session: None,
         }
     }
@@ -150,6 +157,7 @@ impl Operation for CaptureOutputsOperation {
             CaptureStep::Resolve(output) => self.wildcard_listed(result, output),
             CaptureStep::Hint(bucket) => self.hint_read(result, bucket),
             CaptureStep::Reserve => self.commits_reserved(result),
+            CaptureStep::Run => self.run_read(result),
             CaptureStep::Role => self.role_read(result),
             CaptureStep::Stops => self.stops_read(result),
             CaptureStep::Put => self.output_put(result),
@@ -250,7 +258,13 @@ impl CaptureOutputsOperation {
         let destinations = std::mem::take(&mut self.destinations);
         self.queue = selections.into_iter().zip(destinations).collect();
         self.control = Some(control);
-        self.policies()
+        match pinned_run(&self.scope.spec)? {
+            Some(run_id) => {
+                let read = IoCall::Read(vec![(WORKFLOW_RUN_KEYSPACE, run_key(run_id))]);
+                self.call(CaptureStep::Run, read)
+            }
+            None => self.policies(),
+        }
     }
 
     /// A device captures no inputs and may never read governed content, so its inputs carry no
@@ -355,6 +369,31 @@ impl CaptureOutputsOperation {
         self.reserved(control)
     }
 
+    /// Every write of the capture, its replication obligation and its announcement carry the
+    /// restrictions of the run's own record on this node; a replica's copy holds none.
+    fn run_read(&mut self, result: IoResult) -> CaptureNext {
+        let Some(row) = result.value()? else {
+            return Err(JobError::permanent(
+                "the workflow run of the task is missing",
+            ));
+        };
+        let record = WorkflowRunRecord::from_bytes(&row).map_err(|error| {
+            JobError::permanent(format!("workflow run record is corrupt: {error}"))
+        })?;
+        let run = &self.scope.run;
+        let owned = record.realm_id == run.realm_id
+            && record.group_id == run.group_id
+            && record.created_by == run.user_id
+            && record.node_id == run.node_id;
+        if !owned {
+            return Err(JobError::permanent(
+                "the task does not belong to a workflow run of this node",
+            ));
+        }
+        Arc::make_mut(&mut self.scope).restrictions = record.path_restrictions;
+        self.policies()
+    }
+
     fn role_read(&mut self, result: IoResult) -> CaptureNext {
         if !result.child::<bool, IoError>()?.unwrap_or(false) {
             let missing = uncaptured_input(&self.scope.spec, &self.scope.record);
@@ -387,6 +426,8 @@ enum CaptureStep {
     Resolve(OutputSelection),
     Hint(String),
     Reserve,
+    /// The run record of a pinned workflow child names its creator's restrictions.
+    Run,
     Role,
     Stops,
     Put,
@@ -559,11 +600,16 @@ impl PutOutputOperation {
             routing,
         })
         .with_inherited_policies(self.inherited.clone())
+        .with_restrictions(scope.restrictions.clone())
         .with_metadata(metadata)
         .with_version_origin(Some(VersionOrigin::Job {
             run_id: Ulid::from_bytes(scope.run.job_id.to_bytes()),
             started_by: Some(scope.run.user_id).filter(|user| !user.is_nil()),
         }));
+        // A workflow task's files in its run's internal area are no upload an automation sees.
+        if scope.spec.tags.contains_key(WORKFLOW_RUN_TAG) && is_run_area(key) {
+            operation = operation.without_journal();
+        }
         if let Some(gate) = gate {
             operation = operation.with_gate(gate);
         }
@@ -821,6 +867,17 @@ enum PutStep {
 
 fn no_backend() -> JobError {
     JobError::retryable("the attempt's backend is unavailable")
+}
+
+/// The run of a workflow child the server pinned to its run's node, as it pins the children of
+/// a restricted run; `None` for every other job.
+fn pinned_run(spec: &ExecutionSpec) -> Result<Option<Ulid>, JobError> {
+    let (Some(_), Some(run_id)) = (spec.target_node_id, spec.tags.get(WORKFLOW_RUN_TAG)) else {
+        return Ok(None);
+    };
+    let run_id = Ulid::from_string(run_id)
+        .map_err(|_| JobError::permanent("the workflow run tag is malformed"))?;
+    Ok(Some(run_id))
 }
 
 /// The first object input the job holds no captured form of; inline inputs are never captured.

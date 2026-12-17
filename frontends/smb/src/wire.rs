@@ -410,6 +410,17 @@ pub async fn read_frame<R>(reader: &mut R, limit: usize) -> Result<Option<Vec<u8
 where
     R: AsyncRead + Unpin,
 {
+    read_frame_with(reader, || limit).await
+}
+
+/// Like [`read_frame`], with the limit asked for once the frame's length has arrived.
+pub async fn read_frame_with<R>(
+    reader: &mut R,
+    limit: impl FnOnce() -> usize,
+) -> Result<Option<Vec<u8>>, WireError>
+where
+    R: AsyncRead + Unpin,
+{
     let mut prefix = [0u8; 4];
     match reader.read_exact(&mut prefix[..1]).await {
         Ok(_) => {}
@@ -424,7 +435,7 @@ where
         return Err(WireError::Malformed("transport message type"));
     }
     let length = u32::from_be_bytes([0, prefix[1], prefix[2], prefix[3]]) as usize;
-    if length > limit.min(TRANSPORT_LIMIT) {
+    if length > limit().min(TRANSPORT_LIMIT) {
         return Err(WireError::TooLarge(length));
     }
     if length < 4 {

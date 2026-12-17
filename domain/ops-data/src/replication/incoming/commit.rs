@@ -26,6 +26,7 @@ use aruna_core::keyspaces::{
 use aruna_core::managed_copy::{CopyRegistration, register_entry};
 use aruna_core::plugin_runs::{SourceEvent, journal_entries};
 use aruna_core::replication_protocol::VersionReplicationMessage;
+use aruna_core::structs::execution::job::input::is_run_area;
 use aruna_core::structs::execution::table::searchable;
 use aruna_core::structs::storage::blob::{
     ArchiveKey, BackendLocation, BackendRef, BlobCleanupWork, BlobHeadKey, BlobLocationKey,
@@ -37,6 +38,7 @@ use aruna_core::structs::storage::distribution::inventory::{VersionEntry, logica
 use aruna_core::structs::storage::distribution::source_root::RootEntry;
 use aruna_core::structs::storage::group_backend::GroupStorage;
 use aruna_core::structs::storage::multipart::MultipartObjectKey;
+use aruna_core::structs::storage::origin::VersionOrigin;
 use aruna_core::structs::storage::replication::ReplicationItemKind;
 use aruna_core::structs::storage::replication_queue::{
     LiveObligationRecord, live_obligation_entry, schedule_blob_drain,
@@ -548,10 +550,16 @@ impl IncomingVersionOperation {
             let copy = self.copy_registration(version_key, &location);
             rows.push(register_entry(copy)?);
         }
+        // A job's file in a run's internal area is no upload, as on the node that wrote it.
+        let internal = matches!(
+            self.manifest.version_origin,
+            Some(VersionOrigin::Job { .. })
+        ) && is_run_area(&self.manifest.key);
         // A version new to this node is journaled last in its transaction. A delete marker is
         // not an upload, and a rewrite of a version already here keeps its first anchor.
         if self.manifest.kind != ReplicationItemKind::DeleteMarker
             && self.replaced_version.is_none()
+            && !internal
         {
             let group_id = self.destination_group_id.unwrap_or(self.manifest.group_id);
             let uploaded = SourceEvent::data_uploaded(

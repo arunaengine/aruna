@@ -21,7 +21,7 @@ use crate::metrics::RequestTimer;
 use crate::path::{join_path, parse_path};
 use crate::rename::parse_rename;
 use crate::server::Connection;
-use crate::session::{Listing, Open, OpenView, Tree};
+use crate::session::{Listing, Open, OpenReservation, OpenView, Tree};
 use crate::status;
 use crate::wire::{Command, FileId, Header, RELATED_FILE, utf16_text};
 
@@ -234,8 +234,14 @@ impl<B: SmbBackend> Connection<B> {
         Ok((view, authorized))
     }
 
+    /// Closes opens that `take_opens` removed. Each keeps its place under OPEN_LIMIT until the
+    /// backend closed it or took it into its orphan queue.
     pub(crate) async fn close_all(&self, opens: Vec<(Scope, u64)>) {
-        for (scope, handle) in opens {
+        let places: Vec<_> = opens
+            .into_iter()
+            .map(|open| (open, OpenReservation::new(&self.state)))
+            .collect();
+        for ((scope, handle), _place) in places {
             if let Err(error) = self.backend.close(&scope, handle).await {
                 if self.backend.holds_handle(&scope, handle) {
                     tracing::warn!(
@@ -255,6 +261,12 @@ impl<B: SmbBackend> Connection<B> {
         let request = messages::parse_tree(&element.bytes).map_err(invalid)?;
         if request.flags & TREE_EXTENSION != 0 {
             return Err(status::NOT_SUPPORTED);
+        }
+        {
+            // A session at its limit reaches no backend; the insert below checks again.
+            let state = self.state.lock();
+            state.credential(context.session_id)?;
+            state.tree_room(context.session_id)?;
         }
         let (credential, _authorized) = self.authorize(context.session_id).await?;
         let text = utf16_text(&request.path).ok_or(status::BAD_NETWORK_NAME)?;
@@ -286,6 +298,8 @@ impl<B: SmbBackend> Connection<B> {
         );
         let tree_id = {
             let mut state = self.state.lock();
+            // A connect that ran beside another may find the last place taken.
+            state.tree_room(context.session_id)?;
             let session = state
                 .sessions
                 .get_mut(&context.session_id)
@@ -330,7 +344,17 @@ impl<B: SmbBackend> Connection<B> {
         messages::parse_empty(&element.bytes).map_err(invalid)?;
         let closing = {
             let mut state = self.state.lock();
-            state.credential(context.session_id)?;
+            let owes = state
+                .waiting
+                .values()
+                .any(|waiting| waiting.session_id == context.session_id);
+            // An expired session still logs off, which frees its place on the connection, but
+            // keeps its keys while a waiting request of it still owes an answer.
+            match state.credential(context.session_id) {
+                Ok(_) => {}
+                Err(status::NETWORK_SESSION_EXPIRED) if !owes => {}
+                Err(code) => return Err(code),
+            }
             state.take_opens(|open| open.session_id == context.session_id)
         };
         self.close_all(closing).await;
@@ -353,6 +377,13 @@ impl<B: SmbBackend> Connection<B> {
 
     async fn create(self: &Arc<Self>, element: &Element, context: Context) -> Outcome {
         let request = messages::parse_create(&element.bytes).map_err(invalid)?;
+        // The place is taken before any backend call, so a refused create changes nothing.
+        let place = {
+            let mut state = self.state.lock();
+            state.credential(context.session_id)?;
+            state.reserve_open()?;
+            OpenReservation::new(&self.state)
+        };
         let (credential, _authorized) = self.authorize(context.session_id).await?;
         let (scope, grant) = self.scope_of(context, credential)?;
         let disposition =
@@ -452,7 +483,8 @@ impl<B: SmbBackend> Connection<B> {
                 persistent: volatile ^ 0x5A5A_0000_0000_0000,
                 volatile,
             };
-            state.opens.insert(
+            place.fill(
+                &mut state,
                 volatile,
                 Open {
                     session_id: context.session_id,
@@ -504,14 +536,17 @@ impl<B: SmbBackend> Connection<B> {
         } else {
             request.file_id
         };
-        let open_entry = {
+        // The open keeps its place until the backend answers: a failed close may put it back.
+        let (open_entry, place) = {
             let mut state = self.state.lock();
             state.credential(context.session_id)?;
             state.open(context.session_id, context.tree_id, file_id)?;
-            state
+            let open_entry = state
                 .opens
                 .remove(&file_id.volatile)
-                .ok_or(status::FILE_CLOSED)?
+                .ok_or(status::FILE_CLOSED)?;
+            state.reserved += 1;
+            (open_entry, OpenReservation::new(&self.state))
         };
         let (scope, handle, read_only) = (
             open_entry.scope.clone(),
@@ -521,7 +556,9 @@ impl<B: SmbBackend> Connection<B> {
         let admitted = self.authorize(context.session_id).await;
         let closed = self.backend.close(&scope, handle).await;
         if closed.is_err() && self.backend.holds_handle(&scope, handle) {
-            self.state.lock().opens.insert(file_id.volatile, open_entry);
+            place.fill(&mut self.state.lock(), file_id.volatile, open_entry);
+        } else {
+            drop(place);
         }
         admitted?;
         let info = closed.map_err(backend_status)?;

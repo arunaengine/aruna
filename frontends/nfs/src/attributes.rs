@@ -263,7 +263,10 @@ fn read_time(reader: &mut XdrReader) -> Result<NfsTime, XdrError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock::seeded;
     use crate::types::NfsType4;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
 
     fn sample() -> ObjectAttributes {
         ObjectAttributes {
@@ -364,5 +367,102 @@ mod tests {
             values: Bytes::new(),
         };
         assert_eq!(decode_change(&unknown), Err(NfsStat4::AttributeUnsupported));
+    }
+
+    fn set_time() -> impl Strategy<Value = SetTime> {
+        prop_oneof![
+            Just(SetTime::Server),
+            (any::<i64>(), 0u32..1_000_000_000)
+                .prop_map(|(seconds, nanos)| SetTime::Client(NfsTime { seconds, nanos })),
+        ]
+    }
+
+    fn put_set_time(values: &mut XdrWriter, time: SetTime) {
+        match time {
+            SetTime::Server => values.put_u32(0),
+            SetTime::Client(time) => {
+                values.put_u32(1);
+                put_time(values, time);
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(seeded(512))]
+
+        // A client fattr4 of any words, and any mask of known and unknown bits over any
+        // values, decodes or fails; its change, VERIFY and EXCLUSIVE checks never panic.
+        #[test]
+        fn client_attributes_total(
+            words in vec(prop_oneof![0u32..80, any::<u32>()], 0..24),
+            bits in vec(0u32..96, 0..6),
+            values in vec(prop_oneof![0u32..4, any::<u32>()], 0..16),
+        ) {
+            let mut writer = XdrWriter::new();
+            for word in &words {
+                writer.put_u32(*word);
+            }
+            let decoded = ClientAttributes::decode(&mut XdrReader::new(writer.into_bytes()));
+            let mut mask = Vec::new();
+            for bit in bits {
+                crate::types::bitmap_set(&mut mask, bit);
+            }
+            let mut encoded = XdrWriter::new();
+            for value in &values {
+                encoded.put_u32(*value);
+            }
+            let built = ClientAttributes { mask, values: encoded.into_bytes() };
+            let attributes = sample();
+            for client in decoded.into_iter().chain([built]) {
+                let _ = decode_change(&client);
+                let _ = same_values(&client, &view(&attributes));
+                let _ = exclusive_settable(&client.mask);
+            }
+        }
+
+        // Settable values a client encodes decode to the same change; a bitmap round trips
+        // without its trailing zero words.
+        #[test]
+        fn change_round_trip(
+            size in proptest::option::of(any::<u64>()),
+            mode in proptest::option::of(any::<u32>()),
+            accessed in proptest::option::of(set_time()),
+            modified in proptest::option::of(set_time()),
+            bitmap in vec(any::<u32>(), 0..=8),
+        ) {
+            let mut mask = Vec::new();
+            let mut values = XdrWriter::new();
+            if let Some(size) = size {
+                bitmap_set(&mut mask, attribute::SIZE);
+                values.put_u64(size);
+            }
+            if let Some(mode) = mode {
+                bitmap_set(&mut mask, attribute::MODE);
+                values.put_u32(mode);
+            }
+            let times = [
+                (attribute::TIME_ACCESS_SET, accessed),
+                (attribute::TIME_MODIFY_SET, modified),
+            ];
+            for (bit, time) in times {
+                if let Some(time) = time {
+                    bitmap_set(&mut mask, bit);
+                    put_set_time(&mut values, time);
+                }
+            }
+            let client = ClientAttributes { mask: mask.clone(), values: values.into_bytes() };
+            let expected = AttributeChange {
+                size,
+                mode: mode.map(|mode| mode & 0o7777),
+                accessed,
+                modified,
+            };
+            prop_assert_eq!(decode_change(&client), Ok((expected, mask)));
+            let mut writer = XdrWriter::new();
+            write_bitmap(&mut writer, &bitmap);
+            let used = bitmap.iter().rposition(|word| *word != 0).map_or(0, |last| last + 1);
+            let read = read_bitmap(&mut XdrReader::new(writer.into_bytes()));
+            prop_assert_eq!(read, Ok(bitmap[..used].to_vec()));
+        }
     }
 }

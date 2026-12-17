@@ -124,7 +124,13 @@ pub async fn close_stream(stream: &mut BiStream) {
 
 #[cfg(test)]
 mod tests {
-    use super::drain_reader;
+    use super::{
+        MAX_NOTIFICATION_SIZE, NotificationTransportMessage, drain_reader, read_frame, read_message,
+    };
+    use crate::streams::sent_stream;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+    use proptest::test_runner::RngSeed;
     use tokio::io::{AsyncWriteExt, duplex};
 
     #[tokio::test]
@@ -158,5 +164,59 @@ mod tests {
             .expect("drain task completes")
             .expect_err("pending drain must time out");
         assert!(error.contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn frame_limit_exact() {
+        let too_large = Err("notification frame exceeds maximum size".to_string());
+        let limit = MAX_NOTIFICATION_SIZE as u32;
+        let mut over = sent_stream(&(limit + 1).to_be_bytes()).await;
+        assert_eq!(read_frame(&mut over).await, too_large);
+        let mut huge = sent_stream(&u32::MAX.to_be_bytes()).await;
+        assert_eq!(read_frame(&mut huge).await, too_large);
+        // At the limit the reader takes the length and fails only because the body ends early.
+        let mut at = sent_stream(&limit.to_be_bytes()).await;
+        assert_ne!(read_frame(&mut at).await, too_large);
+
+        let message = NotificationTransportMessage::DeliverAck { written: 3 };
+        let payload = postcard::to_allocvec(&message).unwrap();
+        let length = (payload.len() as u32).to_be_bytes();
+        let mut framed = sent_stream(&[&length[..], &payload[..]].concat()).await;
+        assert_eq!(read_message(&mut framed).await, Ok(message));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 256,
+            rng_seed: RngSeed::Fixed(0x2071_2026),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn arbitrary_messages_decode(
+            bytes in prop_oneof![
+                vec(any::<u8>(), 0..256),
+                (0u8..16, vec(any::<u8>(), 0..256))
+                    .prop_map(|(variant, rest)| [vec![variant], rest].concat()),
+            ],
+        ) {
+            // One decode makes the encoding canonical, so a second round keeps the bytes.
+            let length = (bytes.len() as u32).to_be_bytes();
+            let framed = [&length[..], &bytes[..]].concat();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime builds");
+            let read = runtime.block_on(async {
+                let mut stream = sent_stream(&framed).await;
+                read_message(&mut stream).await
+            });
+            if let Ok(message) = read {
+                let encoded = postcard::to_allocvec(&message).unwrap();
+                let decoded = postcard::from_bytes::<NotificationTransportMessage>(&encoded);
+                prop_assert_eq!(postcard::to_allocvec(&decoded.unwrap()).unwrap(), encoded);
+            }
+        }
     }
 }

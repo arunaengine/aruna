@@ -1,0 +1,5 @@
+/bucket/key
+x-amz-checksum-type: COMPOSITE
+x-amz-checksum-crc32: AAAAAA==-2
+
+body
