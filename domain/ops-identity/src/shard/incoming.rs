@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
-use aruna_core::document::{ShardManifest, ShardTransportMessage};
+use aruna_core::document::{ManifestHeader, ShardManifest, ShardTransportMessage};
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
 use aruna_core::placement::{bucket_membership, resolve_shard_holders};
@@ -13,11 +13,11 @@ use aruna_core::structs::placement::record::PlacementRef;
 use super::{AssembleManifestOperation, ManifestError};
 use crate::document_repository::{GetConfigError, GetConfigOperation};
 
-/// What a manifest request is answered with.
+/// What a manifest request is answered with: a refusal or the header of this holder's manifest.
 #[derive(Debug, PartialEq)]
 pub enum ManifestAnswer {
     Reject(String),
-    Manifest(Box<ShardManifest>),
+    Manifest(Box<ManifestHeader>),
 }
 
 fn reject(reason: String) -> Result<Next<ManifestAnswer>, IoError> {
@@ -108,7 +108,9 @@ impl Operation for ServeManifestOperation {
         if self.assembling {
             return Ok(Next::Done(
                 match result.child::<ShardManifest, ManifestError>()? {
-                    Ok(manifest) => ManifestAnswer::Manifest(Box::new(manifest)),
+                    Ok(manifest) => {
+                        ManifestAnswer::Manifest(Box::new(ManifestHeader::new(&manifest)))
+                    }
                     Err(ManifestError(error)) => ManifestAnswer::Reject(error),
                 },
             ));

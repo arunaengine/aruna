@@ -41,7 +41,7 @@ const STEP_LIMIT: usize = 512;
 const START_SECS: u64 = 1_700_000_000;
 
 /// Checks an ALPN name and reads shard stream frames with the stream's own reader: one
-/// request, then response pages. An accepted frame re-encodes to bytes that decode to the same
+/// request, then one response. An accepted frame re-encodes to bytes that decode to the same
 /// value.
 pub fn frame(bytes: &[u8]) {
     if let Some(alpn) = Alpn::from_bytes(bytes) {
@@ -55,13 +55,9 @@ pub fn frame(bytes: &[u8]) {
         return;
     };
     round_trip(request);
-    // Every accepted frame takes its length prefix, so the input bounds the pages.
-    loop {
-        let page = read_frame::<ShardTransportResponse>(&mut stream, MAX_RESPONSE_SIZE);
-        let Some(Ok(page)) = page.now_or_never() else {
-            return;
-        };
-        round_trip(page);
+    let answer = read_frame::<ShardTransportResponse>(&mut stream, MAX_RESPONSE_SIZE);
+    if let Some(Ok(answer)) = answer.now_or_never() {
+        round_trip(answer);
     }
 }
 

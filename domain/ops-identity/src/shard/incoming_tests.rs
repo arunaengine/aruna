@@ -4,6 +4,9 @@
 
 use super::*;
 use aruna_core::calls::ChildOutcome;
+use aruna_core::document::{
+    DocumentSyncRevision, DocumentTarget, ShardManifestEntry, manifest_entry_digest,
+};
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use ulid::Ulid;
 
@@ -106,22 +109,46 @@ fn outside_holder_rejected() {
     assert!(rejected(turn).contains("does not hold"));
 }
 
+fn entry(seed: u8) -> ShardManifestEntry {
+    ShardManifestEntry {
+        target: DocumentTarget::MetadataDocumentLifecycle {
+            document_id: Ulid::from_bytes([seed; 16]),
+        },
+        revision: DocumentSyncRevision {
+            generation: u64::from(seed),
+            event_id: Ulid::from_bytes([seed; 16]),
+            actor: node(1),
+            updated_at_ms: u64::from(seed),
+        },
+    }
+}
+
+// A co-holder gets the header only: the entries counted and digested, the cursor left out.
 #[test]
 fn co_holder_served() {
     let mut operation = asked(node(2));
     let turn = operation.next(config_answer(holder_config()));
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    let entries = vec![entry(2), entry(1)];
     let manifest = ShardManifest {
         placement: placement(),
         holder: node(1),
-        entries: Vec::new(),
-        cursor: Vec::new(),
+        entries: entries.clone(),
+        cursor: vec![4],
         digest: [1; 32],
-        updated_at_ms: 0,
+        updated_at_ms: 5,
     };
-    let answer = IoResult::Child(ChildOutcome::new(Ok::<_, ManifestError>(manifest.clone())));
+    let header = ManifestHeader {
+        placement: placement(),
+        holder: node(1),
+        digest: [1; 32],
+        updated_at_ms: 5,
+        entry_count: 2,
+        entry_digest: manifest_entry_digest(&entries),
+    };
+    let answer = IoResult::Child(ChildOutcome::new(Ok::<_, ManifestError>(manifest)));
     assert_eq!(
         operation.next(answer),
-        Ok(Next::Done(ManifestAnswer::Manifest(Box::new(manifest))))
+        Ok(Next::Done(ManifestAnswer::Manifest(Box::new(header))))
     );
 }

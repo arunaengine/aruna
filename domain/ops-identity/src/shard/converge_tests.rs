@@ -39,11 +39,23 @@ fn manifest(digest: u8) -> ShardManifest {
     }
 }
 
+/// The header of a co-holder's manifest as a fetch returns it.
 fn fetched(digest: u8) -> IoResult {
+    let header = ManifestHeader::new(&manifest(digest));
+    child(Ok::<_, ManifestError>(header))
+}
+
+/// The local manifest as its assembly returns it.
+fn assembled(digest: u8) -> IoResult {
     child(Ok::<_, ManifestError>(manifest(digest)))
 }
 
 fn unavailable() -> IoResult {
+    let down = ManifestError("down".to_string());
+    child(Err::<ManifestHeader, _>(down))
+}
+
+fn unassembled() -> IoResult {
     child(Err::<ShardManifest, _>(ManifestError("down".to_string())))
 }
 
@@ -76,7 +88,7 @@ fn compared(remote: u8, local: u8, required: Option<irokle::ActorClock>) -> Conv
     let mut operation = converging(required);
     assert!(runs_child(operation.next(fetched(remote))));
     assert_eq!(
-        shard_effect(operation.next(fetched(local))),
+        shard_effect(operation.next(assembled(local))),
         ShardNetEffect::Existing(vec![topic()])
     );
     operation
@@ -107,6 +119,21 @@ fn missing_genesis_pulls() {
 #[test]
 fn different_digests_pull() {
     assert_eq!(compared(1, 2, None).next(topic_known()), pull_from(node(2)));
+}
+
+// Equal topic digests over different entries still differ, so the co-holder's events are pulled.
+#[test]
+fn different_entries_pull() {
+    let mut operation = converging(None);
+    let mut header = ManifestHeader::new(&manifest(1));
+    header.entry_digest[0] ^= 1;
+    let remote = child(Ok::<_, ManifestError>(header));
+    assert!(runs_child(operation.next(remote)));
+    assert_eq!(
+        shard_effect(operation.next(assembled(1))),
+        ShardNetEffect::Existing(vec![topic()])
+    );
+    assert_eq!(operation.next(topic_known()), pull_from(node(2)));
 }
 
 #[test]
@@ -149,7 +176,7 @@ fn all_fetches_failed() {
 fn local_failure_stops() {
     let mut operation = converging(None);
     operation.next(fetched(1)).unwrap();
-    assert_eq!(operation.next(unavailable()), Ok(Next::Done(None)));
+    assert_eq!(operation.next(unassembled()), Ok(Next::Done(None)));
 }
 
 /// Runs one failed comparison up to the fetch that follows the pull.
@@ -173,7 +200,7 @@ fn attempts_are_bounded() {
         after_pull(&mut operation);
         assert!(runs_child(operation.next(fetched(1))));
         assert_eq!(operation.holder, Some(node(2)));
-        operation.next(fetched(2)).unwrap();
+        operation.next(assembled(2)).unwrap();
     }
     after_pull(&mut operation);
     assert!(runs_child(operation.next(fetched(1))));
@@ -231,7 +258,7 @@ fn sole_with_genesis() -> VerifyShardOperation {
 #[test]
 fn sole_holder_marked() {
     let mut operation = sole_with_genesis();
-    assert!(runs_child(operation.next(fetched(1))));
+    assert!(runs_child(operation.next(assembled(1))));
     assert_eq!(operation.against, None);
     assert_eq!(
         operation.next(marker_written()),
@@ -242,7 +269,7 @@ fn sole_holder_marked() {
 #[test]
 fn sole_failure_open() {
     assert_eq!(
-        sole_with_genesis().next(unavailable()),
+        sole_with_genesis().next(unassembled()),
         Ok(Next::Done(ShardVerdict::Open))
     );
 }

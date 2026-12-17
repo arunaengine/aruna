@@ -112,7 +112,7 @@ async fn run_effect(effect: ShardNetEffect, net: &NetHandle) -> ShardNetEvent {
             realm_id,
             placement,
         } => ShardNetEvent::Manifest(
-            net.fetch_shard_manifest(peer, realm_id, placement)
+            net.fetch_manifest_header(peer, realm_id, placement)
                 .await
                 .map(Box::new),
         ),

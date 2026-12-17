@@ -911,7 +911,8 @@ pub enum ShardNetEvent {
     },
     Root(Result<[u8; 32], String>),
     Proof(crate::structs::placement::transition::CompletionProof),
-    Manifest(Result<Box<crate::document::ShardManifest>, String>),
+    /// A co-holder's manifest header, or why it was not fetched.
+    Manifest(Result<Box<crate::document::ManifestHeader>, String>),
 }
 
 /// The answer to one realm config catch-up step.
