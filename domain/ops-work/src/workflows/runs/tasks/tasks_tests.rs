@@ -900,6 +900,7 @@ fn follows_child_here() {
     };
     let submit = SubmitExternalOperation::new(submission, Some(ingress()))
         .disallow_encrypted(true)
+        .with_writer(Some(OutputWriter::submitter(creator_auth(&run))))
         .local_family(true);
     let submitted = task.next(IoResult::Values(vec![None]));
     assert_eq!(submitted, Ok(Next::Call(IoCall::child(submit))));
