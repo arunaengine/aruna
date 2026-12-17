@@ -1462,6 +1462,7 @@ fn publication_keeps_source() {
     )))
     .unwrap();
     op.next(row(None)).unwrap();
+    op.next(row(None)).unwrap();
     let manifest = op.manifest.expect("manifest built");
     assert_eq!(manifest.distribution, Some(publication));
     let source = manifest.source.expect("reference binding");
@@ -1513,6 +1514,7 @@ fn page_matches_single() {
     op.first().unwrap();
     op.next(row(Some(version.to_bytes().unwrap().into())))
         .unwrap();
+    op.next(row(None)).unwrap();
     op.next(row(Some(head.to_bytes().unwrap().into()))).unwrap();
     let single = op.manifest.expect("manifest built");
     let job = BlobJobRecord::new(input, Some(false), 0, Ulid::generate());
