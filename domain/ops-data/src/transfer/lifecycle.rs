@@ -1936,6 +1936,102 @@ mod tests {
         assert!(!has_row(&node.handle, version).await);
     }
 
+    #[tokio::test]
+    async fn stored_versions_survive() {
+        // Real versions of one key span two inventory pages. A reclaim stopped after the first
+        // page and the range's return leave the key its head pointer and current version.
+        use crate::distribution::test_store::{get, has_row};
+        use crate::s3::object::put::{PutObjectConfig, PutObjectInput, PutObjectOperation};
+        use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE};
+        use aruna_core::stream::BackendStream;
+        use aruna_core::structs::storage::blob::{BlobHeadKey, CurrentVersionPointer, VersionKey};
+        use aruna_core::structs::storage::distribution::inventory::head_position;
+        use aruna_core::structs::storage::routing::RoutingSnapshot;
+        use aruna_core::user::id::UserId;
+        let blobs = tempfile::tempdir().unwrap();
+        let mut node = Returning::new().await;
+        node.context = blob_context(&node.handle, blobs.path()).await;
+        let (set_id, group_id) = (node.record.set_id(), node.record.config.owner_group);
+        node.install(&node.record).await;
+        node.admit(Vec::new()).await.unwrap();
+        let user_id = UserId::local(Ulid::from_bytes([8; 16]), realm());
+        let mut versions = Vec::new();
+        for _ in 0..70 {
+            let stream = tokio_util::io::ReaderStream::new(&b"data"[..]);
+            let request = PutObjectInput {
+                bucket: "spire".to_string(),
+                key: "k".to_string(),
+                content_length: Some(4),
+                body: Some(BackendStream::new(stream)),
+            };
+            let put = PutObjectOperation::new(PutObjectConfig {
+                user_id,
+                group_id,
+                realm_id: realm(),
+                node_id: secret(1).public(),
+                request,
+                expected_checksums: Vec::new(),
+                checksum_type: None,
+                exists: false,
+                version_source: None,
+                preassigned_version_id: None,
+                quota_ceiling: None,
+                routing: RoutingSnapshot::single(group_id),
+            });
+            versions.push(drive(put, &node.context).await.unwrap().version_id);
+        }
+        node.fence(1).await;
+        node.install(&node.away()).await;
+        // The open uploads, then the first page: the head, the current version and 62 older.
+        assert_eq!(node.reclaim(2).await, Left::Waiting);
+        node.install(&node.back()).await;
+        let left = node.reclaim(64).await;
+        assert_eq!(left, Left::Settled, "the return ends the reclaim");
+        let stored = async |version_id: Ulid| {
+            let key = VersionKey::new("spire", "k", version_id).to_bytes().unwrap();
+            get(&node.handle, BLOB_VERSIONS_KEYSPACE, key).await.is_some()
+        };
+        let current = stored(versions[69]).await;
+        assert!(current, "the current version stays");
+        let purged = !stored(versions[68]).await;
+        assert!(purged, "an older version of the first page is purged");
+        let kept = stored(versions[0]).await;
+        assert!(kept, "the versions of the next page stay");
+        let head = BlobHeadKey::new("spire", "k").to_bytes().unwrap();
+        let pointer = get(&node.handle, BLOB_HEAD_KEYSPACE, head).await.unwrap();
+        let pointer = CurrentVersionPointer::from_bytes(&pointer).unwrap();
+        let named = pointer.version_id;
+        assert_eq!(named, versions[69], "the head pointer names it");
+        let inventory = has_row(&node.handle, head_position(set_id, "k")).await;
+        assert!(inventory, "the inventory head stays");
+    }
+
+    /// A context over `handle` with a file system blob store below `root`, as puts need.
+    async fn blob_context(
+        handle: &aruna_storage::storage::handle::StorageHandle,
+        root: &std::path::Path,
+    ) -> aruna_runner::driver::DriverContext {
+        use aruna_blob::blob::BlobHandler;
+        use aruna_core::structs::storage::blob::{Backend, BackendConfig};
+        let local = aruna_runner::testing::local_net();
+        let net = aruna_p2p::NetHandle::new(local, handle.clone()).await.unwrap();
+        let config = BackendConfig {
+            backend_type: Backend::FileSystem,
+            bucket_prefix: Some("aruna_".to_string()),
+            max_bucket_size: Some(100000),
+            multipart_bucket: Some("multipart".to_string()),
+            root: root.to_str().unwrap().to_string(),
+            service_config: std::collections::HashMap::new(),
+            timeouts: Default::default(),
+        };
+        let blob = BlobHandler::new(config, handle.clone(), net.clone()).await;
+        aruna_runner::driver::DriverContext {
+            net_handle: Some(net),
+            blob_handle: Some(blob.unwrap()),
+            ..crate::distribution::test_store::context(handle)
+        }
+    }
+
     #[test]
     fn reclaim_skips_return() {
         // Under the set's hold the reclaim reads the record before each page: a range the member
