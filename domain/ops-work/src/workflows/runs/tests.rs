@@ -1172,7 +1172,10 @@ fn keeps_failed_stop() {
     assert!(matches!(marking, Ok(Next::Call(_))), "{marking:?}");
     record.state = RunState::Cancelling;
     let parent = cancel.next(child(Ok::<_, CatalogError>(record.clone())));
-    assert!(matches!(parent, Ok(Next::Call(IoCall::Child(_)))), "{parent:?}");
+    assert!(
+        matches!(parent, Ok(Next::Call(IoCall::Child(_)))),
+        "{parent:?}"
+    );
     let ended = CancelReport {
         outcome: CancelJobOutcome::NotFound,
         running: Vec::new(),
@@ -1188,10 +1191,16 @@ fn keeps_failed_stop() {
         })
         .into();
     let first = cancel.next(child(Ok::<_, CatalogError>(children)));
-    assert!(matches!(first, Ok(Next::Call(IoCall::Child(_)))), "{first:?}");
+    assert!(
+        matches!(first, Ok(Next::Call(IoCall::Child(_)))),
+        "{first:?}"
+    );
     let refused = Err::<Option<()>, _>(JobRouteError::Unavailable("down".into()));
     let second = cancel.next(child(refused));
-    assert!(matches!(second, Ok(Next::Call(IoCall::Child(_)))), "{second:?}");
+    assert!(
+        matches!(second, Ok(Next::Call(IoCall::Child(_)))),
+        "{second:?}"
+    );
     let answer = cancel.next(child(Ok::<Option<()>, JobRouteError>(Some(()))));
     assert!(
         matches!(answer, Err(CatalogError::Unavailable(_))),

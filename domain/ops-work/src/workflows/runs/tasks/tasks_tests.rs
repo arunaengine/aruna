@@ -1064,16 +1064,21 @@ fn stop_reaches_executor() {
     assert!(matches!(stop.first(), Ok(Next::Call(IoCall::Child(_)))));
     let auth = creator_auth(&run);
     let token = AuthToken::internal(auth.clone());
-    let family_cancel = || {
-        CancelFamilyOperation::new(&auth, fixture.job_id, Some(token.clone()), Some(serving), 0)
-    };
+    let family_cancel =
+        || CancelFamilyOperation::new(&auth, fixture.job_id, Some(token.clone()), Some(serving), 0);
     let tasks = child(Ok::<_, CatalogError>(vec![stored]));
-    assert_eq!(stop.next(tasks), Ok(Next::Call(IoCall::child(family_cancel()))));
+    assert_eq!(
+        stop.next(tasks),
+        Ok(Next::Call(IoCall::child(family_cancel())))
+    );
 
     let mut cancel = family_cancel();
     assert!(matches!(cancel.first(), Ok(Next::Call(IoCall::Child(_)))));
     let alias = child(Ok::<_, JobRouteError>(Some(fixture.family())));
-    assert!(matches!(cancel.next(alias), Ok(Next::Call(IoCall::Child(_)))));
+    assert!(matches!(
+        cancel.next(alias),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
     let executor = node(9);
     let mut running = projection(&fixture, executor, Vec::new());
     running.state = LogicalJobState::Running;
@@ -1086,9 +1091,15 @@ fn stop_reaches_executor() {
         cached: false,
     };
     let view = child(Ok::<_, JobRouteError>(Some((projected, fixture.spec()))));
-    assert!(matches!(cancel.next(view), Ok(Next::Call(IoCall::Child(_)))));
+    assert!(matches!(
+        cancel.next(view),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
     let published = child(Ok::<(), JobRouteError>(()));
-    assert!(matches!(cancel.next(published), Ok(Next::Call(IoCall::Child(_)))));
+    assert!(matches!(
+        cancel.next(published),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
     let request = JobRequest::Cancel {
         auth_token: token.clone(),
         job_id: fixture.job_id,
