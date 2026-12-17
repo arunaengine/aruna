@@ -212,7 +212,8 @@ impl PullFamilyOperation {
         if holders.contains(&local) {
             return None;
         }
-        holders.rotate_left(turn.checked_rem(holders.len()).unwrap_or(0));
+        let offset = turn.checked_rem(holders.len()).unwrap_or(0);
+        holders.rotate_left(offset);
         holders.truncate(MAX_RECORD_HOLDERS);
         Some(Self {
             fetch: Some(FetchFamilyOperation::new(
