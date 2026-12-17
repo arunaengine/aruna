@@ -194,7 +194,7 @@ pub async fn probe_outbox_lag(
             iter_page(storage, SYNC_OUTBOX_KEYSPACE, start_after.take(), limit).await?;
         depth += rows.len();
         for (key, value) in &rows {
-            let record_ms = match row_age(key, value) {
+            let record_ms = match row_age(key, value, oldest_record_ms) {
                 RowAge::Enqueued(record_ms) => record_ms,
                 RowAge::Unknown => {
                     skipped_rows += 1;
@@ -373,18 +373,23 @@ enum RowAge {
     Undated,
 }
 
-/// The enqueue time of an outbox row. Upsert and delete keys hold a minted ULID. Admin rows are
-/// decoded: a recovered row was enqueued at its incarnation, and a distribution row an older
-/// release queued under its event's hashed id holds no time.
-fn row_age(key: &[u8], value: &[u8]) -> RowAge {
+/// The enqueue time of an outbox row: its incarnation when recovery queued it again, else the
+/// minted ULID of its key. A distribution row an older release queued under its event's hashed
+/// id holds no time.
+fn row_age(key: &[u8], value: &[u8], oldest_ms: Option<u64>) -> RowAge {
     let Some(key_ms) = outbox_enqueued_ms(key) else {
         return RowAge::Unknown;
     };
-    if !key.starts_with(ADMIN_PREFIX) {
+    let admin = key.starts_with(ADMIN_PREFIX);
+    // Upsert rows can hold whole documents, so only a row that may be the oldest is decoded.
+    if !admin && oldest_ms.is_some_and(|oldest| oldest <= key_ms) {
         return RowAge::Enqueued(key_ms);
     }
     let Ok(record) = postcard::from_bytes::<DocumentOutboxRecord>(value) else {
-        return RowAge::Undated;
+        return match admin {
+            true => RowAge::Undated,
+            false => RowAge::Enqueued(key_ms),
+        };
     };
     if let Some(incarnation) = record.incarnation {
         return RowAge::Enqueued(incarnation.timestamp_ms());
