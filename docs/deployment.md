@@ -682,9 +682,11 @@ restored `.env`.
    `GET /api/v1/data/buckets/{bucket}/storage/check` to confirm nothing is missing.
 5. A restored node launches and resubmits no compute: it keeps its start fence, advertises compute
    as draining and logs a warning at each start. An executor may have run a job after the backup,
-   so first cancel each job that must not run again with
-   `POST /api/v1/compute/jobs/{job_id}/cancel`. Then send `POST /api/v1/compute/drain` with
-   `{"draining": false}`; the fence lifts at the next realm config catch-up, within five minutes.
+   so its submitters first cancel each job that must not run again with
+   `POST /api/v1/compute/jobs/{job_id}/cancel` and confirm it; the fence stays while that is open.
+   Then an operator with WRITE on the realm configuration sends `POST /api/v1/compute/drain` with
+   `{"draining": false}`. The fence lifts at the node's next successful catch-up with its
+   management peers.
 
 ### Upgrading to a new pinned release
 
