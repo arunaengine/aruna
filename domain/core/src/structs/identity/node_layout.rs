@@ -4,7 +4,7 @@
 
 /// The layout of the rows, keys and keyspaces this build reads and writes. Raise it in the change
 /// that alters a stored row shape, a key layout or a keyspace, with its `migrate` step and test.
-pub const LAYOUT_NUMBER: u32 = 2;
+pub const LAYOUT_NUMBER: u32 = 3;
 
 /// The row of the node state keyspace that holds the layout number. No sync path reads it.
 pub const LAYOUT_ROW: &[u8] = b"layout_number";

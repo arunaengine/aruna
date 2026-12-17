@@ -91,6 +91,7 @@ mod history;
 mod info_topics;
 mod installs;
 mod jobs;
+mod layout_three;
 mod layouts;
 mod mappings;
 pub(crate) mod node_layout;
@@ -942,6 +943,7 @@ fn run_steps(
         &[TASK_ROW],
         &mut unknown_rows,
     )?;
+    layout_three::upgrade(&db)?;
     // Last, and only after a clean run: unknown rows or unopened secrets keep the old number.
     let layout_after = if unknown_rows.is_empty() && secrets_skipped.is_empty() {
         Some(node_layout::write_layout(&db, layout_before)?)
