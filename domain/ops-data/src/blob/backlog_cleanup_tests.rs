@@ -750,7 +750,10 @@ fn sweep_reaches_later() {
         next: cursor.clone(),
     });
     for _ in 0..CLEANUP_PAGE_SIZE {
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))), "every stale upload is tried");
+        assert!(
+            matches!(turn, Ok(Next::Call(IoCall::Child(_)))),
+            "every stale upload is tried"
+        );
         turn = sweep.next(failed());
     }
     let Ok(Next::Call(IoCall::Page { space, after, .. })) = turn else {
@@ -763,6 +766,9 @@ fn sweep_reaches_later() {
     });
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
     let aborting = sweep.aborting.as_ref().map(|(upload_id, _)| *upload_id);
-    assert_eq!(aborting, Some(Ulid::from_parts(CLEANUP_PAGE_SIZE as u64, 1)));
+    assert_eq!(
+        aborting,
+        Some(Ulid::from_parts(CLEANUP_PAGE_SIZE as u64, 1))
+    );
     assert_eq!(sweep.outcome.failed, CLEANUP_PAGE_SIZE);
 }
