@@ -784,7 +784,8 @@ impl ReplicateObjectOperation {
             .as_ref()
             .zip(fingerprint.as_ref())
             .is_some_and(|(value, fingerprint)| value.as_ref() == fingerprint);
-        if unchanged {
+        // A backfill asks the target anyway: the row cannot tell whether its copy still exists.
+        if unchanged && self.request.mode == ReplicationMode::Live {
             return self.skip_version();
         }
         if self.preserve_reference {

@@ -11,9 +11,12 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
-use aruna_core::calls::{IoCall, IoError};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::{ConversionError, StorageError};
-use aruna_core::keyspaces::{RELATIONSHIP_IN_KEYSPACE, RELATIONSHIP_OUT_KEYSPACE};
+use aruna_core::keyspaces::{
+    RELATIONSHIP_IN_KEYSPACE, RELATIONSHIP_OUT_KEYSPACE, SYNC_REFERENCE_KEYSPACE,
+};
+use aruna_core::operation::Operation;
 use aruna_core::rows::PrefixPages;
 use aruna_core::structs::sync_relationship::{
     SyncRelationship, sync_relationship_key, sync_relationship_prefix,
@@ -21,6 +24,7 @@ use aruna_core::structs::sync_relationship::{
 use aruna_core::types::{Key, Value};
 use byteview::ByteView;
 use thiserror::Error;
+use ulid::Ulid;
 
 const RELATIONSHIP_PAGE_SIZE: usize = 128;
 
@@ -69,6 +73,65 @@ impl From<IoError> for SyncRelationshipError {
             other => Self::Io(other),
         }
     }
+}
+
+/// Deletes the reference fingerprints the source keeps for one relationship, a page at a time,
+/// before its outgoing record goes.
+#[derive(Debug, PartialEq)]
+struct ClearFingerprintsOperation {
+    pages: PrefixPages,
+    deleting: bool,
+}
+
+impl Operation for ClearFingerprintsOperation {
+    type Output = ();
+    type Error = SyncRelationshipError;
+
+    fn first(&mut self) -> Result<Next<()>, SyncRelationshipError> {
+        Ok(Next::Call(self.pages.call()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, SyncRelationshipError> {
+        if std::mem::take(&mut self.deleting) {
+            result.done()?;
+        } else {
+            let rows = self.pages.take(result)?;
+            if !rows.is_empty() {
+                self.deleting = true;
+                let keys = (rows.into_iter())
+                    .map(|(key, _)| (SYNC_REFERENCE_KEYSPACE, key))
+                    .collect();
+                return Ok(Next::Call(IoCall::Delete(keys)));
+            }
+        }
+        match self.pages.done() {
+            true => Ok(Next::Done(())),
+            false => Ok(Next::Call(self.pages.call())),
+        }
+    }
+}
+
+impl ClearFingerprintsOperation {
+    fn new(relationship_id: Ulid) -> Self {
+        let prefix = relationship_id.to_bytes().to_vec();
+        Self {
+            pages: PrefixPages::new(SYNC_REFERENCE_KEYSPACE, prefix, RELATIONSHIP_PAGE_SIZE),
+            deleting: false,
+        }
+    }
+}
+
+/// Answers a removal: the held `record` call follows the cleared fingerprints, then it ends.
+fn record_step(
+    record: &mut Option<IoCall>,
+    result: IoResult,
+) -> Result<Next<()>, SyncRelationshipError> {
+    if let Some(record) = record.take() {
+        result.child::<(), SyncRelationshipError>()??;
+        return Ok(Next::Call(record));
+    }
+    result.done()?;
+    Ok(Next::Done(()))
 }
 
 fn same_create_identity(left: &SyncRelationship, right: &SyncRelationship) -> bool {
