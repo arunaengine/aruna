@@ -1879,9 +1879,15 @@ mod tests {
             let row = Some(Value::from(fence.to_bytes().unwrap()));
             let answer = IoResult::Child(ChildOutcome::new(Ok::<_, PurgeError>(row)));
             // The fence's transfer is closed, so its kept imports go first.
-            assert!(matches!(reclaim.next(answer), Ok(Next::Call(IoCall::Child(_)))));
+            assert!(matches!(
+                reclaim.next(answer),
+                Ok(Next::Call(IoCall::Child(_)))
+            ));
             let dropped = IoResult::Child(ChildOutcome::new(Ok::<(), PurgeError>(())));
-            assert!(matches!(reclaim.next(dropped), Ok(Next::Call(IoCall::Child(_)))));
+            assert!(matches!(
+                reclaim.next(dropped),
+                Ok(Next::Call(IoCall::Child(_)))
+            ));
         };
         let mut reclaim = ReclaimOperation::new(scope.clone(), 4);
         let hold = Some(HoldScope::DistributionSet(held.set_id()));
