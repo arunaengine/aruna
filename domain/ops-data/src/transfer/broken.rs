@@ -624,7 +624,10 @@ impl OtherCopiesOperation {
                 let row = row.filter(|row| Some(row) != self.location.as_ref());
                 self.probes.extend(row.map(Probe::Row));
             }
-            let Some(VersionOrigin::Storage { backend_id, key, .. }) = version.origin else {
+            let Some(VersionOrigin::Storage {
+                backend_id, key, ..
+            }) = version.origin
+            else {
                 continue;
             };
             if !self.own_file(backend_id, &key) {
@@ -735,7 +738,9 @@ impl Operation for ProbeCopyOperation {
             }
             ProbeStep::Records => {
                 let Probe::Origin {
-                    backend_id, version_id, ..
+                    backend_id,
+                    version_id,
+                    ..
                 } = &self.probe
                 else {
                     return Err(MigrationError::failed("records read for another probe"));
@@ -1049,7 +1054,10 @@ mod tests {
             })
             .collect();
         let turn = copies.next(IoResult::Page { rows, next: None });
-        let ids: Vec<Ulid> = ids.iter().map(|seed| Ulid::from_bytes([*seed; 16])).collect();
+        let ids: Vec<Ulid> = ids
+            .iter()
+            .map(|seed| Ulid::from_bytes([*seed; 16]))
+            .collect();
         let place = ("bucket", "genes/a.faa");
         let lookup = SecondCopiesOperation::for_rules(&[import_rule()], place, &ids);
         assert_eq!(turn, Ok(Next::Call(IoCall::child(lookup.unwrap()))));
@@ -1337,7 +1345,9 @@ mod tests {
     #[test]
     fn row_file_absent() {
         let other = location("raw/a.faa", 2);
-        let row = linked_version(EncodingClass::Raw, None).location_key().unwrap();
+        let row = linked_version(EncodingClass::Raw, None)
+            .location_key()
+            .unwrap();
         let mut probe = ProbeCopyOperation::new(Probe::Row(row), &[], None);
         assert!(matches!(probe.first(), Ok(Next::Call(IoCall::Read(_)))));
         let file = Value::from(other.to_bytes().unwrap());
