@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use aruna_core::document::DocumentOutboxRecord;
 use aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE;
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::storage::distribution::presets::replica_layout;
@@ -10,6 +11,7 @@ use aruna_core::structs::storage::distribution::snapshot::install;
 use aruna_core::structs::storage::distribution::statement::{SetRoot, Statement, StatementKind};
 use aruna_core::structs::storage::distribution::{DistributionConfig, DistributionSettings};
 use aruna_core::types::Value;
+use aruna_ops_identity::sync::outbox::record::outbox_key;
 
 const PUBLISHER: u8 = 1;
 
@@ -161,7 +163,9 @@ fn authorized(allowed: bool) -> IoResult {
 
 #[test]
 fn head_outbox_atomic() {
+    let now_ms = 1_750_000_000_000;
     let mut operation = operation(PUBLISHER, create());
+    operation.stamp(now_ms);
     let check = begin(&mut operation, [None, None, Some(config_value()), None]);
     assert!(matches!(check, Ok(Next::Call(IoCall::Read(_)))));
     let sign = operation.next(authorized(true));
@@ -180,6 +184,16 @@ fn head_outbox_atomic() {
             aruna_core::keyspaces::NODE_STATS_KEYSPACE
         ]
     );
+    // The outbox row has its own id at the enqueue time; the event keeps the revision's id.
+    let (_, key, value) = &writes[3];
+    let record: DocumentOutboxRecord = postcard::from_bytes(value.as_ref()).unwrap();
+    assert_eq!(key, &outbox_key(&record));
+    assert_eq!(record.outbox_id.timestamp_ms(), now_ms);
+    let DocumentOutboxEvent::AdminOperation { event, .. } = &record.event else {
+        panic!("expected an admin outbox record");
+    };
+    assert_eq!(event.event_id, revision_event(root().set_id(), 1));
+    assert_ne!(record.outbox_id, event.event_id);
     // The record and the publisher's replica share marker commit together.
     let share = aruna_core::structs::storage::usage::dirty_share_key(root().owner_group);
     assert_eq!(writes.last().unwrap().1.as_ref(), share);
