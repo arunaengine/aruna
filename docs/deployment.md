@@ -676,6 +676,9 @@ restored `.env`.
      /run/aruna-doctor restore /srv/aruna/backups/aruna-<timestamp>.bundle /srv/aruna/data-restored
    ```
 
+   The restore raises the heartbeat floor to a value from the wall clock, so peers accept the
+   restored node's heartbeats again; that value is safe when the host clock is about right.
+
 3. Move `/srv/aruna/data-restored` into `/srv/aruna/data` (keeping the old directory aside until
    verified) and start the node with `docker compose up -d`.
 4. On boot, Aruna runs a backing-file check across every bucket. Call
@@ -762,6 +765,9 @@ of another layout in the same way as the node. They work only on a node that has
 they refuse a folder without a node database, such as an empty one, and write nothing there. Check
 `DATABASE_DIR` when they report that no node database was found. `topic purge`,
 `metadata repair-cursor` and `reclaim seed` refuse a database that a newer release wrote.
+`heartbeat repair-floor` refuses it too; it replaces an unreadable heartbeat floor row, which stops
+the node's heartbeats, with a value from the wall clock that is safe when the host clock is about
+right.
 
 #### Upgrading to storage layout 2
 

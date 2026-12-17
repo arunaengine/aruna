@@ -86,6 +86,7 @@ mod compute;
 pub(crate) mod cursor_repair;
 mod families;
 mod federation;
+pub(crate) mod floor_repair;
 mod git;
 mod history;
 mod info_topics;
