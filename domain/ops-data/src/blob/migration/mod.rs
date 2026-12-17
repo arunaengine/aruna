@@ -56,7 +56,7 @@ use crate::s3::object::put::plain::{
     PlainRecord, intent_rows, owner_call, path_owned, same_name_path,
 };
 use crate::s3::usage::{StoredDelta, UsageCounterUpdate, UsageUpdateError};
-use aruna_core::managed_copy::{ManagedCopyError, check_old_copy};
+use aruna_core::managed_copy::ManagedCopyError;
 use aruna_core::structs::storage::cleanup::schedule_cleanup_effect;
 use aruna_ops_identity::groups::backends::{BackendFenceError, RecordReadError, backend_key};
 use aruna_ops_identity::groups::storage_routing::routing_key;
@@ -1188,13 +1188,7 @@ impl MigrateVersionOperation {
     /// serve; the placement the gate admitted stays the same, since the backend does not change.
     /// A copy that cannot serve yet fails, so a retry pass moves it after revalidation.
     fn handle_copy(&mut self, values: Vec<Option<Value>>) -> Turn {
-        let mut values = values.into_iter();
-        let (copy, stored) = (values.next().flatten(), values.next().flatten());
-        self.copy = Some(check_old_copy(
-            copy.as_deref(),
-            stored.as_deref(),
-            self.old.as_ref(),
-        )?);
+        self.copy = Some(shared::old_copy(values, self.old.as_ref())?);
         self.read_target()
     }
 

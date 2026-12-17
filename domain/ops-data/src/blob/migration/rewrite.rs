@@ -15,7 +15,7 @@ use aruna_core::keyspaces::{
     BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE,
     MANAGED_COPY_KEYSPACE, TRANSITION_KEYSPACE,
 };
-use aruna_core::managed_copy::{ManagedCopyError, check_old_copy};
+use aruna_core::managed_copy::ManagedCopyError;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{StagedCall, outside_answer, read_row};
 use aruna_core::structs::identity::realm::{QuotaConfig, RealmId};
@@ -453,13 +453,7 @@ impl RewriteVersionOperation {
 
     /// A governed version moves only while its registration names the old copy and may serve.
     fn handle_copy(&mut self, values: Vec<Option<Value>>) -> Step {
-        let mut values = values.into_iter();
-        let (copy, stored) = (values.next().flatten(), values.next().flatten());
-        self.copy = Some(check_old_copy(
-            copy.as_deref(),
-            stored.as_deref(),
-            self.old.as_ref(),
-        )?);
+        self.copy = Some(super::shared::old_copy(values, self.old.as_ref())?);
         self.read_target()
     }
 
