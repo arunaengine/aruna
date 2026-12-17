@@ -653,6 +653,7 @@ fn run_record(restrictions: Option<Vec<PathRestriction>>) -> WorkflowRunRecord {
         limits: None,
         automation: None,
         applet: None,
+        session: None,
     }
 }
 
