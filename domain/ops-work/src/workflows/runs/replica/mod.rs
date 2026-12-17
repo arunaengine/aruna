@@ -70,14 +70,15 @@ pub fn record_holders(
 }
 
 /// The note a run gets on `local` when another node coordinates it, it has not ended and its
-/// coordinator is not among the `heard` nodes with a fresh heartbeat: this node holds only a
-/// copy, which its owner or a realm admin may resume here.
+/// coordinator is not among the `heard` nodes with a fresh heartbeat (`None` while not yet known):
+/// this node holds only a copy, which its owner or a realm admin may resume here.
 pub fn replica_note(
     record: &WorkflowRunRecord,
     local: NodeId,
-    heard: &BTreeSet<NodeId>,
+    heard: Option<&BTreeSet<NodeId>>,
 ) -> Option<&'static str> {
-    let away = record.node_id != local && !heard.contains(&record.node_id);
+    let silent = heard.is_some_and(|heard| !heard.contains(&record.node_id));
+    let away = record.node_id != local && silent;
     (away && record.state.is_active()).then_some(UNREACHABLE)
 }
 

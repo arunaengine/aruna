@@ -49,8 +49,8 @@ pub struct FollowRunOperation {
     token: Option<AuthToken>,
     node: (NodeId, RealmId),
     disabled_features: BTreeSet<Feature>,
-    /// The nodes with a fresh heartbeat, as the caller saw them.
-    heard: BTreeSet<NodeId>,
+    /// The nodes with a fresh heartbeat, as the caller saw them; `None` while not yet known.
+    heard: Option<BTreeSet<NodeId>>,
     source: Ulid,
     follow: Follow,
     step: FollowStep,
@@ -184,7 +184,7 @@ impl FollowRunOperation {
             token: None,
             node,
             disabled_features: BTreeSet::new(),
-            heard: BTreeSet::new(),
+            heard: Some(BTreeSet::new()),
             source,
             follow,
             step: FollowStep::Access,
@@ -196,9 +196,9 @@ impl FollowRunOperation {
         self
     }
 
-    /// Names the nodes with a fresh heartbeat; a copy whose coordinator is one of them is not
-    /// resumed here.
-    pub fn with_heard(mut self, heard: BTreeSet<NodeId>) -> Self {
+    /// Names the nodes with a fresh heartbeat, `None` while not yet known; a copy whose
+    /// coordinator is or may be one of them is not resumed here.
+    pub fn with_heard(mut self, heard: Option<BTreeSet<NodeId>>) -> Self {
         self.heard = heard;
         self
     }
@@ -269,8 +269,9 @@ impl FollowRunOperation {
                 source.state.as_str()
             )));
         }
-        // A coordinator that still sends heartbeats may run the tasks a new run would repeat.
-        if self.heard.contains(&source.node_id) {
+        // A coordinator that may still be running can run the tasks a new run would repeat.
+        let heard = self.heard.as_ref();
+        if heard.is_none_or(|heard| heard.contains(&source.node_id)) {
             return Err(CatalogError::Conflict(format!(
                 "the run is still {} on node {}; cancel it there or wait for it to end",
                 source.state.as_str(),

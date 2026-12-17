@@ -402,16 +402,16 @@ async fn replicates_workflow_run() -> TestResult<()> {
     let snapshot = drive(RunSnapshotOperation::new(&owner, run_id), &surviving_ctx).await?;
     let (silent, heard) = (BTreeSet::new(), BTreeSet::from([coord.node_id()]));
     let here = surviving.node_id();
-    assert_eq!(replica_note(&snapshot.record, here, &heard), None);
+    assert_eq!(replica_note(&snapshot.record, here, Some(&heard)), None);
     assert_eq!(
-        replica_note(&snapshot.record, here, &silent),
+        replica_note(&snapshot.record, here, Some(&silent)),
         Some(UNREACHABLE)
     );
 
     // While the coordinator sends heartbeats, even the owner cannot resume its run on a holder.
     let surviving_serving = (surviving.node_id(), realm.realm_id);
     let follow = FollowRunOperation::new(&owner, surviving_serving, run_id, Follow::Resume);
-    let refused = drive(follow.with_heard(heard), &surviving_ctx).await;
+    let refused = drive(follow.with_heard(Some(heard)), &surviving_ctx).await;
     let named = coord.node_id().to_string();
     assert!(
         matches!(&refused, Err(CatalogError::Conflict(text)) if text.contains(&named)),

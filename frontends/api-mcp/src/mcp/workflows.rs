@@ -441,7 +441,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Resume an ended workflow run whose coordinator node became unreachable: a new run of the same lineage starts on this node and reuses the cached results of finished tasks. Only the run's owner or a realm admin may resume it, and not while its coordinator node still sends fresh heartbeats. A resume after a real coordinator loss can run tasks again that the lost coordinator had started. Answers the new queued run; follow it with get_workflow_run.",
+        description = "Resume an ended workflow run whose coordinator node became unreachable: a new run of the same lineage starts on this node and reuses the cached results of finished tasks. Only the run's owner or a realm admin may resume it, and not while its coordinator node still sends fresh heartbeats or this node started less than three minutes ago. A resume after a real coordinator loss can run tasks again that the lost coordinator had started. Answers the new queued run; follow it with get_workflow_run.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

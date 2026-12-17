@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use aruna_core::heartbeat::MAX_HEARTBEAT_AGE;
 use aruna_core::secrets::SecretName;
 use aruna_core::structs::execution::workflow_run::{
     RunOutput, RunState, WorkflowRunRecord, WorkflowSecretBinding, WorkflowSecretScope,
@@ -177,20 +178,21 @@ fn noted(body: &mut WorkflowRunBody, note: Option<&str>) {
     body.notice = note.map(str::to_owned);
 }
 
-/// A run the caller just changed, which needed WRITE on its group.
-fn written(record: &WorkflowRunRecord, state: &ServerState) -> WorkflowRunBody {
+/// A run the caller just changed, which needed WRITE on its group and is this node's own.
+fn written(record: &WorkflowRunRecord, here: aruna_core::id::NodeId) -> WorkflowRunBody {
     let mut body = WorkflowRunBody {
         writable: Some(true),
         ..WorkflowRunBody::from(record)
     };
-    let note = replica_note(record, state.get_node_id(), &heard_nodes(state));
-    noted(&mut body, note);
+    noted(&mut body, replica_note(record, here, None));
     body
 }
 
-/// The nodes that sent this node a fresh heartbeat.
-fn heard_nodes(state: &ServerState) -> BTreeSet<aruna_core::id::NodeId> {
-    state.get_ctx().fresh_heartbeats().into_keys().collect()
+/// The nodes that sent this node a fresh heartbeat; `None` until it has been up for one
+/// heartbeat window, as a heartbeat not received yet proves nothing.
+fn heard_nodes(state: &ServerState) -> Option<BTreeSet<aruna_core::id::NodeId>> {
+    let fresh = state.get_ctx().fresh_heartbeats().into_keys().collect();
+    (state.uptime() >= MAX_HEARTBEAT_AGE).then_some(fresh)
 }
 
 fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
@@ -288,7 +290,7 @@ pub async fn start_run(
         .map_err(catalog_error)?;
     Ok((
         StatusCode::ACCEPTED,
-        Json(written(&admitted.record, &state)),
+        Json(written(&admitted.record, state.get_node_id())),
     ))
 }
 
@@ -359,7 +361,7 @@ pub async fn list_runs(
             .map(|record| {
                 let mut body = WorkflowRunBody::from(record);
                 body.writable = Some(page.writable.contains(&record.group_id));
-                noted(&mut body, replica_note(record, here, &heard));
+                noted(&mut body, replica_note(record, here, heard.as_ref()));
                 body
             })
             .collect(),
@@ -414,7 +416,7 @@ pub async fn get_run(
     let read = RunSnapshotOperation::new(&auth, run_id(&run)?);
     let snapshot = drive(read, &state.get_ctx()).await.map_err(catalog_error)?;
     let heard = heard_nodes(&state);
-    let note = replica_note(&snapshot.record, state.get_node_id(), &heard);
+    let note = replica_note(&snapshot.record, state.get_node_id(), heard.as_ref());
     let mut body: RunSnapshotBody = snapshot.into();
     noted(&mut body.run, note);
     Ok(Json(body))
@@ -568,7 +570,10 @@ pub async fn cancel_run(
     Path(run): Path<String>,
 ) -> ServerResult<(StatusCode, Json<WorkflowRunBody>)> {
     let record = cancel(&state, &auth, run_id(&run)?).await?;
-    Ok((StatusCode::ACCEPTED, Json(written(&record, &state))))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(written(&record, state.get_node_id())),
+    ))
 }
 
 /// Cancels a run and stops its running jobs here at once.
@@ -602,6 +607,8 @@ pub(super) async fn cancel(
   `coordinator node unreachable` while it has not ended and that node sends no fresh
   heartbeat. Its owner or a realm admin may resume it there; nothing takes the run over on its
   own, and its output bucket must exist on this node.
+- For three minutes after this node starts it has no heartbeat evidence yet: it shows no such
+  notice and resumes no copy of a run that has not ended.
 - A resume after a real coordinator loss can run tasks again that the lost coordinator had
   started.
 
@@ -611,8 +618,9 @@ pub(super) async fn cancel(
   admin.
 - 404 for an unknown run or one the caller cannot read.
 - 409 while the run is queued, planning, running or cancelling on this node, while the node
-  that coordinates it still sends fresh heartbeats (the message names that node), or with
-  `table_bucket` when the saved output is a table bucket.
+  that coordinates it still sends fresh heartbeats or this node started less than three
+  minutes ago (the message names that node), or with `table_bucket` when the saved output is a
+  table bucket.
 - 503 when this realm server holds no job family shard, so it cannot admit the run's tasks."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
     responses(
@@ -713,5 +721,8 @@ async fn follow(
     let record = drive(follow, &state.get_ctx())
         .await
         .map_err(catalog_error)?;
-    Ok((StatusCode::ACCEPTED, Json(written(&record, state))))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(written(&record, state.get_node_id())),
+    ))
 }
