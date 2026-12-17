@@ -47,7 +47,8 @@ pub(super) const MAX_PRIOR_TRANSFERS: usize = 1;
 /// Rows scanned per page when reclaiming staged replica rows.
 pub(super) const CLEANUP_ROWS: usize = 256;
 
-/// What a replica of an active run shows on a node that is not its coordinator.
+/// What a replica of an active run shows on a node that is not its coordinator, while that
+/// coordinator sends no fresh heartbeat.
 pub const UNREACHABLE: &str = "coordinator node unreachable";
 
 /// The holders of `group_id`'s records other than `local`, in placement order.
@@ -68,10 +69,16 @@ pub fn record_holders(
     holders.into_iter().filter(|node| *node != local).collect()
 }
 
-/// The note a run gets on `local` when another node coordinates it and it has not ended: this
-/// node holds only a copy, which its owner or a realm admin may resume here.
-pub fn replica_note(record: &WorkflowRunRecord, local: NodeId) -> Option<&'static str> {
-    (record.node_id != local && record.state.is_active()).then_some(UNREACHABLE)
+/// The note a run gets on `local` when another node coordinates it, it has not ended and its
+/// coordinator is not among the `heard` nodes with a fresh heartbeat: this node holds only a
+/// copy, which its owner or a realm admin may resume here.
+pub fn replica_note(
+    record: &WorkflowRunRecord,
+    local: NodeId,
+    heard: &BTreeSet<NodeId>,
+) -> Option<&'static str> {
+    let away = record.node_id != local && !heard.contains(&record.node_id);
+    (away && record.state.is_active()).then_some(UNREACHABLE)
 }
 
 pub(super) fn chunk_target(kind: &ChunkKind) -> [u8; 32] {

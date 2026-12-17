@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use aruna_compute::registry::ExecutorRegistry;
@@ -294,7 +294,7 @@ async fn advertise_executor(
 }
 
 /// Replicates an active workflow run and its log pages over real P2P to a group record holder,
-/// shows the unreachable note there, refuses non-owner resume, and resumes the lineage as owner.
+/// refuses resume there while the coordinator is heard or to a non-owner, then resumes as owner.
 #[tokio::test]
 async fn replicates_workflow_run() -> TestResult<()> {
     let realm = Topology::spawn(3, 0, 2).await?;
@@ -400,13 +400,25 @@ async fn replicates_workflow_run() -> TestResult<()> {
     assert_eq!(replica_pages, coord_pages);
 
     let snapshot = drive(RunSnapshotOperation::new(&owner, run_id), &surviving_ctx).await?;
+    let (silent, heard) = (BTreeSet::new(), BTreeSet::from([coord.node_id()]));
+    let here = surviving.node_id();
+    assert_eq!(replica_note(&snapshot.record, here, &heard), None);
     assert_eq!(
-        replica_note(&snapshot.record, surviving.node_id()),
+        replica_note(&snapshot.record, here, &silent),
         Some(UNREACHABLE)
     );
 
-    // Non-owner non-admin group member cannot resume an unreachable run on the surviving holder.
+    // While the coordinator sends heartbeats, even the owner cannot resume its run on a holder.
     let surviving_serving = (surviving.node_id(), realm.realm_id);
+    let follow = FollowRunOperation::new(&owner, surviving_serving, run_id, Follow::Resume);
+    let refused = drive(follow.with_heard(heard), &surviving_ctx).await;
+    let named = coord.node_id().to_string();
+    assert!(
+        matches!(&refused, Err(CatalogError::Conflict(text)) if text.contains(&named)),
+        "{refused:?}"
+    );
+
+    // Non-owner non-admin group member cannot resume an unreachable run on the surviving holder.
     let refused = drive(
         FollowRunOperation::new(&other, surviving_serving, run_id, Follow::Resume),
         &surviving_ctx,
