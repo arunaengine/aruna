@@ -2134,6 +2134,36 @@ fn registered_commits_nothing() {
 }
 
 #[test]
+fn sealed_retry_replays() {
+    // A sealed table file retry has its own location key: the head's copy answers it only when
+    // the transaction finds the copy the backend confirmed before publication.
+    use aruna_core::structs::storage::encryption::BucketKeyRef;
+    use aruna_core::structs::storage::table_bucket::{TableClass, TableWrite};
+    for confirmed in [true, false] {
+        let written = hashed(test_location(UserId::default()));
+        let mut child = publishing(config(), written).create_only();
+        child.table = Some(TableWrite {
+            class: TableClass::DataOrMetadata,
+            incarnation: 1,
+        });
+        child.seal_plan = Some(SealPlan {
+            key: BucketKeyRef::new(Ulid::from_parts(8, 8), 1),
+            public_key: [3; 32],
+            cipher: Default::default(),
+            block_keys: Default::default(),
+            storage_generation: 2,
+        });
+        let head = hashed(test_location(UserId::default()));
+        child.stored_copy = Some(head.clone()).filter(|_| confirmed);
+        (child.state, child.dedup_checked) = (PutObjectState::ReadDedupLocation, true);
+        let turn = child.next(values(vec![Some(head.to_bytes().unwrap().into())]));
+        let next = if confirmed { BLOB_HEAD_KEYSPACE } else { BLOB_LOCATIONS_KEYSPACE };
+        assert_eq!(read_spaces(&turn)[0], next);
+        assert_eq!(child.output.as_ref() == Some(&head), confirmed);
+    }
+}
+
+#[test]
 fn table_retry_replays() {
     // A retried create-only table file write of the live head's bytes answers that head and
     // writes nothing; other bytes under the key stay refused.
