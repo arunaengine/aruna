@@ -581,7 +581,9 @@ impl Operation for SetDeleteOperation {
         let deletion = self.scope.snapshot.lifecycle.deletion.as_ref();
         let deletion = deletion.ok_or(IoError::Unfinished)?;
         let identity = deletion.identity(self.scope.set_id);
-        Ok(Next::Call(self.scope.fence(FenceChange::Delete(identity))))
+        let ranges = self.scope.snapshot.config.ranges.iter();
+        let change = FenceChange::Delete(identity, ranges.map(|r| r.range_id).collect());
+        Ok(Next::Call(self.scope.fence(change)))
     }
 
     fn next(&mut self, result: IoResult) -> Working {
