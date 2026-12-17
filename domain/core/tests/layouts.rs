@@ -588,6 +588,7 @@ fn metadata_rows() -> Vec<Sample> {
 
 /// An execution job with a granted input and the submitter's session, its signed job spec, and a
 /// workflow run that captured the same input as a remote input under its starter's session.
+/// The index rows an insert of the job writes, with a dedup key, are named by their keyspace.
 fn job_rows() -> Vec<Sample> {
     use aruna_core::keyspaces::{FAMILY_RECORD_KEYSPACE, JOB_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
     use aruna_core::structs::execution::job::family::{
@@ -602,6 +603,7 @@ fn job_rows() -> Vec<Sample> {
     use aruna_core::structs::execution::job::local::{JobRecord, job_record_key};
     use aruna_core::structs::execution::job::record_keys::record_key;
     use aruna_core::structs::execution::job::record_rows::to_bytes;
+    use aruna_core::structs::execution::job::rows::job_insert_entries;
     use aruna_core::structs::execution::workflow_run::{
         CacheScope, PrecapturedInput, RunState, WorkflowRunRecord, run_key,
     };
@@ -797,7 +799,18 @@ fn job_rows() -> Vec<Sample> {
     );
     record.captured_inputs = vec![input];
     record.session = Some(session);
-    vec![
+    let mut indexed = record.clone();
+    indexed.dedup_key = Some(b"sample-dedup".to_vec());
+    indexed.plan_digest = Some([0x15; 32]);
+    let index_rows = job_insert_entries(&indexed)
+        .expect("job index rows encode")
+        .into_iter()
+        .filter(|(keyspace, ..)| *keyspace != JOB_KEYSPACE)
+        .map(|(keyspace, key, value)| {
+            let name = format!("execution job in {keyspace}");
+            sample(&name, keyspace, &key, &value)
+        });
+    let mut rows = vec![
         sample(
             "execution job",
             JOB_KEYSPACE,
@@ -816,7 +829,9 @@ fn job_rows() -> Vec<Sample> {
             &run_key(RUN),
             &run.to_bytes().expect("run encodes"),
         ),
-    ]
+    ];
+    rows.extend(index_rows);
+    rows
 }
 
 /// The proof pages of a linked file: an ETag, a page of block hashes, and a changed file.
