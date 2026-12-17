@@ -434,10 +434,13 @@ impl CleanBrokenOperation {
             delete = delete.with_fence(guards, Vec::new());
         }
         let rules = self.rules.clone();
-        let rules = rules.ok_or_else(|| MigrationError::failed("the import rules were not read"))?;
+        let rules =
+            rules.ok_or_else(|| MigrationError::failed("the import rules were not read"))?;
         let copies = OtherCopiesOperation::new(&key, &row.version, rules);
         self.step = CleanStep::Delete(key);
-        Ok(Next::Call(IoCall::child(GuardedDeleteOperation::new(copies, delete))))
+        Ok(Next::Call(IoCall::child(GuardedDeleteOperation::new(
+            copies, delete,
+        ))))
     }
 
     fn handled_row(&mut self, key: &VersionKey) -> Turn<Cleaned> {
