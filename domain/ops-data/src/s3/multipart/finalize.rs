@@ -536,11 +536,17 @@ impl CompleteUploadOperation {
             part_count: self.resolved_parts.len(),
             composite_hashes: self.composite_hashes.clone(),
         };
-        let mut writes = Vec::with_capacity(self.resolved_parts.len() + 1);
+        let mut writes = Vec::with_capacity(self.resolved_parts.len() + 2);
         writes.push((
             OBJECT_METADATA_KEYSPACE,
             MultipartObjectKey::summary(version_id).to_bytes()?.into(),
             summary.to_bytes()?.into(),
+        ));
+        let version = VersionKey::new(&self.input.bucket, &self.input.key, version_id);
+        writes.push((
+            OBJECT_METADATA_KEYSPACE,
+            MultipartObjectKey::owner(version).to_bytes()?.into(),
+            Value::from(Vec::new()),
         ));
         for record in &self.resolved_parts {
             let object_part = MultipartObjectPart {
