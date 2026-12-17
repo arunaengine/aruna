@@ -490,7 +490,7 @@ mod tests {
         assert_eq!(
             refusal_of(SubmitJobError::InvalidWorkspace("absent".to_string())),
             SubmissionRefusal::Invalid {
-                reason: "invalid workspace: absent".to_string()
+                reason: "absent".to_string()
             }
         );
     }
