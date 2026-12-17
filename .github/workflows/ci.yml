@@ -1334,8 +1334,16 @@ jobs:
       - name: Install mold
         if: ${{ !cancelled() }}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends mold
+          # A package index that failed to load leaves mold unknown, so each try loads it again.
+          for attempt in 1 2 3 4 5; do
+            if sudo apt-get update -qq &&
+              sudo apt-get install -y -qq --no-install-recommends mold; then
+              exit 0
+            fi
+            echo "mold install attempt ${attempt} failed" >&2
+            sleep 20
+          done
+          exit 1
 
       # The fuzz targets call entry points that only `--cfg fuzzing` builds, as cargo fuzz does.
       # The kpabe seeds must equal what the fixture writes, so the envelope keeps known answers.
