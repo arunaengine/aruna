@@ -237,7 +237,7 @@ impl CancelFamilyOperation {
     /// repeats the cancel and only the stops run again.
     fn finish(&mut self) -> CancelNext {
         match self.local_failure.take() {
-            Some(error) => Err(unavailable(format!("local runs were not stopped: {error}"))),
+            Some(error) => Err(unavailable(format!("local runs not stopped: {error}"))),
             None => Ok(Next::Done(Some(()))),
         }
     }
@@ -1131,15 +1131,17 @@ mod tests {
     /// The family as read after its cancel was admitted.
     fn projected(family: &Family) -> ProjectedFamily {
         let spec = family.spec();
+        let claim = JobFamilyRecord::Claim(family.claim(&spec));
+        let cancel = JobFamilyRecord::Cancel(family.cancel(&spec));
         let records = [
-            family.sign(&family.holder, JobFamilyRecord::Claim(family.claim(&spec))),
-            family.sign(&family.holder, JobFamilyRecord::Cancel(family.cancel(&spec))),
+            family.sign(&family.holder, claim),
+            family.sign(&family.holder, cancel),
         ];
-        let projection = reduce_family(family.family(), &records).expect("the records reduce");
+        let projection = reduce_family(family.family(), &records);
         ProjectedFamily {
             family: family.family(),
             revision: 0,
-            projection,
+            projection: projection.expect("the records reduce"),
             truncated: false,
             cached: false,
         }
