@@ -294,6 +294,10 @@ pub(super) enum DecodedValue {
     LayoutNumber {
         data: u32,
     },
+    /// The sequence floor of this node's heartbeats.
+    HeartbeatFloor {
+        data: u64,
+    },
     PendingDocumentPlacement {
         data: JsonPendingPlacement,
     },

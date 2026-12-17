@@ -14,12 +14,14 @@ use aruna_core::credential_encryption::{
 };
 use aruna_core::document::DocumentTarget;
 use aruna_core::id::NodeId;
+use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
 use aruna_core::keyspaces::{
     BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BUCKET_CREATION_KEYSPACE,
     NODE_STATE_KEY, NODE_STATE_KEYSPACE, OBJECT_METADATA_KEYSPACE, OWNER_INDEX_KEYSPACE,
     S3_BUCKET_KEYSPACE, S3_SESSION_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE,
     USER_ACCESS_KEYSPACE, USER_SESSION_KEYSPACE,
 };
+use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, encode_floor};
 use aruna_core::onboarding::OnboardingPhase;
 use aruna_core::reducer::AdminDocumentState;
 use aruna_core::storage_entries::{reducer_state_entry, registry_write_entries};
@@ -158,7 +160,7 @@ fn rows_match_golden() {
     }
 }
 
-/// The node identity, the layout row, the realm documents and the user.
+/// The node identity, the layout row, the heartbeat floor, the realm documents and the user.
 fn identity_rows() -> Vec<Sample> {
     let actor = actor();
     let state = PersistedNodeState {
@@ -201,6 +203,12 @@ fn identity_rows() -> Vec<Sample> {
             NODE_STATE_KEYSPACE,
             LAYOUT_ROW,
             &encode_layout(LAYOUT_NUMBER),
+        ),
+        sample(
+            "heartbeat floor",
+            COMPUTE_DEPARTURE_KEYSPACE,
+            HEARTBEAT_FLOOR_KEY,
+            &encode_floor(3 << 32),
         ),
         document(
             "realm config",
