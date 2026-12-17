@@ -132,6 +132,8 @@ fn rows_match_golden() {
         replication_rows(),
         cleanup_rows(),
         outbox_rows(),
+        checkpoint_rows(),
+        timer_rows(),
     ]
     .concat();
     let produced: HashMap<&str, &Sample> = samples
@@ -1208,6 +1210,169 @@ fn outbox_rows() -> Vec<Sample> {
         rows.push(sample(name, space, key, value));
     }
     rows
+}
+
+/// The checkpoints of a staging job and one of its lanes, a storage purge checkpoint, and a
+/// workflow run log page with its head.
+fn checkpoint_rows() -> Vec<Sample> {
+    use std::collections::BTreeMap;
+
+    use aruna_core::keyspaces::{
+        PURGE_CHECKPOINT_KEYSPACE, RUN_LOG_KEYSPACE, STAGING_STATE_KEYSPACE,
+    };
+    use aruna_core::staging_checkpoint::checkpoint_key;
+    use aruna_core::structs::checksum::ChecksumAlgorithm;
+    use aruna_core::structs::execution::job::identity::JobId;
+    use aruna_core::structs::execution::job::input::{
+        ManifestRead, StagingJobCheckpoint, StagingJobError, StagingJobPhase, StagingWalk,
+        TableRead,
+    };
+    use aruna_core::structs::execution::source_access::{
+        DigestOrigin, DigestScope, ListCursor, SourceDigest, SourceMetadata,
+    };
+    use aruna_core::structs::execution::workflow_run::{
+        LogHead, decode_page, encode_page, head_key, page_key,
+    };
+    use aruna_core::structs::storage::storage_purge::StoragePurgeCheckpoint;
+
+    let job_id = JobId::from_bytes([0x12; 16]);
+    let observed = SourceMetadata {
+        content_length: 4_096,
+        content_type: Some("text/plain".to_string()),
+        etag: Some("\"sample-manifest\"".to_string()),
+        last_modified: Some(at(1_790_009_000)),
+        source_version: Some("sample-source-version".to_string()),
+        digests: BTreeMap::from([(
+            ChecksumAlgorithm::Md5,
+            SourceDigest {
+                digest: vec![0xcd; 16],
+                scope: DigestScope::FullObject,
+                origin: DigestOrigin::Manifest,
+            },
+        )]),
+    };
+    let checkpoint = StagingJobCheckpoint {
+        phase: StagingJobPhase::Downloading,
+        flat: Some(true),
+        items_done: 1,
+        prefixes_done: 2,
+        walk: Some(StagingWalk {
+            source_path: "raw/".to_string(),
+            target_prefix: "imported/".to_string(),
+            cursor: Some(ListCursor::After("raw/a.bin".to_string())),
+            queue_row: Some(3),
+            from: Some("imported/m".to_string()),
+        }),
+        manifest: Some(ManifestRead {
+            source_path: "raw/MANIFEST".to_string(),
+            offset: 512,
+            observation: Some(observed.clone()),
+        }),
+        table: Some(Box::new(TableRead {
+            offset: 256,
+            observation: Some(observed),
+            version_id: Some(VERSION),
+            columns: Some(vec!["key".to_string()]),
+            gzip: Some(false),
+            done: false,
+        })),
+        queue_head: 4,
+        queue_tail: 6,
+        items_current: 7,
+        items_succeeded: 5,
+        items_failed: 1,
+        items_total: Some(9),
+        bytes_current: 1_024,
+        bytes_total: Some(4_096),
+        bytes_discovered: 8_192,
+        current_path: Some("raw/b.bin".to_string()),
+        errors: vec![StagingJobError {
+            source_path: "raw/c.bin".to_string(),
+            target_key: "imported/c.bin".to_string(),
+            error: "sample staging error".to_string(),
+        }],
+    };
+    let mut lane = checkpoint.clone();
+    lane.items_current = 3;
+    let purge = StoragePurgeCheckpoint {
+        initial_versions: 10,
+        initial_multipart_uploads: 2,
+        batches_completed: 3,
+    };
+    let page = decode_page(
+        concat!(
+            r#"{"entries":[{"entry":"begin","run_start_json":{"run":"sample"}},"#,
+            r#"{"entry":"change","seq":1,"change_json":{"state":"running"}}]}"#,
+        )
+        .as_bytes(),
+    )
+    .expect("run log page decodes");
+    let head = LogHead {
+        pages: 1,
+        entries: 2,
+        last_seq: Some(1),
+        begun: true,
+    };
+    vec![
+        sample(
+            "staging checkpoint",
+            STAGING_STATE_KEYSPACE,
+            &checkpoint_key(job_id, None),
+            &postcard::to_allocvec(&checkpoint).expect("checkpoint encodes"),
+        ),
+        sample(
+            "staging lane checkpoint",
+            STAGING_STATE_KEYSPACE,
+            &checkpoint_key(job_id, Some(2)),
+            &postcard::to_allocvec(&lane).expect("lane checkpoint encodes"),
+        ),
+        sample(
+            "storage purge checkpoint",
+            PURGE_CHECKPOINT_KEYSPACE,
+            &job_id.to_bytes(),
+            &purge.to_bytes().expect("purge checkpoint encodes"),
+        ),
+        sample(
+            "run log page",
+            RUN_LOG_KEYSPACE,
+            &page_key(RUN, 0),
+            &encode_page(&page).expect("run log page encodes"),
+        ),
+        sample(
+            "run log head",
+            RUN_LOG_KEYSPACE,
+            &head_key(RUN),
+            &head.to_bytes().expect("run log head encodes"),
+        ),
+    ]
+}
+
+/// A persisted timer of a unit task and one of a task with fields, which differ in their keys.
+fn timer_rows() -> Vec<Sample> {
+    use aruna_core::keyspaces::TASK_TIMER_KEYSPACE;
+    use aruna_core::task::{PersistedTaskTimer, TaskKey};
+
+    let timers = [
+        ("replication drain timer", TaskKey::DrainReplicationQueue),
+        (
+            "promote pending timer",
+            TaskKey::PromotePending {
+                bucket_id: GROUP,
+                generation: 2,
+            },
+        ),
+    ];
+    let row = |(name, key): (&str, TaskKey)| {
+        let timer = PersistedTaskTimer {
+            key,
+            due_unix_millis: 1_790_009_500_000,
+            admission: 5,
+        };
+        let value = postcard::to_allocvec(&timer).expect("timer encodes");
+        let key = timer.key.storage_key().expect("timer key encodes");
+        sample(name, TASK_TIMER_KEYSPACE, &key, &value)
+    };
+    timers.into_iter().map(row).collect()
 }
 
 /// Writes the golden file of the current number on request, and never over an existing one.
