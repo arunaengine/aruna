@@ -320,7 +320,6 @@ impl Operation for IncomingVersionOperation {
             }
             State::WriteReclaimCandidate => {
                 result.done()?;
-                self.replaced_version = None;
                 self.write_hash_lookup()
             }
             State::FenceBackend => self.accept_backend_fence(result.value()?),

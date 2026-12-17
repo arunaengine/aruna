@@ -226,10 +226,7 @@ impl IncomingVersionOperation {
     pub(super) fn accept_metadata_deleted(&mut self) -> Turn {
         match self.replaced_reclaim_key() {
             Some(key) => self.write_replaced_candidate(key),
-            None => {
-                self.replaced_version = None;
-                self.write_hash_lookup()
-            }
+            None => self.write_hash_lookup(),
         }
     }
 }
