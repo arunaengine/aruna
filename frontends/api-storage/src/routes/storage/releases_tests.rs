@@ -694,7 +694,10 @@ async fn cleanup_keeps_crate() {
 
     assert_eq!((cleaned.deleted, cleaned.kept), (0, 3));
     // The members' release check answers pinned, or unchecked while the crate cannot be read.
-    assert!(cleaned.pinned >= 1, "the crate counts as held by its release");
+    assert!(
+        cleaned.pinned >= 1,
+        "the crate counts as held by its release"
+    );
     for row in &lost {
         let version = stored(&node, BLOB_VERSIONS_KEYSPACE, row).await;
         assert!(version.is_some(), "the crate and its members stay");

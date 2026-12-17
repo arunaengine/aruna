@@ -104,7 +104,12 @@ async fn seed_device(context: &TestContext) {
     let mut config = RealmConfigDocument::new(actor.realm_id, Vec::new(), 3);
     config.seed_default_placement();
     config.ensure_node(actor.node_id, RealmNodeKind::Server);
-    config.ensure_node(node, RealmNodeKind::User { owner: actor.user_id });
+    config.ensure_node(
+        node,
+        RealmNodeKind::User {
+            owner: actor.user_id,
+        },
+    );
     config.seed_job_control(actor.node_id, 0);
     let key = actor.realm_id.as_bytes().to_vec();
     let value = config.to_bytes(&actor).unwrap();
@@ -122,7 +127,11 @@ async fn drop_location(context: &TestContext, key: &str, version_id: Ulid) {
         key: version.location_key().unwrap().to_bytes().into(),
         txn_id: None,
     };
-    context.driver.storage_handle.send_storage_effect(delete).await;
+    context
+        .driver
+        .storage_handle
+        .send_storage_effect(delete)
+        .await;
 }
 
 /// Registers a copy of a version on another local backend, `archive`.

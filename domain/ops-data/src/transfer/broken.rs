@@ -484,7 +484,10 @@ impl Operation for OtherCopiesOperation {
                     return Ok(Next::Done(true));
                 }
                 self.step = CopiesStep::Routing;
-                Ok(Next::Call(routing_call(self.routing.clone(), &self.key.bucket)))
+                Ok(Next::Call(routing_call(
+                    self.routing.clone(),
+                    &self.key.bucket,
+                )))
             }
             CopiesStep::Routing => {
                 let snapshot = routing_result(result)?;
@@ -529,8 +532,8 @@ mod tests {
     use aruna_core::structs::storage::broken::BrokenReason;
     use aruna_core::structs::storage::format::{Compression, EncodingClass, StoredFormat};
     use aruna_core::structs::storage::routing::RoutingSnapshot;
-    use std::collections::HashMap;
     use aruna_core::types::Value;
+    use std::collections::HashMap;
     use std::fmt::Debug;
     use std::time::SystemTime;
     use ulid::Ulid;
@@ -769,7 +772,9 @@ mod tests {
     fn release_crate_kept() {
         // A broken release crate is neither looked up nor deleted, whatever rows follow it.
         let mut row = broken_row(BrokenReason::MissingBlob);
-        row.version.metadata.insert(RELEASE_TAG.to_string(), "6.0".to_string());
+        row.version
+            .metadata
+            .insert(RELEASE_TAG.to_string(), "6.0".to_string());
         let (mut clean, _) = authorized(row);
         let turn = clean.next(answer::<_, IoError>(Ok(false)));
         assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
