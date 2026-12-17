@@ -37,7 +37,7 @@ use crate::jobs::records::family::{FamilyReadError, LoadFamilyOperation};
 use crate::jobs::records::pages::ServingNode;
 use crate::jobs::records::verify::FamilyView as HolderView;
 use crate::jobs::route::{JobRouteError, JobRouteOperation, JobRouteOutcome};
-use crate::jobs::store::job_calls::{CancelRequestOutcome, set_cancel_requested};
+use crate::jobs::store::job_calls::{CancelRequestOutcome, cancel_family_run};
 use crate::jobs::store::mutation_error::JobMutationError;
 use crate::jobs::submit::schedule_drain_effect;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
@@ -646,7 +646,7 @@ impl Operation for FlagRunOperation {
     type Error = IoError;
 
     fn first(&mut self) -> Result<Next<bool>, IoError> {
-        let request = set_cancel_requested(self.physical, self.now_ms);
+        let request = cancel_family_run(self.physical, self.now_ms);
         Ok(Next::Call(IoCall::child(request)))
     }
 
@@ -814,7 +814,7 @@ mod tests {
     // A cancel write that lost every conflict retry is passed on as a failure.
     #[test]
     fn flag_failure_passed() {
-        let mut store = set_cancel_requested(job(), 5);
+        let mut store = cancel_family_run(job(), 5);
         let mut turn = store.first();
         let exhausted = loop {
             assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));

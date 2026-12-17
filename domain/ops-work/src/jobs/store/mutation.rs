@@ -130,6 +130,12 @@ where
         Self(MutateJobCalls::new(job_id, mutate, Some(guard)))
     }
 
+    /// With `fail`, a stored row that does not decode is an error instead of a missing row.
+    pub(crate) fn fail_malformed(mut self, fail: bool) -> Self {
+        self.0.malformed_fails = fail;
+        self
+    }
+
     fn answered(&self, next: Next<JobRecord>) -> Result<Next<(JobRecord, bool)>, JobMutationError> {
         match next {
             Next::Done(record) => Ok(Next::Done((record, self.0.persisted()))),
@@ -157,6 +163,8 @@ pub(crate) struct MutateJobCalls<F, G> {
     job_id: JobId,
     mutate: F,
     guard: Option<G>,
+    /// Whether a stored row that does not decode fails instead of reading as missing.
+    malformed_fails: bool,
     old: Option<JobRecord>,
     record: Option<JobRecord>,
     digest: blake3::Hasher,
@@ -190,6 +198,7 @@ where
             job_id,
             mutate,
             guard,
+            malformed_fails: false,
             old: None,
             record: None,
             digest: blake3::Hasher::new(),
@@ -285,7 +294,7 @@ where
 
     fn mutate_row(&mut self, result: IoResult) -> Mutated {
         let [value] = values::<1>(result)?;
-        let Some(mut record) = read_record(self.job_id, value) else {
+        let Some(mut record) = self.decode_row(value)? else {
             return Err(JobMutationError::NotFound);
         };
         let old = record.clone();
@@ -315,6 +324,17 @@ where
                     (false, _) => self.check(),
                 }
             }
+        }
+    }
+
+    /// The stored row. One that does not decode reads as missing, unless `malformed_fails`.
+    fn decode_row(&self, value: Option<Value>) -> Result<Option<JobRecord>, JobMutationError> {
+        match value {
+            Some(bytes) if self.malformed_fails => match JobRecord::from_bytes(&bytes) {
+                Ok(record) => Ok(Some(record)),
+                Err(error) => Err(JobMutationError::Storage(error.to_string())),
+            },
+            value => Ok(read_record(self.job_id, value)),
         }
     }
 
@@ -535,6 +555,7 @@ impl<F, G> std::fmt::Debug for MutateJobCalls<F, G> {
 impl<F, G> PartialEq for MutateJobCalls<F, G> {
     fn eq(&self, other: &Self) -> bool {
         self.job_id == other.job_id
+            && self.malformed_fails == other.malformed_fails
             && self.old == other.old
             && self.record == other.record
             && self.terminal_deletes == other.terminal_deletes
@@ -801,5 +822,35 @@ mod tests {
             Err(JobMutationError::EpochMismatch)
         );
         assert_eq!(rows, before);
+    }
+
+    // A row that does not decode reads as missing, or fails when the caller asks for that and
+    // stays as it is; a row that is truly absent stays missing either way.
+    #[test]
+    fn malformed_row_fails() {
+        let record = probe();
+        let key = (JOB_KEYSPACE, job_record_key(record.job_id).to_vec());
+        let mut rows = Rows::new();
+        rows.insert(key.clone(), vec![0xff; 3]);
+        let skip = |_: &mut JobRecord| Ok(JobMutation::Skip);
+        let change = |fail| {
+            let change = ChangeJobOperation::new(record.job_id, skip);
+            change.fail_malformed(fail)
+        };
+        assert_eq!(
+            run_in_memory(change(false), &mut rows),
+            Err(JobMutationError::NotFound)
+        );
+        let failed = run_in_memory(change(true), &mut rows);
+        assert!(
+            matches!(failed, Err(JobMutationError::Storage(_))),
+            "{failed:?}"
+        );
+        assert_eq!(rows.get(&key), Some(&vec![0xff; 3]));
+        let mut absent = Rows::new();
+        assert_eq!(
+            run_in_memory(change(true), &mut absent),
+            Err(JobMutationError::NotFound)
+        );
     }
 }
