@@ -144,6 +144,7 @@ fn degraded_names_coordinator() {
                 FillStatus {
                     fill_id: Ulid::from_bytes([6; 16]),
                     member_id: Ulid::from_bytes([5; 16]),
+                    admitted: true,
                     progress: Some(FillProgress {
                         versions: 40,
                         bytes: 4096,
@@ -153,6 +154,7 @@ fn degraded_names_coordinator() {
                 FillStatus {
                     fill_id: Ulid::from_bytes([7; 16]),
                     member_id: Ulid::from_bytes([8; 16]),
+                    admitted: false,
                     progress: None,
                 },
             ],
@@ -211,6 +213,7 @@ fn degraded_names_coordinator() {
         (Some(40), Some(4096))
     );
     assert_eq!(walked.state.as_deref(), Some("finishing"));
+    assert!(walked.admitted && !unknown.admitted, "a refused admission shows");
     assert_eq!(
         (unknown.copied_versions, unknown.state.as_deref()),
         (None, None)
