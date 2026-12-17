@@ -33,6 +33,7 @@ pub mod node_info;
 pub mod object_read;
 pub mod origin;
 pub mod pithos;
+pub mod proof;
 pub mod read_grant;
 pub mod release;
 pub mod replication;
