@@ -43,6 +43,10 @@ fn multipart_owners(db: &OptimisticTxDatabase) -> Result<(usize, usize), Explore
             Err(error) => return Err(decode_error(OBJECT_METADATA_KEYSPACE, &key, error)),
         }
     }
+    // Without a multipart summary no version needs an owner row, so the versions stay unread.
+    if summaries.is_empty() {
+        return Ok((0, 0));
+    }
     let (mut owned, mut batch, mut written) = (BTreeSet::new(), Vec::new(), 0);
     for entry in db.read_tx().iter(&versions) {
         let key = entry.key()?;
