@@ -7,14 +7,16 @@
 // holds when it sends, so an ended coordinatorship publishes nothing.
 
 use aruna_core::structs::storage::replication_queue::MemberTarget;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::effects::{Effect, IterEnd, IterStart, StorageEffect};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     DISTRIBUTION_KEYSPACE, REPLICATION_OBLIGATION_KEYSPACE, S3_BUCKET_KEYSPACE,
+    prefix_upper_bound,
 };
 use aruna_core::operation::Operation;
 use aruna_core::rows::read_row;
@@ -30,13 +32,13 @@ use ulid::Ulid;
 
 use aruna_core::structs::storage::replication_queue::ReplicationMode;
 use aruna_core::structs::storage::replication_queue::{
-    BlobJobRecord, LiveObligationRecord, queued_prefixes,
+    BlobJobRecord, LiveObligationRecord, queued_prefixes, version_prefixes,
 };
 use aruna_core::structs::storage::replication_queue::{ReplicateScopeInput, ReplicateScopeTarget};
 
-/// Queue rows one check reads per page, and pages it reads before it counts the queue as owing.
+/// Queue rows and bytes one check reads per page.
 const FANOUT_PAGE: usize = 1024;
-const FANOUT_PAGES: usize = 16;
+const FANOUT_BYTES: usize = 1 << 20;
 /// Queue pages one copy lag count reads.
 const LAG_PAGES: usize = 4;
 
@@ -285,15 +287,19 @@ impl QueueWalk {
     }
 }
 
-/// Whether this node still owes a publication of a key in `range` of the set: a queued member
-/// job or a live obligation that has not become jobs yet. A queue longer than one check reads
-/// counts as owing, so the caller looks again later.
+/// Whether this node still owes a publication of a key in `range` of the set: a live obligation
+/// that has not become jobs yet, or a queued member job. Both queues sort rows by key length,
+/// then key, so the check seeks to the range's keys of each length and skips other ranges' rows.
 #[derive(Debug, PartialEq)]
 pub struct OwesFanoutOperation {
     bucket: String,
     set_id: Ulid,
     range: KeyRange,
-    walk: Option<QueueWalk>,
+    /// The queues still to read, each with its key prefix; obligations go first, as they turn
+    /// into jobs.
+    queues: VecDeque<(&'static str, Vec<u8>)>,
+    /// Where the next page of the current queue starts.
+    at: Vec<u8>,
 }
 
 impl OwesFanoutOperation {
@@ -302,7 +308,8 @@ impl OwesFanoutOperation {
             bucket: bucket.to_string(),
             set_id,
             range,
-            walk: None,
+            queues: VecDeque::new(),
+            at: Vec::new(),
         }
     }
 
@@ -321,21 +328,40 @@ impl OwesFanoutOperation {
         })
     }
 
+    /// Reads the next page of the current queue, or answers once every queue was read.
+    fn read(&self) -> Turn<bool> {
+        let Some((key_space, prefix)) = self.queues.front() else {
+            return Ok(Next::Done(false));
+        };
+        let end = prefix_upper_bound(prefix).ok_or(IoError::Unfinished)?;
+        let read = StorageEffect::IterRange {
+            key_space: *key_space,
+            start: IterStart::At(self.at.clone().into()),
+            end: IterEnd::Before(end.into()),
+            limit: FANOUT_PAGE,
+            max_bytes: FANOUT_BYTES,
+            txn_id: None,
+        };
+        Ok(Next::Call(IoCall::Effect(Box::new(Effect::Storage(read)))))
+    }
+
     fn page_read(&mut self, values: Vec<(Key, Value)>, more: bool) -> Turn<bool> {
-        let Some(key_space) = self.walk.as_ref().map(QueueWalk::key_space) else {
+        let Some((key_space, prefix)) = self.queues.front() else {
             return Err(IoError::Unfinished.into());
         };
         if values.iter().any(|(_, value)| self.owed(key_space, value)) {
             return Ok(Next::Done(true));
         }
-        let last = values.last().map(|(key, _)| key.clone());
-        match self.walk.as_mut().map(|walk| walk.advance(last, more)) {
-            Some(WalkStep::Read(call)) => Ok(Next::Call(call)),
-            // A queue longer than the check reads counts as owing.
-            Some(WalkStep::Cut) => Ok(Next::Done(true)),
-            Some(WalkStep::Done) => Ok(Next::Done(false)),
-            None => Err(IoError::Unfinished.into()),
+        let last = values.last().filter(|_| more);
+        match last.and_then(|(row, _)| seek(&self.range, prefix.len(), row)) {
+            Some(at) => self.at = at,
+            None => {
+                self.queues.pop_front();
+                let next = self.queues.front().map(|(_, prefix)| prefix.clone());
+                self.at = next.unwrap_or_default();
+            }
         }
+        self.read()
     }
 }
 
@@ -344,10 +370,10 @@ impl Operation for OwesFanoutOperation {
     type Error = RecordError;
 
     fn first(&mut self) -> Turn<bool> {
-        let walk = QueueWalk::new(&self.bucket, FANOUT_PAGES)?;
-        let read = walk.read();
-        self.walk = Some(walk);
-        Ok(Next::Call(read))
+        self.queues = version_prefixes(&self.bucket)?.into();
+        let start = self.queues.front().map(|(_, prefix)| prefix.clone());
+        self.at = start.unwrap_or_default();
+        self.read()
     }
 
     fn next(&mut self, result: IoResult) -> Turn<bool> {
@@ -468,11 +494,39 @@ impl Operation for CopyLagOperation {
     }
 }
 
+/// Where a range check reads on after the queue row `row`, whose object key follows its first
+/// `prefix` bytes: the next row while the key is in `range`, else the range's first key of the
+/// same length, or the next length once the key is above the range.
+fn seek(range: &KeyRange, prefix: usize, row: &[u8]) -> Option<Vec<u8>> {
+    let next_row = || Some([row, &[0]].concat());
+    let tail = row.get(prefix..).unwrap_or_default();
+    let Ok((key, rest)) = postcard::take_from_bytes::<String>(tail) else {
+        return next_row();
+    };
+    // The row up to its object key: the queue prefix and the key's length.
+    let length = &row[..row.len() - rest.len() - key.len()];
+    if range.contains(&key) {
+        return next_row();
+    }
+    if (range.upper.as_deref()).is_some_and(|upper| key.as_str() >= upper) {
+        return prefix_upper_bound(length);
+    }
+    // A shorter key than the lower bound is in the range only above the bound's head.
+    let lower = range.lower.as_bytes();
+    let start = match lower.get(..key.len()) {
+        Some(head) if head.len() < lower.len() => prefix_upper_bound(head),
+        _ => Some(lower.to_vec()),
+    };
+    match start {
+        Some(start) => Some([length, start.as_slice()].concat()),
+        None => prefix_upper_bound(length),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::distribution::test_record::{binding, member, replicated};
-    use aruna_core::effects::StorageEffect;
     use aruna_runner::driver::{DriverContext, drive};
 
     #[test]
@@ -572,6 +626,65 @@ mod tests {
         write((job_space, key, value)).await;
         assert!(owes(lower).await, "a queued member job is still owed");
         assert!(!owes(upper).await);
+    }
+
+    #[tokio::test]
+    async fn other_backlog_ignored() {
+        // Another range's backlog of more than 16 pages of 1024 rows per queue owes nothing for
+        // the range; a member job of the range queued behind it still owes.
+        use crate::distribution::test_store::{context, open};
+        use aruna_core::structs::identity::auth::AuthContext;
+        use aruna_core::structs::storage::replication_queue::{
+            blob_job_entry, live_obligation_entry,
+        };
+        let (_dir, handle) = open();
+        let context = context(&handle);
+        let (snapshot, _) = replicated(true, 1);
+        let set_id = snapshot.set_id();
+        let realm_id = snapshot.statements[0].statement.realm_id;
+        let owed = |key: String, seed: u64| {
+            LiveObligationRecord::new(
+                snapshot.member(member(1)).unwrap().node_id,
+                AuthContext::anonymous(realm_id),
+                "spire".to_string(),
+                key,
+                Ulid::from_parts(seed, 1),
+                false,
+            )
+        };
+        let jobs = |seed: u8, obligation: &LiveObligationRecord| {
+            let (coordinator, mut ids) = (binding(&snapshot, seed, 5), IdMint::default());
+            let jobs = member_jobs(&coordinator, &snapshot, obligation, 9, &mut ids);
+            let entries = jobs.iter().map(|job| blob_job_entry(job).unwrap());
+            entries.collect::<Vec<_>>()
+        };
+        let mut writes = Vec::new();
+        for index in 0..=16 * 1024 {
+            let obligation = owed(format!("a/{index:05}"), index);
+            writes.push(live_obligation_entry(&obligation).unwrap());
+            writes.extend(jobs(1, &obligation));
+        }
+        let write = |writes| {
+            let effect = StorageEffect::BatchWrite {
+                writes,
+                txn_id: None,
+            };
+            let handle = &handle;
+            async move { handle.send_storage_effect(effect).await }
+        };
+        write(writes).await;
+        let owes = |range: KeyRange| {
+            let context = &context;
+            async move {
+                let owes = OwesFanoutOperation::new("spire", set_id, range);
+                drive(owes, context).await.unwrap()
+            }
+        };
+        let (lower, upper) = (&snapshot.config.ranges[0], &snapshot.config.ranges[1]);
+        assert!(owes(lower.clone()).await, "the backlog's own range owes");
+        assert!(!owes(upper.clone()).await, "another range's backlog owes nothing");
+        write(jobs(2, &owed("z/00000".to_string(), 1))).await;
+        assert!(owes(upper.clone()).await, "a member job behind the backlog owes");
     }
 
     #[tokio::test]
@@ -769,30 +882,32 @@ mod tests {
         }
 
         #[test]
-        fn fanout_budget_owes() {
-            // Empty queues owe nothing; a queue longer than the page budget counts as owing.
-            let range = crate::distribution::test_store::range(1, "", None);
+        fn fanout_seeks_range() {
+            // Empty queues owe nothing. A row below the range seeks to the range's keys of the
+            // same length, a row above it skips that length, a row in it reads on.
+            let range = crate::distribution::test_store::range(1, "m", Some("t"));
             let set_id = Ulid::from_parts(1, 1);
             let mut empty = OwesFanoutOperation::new("spire", set_id, range.clone());
-            assert!(matches!(empty.first(), Ok(Next::Call(IoCall::Page { .. }))));
+            assert!(matches!(empty.first(), Ok(Next::Call(IoCall::Effect(_)))));
             assert!(
                 matches!(
                     empty.next(page(0, false)),
-                    Ok(Next::Call(IoCall::Page { .. }))
+                    Ok(Next::Call(IoCall::Effect(_)))
                 ),
-                "the obligations follow"
+                "the jobs follow"
             );
             assert_eq!(empty.next(page(0, false)), Ok(Next::Done(false)));
-            let mut long = OwesFanoutOperation::new("spire", set_id, range);
-            long.first().unwrap();
-            for _ in 1..FANOUT_PAGES {
-                let turn = long.next(page(1, true));
-                assert!(matches!(
-                    turn,
-                    Ok(Next::Call(IoCall::Page { after: Some(_), .. }))
-                ));
-            }
-            assert_eq!(long.next(page(1, true)), Ok(Next::Done(true)));
+            let row = |key: &str| {
+                let encoded = postcard::to_allocvec(key).unwrap();
+                [vec![7], encoded, vec![1]].concat()
+            };
+            assert_eq!(seek(&range, 1, &row("ab")), Some(vec![7, 2, b'm']));
+            assert_eq!(seek(&range, 1, &row("zz")), Some(vec![7, 3]));
+            let next = [row("pp"), vec![0]].concat();
+            assert_eq!(seek(&range, 1, &row("pp")), Some(next));
+            let long = crate::distribution::test_store::range(2, "mmm", None);
+            assert_eq!(seek(&long, 1, &row("a")), Some(vec![7, 1, b'n']));
+            assert_eq!(seek(&long, 1, &row("m")), Some(vec![7, 1, b'n']));
         }
 
         #[test]
