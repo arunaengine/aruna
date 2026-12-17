@@ -36,9 +36,9 @@ async fn batch_reports_oversized() {
     let objects = answer["objects"].as_array().expect("objects");
     assert_eq!(objects.len(), 3);
     for (object, oid) in [(&objects[0], &small), (&objects[2], &edge)] {
-        let href = object["actions"]["upload"]["href"].as_str().unwrap_or_default();
         let target = format!("/git/{id}.git/info/lfs/objects/{oid}");
-        assert!(href.ends_with(&target), "upload action for {oid}: {object}");
+        let href = object["actions"]["upload"]["href"].as_str();
+        assert!(href.is_some_and(|href| href.ends_with(&target)), "{oid}");
         assert!(object["error"].is_null());
     }
     assert_eq!(objects[1]["oid"], large);
