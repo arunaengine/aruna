@@ -99,7 +99,7 @@ impl PutObjectOperation {
                     && !existing.staging
                     && !existing.partial
                     && existing.blob_size == written.blob_size;
-                if usable && self.probing {
+                if usable && !self.publishing {
                     self.stored_copy = Some(existing.clone());
                     let stat = BlobEffect::StatCopy { location: existing };
                     return self.effect(PutObjectState::StatStoredCopy, Effect::blob(stat));

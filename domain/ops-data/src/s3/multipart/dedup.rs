@@ -75,7 +75,7 @@ impl CompleteUploadOperation {
                     && !existing.staging
                     && !existing.partial
                     && existing.blob_size == written.blob_size;
-                if usable && self.probing {
+                if usable && !self.finalizing {
                     self.stored_copy = Some(existing.clone());
                     let stat = BlobEffect::StatCopy { location: existing };
                     return self.effect(CompleteUploadState::StatStoredCopy, Effect::blob(stat));

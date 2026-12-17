@@ -394,8 +394,6 @@ pub struct PutObjectOperation {
     stored_copy: Option<BackendLocation>,
     /// The location row named a copy nobody confirmed, so it is rewritten to the written bytes.
     replaced: bool,
-    /// The parent looks for a stored copy to ask the backend about before publication.
-    probing: bool,
     was_live: bool,
     /// Offered directory bytes the replaced head stops charging.
     released_bytes: u64,
@@ -771,7 +769,6 @@ impl PutObjectOperation {
             adopted: false,
             stored_copy: None,
             replaced: false,
-            probing: false,
             was_live: false,
             released_bytes: 0,
             create_only: false,
@@ -1368,7 +1365,6 @@ impl PutObjectOperation {
     /// A location row is no proof of bytes, so the copy the written bytes would give way to is
     /// asked for at the backend before the version transaction.
     fn read_stored_copy(&mut self) -> Turn {
-        self.probing = true;
         if let Some(turn) = self.read_current() {
             return turn;
         }

@@ -361,6 +361,7 @@ fn proof_follows_file() {
 #[test]
 fn keeps_own_path() {
     let mut operation = operation(DEFAULT_PATTERN);
+    operation.publishing = true;
     let archive = written_at("raw/x/archive.csv".to_string(), Ulid::from_parts(1, 1));
     (operation.adopted, operation.written_location) = (true, Some(archive.clone()));
     let current = written_at("raw/x/current.csv".to_string(), Ulid::from_parts(3, 3));
@@ -377,6 +378,7 @@ fn keeps_own_path() {
 fn repeat_import_adopts() {
     let import = Ulid::from_parts(9, 9);
     let mut operation = operation(DEFAULT_PATTERN).with_import_rows(import, vec![]);
+    operation.publishing = true;
     let archive = written_at("raw/x/archive.csv".to_string(), Ulid::from_parts(1, 1));
     (operation.adopted, operation.written_location) = (true, Some(archive));
     operation.expected_head = Some(Some(Ulid::from_parts(5, 5)));
@@ -935,7 +937,7 @@ fn taken_path_fails() {
 /// A write whose provider version is known, at its tagged path, before its transaction.
 fn rewritten(hash: u8) -> PutObjectOperation {
     let mut operation = operation(DEFAULT_PATTERN);
-    operation.version_id = Some(Ulid::from_parts(9, 1));
+    (operation.version_id, operation.publishing) = (Some(Ulid::from_parts(9, 1)), true);
     let resolved = ResolvedBackend::new(BackendRef::Group(backend_id()), None);
     let target = operation.plain_target(&resolved).unwrap();
     operation.plain = Some(PlainWrite {
@@ -1013,7 +1015,7 @@ fn unconfirmed_file_kept() {
     let mut old = written_at("raw/x/one.csv~old".to_string(), Ulid::from_parts(4, 4));
     old.format.layout = StoredLayout::Plain(old.ulid);
     let mut parent = rewritten(7);
-    parent.probing = true;
+    parent.publishing = false;
     current(&mut parent, &old).unwrap();
     let turn = parent.next(row(Some(old.to_bytes().unwrap())));
     let stat = asked(&turn).as_blob();

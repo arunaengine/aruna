@@ -896,7 +896,7 @@ fn reuses_current_file() {
     (old.ulid, old.backend_path) = (Ulid::from_parts(8, 8), "raw/object~old".to_string());
     old.format.layout = StoredLayout::Plain(old.ulid);
     operation.plain_version = Some("v2".to_string());
-    (operation.dedup, operation.dedup_checked) = (None, false);
+    (operation.dedup, operation.dedup_checked, operation.finalizing) = (None, false, true);
     // The probe before the finalize found the older file.
     operation.stored_copy = Some(old.clone());
     let turn = operation.check_hash_lookup();
@@ -939,6 +939,7 @@ fn reuses_current_file() {
     // Without a backend version the assembled file stays the version's own.
     let (mut operation, _) = recorded(false, None);
     (operation.plain_version, operation.dedup_checked) = (None, false);
+    operation.finalizing = true;
     operation.check_hash_lookup().unwrap();
     assert_eq!(operation.state, CompleteUploadState::CheckHashLookup);
 }

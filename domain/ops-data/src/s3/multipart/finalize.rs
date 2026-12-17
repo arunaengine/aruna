@@ -161,7 +161,7 @@ impl CompleteUploadOperation {
 
     pub(super) fn check_hash_lookup(&mut self) -> Turn {
         // Before the finalize the linked reads only look for a candidate to ask the backend about.
-        if self.probing {
+        if !self.finalizing {
             return self.start_finalize();
         }
         if let Some(turn) = self.read_current() {

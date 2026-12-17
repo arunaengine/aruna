@@ -165,7 +165,7 @@ impl PutObjectOperation {
     /// another backend never overrides the placement.
     pub(super) fn start_hash_lookup(&mut self) -> Turn {
         // Before publication the linked reads only look for a candidate to ask the backend about.
-        if self.probing {
+        if !self.publishing {
             return self.start_publish();
         }
         if let Some(turn) = self.read_current() {

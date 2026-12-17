@@ -357,8 +357,6 @@ pub struct CompleteUploadOperation {
     stored_copy: Option<BackendLocation>,
     /// The location row named a copy nobody confirmed, so it is rewritten to the composed object.
     replaced: bool,
-    /// The parent looks for a stored copy to ask the backend about before the finalize.
-    probing: bool,
     was_live: bool,
     /// Offered directory bytes the replaced head stops charging.
     released_bytes: u64,
@@ -707,7 +705,6 @@ impl CompleteUploadOperation {
             new_blob: false,
             stored_copy: None,
             replaced: false,
-            probing: false,
             was_live: false,
             released_bytes: 0,
             usage_update: None,
@@ -1397,7 +1394,6 @@ impl CompleteUploadOperation {
     /// A location row is no proof of bytes, so the copy the composed object would give way to
     /// is asked for at the backend before the finalize transaction. A tenant path has its own row.
     fn read_stored_copy(&mut self) -> Turn {
-        self.probing = true;
         if let Some(turn) = self.read_current() {
             return turn;
         }
