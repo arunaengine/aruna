@@ -387,7 +387,7 @@ pub async fn list_runs(
         (status = 401, description = "No valid edge key, or neither visitor nor allowed guest", body = ErrorResponse),
         (status = 403, description = "No granted workflow, another visitor's input, no sandbox, or no access", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
-        (status = 409, description = "No submission folder, or a tool grant", body = ErrorResponse),
+        (status = 409, description = "No submission folder, a table bucket as the submission folder, or a tool grant", body = ErrorResponse),
         (status = 503, description = "The applet is paused", body = ErrorResponse)
     )
 )]

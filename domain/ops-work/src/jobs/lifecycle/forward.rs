@@ -150,6 +150,7 @@ impl Operation for ForwardSubmissionOperation {
             }
             Err(SubmissionRefusal::Unauthorized) => SubmitJobError::AuthorityDenied,
             Err(SubmissionRefusal::Invalid { reason }) => SubmitJobError::InvalidWorkspace(reason),
+            Err(SubmissionRefusal::TableBucket { bucket }) => SubmitJobError::TableBucket(bucket),
             Err(reason) => {
                 // Only these two prove that the holder committed nothing.
                 self.lost |= !matches!(

@@ -325,6 +325,69 @@ pub(super) fn log_calls() -> Vec<CoordinatorToHost> {
     ]
 }
 
+// An output bucket of another group answers exactly as a missing one, before its write is
+// checked and before an input that names the same bucket is read, so the caller learns neither
+// that it exists nor what it is.
+#[tokio::test]
+async fn foreign_output_hidden() {
+    let runs = runs().await;
+    let (group_b, bob) = (runs.fixture.group_b, runs.fixture.bob.user_id);
+    let context = &runs.fixture.context;
+    aruna_runner::testing::seed_bucket(context, "foreign", group_b, bob, Vec::new()).await;
+    let mut answers = Vec::new();
+    for (bucket, shared) in [
+        ("absent", false),
+        ("foreign", false),
+        ("absent", true),
+        ("foreign", true),
+    ] {
+        let mut request = runs.request(None, json!({"message": "Hola"}));
+        request.output.as_mut().unwrap().bucket = bucket.into();
+        if shared {
+            request.inputs.push(super::admit::PinnedInput {
+                name: "reads".into(),
+                bucket: bucket.into(),
+                key: "reads.fastq".into(),
+                version_id: Ulid::from_bytes([4; 16]),
+                source_node_id: None,
+            });
+        }
+        answers.push(runs.start(&runs.fixture.alice, request).await);
+    }
+    let refusal = CatalogError::Invalid("the output bucket does not exist".into());
+    assert_eq!(answers[0], Err(refusal));
+    for answer in &answers[1..] {
+        assert_eq!(answer, &answers[0]);
+    }
+}
+
+// A table bucket of the run's group is refused as the output with its own refusal, once the
+// caller may write it, while a key that already started a run still answers that run.
+#[tokio::test]
+async fn table_output_refused() {
+    use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
+    use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
+
+    let runs = runs().await;
+    let alice = runs.fixture.alice.clone();
+    let values = json!({"message": "Hola"});
+    let first = runs.start(&alice, runs.request(Some("k1"), values.clone()));
+    let first = first.await.unwrap();
+    let row = TableBucket {
+        incarnation: 1,
+        created_at_ms: 1,
+        created_by: alice.user_id,
+    };
+    let (key, value) = (bucket_key("results"), row.to_bytes().unwrap());
+    write(&runs.fixture.context, TABLE_BUCKET_KEYSPACE, key, value).await;
+    let again = runs.start(&alice, runs.request(Some("k1"), values.clone()));
+    let again = again.await.unwrap();
+    assert!(!again.created);
+    assert_eq!(again.record.run_id, first.record.run_id);
+    let refused = runs.start(&alice, runs.request(None, values)).await;
+    assert_eq!(refused, Err(CatalogError::TableBucket("results".into())));
+}
+
 // Admission checks the group and the output, and one key starts one run.
 #[tokio::test]
 async fn admits_once() {

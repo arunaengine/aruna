@@ -136,6 +136,9 @@ impl Operation for StartStageRun {
                 Err(CatalogError::Forbidden) => Err(AutomationError::Forbidden),
                 Err(CatalogError::Capacity(msg)) => Err(AutomationError::Capacity(msg)),
                 Err(CatalogError::Conflict(msg)) => Err(AutomationError::Conflict(msg)),
+                Err(err @ CatalogError::TableBucket(_)) => {
+                    Err(AutomationError::Conflict(err.to_string()))
+                }
                 Err(err) => Err(AutomationError::Invalid(err.to_string())),
             },
         }
@@ -708,4 +711,61 @@ fn pin_to_json(pin: &PinnedInput) -> Value {
         obj.insert("source_node_id".into(), Value::String(node.to_string()));
     }
     Value::Object(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::automations::flow_tests::Env;
+    use aruna_core::automation::record::{Spec, Stage, Trigger, When};
+    use aruna_core::automation::scope::Scope;
+    use aruna_core::calls::ChildOutcome;
+
+    // A run refused because its output became a table bucket fails the firing as a conflict, as
+    // the saved automation reports it, never as an invalid request.
+    #[tokio::test]
+    async fn table_output_conflicts() {
+        let env = Env::new().await;
+        let workflow_id = Ulid::from_bytes([63; 16]);
+        let stage = Stage {
+            name: "run".into(),
+            needs: Some(vec![]),
+            when: When::Passed,
+            kind: StageKind::Run {
+                workflow_id,
+                version: 1,
+                values_json: "{}".into(),
+                inputs_json: None,
+                output_bucket: Some("out".into()),
+                output_prefix: Some("runs".into()),
+                placement_site: None,
+                secrets: BTreeMap::new(),
+                provenance_crate: false,
+            },
+        };
+        let mut spec = Spec {
+            triggers: vec![Trigger::Manual { form_json: None }],
+            conditions: Default::default(),
+            stages: vec![stage],
+            scope: Scope {
+                workflows: vec![(workflow_id, 1)],
+                ..Scope::default()
+            },
+        };
+        spec.scope.limits.max_concurrent_workflows = Some(1);
+        let auto = env.create_active(spec.clone()).await;
+        let trigger = TriggerPayload::Manual {
+            values_json: "{}".into(),
+            actor: env.owner.user_id,
+        };
+        let (automation, group, revision) = (auto.automation_id, auto.group_id, auto.revision);
+        let id = Ulid::from_bytes([104; 16]);
+        let firing = Firing::new(id, automation, group, revision, &spec, trigger, 10);
+        let mut start = StartStageRun::new(auto, firing, 0, (env.node, env.realm)).unwrap();
+        start.step = RunStep::Start;
+        let refused = CatalogError::TableBucket("out".to_string());
+        let text = refused.to_string();
+        let result = IoResult::Child(ChildOutcome::new(Err::<AdmittedRun, _>(refused)));
+        assert_eq!(start.next(result), Err(AutomationError::Conflict(text)));
+    }
 }
