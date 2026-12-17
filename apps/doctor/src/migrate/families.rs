@@ -8,7 +8,7 @@ use super::jobs::LegacyInput;
 use super::prune_index::family_of;
 use super::session_refs;
 use super::tombstones::{Remains, Stated};
-use super::{Rewrites, decode_error, rewritten};
+use super::{Rewrites, decode_error, existing, rewritten};
 use crate::explorer::ExplorerError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
@@ -110,14 +110,17 @@ pub(super) struct Removal {
     pub(super) run_crates: usize,
 }
 
-/// The spec and launch rows of one family keyspace; every current row adds its evidence.
+/// The spec and launch rows of family keyspace `name`; every current row adds its evidence.
 pub(super) fn scan<T: Held>(
     db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    name: &str,
     evidence: &mut Evidence,
 ) -> Result<Vec<Candidate>, ExplorerError> {
     let mut candidates = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    let Some(keyspace) = existing(db, name)? else {
+        return Ok(candidates);
+    };
+    for entry in db.read_tx().iter(&keyspace) {
         let (key, value) = entry.into_inner()?;
         let current = exact::<T>(&value).map(|held| held.envelope().clone());
         if let Some(envelope) = &current {
@@ -193,7 +196,9 @@ impl Removal {
         if self.is_empty() {
             return Ok(());
         }
-        let keyspace = db.keyspace(name, KeyspaceCreateOptions::default)?;
+        let Some(keyspace) = existing(db, name)? else {
+            return Ok(());
+        };
         for entry in db.read_tx().iter(&keyspace) {
             let (key, value) = entry.into_inner()?;
             let family = key.get(offset..offset + 64);

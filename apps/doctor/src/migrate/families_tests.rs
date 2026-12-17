@@ -1052,8 +1052,9 @@ fn attempt_family(path: &Path, state: JobState, owed: bool) -> (JobId, JobId) {
 #[test]
 fn refuses_left_attempts() {
     // A running attempt on an outside executor and a cleanup still owed of a removed family stop
-    // the run before it changes anything; the refusal lists both and names the switch.
+    // the run before it changes anything, also no empty keyspace; the refusal lists both.
     use crate::migrate::migrate_checked;
+    use crate::migrate::node_layout::tests::keyspace_names;
     use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
 
     let temp = tempdir().unwrap();
@@ -1062,8 +1063,11 @@ fn refuses_left_attempts() {
     let before = snapshot(&path);
     let records = read(&path, FAMILY_RECORD_KEYSPACE);
     let state = read(&path, NODE_STATE_KEYSPACE);
+    let names = keyspace_names(&path);
 
     let error = migrate_checked(path.to_str().unwrap()).unwrap_err();
+
+    assert_eq!(keyspace_names(&path), names);
 
     let ExplorerError::Refused(text) = error else {
         panic!("the migration refuses: {error}");

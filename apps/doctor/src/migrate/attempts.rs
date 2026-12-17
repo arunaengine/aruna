@@ -5,16 +5,16 @@
 
 use std::collections::BTreeSet;
 
-use aruna_core::keyspaces::ATTEMPT_CONTROL_KEYSPACE;
+use aruna_core::keyspaces::{ATTEMPT_CONTROL_KEYSPACE, JOB_KEYSPACE};
 use aruna_core::structs::execution::job::identity::{JobExecutionClass, JobId, JobState};
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::local::{
     AttemptControl, AttemptIntent, attempt_control_key,
 };
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use fjall::{OptimisticTxDatabase, Readable};
 
 use super::families::Removal;
-use super::{compute, jobs};
+use super::{compute, existing, jobs};
 use crate::explorer::ExplorerError;
 
 /// One line per attempt that a job of `removal` holds on an outside executor and that has not
@@ -22,12 +22,14 @@ use crate::explorer::ExplorerError;
 /// while that did not succeed and left no tombstone. Each job and attempt epoch is listed once.
 pub(super) fn left_behind(
     db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
     removal: &Removal,
 ) -> Result<Vec<String>, ExplorerError> {
     let mut left = Vec::new();
     let mut listed = BTreeSet::new();
-    for entry in db.read_tx().iter(keyspace) {
+    let Some(keyspace) = existing(db, JOB_KEYSPACE)? else {
+        return Ok(left);
+    };
+    for entry in db.read_tx().iter(&keyspace) {
         let (_, value) = entry.into_inner()?;
         let Some(record) = jobs::any_record(&value) else {
             continue;
@@ -88,11 +90,9 @@ pub(super) fn refusal(left: &[String]) -> ExplorerError {
 /// Whether the attempt control row of `job_id` at `epoch` holds the tombstone a cleanup records
 /// once the attempt is gone from its executor.
 fn tombstoned(db: &OptimisticTxDatabase, job_id: JobId, epoch: u64) -> Result<bool, ExplorerError> {
-    // Opening a missing keyspace would create it.
-    if !db.keyspace_exists(ATTEMPT_CONTROL_KEYSPACE) {
+    let Some(rows) = existing(db, ATTEMPT_CONTROL_KEYSPACE)? else {
         return Ok(false);
-    }
-    let rows = db.keyspace(ATTEMPT_CONTROL_KEYSPACE, KeyspaceCreateOptions::default)?;
+    };
     let Some(value) = db.read_tx().get(&rows, attempt_control_key(job_id, epoch))? else {
         return Ok(false);
     };
