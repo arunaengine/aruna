@@ -158,7 +158,6 @@ impl Operation for MaintainRangesOperation {
         };
         let cursors = std::mem::take(&mut self.cursors.lifecycle);
         let tend = TendLifecycleOperation::new(realm_id, local, cursors);
-        let tend = tend.with_capacity(self.inputs.capacity);
         Ok(Next::Call(IoCall::child(tend)))
     }
 
