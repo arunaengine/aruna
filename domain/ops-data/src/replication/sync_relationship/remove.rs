@@ -79,10 +79,11 @@ mod tests {
     }
 
     /// Answers the child that clears the fingerprints, which runs first.
-    fn cleared(
-        operation: &mut RemoveOutgoingOperation,
-    ) -> Result<Next<()>, SyncRelationshipError> {
-        assert!(matches!(operation.first(), Ok(Next::Call(IoCall::Child(_)))));
+    fn cleared(operation: &mut RemoveOutgoingOperation) -> Result<Next<()>, SyncRelationshipError> {
+        assert!(matches!(
+            operation.first(),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
         let outcome = ChildOutcome::new(Ok::<(), SyncRelationshipError>(()));
         operation.next(IoResult::Child(outcome))
     }
