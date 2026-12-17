@@ -911,7 +911,7 @@ mod pure_tests {
         assert_eq!(runs.next(receipts), Ok(Next::Call(IoCall::child(stops))));
         let (first, second) = (JobId::from_bytes([31; 16]), JobId::from_bytes([32; 16]));
         let flag_first = IoCall::child(FlagRunOperation::new(first, local, 5));
-        let unstopped = child(Ok::<_, FamilyReadError>(Vec::new()));
+        let unstopped = child(Ok::<_, FamilyReadError>(Vec::<JobRecordEnvelope>::new()));
         assert_eq!(runs.next(unstopped), Ok(Next::Call(flag_first)));
 
         let mut flag = FlagRunOperation::new(first, local, 5);
