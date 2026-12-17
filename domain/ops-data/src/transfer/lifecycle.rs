@@ -1285,6 +1285,8 @@ impl ReclaimOperation {
                 }
                 Some((_, true)) => return Ok(worked(Left::Waiting, 0)),
                 Some((_, false)) => self.left = Left::Waiting,
+                // A split retired the unfinished range; the next pass lists its children.
+                None if snapshot.retired_range(range_id).is_some() => self.left = Left::Waiting,
                 None => {}
             }
             ranges.pop_front();
@@ -1844,19 +1846,55 @@ mod tests {
     fn reclaim_skips_return() {
         // Under the set's hold the reclaim reads the record before each page: a range the member
         // holds again is left alone, one still given away is purged a page at a time.
-        use aruna_core::calls::ChildOutcome;
-        fn view(snapshot: &DistributionSnapshot) -> IoResult {
-            use aruna_core::calls::ChildOutcome;
-            let head = SignedSnapshot::sign(snapshot.clone(), realm(), &secret(1)).unwrap();
-            let view = DistributionView {
-                head,
-                conflict: None,
-            };
-            IoResult::Child(ChildOutcome::new(Ok::<_, StatusError>(Some(view))))
-        }
         let (held, _) = record(true);
+        let away = given_lower(&held);
+        let mut reclaim = started_reclaim(&held, 4);
+        let hold = Some(HoldScope::DistributionSet(held.set_id()));
+        assert_eq!(reclaim.hold_scope(), hold);
+        let skipped = reclaim.next(view_answer(&held));
+        assert_eq!(skipped, Ok(worked(Left::Settled, 4)));
+        let mut reclaim = started_reclaim(&held, 4);
+        let scope = reclaim.scope.clone();
+        let target = scope.target(&binding(&held, 1, 5), &away.config.ranges[0]);
+        let purge = IoCall::child(PurgeRangeOperation::new(target, 1));
+        assert_eq!(reclaim.next(view_answer(&away)), Ok(Next::Call(purge)));
+        assert!(paged_more(&mut reclaim), "the record is read again");
+        let skipped = reclaim.next(view_answer(&held));
+        assert_eq!(skipped, Ok(worked(Left::Settled, 3)));
+    }
+
+    #[test]
+    fn split_keeps_waiting() {
+        // A range split between two pages of its reclaim leaves the pass waiting, so the next
+        // pass finds the children the first record read did not list.
+        let (held, _) = record(true);
+        let parent = held.config.ranges[0].range_id;
+        let (mut split, _) = crate::distribution::test_record::split_lower(0, "g");
+        for range in &mut split.config.ranges {
+            if range.lineage == Some(parent) {
+                range.coordinator = member(2);
+            }
+        }
+        let mut reclaim = started_reclaim(&held, 4);
+        let purged = reclaim.next(view_answer(&given_lower(&held)));
+        assert!(matches!(purged, Ok(Next::Call(IoCall::Child(_)))));
+        assert!(paged_more(&mut reclaim));
+        let waiting = reclaim.next(view_answer(&split));
+        assert_eq!(waiting, Ok(worked(Left::Waiting, 3)));
+    }
+
+    /// The record `held` once member 1 transferred its lower range to member 2.
+    fn given_lower(held: &DistributionSnapshot) -> DistributionSnapshot {
         let mut away = held.clone();
         away.config.ranges[0].coordinator = member(2);
+        away
+    }
+
+    /// A reclaim of member 1, which fenced the lower range of `held`, that has read its fence,
+    /// dropped the closed transfer's imports and now reads the record.
+    fn started_reclaim(held: &DistributionSnapshot, budget: usize) -> ReclaimOperation {
+        use aruna_core::calls::ChildOutcome;
+        let away = given_lower(held);
         let range_id = held.config.ranges[0].range_id;
         let mut fence = LocalFence::default();
         fence.fence_range(RangeFence {
@@ -1871,39 +1909,38 @@ mod tests {
             local: secret(1).public(),
             set_id: held.set_id(),
             member: away.member(member(1)).unwrap().clone(),
-            binding: Some(binding(&held, 1, 5)),
-            snapshot: away.clone(),
+            binding: Some(binding(held, 1, 5)),
+            snapshot: away,
         };
-        let start = |reclaim: &mut ReclaimOperation| {
-            assert!(matches!(reclaim.first(), Ok(Next::Call(IoCall::Child(_)))));
-            let row = Some(Value::from(fence.to_bytes().unwrap()));
-            let answer = IoResult::Child(ChildOutcome::new(Ok::<_, PurgeError>(row)));
-            // The fence's transfer is closed, so its kept imports go first.
-            assert!(matches!(
-                reclaim.next(answer),
-                Ok(Next::Call(IoCall::Child(_)))
-            ));
-            let dropped = IoResult::Child(ChildOutcome::new(Ok::<(), PurgeError>(())));
-            assert!(matches!(
-                reclaim.next(dropped),
-                Ok(Next::Call(IoCall::Child(_)))
-            ));
+        let mut reclaim = ReclaimOperation::new(scope, budget);
+        assert!(matches!(reclaim.first(), Ok(Next::Call(IoCall::Child(_)))));
+        let row = Some(Value::from(fence.to_bytes().unwrap()));
+        let answer = IoResult::Child(ChildOutcome::new(Ok::<_, PurgeError>(row)));
+        let dropping = reclaim.next(answer);
+        assert!(matches!(dropping, Ok(Next::Call(IoCall::Child(_)))));
+        let dropped = IoResult::Child(ChildOutcome::new(Ok::<(), PurgeError>(())));
+        let reading = reclaim.next(dropped);
+        assert!(matches!(reading, Ok(Next::Call(IoCall::Child(_)))));
+        reclaim
+    }
+
+    /// The answer to a record read: `snapshot` signed as the set's head.
+    fn view_answer(snapshot: &DistributionSnapshot) -> IoResult {
+        use aruna_core::calls::ChildOutcome;
+        let head = SignedSnapshot::sign(snapshot.clone(), realm(), &secret(1)).unwrap();
+        let view = DistributionView {
+            head,
+            conflict: None,
         };
-        let mut reclaim = ReclaimOperation::new(scope.clone(), 4);
-        let hold = Some(HoldScope::DistributionSet(held.set_id()));
-        assert_eq!(reclaim.hold_scope(), hold);
-        start(&mut reclaim);
-        assert_eq!(reclaim.next(view(&held)), Ok(worked(Left::Settled, 4)));
-        let mut reclaim = ReclaimOperation::new(scope.clone(), 4);
-        start(&mut reclaim);
-        let target = scope.target(&binding(&held, 1, 5), &away.config.ranges[0]);
-        let purge = IoCall::child(PurgeRangeOperation::new(target, 1));
-        assert_eq!(reclaim.next(view(&away)), Ok(Next::Call(purge)));
+        IoResult::Child(ChildOutcome::new(Ok::<_, StatusError>(Some(view))))
+    }
+
+    /// Answers a purge page that left more to do; true when the record is read again.
+    fn paged_more(reclaim: &mut ReclaimOperation) -> bool {
+        use aruna_core::calls::ChildOutcome;
         let paged = Ok::<_, PurgeError>((Purged::More, 0usize));
-        // The record is read again before the next page.
         let read = reclaim.next(IoResult::Child(ChildOutcome::new(paged)));
-        assert!(matches!(read, Ok(Next::Call(IoCall::Child(_)))));
-        assert_eq!(reclaim.next(view(&held)), Ok(worked(Left::Settled, 3)));
+        matches!(read, Ok(Next::Call(IoCall::Child(_))))
     }
 
     /// Member 1's bound bucket of the set on fresh storage, the record in which member 1
