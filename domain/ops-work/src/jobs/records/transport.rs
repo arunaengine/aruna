@@ -5,7 +5,7 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, FetchCursor, JobRecordFrame, LaunchFrame, NetEffect, PageLimit};
-use aruna_core::events::{JobRecordPage, JobRecordRejection, LaunchDecline};
+use aruna_core::events::{Event, JobRecordPage, JobRecordRejection, LaunchDecline, NetEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::FAMILY_RECORD_KEYSPACE;
 use aruna_core::operation::Operation;
@@ -124,7 +124,13 @@ impl Operation for ServeRecordOperation {
                 Ok(outcome) => self.appended(outcome),
                 Err(error) => self.fail(append_failure(error)),
             },
-            ServeStep::Dashboard => self.notified(),
+            ServeStep::Dashboard => match result.event()? {
+                Event::Net(NetEvent::Recorded) => self.notified(),
+                other => Err(IoError::Unexpected {
+                    expected: "NetEvent::Recorded",
+                    got: other.label(),
+                }),
+            },
             ServeStep::Armed => {
                 if let Err(error) = result.child::<(), LifecycleError>()? {
                     warn!(error = %error, "Witness deadline was not armed");
@@ -809,6 +815,34 @@ mod pure_tests {
             serve.next(stopped).unwrap(),
             Next::Done(MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) })
         );
+    }
+
+    // The dashboard notice goes on to the cancels once recorded; another answer is refused.
+    #[test]
+    fn dashboard_answer_checked() {
+        let family = Family::new([22u8; 32]);
+        let notifying = || {
+            let mut serve =
+                ServeRecordOperation::new(node(2), record_request(&family), serving(), 5);
+            serve.accepted = Some(Box::new(Accepted {
+                family: family.family(),
+                admission: Admission::Authentic,
+                rearms: false,
+                paged: Vec::new(),
+                bound: None,
+            }));
+            serve.step = ServeStep::Dashboard;
+            serve
+        };
+        let mut serve = notifying();
+        let recorded = IoResult::Event(Box::new(Event::Net(NetEvent::Recorded)));
+        assert!(is_child(&serve.next(recorded).unwrap()));
+        assert_eq!(serve.step, ServeStep::Cancels);
+        let woken = IoResult::Event(Box::new(Event::Net(NetEvent::InboxWoken)));
+        let refused = notifying().next(woken);
+        assert!(matches!(refused, Err(IoError::Unexpected { .. })));
+        let refused = notifying().next(IoResult::Done);
+        assert!(matches!(refused, Err(IoError::Unexpected { .. })));
     }
 
     // A stop that failed leaves the record unacknowledged so the publisher retries it, and an
