@@ -122,8 +122,13 @@ pub struct BucketCleanupResponse {
     pub bucket: String,
     /// Broken versions deleted by this request.
     pub deleted: u64,
-    /// Recorded versions that changed since the check or could not be deleted; they stay listed.
+    /// Recorded versions that changed since the check, that a release pins, whose storage could
+    /// not answer again, or that could not be deleted; they stay listed.
     pub kept: u64,
+    /// The kept versions a release pins; delete the release crate version first.
+    pub pinned: u64,
+    /// Recorded versions whose copy can be read again; they leave the list and are not deleted.
+    pub healed: u64,
     /// Recorded versions the caller may not delete by object permission or policy; they stay.
     pub denied: u64,
     /// Pass as `after` to clean the next page; absent after the last page.
@@ -385,9 +390,15 @@ on the owning group's admin path, as for the bucket's storage settings.
 **Behavior**
 - Each file also needs WRITE on its own object path and must pass the request policies, as in an
   S3 `DeleteObjects`; denied files stay listed and count in `denied`.
+- Each file is first checked again, as the check does, which updates its record. A file that can
+  be read again is not deleted and leaves the list (`healed`). A file whose storage cannot answer
+  stays listed and counts in `kept`.
 - Only versions whose record did not change since the check are deleted, decided in the delete's
   own transaction. Others stay recorded until the next check. A version already deleted
   otherwise only loses its record and does not count in `deleted`.
+- A version a release pins is not deleted, as for an S3 `DeleteObject` of one version. It stays
+  listed and counts in `kept` and `pinned`. A release published meanwhile fails the delete in its
+  own transaction.
 - A deleted current version makes the key show its previous version, if one exists.
 - One request handles up to 1000 recorded versions after `after`; pass `next` to go on. It
   reads at most 10000 recorded files and answers 503 if it may delete none of them."#,
@@ -400,7 +411,14 @@ on the owning group's admin path, as for the bucket's storage settings.
             status = 200,
             description = "What the request deleted",
             body = BucketCleanupResponse,
-            example = json!({ "bucket": "research-raw", "deleted": 2, "kept": 0, "denied": 0 })
+            example = json!({
+                "bucket": "research-raw",
+                "deleted": 2,
+                "kept": 1,
+                "pinned": 1,
+                "healed": 0,
+                "denied": 0
+            })
         ),
         (status = 400, description = "Invalid `after`", body = ErrorResponse),
         (status = 403, description = "Token from another realm, or no WRITE on the bucket or the group admin path", body = ErrorResponse),
@@ -439,6 +457,8 @@ pub async fn clean_bucket_check(
         bucket,
         deleted: cleaned.deleted,
         kept: cleaned.kept,
+        pinned: cleaned.pinned,
+        healed: cleaned.healed,
         denied: cleaned.denied,
         next: cleaned.next.map(|key| hex::encode(key.as_ref() as &[u8])),
     }))
