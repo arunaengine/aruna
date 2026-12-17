@@ -313,7 +313,7 @@ fn mark_restored(main: &OptimisticTxDatabase) -> Result<(), SnapshotError> {
     let rows = main
         .inner()
         .keyspace(space, KeyspaceCreateOptions::default)?;
-    rows.insert(&*key, &aruna_clock::unix_timestamp_millis().to_be_bytes())?;
+    rows.insert(&*key, aruna_clock::unix_timestamp_millis().to_be_bytes())?;
     Ok(())
 }
 
