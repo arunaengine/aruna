@@ -528,3 +528,73 @@ async fn profile_tools_apply() {
     let deleted = server.delete_dataset(owner(), id()).await;
     assert_eq!(deleted.expect("the owner may delete").0.0["deleted"], true);
 }
+
+// With a group, a Profile slug names only that group's Profile: the same slug in two groups
+// resolves to the named one, and a slug of another group is not found there.
+#[tokio::test]
+async fn profile_group_scope() {
+    let fixture = fixture().await;
+    let server = &fixture.server;
+    let owner = || Extension(parts_with(Some(fixture.auth.clone())));
+    let (realm_id, user_id) = (fixture.auth.realm_id, fixture.auth.user_id);
+    let actor = Actor {
+        node_id: server.state.get_node_id(),
+        user_id,
+        realm_id,
+    };
+    let second = Ulid::from_parts(6, 6);
+    let context = server.state.get_ctx();
+    seed_group_docs(&context, realm_id, &actor, second, "mcp-second", user_id).await;
+    let mut ids = Vec::new();
+    for (group_id, slug) in [
+        (fixture.group_id, "mcp-shared"),
+        (second, "mcp-shared"),
+        (fixture.group_id, "mcp-first"),
+    ] {
+        let create = CreateProfileInput {
+            group_id: group_id.to_string(),
+            slug: slug.to_string(),
+            rocrate: JsonPayload(profile_crate()),
+            public: None,
+        };
+        let created = server.create_profile(owner(), Parameters(create)).await;
+        let created = created.expect("a group member may create a Profile").0.0;
+        ids.push(created["document_id"].as_str().unwrap().to_string());
+    }
+    drain_metadata_background(&server.state).await;
+    let update = |id: &str, group_id: Option<Ulid>| {
+        Parameters(UpdateProfileInput {
+            id: id.to_string(),
+            group_id: group_id.map(|group_id| group_id.to_string()),
+            rocrate: JsonPayload(profile_crate()),
+            public: None,
+        })
+    };
+
+    let named = server
+        .update_profile(owner(), update("mcp-shared", Some(second)))
+        .await;
+    let named = named.expect("the named group's Profile updates").0.0;
+    assert_eq!(named["document_id"], ids[1]);
+    assert_eq!(named["group_id"], second.to_string());
+    let elsewhere = server
+        .update_profile(owner(), update("mcp-first", Some(second)))
+        .await;
+    assert_eq!(
+        denied_body(elsewhere, "the slug is not in the named group")["code"],
+        "Not found"
+    );
+
+    let ambiguous = server
+        .update_profile(owner(), update("mcp-shared", None))
+        .await;
+    assert_eq!(
+        denied_body(ambiguous, "two groups hold the slug")["code"],
+        "Bad request"
+    );
+    let unscoped = server
+        .update_profile(owner(), update("mcp-first", None))
+        .await;
+    let unscoped = unscoped.expect("one group holds the slug").0.0;
+    assert_eq!(unscoped["document_id"], ids[2]);
+}
