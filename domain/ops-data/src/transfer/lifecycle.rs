@@ -836,9 +836,11 @@ impl Operation for HandOverOperation {
                 true => self.waiting(),
                 false => self.owes(),
             },
-            HandStep::Owes => match result.child::<bool, RecordError>()?.map_err(failed)? {
-                true => self.waiting(),
-                false => {
+            HandStep::Owes => match result.child::<bool, RecordError>()? {
+                // An unreadable queue row keeps this range fenced; the set's other work goes on.
+                Ok(true) | Err(RecordError::Conversion(_)) => self.waiting(),
+                Err(error) => Err(failed(error)),
+                Ok(false) => {
                     let read =
                         RangeCountersOperation::new(self.scope.set_id, self.range()?.range_id);
                     self.step = HandStep::Counters;
