@@ -338,7 +338,10 @@ async fn split_parent_stays() {
     let refused = run_with(&handle, delayed, true).await;
     assert_eq!(refused, Err(AdmitError::Retired(parent.range_id)));
     let row = account_key(set_id(), parent.range_id);
-    assert!(get(&handle, RANGE_ACCOUNT_KEYSPACE, row).await.is_none(), "nothing reopens");
+    assert!(
+        get(&handle, RANGE_ACCOUNT_KEYSPACE, row).await.is_none(),
+        "nothing reopens"
+    );
 }
 
 /// A record that lags the admission names only the direct parent of a range; the admission's
