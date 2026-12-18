@@ -30,7 +30,7 @@ use aruna_core::keyspaces::{
     STORAGE_ROUTING_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::read_row;
+use aruna_core::rows::{read_row, values};
 use aruna_core::structs::checksum::HASH_MD5;
 use aruna_core::structs::storage::backend_import::{
     BackendImport, ImportedObject, PlainPath, WriteIntent, claim_key, import_key, intent_key,
@@ -247,7 +247,7 @@ impl Operation for MigrateVersionOperation {
             MigrateState::ScanRules => self.handle_rules(result.page()?),
             MigrateState::FenceTarget => self.handle_fence(result.value()?),
             MigrateState::CheckVersion => self.handle_check(result.value()?),
-            MigrateState::CheckCopy => self.handle_copy(result.value()?),
+            MigrateState::CheckCopy => self.handle_copy(values::<2>(result)?),
             MigrateState::ReadTarget => self.handle_target(result.values()?),
             MigrateState::ReadPeerIntents => self.handle_peers(result.page()?.0),
             MigrateState::WriteRows => self.handle_rows(result),
@@ -1174,16 +1174,22 @@ impl MigrateVersionOperation {
             return self.read_target();
         };
         let key = ManagedCopyKey::new(self.version_key.clone(), old.backend.clone());
-        let key = key.to_bytes()?;
-        self.read(MigrateState::CheckCopy, MANAGED_COPY_KEYSPACE, key)
+        let reads = vec![
+            (MANAGED_COPY_KEYSPACE, key.to_bytes()?.into()),
+            (
+                BLOB_LOCATIONS_KEYSPACE,
+                old.location_key()?.to_bytes().into(),
+            ),
+        ];
+        self.call(MigrateState::CheckCopy, IoCall::Read(reads))
     }
 
     /// A governed version moves only while its registration names the old copy and may
     /// serve; the placement the gate admitted stays the same, since the backend does not change.
     /// A copy that cannot serve yet fails, so a retry pass moves it after revalidation.
-    fn handle_copy(&mut self, value: Option<Value>) -> Turn {
-        let value = value.as_ref().map(|value| value.as_ref());
-        self.copy = Some(check_old_copy(value, self.old.as_ref())?);
+    fn handle_copy(&mut self, [copy, stored]: [Option<Value>; 2]) -> Turn {
+        let old = self.old.as_ref();
+        self.copy = Some(check_old_copy(copy.as_deref(), stored.as_deref(), old)?);
         self.read_target()
     }
 

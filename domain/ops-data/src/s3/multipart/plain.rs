@@ -369,7 +369,7 @@ impl CompleteUploadOperation {
     /// goes on as one without its rule.
     pub(super) fn evidence_written(&mut self, result: IoResult) -> Turn {
         match result.child::<Fenced, StorageError>()? {
-            Ok(Fenced::Written | Fenced::RuleGone) => self.start_finalize(),
+            Ok(Fenced::Written | Fenced::RuleGone) => self.read_stored_copy(),
             Err(error) => Err(error.into()),
         }
     }

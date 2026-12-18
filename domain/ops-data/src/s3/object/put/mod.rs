@@ -139,6 +139,9 @@ pub enum PutObjectState {
     SourceUsage,
     /// Writes the empty bytes of a parent directory marker before the version transaction.
     WriteMarkerBlob,
+    /// Reads, then asks the backend about, the stored copy the marker's bytes would share.
+    ReadMarkerCopy,
+    StatMarkerCopy,
     /// Reads the marker's head and the location of its bytes in the version transaction.
     ReadMarkerRows,
     WriteMarkerRows,
@@ -488,6 +491,8 @@ pub struct PutObjectOperation {
     parent_marker: Option<ParentMarker>,
     /// The empty bytes written for the parent marker before the version transaction.
     marker_location: Option<BackendLocation>,
+    /// The stored copy of the marker's bytes the backend confirmed before the publish.
+    marker_copy: Option<BackendLocation>,
     /// The stored copy the marker publishes, and whether this transaction adds its row.
     marker_output: Option<BackendLocation>,
     marker_new: bool,
@@ -542,7 +547,9 @@ impl Operation for PutObjectOperation {
             }
             PutObjectState::WriteBlob => self.handle_write_finished(result.event()?),
             PutObjectState::ReadStoredCopy => self.stored_copy_read(result.value()?),
-            PutObjectState::StatStoredCopy => self.stored_copy_stat(result.event()?),
+            PutObjectState::StatStoredCopy | PutObjectState::StatMarkerCopy => {
+                self.stored_copy_stat(result.event()?)
+            }
             PutObjectState::Publish => self.published(result),
             PutObjectState::PublishBackoff => match result {
                 IoResult::Woke => self.read_stored_copy(),
@@ -655,6 +662,7 @@ impl Operation for PutObjectOperation {
             }
             PutObjectState::SourceUsage => self.source_usage_step(result),
             PutObjectState::WriteMarkerBlob => self.marker_written(result.event()?),
+            PutObjectState::ReadMarkerCopy => self.marker_copy_read(result.value()?),
             PutObjectState::ReadMarkerRows => self.marker_rows_read(result.values()?),
             PutObjectState::WriteMarkerRows => {
                 result.done()?;
@@ -820,6 +828,7 @@ impl PutObjectOperation {
             source_usage: None,
             parent_marker: None,
             marker_location: None,
+            marker_copy: None,
             marker_output: None,
             marker_new: false,
             marker_read: false,
@@ -1354,6 +1363,9 @@ impl PutObjectOperation {
     /// A location row is no proof of bytes, so the copy the written bytes would give way to is
     /// asked for at the backend before the version transaction.
     fn read_stored_copy(&mut self) -> Turn {
+        if let Some(turn) = self.read_current() {
+            return turn;
+        }
         let written = self.get_written_location().filter(|_| !self.adopted);
         let Some(key) = written.and_then(|written| written.location_key().ok()) else {
             return self.start_publish();
@@ -1378,9 +1390,10 @@ impl PutObjectOperation {
     fn stored_copy_stat(&mut self, event: Event) -> Turn {
         match event.into_blob() {
             Ok(BlobEvent::CopyStat { exists: true }) => {}
-            Ok(BlobEvent::CopyStat { exists: false } | BlobEvent::Error(_)) => {
-                self.stored_copy = None;
-            }
+            Ok(BlobEvent::CopyStat { exists: false } | BlobEvent::Error(_)) => match self.state {
+                PutObjectState::StatMarkerCopy => self.marker_copy = None,
+                _ => self.stored_copy = None,
+            },
             _ => return Err(PutObjectError::InvalidOperationState),
         }
         self.start_publish()
@@ -1430,6 +1443,7 @@ impl PutObjectOperation {
         child.source_delete = self.source_delete.clone();
         child.parent_marker = self.parent_marker.clone();
         child.marker_location = self.marker_location.clone();
+        child.marker_copy = self.marker_copy.clone();
         child.journal = self.journal;
         child
     }

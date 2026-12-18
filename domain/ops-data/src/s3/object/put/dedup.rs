@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{PutObjectError, PutObjectOperation, PutObjectState, Turn};
+use aruna_core::effects::{BlobEffect, Effect};
 use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::{
     BACKEND_VERSION_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
@@ -29,9 +30,15 @@ impl PutObjectOperation {
             && (self.plain.as_ref()).is_some_and(|plain| plain.version.is_some())
     }
 
+    /// A sealed create-only table file never shares the head's location key, so a retry of the
+    /// head's bytes looks up the head's own copy instead.
+    fn sealed_table(&self) -> bool {
+        self.table.is_some() && self.create_only && self.seal_plan.is_some()
+    }
+
     /// Reads the key's current version in the version transaction, before the usual lookup.
     pub(super) fn read_current(&mut self) -> Option<Turn> {
-        if !self.dedups() {
+        if !self.dedups() && (self.dedup_checked || !self.sealed_table()) {
             return None;
         }
         self.dedup_checked = true;
@@ -81,7 +88,7 @@ impl PutObjectOperation {
                 });
                 match version
                     .location_key()
-                    .filter(|key| same && plain_class(key))
+                    .filter(|key| same && (plain_class(key) || self.sealed_table()))
                 {
                     Some(key) => {
                         let read = read_row(BLOB_LOCATIONS_KEYSPACE, key.to_bytes());
@@ -94,13 +101,26 @@ impl PutObjectOperation {
                 let existing = BackendLocation::from_bytes(&value)?;
                 let written = self.get_written_location().cloned();
                 let written = written.ok_or(PutObjectError::MissingOutput)?;
-                let usable = existing.is_external()
+                let usable = (existing.is_external() || self.sealed_table())
                     && !existing.staging
                     && !existing.partial
                     && existing.blob_size == written.blob_size;
-                // A re-import may keep only the location of the file it reads.
-                if !usable || (self.import_rows.is_some() && !existing.same_object(&written)) {
+                if usable && !self.publishing {
+                    self.stored_copy = Some(existing.clone());
+                    let stat = BlobEffect::StatCopy { location: existing };
+                    return self.effect(PutObjectState::StatStoredCopy, Effect::blob(stat));
+                }
+                // A re-import may keep only the location of the file it reads, an upload only
+                // a file the backend confirmed before publication.
+                let import = self.import_rows.is_some();
+                let confirmed = import || self.stored_copy.as_ref() == Some(&existing);
+                if !usable || !confirmed || (import && !existing.same_object(&written)) {
                     return self.start_hash_lookup();
+                }
+                // A sealed table file retry reads the head's confirmed copy, which answers it.
+                if self.sealed_table() {
+                    self.output = Some(existing);
+                    return self.read_object_lookup();
                 }
                 // The kept file's backend version decides a same-path reuse and its claim.
                 let read = read_row(BACKEND_VERSION_KEYSPACE, version_key(existing.ulid));

@@ -673,7 +673,17 @@ fn marker_written_first() {
         location: marker.clone(),
     }));
     let turn = parent.next(event(finished));
+    // The stored empty copy it would share is asked for at the backend; a missing one is not.
+    assert_eq!(read_spaces(&turn), [BLOB_LOCATIONS_KEYSPACE]);
+    let stored = hashed(test_location(UserId::default()));
+    let turn = parent.next(values(vec![Some(stored.to_bytes().unwrap().into())]));
+    assert!(matches!(
+        asked(&turn).as_blob(),
+        Some(BlobEffect::StatCopy { .. })
+    ));
+    let turn = parent.next(event(Event::blob(BlobEvent::CopyStat { exists: false })));
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(parent.marker_copy, None);
     // A refused publish rolls back both written blobs.
     parent.state = PutObjectState::Error;
     let calls = parent.abort();
@@ -712,6 +722,17 @@ fn marker_joins_publish() {
     let turn = kept.marker_rows_read(vec![Some(pointer_row(2, Some(4))), None, None]);
     assert_eq!(written(&turn)[0].0, BLOB_CLEANUP_KEYSPACE);
     assert!(kept.marker_skipped);
+    // A stored copy is shared only when confirmed; otherwise its row names the marker's bytes.
+    let stored = hashed(test_location(UserId::default()));
+    for confirmed in [false, true] {
+        let mut shared = child(&marker);
+        shared.marker_copy = confirmed.then_some(stored.clone());
+        let row = Some(stored.to_bytes().unwrap().into());
+        let turn = shared.marker_rows_read(vec![Some(pointer_row(2, None)), row, None]);
+        assert_eq!(written(&turn)[0].0 == BLOB_LOCATIONS_KEYSPACE, !confirmed);
+        let expected = if confirmed { &stored } else { &marker };
+        assert_eq!(shared.marker_output.as_ref(), Some(expected));
+    }
 }
 
 #[test]
@@ -2113,6 +2134,40 @@ fn registered_commits_nothing() {
 }
 
 #[test]
+fn sealed_retry_replays() {
+    // A sealed table file retry has its own location key: the head's copy answers it only when
+    // the transaction finds the copy the backend confirmed before publication.
+    use aruna_core::structs::storage::encryption::BucketKeyRef;
+    use aruna_core::structs::storage::table_bucket::{TableClass, TableWrite};
+    for confirmed in [true, false] {
+        let written = hashed(test_location(UserId::default()));
+        let mut child = publishing(config(), written).create_only();
+        child.table = Some(TableWrite {
+            class: TableClass::DataOrMetadata,
+            incarnation: 1,
+        });
+        child.seal_plan = Some(SealPlan {
+            key: BucketKeyRef::new(Ulid::from_parts(8, 8), 1),
+            public_key: [3; 32],
+            cipher: Default::default(),
+            block_keys: Default::default(),
+            storage_generation: 2,
+        });
+        let head = hashed(test_location(UserId::default()));
+        child.stored_copy = confirmed.then_some(head.clone());
+        (child.state, child.dedup_checked) = (PutObjectState::ReadDedupLocation, true);
+        let turn = child.next(values(vec![Some(head.to_bytes().unwrap().into())]));
+        let next = if confirmed {
+            BLOB_HEAD_KEYSPACE
+        } else {
+            BLOB_LOCATIONS_KEYSPACE
+        };
+        assert_eq!(read_spaces(&turn)[0], next);
+        assert_eq!(child.output.as_ref() == Some(&head), confirmed);
+    }
+}
+
+#[test]
 fn table_retry_replays() {
     // A retried create-only table file write of the live head's bytes answers that head and
     // writes nothing; other bytes under the key stay refused.
@@ -2132,6 +2187,8 @@ fn table_retry_replays() {
     let child = |config: PutObjectConfig| {
         let output = hashed(test_location(config.user_id));
         let mut child = publishing(config, output).create_only();
+        // The lookup found the copy's row and the backend confirmed it.
+        child.new_blob = false;
         child.table = Some(TableWrite {
             class: TableClass::DataOrMetadata,
             incarnation: 1,
@@ -2146,6 +2203,24 @@ fn table_retry_replays() {
         panic!("expected the live head to answer the retry");
     };
     assert_eq!((result.version_id, result.replayed), (head, true));
+    // A copy under the head's key that nobody confirmed is replaced by the retry's bytes first.
+    let mut repair = child(config());
+    (repair.new_blob, repair.replaced) = (false, true);
+    let turn = repair.liveness_read(live([7; 32]));
+    let spaces: Vec<_> = written(&turn).iter().map(|(space, ..)| *space).collect();
+    assert_eq!(spaces, [BLOB_LOCATIONS_KEYSPACE, BLOB_CLEANUP_KEYSPACE]);
+    let Ok(Next::Then { output, .. }) = repair.next(IoResult::Done) else {
+        panic!("expected the head as the answer");
+    };
+    assert_eq!(
+        (output.version_id, output.location),
+        (head, repair.output.unwrap())
+    );
+    // A head whose row is gone gets that row for the retry's bytes as well.
+    let mut absent = child(config());
+    absent.new_blob = true;
+    let turn = absent.liveness_read(live([7; 32]));
+    assert_eq!(written(&turn)[0].0, BLOB_LOCATIONS_KEYSPACE);
     let refused = child(config()).liveness_read(live([8; 32]));
     assert_eq!(refused.err(), Some(PutObjectError::ObjectExists));
     // A retry that also names an ETag to match is refused, even with the same bytes.
@@ -2311,7 +2386,7 @@ async fn plain_owns_copy() {
         };
         op.version_id = Some(Ulid::generate());
         let _ = op.start_plain(target, ResolvedBackend::new(backend.clone(), None));
-        op.written_location = Some(written.clone());
+        (op.written_location, op.publishing) = (Some(written.clone()), true);
         // The lookup and the location row go through the storage, as in the commit.
         let Ok(Next::Call(IoCall::Read(reads))) = op.start_hash_lookup() else {
             panic!("expected the location lookup")
