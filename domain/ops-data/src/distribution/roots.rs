@@ -345,3 +345,298 @@ fn lasting(error: &StagingSourceError) -> bool {
             | StagingSourceError::EgressDenied(_)
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connectors::root_record::compact_version;
+    use crate::distribution::inventory::entry_of;
+    use crate::distribution::test_store::range;
+    use aruna_core::calls::ChildOutcome;
+    use aruna_core::events::Event;
+    use aruna_core::structs::execution::source_connector::SourceConnectorKind;
+    use aruna_core::structs::execution::staging::{PortableSourceDescriptor, StagingStrategy};
+    use aruna_core::structs::storage::distribution::OriginalEpoch;
+    use aruna_core::structs::storage::distribution::inventory::version_position;
+    use aruna_core::types::Value;
+    use aruna_test_harness::staging::sized_source;
+    use std::collections::HashMap;
+    use std::time::SystemTime;
+
+    const SET: Ulid = Ulid::from_bytes([7; 16]);
+    const GROUP: Ulid = Ulid::from_bytes([8; 16]);
+
+    /// One reference of `key` as a member stores it, below the source bucket `bucket`.
+    struct Stored {
+        row: (Key, Value),
+        version: VersionKey,
+        value: Value,
+        source: VersionSourceBinding,
+        root: SourceRoot,
+    }
+
+    fn stored(key: &str, bucket: &str) -> Stored {
+        let source = VersionSourceBinding {
+            strategy: StagingStrategy::Reference,
+            descriptor: PortableSourceDescriptor {
+                kind: SourceConnectorKind::S3,
+                public_config: HashMap::from([
+                    ("endpoint".to_string(), "https://s3.example.org".to_string()),
+                    ("bucket".to_string(), bucket.to_string()),
+                ]),
+                source_path: key.to_string(),
+                version_selector: Some("version:v1".to_string()),
+                capabilities: Vec::new(),
+                origin_node_id: None,
+                namespace: None,
+                root: None,
+            },
+            connector_id: None,
+            mirrors: Vec::new(),
+        };
+        let (now, metadata) = (SystemTime::UNIX_EPOCH, sized_source(4, None));
+        let version =
+            BlobVersion::reference(source.clone(), metadata, now, Default::default(), now);
+        let version_id = Ulid::from_bytes([3; 16]);
+        let row = version_position(SET, key, OriginalEpoch(1), 1, version_id);
+        let entry = entry_of(&version, 4).to_bytes().unwrap();
+        let (compact, root) = compact_version(version).unwrap();
+        Stored {
+            row: (row.into(), entry.into()),
+            version: VersionKey::new("bucket", key, version_id),
+            value: compact.to_bytes().unwrap().into(),
+            source,
+            root: root.unwrap(),
+        }
+    }
+
+    fn check(sweep: Option<Sweep>) -> RootsCheckOperation {
+        RootsCheckOperation::new((SET, GROUP), "bucket", &range(1, "", None), sweep)
+    }
+
+    fn roots_call(after: Option<Key>) -> RootsNext {
+        Ok(Next::Call(IoCall::Page {
+            space: SOURCE_ROOT_KEYSPACE,
+            prefix: SET.to_bytes().to_vec().into(),
+            after,
+            limit: PAGE_ROWS,
+        }))
+    }
+
+    fn rows_call(after: Option<Key>) -> RootsNext {
+        let (start, end) = range_interval(SET, "", None);
+        let page = StorageEffect::IterRange {
+            key_space: INVENTORY_KEYSPACE,
+            start: after.map_or(IterStart::At(start.into()), IterStart::After),
+            end: IterEnd::Before(end.into()),
+            limit: PAGE_ROWS,
+            max_bytes: PAGE_BYTES,
+            txn_id: None,
+        };
+        Ok(Next::Call(Effect::Storage(page).into()))
+    }
+
+    /// The call that asks for `held`: its whole binding, version selector included, is resolved.
+    fn ask_call(held: &Stored) -> RootsNext {
+        let input = ResolveBindingInput {
+            source: held.source.clone(),
+            group_id: Some(GROUP),
+        };
+        let resolve = ResolveBindingOperation::new(input);
+        Ok(Next::Call(IoCall::child(resolve)))
+    }
+
+    fn page(rows: Vec<(Key, Value)>, next: Option<Key>) -> IoResult {
+        IoResult::Page { rows, next }
+    }
+
+    fn roots(held: &[&Stored]) -> IoResult {
+        let rows = held.iter().map(|held| {
+            let key = held.root.digest().unwrap().to_vec();
+            (key.into(), held.root.to_bytes().unwrap().into())
+        });
+        page(rows.collect(), None)
+    }
+
+    /// Answers a read of inventory rows with `held`, then the read of their versions.
+    fn read_page(
+        operation: &mut RootsCheckOperation,
+        held: &[&Stored],
+        next: Option<Key>,
+    ) -> RootsNext {
+        let rows = held.iter().map(|held| held.row.clone()).collect();
+        let reads = held.iter().map(|held| {
+            let key = held.version.to_bytes().unwrap();
+            (BLOB_VERSIONS_KEYSPACE, Key::from(key))
+        });
+        let versions = Ok(Next::Call(IoCall::Read(reads.collect())));
+        assert_eq!(operation.next(page(rows, next)), versions);
+        let values = held.iter().map(|held| Some(held.value.clone()));
+        operation.next(IoResult::Values(values.collect()))
+    }
+
+    /// Resolves the asked reference, then answers the head of its source.
+    fn head(operation: &mut RootsCheckOperation, event: StagingSourceEvent) -> RootsNext {
+        let access = ResolvedSourceAccess::OpenDal {
+            kind: SourceConnectorKind::S3,
+            config: HashMap::new(),
+            path: "a".to_string(),
+            version: Some("v1".to_string()),
+        };
+        let resolved = Ok::<_, SourceResolutionError>(access.clone());
+        let head = IoCall::staging(StagingSourceEffect::Head { access });
+        let asked = operation.next(IoResult::Child(ChildOutcome::new(resolved)));
+        assert_eq!(asked, Ok(Next::Call(head)));
+        operation.next(IoResult::Event(Box::new(Event::staging(event))))
+    }
+
+    fn served() -> StagingSourceEvent {
+        StagingSourceEvent::HeadResult {
+            metadata: sized_source(4, None),
+        }
+    }
+
+    fn lost() -> StagingSourceEvent {
+        StagingSourceEvent::Error {
+            error: StagingSourceError::NotFound,
+        }
+    }
+
+    fn down() -> StagingSourceEvent {
+        StagingSourceEvent::Error {
+            error: StagingSourceError::StatError("timed out".to_string()),
+        }
+    }
+
+    // A source none of whose references answers refuses the member and is named.
+    #[test]
+    fn gone_source_refused() {
+        let held = [stored("a.fa", "gone"), stored("b.fa", "gone")];
+        let mut operation = check(None);
+        assert_eq!(operation.first(), roots_call(None));
+        assert_eq!(operation.next(roots(&[&held[0]])), rows_call(None));
+        let asked = read_page(&mut operation, &[&held[0], &held[1]], None);
+        assert_eq!(asked, ask_call(&held[0]));
+        assert_eq!(head(&mut operation, lost()), ask_call(&held[1]));
+        let reason = "s3 source https://s3.example.org/gone/b.fa: Staging source not found";
+        let refused = Ok(Next::Done(RootsOutcome::Refused(reason.to_string())));
+        assert_eq!(head(&mut operation, lost()), refused);
+
+        // A source no connector of the group reads refuses the member too.
+        let mut operation = check(None);
+        operation.first().unwrap();
+        operation.next(roots(&[&held[0]])).unwrap();
+        read_page(&mut operation, &[&held[0]], None).unwrap();
+        let unresolved = Err::<ResolvedSourceAccess, _>(SourceResolutionError::ResolveFailed);
+        let refused = operation.next(IoResult::Child(ChildOutcome::new(unresolved)));
+        assert!(matches!(refused, Ok(Next::Done(RootsOutcome::Refused(_)))));
+    }
+
+    // Each source is asked once through a live reference; once all answered, the walk ends.
+    #[test]
+    fn answering_sources_pass() {
+        let held = [stored("a", "one"), stored("b", "one"), stored("c", "two")];
+        let mut operation = check(None);
+        operation.first().unwrap();
+        operation.next(roots(&[&held[0], &held[2]])).unwrap();
+        let all = [&held[0], &held[1], &held[2]];
+        let asked = read_page(&mut operation, &all, Some(held[2].row.0.clone()));
+        assert_eq!(asked, ask_call(&held[0]));
+        assert_eq!(head(&mut operation, served()), ask_call(&held[2]));
+        let readable = Ok(Next::Done(RootsOutcome::Readable));
+        assert_eq!(head(&mut operation, served()), readable);
+    }
+
+    // One lost object refuses nothing while another reference of its source answers.
+    #[test]
+    fn lost_object_passes() {
+        let held = [stored("a", "one"), stored("b", "one")];
+        let mut operation = check(None);
+        operation.first().unwrap();
+        operation.next(roots(&[&held[0]])).unwrap();
+        read_page(&mut operation, &[&held[0], &held[1]], None).unwrap();
+        assert_eq!(head(&mut operation, lost()), ask_call(&held[1]));
+        let readable = Ok(Next::Done(RootsOutcome::Readable));
+        assert_eq!(head(&mut operation, served()), readable);
+    }
+
+    // An outage ends the pass without a refusal, and the source is asked again until it answers.
+    #[test]
+    fn outage_asks_again() {
+        let held = stored("a", "one");
+        let mut operation = check(None);
+        operation.first().unwrap();
+        operation.next(roots(&[&held])).unwrap();
+        read_page(&mut operation, &[&held], None).unwrap();
+        let Ok(Next::Done(RootsOutcome::Continue(sweep))) = head(&mut operation, down()) else {
+            panic!("an outage is no refusal");
+        };
+        assert_eq!(sweep.after.as_deref(), Some(&*held.row.0));
+        let failure = sweep.failed.values().next().unwrap();
+        assert!(failure.reason.contains("timed out") && !failure.lasting);
+
+        // No other reference of the source follows, so the next sweep starts over.
+        let mut operation = check(Some(sweep));
+        operation.first().unwrap();
+        let after = Some(held.row.0.clone());
+        assert_eq!(operation.next(roots(&[&held])), rows_call(after));
+        let over = Ok(Next::Done(RootsOutcome::Continue(Sweep::default())));
+        assert_eq!(read_page(&mut operation, &[], None), over);
+
+        let mut operation = check(Some(Sweep::default()));
+        operation.first().unwrap();
+        operation.next(roots(&[&held])).unwrap();
+        let asked = read_page(&mut operation, &[&held], None);
+        assert_eq!(asked, ask_call(&held));
+        let readable = Ok(Next::Done(RootsOutcome::Readable));
+        assert_eq!(head(&mut operation, served()), readable);
+    }
+
+    // Roots and inventory rows are read page by page; a pass out of pages goes on in the next.
+    #[test]
+    fn walk_reads_pages() {
+        let (near, far) = (stored("a", "one"), stored("z", "two"));
+        let mut operation = check(None);
+        operation.first().unwrap();
+        let cut = Key::from(vec![1]);
+        let first = page(Vec::new(), Some(cut.clone()));
+        assert_eq!(operation.next(first), roots_call(Some(cut)));
+        operation.next(roots(&[&near, &far])).unwrap();
+        let row = Some(near.row.0.clone());
+        read_page(&mut operation, &[&near], row.clone()).unwrap();
+        assert_eq!(head(&mut operation, served()), rows_call(row.clone()));
+        for _ in 2..MAX_PAGES {
+            let next = read_page(&mut operation, &[&near], row.clone());
+            assert_eq!(next, rows_call(row.clone()));
+        }
+        let paused = read_page(&mut operation, &[&near], row.clone());
+        let Ok(Next::Done(RootsOutcome::Continue(sweep))) = paused else {
+            panic!("a pass reads a bounded number of pages");
+        };
+
+        let mut operation = check(Some(sweep));
+        operation.first().unwrap();
+        let resumed = operation.next(roots(&[&near, &far]));
+        assert_eq!(resumed, rows_call(row));
+        let asked = read_page(&mut operation, &[&far], None);
+        assert_eq!(asked, ask_call(&far));
+        let readable = Ok(Next::Done(RootsOutcome::Readable));
+        assert_eq!(head(&mut operation, served()), readable);
+    }
+
+    // A set without external references reads no inventory, and a root left over from a
+    // reclaimed range asks nothing.
+    #[test]
+    fn unused_root_passes() {
+        let readable = Ok(Next::Done(RootsOutcome::Readable));
+        let mut operation = check(None);
+        operation.first().unwrap();
+        assert_eq!(operation.next(roots(&[])), readable);
+
+        let left = stored("a", "removed");
+        let mut operation = check(None);
+        operation.first().unwrap();
+        assert_eq!(operation.next(roots(&[&left])), rows_call(None));
+        assert_eq!(read_page(&mut operation, &[], None), readable);
+    }
+}

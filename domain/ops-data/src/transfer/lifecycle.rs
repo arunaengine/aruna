@@ -2795,6 +2795,92 @@ mod tests {
         assert_eq!(drive(read(), &context).await.unwrap(), None);
     }
 
+    /// Member 2 taking the first range over, once the fence of member 1 named it empty.
+    fn taking(sweep: Option<Sweep>) -> TakeOverOperation {
+        use aruna_core::structs::storage::distribution::request::TransferRole;
+        let (snapshot, _) = crate::distribution::test_record::replicated(true, 1);
+        let open = OpenTransfer {
+            transfer_id: Ulid::from_bytes([61; 16]),
+            range_id: snapshot.config.ranges[0].range_id,
+            from: member(1),
+            to: member(2),
+            epoch: 2,
+            role: TransferRole::Replica,
+            fenced: Some([7; 32]),
+            completed: None,
+        };
+        let scope = SetScope {
+            realm_id: realm(),
+            local: secret(2).public(),
+            set_id: snapshot.set_id(),
+            member: snapshot.member(member(2)).unwrap().clone(),
+            binding: Some(binding(&snapshot, 2, 5)),
+            snapshot,
+        };
+        let watermark = postcard::to_allocvec(&Watermark::default()).unwrap();
+        let mut take = TakeOverOperation::new(scope, open, 1, sweep);
+        take.fenced = Some(([7; 32], watermark, None));
+        take
+    }
+
+    #[test]
+    fn finished_check_kept() {
+        // Once the sources answered, a later pass of the same transfer completes without asking.
+        let counters = Some(RangeCounters::default());
+        let mut take = taking(None);
+        let config = take.scope.snapshot.config.clone();
+        let ids = (take.scope.set_id, config.owner_group);
+        let check = RootsCheckOperation::new(ids, "spire", &config.ranges[0], None);
+        let asked = take.counted(counters);
+        assert_eq!(asked, Ok(Next::Call(IoCall::child(check))));
+        let stated = take.checked(RootsOutcome::Readable);
+        assert_eq!(take.step, TakeStep::State);
+        let Ok(Next::Done(mut left)) = take.waiting() else {
+            panic!("a stated completion waits for its activation");
+        };
+        let kept = left.sweeps.remove(&take.open.transfer_id);
+        assert!(kept.as_ref().is_some_and(|sweep| sweep.readable));
+        assert_eq!(taking(kept).counted(counters), stated);
+    }
+
+    #[test]
+    fn refused_check_waits() {
+        // A refused check completes nothing and starts over; an unfinished one goes on.
+        let refused = taking(None).checked(RootsOutcome::Refused("gone".to_string()));
+        assert_eq!(refused, Ok(worked(Left::Waiting, 1)));
+        let sweep = Sweep {
+            after: Some(vec![1]),
+            ..Sweep::default()
+        };
+        let unfinished = taking(None).checked(RootsOutcome::Continue(sweep.clone()));
+        let Ok(Next::Done(left)) = unfinished else {
+            panic!("an unfinished check completes nothing");
+        };
+        assert_eq!(left.sweeps.into_values().collect::<Vec<_>>(), vec![sweep]);
+    }
+
+    #[test]
+    fn closed_transfer_forgotten() {
+        // A set whose work names no open transfer keeps no sweep in memory.
+        let set_id = Ulid::from_bytes([1; 16]);
+        let sweeps = BTreeMap::from([(set_id, Sweep::default())]);
+        let cursors = LifecycleCursors {
+            marker: None,
+            sweeps: BTreeMap::from([(set_id, sweeps)]),
+        };
+        let mut pass = TendLifecycleOperation::new(realm(), secret(1).public(), cursors);
+        pass.current = Some((Vec::new(), Vec::new(), set_id));
+        let left = Worked {
+            left: Left::Waiting,
+            budget: 1,
+            sweeps: BTreeMap::new(),
+        };
+        let Ok(Next::Done(done)) = pass.set_worked(Ok(left)) else {
+            panic!("the last set ends the pass");
+        };
+        assert_eq!(done.cursors, LifecycleCursors::default());
+    }
+
     #[test]
     fn read_failure_retries() {
         // Only a missing bucket clears the set; a failed read retries instead.
