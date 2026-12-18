@@ -695,6 +695,23 @@ fn reads_restricted_work() {
     assert_eq!((&input.source, input.source_node_id), (&source, None));
 }
 
+// A restricted task never reads an input from another node, and another attempt may not either.
+#[test]
+fn refuses_remote_input() {
+    let mut start = start_task();
+    let version = Some(Ulid::from_bytes([9; 16]));
+    start.direct_inputs[0].address = address_on("reads", "a.txt", version, node(4));
+    let mut task = RunTaskOperation::new(restricted_run(), ingress(), Box::new(start));
+    let refused = task.submit();
+    assert!(matches!(refused, Ok(Next::Call(_))), "{refused:?}");
+    let TaskStep::Finished(finished) = &task.step else {
+        panic!("the remote input is refused: {:?}", task.step);
+    };
+    let message = "a restricted run may not read inputs from another node";
+    assert_eq!(finished.error.as_deref(), Some(message));
+    assert!(!finished.retryable);
+}
+
 // Each child refusal has one class on both paths. Only the realm path waits out a quota and only
 // the local path its run limit; a plan conflict adopts the child that holds the key.
 #[test]
