@@ -299,7 +299,7 @@ async fn carries_api_url() {
     let config: serde_json::Value = serde_json::from_slice(&body).unwrap();
     // Realm level feature flags only; no group's state reaches this unauthenticated file.
     let features = serde_json::json!({
-        "applets": false, "automations": false, "builder": false, "compute": true, "runs": true, "workflows": false
+        "applets": false, "automations": false, "builder": false, "runs": true, "workflows": false
     });
     assert_eq!(
         config,
@@ -346,7 +346,7 @@ async fn names_workflow_feature() {
         serde_json::to_value(&features).unwrap(),
         serde_json::json!({"workflows": true})
     );
-    // With the realm config the flags are realm level, with the older names beside them.
+    // With the realm config the flags are realm level, with the older name beside them.
     let mut config = RealmConfigDocument::new(state.get_realm_id(), Vec::new(), 3);
     config
         .features
@@ -356,7 +356,7 @@ async fn names_workflow_feature() {
         serde_json::to_value(&features).unwrap(),
         serde_json::json!({
             "workflows": false, "automations": false, "applets": false, "builder": false,
-            "runs": false, "compute": false, "jobs": false, "tes": false
+            "runs": false, "jobs": false, "tes": false
         })
     );
 }

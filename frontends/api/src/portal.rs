@@ -151,8 +151,8 @@ async fn portal_config(State(state): State<PortalState>) -> Response {
     ([(header::CACHE_CONTROL, NO_CACHE)], config).into_response()
 }
 
-/// Node and realm level feature flags, with the older names `compute` and `builder`. Anyone
-/// reads them, so they never show one group's state; without a realm config only the node's.
+/// Node and realm level feature flags, with the older name `builder`. Anyone reads them, so
+/// they never show one group's state; without a realm config only the node's.
 fn node_features(
     state: &ServerState,
     config: Option<&RealmConfigDocument>,
@@ -171,7 +171,6 @@ fn node_features(
         ("applets", Feature::Applets),
         ("builder", Feature::Applets),
         ("runs", Feature::Runs),
-        ("compute", Feature::Runs),
     ];
     let mut features: BTreeMap<String, bool> = (named.into_iter())
         .map(|(name, feature)| (name.to_string(), resolve(config, &off, feature, None).on))
