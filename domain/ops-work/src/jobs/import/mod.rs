@@ -120,7 +120,7 @@ struct ImportPlan {
     entries: Vec<ImportEntryPlan>,
 }
 
-/// Progress an import job keeps under its id; public so the doctor can migrate stored rows.
+/// Progress an import job keeps under its id.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ImportCheckpoint {
     refs: RoCrateCheckpointRefs,

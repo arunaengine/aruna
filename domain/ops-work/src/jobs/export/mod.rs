@@ -69,7 +69,7 @@ enum ExportPhase {
     Publish,
 }
 
-/// Progress an export job keeps under its id; public so the doctor can migrate stored rows.
+/// Progress an export job keeps under its id.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExportCheckpoint {
     pub(crate) repository_started: bool,

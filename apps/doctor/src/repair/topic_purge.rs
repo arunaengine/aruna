@@ -3,8 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::topic_rows::{self, InfoRows};
 use super::node_layout::{refuse_newer, stored_layout};
+use super::topic_rows::{self, InfoRows};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
 use aruna_core::keyspaces::{

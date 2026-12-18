@@ -354,7 +354,6 @@ pub const STORAGE_ROUTING_KEYSPACE: &str = "group_storage_routing";
 /// Keyed by backend id alone: the blob adapter resolves a stored
 /// `BackendRef::Group` without knowing which group owns it.
 pub const STORAGE_BACKEND_KEYSPACE: &str = "group_storage_backend";
-pub const BACKEND_SECRET_KEYSPACE: &str = "group_storage_backend_secret";
 
 /// The same records keyed by `group id || backend id`, so routing a write reads
 /// one group's backends instead of every tenant's. Written in the same batch or
@@ -455,7 +454,6 @@ pub const SOURCE_INDEX_KEYSPACE: &str = "source_connector_index";
 /// The group of each connector id this node holds, written with the connector, so two groups
 /// registering one id at the same time conflict instead of sharing it.
 pub const SOURCE_ID_KEYSPACE: &str = "source_connector_ids";
-pub const SOURCE_SECRET_KEYSPACE: &str = "source_connector_secret";
 /// One row per reference version bound to a connector, keyed by connector id first.
 pub const CONNECTOR_REFERENCE_KEYSPACE: &str = "source_connector_references";
 /// Connectors whose stale reference rows a background task prunes, with its position.
@@ -863,7 +861,6 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     NOTIFICATION_CUTOFF_KEYSPACE,
     STORAGE_ROUTING_KEYSPACE,
     STORAGE_BACKEND_KEYSPACE,
-    BACKEND_SECRET_KEYSPACE,
     BACKEND_INDEX_KEYSPACE,
     BACKEND_IMPORT_KEYSPACE,
     IMPORTED_OBJECT_KEYSPACE,
@@ -892,7 +889,6 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     SYNC_ORIGIN_KEYSPACE,
     SOURCE_INDEX_KEYSPACE,
     SOURCE_ID_KEYSPACE,
-    SOURCE_SECRET_KEYSPACE,
     CONNECTOR_REFERENCE_KEYSPACE,
     CONNECTOR_PRUNE_KEYSPACE,
     CONNECTOR_INDEX_KEYSPACE,

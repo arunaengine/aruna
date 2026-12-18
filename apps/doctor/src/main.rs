@@ -18,7 +18,6 @@ use crate::explorer::commands::{
 use crate::export::export_bucket;
 use crate::info::print_info;
 use crate::iroh_check::print_iroh_check;
-use crate::migrate::migrate;
 use crate::portal::update_portal;
 use crate::reclaim::{print_status as reclaim_status, seed_backend};
 use crate::repair::cursor_repair::{CursorRepair, repair_cursor};
@@ -38,7 +37,6 @@ mod explorer;
 mod export;
 mod info;
 mod iroh_check;
-mod migrate;
 mod portal;
 mod reclaim;
 mod repair;
@@ -219,11 +217,6 @@ async fn run_command() -> Result<(), CliError> {
             target_path,
         } => export_bucket(database_path, bucket, target_path).await?,
         Commands::Report { database_path } => print_report(database_path).await?,
-        Commands::Migrate {
-            database_path,
-            sync_path,
-            abandon_attempts,
-        } => migrate(database_path, sync_path, abandon_attempts).await?,
     };
 
     Ok(())

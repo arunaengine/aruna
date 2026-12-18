@@ -135,19 +135,6 @@ pub enum Commands {
         #[arg(long)]
         database_path: String,
     },
-    /// Rewrite legacy rows, rebuild the identifier index, seal plain secrets, delete the former
-    /// node info topics, then mark the database with this release's storage layout number. Run
-    /// it while the node is stopped. Current rows stay unchanged, so repeating it is safe.
-    Migrate {
-        database_path: String,
-        /// Document sync store; defaults to `<database_path>/document-sync`.
-        #[arg(long)]
-        sync_path: Option<String>,
-        /// Go on although attempts on outside executors would be left without an owner; without
-        /// it the run lists them and stops before it changes anything.
-        #[arg(long)]
-        abandon_attempts: bool,
-    },
 }
 
 #[derive(Subcommand, Debug)]

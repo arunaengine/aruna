@@ -20,7 +20,6 @@ aruna-config = { workspace = true }
 aruna-core = { workspace = true }
 aruna-blob = { workspace = true }
 aruna-storage = { workspace = true }
-aruna-ops-data = { workspace = true }
 aruna-ops-identity = { workspace = true }
 aruna-ops-work = { workspace = true }
 aruna-runner = { workspace = true }
@@ -60,6 +59,7 @@ aruna-p2p = { workspace = true, features = ["test-hooks"] }
 aruna-scheduler = { workspace = true }
 aruna-storage = { workspace = true, features = ["test-hooks"] }
 aruna-test-harness = { workspace = true }
+aruna-ops-data = { workspace = true }
 aruna-ops-work = { workspace = true, features = ["test-hooks"] }
 aruna-api = { workspace = true }
 axum = { workspace = true }
