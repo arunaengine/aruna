@@ -77,8 +77,8 @@ pub enum CliError {
     #[error("OIDC provider '{0}' is not configured")]
     OidcNotFound(String),
     #[error(
-        "the node database cannot be used: {0}. Use the release that wrote it: no release before \
-         the beta reads data of another layout"
+        "the node database cannot be used: {0}. If the layout differs, use the release that wrote \
+         it: no release before the beta reads data of another layout"
     )]
     Layout(#[from] LayoutError),
     #[error(
@@ -148,8 +148,8 @@ mod tests {
         assert_eq!(
             error_text(&error),
             "error: the node database cannot be used: the database holds layout 2, newer than \
-             layout 1 of this build. Use the release that wrote it: no release before the beta \
-             reads data of another layout"
+             layout 1 of this build. If the layout differs, use the release that wrote it: no \
+             release before the beta reads data of another layout"
         );
     }
 }
