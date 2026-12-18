@@ -1008,7 +1008,7 @@ fn changes_mark_open() {
         WorkChange::Settled(summary, 5),
         WorkChange::Cancelling(job(1)),
     ] {
-        assert_eq!(changed(&work, change)[1..], [open.clone()]);
+        assert_eq!(&changed(&work, change)[1..], std::slice::from_ref(&open));
     }
     (work.state, work.notified) = (WorkState::Settled, true);
     assert_eq!(changed(&work, WorkChange::Reopened).len(), 1);
