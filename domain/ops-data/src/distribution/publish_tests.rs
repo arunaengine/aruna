@@ -234,23 +234,12 @@ async fn write_record(storage: &StorageHandle, record: &DocumentOutboxRecord) {
 }
 
 #[tokio::test]
-async fn hashed_id_age() {
+async fn recovered_row_age() {
     let storage = MemoryStorage::open();
     let before = Ulid::generate().timestamp_ms();
-    // An older release queued the publication under its event's hashed id, which holds no time.
-    let mut record = published_record();
-    record.outbox_id = revision_event(root().set_id(), 1);
-    write_record(&storage, &record).await;
-    assert!(probe_outbox_lag(&storage, false).await.is_err());
-
-    // A fresh row with a time does not hide the row without one.
-    let mixed = MemoryStorage::open();
-    write_record(&mixed, &record).await;
-    write_record(&mixed, &published_record()).await;
-    assert!(probe_outbox_lag(&mixed, false).await.is_err());
-
     // Eviction recovery rewrites the same key and stamps the row with a minted incarnation.
     let recovered_ms = before - 30_000;
+    let mut record = published_record();
     record.incarnation = Some(Ulid::from_parts(recovered_ms, 1));
     write_record(&storage, &record).await;
     let snapshot = probe_outbox_lag(&storage, false)

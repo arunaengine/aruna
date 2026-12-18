@@ -7,8 +7,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use aruna_clock::unix_timestamp_millis;
-use aruna_core::admin_documents::AdminDocumentOperation;
-use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
+use aruna_core::document::DocumentOutboxRecord;
 use aruna_core::effects::{IterStart, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
@@ -374,8 +373,7 @@ enum RowAge {
 }
 
 /// The enqueue time of an outbox row: its incarnation when recovery queued it again, else the
-/// minted ULID of its key. A distribution row an older release queued under its event's hashed
-/// id holds no time.
+/// minted ULID of its key.
 fn row_age(key: &[u8], value: &[u8], oldest_ms: Option<u64>) -> RowAge {
     let Some(key_ms) = outbox_enqueued_ms(key) else {
         return RowAge::Unknown;
@@ -391,19 +389,7 @@ fn row_age(key: &[u8], value: &[u8], oldest_ms: Option<u64>) -> RowAge {
             false => RowAge::Enqueued(key_ms),
         };
     };
-    if let Some(incarnation) = record.incarnation {
-        return RowAge::Enqueued(incarnation.timestamp_ms());
-    }
-    let DocumentOutboxEvent::AdminOperation { event, .. } = &record.event else {
-        return RowAge::Enqueued(key_ms);
-    };
-    let AdminDocumentOperation::DistributionPublished { .. } = event.op else {
-        return RowAge::Enqueued(key_ms);
-    };
-    match event.event_id == record.outbox_id {
-        true => RowAge::Undated,
-        false => RowAge::Enqueued(key_ms),
-    }
+    RowAge::Enqueued(record.incarnation.map_or(key_ms, |id| id.timestamp_ms()))
 }
 
 /// The enqueue time of an outbox key: the timestamp of the record's ULID, which follows the
