@@ -459,7 +459,8 @@ fn fetched(documents: RealmDocuments) -> Vec<u8> {
 
 #[test]
 fn refuses_truncated_names() {
-    // A reply cut before or inside its places, or inside its names, never decodes.
+    // A reply cut before or inside its places, or inside its names, never decodes, nor does a cut
+    // request.
     let bytes = fetched(documents(&[(2, "Lab laptop")]));
     let without_places = &bytes[..bytes.len() - 1];
     assert!(decode_message(without_places).is_err());
@@ -468,6 +469,11 @@ fn refuses_truncated_names() {
     placed(&mut with_place);
     let bytes = fetched(with_place);
     assert!(decode_message(&bytes[..bytes.len() - 1]).is_err());
+    let request = postcard::to_allocvec(&MetadataTransportMessage::FetchRealmDocuments {
+        auth_token: AuthToken::bearer("token").unwrap(),
+    })
+    .unwrap();
+    assert!(decode_message(&request[..request.len() - 1]).is_err());
 }
 
 #[test]
