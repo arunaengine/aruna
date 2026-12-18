@@ -307,8 +307,11 @@ impl RootsCheckOperation {
         let address = public_source_url(descriptor);
         let address = address.unwrap_or_else(|| descriptor.source_path.clone());
         let reason = format!("{} source {address}: {error}", descriptor.kind);
-        let failure = Failure { reason, lasting };
-        self.sweep.failed.insert(held.digest, failure);
+        // An outage stays noted until the root answers or the sweep starts over.
+        if !lasting || !self.sweep.failed.contains_key(&held.digest) {
+            let failure = Failure { reason, lasting };
+            self.sweep.failed.insert(held.digest, failure);
+        }
         match lasting {
             true => self.advance(),
             false => self.paused(),
@@ -510,7 +513,7 @@ mod tests {
         let asked = read_page(&mut operation, &[&held[0], &held[1]], None);
         assert_eq!(asked, ask_call(&held[0]));
         assert_eq!(head(&mut operation, lost()), ask_call(&held[1]));
-        let reason = "s3 source https://s3.example.org/gone/b.fa: Staging source not found";
+        let reason = "s3 source https://s3.example.org/gone/a.fa: Staging source not found";
         let refused = Ok(Next::Done(RootsOutcome::Refused(reason.to_string())));
         assert_eq!(head(&mut operation, lost()), refused);
 
@@ -582,6 +585,26 @@ mod tests {
         assert_eq!(asked, ask_call(&held));
         let readable = Ok(Next::Done(RootsOutcome::Readable));
         assert_eq!(head(&mut operation, served()), readable);
+    }
+
+    // A lost object does not turn an earlier outage of the same source into a refusal.
+    #[test]
+    fn outage_outlives_loss() {
+        let held = [stored("a", "one"), stored("b", "one")];
+        let mut operation = check(None);
+        operation.first().unwrap();
+        operation.next(roots(&[&held[0]])).unwrap();
+        read_page(&mut operation, &[&held[0]], Some(held[0].row.0.clone())).unwrap();
+        let Ok(Next::Done(RootsOutcome::Continue(sweep))) = head(&mut operation, down()) else {
+            panic!("an outage is no refusal");
+        };
+        let mut operation = check(Some(sweep));
+        operation.first().unwrap();
+        operation.next(roots(&[&held[0]])).unwrap();
+        let asked = read_page(&mut operation, &[&held[1]], None);
+        assert_eq!(asked, ask_call(&held[1]));
+        let over = Ok(Next::Done(RootsOutcome::Continue(Sweep::default())));
+        assert_eq!(head(&mut operation, lost()), over);
     }
 
     // Roots and inventory rows are read page by page; a pass out of pages goes on in the next.
