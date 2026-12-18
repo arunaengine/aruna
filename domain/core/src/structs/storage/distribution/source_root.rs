@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 use crate::errors::ConversionError;
-use crate::repository::invenio::{REFERENCE_FILE, REFERENCE_RECORD};
+use crate::repository::invenio::REFERENCE_FILE;
 use crate::structs::execution::job::input::{StagingJobCheckpoint, StagingJobSpec};
 use crate::structs::execution::source_connector::{SourceConnector, SourceConnectorKind};
 use crate::structs::execution::staging::VersionSourceBinding;
@@ -26,8 +26,9 @@ const DERIVED: [&str; 6] = [
     "last_modified",
     "content_type",
 ];
-/// Public configuration that names one object rather than its source, kept out of the root.
-const OBJECT_KEYS: [&str; 2] = [REFERENCE_RECORD, REFERENCE_FILE];
+/// Public configuration that names one file, kept out of the root. A record stays in it,
+/// because access is granted per record.
+const OBJECT_KEYS: [&str; 1] = [REFERENCE_FILE];
 
 /// One source root: the connector kind, its public configuration and the login namespace.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -171,6 +172,7 @@ pub struct HandedImport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repository::invenio::REFERENCE_RECORD;
     use crate::structs::execution::staging::{PortableSourceDescriptor, StagingStrategy};
     use std::collections::HashMap;
 
@@ -210,22 +212,27 @@ mod tests {
     }
 
     #[test]
-    fn records_share_root() {
-        // Invenio references of one endpoint share a root; the rest still names each file.
+    fn records_split_roots() {
+        // Files of one Invenio record share a root; another record has its own root.
         let mut first = source(SourceConnectorKind::Invenio, "content");
         let config = &mut first.descriptor.public_config;
         config.insert(REFERENCE_RECORD.to_string(), "1".to_string());
         config.insert(REFERENCE_FILE.to_string(), "a.fa".to_string());
-        let mut second = first.clone();
-        let config = &mut second.descriptor.public_config;
+        let (mut sibling, mut other) = (first.clone(), first.clone());
+        let config = &mut sibling.descriptor.public_config;
+        config.insert(REFERENCE_FILE.to_string(), "b.fa".to_string());
+        let config = &mut other.descriptor.public_config;
         config.insert(REFERENCE_RECORD.to_string(), "2".to_string());
-        let (first, second) = (
+        let (first, sibling, other) = (
             RootEntry::of(&first).unwrap(),
-            RootEntry::of(&second).unwrap(),
+            RootEntry::of(&sibling).unwrap(),
+            RootEntry::of(&other).unwrap(),
         );
-        assert_eq!(first.root.digest().unwrap(), second.root.digest().unwrap());
-        let (object, root) = (second.object_config, second.root.public_config);
-        assert_eq!(object.get(REFERENCE_RECORD).map(String::as_str), Some("2"));
+        assert_eq!(first.root.digest().unwrap(), sibling.root.digest().unwrap());
+        assert_ne!(first.root.digest().unwrap(), other.root.digest().unwrap());
+        let (object, root) = (sibling.object_config, sibling.root.public_config);
+        assert_eq!(object.get(REFERENCE_FILE).map(String::as_str), Some("b.fa"));
+        assert_eq!(root.get(REFERENCE_RECORD).map(String::as_str), Some("1"));
         assert_eq!(root.get("bucket").map(String::as_str), Some("bakrep-1"));
     }
 
