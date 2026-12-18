@@ -69,6 +69,7 @@ impl IncomingVersionOperation {
             advance_version_exists: self.advance_version_exists,
             received_blob: self.received_blob.clone(),
             replaced_logical_bytes: self.replaced_logical_bytes,
+            missing_archive: self.missing_archive.clone(),
             replaced_reference_bytes: self.replaced_reference_bytes,
             rocrate_limits: self.rocrate_limits.clone(),
             gated_refs: self.gated_refs.clone(),

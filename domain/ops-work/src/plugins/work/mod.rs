@@ -27,13 +27,24 @@ use crate::jobs::prune::{
     DueJobs, JobPruneOutcome, PruneDueOperation, PruneError, PruneJobsOperation,
 };
 use aruna_core::install_work::{
-    FinalState, Found, Identity, SendBoundary, Summary, WORK_INDEX, WORK_ROW, WorkKind, WorkLookup,
-    WorkRow, WorkState, index_key, row_key, task_key,
+    FinalState, Found, Identity, SendBoundary, Summary, WORK_INDEX, WORK_OPEN, WORK_ROW, WorkKind,
+    WorkLookup, WorkRow, WorkState, index_key, open_key, row_key, work_keys,
 };
 
 /// The row of a work under its key.
 pub(crate) fn row_of(key: Vec<u8>, work: &WorkRow) -> Result<Row, StoreError> {
     Ok(row(PLUGIN_WORK_KEYSPACE, key, encode(work)?))
+}
+
+/// The rows that keep `work` under its key: its row, and the `open` index row while it is open.
+/// Only the notified mark closes a work, so only that write deletes the index row.
+pub(crate) fn work_rows(
+    key: Vec<u8>,
+    work: &WorkRow,
+    open: Vec<u8>,
+) -> Result<Vec<Row>, StoreError> {
+    let index = (work.is_open()).then(|| row(PLUGIN_WORK_KEYSPACE, open, key.clone()));
+    Ok([row_of(key, work)?].into_iter().chain(index).collect())
 }
 
 /// What an attempt that sends may do, from the boundary earlier attempts left.
@@ -117,7 +128,7 @@ impl ReserveWork {
         self
     }
 
-    /// Writes the new rows, deleting a former install's index first.
+    /// Writes the new rows, deleting a former install's index rows first.
     fn write(
         &mut self,
         rows: Vec<Row>,
@@ -128,8 +139,10 @@ impl ReserveWork {
             return Ok(Next::Call(IoCall::Write(rows)));
         };
         self.phase = ReservePhase::Deleting(rows);
-        let index = index_key(self.install_id, former);
-        Ok(Next::Call(delete_call(vec![(PLUGIN_WORK_KEYSPACE, index)])))
+        let ids = (self.install_id, former);
+        let keys = [index_key(ids.0, ids.1), open_key(ids.0, ids.1)];
+        let keys = keys.map(|key| (PLUGIN_WORK_KEYSPACE, key));
+        Ok(Next::Call(delete_call(keys.into())))
     }
 }
 
@@ -180,10 +193,9 @@ impl Operation for ReserveWork {
                     };
                 }
                 let index = index_key(self.install_id, proposed.work_id);
-                let mut rows = vec![
-                    row(PLUGIN_WORK_KEYSPACE, index, self.key.clone()),
-                    row(PLUGIN_WORK_KEYSPACE, self.key.clone(), encode(proposed)?),
-                ];
+                let open = open_key(self.install_id, proposed.work_id);
+                let mut rows = vec![row(PLUGIN_WORK_KEYSPACE, index, self.key.clone())];
+                rows.extend(work_rows(self.key.clone(), proposed, open)?);
                 rows.extend(self.mark.take());
                 let former = stored.map(|former| former.work_id);
                 if self.limit.is_none() {
@@ -511,7 +523,7 @@ impl Operation for UpdateWork {
             .take()
             .ok_or_else(|| StoreError::Message("changed twice".into()))?;
         change.apply(&mut row);
-        let write = vec![row_of(key, &row)?];
+        let write = work_rows(key, &row, self.lookup.open_key())?;
         self.written = Some(Box::new(row));
         Ok(Next::Call(IoCall::Write(write)))
     }
@@ -624,6 +636,52 @@ pub(crate) fn work_scan() -> Scan {
     Scan::new(PLUGIN_WORK_KEYSPACE, vec![WORK_ROW])
 }
 
+/// Reads the rows of the open works, each through its index row, as a scan of them would.
+pub(crate) fn open_works() -> OpenWorks {
+    OpenWorks {
+        scan: Scan::new(PLUGIN_WORK_KEYSPACE, vec![WORK_OPEN]),
+        more: false,
+        keys: None,
+        rows: Vec::new(),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct OpenWorks {
+    scan: Scan,
+    more: bool,
+    /// The work row keys of an index page, whose rows are read next.
+    keys: Option<Vec<Vec<u8>>>,
+    rows: Rows,
+}
+
+impl Operation for OpenWorks {
+    type Output = Rows;
+    type Error = StoreError;
+
+    fn first(&mut self) -> Result<Next<Rows>, StoreError> {
+        Ok(Next::Call(self.scan.ask()))
+    }
+
+    fn next(&mut self, answer: IoResult) -> Result<Next<Rows>, StoreError> {
+        let Some(keys) = self.keys.take() else {
+            let (page, more) = self.scan.page(answer)?;
+            let keys: Vec<_> = page.into_iter().map(|(_, key)| key).collect();
+            let reads = keys.iter().map(|key| (PLUGIN_WORK_KEYSPACE, key.clone()));
+            let read = read_call(reads.collect());
+            (self.keys, self.more) = (Some(keys), more);
+            return Ok(Next::Call(read));
+        };
+        let found = keys.into_iter().zip(all_values(answer)?);
+        let found = found.filter_map(|(key, value)| Some((key, value?)));
+        self.rows.extend(found);
+        Ok(match self.more {
+            true => Next::Call(self.scan.ask()),
+            false => Next::Done(std::mem::take(&mut self.rows)),
+        })
+    }
+}
+
 /// Deletes the rows nobody can ask for again: settled and delivered, no cancel open, kept past
 /// the run retention, and their run record pruned.
 pub fn prune_work(now_ms: u64) -> PruneWork {
@@ -642,8 +700,8 @@ pub struct PruneWork {
 #[derive(Debug, PartialEq)]
 enum PrunePhase {
     Scanning(Scan),
-    /// Reads the run of each aged work; holds the keys of each: index, row and a task's row.
-    Runs(Vec<Vec<Vec<u8>>>),
+    /// Reads the run of each aged work; holds the keys of each: indexes, row and a task's row.
+    Runs(Vec<[Vec<u8>; 4]>),
     Deleting(usize),
 }
 
@@ -701,20 +759,16 @@ fn aged_work(rows: Rows, now_ms: u64) -> Result<WorkRuns, StoreError> {
         };
         let kept = (row.settled_ms)
             .is_some_and(|settled| settled.saturating_add(RUN_RETENTION_MS) <= now_ms);
-        if row.state != WorkState::Settled || !row.notified || row.cancel || !kept {
+        if row.is_open() || !kept {
             continue;
         }
         runs.push((PLUGIN_RUNS_KEYSPACE, run_key(install_id, run_id)));
-        let mut keys = vec![index_key(install_id, row.work_id), key];
-        if row.kind == WorkKind::Recipe {
-            keys.push(task_key(install_id, row.work_id));
-        }
-        aged.push(keys);
+        aged.push(work_keys(install_id, row.work_id, key));
     }
     Ok((aged, runs))
 }
 
-type WorkRuns = (Vec<Vec<Vec<u8>>>, Vec<(&'static str, Vec<u8>)>);
+type WorkRuns = (Vec<[Vec<u8>; 4]>, Vec<(&'static str, Vec<u8>)>);
 
 /// At most `limit` works of an install after the work `after`, oldest first, and the id of the
 /// last one when more may follow.

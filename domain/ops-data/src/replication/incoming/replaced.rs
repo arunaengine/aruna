@@ -8,11 +8,14 @@ use aruna_core::calls::IoCall;
 use aruna_core::errors::StorageError;
 use aruna_core::keyspaces::{
     ABE_ARCHIVE_KEYSPACE, ABE_COPY_KEYSPACE, ABE_ENVELOPE_KEYSPACE, ABE_VERSION_KEYSPACE,
-    BLOB_RECLAIM_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE,
-    OBJECT_METADATA_KEYSPACE, PATHS_INDEX_KEYSPACE,
+    BLOB_RECLAIM_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, COPY_OWNER_KEYSPACE,
+    OBJECT_METADATA_KEYSPACE, PATHS_INDEX_KEYSPACE, PENDING_CLAIM_KEYSPACE,
+    PENDING_LOCATION_KEYSPACE, PENDING_RECLAIM_KEYSPACE,
 };
 use aruna_core::structs::storage::abe::envelope_charge;
-use aruna_core::structs::storage::blob::{BlobLocationKey, BlobVersion, VersionKey};
+use aruna_core::structs::storage::blob::{
+    ArchiveKey, BlobLocationKey, BlobVersion, CopyOwner, VersionKey,
+};
 use aruna_core::structs::storage::cleanup::{ReclaimCandidate, ReclaimCandidateKey};
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::multipart::MultipartObjectKey;
@@ -95,7 +98,7 @@ impl IncomingVersionOperation {
         }
         let id = self.manifest.version_id;
         let own = VersionKey::new(&self.manifest.bucket, &self.manifest.key, id);
-        let owner_key = match MultipartObjectKey::owner(own).to_bytes() {
+        let owner_key = match MultipartObjectKey::owner(own.clone()).to_bytes() {
             Ok(key) => key.into(),
             Err(error) => return self.fail(error.into()),
         };
@@ -106,6 +109,22 @@ impl IncomingVersionOperation {
                 .map(|(key, _)| (OBJECT_METADATA_KEYSPACE, key)),
         );
         deletes.append(&mut self.replaced_envelope);
+        // A replaced pending version gives up the owner row of its archive.
+        let pending = self.replaced_version.as_ref();
+        if let Some(archive) = pending.and_then(|version| version.state.pending_archive()) {
+            match CopyOwner::new(archive.clone(), own).key() {
+                Ok(key) => deletes.push((COPY_OWNER_KEYSPACE, key.into())),
+                Err(error) => return self.fail(error.into()),
+            }
+        }
+        if let Some(location) = self.missing_archive.as_ref() {
+            let key = Key::from(ArchiveKey::of(location).to_bytes());
+            deletes.extend([
+                (PENDING_LOCATION_KEYSPACE, key.clone()),
+                (PENDING_CLAIM_KEYSPACE, key.clone()),
+                (PENDING_RECLAIM_KEYSPACE, key),
+            ]);
+        }
         if let Some(hash) = self
             .replaced_version
             .as_ref()
@@ -173,10 +192,30 @@ impl IncomingVersionOperation {
         if self.advance_version_exists {
             return self.write_hash_lookup();
         }
+        if let Some(location) = self.missing_archive.as_ref() {
+            let owners = IoCall::Page {
+                space: COPY_OWNER_KEYSPACE,
+                prefix: CopyOwner::prefix(&ArchiveKey::of(location)).into(),
+                after: None,
+                limit: 2,
+            };
+            return self.call(IncomingVersionState::ScanArchiveOwners, owners);
+        }
         if current.is_some_and(|version| version.location_key().is_some()) {
             return self.read_replaced_envelope();
         }
         self.read_replaced_metadata()
+    }
+
+    /// Only its last owner takes a missing archive along; its pending row exists while one does.
+    pub(super) fn accept_archive_owners(&mut self, owners: Vec<(Key, Value)>) -> Turn {
+        let id = self.manifest.version_id;
+        let own = VersionKey::new(&self.manifest.bucket, &self.manifest.key, id);
+        let owner = |key: &Key| CopyOwner::from_key(key).is_ok_and(|owner| owner.version == own);
+        if !matches!(owners.as_slice(), [(key, _)] if owner(key)) {
+            self.missing_archive = None;
+        }
+        self.read_replaced_envelope()
     }
 
     /// Like a delete, a replacement removes the replaced envelope or pending copy and its charge.

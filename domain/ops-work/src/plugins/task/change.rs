@@ -13,11 +13,12 @@ use aruna_core::structs::execution::job::record_keys::submission_prefix;
 use ulid::Ulid;
 
 use super::super::rows::{StoreError, decode, delete_call, encode, read_call, row, values};
+use super::super::work::work_rows;
 use super::send::{Sent, decide};
 use aruna_core::install_work::{
-    FinalState, Found, SendBoundary, Summary, WorkLookup, WorkRow, WorkState, index_key,
+    FinalState, Found, SendBoundary, Summary, WorkLookup, WorkRow, WorkState, open_key,
 };
-use aruna_core::install_work::{TaskRow, task_key, task_place};
+use aruna_core::install_work::{TaskRow, task_place, work_keys};
 use aruna_core::job_request::SubmissionRequest;
 
 /// What one send of a task proved.
@@ -183,25 +184,17 @@ impl ChangeTask {
         changed: Changed,
     ) -> ChangeNext {
         let (space, task_key) = task_place(self.install_id, self.work_id);
-        let rows = vec![row_of(key, work)?, row(space, task_key, encode(task)?)];
+        let mut rows = work_rows(key, work, open_key(self.install_id, self.work_id))?;
+        rows.push(row(space, task_key, encode(task)?));
         self.phase = Phase::Written(changed);
         Ok(Next::Call(IoCall::Write(rows)))
     }
 
     fn delete(&mut self, key: Vec<u8>, changed: Changed) -> ChangeNext {
-        let keys = vec![
-            (
-                PLUGIN_WORK_KEYSPACE,
-                index_key(self.install_id, self.work_id),
-            ),
-            (PLUGIN_WORK_KEYSPACE, key),
-            (
-                PLUGIN_WORK_KEYSPACE,
-                task_key(self.install_id, self.work_id),
-            ),
-        ];
+        let keys = work_keys(self.install_id, self.work_id, key);
+        let keys = keys.map(|key| (PLUGIN_WORK_KEYSPACE, key));
         self.phase = Phase::Written(changed);
-        Ok(Next::Call(delete_call(keys)))
+        Ok(Next::Call(delete_call(keys.into())))
     }
 
     /// Applies the change to the rows read in the transaction.
@@ -308,10 +301,6 @@ pub fn change_call(ids: (Ulid, Ulid), change: TaskChange, now_ms: u64) -> IoCall
         move || ChangeTask::new(ids, change.clone(), now_ms),
         &seed[8..],
     )
-}
-
-fn row_of(key: Vec<u8>, work: &WorkRow) -> Result<super::super::rows::Row, StoreError> {
-    Ok(row(PLUGIN_WORK_KEYSPACE, key, encode(work)?))
 }
 
 #[cfg(test)]

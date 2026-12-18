@@ -797,6 +797,11 @@ pub enum MetadataTransportMessage {
             MetadataReadError,
         >,
     },
+    /// The holder accepted a receipt or an update as with `ForwardedJobRecord`, and its family is
+    /// cancelled: the executor checks this cancel record and stops its runs.
+    CancelledJobRecord {
+        cancel: Box<JobRecordFrame>,
+    },
 }
 
 /// PKCS8 PEM of the realm signing key; Debug never prints it.
@@ -1223,6 +1228,7 @@ pub fn transport_message_kind(message: &MetadataTransportMessage) -> &'static st
         }
         MetadataTransportMessage::ForwardJobRecord { .. } => "forward_job_record",
         MetadataTransportMessage::ForwardedJobRecord { .. } => "forwarded_job_record",
+        MetadataTransportMessage::CancelledJobRecord { .. } => "cancelled_job_record",
         MetadataTransportMessage::ForwardRecordPage { .. } => "forward_job_record_page",
         MetadataTransportMessage::ForwardedRecordPage { .. } => "forwarded_job_record_page",
         MetadataTransportMessage::ForwardLaunchOffer { .. } => "forward_launch_offer",

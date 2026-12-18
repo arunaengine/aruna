@@ -181,6 +181,14 @@ impl ResolveBindingOperation {
                 return call(read_offered_effect(&self.input.source)?);
             }
             SourceConnectorKind::Invenio => {
+                let source = &self.input.source;
+                let bound = source.descriptor.public_config.get(REFERENCE_GROUP);
+                let bound = bound.is_some_and(|group| Ulid::from_string(group).is_ok());
+                let received = source.connector_id.is_none() && self.input.group_id.is_some();
+                // Connector ids are node-local, so a member asks without a token.
+                if received && bound && source.strategy == StagingStrategy::Reference {
+                    return self.finish_repository(None);
+                }
                 self.state = ResolveBindingState::ReadRepository;
                 return call(repository_read_effect(&self.input.source)?);
             }

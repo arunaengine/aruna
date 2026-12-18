@@ -9,7 +9,6 @@ pub mod artifacts;
 pub mod flows;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::Arc;
 
 use aruna_core::admin_documents::AdminDocumentTarget;
@@ -19,7 +18,7 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::install_work::{Identity, WorkKind, WorkRow};
 use aruna_core::jobs::ProgressReporter;
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, USER_KEYSPACE,
+    AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, KEYSPACE_CATALOG, USER_KEYSPACE,
 };
 use aruna_core::plugin_installs::{PluginInstall, SecretBinding};
 use aruna_core::plugin_runs::{PluginRun, RunState, RunTrigger, SourceEvent, SourceKind};
@@ -60,9 +59,9 @@ use aruna_runner::jobs::context::JobContext;
 use aruna_runner::testing::{seed_bucket, with_blob};
 use aruna_scheduler::TaskHandle;
 use aruna_storage::storage::handle::StorageHandle;
+use aruna_storage::storage::memory::MemoryStorage;
 use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
-use tempfile::{TempDir, tempdir};
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
@@ -73,21 +72,15 @@ use self::rows::Txn;
 pub const REALM_KEY: [u8; 32] = [9u8; 32];
 
 pub struct Fixture {
-    _dir: TempDir,
     pub ctx: DriverContext,
     pub actor: Actor,
     pub group_id: GroupId,
 }
 
-/// A driver context on the storage in `dir`, passed through `wrap`.
-pub fn node_context(
-    dir: &Path,
-    wrap: impl FnOnce(StorageHandle) -> StorageHandle,
-) -> DriverContext {
-    let storage =
-        aruna_storage::storage::worker::FjallStorage::open(dir.to_str().unwrap()).unwrap();
+/// A driver context on its own empty memory storage, passed through `wrap`.
+pub fn node_context(wrap: impl FnOnce(StorageHandle) -> StorageHandle) -> DriverContext {
     DriverContext {
-        storage_handle: wrap(storage),
+        storage_handle: wrap(MemoryStorage::open()),
         net_handle: None,
         blob_handle: None,
         graph_handle: None,
@@ -97,18 +90,6 @@ pub fn node_context(
         vfs_handle: None,
         jobs_runtime: None,
         query_handle: None,
-    }
-}
-
-pub fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        match entry.file_type().unwrap().is_dir() {
-            true => copy_dir(&entry.path(), &target),
-            false => drop(std::fs::copy(entry.path(), target).unwrap()),
-        }
     }
 }
 
@@ -133,8 +114,7 @@ impl Fixture {
         realm_id: RealmId,
         wrap: impl FnOnce(StorageHandle) -> StorageHandle,
     ) -> Self {
-        let dir = tempdir().unwrap();
-        let ctx = node_context(dir.path(), wrap);
+        let ctx = node_context(wrap);
         let actor = Actor {
             node_id: iroh::SecretKey::from_bytes(&[1u8; 32]).public(),
             user_id: UserId::local(Ulid::from_parts(1, 1), realm_id),
@@ -156,7 +136,6 @@ impl Fixture {
         });
         let (group, _) = drive(group, &ctx).await.unwrap();
         let fixture = Self {
-            _dir: dir,
             ctx,
             actor,
             group_id: group.group_id,
@@ -169,22 +148,17 @@ impl Fixture {
 
     /// Two management nodes of one realm that start from this fixture's state.
     pub async fn split(self) -> (Fixture, Fixture) {
-        let Fixture {
-            _dir,
-            ctx,
-            actor,
-            group_id,
-        } = self;
-        ctx.storage_handle.close().await;
-        let copy = tempdir().unwrap();
-        copy_dir(_dir.path(), copy.path());
-        let node = |dir: TempDir| Fixture {
-            ctx: node_context(dir.path(), |storage| storage),
-            _dir: dir,
-            actor: actor.clone(),
-            group_id,
+        let copy = Fixture {
+            ctx: node_context(|storage| storage),
+            actor: self.actor.clone(),
+            group_id: self.group_id,
         };
-        (node(_dir), node(copy))
+        let (from, to) = (Txn::direct(&self.ctx), Txn::direct(&copy.ctx));
+        for space in KEYSPACE_CATALOG {
+            let rows = from.scan(space, &[]).await.unwrap();
+            to.write(space, rows).await.unwrap();
+        }
+        (self, copy)
     }
 
     /// Hands this node's realm config to `other`, as replication would.
@@ -637,7 +611,6 @@ pub async fn ready_copy(
 
 /// The keyspaces with a row that holds `canary` in plain bytes.
 pub async fn leaks(fixture: &Fixture, canary: &str) -> Vec<&'static str> {
-    use aruna_core::keyspaces::KEYSPACE_CATALOG;
     let txn = Txn::direct(&fixture.ctx);
     let held = |bytes: &Vec<u8>| {
         bytes

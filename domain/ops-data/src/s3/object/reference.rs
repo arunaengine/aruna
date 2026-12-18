@@ -30,8 +30,8 @@ use aruna_core::errors::{ConversionError, StorageError, StorageReadError};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE, PURGE_FENCE_KEYSPACE, S3_BUCKET_KEYSPACE,
-    SOURCE_INDEX_KEYSPACE,
+    BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE, PURGE_FENCE_KEYSPACE, ROOT_RECORD_KEYSPACE,
+    S3_BUCKET_KEYSPACE, SOURCE_INDEX_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::SourceEvent;
@@ -50,7 +50,7 @@ use aruna_core::structs::storage::blob::{
     BlobHeadKey, BlobVersion, BlobVersionState, BucketInfo, CurrentVersionPointer, VersionKey,
 };
 use aruna_core::structs::storage::distribution::hint::{SetHint, with_hint};
-use aruna_core::structs::storage::distribution::source_root::RootEntry;
+use aruna_core::structs::storage::distribution::source_root::{RootEntry, SourceRoot};
 use aruna_core::structs::storage::distribution::{DistributionBinding, OriginalEpoch};
 use aruna_core::structs::storage::origin::VersionOrigin;
 use aruna_core::structs::storage::replication_queue::build_live_obligation;
@@ -253,6 +253,7 @@ enum WriteState {
     Fence,
     Bucket,
     Authority,
+    Root,
     Connector,
     Secret,
     Mirror,
@@ -312,6 +313,17 @@ impl Operation for WriteReferenceOperation {
                 let [record, fence] = values::<2>(result)?;
                 let binding = self.binding.as_ref().ok_or(StorageError::InvalidEffect)?;
                 self.epoch = write_epoch(binding, &key, record.as_deref(), fence.as_deref())?;
+                // A copied reference may name its root by digest; the set records the root.
+                if let Some(digest) = self.write.version_source.descriptor.root {
+                    return self.read(WriteState::Root, ROOT_RECORD_KEYSPACE, digest.to_vec());
+                }
+                self.named()
+            }
+            WriteState::Root => {
+                let root = result.value()?.ok_or(StorageError::KeyNotFound)?;
+                let root = SourceRoot::from_bytes(&root)?;
+                let full = RootEntry::hydrate(&self.write.version_source, &root)?;
+                self.write.version_source = full.ok_or(StorageError::KeyNotFound)?;
                 self.named()
             }
             WriteState::Connector => {
@@ -713,7 +725,11 @@ impl WriteReferenceOperation {
             generation,
             entry: entry_of(&version, referenced_bytes),
         };
-        let inventory = version_written(self.binding.as_ref(), &write.key, added, true);
+        let mut inventory = version_written(self.binding.as_ref(), &write.key, added, true);
+        if let Some(change) = inventory.as_mut() {
+            // This member checks the source root when it takes the range back.
+            change.root = version.source_binding().and_then(RootEntry::of);
+        }
         let usage = UsageCounterUpdate::for_group(
             write.group_id,
             UsageDelta {

@@ -34,7 +34,7 @@ use super::task::cancel::CancelTask;
 use super::unavailable;
 use super::work::calls::JobRow;
 use super::work::{
-    WorkChange, dedup_key, install_at, summary_of, update_work, work_scan, work_state,
+    WorkChange, dedup_key, install_at, open_works, summary_of, update_work, work_scan, work_state,
 };
 use crate::jobs::lifecycle::family_reads::{FamilyProjectionOperation, FamilyView};
 use crate::jobs::records::pages::ServingNode;
@@ -44,7 +44,7 @@ use crate::jobs::store::mutation_error::JobMutationError;
 use crate::jobs::store::row_calls::read_job_record;
 use crate::jobs::submit::SubmitJobSpec;
 use crate::jobs::submit::local::{DedupJobOperation, MintJobOperation, QueueJobOperation};
-use aruna_core::install_work::{SendBoundary, Summary, WorkKind, WorkRow, WorkState, index_key};
+use aruna_core::install_work::{SendBoundary, Summary, WorkKind, WorkRow, WorkState, work_keys};
 use aruna_core::install_work::{TaskRow, task_place};
 use aruna_core::job_request::{SubmitJobError, SubmitJobResult};
 
@@ -420,7 +420,7 @@ impl Operation for SettleWork {
     type Error = StoreError;
 
     fn first(&mut self) -> Result<Next<usize>, StoreError> {
-        Ok(Next::Call(IoCall::child(scan_rows(work_scan()))))
+        Ok(Next::Call(IoCall::child(open_works())))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<usize>, StoreError> {
@@ -479,7 +479,7 @@ pub struct RetireWork {
     kept: Vec<Ulid>,
     now_ms: u64,
     rows: VecDeque<(Vec<u8>, Vec<u8>)>,
-    dropped: Vec<Vec<u8>>,
+    dropped: Vec<[Vec<u8>; 4]>,
     phase: RetirePhase,
 }
 
@@ -499,8 +499,8 @@ impl RetireWork {
     }
 
     fn drop_row(&mut self, item: RetiredRow) {
-        let index = index_key(item.install_id, item.row.work_id);
-        self.dropped.extend([index, item.key]);
+        let keys = work_keys(item.install_id, item.row.work_id, item.key);
+        self.dropped.push(keys);
     }
 
     /// Reads the job of a row that still names one; a row without a live job goes.
@@ -523,8 +523,9 @@ impl RetireWork {
                 continue;
             }
             let row: WorkRow = decode(&value)?;
-            // A task's family is retired by its own submission and cancel rules, never by dedup.
-            if row.kind == WorkKind::Recipe {
+            // A task's family is retired by its own submission and cancel rules, never by dedup. A
+            // settled row goes here, as the task pass reads only open works.
+            if row.kind == WorkKind::Recipe && row.state != WorkState::Settled {
                 continue;
             }
             let item = RetiredRow {
@@ -542,9 +543,8 @@ impl RetireWork {
             }
         }
         let dropped = std::mem::take(&mut self.dropped);
-        let count = dropped.len() / 2;
-        self.phase = RetirePhase::Delete(count);
-        let keys = (dropped.into_iter()).map(|key| (PLUGIN_WORK_KEYSPACE, key));
+        self.phase = RetirePhase::Delete(dropped.len());
+        let keys = (dropped.into_iter().flatten()).map(|key| (PLUGIN_WORK_KEYSPACE, key));
         Ok(Next::Call(IoCall::child(delete_rows(keys.collect()))))
     }
 }

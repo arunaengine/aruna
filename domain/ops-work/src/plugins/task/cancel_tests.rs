@@ -1,13 +1,17 @@
 //! Tests the task cancels as calls and results: the holders asked in order, a cancel published
-//! here, the removal proof, and an orphan pass over an empty node.
+//! here, an accepted cancel pulled here, the removal proof, and an orphan pass over an empty node.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
+
+use aruna_core::jobs::JobStatusView;
+use aruna_core::structs::execution::job::input::JobPayload;
+use aruna_core::structs::execution::job::local::JobRecord;
 
 use super::*;
 use crate::jobs::lifecycle::screen::tests::install;
 use crate::plugins::fixtures::is_child;
 use crate::plugins::rows::tests::child_result;
-use crate::tests::records::{Family, node, user};
+use crate::tests::records::{Family, REALM, node, user};
 
 fn cancel(family: &Family, local: NodeId) -> CancelTask {
     let task = (user(), family.job_id, family.family());
@@ -31,6 +35,35 @@ fn holders_in_turn() {
     assert_eq!(cancel.phase, CancelPhase::Local);
     let stopped = child_result(Ok::<_, IoError>(()));
     assert_eq!(cancel.next(stopped), Ok(Next::Done(false)));
+}
+
+#[test]
+fn accepted_cancel_pulled() {
+    // The records come from the holder that accepted, so a launch admitted here meanwhile reads
+    // the cancel before the runs are looked up. A failed pull still stops the runs.
+    let family = Family::new([4; 32]);
+    let mut cancel = cancel(&family, node(9));
+    assert!(is_child(&cancel.first()));
+    let answer = |response| child_result(Ok::<_, JobRouteError>(JobRouteOutcome::Remote(response)));
+    assert!(is_child(&cancel.next(answer(JobResponse::Forbidden))));
+    let spec = family.spec();
+    let payload = JobPayload::Execution(spec.payload);
+    let record = JobRecord::new(family.job_id, payload, spec.created_by, node(1), 1, 1, None);
+    let taken = JobResponse::Cancelled {
+        job: JobStatusView::from(&record),
+        terminal: false,
+    };
+    let ids = (family.submission_id, Some(family.request_digest));
+    let pull = PullFamilyOperation::new(&family.config, node(9), ids, 5, 1).expect("a pull");
+    assert_eq!(
+        cancel.next(answer(taken)),
+        Ok(Next::Call(IoCall::child(pull)))
+    );
+    let stop = CancelRunsOperation::new(family.family(), Some((node(9), REALM)), 5);
+    let failed = child_result(Err::<(), _>(IoError::Unfinished));
+    assert_eq!(cancel.next(failed), Ok(Next::Call(IoCall::child(stop))));
+    let stopped = child_result(Ok::<_, IoError>(()));
+    assert_eq!(cancel.next(stopped), Ok(Next::Done(true)));
 }
 
 #[test]

@@ -880,6 +880,34 @@ fn guards_carry_hint() {
     );
 }
 
+// A local import names the source root of its references, which this member checks when it
+// takes the range back.
+#[test]
+fn import_fills_root() {
+    use crate::staging::page::rows::{check_guards, page_rows};
+    use aruna_core::id_mint::IdMint;
+
+    let (snapshot, _) = crate::distribution::test_record::record(true);
+    let mut bound = bucket();
+    bound.distribution = Some(crate::distribution::test_record::binding(&snapshot, 1, 5));
+    let values = vec![
+        None,
+        value(bound.to_bytes().unwrap()),
+        value(connector().to_bytes().unwrap()),
+        claim(&record(token())),
+        None,
+    ];
+    let input = input(vec![entry("a")]);
+    let mut guards = check_guards(&input, values).unwrap();
+    guards.heads = vec![None];
+    let mut mint = IdMint::new(1);
+    let rows = page_rows(&input, &guards, Vec::new(), (&mut mint, JOB_CREATED_MS)).unwrap();
+    let root = rows.inventory[0].root.clone().unwrap().root;
+    assert_eq!(root.kind, SourceConnectorKind::S3);
+    let source = root.public_config.get("bucket").map(String::as_str);
+    assert_eq!(source, Some("public"));
+}
+
 // A page into a distributed bucket writes inventory rows and range counters in its own
 // transaction; its replay changes neither.
 #[tokio::test]
