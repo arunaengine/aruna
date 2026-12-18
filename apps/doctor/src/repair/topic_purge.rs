@@ -123,8 +123,8 @@ fn purge_output(
 
 #[cfg(test)]
 mod tests {
-    use super::super::topic_rows::tests::{genesis, node, outbox};
     use super::super::tests::{node_state, read, write};
+    use super::super::topic_rows::tests::{genesis, node, outbox};
     use super::*;
     use aruna_core::document::DocumentTarget;
     use aruna_core::keyspaces::NODE_STATE_KEYSPACE;

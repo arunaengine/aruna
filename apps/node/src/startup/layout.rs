@@ -231,9 +231,7 @@ mod tests {
         let temp = tempdir().expect("temp dir");
         let storage = store_with(&temp, &[(NODE_STATE_KEY, b"identity".to_vec())]).await;
 
-        let refused = check_layout(&storage, "/data")
-            .await
-            .expect_err("refused");
+        let refused = check_layout(&storage, "/data").await.expect_err("refused");
 
         assert!(matches!(
             refused.error,
@@ -258,9 +256,7 @@ mod tests {
             })
             .await;
 
-        let refused = check_layout(&storage, "/data")
-            .await
-            .expect_err("refused");
+        let refused = check_layout(&storage, "/data").await.expect_err("refused");
 
         assert!(
             matches!(refused.error, LayoutError::NoIdentity),
@@ -285,9 +281,7 @@ mod tests {
         let temp = tempdir().expect("temp dir");
         let storage = store_with(&temp, &[(LAYOUT_ROW, newer.clone())]).await;
 
-        let refused = check_layout(&storage, "/data")
-            .await
-            .expect_err("refused");
+        let refused = check_layout(&storage, "/data").await.expect_err("refused");
 
         assert!(matches!(refused.error, LayoutError::NeedsNewer { .. }));
         assert_eq!(refused.exit_code(), REFUSED_EXIT_CODE);
