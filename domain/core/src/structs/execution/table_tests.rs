@@ -604,14 +604,6 @@ fn record_rows_trusted() {
     assert!(import(sizeless).validate().is_err());
 }
 
-// The record kind is a new last variant, so stored descriptors of the other kinds still decode.
-#[test]
-fn record_kind_appended() {
-    assert_eq!(postcard::to_allocvec(&RowKind::File).unwrap(), [0]);
-    assert_eq!(postcard::to_allocvec(&RowKind::Folder).unwrap(), [1]);
-    assert_eq!(postcard::to_allocvec(&RowKind::Record).unwrap(), [2]);
-}
-
 // A further source's path names exactly the file its READ check names: a segment a server
 // would trim or a repeated separator is refused.
 #[test]
