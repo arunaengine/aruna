@@ -835,7 +835,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Request cancellation of one owned job and return its current view. Cancellation is a request, not an immediate stop: an in-flight job moves to cancelling and reaches cancelled once the executor confirms. A job already in a terminal state comes back unchanged. Cancelling a workflow run's job on the node that coordinates the run also cancels the run and stops its child jobs, and a caller who may not change the run is refused without any change; while a child job could not be stopped the call fails as unavailable, and repeating it retries the stops. Poll get_job for the settled state.",
+        description = "Request cancellation of one owned job and return its current view. Cancellation is a request, not an immediate stop: an in-flight job moves to cancelling and reaches cancelled once the executor confirms. A job already in a terminal state comes back unchanged. Cancelling a workflow run's job on the node that coordinates the run also cancels the run and stops its child jobs, and a caller who may not change the run is refused without any change; while this node's own runs or a child job could not be stopped the call fails as unavailable, and repeating it reuses the recorded cancellation and only retries the stops; if that answer persists, an operator has to check that node's job storage. Poll get_job for the settled state.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

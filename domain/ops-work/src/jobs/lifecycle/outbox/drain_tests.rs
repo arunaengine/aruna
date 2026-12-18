@@ -4,9 +4,9 @@
 
 use std::time::Duration;
 
-use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::document::DocumentTarget;
-use aruna_core::effects::{Effect, NetEffect};
+use aruna_core::effects::{Effect, JobRecordFrame, NetEffect};
 use aruna_core::events::{
     Event, GroupEvent, GroupResult, JobRecordRejection, MetadataAnswer, NetEvent,
 };
@@ -15,18 +15,23 @@ use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::family::{
     ExpiryReason, JobFamilyRecord, JobRecordEnvelope, JobRecordKind,
 };
+use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::record_keys::record_key;
-use aruna_core::structs::execution::job::record_rows::{OutboxEntry, to_bytes};
+use aruna_core::structs::execution::job::record_rows::{OutboxEntry, PendingNeed, to_bytes};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::types::{Key, Value};
 
 use super::{DrainOutboxOperation, bound_spec, scan};
 use crate::jobs::lifecycle::LifecycleError;
-use crate::jobs::lifecycle::cancel::PublishCancelOperation;
+use crate::jobs::lifecycle::cancel::{CancelRunsOperation, PublishCancelOperation};
+use crate::jobs::lifecycle::fetch::PullFamilyOperation;
 use crate::jobs::lifecycle::outbox::OUTBOX_DRAIN_BATCH;
+use crate::jobs::records::RecordStoreError;
+use crate::jobs::records::admit::Admission;
+use crate::jobs::records::append::AppendOutcome;
 use crate::jobs::records::family::{FamilyReadError, LoadFamilyOperation};
 use crate::jobs::route::JobRouteError;
-use crate::tests::records::{Family, REALM, actor, node};
+use crate::tests::records::{Family, REALM, actor, node, secret};
 use aruna_core::metadata::protocol::{MetadataTransportMessage, decode_message, encode_message};
 
 type Step = Result<Next<bool>, LifecycleError>;
@@ -229,19 +234,24 @@ fn refusal(reason: JobRecordRejection, holders: usize) -> IoResult {
     let reply = MetadataTransportMessage::ForwardedJobRecord {
         result: Err(reason),
     };
-    let answer = || MetadataAnswer {
+    replies(&reply, holders)
+}
+
+/// The same reply from each of `holders`.
+fn replies(reply: &MetadataTransportMessage, holders: usize) -> IoResult {
+    let results = (0..holders).map(|_| replied(reply)).collect();
+    IoResult::Group(GroupEvent::Finished { results })
+}
+
+fn replied(reply: &MetadataTransportMessage) -> GroupResult {
+    let answer = MetadataAnswer {
         peer: node(2),
         elapsed: Duration::ZERO,
-        result: Ok(encode_message(&reply).expect("reply encodes")),
+        result: Ok(encode_message(reply).expect("reply encodes")),
     };
-    let results = (0..holders)
-        .map(|_| {
-            GroupResult::Done(Box::new(Event::Net(NetEvent::MetadataAnswer(Box::new(
-                answer(),
-            )))))
-        })
-        .collect();
-    IoResult::Group(GroupEvent::Finished { results })
+    GroupResult::Done(Box::new(Event::Net(NetEvent::MetadataAnswer(Box::new(
+        answer,
+    )))))
 }
 
 // A holder without the spec makes the pass read the family's specs and offer the record again
@@ -366,6 +376,99 @@ fn bundles_receipt_records() {
         .map(|frame| frame.into_inner())
         .collect();
     assert_eq!(attached, vec![launch.clone(), budget.clone()]);
+}
+
+// A receipt whose holders all answer with the family's cancel goes from the outbox only after
+// this node appended the cancel and stopped its runs; then the pass goes on.
+#[test]
+fn cancelled_receipt_stops() {
+    let family = Family::new([10u8; 32]);
+    let state = aruna_core::structs::execution::job::family::PhysicalExecutionState::Running;
+    let receipt = &family.run(1, 0, state)[4];
+    let key = record_key(&receipt.key());
+    let mut drain = scanning(&family, None);
+    drain.stamp(5);
+    drain.next(page(vec![key], None)).expect("record read");
+    drain.next(row_of(receipt)).expect("launch read");
+    drain
+        .next(IoResult::Values(vec![None]))
+        .expect("outbox read");
+    let Ok(Next::Call(IoCall::Group(group))) = drain.next(stored_entry()) else {
+        panic!("the receipt is offered");
+    };
+    let cancel = JobFamilyRecord::Cancel(family.cancel(&family.spec()));
+    let cancel = JobRecordFrame::new(family.sign(&family.holder, cancel)).expect("bounded record");
+    let outcome = AppendOutcome {
+        key: cancel.envelope().key(),
+        digest: [0; 32],
+        admission: Admission::Authentic,
+        admitted: 1,
+        deferred: false,
+    };
+    let reply = MetadataTransportMessage::CancelledJobRecord {
+        cancel: Box::new(cancel),
+    };
+    let append = drain.next(replies(&reply, group.members.len()));
+    assert!(matches!(append, Ok(Next::Call(IoCall::Child(_)))));
+    let stop = CancelRunsOperation::new(family.family(), Some((node(1), REALM)), 5);
+    let appended = ChildOutcome::new(Ok::<_, RecordStoreError>(outcome));
+    assert_eq!(
+        drain.next(IoResult::Child(appended)),
+        Ok(Next::Call(IoCall::child(stop)))
+    );
+    let stopped = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
+    let cleared = drain.next(stopped);
+    assert!(matches!(cleared, Ok(Next::Call(IoCall::Delete(_)))));
+    assert_eq!(drain.next(IoResult::Done), cursor_write(None));
+}
+
+// Two holders admitted the request under aliases of their own. The second one's cancel names a
+// spec this executor lacks, so the entry stays and the family is pulled from that holder.
+#[test]
+fn unknown_alias_pulled() {
+    let family = Family::new([11u8; 32]);
+    let state = aruna_core::structs::execution::job::family::PhysicalExecutionState::Running;
+    let receipt = &family.run(1, 0, state)[4];
+    let mut drain = scanning(&family, None);
+    (drain.local, drain.now_ms) = (node(9), 5);
+    let keys = vec![record_key(&receipt.key())];
+    drain.next(page(keys, None)).expect("record read");
+    drain.next(row_of(receipt)).expect("launch read");
+    drain
+        .next(IoResult::Values(vec![None]))
+        .expect("outbox read");
+    let Ok(Next::Call(IoCall::Group(group))) = drain.next(stored_entry()) else {
+        panic!("the receipt is offered");
+    };
+    let second = family.spec_for(JobId::from_bytes([47; 16]), node(2));
+    let cancel = JobFamilyRecord::Cancel(family.cancel(&second));
+    let cancel = JobRecordFrame::new(family.sign(&secret(2), cancel)).expect("bounded record");
+    let outcome = AppendOutcome {
+        key: cancel.envelope().key(),
+        digest: [0; 32],
+        admission: Admission::Pending(PendingNeed::Evidence(JobRecordKind::Spec)),
+        admitted: 0,
+        deferred: false,
+    };
+    let accepted = MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) };
+    let mut results: Vec<GroupResult> =
+        (group.members.iter()).map(|_| replied(&accepted)).collect();
+    results[1] = replied(&MetadataTransportMessage::CancelledJobRecord {
+        cancel: Box::new(cancel),
+    });
+    let append = drain.next(IoResult::Group(GroupEvent::Finished { results }));
+    assert!(matches!(append, Ok(Next::Call(IoCall::Child(_)))));
+    let appended = ChildOutcome::new(Ok::<_, RecordStoreError>(outcome));
+    let kept = drain.next(IoResult::Child(appended));
+    assert!(matches!(kept, Ok(Next::Call(IoCall::Write(_)))));
+    let ids = (family.submission_id, Some(family.request_digest));
+    let pull = PullFamilyOperation::new(&family.config, node(9), ids, 5, 1).expect("a pull");
+    assert_eq!(
+        drain.next(IoResult::Done),
+        Ok(Next::Call(IoCall::child(pull)))
+    );
+    let pulled = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
+    assert_eq!(drain.next(pulled), cursor_write(None));
 }
 
 // An own spec refused as stale is cancelled with an expiry, then the pass goes on.

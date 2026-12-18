@@ -68,7 +68,10 @@ fn mark_counts_attempts() {
     let Ok(Next::Call(IoCall::Write(rows))) = next else {
         panic!("the mark writes both rows");
     };
-    assert_eq!(rows.len(), 2);
+    // The open work keeps its open index row beside them.
+    let open = open_key(ids().0, ids().1);
+    let open = row(PLUGIN_WORK_KEYSPACE, open, b"row".to_vec());
+    assert_eq!((rows.len(), &rows[1]), (3, &open));
     let marked = Changed {
         settled: false,
         marked: Some((1, false)),
@@ -111,7 +114,8 @@ fn unsent_dropped_once() {
     let Ok(Next::Call(IoCall::Delete(keys))) = next else {
         panic!("an unsent reservation goes with its keys");
     };
-    assert_eq!(keys.len(), 3);
+    assert_eq!(keys.len(), 4);
+    assert_eq!(&*keys[1].1, &open_key(ids().0, ids().1)[..]);
     assert_eq!(
         edit.next(IoResult::Done).unwrap(),
         Next::Done(Changed::settled(true))
@@ -161,7 +165,7 @@ fn late_refusal_kept() {
             panic!("the answer is recorded");
         };
         let row: WorkRow = decode(&rows[0].2).unwrap();
-        let task: TaskRow = decode(&rows[1].2).unwrap();
+        let task: TaskRow = decode(&rows[2].2).unwrap();
         (row.state, task.uncertain)
     };
     assert_eq!(recorded(1, false), (WorkState::Settled, false));

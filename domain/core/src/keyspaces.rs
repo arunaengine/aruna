@@ -616,7 +616,7 @@ pub const DISTRIBUTION_FENCE_KEYSPACE: &str = "distribution_fences";
 pub const DISTRIBUTION_LIFECYCLE_KEYSPACE: &str = "distribution_lifecycle";
 /// Streaming purge cursors of distributed bucket ranges by set id and range id.
 pub const DISTRIBUTION_PURGE_KEYSPACE: &str = "distribution_purge";
-/// Source roots of a set's external references by set id and root digest, with check markers.
+/// Source roots of a set's external references by set id and root digest.
 pub const SOURCE_ROOT_KEYSPACE: &str = "distribution_source_roots";
 /// The source roots stored versions name by digest: kind, public settings and login namespace,
 /// kept once per node instead of in every version.
@@ -671,6 +671,8 @@ pub const RUN_IDEMPOTENCY_KEYSPACE: &str = "workflow_run_keys";
 pub const WORKFLOW_CACHE_KEYSPACE: &str = "workflow_task_cache";
 /// The finished RO-Crate JSON-LD of each workflow run, by run id.
 pub const WORKFLOW_CRATE_KEYSPACE: &str = "workflow_run_crates";
+/// The holders that still lack the final copy of an ended run this node coordinates, by run id.
+pub const RUN_DELIVERY_KEYSPACE: &str = "workflow_run_deliveries";
 
 /// Applet records by applet id, and an index row per group and applet with an empty value.
 pub const APPLETS_KEYSPACE: &str = "applets";
@@ -1012,6 +1014,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     RUN_IDEMPOTENCY_KEYSPACE,
     WORKFLOW_CACHE_KEYSPACE,
     WORKFLOW_CRATE_KEYSPACE,
+    RUN_DELIVERY_KEYSPACE,
     NFS_STATE_KEYSPACE,
     VFS_WATCH_KEYSPACE,
     AUTOMATIONS_KEYSPACE,

@@ -1473,6 +1473,10 @@ async fn retryable_end_undecided() {
             })]);
         let ended = runs.play(&record).await.expect("the run ends");
         assert_eq!(ended.state, state);
+        // A job attempt after a failed finalize opens no coordinator and runs nothing again.
+        let opened = runs.host.sessions().0.len();
+        assert_eq!(runs.prepare(&ended).await, Prepared::Ended(state));
+        assert_eq!(runs.host.sessions().0.len(), opened);
         let outcome = finish_outcome(record.run_id, Ok(ended), Some(error.clone()));
         let job = match (retryable, outcome) {
             (true, JobRunOutcome::Undecided(job)) => {

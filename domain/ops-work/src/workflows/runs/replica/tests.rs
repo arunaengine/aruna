@@ -1,12 +1,14 @@
 //! Tests of run copies on the holders of a group's records: the frames the run's node sends,
-//! what a holder keeps or refuses, and the resume of a copy on the surviving node.
+//! what a holder keeps or refuses, the resume of a copy and the resend of a missed final copy.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::effects::{Effect, NetEffect};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{RUN_LOG_KEYSPACE, WORKFLOW_SOURCE_KEYSPACE, WORKFLOW_TOOL_KEYSPACE};
+use aruna_core::keyspaces::{
+    RUN_DELIVERY_KEYSPACE, RUN_LOG_KEYSPACE, WORKFLOW_SOURCE_KEYSPACE, WORKFLOW_TOOL_KEYSPACE,
+};
 use aruna_core::metadata::protocol::{MetadataReadError, MetadataTransportMessage, decode_message};
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::workflow::{
@@ -14,11 +16,12 @@ use aruna_core::structs::execution::workflow::{
     version_key,
 };
 use aruna_core::structs::execution::workflow_run::{
-    ChunkKind, LogHead, ReplicatedWorkflow, RunState, WorkflowRunRecord, encode_page, head_key,
-    page_key,
+    ChunkKind, LogHead, ReplicatedWorkflow, RunState, WorkflowRunRecord, encode_owed, encode_page,
+    head_key, page_key, run_key,
 };
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
+use aruna_core::structs::placement::transition::CandidatePlacementMap;
 use aruna_ops_identity::document_repository::GetConfigError;
 use aruna_runner::driver::drive;
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage};
@@ -27,6 +30,7 @@ use ulid::Ulid;
 
 use super::super::control::{Follow, FollowRunOperation};
 use super::super::log::{LineageLogOperation, LoadLogOperation};
+use super::super::run::FinalizeRunOperation;
 use super::super::tests::runs;
 use super::write::WriteStep;
 use super::*;
@@ -96,14 +100,15 @@ fn frames_log_pages() {
     );
     copy.first().unwrap();
     let stored = IoResult::Values(vec![Some(record.to_bytes().unwrap().into())]);
-    assert_eq!(copy.next(stored).unwrap(), Next::Done(0));
+    let nothing = Next::Done(SendReport::default());
+    assert_eq!(copy.next(stored).unwrap(), nothing);
     // A local device run never replicates and a holder refuses it.
     let mut local_run = record.clone();
     local_run.local_only = true;
     let mut send_local = ReplicateLogOperation::new(local_run.run_id, local, 0);
     send_local.first().unwrap();
     let stored = IoResult::Values(vec![Some(local_run.to_bytes().unwrap().into())]);
-    assert_eq!(send_local.next(stored).unwrap(), Next::Done(0));
+    assert_eq!(send_local.next(stored).unwrap(), nothing);
     let mut store_local = StoreReplicaOperation::new(
         local_run.node_id,
         local,
@@ -166,9 +171,13 @@ fn reads_log_tail() {
     let full = store_request(send.next(IoResult::Values(vec![None, None, None])));
     assert_eq!(full, (holders[0], 0, encoded(&pages)));
     let stored = MetadataTransportMessage::RunLogStored { result: Ok(5) };
+    let done = SendReport {
+        next_page: 4,
+        ..SendReport::default()
+    };
     assert_eq!(
         send.next(peer_answer(holders[0], &stored)),
-        Ok(Next::Done(4))
+        Ok(Next::Done(done))
     );
 }
 
@@ -193,7 +202,7 @@ fn reads_page_range() {
 }
 
 /// The holder, first page and encoded pages of the store request in `next`.
-fn store_request(next: Result<Next<u32>, CatalogError>) -> (NodeId, u32, Vec<Vec<u8>>) {
+fn store_request(next: Result<Next<SendReport>, CatalogError>) -> (NodeId, u32, Vec<Vec<u8>>) {
     let Ok(Next::Call(IoCall::Effect(effect))) = next else {
         panic!("a peer request");
     };
@@ -1198,4 +1207,183 @@ fn copies_keep_session() {
         panic!("a store request");
     };
     assert_eq!(run.session, record.session);
+}
+
+// A finalize that misses a holder writes the run's delivery row with that holder, one that
+// reaches every holder writes no row, and one whose send fails returns the error to its job.
+#[test]
+fn finalize_owes_copy() {
+    let record = super::super::tests::sample_run();
+    let local = (record.node_id, record.realm_id);
+    let away = BTreeSet::from([aruna_ops_identity::testing::node(7)]);
+    for missed in [Some(away.clone()), Some(BTreeSet::new()), None] {
+        let mut finalize = FinalizeRunOperation::new(record.run_id, local);
+        assert!(matches!(finalize.first(), Ok(Next::Call(IoCall::Child(_)))));
+        let written = ChildOutcome::new(Ok::<_, CatalogError>(record.clone()));
+        let sent = finalize.next(IoResult::Child(written));
+        assert!(matches!(sent, Ok(Next::Call(IoCall::Child(_)))), "{sent:?}");
+        let report = missed.clone().map(|missed| SendReport {
+            missed,
+            ..SendReport::default()
+        });
+        let report = report.ok_or_else(|| CatalogError::Unavailable("no placement".into()));
+        let owed = finalize.next(IoResult::Child(ChildOutcome::new(report)));
+        match missed {
+            None => assert!(
+                matches!(owed, Err(CatalogError::Unavailable(_))),
+                "{owed:?}"
+            ),
+            Some(missed) if missed.is_empty() => assert_eq!(owed.unwrap(), Next::Done(())),
+            Some(_) => {
+                let value = ByteView::from(encode_owed(&away));
+                let row = (RUN_DELIVERY_KEYSPACE, run_key(record.run_id), value);
+                assert_eq!(owed.unwrap(), Next::Call(IoCall::Write(vec![row])));
+                assert_eq!(finalize.next(IoResult::Done).unwrap(), Next::Done(()));
+            }
+        }
+    }
+}
+
+// The prune pass sends each owed copy again: a row keeps only the holders that still lack it and
+// an empty row is deleted. A holder without answer is skipped for the later rows of the pass, a
+// holder that refused one copy still gets the others, and a failed send keeps its row.
+#[test]
+fn resends_owed_copies() {
+    let node = aruna_ops_identity::testing::node;
+    let (away, took, refused) = (node(7), node(8), node(9));
+    let local = (
+        node(3),
+        aruna_core::structs::identity::realm::RealmId([5; 32]),
+    );
+    let runs: Vec<Ulid> = (1..=6).map(|run| Ulid::from_parts(run, 0)).collect();
+    let owed = |peers: Vec<NodeId>| ByteView::from(encode_owed(&peers.into_iter().collect()));
+    let lacking = [
+        vec![away, took],
+        vec![away],
+        vec![took, refused],
+        vec![refused],
+        vec![took],
+        vec![took],
+    ];
+    let rows = (runs.iter().zip(lacking))
+        .map(|(run, peers)| (run_key(*run), owed(peers)))
+        .collect();
+    let sent = |missed: Vec<NodeId>, unreached: Vec<NodeId>| {
+        let report = SendReport {
+            next_page: 0,
+            missed: missed.into_iter().collect(),
+            unreached: unreached.into_iter().collect(),
+        };
+        IoResult::Child(ChildOutcome::new(Ok::<_, CatalogError>(report)))
+    };
+    let failed =
+        |error: CatalogError| IoResult::Child(ChildOutcome::new(Err::<SendReport, _>(error)));
+    let kept = |run: Ulid, peers| {
+        let row = (RUN_DELIVERY_KEYSPACE, run_key(run), owed(peers));
+        Next::Call(IoCall::Write(vec![row]))
+    };
+    let gone = |run: Ulid| Next::Call(IoCall::Delete(vec![(RUN_DELIVERY_KEYSPACE, run_key(run))]));
+    let child =
+        |next: Result<Next<()>, CatalogError>| matches!(next, Ok(Next::Call(IoCall::Child(_))));
+    let mut resend = ResendOwedOperation::new(local);
+    assert!(matches!(
+        resend.first(),
+        Ok(Next::Call(IoCall::Page { .. }))
+    ));
+    assert!(child(resend.next(IoResult::Page { rows, next: None })));
+    // The first run reached `took`; `away` gave no answer and stays in the row.
+    assert_eq!(
+        resend.next(sent(vec![away], vec![away])).unwrap(),
+        kept(runs[0], vec![away])
+    );
+    // The second run owes only `away`, skipped in this pass; `refused` refuses the third run.
+    assert!(child(resend.next(IoResult::Done)));
+    assert_eq!(
+        resend.next(sent(vec![refused], Vec::new())).unwrap(),
+        kept(runs[2], vec![refused])
+    );
+    // `refused` still gets the fourth run's copy and takes it.
+    assert!(child(resend.next(IoResult::Done)));
+    assert_eq!(
+        resend.next(sent(Vec::new(), Vec::new())).unwrap(),
+        gone(runs[3])
+    );
+    // The fifth run was deleted meanwhile; the sixth has no resolved placement, so its row stays.
+    assert!(child(resend.next(IoResult::Done)));
+    let deleted = failed(CatalogError::NotFound);
+    assert_eq!(resend.next(deleted).unwrap(), gone(runs[4]));
+    assert!(child(resend.next(IoResult::Done)));
+    let unresolved = failed(CatalogError::Unavailable("no placement".into()));
+    assert_eq!(resend.next(unresolved).unwrap(), Next::Done(()));
+}
+
+// A resend goes only to holders of the group's records now: a peer that left the realm gets no
+// copy and does not count as missed, so the delivery row lets it go. A placement that does not
+// resolve yet is an error, never an empty list of holders.
+#[test]
+fn drops_departed_peer() {
+    let record = super::super::tests::sample_run();
+    let local = (record.node_id, record.realm_id);
+    let holder = aruna_ops_identity::testing::node(4);
+    let departed = aruna_ops_identity::testing::node(5);
+    let mut config = RealmConfigDocument::default_for_realm(record.realm_id, Vec::new());
+    config.ensure_node(local.0, RealmNodeKind::Server);
+    config.ensure_node(holder, RealmNodeKind::Server);
+    config.seed_default_placement();
+    assert!(record_holders(&config, record.group_id, local.0).contains(&holder));
+    let configured = |peers: Vec<NodeId>, config: &RealmConfigDocument| {
+        let peers = peers.into_iter().collect();
+        let mut send = ReplicateLogOperation::new(record.run_id, local, 0).with_peers(peers);
+        send.first().unwrap();
+        let stored = IoResult::Values(vec![Some(record.to_bytes().unwrap().into())]);
+        assert!(matches!(
+            send.next(stored),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        let config = ChildOutcome::new(Ok::<_, GetConfigError>(config.clone()));
+        send.next(IoResult::Child(config))
+    };
+    let alone = configured(vec![departed], &config).unwrap();
+    assert_eq!(alone, Next::Done(SendReport::default()));
+    let next = configured(vec![holder, departed], &config).unwrap();
+    assert!(matches!(next, Next::Call(IoCall::Read(_))), "{next:?}");
+    config.candidate_maps.push(CandidatePlacementMap {
+        epoch: 1,
+        nodes: Vec::new(),
+        selectors: Vec::new(),
+        shard_overrides: Vec::new(),
+    });
+    let unresolved = configured(vec![holder], &config);
+    assert!(
+        matches!(unresolved, Err(CatalogError::Unavailable(_))),
+        "{unresolved:?}"
+    );
+}
+
+// A holder takes the history of an ended run whose workflow was deleted without catalog rows; a
+// run that has not ended still needs its catalog.
+#[tokio::test]
+async fn keeps_ended_history() {
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let (here, gone) = (runs.fixture.node, aruna_ops_identity::testing::node(9));
+    let mut copy = copy_of(&runs.started().await, gone);
+    copy.workflow_id = Ulid::from_bytes([77; 16]);
+    let write = |run: &WorkflowRunRecord| WriteReplicaOperation {
+        peer: gone,
+        local: here,
+        run: Box::new(run.clone()),
+        first_page: 0,
+        pages: encoded(&pages(1)),
+        workflow: None,
+        now_ms: 0,
+        step: WriteStep::Read(Vec::new()),
+        kept: 0,
+    };
+    let active = drive(write(&copy), context).await;
+    assert_eq!(active, Err(CatalogError::NotFound));
+    copy.state = RunState::Unknown;
+    assert_eq!(drive(write(&copy), context).await, Ok(1));
+    copy.state = RunState::Succeeded;
+    assert_eq!(drive(write(&copy), context).await, Ok(1));
 }

@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::{
-    BLOB_VERSIONS_KEYSPACE, FILE_PROOF_KEYSPACE, OBJECT_METADATA_KEYSPACE,
+    BLOB_VERSIONS_KEYSPACE, FILE_PROOF_KEYSPACE, OBJECT_METADATA_KEYSPACE, RUN_DELIVERY_KEYSPACE,
 };
 use aruna_core::structs::storage::blob::VersionKey;
 use aruna_core::structs::storage::multipart::MultipartObjectKey;
@@ -23,6 +23,8 @@ const OWNER_BATCH: usize = 4096;
 pub(super) fn upgrade(db: &OptimisticTxDatabase) -> Result<(usize, usize), ExplorerError> {
     // Linked files gain their proof at their first read, so the proof keyspace starts empty.
     db.keyspace(FILE_PROOF_KEYSPACE, KeyspaceCreateOptions::default)?;
+    // Only a run that ends after the upgrade can owe a final copy, so this keyspace starts empty.
+    db.keyspace(RUN_DELIVERY_KEYSPACE, KeyspaceCreateOptions::default)?;
     multipart_owners(db)
 }
 
@@ -93,6 +95,7 @@ mod tests {
     use super::super::tests::{node_state, read, write};
     use aruna_core::keyspaces::{
         BLOB_VERSIONS_KEYSPACE, FILE_PROOF_KEYSPACE, NODE_STATE_KEYSPACE, OBJECT_METADATA_KEYSPACE,
+        RUN_DELIVERY_KEYSPACE,
     };
     use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
     use aruna_core::structs::storage::blob::{BlobVersion, VersionKey};
@@ -102,8 +105,9 @@ mod tests {
     use ulid::Ulid;
 
     #[test]
-    fn adds_proof_keyspace() {
-        // A layout 2 database gets the current number and an empty keyspace for file proofs.
+    fn adds_empty_keyspaces() {
+        // A layout 2 database gets the current number and empty keyspaces for file proofs and
+        // for final run copies that holders still lack.
         let temp = tempdir().unwrap();
         let path = temp.path().join("db");
         node_state(&path);
@@ -114,12 +118,11 @@ mod tests {
 
         let numbers = (output.layout_before, output.layout_after);
         assert_eq!(numbers, (Some(2), Some(LAYOUT_NUMBER)));
-        assert!(
-            keyspace_names(&path)
-                .iter()
-                .any(|name| name == FILE_PROOF_KEYSPACE)
-        );
-        assert!(read(&path, FILE_PROOF_KEYSPACE).is_empty());
+        let names = keyspace_names(&path);
+        for keyspace in [FILE_PROOF_KEYSPACE, RUN_DELIVERY_KEYSPACE] {
+            assert!(names.iter().any(|name| name == keyspace), "{keyspace}");
+            assert!(read(&path, keyspace).is_empty(), "{keyspace}");
+        }
     }
 
     #[test]

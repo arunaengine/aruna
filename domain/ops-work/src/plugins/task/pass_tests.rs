@@ -44,7 +44,9 @@ fn scanning(rows: &[WorkRow]) -> (SettleTasks, PassNext) {
     let mut pass = SettleTasks::new(local_ingress());
     assert!(is_child(&pass.first()));
     let config = fixtures::config(&install, json!({}));
-    assert!(is_child(&pass.next(config_result(config))));
+    // The pass reads only the open works.
+    let read = Next::Call(IoCall::child(open_works()));
+    assert_eq!(pass.next(config_result(config)), Ok(read));
     let next = pass.next(scanned(rows));
     (pass, next)
 }

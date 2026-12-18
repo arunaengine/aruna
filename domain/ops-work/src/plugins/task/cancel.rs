@@ -34,6 +34,7 @@ use super::super::rows::{StoreError, unexpected};
 use crate::jobs::lifecycle::cancel::{
     CancelFamilyOperation, CancelRunsOperation, PublishCancelOperation,
 };
+use crate::jobs::lifecycle::fetch::PullFamilyOperation;
 use crate::jobs::records::verify::FamilyView;
 use crate::jobs::route::{JobRouteError, JobRouteOperation, JobRouteOutcome};
 
@@ -53,17 +54,20 @@ fn account_auth(account: UserId) -> AuthContext {
 enum CancelPhase {
     Family,
     Holder(VecDeque<NodeId>),
+    Pull,
     Local,
 }
 
 /// Cancels a task's family for its install account: published here when this node holds the
-/// family, else asked of the holders in order; this node's own runs of it stop at once.
-/// Answers whether a holder accepted the cancel; a local stop that failed is an error.
+/// family, else asked of the holders in order and pulled here, so a launch admitted meanwhile
+/// reads it; then its runs here stop. Answers whether a holder accepted, or the failed stop.
 #[derive(Debug, PartialEq)]
 pub struct CancelTask {
     config: Arc<RealmConfigDocument>,
     local: NodeId,
     task: (UserId, JobId, JobFamilyId),
+    /// How many holders were asked; the last one is the one that accepted.
+    asked: usize,
     accepted: bool,
     now_ms: u64,
     phase: CancelPhase,
@@ -81,6 +85,7 @@ impl CancelTask {
             config,
             local,
             task,
+            asked: 0,
             accepted: false,
             now_ms: 0,
             phase: CancelPhase::Local,
@@ -103,8 +108,22 @@ impl CancelTask {
         let (local, realm_id) = self.serving();
         let route = JobRouteOperation::new(realm_id, local, alias, Some(request))
             .with_responder(Some(holder));
+        self.asked += 1;
         self.phase = CancelPhase::Holder(holders);
         Ok(Next::Call(IoCall::child(route)))
+    }
+
+    /// Pulls the family from the holder that accepted, whose records hold the cancel.
+    fn pull(&mut self) -> CancelNext {
+        let family = self.task.2;
+        let ids = (family.submission_id, Some(family.request_digest));
+        let turn = self.asked.saturating_sub(1);
+        let pull = PullFamilyOperation::new(&self.config, self.local, ids, self.now_ms, turn);
+        let Some(pull) = pull else {
+            return self.stop_local();
+        };
+        self.phase = CancelPhase::Pull;
+        Ok(Next::Call(IoCall::child(pull)))
     }
 
     fn stop_local(&mut self) -> CancelNext {
@@ -149,10 +168,15 @@ impl Operation for CancelTask {
                 match result.child::<JobRouteOutcome, JobRouteError>()? {
                     Ok(JobRouteOutcome::Remote(JobResponse::Cancelled { .. })) => {
                         self.accepted = true;
-                        self.stop_local()
+                        self.pull()
                     }
                     _ => self.ask_next(holders),
                 }
+            }
+            // After a failed pull the settle pass pulls the cancel and stops a run it missed.
+            CancelPhase::Pull => {
+                let _ = result.child::<(), IoError>()?;
+                self.stop_local()
             }
             CancelPhase::Local => {
                 result.child::<(), IoError>()??;

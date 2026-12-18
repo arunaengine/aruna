@@ -3,11 +3,14 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::structs::execution::job::family::{OutputSet, ProjectedExecution};
+use aruna_core::structs::execution::job::family::{
+    OutputSet, PhysicalExecutionState, ProjectedExecution,
+};
 use aruna_core::structs::identity::realm::RealmId;
 
 use super::*;
 use crate::jobs::lifecycle::screen::tests::install;
+use crate::jobs::records::reduce::reduce_family;
 use crate::plugins::fixtures::is_child;
 use crate::plugins::rows::encode;
 use crate::plugins::rows::tests::{child_result, values_result};
@@ -140,6 +143,44 @@ fn not_run_settled() {
         followup: Followup::Nothing,
     };
     assert_eq!(partial, Ok(Next::Done(waits)));
+}
+
+// A cancel taken on another node arrives with the pulled records: the open run here is stopped,
+// and a failed stop keeps the row for the next pass. Without a cancel the run goes on.
+#[test]
+fn pulled_cancel_stops() {
+    let fixture = Family::new([1; 32]);
+    let waits = Settled {
+        changed: false,
+        followup: Followup::Nothing,
+    };
+    let read = |cancelled: bool| {
+        let mut records = fixture.run(1, 0, PhysicalExecutionState::Running);
+        if cancelled {
+            let cancel = JobFamilyRecord::Cancel(fixture.cancel(&fixture.spec()));
+            records.push(fixture.sign(&fixture.holder, cancel));
+        }
+        let projection = reduce_family(fixture.family(), &records).expect("the records reduce");
+        let projected = ProjectedFamily {
+            family: fixture.family(),
+            revision: 1,
+            projection,
+            truncated: false,
+            cached: false,
+        };
+        let (mut settle, _) = settle(row(WorkState::Dispatched), None, (5, InstallState::Active));
+        settle.phase = SettlePhase::Project;
+        let view: FamilyView = (projected, fixture.spec());
+        let next = settle.next(child_result(Ok::<_, JobRouteError>(Some(view))));
+        (settle, next)
+    };
+    let (mut settle, next) = read(true);
+    let serving = Some((node(1), RealmId([3; 32])));
+    let stop = CancelRunsOperation::new(fixture.family(), serving, 5);
+    assert_eq!(next, Ok(Next::Call(IoCall::child(stop))));
+    let failed = child_result(Err::<(), _>(IoError::Unfinished));
+    assert_eq!(settle.next(failed), Ok(Next::Done(waits.clone())));
+    assert_eq!(read(false).1, Ok(Next::Done(waits)));
 }
 
 fn row(state: WorkState) -> WorkRow {

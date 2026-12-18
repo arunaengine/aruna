@@ -25,6 +25,7 @@ use ulid::Ulid;
 
 use super::super::rows::{StoreError, decode, read_call, unexpected, values};
 use super::change::{Changed, SendOutcome, TaskChange, change_call};
+use crate::jobs::lifecycle::cancel::CancelRunsOperation;
 use crate::jobs::lifecycle::closure::AskClosureOperation;
 use crate::jobs::lifecycle::family_reads::{FamilyProjectionOperation, FamilyView};
 use crate::jobs::lifecycle::fetch::PullFamilyOperation;
@@ -96,6 +97,7 @@ enum SettlePhase {
     Task,
     Pull(After),
     Project,
+    Stop,
     Close(NodeId, VecDeque<NodeId>),
     Claims,
     Change,
@@ -134,21 +136,28 @@ impl Operation for SettleTask {
             SettlePhase::Project => {
                 // A partial projection or a family not finished yet waits for the next pass.
                 let projected = result.child::<Option<FamilyView>, JobRouteError>()?;
-                let summary = match projected {
-                    Ok(Some((
-                        ProjectedFamily {
-                            truncated: false,
-                            projection: Some(projection),
-                            ..
-                        },
-                        _,
-                    ))) => final_of(&projection),
-                    _ => None,
+                let Ok(Some((
+                    ProjectedFamily {
+                        family,
+                        truncated: false,
+                        projection: Some(projection),
+                        ..
+                    },
+                    _,
+                ))) = projected
+                else {
+                    return self.done(false, Followup::Nothing);
                 };
-                match summary {
+                match final_of(&projection) {
                     Some(summary) => self.change(TaskChange::Settle(Box::new(summary))),
+                    None if projection.cancel_requested => self.stop_runs(family),
                     None => self.done(false, Followup::Nothing),
                 }
+            }
+            // A failed stop was logged there; the next pass finds the family open and repeats it.
+            SettlePhase::Stop => {
+                let _ = result.child::<(), IoError>()?;
+                self.done(false, Followup::Nothing)
             }
             SettlePhase::Close(node, asked) => {
                 if let Ok(answer) = result.child::<ClosureAnswer, IoError>()? {
@@ -266,6 +275,15 @@ impl SettleTask {
             }
             After::Claims => self.claims(None),
         }
+    }
+
+    /// A receiver outside the family's holders learns of a cancel taken elsewhere only from the
+    /// pulled records, so each pass stops its runs of a cancelled family that is still open.
+    fn stop_runs(&mut self, family: JobFamilyId) -> SettleNext {
+        let serving = Some((self.local, self.config.realm_id));
+        let stop = CancelRunsOperation::new(family, serving, self.now_ms);
+        self.phase = SettlePhase::Stop;
+        Ok(Next::Call(IoCall::child(stop)))
     }
 
     /// Asks every target that is still a member whether it admitted the submission.

@@ -15,7 +15,7 @@ use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, PATHS_INDEX_KEYSPACE};
 use aruna_core::managed_copy::ManagedCopyError;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::replication_protocol::{VersionReplicationManifest, VersionReplicationMessage};
-use aruna_core::rows::read_row;
+use aruna_core::rows::{read_row, values};
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
@@ -219,6 +219,8 @@ pub struct IncomingVersionOperation {
     existing_current_pointer: Option<CurrentVersionPointer>,
     object_delta: i128,
     replaced_logical_bytes: u64,
+    /// The missing archive of a replaced pending version, released unless another version owns it.
+    missing_archive: Option<BackendLocation>,
     /// Set when an encrypted replacement leaves quota to the commit check, which knows the old
     /// envelope charge.
     defer_quota: bool,
@@ -284,7 +286,8 @@ impl Operation for IncomingVersionOperation {
             State::Init => self.negotiate(),
             State::ReadDestinationBucket => self.accept_destination_bucket(result.values()?),
             State::ReadDestinationKey => self.accept_destination_key(result.value()?),
-            State::ReadExistingClaim => self.accept_existing_claim(result.value()?),
+            State::ReadExistingClaim => self.accept_existing_claim(values::<2>(result)?),
+            State::StatPendingCopy => self.accept_pending_stat(result.event()?),
             State::CreateDestinationBucket => self.accept_bucket_created(result.event()?),
             State::LoadDestinationRouting => self.accept_routing_loaded(result.event()?),
             State::ReadExistingVersion => self.accept_existing_version(result.value()?),
@@ -313,6 +316,7 @@ impl Operation for IncomingVersionOperation {
             State::CheckDrift => self.accept_drift_check(result.values()?),
             State::RecheckPublication => self.accept_publication_recheck(result.event()?),
             State::VerifyReplaced => self.accept_replaced_version(result.value()?),
+            State::ScanArchiveOwners => self.accept_archive_owners(result.page()?.0),
             State::ReadReplacedEnvelope => self.accept_replaced_envelope(result.values()?),
             State::ReadReplacedRows => self.accept_replaced_rows(result.values()?),
             State::ReadReplacedOwners => self.accept_replaced_owners(result.page()?.0),
@@ -473,6 +477,7 @@ impl IncomingVersionOperation {
             existing_current_pointer: None,
             object_delta: 0,
             replaced_logical_bytes: 0,
+            missing_archive: None,
             defer_quota: false,
             replaced_reference_bytes: 0,
             replaced_envelope: Vec::new(),
@@ -630,6 +635,7 @@ impl IncomingVersionOperation {
             IncomingVersionState::ReadDestinationBucket => "ReadDestinationBucket",
             IncomingVersionState::ReadDestinationKey => "ReadDestinationKey",
             IncomingVersionState::ReadExistingClaim => "ReadExistingClaim",
+            IncomingVersionState::StatPendingCopy => "StatPendingCopy",
             IncomingVersionState::CreateDestinationBucket => "CreateDestinationBucket",
             IncomingVersionState::LoadDestinationRouting => "LoadDestinationRouting",
             IncomingVersionState::ReadExistingVersion => "ReadExistingVersion",
@@ -651,6 +657,7 @@ impl IncomingVersionOperation {
             IncomingVersionState::ReadPublicationRecord => "ReadPublicationRecord",
             IncomingVersionState::RecheckPublication => "RecheckPublication",
             IncomingVersionState::VerifyReplaced => "VerifyReplaced",
+            IncomingVersionState::ScanArchiveOwners => "ScanArchiveOwners",
             IncomingVersionState::ReadReplacedEnvelope => "ReadReplacedEnvelope",
             IncomingVersionState::ReadReplacedRows => "ReadReplacedRows",
             IncomingVersionState::ReadReplacedOwners => "ReadReplacedOwners",
@@ -1144,8 +1151,10 @@ enum IncomingVersionState {
     CreateDestinationBucket,
     LoadDestinationRouting,
     ReadExistingVersion,
-    /// Reads the claimed content hash of a pending version with the same id.
+    /// Reads the claimed hash and the pending location of a pending version with the same id.
     ReadExistingClaim,
+    /// Asks the backend whether the pending archive of that claim is still there.
+    StatPendingCopy,
     ReadReplacedBlob,
     /// Asks the backend whether the copy of a version with the same content is still there.
     StatReplacedCopy,
@@ -1171,6 +1180,8 @@ enum IncomingVersionState {
     /// Reads that record again inside the apply transaction.
     RecheckPublication,
     VerifyReplaced,
+    /// Reads whether another version still owns a replaced missing archive.
+    ScanArchiveOwners,
     ReadReplacedEnvelope,
     ReadReplacedRows,
     /// Reads the owners of the replaced version's multipart summary and parts.

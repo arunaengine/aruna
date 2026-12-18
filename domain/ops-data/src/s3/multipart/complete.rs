@@ -1394,6 +1394,9 @@ impl CompleteUploadOperation {
     /// A location row is no proof of bytes, so the copy the composed object would give way to
     /// is asked for at the backend before the finalize transaction. A tenant path has its own row.
     fn read_stored_copy(&mut self) -> Turn {
+        if let Some(turn) = self.read_current() {
+            return turn;
+        }
         let composed = self
             .composed_location
             .as_ref()

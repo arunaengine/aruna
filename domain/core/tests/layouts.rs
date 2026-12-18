@@ -138,6 +138,7 @@ fn rows_match_golden() {
         metadata_rows(),
         job_rows(),
         proof_rows(),
+        delivery_rows(),
         replication_rows(),
         cleanup_rows(),
         outbox_rows(),
@@ -861,6 +862,17 @@ fn proof_rows() -> Vec<Sample> {
         sample(name, FILE_PROOF_KEYSPACE, &proof_key(id, page), &value)
     };
     pages.into_iter().map(row).collect()
+}
+
+/// The delivery row of a run whose final copy two holders of its group's records still lack.
+fn delivery_rows() -> Vec<Sample> {
+    use aruna_core::keyspaces::RUN_DELIVERY_KEYSPACE;
+    use aruna_core::structs::execution::workflow_run::{encode_owed, run_key};
+
+    let other = iroh::SecretKey::from_bytes(&[0x23; 32]).public();
+    let value = encode_owed(&[node(), other].into());
+    let (name, key) = ("workflow run delivery", run_key(RUN));
+    vec![sample(name, RUN_DELIVERY_KEYSPACE, &key, &value)]
 }
 
 /// A queued replication job and a live obligation for one version, both rows of a sync
@@ -1822,7 +1834,7 @@ fn inventory_rows() -> Vec<Sample> {
 }
 
 /// What a member keeps for a distributed bucket: a bootstrap cursor, kept copies with their
-/// cache rows and fill claims, a source root with its marks, and its capacity reservations.
+/// cache rows and fill claims, a source root, and its capacity reservations.
 fn member_rows() -> Vec<Sample> {
     use std::collections::BTreeMap;
 
@@ -1839,9 +1851,7 @@ fn member_rows() -> Vec<Sample> {
         Attachment, CACHE_TOTALS_KEY, CacheEntry, CacheTotals, FillClaim, KeptKind, attachment_key,
         claim_key,
     };
-    use aruna_core::structs::storage::distribution::source_root::{
-        RootEntry, SourceRoot, checked_key, root_key,
-    };
+    use aruna_core::structs::storage::distribution::source_root::{SourceRoot, root_key};
 
     let set_id = set_root().set_id();
     let cursor = BootstrapCursor {
@@ -1883,11 +1893,6 @@ fn member_rows() -> Vec<Sample> {
         namespace: Some("sample-namespace".to_string()),
     };
     let digest = root.digest().expect("root digest");
-    let source = RootEntry {
-        root: root.clone(),
-        probe_path: "raw/probe.bin".to_string(),
-        probe_config: BTreeMap::from([("record".to_string(), "sample-record".to_string())]),
-    };
     let member = MemberReservation {
         bucket: BUCKET.to_string(),
         cache_bytes: 1 << 30,
@@ -1936,13 +1941,7 @@ fn member_rows() -> Vec<Sample> {
             "source root",
             SOURCE_ROOT_KEYSPACE,
             &root_key(set_id, &digest),
-            &source.to_bytes().expect("root entry encodes"),
-        ),
-        sample(
-            "source root checked",
-            SOURCE_ROOT_KEYSPACE,
-            &checked_key(set_id, &digest),
-            &[],
+            &root.to_bytes().expect("source root encodes"),
         ),
         sample(
             "source root record",

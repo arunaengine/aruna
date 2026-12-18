@@ -379,6 +379,63 @@ async fn uses_stored_descriptor() {
     assert_eq!(config.get("username").map(String::as_str), Some("alice"));
 }
 
+// A member receives a repository reference without a connector: a public file resolves without
+// a token, while a source that binds no group or is no reference does not resolve.
+#[test]
+fn received_repository_resolves() {
+    let group_id = Ulid::from_bytes([4; 16]);
+    let source = VersionSourceBinding {
+        strategy: StagingStrategy::Reference,
+        descriptor: aruna_core::structs::execution::staging::PortableSourceDescriptor {
+            kind: SourceConnectorKind::Invenio,
+            public_config: HashMap::from([
+                (
+                    "endpoint".to_string(),
+                    "https://zenodo.org/api/".to_string(),
+                ),
+                (REFERENCE_GROUP.to_string(), group_id.to_string()),
+            ]),
+            source_path: "content".to_string(),
+            version_selector: None,
+            capabilities: Vec::new(),
+            origin_node_id: None,
+            namespace: None,
+            root: None,
+        },
+        connector_id: None,
+        mirrors: Vec::new(),
+    };
+    let resolve = |source: &VersionSourceBinding, group_id: Option<Ulid>| {
+        let source = source.clone();
+        ResolveBindingOperation::new(ResolveBindingInput { source, group_id }).first()
+    };
+    let access = ResolvedSourceAccess::OpenDal {
+        kind: SourceConnectorKind::Invenio,
+        config: source.descriptor.public_config.clone(),
+        path: "content".to_string(),
+        version: None,
+    };
+    assert_eq!(resolve(&source, Some(group_id)), Ok(Next::Done(access)));
+
+    let mut unbound = source.clone();
+    unbound.descriptor.public_config.remove(REFERENCE_GROUP);
+    let mut snapshot = source.clone();
+    snapshot.strategy = StagingStrategy::Snapshot;
+    for (source, group_id) in [
+        (&source, None),
+        (&unbound, Some(group_id)),
+        (&snapshot, Some(group_id)),
+    ] {
+        let refused = Err(SourceResolutionError::ResolveFailed);
+        assert_eq!(resolve(source, group_id), refused);
+    }
+    // A named connector is still read for its token.
+    let mut named = source;
+    named.connector_id = Some(Ulid::from_bytes([5; 16]));
+    let read = resolve(&named, Some(group_id));
+    assert!(matches!(read, Ok(Next::Call(_))));
+}
+
 // A stored compact binding resolves through the root record its node keeps once; without
 // the record it does not resolve at all.
 #[tokio::test]

@@ -33,7 +33,8 @@ use crate::s3::object::delete::{
 type PromoteTurn = Result<Next<usize>, PromoteError>;
 
 /// Promotes every pending archive sealed with `key`, one page of pending rows at a time. Run it
-/// once `key` is installed; archives of other keys are skipped. Outputs how many were promoted.
+/// once `key` is installed; archives of other keys are skipped. Outputs how many were promoted, or
+/// the first unreadable archive's error once every other archive had its turn.
 #[derive(Debug, PartialEq)]
 pub struct PromoteUnlockedOperation {
     key: BucketKeyRef,
@@ -43,6 +44,7 @@ pub struct PromoteUnlockedOperation {
     rows: VecDeque<(Key, Value)>,
     step: PromoteStep,
     promoted: usize,
+    failed: Option<PromoteError>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -92,6 +94,7 @@ impl PromoteUnlockedOperation {
             rows: VecDeque::new(),
             step: PromoteStep::Page,
             promoted: 0,
+            failed: None,
         }
     }
 
@@ -117,10 +120,17 @@ impl PromoteUnlockedOperation {
             return self.call(PromoteStep::Promote(archive), IoCall::child(promote));
         }
         if self.pages.done() {
-            return Ok(Next::Done(self.promoted));
+            return self.finish();
         }
         let page = self.pages.call();
         self.call(PromoteStep::Page, page)
+    }
+
+    fn finish(&mut self) -> PromoteTurn {
+        match self.failed.take() {
+            Some(error) => Err(error),
+            None => Ok(Next::Done(self.promoted)),
+        }
     }
 
     fn promoted(
@@ -132,13 +142,17 @@ impl PromoteUnlockedOperation {
             Err(PromoteError::Blob(BlobError::IntegrityCheckFailed(reason))) => {
                 DropReceivedOperation::rejected(archive, self.origin, reason)
             }
+            Err(error @ (PromoteError::Blob(_) | PromoteError::BadHashes)) => {
+                self.failed.get_or_insert(error);
+                return self.next_row();
+            }
             Err(error) => return Err(error),
             Ok(Promotion::Promoted { .. }) => {
                 self.promoted += 1;
                 return self.next_row();
             }
             // A lock in between leaves the rest pending until the next unlock.
-            Ok(Promotion::AwaitingKey(_)) => return Ok(Next::Done(self.promoted)),
+            Ok(Promotion::AwaitingKey(_)) => return self.finish(),
             Ok(Promotion::Gone) => return self.next_row(),
             Ok(Promotion::Mismatch { claimed }) => {
                 DropReceivedOperation::mismatched(archive, claimed, self.origin)
@@ -397,6 +411,7 @@ mod tests {
     use super::*;
     use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::storage::blob::BackendRef;
+    use aruna_core::structs::storage::format::{PithosLayout, StoredFormat};
 
     fn archive() -> ArchiveKey {
         ArchiveKey::new(ulid::Ulid::from_bytes([5; 16]), BackendRef::node_default())
@@ -465,6 +480,56 @@ mod tests {
             next: None,
         };
         assert_eq!(operation.next(page), Ok(Next::Done(0)));
+    }
+
+    #[test]
+    fn unreadable_archive_skipped() {
+        // An archive that cannot be read holds no later one back, and the pass still reports it.
+        let key = BucketKeyRef::new(ulid::Ulid::from_bytes([4; 16]), 1);
+        let limits = RoCrateLimits::default();
+        let mut operation = PromoteUnlockedOperation::new(key, origin(), &limits);
+        operation.first().unwrap();
+        let pending = |id: u8| {
+            let layout = PithosLayout {
+                stored_size: 130,
+                metadata_digest: [id; 32],
+                storage_generation: 0,
+            };
+            let location = BackendLocation {
+                backend: BackendRef::node_default(),
+                storage_class: None,
+                root: "/tmp".to_string(),
+                storage_bucket: "bucket".to_string(),
+                backend_path: "path".to_string(),
+                ulid: ulid::Ulid::from_bytes([id; 16]),
+                format: StoredFormat::pithos(layout, key),
+                created_at: std::time::UNIX_EPOCH,
+                created_by: Default::default(),
+                staging: false,
+                partial: false,
+                blob_size: 100,
+                hashes: Default::default(),
+            };
+            let row = ArchiveKey::of(&location).to_bytes();
+            (row.into(), location.to_bytes().unwrap().into())
+        };
+        let page = IoResult::Page {
+            rows: vec![pending(1), pending(2)],
+            next: None,
+        };
+        let turn = operation.next(page);
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        let missing = || PromoteError::Blob(BlobError::ReadError("missing".to_string()));
+        let unread = Err::<Promotion, _>(missing());
+        let turn = operation.next(IoResult::Child(ChildOutcome::new(unread)));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        let promoted = Ok::<_, PromoteError>(Promotion::Promoted {
+            blake3: [7; 32],
+            versions: 1,
+        });
+        let turn = operation.next(IoResult::Child(ChildOutcome::new(promoted)));
+        assert_eq!(turn, Err(missing()));
+        assert_eq!(operation.promoted, 1);
     }
 
     // Only an active unlock of exactly this key counts; a missing blob handle holds none.
