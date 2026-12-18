@@ -3,15 +3,16 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{
-    EVENT_LIMIT, GraphLifecycleRecord, MetadataBearerToken, MetadataClockRelation,
-    MetadataDeleteRecord, MetadataEventPayload, MetadataEventRecord, MetadataLifecycleRecord,
-    MetadataQueryResults, RAW_BYTES_LIMIT, apply_raw_remove, apply_raw_upsert,
-    compare_metadata_clocks, raw_quotas, resolve_raw_revision,
+    EVENT_LIMIT, GraphLifecycleRecord, MetadataBatchSource, MetadataBearerToken,
+    MetadataClockRelation, MetadataDeleteRecord, MetadataEventPayload, MetadataEventRecord,
+    MetadataLifecycleRecord, MetadataQueryResults, RAW_BYTES_LIMIT, apply_raw_remove,
+    apply_raw_upsert, compare_metadata_clocks, raw_quotas, resolve_raw_revision,
 };
 use crate::id::NodeId;
 use crate::structs::identity::realm::RealmId;
 use crate::structs::placement::record::PlacementRef;
 use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
+use crate::testing::batch_payload;
 use crate::user::id::UserId;
 use craqle::{ActorId, VectorClock};
 use std::collections::BTreeMap;
@@ -211,27 +212,27 @@ fn raw_revision_replays() {
             document_id,
             context_id,
             3,
-            MetadataEventPayload::UpsertContextualEntity {
+            batch_payload(MetadataBatchSource::UpsertContextualEntity {
                 jsonld: serde_json::json!({
                     "@id": "#person",
                     "@type": "Person",
                     "name": "after"
                 })
                 .to_string(),
-            },
+            }),
         ),
         raw_event(
             document_id,
             data_id,
             4,
-            MetadataEventPayload::UpsertDataEntity {
+            batch_payload(MetadataBatchSource::UpsertDataEntity {
                 jsonld: serde_json::json!({
                     "@id": "data/file.txt",
                     "@type": "File",
                     "name": "file"
                 })
                 .to_string(),
-            },
+            }),
         ),
     ];
 
@@ -274,9 +275,9 @@ fn raw_uses_lww() {
             document_id,
             later_id,
             9,
-            MetadataEventPayload::ReplaceRoCrate {
+            batch_payload(MetadataBatchSource::ReplaceRoCrate {
                 jsonld: document("later event"),
-            },
+            }),
         ),
     ];
 

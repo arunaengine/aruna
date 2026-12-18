@@ -170,15 +170,6 @@ pub enum MetadataEventPayload {
     RoCrate {
         jsonld: String,
     },
-    ReplaceRoCrate {
-        jsonld: String,
-    },
-    UpsertDataEntity {
-        jsonld: String,
-    },
-    UpsertContextualEntity {
-        jsonld: String,
-    },
     /// An OR-Set change set fixed at the origin. Every holder materializes it
     /// by merging `batch`; `authored` is kept for audit only.
     ApplyBatch {
@@ -241,32 +232,19 @@ impl MetadataEventPayload {
     pub fn audit_operation(&self) -> MetadataAuditOperation {
         match self {
             Self::Scaffold { .. } | Self::RoCrate { .. } => MetadataAuditOperation::Create,
-            Self::ReplaceRoCrate { .. } => MetadataAuditOperation::ReplaceRoCrate,
-            Self::UpsertDataEntity { .. } => MetadataAuditOperation::UpsertDataEntity,
-            Self::UpsertContextualEntity { .. } => MetadataAuditOperation::UpsertContextualEntity,
             Self::ApplyBatch { authored, .. } => authored.audit_operation(),
             Self::Checkpoint { .. } => MetadataAuditOperation::Checkpoint,
         }
     }
 
     pub fn requires_existing_graph(&self) -> bool {
-        matches!(
-            self,
-            Self::ReplaceRoCrate { .. }
-                | Self::UpsertDataEntity { .. }
-                | Self::UpsertContextualEntity { .. }
-                | Self::ApplyBatch { .. }
-                | Self::Checkpoint { .. }
-        )
+        matches!(self, Self::ApplyBatch { .. } | Self::Checkpoint { .. })
     }
 
     pub fn materialization_kind(&self) -> &'static str {
         match self {
             Self::Scaffold { .. } => "scaffold",
             Self::RoCrate { .. } => "rocrate",
-            Self::ReplaceRoCrate { .. } => "replace_rocrate",
-            Self::UpsertDataEntity { .. } => "upsert_data_entity",
-            Self::UpsertContextualEntity { .. } => "upsert_contextual_entity",
             Self::ApplyBatch { .. } => "apply_batch",
             Self::Checkpoint { .. } => "checkpoint",
         }
@@ -499,7 +477,6 @@ pub fn raw_context_digest(jsonld: &str) -> Result<[u8; 32], MetadataError> {
 pub fn raw_base_jsonld(payload: &MetadataEventPayload) -> Option<&str> {
     match payload {
         MetadataEventPayload::RoCrate { jsonld }
-        | MetadataEventPayload::ReplaceRoCrate { jsonld }
         | MetadataEventPayload::ApplyBatch {
             authored: MetadataBatchSource::ReplaceRoCrate { jsonld },
             ..
@@ -512,8 +489,7 @@ pub fn raw_base_jsonld(payload: &MetadataEventPayload) -> Option<&str> {
 /// replaces the stored entity instead of patching it.
 pub fn raw_upsert_entity(payload: &MetadataEventPayload) -> Option<(&str, (bool, bool))> {
     match payload {
-        MetadataEventPayload::UpsertDataEntity { jsonld }
-        | MetadataEventPayload::ApplyBatch {
+        MetadataEventPayload::ApplyBatch {
             authored: MetadataBatchSource::UpsertDataEntity { jsonld },
             ..
         } => Some((jsonld, (true, false))),
@@ -521,8 +497,7 @@ pub fn raw_upsert_entity(payload: &MetadataEventPayload) -> Option<(&str, (bool,
             authored: MetadataBatchSource::ReplaceDataEntity { jsonld },
             ..
         } => Some((jsonld, (true, true))),
-        MetadataEventPayload::UpsertContextualEntity { jsonld }
-        | MetadataEventPayload::ApplyBatch {
+        MetadataEventPayload::ApplyBatch {
             authored: MetadataBatchSource::UpsertContextualEntity { jsonld },
             ..
         } => Some((jsonld, (false, false))),
@@ -1075,16 +1050,6 @@ pub struct ApplyRoCrateRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpsertEntityRequest {
-    pub graph_iri: String,
-    pub jsonld: String,
-    #[serde(default)]
-    pub durability: MetadataRequestDurability,
-    #[serde(default)]
-    pub deterministic_actor: Option<[u8; 32]>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataDocumentView {
     pub record: MetadataRegistryRecord,
     pub jsonld: String,
@@ -1313,12 +1278,6 @@ pub enum MetadataEffect {
     ApplyRoCrate {
         request: ApplyRoCrateRequest,
     },
-    UpsertDataEntity {
-        request: UpsertEntityRequest,
-    },
-    UpsertContextualEntity {
-        request: UpsertEntityRequest,
-    },
     SetGraphPolicy {
         graph_iri: String,
         policy: MetadataGraphPolicy,
@@ -1534,8 +1493,6 @@ impl MetadataEffect {
             MetadataEffect::ValidateRoCrate { .. } => "validate_rocrate",
             MetadataEffect::CreateCrate { .. } => "create_crate",
             MetadataEffect::ApplyRoCrate { .. } => "apply_rocrate",
-            MetadataEffect::UpsertDataEntity { .. } => "upsert_data_entity",
-            MetadataEffect::UpsertContextualEntity { .. } => "upsert_contextual_entity",
             MetadataEffect::SetGraphPolicy { .. } => "set_graph_policy",
             MetadataEffect::AddGraphPeer { .. } => "add_graph_peer",
             MetadataEffect::GraphTopic { .. } => "graph_topic",
@@ -1591,8 +1548,6 @@ impl MetadataEffect {
             MetadataEffect::ValidateRoCrate { request } => Some(request.graph_iri.clone()),
             MetadataEffect::CreateCrate { request } => Some(request.graph_iri.clone()),
             MetadataEffect::ApplyRoCrate { request } => Some(request.graph_iri.clone()),
-            MetadataEffect::UpsertDataEntity { request }
-            | MetadataEffect::UpsertContextualEntity { request } => Some(request.graph_iri.clone()),
             MetadataEffect::SetGraphPolicy { graph_iri, .. }
             | MetadataEffect::AddGraphPeer { graph_iri, .. }
             | MetadataEffect::GraphTopic { graph_iri }
@@ -1647,8 +1602,6 @@ impl MetadataEffect {
             self,
             MetadataEffect::CreateCrate { .. }
                 | MetadataEffect::ApplyRoCrate { .. }
-                | MetadataEffect::UpsertDataEntity { .. }
-                | MetadataEffect::UpsertContextualEntity { .. }
                 | MetadataEffect::SetGraphPolicy { .. }
                 | MetadataEffect::AddGraphPeer { .. }
                 | MetadataEffect::DeleteGraph { .. }
@@ -1668,10 +1621,6 @@ pub enum MetadataEvent {
         batch: MetadataBatch,
     },
     ApplyRoCrateResult {
-        graph_iri: String,
-        batch: MetadataBatch,
-    },
-    EntityUpsertResult {
         graph_iri: String,
         batch: MetadataBatch,
     },

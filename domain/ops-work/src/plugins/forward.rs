@@ -705,7 +705,7 @@ impl Operation for Unreadable {
                 };
                 return Ok(Next::Call(metadata_call(dot)));
             }
-            (_, None) => facts.logged && facts.materialized(|id| id == event_id),
+            (_, None) => false,
         };
         Ok(Next::Done(!applied && !facts.deleted))
     }
@@ -746,8 +746,6 @@ pub struct DatasetFacts {
 #[derive(Debug, Default, PartialEq)]
 pub struct Facts {
     status: Option<MaterializationStatusRecord>,
-    /// Whether the event's record is in the event log.
-    pub logged: bool,
     /// The graph and batch of a logged change that has one.
     pub batch: Option<(String, MetadataBatch)>,
     pub deleted: bool,
@@ -797,7 +795,6 @@ impl Operation for DatasetFacts {
         let lifecycle = lifecycle.and_then(|bytes| decode::<GraphLifecycleRecord>(&bytes).ok());
         Ok(Next::Done(Facts {
             status,
-            logged: logged.is_some(),
             batch,
             deleted: lifecycle.is_some_and(|record| record.is_deleted()),
         }))

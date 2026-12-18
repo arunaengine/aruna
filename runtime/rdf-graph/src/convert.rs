@@ -7,64 +7,12 @@ use aruna_core::id::NodeId;
 use aruna_core::metadata::{
     MetadataBatch, MetadataBatchSource, MetadataCrateRequest, MetadataDot, MetadataError,
     MetadataGraphPolicy, MetadataQuadOp, MetadataRequestDurability, MetadataRoCratePage,
-    UpsertEntityRequest,
 };
 use craqle::{
     ActorId, AllowAllAuthorizer, Batch, CraqleError, CraqleFjallPersistMode, CraqleNode,
-    CraqleRequestDurability, CreateCrateRequest, DescribeRequest, Dot, GraphId, GraphPolicy,
+    CraqleRequestDurability, CreateCrateRequest, DescribeRequest, GraphId, GraphPolicy,
     RemoveEntityRequest, RoCrateError,
 };
-
-pub(crate) fn upsert_data_entity(
-    node: &CraqleNode,
-    auth: &AllowAllAuthorizer,
-    request: UpsertEntityRequest,
-) -> Result<MetadataBatch, Box<CraqleError>> {
-    let graph = GraphId::new(&request.graph_iri);
-    let actor = request.deterministic_actor.map(ActorId::from_bytes);
-    // An event materializes under its own actor, so a dot of it here means it is applied; a
-    // replay changes nothing, as the re-added type, name and link would take a second dot.
-    if let Some(actor) = actor {
-        let clock = node.vector_clock(&graph)?;
-        if clock.contains(&Dot { actor, counter: 1 }) {
-            return Ok(MetadataBatch {
-                graph_iri: request.graph_iri,
-                actor: *actor.as_bytes(),
-                counter: 0,
-                base_clock: clock,
-                ops: Vec::new(),
-                timestamp_millis: chrono::Utc::now().timestamp_millis(),
-            });
-        }
-    }
-    let entity_request = craqle_patch_request(&graph, &request.jsonld)?;
-    node.patch_data_with(
-        auth,
-        entity_request,
-        craqle_request_durability(request.durability),
-        actor,
-    )
-    .map(batch_from_craqle)
-    .map_err(Box::new)
-}
-
-pub(crate) fn upsert_contextual_entity(
-    node: &CraqleNode,
-    auth: &AllowAllAuthorizer,
-    request: UpsertEntityRequest,
-) -> Result<MetadataBatch, Box<CraqleError>> {
-    let graph = GraphId::new(&request.graph_iri);
-    let actor = request.deterministic_actor.map(ActorId::from_bytes);
-    let entity_request = craqle_patch_request(&graph, &request.jsonld)?;
-    node.patch_contextual_with(
-        auth,
-        entity_request,
-        craqle_request_durability(request.durability),
-        actor,
-    )
-    .map(batch_from_craqle)
-    .map_err(Box::new)
-}
 
 pub(crate) fn error_from_craqle(error: CraqleError) -> MetadataError {
     match error {

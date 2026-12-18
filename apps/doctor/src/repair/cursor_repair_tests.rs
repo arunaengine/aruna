@@ -4,6 +4,7 @@
 
 use super::*;
 use aruna_core::metadata::{MetadataBatch, MetadataBatchSource, MetadataEventPayload};
+use aruna_core::testing::batch_payload;
 use craqle::{
     AllowAllAuthorizer, CraqleIrokleOptions, CraqleNode, CraqleOptions, CraqleRequestDurability,
     CreateCrateRequest, GraphPolicy, SearchStorage,
@@ -264,9 +265,9 @@ fn replaced_replica(setup: Setup) -> (TempDir, CursorRepair) {
             patch_local(&replica, other_actor());
             let node = iroh::SecretKey::from_bytes(&NODE_SECRET).public();
             log_event(temp.path(), EVENT_ONE, node, scaffold());
-            let upsert = MetadataEventPayload::UpsertDataEntity {
+            let upsert = batch_payload(MetadataBatchSource::UpsertDataEntity {
                 jsonld: "{}".to_string(),
-            };
+            });
             log_event(temp.path(), EVENT_TWO, other_node(), upsert);
         } else if setup.device_writer {
             create_local(&replica, node_writer());

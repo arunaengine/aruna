@@ -35,8 +35,8 @@ use aruna_core::keyspaces::{
     SUBJECT_CLAIMS_KEYSPACE, SUBJECT_INDEX_KEYSPACE, USER_KEYSPACE,
 };
 use aruna_core::metadata::{
-    GraphLifecycleRecord, GraphPruneRecord, MetadataDeleteRecord, MetadataEventPayload,
-    MetadataEventRecord, MetadataLifecycleRecord,
+    GraphLifecycleRecord, GraphPruneRecord, MetadataDeleteRecord, MetadataEventRecord,
+    MetadataLifecycleRecord,
 };
 use aruna_core::reducer::overlay::{
     materialize_user_operation, needs_revocation_index, overlay_realm_config,
