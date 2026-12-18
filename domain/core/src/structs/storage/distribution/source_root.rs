@@ -19,15 +19,6 @@ use crate::structs::execution::staging::{
 };
 
 const ROOT_DOMAIN: &[u8] = b"aruna-source-root-v1";
-/// Capability names an observation implies, which older versions stored.
-const DERIVED: [&str; 6] = [
-    "head",
-    "read",
-    "versioned",
-    "etag",
-    "last_modified",
-    "content_type",
-];
 /// Follows a root's row key in the row that marks the root checked.
 const CHECKED_TAG: u8 = 0x01;
 /// Public configuration that names one object rather than its source, kept out of the root.
@@ -113,9 +104,7 @@ impl RootEntry {
         compact.descriptor.public_config = entry.probe_config.into_iter().collect();
         compact.descriptor.namespace = None;
         compact.descriptor.root = Some(entry.root.digest()?);
-        // Capabilities that follow from the observation and the node id of a source no node
-        // serves are not kept; markers such as a snapshot's retry key stay.
-        (compact.descriptor.capabilities).retain(|name| !DERIVED.contains(&name.as_str()));
+        // The node id of a source no node serves is not kept.
         compact.descriptor.origin_node_id = None;
         Ok(Some((compact, entry.root)))
     }
