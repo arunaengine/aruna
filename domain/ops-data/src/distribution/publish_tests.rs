@@ -237,9 +237,10 @@ async fn write_record(storage: &StorageHandle, record: &DocumentOutboxRecord) {
 async fn recovered_row_age() {
     let storage = MemoryStorage::open();
     let before = Ulid::generate().timestamp_ms();
-    // Eviction recovery rewrites the same key and stamps the row with a minted incarnation.
+    // Eviction recovery queues the event under its hashed id and stamps a minted incarnation.
     let recovered_ms = before - 30_000;
     let mut record = published_record();
+    record.outbox_id = revision_event(root().set_id(), 1);
     record.incarnation = Some(Ulid::from_parts(recovered_ms, 1));
     write_record(&storage, &record).await;
     let snapshot = probe_outbox_lag(&storage, false)
