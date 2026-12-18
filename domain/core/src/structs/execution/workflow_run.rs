@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use aruna_workflow_contract::preflight::RunLogPage;
 use serde::{Deserialize, Serialize};
@@ -604,6 +604,29 @@ pub fn decode_page(bytes: &[u8]) -> Result<RunLogPage, ConversionError> {
     Ok(serde_json::from_slice(bytes)?)
 }
 
+/// The value of a run's delivery row: the holders that lack its final copy, 32 bytes each, in
+/// ascending order.
+pub fn encode_owed(peers: &BTreeSet<NodeId>) -> Vec<u8> {
+    peers.iter().flat_map(|peer| *peer.as_bytes()).collect()
+}
+
+/// The holders a delivery row names. Only what [`encode_owed`] writes reads: at least one id, in
+/// strictly ascending order.
+pub fn decode_owed(bytes: &[u8]) -> Result<BTreeSet<NodeId>, ConversionError> {
+    let invalid = || ConversionError::InvalidLength("a delivery row".to_string());
+    let (chunks, rest) = bytes.as_chunks::<32>();
+    if !rest.is_empty() {
+        return Err(invalid());
+    }
+    let peers = (chunks.iter())
+        .map(|id| NodeId::from_bytes(id).map_err(|_| invalid()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if peers.is_empty() || peers.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(invalid());
+    }
+    Ok(peers.into_iter().collect())
+}
+
 /// The row of a run: its id.
 pub fn run_key(run_id: Ulid) -> Key {
     Key::from(run_id.to_bytes().to_vec())
@@ -715,6 +738,21 @@ mod tests {
     use aruna_workflow_contract::preflight::RunLogEntry;
 
     use super::*;
+
+    #[test]
+    fn reads_strict_rows() {
+        let peer = |seed: u8| iroh::SecretKey::from_bytes(&[seed; 32]).public();
+        let peers = BTreeSet::from([peer(1), peer(2)]);
+        let bytes = encode_owed(&peers);
+        assert_eq!(decode_owed(&bytes).unwrap(), peers);
+        let (low, high) = bytes.split_at(32);
+        assert!(decode_owed(&[]).is_err(), "an empty row");
+        assert!(
+            decode_owed(&[high, low].concat()).is_err(),
+            "a descending row"
+        );
+        assert!(decode_owed(&[low, low].concat()).is_err(), "a repeated id");
+    }
 
     #[test]
     fn orders_event_keys() {

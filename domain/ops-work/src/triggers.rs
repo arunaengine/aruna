@@ -387,10 +387,12 @@ pub fn timer_operation(key: &TaskKey, input: &TimerInput) -> Option<TimerOperati
             None => TimerOperation::Wait(WaitOperation::after(Some(UPKEEP_INTERVAL))),
         }),
         TaskKey::PruneWorkflowRuns => Some(TimerOperation::PruneWorkflowRuns(
-            PruneRunsOperation::new(input.now_ms).with_cursors(
-                input.memory.cursor.clone().map(Key::from),
-                input.memory.cache_cursor.clone().map(Key::from),
-            ),
+            PruneRunsOperation::new(input.now_ms)
+                .with_serving(input.serving)
+                .with_cursors(
+                    input.memory.cursor.clone().map(Key::from),
+                    input.memory.cache_cursor.clone().map(Key::from),
+                ),
         )),
         TaskKey::TickAutomations => Some(match input.serving {
             Some(serving) => {
