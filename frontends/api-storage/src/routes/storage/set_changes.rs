@@ -432,7 +432,7 @@ pub async fn split_distributed(
   until the transfer activates. Multipart uploads of the range opened before the fence may
   still complete for up to 5 minutes; the rest are aborted.
 - The new coordinator completes once its copy holds everything up to the fence and it can
-  read every external source root of the set's references through a connector of the group
+  read every external source the range's references point to through a connector of the group
   on its own node; then it writes the range and the former coordinator forwards to it.
 - With role `leave` the former coordinator removes its copy once every listed member of the
   range is ready and the range has as many copies without it as it had at the fence. A

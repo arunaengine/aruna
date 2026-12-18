@@ -616,7 +616,7 @@ pub const DISTRIBUTION_FENCE_KEYSPACE: &str = "distribution_fences";
 pub const DISTRIBUTION_LIFECYCLE_KEYSPACE: &str = "distribution_lifecycle";
 /// Streaming purge cursors of distributed bucket ranges by set id and range id.
 pub const DISTRIBUTION_PURGE_KEYSPACE: &str = "distribution_purge";
-/// Source roots of a set's external references by set id and root digest, with check markers.
+/// Source roots of a set's external references by set id and root digest.
 pub const SOURCE_ROOT_KEYSPACE: &str = "distribution_source_roots";
 /// The source roots stored versions name by digest: kind, public settings and login namespace,
 /// kept once per node instead of in every version.

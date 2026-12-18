@@ -515,7 +515,7 @@ pub struct InventoryChange {
     pub head: HeadChange,
     /// A multipart upload opened (`true`) or closed (`false`).
     pub upload: Option<(Ulid, bool)>,
-    /// The source root of a received external reference, which a new coordinator checks.
+    /// The source root of an external reference, which a new coordinator checks.
     pub root: Option<RootEntry>,
     /// Whether a changed head feeds the range's search index; off when the set keeps none.
     pub feed: bool,
@@ -792,7 +792,7 @@ impl KeyPlan {
             // A blind write: replays and other versions of the root rewrite the same row.
             let key = root_key(self.change.set_id, &entry.root.digest()?);
             self.writes
-                .push(row(SOURCE_ROOT_KEYSPACE, key, entry.to_bytes()?));
+                .push(row(SOURCE_ROOT_KEYSPACE, key, entry.root.to_bytes()?));
         }
         self.plan_head(head, &mut contributions)?;
         self.plan_sample(had_head, sample.is_some());
