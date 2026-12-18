@@ -20,7 +20,9 @@ use aruna_core::keyspaces::FAMILY_OUTBOX_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::family::{JobFamilyRecord, JobRecordKey, JobRecordKind};
 use aruna_core::structs::execution::job::record_keys::record_key;
-use aruna_core::structs::execution::job::record_rows::{OutboxEntry, from_bytes, to_bytes};
+use aruna_core::structs::execution::job::record_rows::{
+    OutboxEntry, PendingNeed, from_bytes, to_bytes,
+};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::task::{TaskEffect, TaskKey};
@@ -92,6 +94,8 @@ pub struct PublishRecordOperation {
     /// Whether the last call clears the entry instead of storing it.
     clearing: bool,
     spec_needed: bool,
+    /// The holder whose cancel names a spec that is not here; the drain pulls it from there.
+    spec_missing: Option<NodeId>,
     stale: bool,
     /// Set while a cancel the holders answered with is checked and obeyed here.
     stopping: Option<Stopping>,
@@ -177,6 +181,7 @@ impl PublishRecordOperation {
             asked: Vec::new(),
             clearing: false,
             spec_needed: false,
+            spec_missing: None,
             stale: false,
             stopping: None,
         }
@@ -343,9 +348,9 @@ impl PublishRecordOperation {
     /// family signed it. Without an admitted one nothing is stopped.
     fn check_cancel(
         &mut self,
-        mut stopping: Stopping,
+        stopping: Stopping,
     ) -> Result<Next<PublishOutcome>, LifecycleError> {
-        let Some((holder, record)) = stopping.cancels.pop() else {
+        let Some((holder, record)) = stopping.cancels.last().cloned() else {
             return match stopping.undecided {
                 true => self.store(),
                 false => self.delivered_to(stopping.published),
@@ -377,6 +382,7 @@ impl PublishRecordOperation {
                 Err(_) => self.store(),
             };
         }
+        let holder = stopping.cancels.pop().map(|(holder, _)| holder);
         match result.child::<AppendOutcome, RecordStoreError>()? {
             Ok(AppendOutcome {
                 admission: Admission::Authentic | Admission::Duplicate,
@@ -395,6 +401,10 @@ impl PublishRecordOperation {
             }) => self.check_cancel(stopping),
             answer => {
                 debug!(?answer, "A holder's cancel record is not admitted here yet");
+                let need = PendingNeed::Evidence(JobRecordKind::Spec);
+                if answer.is_ok_and(|outcome| outcome.admission == Admission::Pending(need)) {
+                    self.spec_missing = holder;
+                }
                 stopping.undecided = true;
                 self.check_cancel(stopping)
             }
@@ -460,10 +470,9 @@ impl PublishRecordOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::rows::tests::child_result;
     use crate::tests::records::{Family, REALM, node};
-    use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::execution::job::family::JobRecordError;
-    use aruna_core::structs::execution::job::record_rows::PendingNeed;
     use aruna_core::types::Value;
 
     type Step = Result<Next<PublishOutcome>, LifecycleError>;
@@ -664,16 +673,8 @@ mod tests {
             now_ms: 5,
         });
         assert_eq!(next, Ok(Next::Call(IoCall::child(append))));
-        let next = operation.next(child(Ok::<_, RecordStoreError>(outcome)));
+        let next = operation.next(child_result(Ok::<_, RecordStoreError>(outcome)));
         (operation, next)
-    }
-
-    fn child<T, E>(result: Result<T, E>) -> IoResult
-    where
-        T: Send + std::fmt::Debug + PartialEq + 'static,
-        E: Send + std::fmt::Debug + PartialEq + 'static,
-    {
-        IoResult::Child(ChildOutcome::new(result))
     }
 
     /// Whether `step` writes the entry back with no holder delivered.
@@ -695,14 +696,14 @@ mod tests {
         for admission in [Admission::Authentic, Admission::Duplicate] {
             let (mut operation, next) = cancelled(&family, admission);
             assert_eq!(next, Ok(Next::Call(stop())));
-            let cleared = operation.next(child(Ok::<_, IoError>(())));
+            let cleared = operation.next(child_result(Ok::<_, IoError>(())));
             assert!(matches!(cleared, Ok(Next::Call(IoCall::Delete(_)))));
             let done = operation.next(IoResult::Done);
             assert_eq!(done, Ok(Next::Done(PublishOutcome::Cleared)));
         }
         let (mut operation, next) = cancelled(&family, Admission::Authentic);
         assert_eq!(next, Ok(Next::Call(stop())));
-        let failed = operation.next(child(Err::<(), _>(IoError::Unfinished)));
+        let failed = operation.next(child_result(Err::<(), _>(IoError::Unfinished)));
         assert!(keeps_entry(&failed), "{failed:?}");
         let done = operation.next(IoResult::Done);
         assert_eq!(done, Ok(Next::Done(PublishOutcome::Queued)));
@@ -719,8 +720,11 @@ mod tests {
             matches!(next, Ok(Next::Call(IoCall::Delete(_)))),
             "{next:?}"
         );
-        let (_, next) = cancelled(&family, Admission::Pending(PendingNeed::HolderView));
+        let waiting = Admission::Pending(PendingNeed::HolderView);
+        let (mut operation, next) = cancelled(&family, waiting);
         assert!(keeps_entry(&next), "{next:?}");
+        let done = operation.next(IoResult::Done);
+        assert_eq!(done, Ok(Next::Done(PublishOutcome::Queued)));
         let spec = config(&family, Vec::new()).record;
         let foreign = Box::new(cancel_frame(&Family::new([16u8; 32])));
         for cancel in [spec, foreign] {

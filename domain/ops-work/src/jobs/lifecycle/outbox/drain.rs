@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::DocumentTarget;
 use aruna_core::effects::JobRecordFrame;
 use aruna_core::id::NodeId;
@@ -24,6 +24,7 @@ use tracing::warn;
 use super::{OUTBOX_DRAIN_BATCH, PublishOutcome, PublishRecordConfig, PublishRecordOperation};
 use crate::jobs::lifecycle::LifecycleError;
 use crate::jobs::lifecycle::cancel::PublishCancelOperation;
+use crate::jobs::lifecycle::fetch::PullFamilyOperation;
 use crate::jobs::records::family::{FamilyReadError, LoadFamilyOperation};
 use crate::jobs::route::JobRouteError;
 
@@ -60,6 +61,8 @@ enum Phase {
     StaleSpec(Box<JobRecordEnvelope>),
     /// The expiry cancel of a family this node started with a stale spec.
     Expiring,
+    /// The spec a holder's cancel names is pulled; the next pass checks the queued cancel again.
+    Pull,
     WriteCursor,
     Rescan,
 }
@@ -132,6 +135,12 @@ impl Operation for DrainOutboxOperation {
                     Ok(Next::Done(PublishOutcome::SpecNeeded)) => {
                         return self.load_spec(publish.config);
                     }
+                    Ok(Next::Done(PublishOutcome::Queued)) => {
+                        if let Some(pull) = self.spec_pull(&publish) {
+                            self.phase = Phase::Pull;
+                            return Ok(Next::Call(IoCall::child(pull)));
+                        }
+                    }
                     Ok(Next::Done(PublishOutcome::Stale)) => {
                         let envelope = publish.config.record.into_inner();
                         return self.expire_stale(envelope);
@@ -192,6 +201,10 @@ impl Operation for DrainOutboxOperation {
                 if let Err(error) = result.child::<(), JobRouteError>()? {
                     warn!(error = %error, "Expiry cancel of a stale spec was not published");
                 }
+                self.next_entry()
+            }
+            Phase::Pull => {
+                let _ = result.child::<(), IoError>()?;
                 self.next_entry()
             }
             Phase::WriteCursor => match result {
@@ -308,6 +321,15 @@ impl DrainOutboxOperation {
         let specs = LoadFamilyOperation::kind(config.key.family, JobRecordKind::Spec);
         self.phase = Phase::Spec(Box::new(config));
         Ok(Next::Call(IoCall::child(specs)))
+    }
+
+    /// The pull of a family whose cancel names a missing spec, from the holder that sent it.
+    fn spec_pull(&self, publish: &PublishRecordOperation) -> Option<PullFamilyOperation> {
+        let (config, sender) = (&publish.config, publish.spec_missing?);
+        let family = config.key.family;
+        let ids = (family.submission_id, Some(family.request_digest));
+        let turn = (config.holders.iter()).position(|holder| *holder == sender)?;
+        PullFamilyOperation::new(self.realm.as_ref()?, self.local, ids, self.now_ms, turn)
     }
 
     /// This node's own spec or claim was refused as stale, so its family never runs: the origin
