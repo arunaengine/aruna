@@ -306,7 +306,7 @@ mod tests {
         let temp = tempdir().expect("temp dir");
         let storage = store_with(&temp, &[(LAYOUT_ROW, vec![1])]).await;
 
-        let failed = check_layout(&storage, "/data")
+        let failed = check_layout(&storage, "my data")
             .await
             .expect_err("malformed bytes stop the start");
 
@@ -315,5 +315,10 @@ mod tests {
             "{failed}"
         );
         assert_eq!(failed.exit_code(), 1);
+        // The doctor may run in another folder than the node, so a relative setting resolves here.
+        let folder = std::env::current_dir().expect("working directory");
+        let database = shell_word(&folder.join("my data").display().to_string());
+        let named = format!("`aruna-doctor node-state --database-path {database}`");
+        assert!(failed.to_string().contains(&named), "{failed}");
     }
 }
