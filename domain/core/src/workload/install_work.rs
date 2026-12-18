@@ -220,7 +220,12 @@ pub fn index_key(install_id: Ulid, work_id: Ulid) -> Vec<u8> {
 
 /// The key that marks work `work_id` open.
 pub fn open_key(install_id: Ulid, work_id: Ulid) -> Vec<u8> {
-    [&[WORK_OPEN][..], &install_id.to_bytes(), &work_id.to_bytes()].concat()
+    [
+        &[WORK_OPEN][..],
+        &install_id.to_bytes(),
+        &work_id.to_bytes(),
+    ]
+    .concat()
 }
 
 /// A read of one row of the work keyspace.
