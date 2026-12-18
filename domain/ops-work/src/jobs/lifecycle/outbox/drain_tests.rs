@@ -451,9 +451,8 @@ fn unknown_alias_pulled() {
         deferred: false,
     };
     let accepted = MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) };
-    let mut results: Vec<GroupResult> = (group.members.iter())
-        .map(|_| replied(&accepted))
-        .collect();
+    let mut results: Vec<GroupResult> =
+        (group.members.iter()).map(|_| replied(&accepted)).collect();
     results[1] = replied(&MetadataTransportMessage::CancelledJobRecord {
         cancel: Box::new(cancel),
     });

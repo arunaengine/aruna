@@ -346,10 +346,7 @@ impl PublishRecordOperation {
 
     /// Appends the next cancel record here, which checks its signature and that a holder of the
     /// family signed it. Without an admitted one nothing is stopped.
-    fn check_cancel(
-        &mut self,
-        stopping: Stopping,
-    ) -> Result<Next<PublishOutcome>, LifecycleError> {
+    fn check_cancel(&mut self, stopping: Stopping) -> Result<Next<PublishOutcome>, LifecycleError> {
         let Some((holder, record)) = stopping.cancels.last().cloned() else {
             return match stopping.undecided {
                 true => self.store(),
