@@ -17,8 +17,8 @@ use aruna_core::structs::identity::group_delete::check_group_write;
 use aruna_core::structs::storage::backend_import::BackendImport;
 use aruna_core::structs::storage::blob::{BackendRef, BucketInfo};
 use aruna_core::structs::storage::group_backend::{
-    BUCKET_PREFIX, BUCKET_STATE, BUCKET_TEMPLATE, DEFAULT_BUCKET, GroupBackendKind, GroupStorage,
-    LAYOUT_BUCKET, template_bucket, valid_bucket,
+    BUCKET_STATE, BUCKET_TEMPLATE, DEFAULT_BUCKET, GroupBackendKind, GroupStorage, LAYOUT_BUCKET,
+    template_bucket, valid_bucket,
 };
 use aruna_core::structs::storage::routing::{
     GroupRoutingInputs, GroupStorageRouting, RoutingError, RoutingTarget,
@@ -401,7 +401,6 @@ impl DefaultWrite {
         }
         if let Some(template) = template {
             let config = &mut record.public_config;
-            config.remove(BUCKET_PREFIX);
             match template.is_empty() {
                 true => config.remove(BUCKET_TEMPLATE),
                 false => config.insert(BUCKET_TEMPLATE.to_string(), template),
@@ -673,11 +672,10 @@ mod tests {
 
     #[test]
     fn stores_bucket_template() {
-        // The template replaces a former prefix; the shared bucket stays.
+        // The template is stored; the shared bucket stays.
         let record = storage(&[
             ("endpoint", "https://s3.lab"),
             ("default_bucket", "lab-default"),
-            ("bucket_prefix", "lab-"),
         ]);
         let template = Some("aruna-{group}-{bucket}");
         let (operation, turn) = read_with((None, template), record.clone(), Vec::new());
@@ -687,7 +685,6 @@ mod tests {
         let stored = GroupStorage::from_bytes(&writes[1].2).unwrap();
         assert_eq!(stored.bucket_template().as_deref(), template);
         assert_eq!(stored.default_bucket(), Some("lab-default"));
-        assert!(!stored.public_config.contains_key("bucket_prefix"));
 
         // An empty template clears it; a bad one is refused before anything is written.
         let (operation, _) = read_with((None, Some("")), stored.clone(), Vec::new());

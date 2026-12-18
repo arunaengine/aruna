@@ -405,7 +405,6 @@ mod pure_tests {
         for (key, value) in [
             (DEFAULT_BUCKET, "aruna-lab"),
             ("bucket_template", "aruna-{bucket}"),
-            ("bucket_prefix", "lab-"),
         ] {
             stored
                 .public_config
@@ -459,10 +458,6 @@ mod pure_tests {
         assert_eq!(
             config.get("bucket_template").map(String::as_str),
             Some("aruna-{bucket}")
-        );
-        assert_eq!(
-            config.get("bucket_prefix").map(String::as_str),
-            Some("lab-")
         );
     }
 

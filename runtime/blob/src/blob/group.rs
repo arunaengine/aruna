@@ -14,7 +14,7 @@ use aruna_core::keyspaces::STORAGE_BACKEND_KEYSPACE;
 use aruna_core::structs::storage::backends::ImportRoot;
 use aruna_core::structs::storage::blob::{Backend, BackendConfig, BackendRef};
 use aruna_core::structs::storage::group_backend::{
-    BUCKET_DELETE, BUCKET_PREFIX, BUCKET_STATE, BUCKET_TEMPLATE, GroupBackendKind, GroupStorage,
+    BUCKET_DELETE, BUCKET_STATE, BUCKET_TEMPLATE, GroupBackendKind, GroupStorage,
     GroupStorageSecret, LAYOUT_BUCKET, PARTS_PREFIX, PROBE_PREFIX,
 };
 use aruna_core::types::Key;
@@ -296,7 +296,7 @@ pub(super) fn group_entry(
     service_config.retain(|key, _| {
         !key.starts_with(BUCKET_STATE)
             && !key.starts_with(LAYOUT_BUCKET)
-            && ![BUCKET_PREFIX, BUCKET_TEMPLATE, BUCKET_DELETE].contains(&key.as_str())
+            && ![BUCKET_TEMPLATE, BUCKET_DELETE].contains(&key.as_str())
     });
     service_config.extend(secret.secret_config.clone());
     let root = service_config.remove("root").unwrap_or_default();

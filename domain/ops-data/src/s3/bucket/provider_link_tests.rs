@@ -52,7 +52,7 @@ fn rule() -> BackendImport {
 fn storage(mode: &str) -> Value {
     let public = [
         ("endpoint", "https://s3.example.test"),
-        ("bucket_prefix", "team-a-"),
+        ("bucket_template", "team-a-{bucket}"),
         ("bucket_delete", mode),
         ("bucket:team-a-x", "created"),
     ];
