@@ -184,3 +184,51 @@ async fn merges_converge() {
         assert!(left_state.iter().any(|(held, ..)| held == subject));
     }
 }
+
+#[tokio::test]
+async fn patch_keeps_rest() {
+    // A patch replaces the properties it names; the entity keeps the ones it leaves out.
+    let graph_iri = "urn:fixture:aruna:rocrate:1.2";
+    let (_storage_dir, storage) = auth_storage();
+    let (_metadata_dir, handle) = memory_handle(storage);
+    let request = ApplyRoCrateRequest {
+        graph_iri: graph_iri.to_string(),
+        jsonld: ROCRATE_12.to_string(),
+        policy: MetadataGraphPolicy {
+            public: true,
+            permission_paths: Vec::new(),
+        },
+        durability: MetadataRequestDurability::Durable,
+        deterministic_actor: None,
+    };
+    send_metadata_effect(&handle, MetadataEffect::ApplyRoCrate { request }).await;
+
+    let patches = [
+        r#"{"@id":"./a.txt","@type":"File","name":"old","description":"kept"}"#,
+        r#"{"@id":"./a.txt","@type":"File","name":"new"}"#,
+    ];
+    for (counter, jsonld) in (1..).zip(patches) {
+        let plan = MetadataEffect::PlanBatch {
+            graph_iri: graph_iri.to_string(),
+            actor: [2u8; 32],
+            counter,
+            source: MetadataBatchSource::UpsertDataEntity {
+                jsonld: jsonld.to_string(),
+            },
+        };
+        let event = send_metadata_effect(&handle, plan).await;
+        let Event::Metadata(MetadataEvent::BatchPlanned { batch, .. }) = event else {
+            panic!("expected a planned batch, got {event:?}");
+        };
+        assert!(merge_into(&handle, graph_iri, &batch).await);
+    }
+
+    let render = export_rocrate_jsonld(&handle, graph_iri.to_string())
+        .await
+        .expect("render");
+    let render: serde_json::Value = serde_json::from_str(&render).expect("render is JSON");
+    let file = (render["@graph"].as_array().into_iter().flatten())
+        .find(|entity| entity["description"] == "kept")
+        .expect("the patch keeps the description");
+    assert_eq!(file["name"], "new");
+}
