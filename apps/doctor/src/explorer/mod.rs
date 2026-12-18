@@ -23,7 +23,7 @@ pub(super) enum ExplorerError {
     MissingDatabase(String),
     #[error("decode failed: {0}")]
     Decode(String),
-    #[error("migration refused: {0}")]
+    #[error("refused: {0}")]
     Refused(String),
 }
 

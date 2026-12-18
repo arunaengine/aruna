@@ -575,8 +575,8 @@ impl ApplyEventPlan {
             }
             DocumentTarget::GitRecord { .. } => {
                 let Ok(record) = postcard::from_bytes::<GitRecord>(bytes) else {
-                    // Topic history still holds records from before packs moved into Fjall; every
-                    // holder then had them and `aruna-doctor migrate` converted its copy.
+                    // Topic history may hold records in an earlier shape. This build does not read
+                    // them, so they are skipped.
                     return Ok(Planned::output(ApplyOutcome::Skipped));
                 };
                 if *target

@@ -305,58 +305,6 @@ impl PermitObjectOperation {
     }
 }
 
-/// Whether the node holding the object still serves that exact version to `auth`.
-pub(super) fn readable(
-    node: Option<NodeId>,
-    auth: &AuthContext,
-    object: &StoredObject,
-) -> ReadableOperation {
-    ReadableOperation {
-        node,
-        auth: auth.clone(),
-        object: object.clone(),
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub(super) struct ReadableOperation {
-    node: Option<NodeId>,
-    auth: AuthContext,
-    object: StoredObject,
-}
-
-impl Operation for ReadableOperation {
-    type Output = bool;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<bool>, IoError> {
-        let object = &self.object;
-        Ok(match (self.local(), object.group_id) {
-            (true, Some(group_id)) => Next::Call(IoCall::child(objects::described(
-                self.node,
-                (&object.bucket, group_id),
-                &object.key,
-                Some(object.version_id),
-            ))),
-            (true, None) => Next::Done(false),
-            (false, _) => Next::Call(described_call(&self.auth, object)),
-        })
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
-        Ok(Next::Done(match self.local() {
-            true => matches!(result.child::<Located, GitError>()?, Ok(Some(_))),
-            false => result.child::<BaoReadOutput, BaoReadError>()?.is_ok(),
-        }))
-    }
-}
-
-impl ReadableOperation {
-    fn local(&self) -> bool {
-        self.node == Some(self.object.node_id)
-    }
-}
-
 fn key(id: Ulid, oid: &str) -> String {
     format!("git-lfs/{id}/{oid}")
 }

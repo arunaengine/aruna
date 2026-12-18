@@ -17,7 +17,7 @@ use tracing::{Span, debug_span, field, warn};
 use crate::convert::{
     batch_from_craqle, craqle_create_request, craqle_graph_policy, craqle_request_durability,
     error_from_craqle, irokle_peer_id, page_from_craqle, plan_batch, policy_from_craqle,
-    to_craqle_batch, upsert_contextual_entity, upsert_data_entity,
+    to_craqle_batch,
 };
 use crate::persist::{
     effect_defers_persist, effect_persists_sync, flush_sync_journal, schedule_deferred_persist,
@@ -444,76 +444,6 @@ fn crate_effect(
                 graph_iri,
                 batch: batch_from_craqle(batch),
             })
-        }
-        _ => unreachable!("effect family routed incorrectly"),
-    }
-}
-
-fn entity_effect(
-    node: &CraqleNode,
-    auth: &AllowAllAuthorizer,
-    effect: MetadataEffect,
-) -> Result<MetadataEvent, Box<CraqleError>> {
-    match effect {
-        MetadataEffect::UpsertDataEntity { request } => {
-            let graph_iri = request.graph_iri.clone();
-            let durability = request.durability;
-            let call_span = debug_span!(
-                "metadata.backend.craqle.upsert_data_entity",
-                graph_iri = %graph_iri,
-                jsonld_len = request.jsonld.len() as u64,
-                durability = ?durability,
-                elapsed_ms = field::Empty,
-                result = field::Empty,
-                batch_ops = field::Empty,
-            );
-            let started = Instant::now();
-            let result = call_span.in_scope(|| upsert_data_entity(node, auth, request));
-            let converted = result.map(|batch| {
-                call_span.record("batch_ops", batch.ops.len() as u64);
-                MetadataEvent::EntityUpsertResult {
-                    graph_iri: batch.graph_iri.clone(),
-                    batch,
-                }
-            });
-            record_metadata_result(
-                &call_span,
-                "upsert_data_entity",
-                Some(&graph_iri),
-                started,
-                &converted,
-            );
-            converted
-        }
-        MetadataEffect::UpsertContextualEntity { request } => {
-            let graph_iri = request.graph_iri.clone();
-            let durability = request.durability;
-            let call_span = debug_span!(
-                "metadata.backend.craqle.upsert_contextual_entity",
-                graph_iri = %graph_iri,
-                jsonld_len = request.jsonld.len() as u64,
-                durability = ?durability,
-                elapsed_ms = field::Empty,
-                result = field::Empty,
-                batch_ops = field::Empty,
-            );
-            let started = Instant::now();
-            let result = call_span.in_scope(|| upsert_contextual_entity(node, auth, request));
-            let converted = result.map(|batch| {
-                call_span.record("batch_ops", batch.ops.len() as u64);
-                MetadataEvent::EntityUpsertResult {
-                    graph_iri: batch.graph_iri.clone(),
-                    batch,
-                }
-            });
-            record_metadata_result(
-                &call_span,
-                "upsert_contextual_entity",
-                Some(&graph_iri),
-                started,
-                &converted,
-            );
-            converted
         }
         _ => unreachable!("effect family routed incorrectly"),
     }
@@ -1013,8 +943,6 @@ fn handle_effect(inner: Arc<GraphInner>, effect: MetadataEffect) -> MetadataEven
         effect @ (MetadataEffect::CreateCrate { .. } | MetadataEffect::ApplyRoCrate { .. }) => {
             crate_effect(node, &auth, effect)
         }
-        effect @ (MetadataEffect::UpsertDataEntity { .. }
-        | MetadataEffect::UpsertContextualEntity { .. }) => entity_effect(node, &auth, effect),
         effect @ (MetadataEffect::SetGraphPolicy { .. }
         | MetadataEffect::AddGraphPeer { .. }
         | MetadataEffect::GetGraphPolicy { .. }) => policy_effect(node, &auth, effect),

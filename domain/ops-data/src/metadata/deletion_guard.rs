@@ -323,8 +323,6 @@ fn rejects_deleted(effect: &MetadataEffect) -> bool {
         effect,
         MetadataEffect::CreateCrate { .. }
             | MetadataEffect::ApplyRoCrate { .. }
-            | MetadataEffect::UpsertDataEntity { .. }
-            | MetadataEffect::UpsertContextualEntity { .. }
             | MetadataEffect::SetGraphPolicy { .. }
             | MetadataEffect::AddGraphPeer { .. }
             | MetadataEffect::GetGraphPolicy { .. }

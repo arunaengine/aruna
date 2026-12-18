@@ -21,7 +21,7 @@ use crate::admin_documents::{AdminDocumentDot, AdminDocumentEvent, AdminDocument
 use crate::id::NodeId;
 use crate::structs::identity::realm::{
     MetadataReplicationConfig, NodePlace, OidcProviderConfig, QuotaConfig, RealmDiscoveryConfig,
-    RealmId, RealmNodeKind, ReplicaQuota,
+    RealmId, ReplicaQuota,
 };
 use crate::structs::placement::compute_config::RealmComputeConfig;
 use crate::structs::storage::distribution::PublisherCutoff;
@@ -852,7 +852,6 @@ impl AdminDocumentState {
                 }
             }
         }
-        adds.extend(self.legacy_adds(&events));
         (adds.into_iter())
             .map(|(node_id, added)| {
                 let removed = (removals.iter())
@@ -886,72 +885,6 @@ impl AdminDocumentState {
             Some((node_id, event))
         };
         history.filter_map(event).collect()
-    }
-
-    /// The infrastructure adds the config holds without a history entry, as in a realm config
-    /// written before the history was kept. Each keeps the dot of its add.
-    fn legacy_adds(&self, events: &[(NodeId, MembershipEvent)]) -> Vec<(NodeId, AdminDocumentDot)> {
-        let recorded: BTreeSet<(NodeId, AdminDocumentDot)> = (events.iter())
-            .filter_map(|(node_id, event)| match event {
-                MembershipEvent::Added { dot } => Some((*node_id, *dot)),
-                MembershipEvent::Removed { .. } => None,
-            })
-            .collect();
-        let mut legacy = Vec::new();
-        for (node_id, kind) in self.materialized_config_nodes() {
-            if !matches!(kind, RealmNodeKind::Server | RealmNodeKind::Management) {
-                continue;
-            }
-            let path = config_node_path(&node_id);
-            let Some(version) = self.user_subject_ids.get(&path) else {
-                continue;
-            };
-            let equivalent = self.equivalent_value_dots.get(&path).into_iter().flatten();
-            for dot in std::iter::once(&version.dot).chain(equivalent) {
-                if !recorded.contains(&(node_id, *dot)) {
-                    legacy.push((node_id, *dot));
-                }
-            }
-        }
-        legacy
-    }
-
-    /// Stores the history entry of every legacy add as its add event would have, so each node
-    /// and each rerun writes the same entries once. Answers how many it wrote.
-    pub fn keep_legacy_history(&mut self) -> usize {
-        if !matches!(&self.target, AdminDocumentTarget::RealmConfig { .. }) {
-            return 0;
-        }
-        let legacy = self.legacy_adds(&self.membership_events());
-        let kept = legacy
-            .into_iter()
-            .filter(|(node_id, dot)| self.keep_legacy_add(node_id, *dot));
-        kept.count()
-    }
-
-    /// Keeps the legacy add of `node_id` before a removal or a new kind replaces the add.
-    pub(super) fn keep_legacy_node(&mut self, node_id: &NodeId) {
-        let legacy = self.legacy_adds(&self.membership_events());
-        for (_, dot) in legacy
-            .iter()
-            .filter(|(legacy_node, _)| legacy_node == node_id)
-        {
-            self.keep_legacy_add(node_id, *dot);
-        }
-    }
-
-    fn keep_legacy_add(&mut self, node_id: &NodeId, dot: AdminDocumentDot) -> bool {
-        let Ok(value) = serde_json::to_string(&MembershipEvent::Added { dot }) else {
-            return false;
-        };
-        // The path the add event writes since the history is kept, so the entry is the same.
-        let path = node_history_path(node_id, dot.event_id);
-        let version = AdminAttributeVersion {
-            value: Some(value),
-            dot,
-        };
-        self.user_subject_ids.insert(path, version);
-        true
     }
 }
 

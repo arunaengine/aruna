@@ -1,4 +1,4 @@
-//! Stores Git packs and LFS content as Aruna objects and reads them from any document holder.
+//! Stores LFS content as Aruna objects and reads it from any document holder.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 

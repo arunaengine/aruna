@@ -40,7 +40,7 @@ SMALL_DOMAINS = {
     "frontends/api-core/src/server": "grouped shared-prefix domain",
     "frontends/api-core/src/tests": "coherent ownership scope",
     "apps/doctor/src/explorer": "grouped shared-prefix domain",
-    "apps/doctor/src/migrate": "grouped shared-prefix domain",
+    "apps/doctor/src/repair": "grouped shared-prefix domain",
     "apps/node/src/compute_setup": "coherent ownership scope",
     "runtime/blob/src/blob/pithos": "grouped shared-prefix domain",
     "runtime/compute/src/executor/apptainer": "grouped shared-prefix domain",
@@ -137,8 +137,8 @@ ORDER_EXCEPTIONS = {
     "domain/ops-data/src/metadata/queue_calls.rs": "test-only module included under #[cfg(test)] in materialization_queue.rs",
 }
 
-# Golden layout files are added, never edited or deleted: each keeps the SHA-256 digest recorded
-# for it in LAYOUT_DIGESTS. A changed digest there is an explicit edit a reviewer sees.
+# The golden layout file keeps the SHA-256 digest recorded for it in LAYOUT_DIGESTS. Until the
+# first beta the file may be written again; a changed digest is an explicit edit a reviewer sees.
 LAYOUT_FOLDER = "domain/core/tests/layouts"
 LAYOUT_DIGESTS = "scripts/dev/layout_digests.json"
 LAYOUT_NAME_RE = re.compile(r"[1-9][0-9]*\.json")
@@ -1557,9 +1557,9 @@ def check_layouts(root):
         if rel not in recorded:
             yield ("layout", rel, 0, f'no recorded digest; add "{rel}": "{digest}" to {LAYOUT_DIGESTS}')
         elif recorded[rel] != digest:
-            yield ("layout", rel, 0, "changed after its digest was recorded; a golden layout file is never edited, add the file of a new layout number instead")
+            yield ("layout", rel, 0, f'changed after its digest was recorded; until the first beta, record its new digest "{digest}" in {LAYOUT_DIGESTS}')
     for rel in sorted(set(recorded) - {f"{LAYOUT_FOLDER}/{name}" for name in present}):
-        yield ("layout", rel, 0, "deleted, but its digest is recorded; a golden layout file is never deleted")
+        yield ("layout", rel, 0, f"deleted, but its digest is recorded; write the file again or remove the digest from {LAYOUT_DIGESTS}")
 
 
 def iter_python_files(root):

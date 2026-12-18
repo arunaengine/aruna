@@ -75,10 +75,6 @@ pub(crate) fn effect_persists_sync(effect: &MetadataEffect) -> bool {
         MetadataEffect::ApplyRoCrate { request } => {
             request_persists_sync(request.durability)
         }
-        MetadataEffect::UpsertDataEntity { request }
-        | MetadataEffect::UpsertContextualEntity { request } => {
-            request_persists_sync(request.durability)
-        }
         MetadataEffect::SetGraphPolicy { .. }
         | MetadataEffect::AddGraphPeer { .. }
         | MetadataEffect::DeleteGraph { .. } => true,
@@ -137,10 +133,6 @@ pub(crate) fn effect_defers_persist(effect: &MetadataEffect) -> bool {
             request.durability == MetadataRequestDurability::WalAlreadyDurable
         }
         MetadataEffect::ApplyRoCrate { request } => {
-            request.durability == MetadataRequestDurability::WalAlreadyDurable
-        }
-        MetadataEffect::UpsertDataEntity { request }
-        | MetadataEffect::UpsertContextualEntity { request } => {
             request.durability == MetadataRequestDurability::WalAlreadyDurable
         }
         _ => false,

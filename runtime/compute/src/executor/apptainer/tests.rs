@@ -341,6 +341,7 @@ async fn pending_stays_running() {
     let status = backend.attempt_status(&context).unwrap();
 
     assert!(!status.is_terminal(), "got {status:?}");
+    assert_eq!(status.started_at_ms, Some(1));
 }
 
 #[tokio::test]

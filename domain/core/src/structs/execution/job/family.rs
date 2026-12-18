@@ -156,7 +156,6 @@ pub struct EffectiveResources {
     pub max_walltime_ms: u64,
     pub preemptible: bool,
     /// Zero asks for no GPU.
-    #[serde(default)]
     pub gpus: u32,
 }
 

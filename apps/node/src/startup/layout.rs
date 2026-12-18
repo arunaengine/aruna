@@ -11,18 +11,15 @@ use aruna_storage::storage::handle::StorageHandle;
 use std::path::Path;
 use tracing::{error, info};
 
-/// The way out the refusal names when `migrate` cannot finish.
-const MIGRATE_FAILED: &str = "If migrate fails or lists unknown rows, keep this release \
-     stopped, restore the backup taken before the upgrade, start the previous release on it and \
-     report the listed rows.";
+/// What a refusal of older data names, as no step brings it to this build's layout.
+const NO_UPGRADE: &str = "This build has no upgrade path before the beta: start the release that \
+     wrote the data, or start a new node on an empty folder.";
 
 /// Checks the layout number of the store at `database_path` before the node reads its rows
 /// through an operation. A fresh store gets this build's number; any other mismatch stops it.
-/// A refusal names `sync_path` in its command when it is not the default sync store folder.
 pub(crate) async fn check_layout(
     storage: &StorageHandle,
     database_path: &str,
-    sync_path: &Path,
 ) -> Result<(), LayoutRefused> {
     let context = DriverContext::storage_only(storage.clone());
     let checked = match holds_rows(storage) {
@@ -45,18 +42,11 @@ pub(crate) async fn check_layout(
     };
     let stored = stored_number(&error);
     // The doctor may run in another folder, so the command names absolute paths.
-    let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let database = absolute(Path::new(database_path));
-    let sync = absolute(sync_path);
-    let named_sync = if sync == database.join("document-sync") {
-        None
-    } else {
-        Some(sync.display().to_string())
-    };
+    let path = Path::new(database_path);
+    let database = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let refused = LayoutRefused {
         error,
         database_path: database.display().to_string(),
-        sync_path: named_sync,
     };
     error!(
         event = "startup.layout_refused",
@@ -73,12 +63,10 @@ pub(crate) async fn check_layout(
 pub struct LayoutRefused {
     error: LayoutError,
     database_path: String,
-    /// The configured document sync store, when it is not the default folder.
-    sync_path: Option<String>,
 }
 
 impl LayoutRefused {
-    /// `REFUSED_EXIT_CODE` for a layout mismatch, which `migrate` or a newer release resolves;
+    /// `REFUSED_EXIT_CODE` for a layout mismatch, which the release that wrote the data resolves;
     /// the ordinary failure code for a store without identity, an unreadable number or a failed
     /// read, write or sync.
     pub fn exit_code(&self) -> i32 {
@@ -93,13 +81,6 @@ impl std::fmt::Display for LayoutRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let path = &self.database_path;
         let word = shell_word(path);
-        let migrate = match &self.sync_path {
-            Some(sync) => format!(
-                "aruna-doctor migrate {word} --sync-path {}",
-                shell_word(sync)
-            ),
-            None => format!("aruna-doctor migrate {word}"),
-        };
         match &self.error {
             LayoutError::NeedsMigrate {
                 stored: Some(stored),
@@ -107,8 +88,7 @@ impl std::fmt::Display for LayoutRefused {
             } => write!(
                 f,
                 "The database at {path} holds storage layout {stored}, and this release expects \
-                 layout {expected}. Run `{migrate}` with this release, then start the node \
-                 again. {MIGRATE_FAILED}"
+                 layout {expected}. {NO_UPGRADE}"
             ),
             LayoutError::NeedsMigrate {
                 stored: None,
@@ -116,8 +96,8 @@ impl std::fmt::Display for LayoutRefused {
             } => write!(
                 f,
                 "The database at {path} has no storage layout number: a release from before \
-                 layout numbers wrote it. This release expects layout {expected}. Run \
-                 `{migrate}` with this release, then start the node again. {MIGRATE_FAILED}"
+                 layout numbers wrote it. This release expects layout {expected}. \
+                 {NO_UPGRADE}"
             ),
             LayoutError::NeedsNewer { stored, expected } => write!(
                 f,
@@ -229,24 +209,18 @@ mod tests {
         value.map(|value| value.to_vec())
     }
 
-    /// `path` as a refusal prints it: absolute on this platform and quoted for a shell.
-    fn printed_path(path: &str) -> String {
-        let path = std::path::absolute(path).expect("absolute path");
-        shell_word(&path.display().to_string())
-    }
-
     #[tokio::test]
     async fn marks_fresh_store() {
         let temp = tempdir().expect("temp dir");
         let storage = store_with(&temp, &[]).await;
 
-        check_layout(&storage, "/data", Path::new("/data/document-sync"))
+        check_layout(&storage, "/data")
             .await
             .expect("a fresh store starts");
 
         let current = encode_layout(LAYOUT_NUMBER).to_vec();
         assert_eq!(layout_row(&storage).await, Some(current));
-        check_layout(&storage, "/data", Path::new("/data/document-sync"))
+        check_layout(&storage, "/data")
             .await
             .expect("a marked store starts again");
     }
@@ -257,16 +231,13 @@ mod tests {
         let temp = tempdir().expect("temp dir");
         let storage = store_with(&temp, &[(NODE_STATE_KEY, b"identity".to_vec())]).await;
 
-        let refused = check_layout(&storage, "/data", Path::new("/data/document-sync"))
-            .await
-            .expect_err("refused");
+        let refused = check_layout(&storage, "/data").await.expect_err("refused");
 
         assert!(matches!(
             refused.error,
             LayoutError::NeedsMigrate { stored: None, .. }
         ));
-        let default = format!("Run `aruna-doctor migrate {}`", printed_path("/data"));
-        assert!(refused.to_string().contains(&default), "{refused}");
+        assert!(refused.to_string().contains(NO_UPGRADE), "{refused}");
         assert_eq!(refused.exit_code(), REFUSED_EXIT_CODE);
         assert_eq!(layout_row(&storage).await, None);
     }
@@ -285,9 +256,7 @@ mod tests {
             })
             .await;
 
-        let refused = check_layout(&storage, "/data", Path::new("/data/document-sync"))
-            .await
-            .expect_err("refused");
+        let refused = check_layout(&storage, "/data").await.expect_err("refused");
 
         assert!(
             matches!(refused.error, LayoutError::NoIdentity),
@@ -295,46 +264,6 @@ mod tests {
         );
         assert_eq!(refused.exit_code(), 1);
         assert_eq!(layout_row(&storage).await, None);
-    }
-
-    #[tokio::test]
-    async fn names_sync_path() {
-        // A sync store outside the default folder must reach the migrate command.
-        let temp = tempdir().expect("temp dir");
-        let storage = store_with(&temp, &[(NODE_STATE_KEY, b"identity".to_vec())]).await;
-
-        let refused = check_layout(&storage, "/data", Path::new("/sync"))
-            .await
-            .expect_err("refused");
-
-        let named = format!(
-            "Run `aruna-doctor migrate {} --sync-path {}`",
-            printed_path("/data"),
-            printed_path("/sync")
-        );
-        assert!(refused.to_string().contains(&named), "{refused}");
-    }
-
-    #[tokio::test]
-    async fn prints_absolute_paths() {
-        // The doctor may run in another folder than the node, so relative settings resolve here.
-        let temp = tempdir().expect("temp dir");
-        let storage = store_with(&temp, &[(NODE_STATE_KEY, b"identity".to_vec())]).await;
-        let folder = std::env::current_dir().expect("working directory");
-        let database = shell_word(&folder.join("data").display().to_string());
-        let sync = shell_word(&folder.join("sync store").display().to_string());
-
-        let refused = check_layout(&storage, "data", Path::new("sync store"))
-            .await
-            .expect_err("refused");
-        let named = format!("Run `aruna-doctor migrate {database} --sync-path {sync}`");
-        assert!(refused.to_string().contains(&named), "{refused}");
-
-        let refused = check_layout(&storage, "data", Path::new("data/document-sync"))
-            .await
-            .expect_err("refused");
-        let default = format!("Run `aruna-doctor migrate {database}` with");
-        assert!(refused.to_string().contains(&default), "{refused}");
     }
 
     #[test]
@@ -352,9 +281,7 @@ mod tests {
         let temp = tempdir().expect("temp dir");
         let storage = store_with(&temp, &[(LAYOUT_ROW, newer.clone())]).await;
 
-        let refused = check_layout(&storage, "/data", Path::new("/data/document-sync"))
-            .await
-            .expect_err("refused");
+        let refused = check_layout(&storage, "/data").await.expect_err("refused");
 
         assert!(matches!(refused.error, LayoutError::NeedsNewer { .. }));
         assert_eq!(refused.exit_code(), REFUSED_EXIT_CODE);
@@ -363,12 +290,12 @@ mod tests {
 
     #[tokio::test]
     async fn failures_exit_plainly() {
-        // A failed marker write is a storage failure, not a mismatch that `migrate` resolves.
+        // A failed marker write is a storage failure, not a layout mismatch.
         let temp = tempdir().expect("temp dir");
         let storage = store_with(&temp, &[]).await;
         storage.close_writes();
 
-        let failed = check_layout(&storage, "/data", Path::new("/data/document-sync"))
+        let failed = check_layout(&storage, "/data")
             .await
             .expect_err("a failed write stops the start");
 
@@ -379,7 +306,7 @@ mod tests {
         let temp = tempdir().expect("temp dir");
         let storage = store_with(&temp, &[(LAYOUT_ROW, vec![1])]).await;
 
-        let failed = check_layout(&storage, "/data", Path::new("/data/document-sync"))
+        let failed = check_layout(&storage, "my data")
             .await
             .expect_err("malformed bytes stop the start");
 
@@ -388,5 +315,10 @@ mod tests {
             "{failed}"
         );
         assert_eq!(failed.exit_code(), 1);
+        // The doctor may run in another folder than the node, so a relative setting resolves here.
+        let folder = std::env::current_dir().expect("working directory");
+        let database = shell_word(&folder.join("my data").display().to_string());
+        let named = format!("`aruna-doctor node-state --database-path {database}`");
+        assert!(failed.to_string().contains(&named), "{failed}");
     }
 }

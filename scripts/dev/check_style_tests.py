@@ -1208,13 +1208,13 @@ class LayoutTest(TreeTest):
         recorded = {self.GOLDEN: self.digest("{}\n")}
         findings = self.layouts([(self.GOLDEN, '{"layout": 1}\n')], recorded)
         self.assertEqual([finding[:2] for finding in findings], [("layout", self.GOLDEN)])
-        self.assertIn("never edited", findings[0][3])
+        self.assertIn(self.digest('{"layout": 1}\n'), findings[0][3])
 
     def test_deleted_file(self):
         recorded = {self.GOLDEN: self.digest("{}\n")}
         findings = self.layouts([], recorded)
         self.assertEqual([finding[:2] for finding in findings], [("layout", self.GOLDEN)])
-        self.assertIn("never deleted", findings[0][3])
+        self.assertIn("remove the digest", findings[0][3])
 
     def test_new_file(self):
         second = "domain/core/tests/layouts/2.json"

@@ -213,7 +213,6 @@ pub struct ComputeResources {
     pub disk_bytes: Option<u64>,
     pub max_walltime_ms: Option<u64>,
     pub preemptible: bool,
-    #[serde(default)]
     pub gpus: Option<u32>,
 }
 

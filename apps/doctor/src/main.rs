@@ -18,12 +18,11 @@ use crate::explorer::commands::{
 use crate::export::export_bucket;
 use crate::info::print_info;
 use crate::iroh_check::print_iroh_check;
-use crate::migrate::cursor_repair::{CursorRepair, repair_cursor};
-use crate::migrate::floor_repair::repair_floor;
-use crate::migrate::migrate;
-use crate::migrate::topic_purge::purge_topic;
 use crate::portal::update_portal;
 use crate::reclaim::{print_status as reclaim_status, seed_backend};
+use crate::repair::cursor_repair::{CursorRepair, repair_cursor};
+use crate::repair::floor_repair::repair_floor;
+use crate::repair::topic_purge::purge_topic;
 use crate::report::print_report;
 use crate::storage::{import, snapshot};
 use crate::tokens::{create_bootstrap_token, create_oidc_token, recover_initial_admin, view_token};
@@ -38,9 +37,9 @@ mod explorer;
 mod export;
 mod info;
 mod iroh_check;
-mod migrate;
 mod portal;
 mod reclaim;
+mod repair;
 mod report;
 mod storage;
 #[cfg(test)]
@@ -218,11 +217,6 @@ async fn run_command() -> Result<(), CliError> {
             target_path,
         } => export_bucket(database_path, bucket, target_path).await?,
         Commands::Report { database_path } => print_report(database_path).await?,
-        Commands::Migrate {
-            database_path,
-            sync_path,
-            abandon_attempts,
-        } => migrate(database_path, sync_path, abandon_attempts).await?,
     };
 
     Ok(())

@@ -38,9 +38,9 @@ fn info() -> BucketInfo {
     }
 }
 
-/// A storage without a bucket; a former `bucket_prefix` still names the provider bucket.
+/// A storage without a bucket, whose template names the provider bucket.
 fn storage() -> Value {
-    storage_with(("bucket_prefix", "team-a-"))
+    storage_with(("bucket_template", "team-a-{bucket}"))
 }
 
 fn storage_with(naming: (&str, &str)) -> Value {

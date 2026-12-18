@@ -36,18 +36,6 @@ pub struct NotificationRecord {
 }
 
 impl NotificationRecord {
-    fn from_legacy(record: LegacyNotificationRecord) -> Self {
-        Self {
-            notification_id: record.0,
-            recipient: record.1,
-            class: record.2,
-            kind: record.3,
-            created_at_ms: record.4,
-            read_at_ms: record.5,
-            watch_authorization: None,
-        }
-    }
-
     pub fn new(
         notification_id: Ulid,
         recipient: UserId,
@@ -87,9 +75,7 @@ impl NotificationRecord {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
-        from_exact_bytes(bytes)
-            .or_else(|_| from_exact_bytes(bytes).map(Self::from_legacy))
-            .map_err(Into::into)
+        Ok(from_exact_bytes(bytes)?)
     }
 }
 
@@ -342,14 +328,7 @@ pub struct NotificationOutboxRecord {
 
 impl NotificationOutboxRecord {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
-        from_exact_bytes(bytes)
-            .or_else(|_| {
-                from_exact_bytes::<(Ulid, LegacyNotificationRecord)>(bytes).map(|record| Self {
-                    outbox_id: record.0,
-                    record: NotificationRecord::from_legacy(record.1),
-                })
-            })
-            .map_err(Into::into)
+        Ok(from_exact_bytes(bytes)?)
     }
 }
 
@@ -552,15 +531,6 @@ pub fn schedule_drain_effect() -> Effect {
         after: Duration::ZERO,
     })
 }
-
-type LegacyNotificationRecord = (
-    Ulid,
-    UserId,
-    NotificationClass,
-    NotificationKind,
-    u64,
-    Option<u64>,
-);
 
 fn from_exact_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
     match postcard::take_from_bytes(bytes)? {

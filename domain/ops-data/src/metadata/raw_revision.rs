@@ -74,8 +74,6 @@ enum PrepareStage {
     Base(Ulid, Ulid),
     /// The events after the base event, with the base event itself.
     Rebuild(MetadataEventRecord),
-    /// Every event up to this one, for a document without cached state.
-    Initial,
 }
 
 /// The raw state after `event` and whether the graph must be rebuilt from it. The state the
@@ -132,24 +130,13 @@ impl PrepareRawOperation {
                 let read = (EVENT_LOG_KEYSPACE, event_log_key(document_id, start));
                 Ok(Next::Call(IoCall::Read(vec![read])))
             }
-            None => match &event.payload {
-                MetadataEventPayload::Scaffold { .. } | MetadataEventPayload::RoCrate { .. } => {
-                    let mut budget = RawLoadBudget::default();
-                    budget.inspect(event_size(event)?)?;
-                    budget.accept()?;
-                    let events = vec![event.clone()];
-                    self.initial(&events)
-                }
-                _ => {
-                    self.stage = PrepareStage::Initial;
-                    let until = event.event_id;
-                    Ok(Next::Call(self.events(
-                        None,
-                        until,
-                        RawLoadBudget::default(),
-                    )))
-                }
-            },
+            None => {
+                let mut budget = RawLoadBudget::default();
+                budget.inspect(event_size(event)?)?;
+                budget.accept()?;
+                let events = vec![event.clone()];
+                self.initial(&events)
+            }
         }
     }
 
@@ -178,7 +165,7 @@ impl Operation for PrepareRawOperation {
 
     fn next(&mut self, result: IoResult) -> PlanTurn {
         let document_id = self.event.record.document_id;
-        match std::mem::replace(&mut self.stage, PrepareStage::Initial) {
+        match std::mem::replace(&mut self.stage, PrepareStage::State) {
             PrepareStage::State => {
                 let state = result.child::<Option<RawRevisionState>, RawReadError>()??;
                 self.decide(state)
@@ -223,10 +210,6 @@ impl Operation for PrepareRawOperation {
                 })?;
                 let rebuild = next.revision.is_some();
                 Ok(Next::Done(RawEventPlan::new(&self.event, next, rebuild)?))
-            }
-            PrepareStage::Initial => {
-                let events = result.child::<Vec<MetadataEventRecord>, RawReadError>()??;
-                self.initial(&events)
             }
         }
     }
@@ -386,11 +369,7 @@ fn resolve_raw_state(
 }
 
 fn raw_base_identity(event: &MetadataEventRecord) -> Option<RawBaseIdentity> {
-    matches!(
-        &event.payload,
-        MetadataEventPayload::RoCrate { .. } | MetadataEventPayload::ReplaceRoCrate { .. }
-    )
-    .then_some(RawBaseIdentity {
+    matches!(&event.payload, MetadataEventPayload::RoCrate { .. }).then_some(RawBaseIdentity {
         updated_at_ms: event.record.updated_at_ms,
         event_id: event.event_id,
     })
@@ -399,17 +378,14 @@ fn raw_base_identity(event: &MetadataEventRecord) -> Option<RawBaseIdentity> {
 fn event_matches_state(event: &MetadataEventRecord, state: &RawRevisionState) -> bool {
     match &event.payload {
         MetadataEventPayload::Scaffold { .. } => state.revision.is_none(),
-        MetadataEventPayload::RoCrate { .. } | MetadataEventPayload::ReplaceRoCrate { .. } => {
+        MetadataEventPayload::RoCrate { .. } => {
             state.base == raw_base_identity(event)
                 && state
                     .revision
                     .as_ref()
                     .is_some_and(|revision| revision.winning_event_id == event.event_id)
         }
-        MetadataEventPayload::UpsertDataEntity { .. }
-        | MetadataEventPayload::UpsertContextualEntity { .. }
-        | MetadataEventPayload::ApplyBatch { .. }
-        | MetadataEventPayload::Checkpoint { .. } => true,
+        MetadataEventPayload::ApplyBatch { .. } | MetadataEventPayload::Checkpoint { .. } => true,
     }
 }
 
@@ -465,7 +441,9 @@ pub(crate) mod tests {
     use crate::metadata::raw_events::{RAW_EVENT_LIMIT, RAW_PAGE_SIZE};
     use aruna_core::effects::StorageEffect;
     use aruna_core::events::{Event, StorageEvent};
+    use aruna_core::metadata::MetadataBatchSource;
     use aruna_core::storage_entries::create_event_entry;
+    use aruna_core::testing::batch_payload;
     use aruna_storage::storage::memory::MemoryStorage;
 
     pub(crate) fn test_event(event_id: Ulid, updated_at_ms: u64) -> MetadataEventRecord {
@@ -492,14 +470,14 @@ pub(crate) mod tests {
         base.payload = crate_payload("base");
         let state = resolve_raw_state(&[base]).unwrap().unwrap();
         let mut update = test_event(Ulid::from_parts(2, 10), 2);
-        update.payload = MetadataEventPayload::UpsertDataEntity {
+        update.payload = batch_payload(MetadataBatchSource::UpsertDataEntity {
             jsonld: serde_json::json!({
                 "@id": "data/file.txt",
                 "@type": "File",
                 "name": "file"
             })
             .to_string(),
-        };
+        });
 
         let (state, base_changed) =
             advance_raw_state(state, std::slice::from_ref(&update)).unwrap();
@@ -517,12 +495,7 @@ pub(crate) mod tests {
         base.payload = crate_payload("old");
         let state = resolve_raw_state(&[base]).unwrap().unwrap();
         let mut replacement = test_event(Ulid::from_parts(2, 10), 10);
-        replacement.payload = match crate_payload("new") {
-            MetadataEventPayload::RoCrate { jsonld } => {
-                MetadataEventPayload::ReplaceRoCrate { jsonld }
-            }
-            _ => unreachable!(),
-        };
+        replacement.payload = crate_payload("new");
 
         let (state, base_changed) =
             advance_raw_state(state, std::slice::from_ref(&replacement)).unwrap();
@@ -540,9 +513,9 @@ pub(crate) mod tests {
         let scaffold = test_event(Ulid::from_parts(1, 10), 1);
         let state = resolve_raw_state(&[scaffold]).unwrap().unwrap();
         let mut update = test_event(Ulid::from_parts(2, 10), 2);
-        update.payload = MetadataEventPayload::UpsertContextualEntity {
+        update.payload = batch_payload(MetadataBatchSource::UpsertContextualEntity {
             jsonld: r##"{"@id":"#person","@type":"Person"}"##.to_string(),
-        };
+        });
 
         let (state, base_changed) =
             advance_raw_state(state, std::slice::from_ref(&update)).unwrap();
@@ -620,13 +593,13 @@ pub(crate) mod tests {
         let mut base = test_event(Ulid::from_parts(1, 10), 1);
         base.payload = crate_payload("base");
         let mut late = test_event(Ulid::from_parts(2, 10), 2);
-        late.payload = MetadataEventPayload::UpsertDataEntity {
+        late.payload = batch_payload(MetadataBatchSource::UpsertDataEntity {
             jsonld: r#"{"@id":"data/file.txt","@type":"File","name":"late"}"#.to_string(),
-        };
+        });
         let mut latest = test_event(Ulid::from_parts(3, 10), 3);
-        latest.payload = MetadataEventPayload::UpsertDataEntity {
+        latest.payload = batch_payload(MetadataBatchSource::UpsertDataEntity {
             jsonld: r#"{"@id":"data/file.txt","@type":"File","name":"latest"}"#.to_string(),
-        };
+        });
         let cached = resolve_raw_state(&[base.clone(), latest.clone()])
             .unwrap()
             .unwrap();

@@ -1256,7 +1256,6 @@ impl MetadataEvent {
                 ValidationResult,
                 CreateCrateResult,
                 ApplyRoCrateResult,
-                EntityUpsertResult,
                 GraphPolicySet,
                 GraphPeerAdded,
                 GraphTopic,

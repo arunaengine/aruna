@@ -81,9 +81,6 @@ pub const BUCKET_DELETING: &str = "deleting";
 /// own files may still live there.
 pub const LAYOUT_BUCKET: &str = "layout:";
 
-/// Former public config key: each new bucket got the provider bucket `<prefix><name>`.
-pub const BUCKET_PREFIX: &str = "bucket_prefix";
-
 /// Public config key Aruna sets from the group default: each new bucket gets its own provider
 /// bucket, this template with `{bucket}` and `{group}` filled in.
 pub const BUCKET_TEMPLATE: &str = "bucket_template";
@@ -216,11 +213,8 @@ impl GroupStorage {
     }
 
     /// The template of the provider bucket each new bucket gets, on a storage without a bucket.
-    /// A former `bucket_prefix` reads as `<prefix>{bucket}`.
     pub fn bucket_template(&self) -> Option<String> {
         let template = self.public_config.get(BUCKET_TEMPLATE).cloned();
-        let former = self.public_config.get(BUCKET_PREFIX);
-        let template = template.or_else(|| former.map(|prefix| format!("{prefix}{{bucket}}")));
         template.filter(|_| self.splits())
     }
 
@@ -241,7 +235,7 @@ impl GroupStorage {
         self.public_config
             .iter()
             .filter(|(key, _)| {
-                [DEFAULT_BUCKET, BUCKET_TEMPLATE, BUCKET_PREFIX].contains(&key.as_str())
+                [DEFAULT_BUCKET, BUCKET_TEMPLATE].contains(&key.as_str())
                     || key.starts_with(BUCKET_STATE)
                     || key.starts_with(LAYOUT_BUCKET)
             })

@@ -24,31 +24,11 @@ fn added(actor: u8) -> NotificationKind {
 }
 
 #[test]
-fn notification_record_schema() {
-    let recipient = user(1, 2);
-    let notification_id = Ulid::generate();
-    let legacy = (
-        notification_id,
-        recipient,
-        NotificationClass::Direct,
-        added(3),
-        1234,
-        None::<u64>,
-    );
-    let legacy_bytes = postcard::to_allocvec(&legacy).unwrap();
-    let decoded =
-        NotificationRecord::from_bytes(&legacy_bytes).expect("legacy notification record decodes");
-    assert_eq!(decoded.notification_id, notification_id);
-    assert_eq!(decoded.recipient, recipient);
-    assert_eq!(decoded.watch_authorization, None);
-    assert!(NotificationRecord::from_bytes(&[legacy_bytes, vec![2]].concat()).is_err());
-
-    let outbox_id = Ulid::generate();
-    let outbox = (outbox_id, legacy);
-    let decoded = NotificationOutboxRecord::from_bytes(&postcard::to_allocvec(&outbox).unwrap())
-        .expect("legacy notification outbox record decodes");
-    assert_eq!(decoded.outbox_id, outbox_id);
-    assert_eq!(decoded.record.watch_authorization, None);
+fn rejects_trailing_bytes() {
+    let (id, recipient) = (Ulid::generate(), user(1, 2));
+    let record = NotificationRecord::new(id, recipient, NotificationClass::Direct, added(3), 1234);
+    let bytes = [record.to_bytes().unwrap(), vec![2]].concat();
+    assert!(NotificationRecord::from_bytes(&bytes).is_err());
 }
 
 #[test]

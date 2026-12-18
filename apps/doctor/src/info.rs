@@ -4,7 +4,7 @@
 
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
-use crate::migrate::node_layout::read_layout;
+use crate::repair::node_layout::read_layout;
 use aruna_core::structs::identity::node_layout::LAYOUT_NUMBER;
 use aruna_core::structs::storage::backends::BackendsFile;
 use aruna_wire::address::client_bind_url;

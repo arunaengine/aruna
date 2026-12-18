@@ -459,8 +459,7 @@ impl MaterializationJobOperation {
             }
             JobStage::Apply(plan) => match graph_event(result)? {
                 MetadataEvent::CreateCrateResult { .. }
-                | MetadataEvent::ApplyRoCrateResult { .. }
-                | MetadataEvent::EntityUpsertResult { .. } => {
+                | MetadataEvent::ApplyRoCrateResult { .. } => {
                     plan.cache(&mut self.cache);
                     self.mark(
                         event,
@@ -612,8 +611,7 @@ pub(super) fn graph_materialization_effect(
                 deterministic_actor,
             }),
         },
-        MetadataEventPayload::RoCrate { jsonld }
-        | MetadataEventPayload::ReplaceRoCrate { jsonld } => MetadataEffect::ApplyRoCrate {
+        MetadataEventPayload::RoCrate { jsonld } => MetadataEffect::ApplyRoCrate {
             request: ApplyRoCrateRequest {
                 graph_iri: event.record.graph_iri.clone(),
                 jsonld: jsonld.clone(),
@@ -622,24 +620,6 @@ pub(super) fn graph_materialization_effect(
                 deterministic_actor,
             },
         },
-        MetadataEventPayload::UpsertDataEntity { jsonld } => MetadataEffect::UpsertDataEntity {
-            request: aruna_core::metadata::UpsertEntityRequest {
-                graph_iri: event.record.graph_iri.clone(),
-                jsonld: jsonld.clone(),
-                durability: MetadataRequestDurability::WalAlreadyDurable,
-                deterministic_actor,
-            },
-        },
-        MetadataEventPayload::UpsertContextualEntity { jsonld } => {
-            MetadataEffect::UpsertContextualEntity {
-                request: aruna_core::metadata::UpsertEntityRequest {
-                    graph_iri: event.record.graph_iri.clone(),
-                    jsonld: jsonld.clone(),
-                    durability: MetadataRequestDurability::WalAlreadyDurable,
-                    deterministic_actor,
-                },
-            }
-        }
         MetadataEventPayload::ApplyBatch { batch, .. } => MetadataEffect::MergeBatch {
             graph_iri: event.record.graph_iri.clone(),
             batch: batch.clone(),

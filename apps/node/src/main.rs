@@ -141,7 +141,7 @@ async fn run_runtime() {
         }
         Err(error) => {
             eprintln!("{error}");
-            // A supervisor runs migrate on a layout mismatch instead of treating it as a crash.
+            // A supervisor tells a layout mismatch apart from a crash.
             let refused = error.downcast_ref::<LayoutRefused>();
             std::process::exit(refused.map_or(1, LayoutRefused::exit_code));
         }

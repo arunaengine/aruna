@@ -4,7 +4,7 @@
 
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
-use crate::migrate::node_layout::{refuse_newer, stored_layout};
+use crate::repair::node_layout::{refuse_newer, stored_layout};
 use aruna_core::keyspaces::{
     BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE,
 };

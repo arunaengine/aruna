@@ -1,15 +1,17 @@
-//! Builds the job ids, report rows, crate documents, admin conflicts, realm records, peer byte
-//! edits and the environment guard that tests of several crates share.
+//! Builds the job ids, report rows, crate documents, update payloads, admin conflicts, realm
+//! records, peer byte edits and the environment guard that tests of several crates share.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 // The environment guard sets and removes variables, which edition 2024 makes unsafe.
 #![allow(unsafe_code)]
 
+use craqle::VectorClock;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
 use crate::admin_documents::AdminDocumentDot;
+use crate::metadata::{MetadataBatch, MetadataBatchSource, MetadataEventPayload};
 use crate::reducer::{AdminConflict, AdminConflictValue};
 use crate::structs::execution::job::identity::JobId;
 use crate::structs::execution::job::input::{ImportReportDetail, ImportReportRow, ReasonCode};
@@ -59,6 +61,21 @@ pub fn crate_document(parts: Value, extra: Vec<Value>) -> Value {
     ];
     graph.extend(extra);
     json!({"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": graph})
+}
+
+/// The payload of an update event whose author sent `authored`, with an empty batch.
+pub fn batch_payload(authored: MetadataBatchSource) -> MetadataEventPayload {
+    MetadataEventPayload::ApplyBatch {
+        batch: MetadataBatch {
+            graph_iri: "urn:graph".to_string(),
+            actor: [7u8; 32],
+            counter: 1,
+            base_clock: VectorClock::default(),
+            ops: Vec::new(),
+            timestamp_millis: 1,
+        },
+        authored,
+    }
 }
 
 /// An admin document dot of the node with key seed `seed`.

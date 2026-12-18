@@ -1079,25 +1079,9 @@ pub fn mirror_created_answer() -> Vec<u8> {
     encode_message(&MetadataTransportMessage::SyncMirrorCreated).unwrap_or_default()
 }
 
-/// Decodes one frame. A realm node that predates `node_places` or `node_names` ends its realm
-/// documents before them, and an empty map is one zero byte; only that exact reply is padded.
+/// Decodes one frame.
 pub fn decode_message(bytes: &[u8]) -> Result<MetadataTransportMessage, postcard::Error> {
-    postcard::from_bytes(bytes).or_else(|error| {
-        // One zero byte supplies `node_places`, two supply `node_names` as well.
-        for missing in 1..=2 {
-            let padded = [bytes, &vec![0; missing]].concat();
-            if let Ok(message) = postcard::from_bytes::<MetadataTransportMessage>(&padded)
-                && let MetadataTransportMessage::FetchedRealmDocuments {
-                    result: Ok(documents),
-                } = &message
-                && documents.node_places.is_empty()
-                && (missing == 1 || documents.node_names.is_empty())
-            {
-                return Ok(message);
-            }
-        }
-        Err(error)
-    })
+    postcard::from_bytes(bytes)
 }
 
 pub fn audit_frame_cap() -> usize {

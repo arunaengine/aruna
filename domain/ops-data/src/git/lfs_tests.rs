@@ -79,14 +79,3 @@ fn unknown_group_reads() {
     let answer = read.next(child(Err::<BaoReadOutput, _>(refused)));
     assert_eq!(answer, Err(GitError::NotFound));
 }
-
-// A local object without a group cannot be checked and counts as unreadable.
-#[test]
-fn local_groupless_unreadable() {
-    let mut read = ReadableOperation {
-        node: Some(node(1)),
-        auth: auth(),
-        object: stored(None, node(1)),
-    };
-    assert_eq!(read.first(), Ok(Next::Done(false)));
-}

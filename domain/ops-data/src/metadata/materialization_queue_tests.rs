@@ -10,12 +10,14 @@ use aruna_core::keyspaces::{
     RAW_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::{
-    MetadataRawRevision, MetadataRequestDurability, deterministic_materialization_actor,
+    MetadataBatchSource, MetadataRawRevision, MetadataRequestDurability,
+    deterministic_materialization_actor,
 };
 use aruna_core::storage_entries::{create_event_entry, materialization_job_key, raw_revision_key};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_core::testing::batch_payload;
 use aruna_runner::driver::{DriverContext, drive, drive_retry};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
@@ -1282,47 +1284,13 @@ fn effect_uses_event() {
     }
 
     let rocrate = with_payload(
-        event.clone(),
+        event,
         MetadataEventPayload::RoCrate {
             jsonld: "{}".to_string(),
         },
     );
     match graph_materialization_effect(&rocrate, None, false) {
         MetadataEffect::ApplyRoCrate { request } => {
-            assert_eq!(
-                request.durability,
-                MetadataRequestDurability::WalAlreadyDurable
-            );
-            assert_eq!(request.deterministic_actor, deterministic_actor);
-        }
-        other => panic!("unexpected materialization effect: {other:?}"),
-    }
-
-    let data = with_payload(
-        event.clone(),
-        MetadataEventPayload::UpsertDataEntity {
-            jsonld: r#"{"@id":"./file.txt","@type":"File","name":"file"}"#.to_string(),
-        },
-    );
-    match graph_materialization_effect(&data, None, false) {
-        MetadataEffect::UpsertDataEntity { request } => {
-            assert_eq!(
-                request.durability,
-                MetadataRequestDurability::WalAlreadyDurable
-            );
-            assert_eq!(request.deterministic_actor, deterministic_actor);
-        }
-        other => panic!("unexpected materialization effect: {other:?}"),
-    }
-
-    let contextual = with_payload(
-        event,
-        MetadataEventPayload::UpsertContextualEntity {
-            jsonld: r##"{"@id":"#lab","@type":"Organization","name":"lab"}"##.to_string(),
-        },
-    );
-    match graph_materialization_effect(&contextual, None, false) {
-        MetadataEffect::UpsertContextualEntity { request } => {
             assert_eq!(
                 request.durability,
                 MetadataRequestDurability::WalAlreadyDurable
@@ -1339,7 +1307,7 @@ fn effect_uses_event() {
         dataset_digest: Some([2; 32]),
         merged: None,
     };
-    match graph_materialization_effect(&contextual, Some(&raw_revision), true) {
+    match graph_materialization_effect(&rocrate, Some(&raw_revision), true) {
         MetadataEffect::ApplyRoCrate { request } => {
             assert_eq!(request.jsonld, raw_revision.jsonld);
             assert_eq!(
@@ -1350,10 +1318,6 @@ fn effect_uses_event() {
         }
         other => panic!("unexpected materialization effect: {other:?}"),
     }
-    assert!(matches!(
-        graph_materialization_effect(&contextual, Some(&raw_revision), false),
-        MetadataEffect::UpsertContextualEntity { .. }
-    ));
 }
 
 #[test]
@@ -1363,9 +1327,9 @@ fn replaying_same_event() {
     let event = create_event(document_id, event_id, "replay");
     let data = with_payload(
         event.clone(),
-        MetadataEventPayload::UpsertDataEntity {
+        batch_payload(MetadataBatchSource::UpsertDataEntity {
             jsonld: r#"{"@id":"./file.txt","@type":"File","name":"file"}"#.to_string(),
-        },
+        }),
     );
 
     for event in [event, data] {

@@ -26,8 +26,8 @@ pub enum LayoutStart {
 /// Why a node does not start on its database.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
-    /// Older data, or data from before layout numbers when `stored` is `None`: `aruna-doctor
-    /// migrate` brings it to `expected`.
+    /// Older data, or data from before layout numbers when `stored` is `None`. No step before the
+    /// beta brings it to `expected`.
     #[error("the database holds layout {}, this build expects {expected}", shown(.stored))]
     NeedsMigrate { stored: Option<u32>, expected: u32 },
     /// Data a newer build wrote, which this build must not read.

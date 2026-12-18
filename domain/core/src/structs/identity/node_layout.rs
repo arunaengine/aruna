@@ -2,15 +2,15 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-/// The layout of the rows, keys and keyspaces this build reads and writes. Raise it in the change
-/// that alters a stored row shape, a key layout or a keyspace, with its `migrate` step and test.
+/// The layout of the rows, keys and keyspaces this build reads and writes. It stays the same until
+/// the first beta; from then on a change to a stored row shape, key layout or keyspace raises it.
 pub const LAYOUT_NUMBER: u32 = 3;
 
 /// The row of the node state keyspace that holds the layout number. No sync path reads it.
 pub const LAYOUT_ROW: &[u8] = b"layout_number";
 
 /// Exit status of a node that refused its database for another layout number, so a supervisor
-/// tells "run `aruna-doctor migrate`" or "use the newer release" apart from a crash (1).
+/// tells "use the release that wrote the data" apart from a crash (1).
 pub const REFUSED_EXIT_CODE: i32 = 81;
 
 /// The stored bytes of a layout number.

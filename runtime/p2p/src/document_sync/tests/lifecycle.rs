@@ -8,6 +8,8 @@ use crate::test_support::sync_options;
 use aruna_core::document::{DocumentNetEvent, DocumentSyncPublish};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::APPLIED_OPS_KEYSPACE;
+use aruna_core::metadata::MetadataBatchSource;
+use aruna_core::testing::batch_payload;
 use std::collections::BTreeSet;
 
 #[tokio::test]
@@ -658,9 +660,9 @@ async fn metadata_placement_defers() {
     update.event_id = update_event_id;
     update.record.updated_at_ms = 200;
     update.record.last_event_id = update_event_id;
-    update.payload = MetadataEventPayload::ReplaceRoCrate {
+    update.payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
         jsonld: "{}".to_string(),
-    };
+    });
     update.occurred_at_ms = 200;
     let update_target = DocumentTarget::MetadataCreateEvent {
         document_id,
@@ -1303,9 +1305,9 @@ async fn lifecycle_acceptance_fence() {
 
     let orphan_id = Ulid::from_parts(15, 1);
     let mut orphan = metadata_create_event(group_id, orphan_id, 200, orphan_id, 7);
-    orphan.payload = MetadataEventPayload::ReplaceRoCrate {
+    orphan.payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
         jsonld: "{}".to_string(),
-    };
+    });
     let orphan_lifecycle = MetadataLifecycleRecord::Upsert {
         event: Box::new(orphan),
     };
@@ -1336,9 +1338,9 @@ async fn lifecycle_acceptance_fence() {
         strategy_id: Ulid::from_parts(17, 1),
         shard: 1,
     };
-    mismatched.payload = MetadataEventPayload::ReplaceRoCrate {
+    mismatched.payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
         jsonld: "{}".to_string(),
-    };
+    });
     mismatched.occurred_at_ms = 200;
     let mismatched_lifecycle = MetadataLifecycleRecord::Upsert {
         event: Box::new(mismatched),
@@ -1365,9 +1367,9 @@ async fn older_update_logged() {
         let mut event =
             metadata_create_event(group_id, document_id, updated_at_ms, event_id, actor_seed);
         event.record.establishing_event_id = created;
-        event.payload = MetadataEventPayload::ReplaceRoCrate {
+        event.payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
             jsonld: "{}".to_string(),
-        };
+        });
         MetadataLifecycleRecord::Upsert {
             event: Box::new(event),
         }

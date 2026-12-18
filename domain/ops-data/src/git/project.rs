@@ -9,7 +9,7 @@ use super::calls::{
 use super::state::reduce;
 use super::{GitError, download, publish, records};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
-use aruna_core::git::{GitChange, GitEffect, GitEvent, GitPack, GitRecord};
+use aruna_core::git::{GitEffect, GitEvent, GitPack, GitRecord};
 use aruna_core::git_state::{Ancestry, GitState, Projection, ProjectionInputs};
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
@@ -193,18 +193,13 @@ impl ProjectOperation {
         Ok(Next::Call(git_call(effect, actor)))
     }
 
-    /// Reads the next missing pack from the record that named it first; a checkpoint only
-    /// repeats it.
+    /// Reads the next missing pack.
     fn next_pack(&mut self) -> ProjectTurn {
         let Some(pack) = self.missing.pop_front() else {
             self.step = ProjectStep::Known;
             return Ok(Next::Call(ancestry_call(self.id())));
         };
-        let owner = self.records.iter().find(|record| {
-            matches!(&record.change, GitChange::Objects { pack: Some(own), .. } if *own == pack)
-        });
-        let owner = owner.ok_or(GitError::Unavailable)?;
-        let read = download::pack_bytes(self.node, &self.document, &pack, owner);
+        let read = download::pack_bytes(&self.document, &pack);
         self.importing = Some(pack.sha256);
         self.step = ProjectStep::Pack;
         self.stages.start("git_pack_read");
@@ -337,7 +332,7 @@ mod tests {
         self, answered, asks_child, asks_store, child, dataset, dataset_of, finished, node, ran,
     };
     use super::*;
-    use aruna_core::git::GitAnswer;
+    use aruna_core::git::{GitAnswer, GitChange};
 
     fn kept(projection: Option<Projection>) -> IoResult {
         answered(GitAnswer::Projection(projection.map(Box::new)))

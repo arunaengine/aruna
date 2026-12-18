@@ -179,7 +179,7 @@ fn rows_match_golden() {
     for kept in &golden.records {
         let sample = produced.get(kept.name.as_str()).unwrap_or_else(|| {
             panic!(
-                "{} holds `{}`, which no sample writes: a sample is never removed",
+                "{} holds `{}`, which no sample writes: until the first beta, write the file again",
                 path.display(),
                 kept.name
             )
@@ -188,8 +188,8 @@ fn rows_match_golden() {
             *sample,
             kept,
             "the stored bytes of `{}` differ from {}. A stored row shape, key layout or keyspace \
-             changed: raise LAYOUT_NUMBER, add its `aruna-doctor migrate` step and test, and write \
-             the golden file of the new number. Never edit an existing golden file",
+             changed: until the first beta, delete the file, write it again with {WRITE_SWITCH}=1 \
+             and record its new digest",
             kept.name,
             path.display()
         );

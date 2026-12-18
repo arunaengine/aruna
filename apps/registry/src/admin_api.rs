@@ -472,8 +472,9 @@ mod tests {
         let base = "https://10.0.0.5";
         let path = format!("/v1/realms/{}", realm_id());
         let first = serde_json::to_value(named_registration(base, "Old", now - 1)).unwrap();
-        let (status, _) = call(&state, "PUT", &path, None, Some(first)).await;
+        let (status, listing) = call(&state, "PUT", &path, None, Some(first)).await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(listing["totals"], serde_json::Value::Null);
         let renamed = serde_json::to_value(named_registration(base, "New", now)).unwrap();
         let (status, listing) = call(&state, "PUT", &path, None, Some(renamed)).await;
         assert_eq!(status, StatusCode::OK);

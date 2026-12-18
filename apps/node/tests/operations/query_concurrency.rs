@@ -15,8 +15,8 @@ use aruna_core::keyspaces::{
     AUTH_KEYSPACE, GROUP_KEYSPACE, METADATA_INDEX_KEYSPACE, REALM_CONFIG_KEYSPACE,
 };
 use aruna_core::metadata::{
-    GraphLifecycleRecord, MetadataCrateRequest, MetadataEffect, MetadataEvent, MetadataGraphPolicy,
-    MetadataQueryResults, MetadataRequestDurability, UpsertEntityRequest,
+    ApplyRoCrateRequest, GraphLifecycleRecord, MetadataCrateRequest, MetadataEffect, MetadataEvent,
+    MetadataGraphPolicy, MetadataQueryResults, MetadataRequestDurability,
 };
 use aruna_core::storage_entries::{graph_lifecycle_entry, metadata_registry_key};
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
@@ -26,6 +26,7 @@ use aruna_core::structs::identity::realm::{
 };
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_core::testing::crate_document;
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_ops_data::metadata::local_query::LocalQueryOperation;
 use aruna_ops_data::metadata::text_search::LocalSearchOperation;
@@ -923,20 +924,25 @@ async fn concurrent_mutation_profile() -> Result<(), BoxError> {
         let stop = stop.clone();
         writers.push(tokio::spawn(async move {
             let keywords = (0..1024)
-                .map(|keyword| format!("\"keyword-{keyword:03}\""))
-                .collect::<Vec<_>>()
-                .join(", ");
+                .map(|keyword| format!("keyword-{keyword:03}"))
+                .collect::<Vec<_>>();
             let mut round = 0usize;
             while !stop.load(Ordering::Relaxed) {
                 let graph_iri =
                     format!("https://w3id.org/aruna/bench-{:04}", writer % real_graphs);
-                let jsonld = format!(
-                    "{{\"@id\": \"./load-{writer}-{round}.dat\", \"@type\": \"MediaObject\", \"name\": \"load-{writer}-{round}\", \"keywords\": [{keywords}]}}"
-                );
-                let event = aruna_runner::testing::send_metadata_effect(&harness.context, MetadataEffect::UpsertDataEntity {
-                        request: UpsertEntityRequest {
+                let name = format!("load-{writer}-{round}");
+                let file = serde_json::json!({
+                    "@id": format!("{name}.dat"), "@type": "File", "name": name, "keywords": keywords
+                });
+                let parts = serde_json::json!([{"@id": file["@id"]}]);
+                let event = aruna_runner::testing::send_metadata_effect(&harness.context, MetadataEffect::ApplyRoCrate {
+                        request: ApplyRoCrateRequest {
                             graph_iri,
-                            jsonld,
+                            jsonld: crate_document(parts, vec![file]).to_string(),
+                            policy: MetadataGraphPolicy {
+                                public: true,
+                                permission_paths: Vec::new(),
+                            },
                             durability: Default::default(),
                             deterministic_actor: None,
                         },

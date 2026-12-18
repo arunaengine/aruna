@@ -24,7 +24,7 @@ pub struct BucketMetadata {
 }
 
 /// A database input at admission: the bucket's metadata and its dataset's description then. Job
-/// records store it, and its byte layout is the one they stored before the description moved.
+/// records store it.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CapturedDatabase {
     pub database: bool,
@@ -197,56 +197,6 @@ mod tests {
         let restored: (BucketMetadata, ReleaseRef) = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(restored, (metadata, release));
         assert!(validate_metadata(&restored.0).is_ok());
-    }
-
-    /// The bucket metadata layout job records and set settings stored before the description
-    /// moved into the dataset.
-    #[derive(Default, Serialize)]
-    struct PreviousMetadata {
-        database: bool,
-        title: Option<String>,
-        description: Option<String>,
-        version: Option<String>,
-        license: Option<String>,
-        identifiers: Vec<Identifier>,
-        parser: Option<IdentifierParser>,
-        dataset: Option<Ulid>,
-    }
-
-    #[test]
-    fn previous_records_decode() {
-        // A job record captured the whole previous metadata; it reads back as the description.
-        let previous = PreviousMetadata {
-            database: true,
-            title: Some("Bakta DB".to_string()),
-            description: Some("Annotation database".to_string()),
-            version: Some("6.0".to_string()),
-            license: Some("CC-BY-4.0".to_string()),
-            identifiers: vec![doi()],
-            parser: Some(IdentifierParser::default()),
-            dataset: Some(Ulid::from_bytes([2; 16])),
-        };
-        let bytes = postcard::to_allocvec(&(Some(&previous), 7u8)).unwrap();
-        let (captured, tail): (Option<CapturedDatabase>, u8) =
-            postcard::from_bytes(&bytes).unwrap();
-        let captured = captured.unwrap();
-        assert_eq!(tail, 7, "the rest of the record still lines up");
-        assert_eq!(captured.described.title.as_deref(), Some("Bakta DB"));
-        assert_eq!(captured.described.license.as_deref(), Some("CC-BY-4.0"));
-        assert_eq!(captured.described.identifiers, vec![doi()]);
-        assert_eq!(captured.parser, Some(IdentifierParser::default()));
-        assert_eq!(captured.dataset, Some(Ulid::from_bytes([2; 16])));
-        // New captures keep that layout.
-        let again = postcard::to_allocvec(&(Some(&captured), 7u8)).unwrap();
-        assert_eq!(again, bytes);
-
-        // Cleared metadata reads the same in both layouts; a filled previous row does not.
-        let cleared = postcard::to_allocvec(&(None::<PreviousMetadata>, 7u8)).unwrap();
-        let read: (Option<BucketMetadata>, u8) = postcard::from_bytes(&cleared).unwrap();
-        assert_eq!(read, (None, 7));
-        let filled = postcard::to_allocvec(&(Some(&previous), 7u8)).unwrap();
-        let read = postcard::from_bytes::<(Option<BucketMetadata>, u8)>(&filled);
-        assert_ne!(read.ok(), Some((Some(BucketMetadata::default()), 7)));
     }
 
     #[test]

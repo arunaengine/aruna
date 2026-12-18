@@ -38,8 +38,8 @@ use crate::keyspaces::{
     SYNC_REVISION_KEYSPACE,
 };
 use crate::metadata::{
-    GraphLifecycleRecord, MetadataDeleteRecord, MetadataEventPayload, MetadataEventRecord,
-    MetadataLifecycleRecord,
+    GraphLifecycleRecord, MetadataBatchSource, MetadataDeleteRecord, MetadataEventPayload,
+    MetadataEventRecord, MetadataLifecycleRecord,
 };
 use crate::operation::{Operation, TransactionMode};
 use crate::row_plan::{PlanOperation, PlanRows, RowPlan};
@@ -60,6 +60,7 @@ use crate::structs::sync_quarantine::{
     SyncRejection, quarantine_row_entry, quarantine_usage_entry,
 };
 use crate::structured_id::{BucketId, MetaResourceId, PlacementHandle, StructuredId};
+use crate::testing::batch_payload;
 use crate::types::{Key, KeySpace, Value};
 use crate::user::id::UserId;
 
@@ -774,9 +775,9 @@ fn accepted_update(create: &PendingCreateApply, actor_seq: u64) -> PendingCreate
     update.identity.actor_seq = actor_seq;
     update.record.event_id = Ulid::from_parts(8, 8);
     update.record.record.last_event_id = update.record.event_id;
-    update.record.payload = MetadataEventPayload::UpsertContextualEntity {
+    update.record.payload = batch_payload(MetadataBatchSource::UpsertContextualEntity {
         jsonld: r##"{"@id":"#person","@type":"Person"}"##.to_string(),
-    };
+    });
     update.target = DocumentTarget::MetadataCreateEvent {
         document_id: update.record.record.document_id,
         event_id: update.record.event_id,

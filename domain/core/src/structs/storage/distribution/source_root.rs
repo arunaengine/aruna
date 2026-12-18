@@ -17,15 +17,6 @@ use crate::structs::execution::source_connector::{SourceConnector, SourceConnect
 use crate::structs::execution::staging::VersionSourceBinding;
 
 const ROOT_DOMAIN: &[u8] = b"aruna-source-root-v1";
-/// Capability names an observation implies, which older versions stored.
-const DERIVED: [&str; 6] = [
-    "head",
-    "read",
-    "versioned",
-    "etag",
-    "last_modified",
-    "content_type",
-];
 /// Public configuration that names one file, kept out of the root. A record stays in it,
 /// because access is granted per record.
 const OBJECT_KEYS: [&str; 1] = [REFERENCE_FILE];
@@ -108,9 +99,7 @@ impl RootEntry {
         compact.descriptor.public_config = entry.object_config.into_iter().collect();
         compact.descriptor.namespace = None;
         compact.descriptor.root = Some(entry.root.digest()?);
-        // Capabilities that follow from the observation and the node id of a source no node
-        // serves are not kept; markers such as a snapshot's retry key stay.
-        (compact.descriptor.capabilities).retain(|name| !DERIVED.contains(&name.as_str()));
+        // The node id of a source no node serves is not kept.
         compact.descriptor.origin_node_id = None;
         Ok(Some((compact, entry.root)))
     }

@@ -48,8 +48,7 @@ pub struct NodeHeartbeat {
     pub availability: Vec<(String, ExecutorAvailability)>,
     pub reservation: ComputeReservationSnapshot,
     pub demand: ComputeDemandSnapshot,
-    /// Background jobs the sender runs right now; `None` from a sender that predates the count.
-    /// It must stay the last field, so older peers skip it as trailing bytes.
+    /// Background jobs the sender runs right now; `None` without a job runtime.
     pub jobs: Option<RunningJobs>,
 }
 
@@ -124,15 +123,7 @@ impl NodeHeartbeat {
         if bytes.len() > MAX_HEARTBEAT_BYTES {
             return Err(HeartbeatError::TooLarge);
         }
-        // A sender that predates `jobs` stops right before it; its `None` is one zero byte.
-        // A padded decode that still yields counts was a truncated newer heartbeat instead.
         let heartbeat: Self = postcard::from_bytes(bytes)
-            .or_else(
-                |error| match postcard::from_bytes::<Self>(&[bytes, &[0]].concat()) {
-                    Ok(legacy) if legacy.jobs.is_none() => Ok(legacy),
-                    _ => Err(error),
-                },
-            )
             .map_err(|error| HeartbeatError::Decode(error.to_string()))?;
         heartbeat.validate()?;
         Ok(heartbeat)
@@ -301,46 +292,9 @@ mod tests {
         }
     }
 
-    /// The heartbeat as peers sent it before the job counts.
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
-    struct EarlierHeartbeat {
-        realm_id: RealmId,
-        epoch: AdvertisementEpoch,
-        sequence: u64,
-        utilization: NodeUtilization,
-        availability: Vec<(String, ExecutorAvailability)>,
-        reservation: ComputeReservationSnapshot,
-        demand: ComputeDemandSnapshot,
-    }
-
-    fn earlier(beat: &NodeHeartbeat) -> EarlierHeartbeat {
-        EarlierHeartbeat {
-            realm_id: beat.realm_id,
-            epoch: beat.epoch,
-            sequence: beat.sequence,
-            utilization: beat.utilization,
-            availability: beat.availability.clone(),
-            reservation: beat.reservation,
-            demand: beat.demand.clone(),
-        }
-    }
-
-    #[test]
-    fn job_counts_compatible() {
-        // Peers upgrade one by one, so each side must read the other's heartbeat.
-        let beat = heartbeat(5);
-        let bytes = beat.to_bytes().unwrap();
-        let read_by_older: EarlierHeartbeat = postcard::from_bytes(&bytes).unwrap();
-        assert_eq!(read_by_older, earlier(&beat));
-
-        let from_older = postcard::to_allocvec(&earlier(&beat)).unwrap();
-        let decoded = NodeHeartbeat::from_bytes(&from_older).unwrap();
-        assert_eq!(decoded, NodeHeartbeat { jobs: None, ..beat });
-    }
-
     #[test]
     fn rejects_truncated_counts() {
-        // Cut before the imports count, padding would read imports as 0 and pass as valid.
+        // A heartbeat cut before its last count never decodes.
         let bytes = heartbeat(5).to_bytes().unwrap();
         let truncated = &bytes[..bytes.len() - 1];
         assert!(matches!(
@@ -393,17 +347,14 @@ mod tests {
             let bytes = beat.to_bytes().unwrap();
             let edited = crate::testing::mutated(&bytes, edit.0, edit.1, edit.2);
             match NodeHeartbeat::from_bytes(&edited) {
-                // Only a cut right before `jobs` reads as a sender that predates it.
-                Ok(decoded) if edited.len() < bytes.len() => {
-                    proptest::prop_assert_eq!(decoded, NodeHeartbeat { jobs: None, ..beat });
-                }
                 Ok(decoded) if edited.len() > bytes.len() => {
                     proptest::prop_assert_eq!(decoded, beat);
                 }
                 Ok(decoded) => {
+                    proptest::prop_assert_eq!(edited.len(), bytes.len());
                     let encoded = decoded.to_bytes().unwrap();
-                    // Padding a cut `jobs` adds one byte; padded varints only shrink.
-                    proptest::prop_assert!(encoded.len() <= edited.len() + 1);
+                    // Padded varints only shrink.
+                    proptest::prop_assert!(encoded.len() <= edited.len());
                     proptest::prop_assert_eq!(NodeHeartbeat::from_bytes(&encoded), Ok(decoded));
                 }
                 Err(_) => {}

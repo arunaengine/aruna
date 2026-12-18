@@ -42,7 +42,7 @@ The runtime image is a minimal Debian 13 container without a shell:
 | Path | Contents |
 | --- | --- |
 | `/run/aruna` | Node server (default entrypoint) |
-| `/run/aruna-doctor` | Maintenance CLI: backups, restores, migrations, admin recovery, and diagnostics |
+| `/run/aruna-doctor` | Maintenance CLI: backups, restores, repairs, admin recovery, and diagnostics |
 | `/run/iroh-doctor` | Peer-to-peer QUIC and relay diagnostics |
 | `/run/portal` | Web portal (present only in `-portal.*` image tags) |
 
@@ -61,9 +61,8 @@ boot.
 | Throwaway evaluation | Floating `v3` tag |
 
 Pin a concrete release tag on any server you plan to keep so an accidental `docker compose up` does
-not upgrade the binary before you take a backup and run `aruna-doctor migrate`. Note that the
-floating `v3` tag can be headless: whenever a backend release ships without a new frontend build,
-`v3` omits `/run/portal`. Also keep [Aruna Desktop](https://github.com/arunaengine/aruna-desktop/releases)
+not upgrade the binary before you take a backup. Note that the floating `v3` tag can be headless:
+whenever a backend release ships without a new frontend build, `v3` omits `/run/portal`. Also keep [Aruna Desktop](https://github.com/arunaengine/aruna-desktop/releases)
 and `aruna-cli` aligned with the server release running on your realm.
 
 To find the portal-qualified tag and pinned digest for a given release:
@@ -696,8 +695,9 @@ restored `.env`.
 
 ### Upgrading to a new pinned release
 
-Before you upgrade a node whose data you cannot lose, restore its latest backup into a new folder
-on another host and run `migrate` of the new release on that copy, so a failure shows first there.
+Before the first beta no release promises to read the data of an earlier release. Before you
+upgrade a node whose data you cannot lose, restore its latest backup into a new folder on another
+host and start the new release on that copy, so a failure shows first there.
 
 1. Check the release notes for any new or changed environment variables.
 2. Take a live backup:
@@ -707,29 +707,7 @@ on another host and run `migrate` of the new release on that copy, so a failure 
    ```
 
 3. Update the pinned tag in `/srv/aruna/compose.yaml` and pull the image (`docker compose pull aruna`).
-4. Stop the container and run `migrate` (safe to re-run):
-
-   ```bash
-   cd /srv/aruna
-   docker compose stop aruna
-   docker compose run --rm --no-deps aruna /run/aruna-doctor migrate /data
-   ```
-
-   If `DOCUMENT_SYNC_STORAGE_PATH` names any folder other than `/data/document-sync`, add
-   `--sync-path` with that folder; the node's refusal message names it too. Mount the volume of the
-   sync store first: `migrate` refuses a folder that holds no sync store (an empty folder or
-   another database, such as `/data/craqle/store`), a link to a missing folder, and a missing store
-   of a node whose document sync ran: it finished its first start, or it fetched or applied realm
-   documents through the sync while it joined. It adds no keyspace and no row to a refused folder.
-   The output names the sync store it migrated in `sync_path`; `null` means that no sync store
-   was inspected, because none was named and none exists at `/data/document-sync`. A node whose
-   sync store lives elsewhere therefore always needs `--sync-path`. As its last step, `migrate`
-   writes the storage layout number of the new release into the database. The output shows the
-   number before and after the run (`layout_before`, `layout_after`). A run that fails or lists
-   `unknown_rows` or `secrets_skipped` writes no number; see "A migrate that does not finish"
-   below.
-
-5. Start the node (`docker compose up -d`), check `http://127.0.0.1:3002/readyz`, and run
+4. Start the node (`docker compose up -d`), check `http://127.0.0.1:3002/readyz`, and run
    `docker exec aruna /run/aruna-doctor info`. Keep the pre-upgrade backup until you are satisfied
    with the new version.
 
@@ -737,26 +715,23 @@ on another host and run `migrate` of the new release on that copy, so a failure 
 
 The node checks the storage layout number right after it opens its database, before it loads its
 configuration and before any background work starts. If the number is missing or older than the
-release expects, the node does not start until `migrate` has run. It exits with code 81 and a
-message like this one, which a node prints on its first start after an upgrade from a release
-with layout 1:
+release expects, the node does not start. It exits with code 81 and a message like this one:
 
 ```text
-The database at /data holds storage layout 1, and this release expects layout 2. Run
-`aruna-doctor migrate /data` with this release, then start the node again. If migrate fails or
-lists unknown rows, keep this release stopped, restore the backup taken before the upgrade, start
-the previous release on it and report the listed rows.
+The database at /data holds storage layout 2, and this release expects layout 3. This build has
+no upgrade path before the beta: start the release that wrote the data, or start a new node on an
+empty folder.
 ```
 
 For data of a release from before layout numbers the message says that the database has no
 storage layout number and names the one the release expects. A database with a higher number
 than the release expects is
 refused with the same exit code; start the newer release that wrote it. Exit code 81 means one of
-these two refusals, so a supervisor can tell "run `migrate`" apart from a crash (exit code 1). A
+these two refusals, so a supervisor can tell them apart from a crash (exit code 1). A
 new, empty database gets its number on the first start. A database that holds rows but neither a
 node identity nor a number is no node database: the node refuses it with exit code 1 and does not
-create a new identity there. `migrate` refuses it too, before it changes a row, and writes no
-number. A backup file loaded with `aruna-doctor import` instead of `restore` looks like that.
+create a new identity there. A backup file loaded with `aruna-doctor import` instead of `restore`
+looks like that.
 
 `aruna-doctor info` shows the number the release expects. While the node is stopped it also shows
 the number the database holds, and then it ends with an error because no node answers. That error
@@ -769,148 +744,11 @@ they refuse a folder without a node database, such as an empty one, and write no
 the node's heartbeats, with a value from the wall clock that is safe when the host clock is about
 right.
 
-#### Upgrading to storage layout 2
-
-Layout 2 stores the submitter's session with every job: its id and kind, nothing secret. The job
-spec, the local job record and each read grant of an input keep it, so a request policy that reads
-`request.session` gives the input reads of a run the same verdict at submission, at staging and on
-the node that serves a granted read. That session counts for the whole run, also when it ends
-before the run does. Roles and policies are checked again at run time as before.
-
-All nodes of a realm take this release together. The job control, metadata and native read
-protocols changed their versions (`aruna/job-control/3`, `aruna/metadata/3`, `aruna/native/2`).
-A node of an older release and a node of this release refuse each other on these protocols, so
-they exchange no jobs, no metadata requests and no granted reads. Update Aruna Desktop and
-`aruna-cli` to this release too.
-
-The upgrade deletes every compute job family submitted before it with its jobs (see below), and
-no node adopts an attempt on an outside executor (Docker, Apptainer, Kubernetes or Slurm) whose job
-is gone. A node that stops leaves such attempts running for the node to adopt after its restart.
-So before you stop the nodes of the old release:
-
-1. Drain the compute plane of every node with `POST /api/v1/compute/drain` and
-   `{"draining": true}`. A draining node takes no new work, but draining alone leaves every
-   admitted, queued and running execution running.
-2. Let the running attempts finish, or have their submitters cancel their jobs with
-   `POST /api/v1/compute/jobs/{job_id}/cancel`.
-3. Check on each backend that no attempt of the node still runs and that its cleanup finished.
-   Apptainer and Slurm keep the files of an attempt in `attempts/<name>/workspace`, and the
-   staged inputs of a start that failed in `attempts/<name>.<generation>.tmp`, below the
-   backend's state root until the cleanup removes them.
-4. Stop every node of the realm, run `migrate` on each one, start them, and undrain each node with
-   `{"draining": false}`.
-
-`migrate` checks the last step. When a job it would delete still has an attempt on an outside
-executor that has not finished, or a cleanup of one that has not run, failed or was cancelled, it
-lists each one with its job on this node, the job it was submitted as when the node holds its
-receipt, its state, executor, backend and handle, for Slurm the job name (the handle and `-e` with
-the attempt epoch), and for Apptainer and Slurm its workspace and staging folders. It then stops
-before it changes anything, and the database keeps its layout number, so the new release keeps
-refusing it. Start the previous release on the same data again, do the steps above, then stop
-the nodes and run `migrate` again. Work that ends with the node process does not count. A
-cleanup that failed or was cancelled does not run again: remove its attempt on the backend by
-hand, then run `migrate` with `--abandon-attempts`.
-
-To go on anyway, run `migrate` with `--abandon-attempts`. It then runs as without the check and
-lists the attempts it left behind in `abandoned_attempts`. Nothing adopts them afterwards:
-containers, pods and Slurm jobs run on until they end or their scheduler stops them, their
-outputs are never collected, and Apptainer and Slurm keep the plaintext inputs and outputs of each
-attempt in its `workspace` folder and its `.tmp` staging folders until you remove them.
-
-On each node, `migrate` does this at this upgrade:
-
-- Local job records, workflow runs and plugin task rows gain an empty session, also in the read
-  grants they hold. Nothing else in them changes.
-- Every job family whose signed spec the node holds is deleted, because the node that signed the
-  spec cannot sign it again. That removes the family's records, its pending and conflicting
-  records, outbox rows, witness deadlines and plan explains, the input pages only it names, and
-  its local job, cleanup and run crate job records with their index rows and reservations. The
-  family's aliases stay beside a finished prune tombstone. The output counts this in
-  `old_families_deleted`, `old_runs_deleted`, `families_tombstoned` and `run_crates_kept`.
-
-Users lose at this upgrade:
-
-- The status and history of every compute job of a deleted family, finished or not, with its
-  cleanup and run crate jobs. Its submitter reads the job as pruned until the tombstone expires,
-  anyone else reads that it was not found.
-- Every compute job of a deleted family that had not finished. It does not resume after the
-  upgrade, so submit it again. Other jobs, such as imports, exports, copies and staging, belong to
-  no job family. They stay, so do not submit them again.
-- Plugin tasks that were running or still being sent. `migrate` settles each one as unknown and
-  counts it in `tasks_settled`, so its install can start new tasks.
-
-What stays:
-
-- Every object a job wrote, and the run crate documents of finished runs.
-- Workflow runs keep everything they stored, with their outputs; their task jobs read as pruned.
-  A run started before the upgrade holds no session, so its tasks read without one, as before. A
-  resume or repeat of such a run reuses the old read grants of its remote inputs only when its
-  caller has no session, as applet and automation accounts have none. Those grants no longer
-  verify, so the remote inputs are refused until the grants expire, after at most seven days. A
-  caller with a session never gets the old grants: with a bearer token its remote inputs are
-  resolved again with new grants, without one they are refused. A new run is not affected.
-
-#### Upgrading to storage layout 3
-
-Layout 3 adds three kinds of stored rows and changes no existing one. Stop the node, run `migrate`
-and start it again. No user data is deleted, and the step can be run again.
-
-- Linked files (files in an outside storage that Aruna imports by reference) get a stored proof of
-  their bytes in the new keyspace `file_proofs`: an ETag where the storage answers conditional
-  reads, block hashes otherwise. A storage with version ids needs none. `migrate` only creates the
-  keyspace. A file imported before the upgrade gets its proof at its first read, which hashes the
-  whole file once and so takes about as long as an import of it.
-- A linked file that was changed outside Aruna is refused under its old version id: S3, REST and
-  DRS answer 412, the file servers an I/O error. Import the file again to read its new bytes.
-- Each multipart version gets an owner row beside its part data, so two copies of one version on a
-  node keep their part data when one of them is deleted. `migrate` writes the owner rows and
-  counts them in `multipart_owners_written`. Part data that no version names is left in place and
-  counted in `ownerless_summaries`.
-- A workflow run whose final copy a holder of its group's records missed gets a row in the new
-  keyspace `workflow_run_deliveries`, and the node sends the copy again every five minutes until
-  each such holder has it; `migrate` only creates the keyspace.
-
-#### A migrate that does not finish
-
-`migrate` stops on a record it cannot read. It also fails after its report when records match no
-known shape (`unknown_rows`) or secrets it cannot open (`secrets_skipped`). In these cases it
-writes no layout number, so the new release keeps refusing to start, and running `migrate` again
-ends the same way. Then:
-
-1. Keep the new release stopped.
-2. Restore the pre-upgrade backup into a new folder (see "Restoring from backup") and start the
-   previous release on it.
-3. Report the `migrate` output with the listed rows, so a later release can migrate them.
-
 #### Rolling back
 
-Never start an older binary on migrated data. An older binary refuses a database with a higher
-layout number, and a binary from before layout numbers does not check at all: it writes records in
-its old shape while the database keeps the new number. If that happened, run `migrate` of the new
-release again before the new release starts. To roll back, restore the pre-upgrade backup into a
-new folder (see "Restoring from backup") and start the older release on it. That backup holds the
-old layout, so the new release refuses it until `migrate` has run on it.
-
-#### Upgrade check in CI
-
-The `upgrade-check` job runs this upgrade from the last release on every pull request and every
-push to `main`. `scripts/upgrade_check.sh` starts the image of the floating `v3` tag on a fresh
-data directory and writes a group, an S3 credential, a user session, a metadata document and a
-bucket with several objects. After the node stops, the new build must refuse the old data with exit
-code 81 and change nothing; this step is skipped when both releases expect the same layout number.
-The check then runs `aruna-doctor migrate /data` of the new build, checks `layout_before`,
-`layout_after` and the number `aruna-doctor info` reads, and runs `migrate` a second time, which
-must change nothing. Last, it starts the new build and checks that everything reads back unchanged,
-including the full projected RO-Crate of the metadata document and its projected event. It covers
-only the records this workload writes. The nodes run on an internal Docker network that the check
-creates and removes. It has no route out of the host and publishes no port, so a node reaches no
-relay or discovery service and no other host reaches it. The check calls each node at its address
-on that network. The doctor runs without a network, except the last `aruna-doctor info`, which
-joins the network of the new node. A failed run keeps its evidence (facts, `migrate` reports and
-node logs, never a secret or the data) in `target/upgrade-check`, and CI uploads it as the
-`upgrade-check-evidence` artifact. If a container or the network of the run cannot be removed, the
-check fails and keeps its run directory and its evidence there. The job is not a required check
-yet. It is meant to become one once it has passed on a real run.
+An older release refuses a database with a higher layout number. To roll back, restore the
+pre-upgrade backup into a new folder (see "Restoring from backup") and start the older release
+on it.
 
 ## Storage backends, external S3, and encryption
 

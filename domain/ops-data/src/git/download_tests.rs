@@ -5,11 +5,9 @@
 use std::collections::HashMap;
 
 use aruna_core::events::{GroupEvent, GroupResult};
-use aruna_core::git::{GitAnswer, GitChange, GitRepository};
+use aruna_core::git::{GitChange, GitRepository};
 
-use super::super::testing::{
-    answered, asks_child, auth, child, dataset, node, object, realm, record,
-};
+use super::super::testing::{asks_child, auth, child, dataset, node, object, realm, record};
 use super::*;
 
 fn pack() -> GitPack {
@@ -19,12 +17,8 @@ fn pack() -> GitPack {
     }
 }
 
-fn owner() -> GitRecord {
-    record(1, GitChange::Unlock { id: Ulid::from(9) })
-}
-
 fn reading() -> PackBytesOperation {
-    let mut read = pack_bytes(Some(node(1)), &dataset(), &pack(), &owner());
+    let mut read = pack_bytes(&dataset(), &pack());
     assert!(asks_child(&read.first()));
     read
 }
@@ -38,32 +32,21 @@ fn no_stream() -> IoResult {
     }))
 }
 
-// A pack already kept in Fjall needs no object read.
+// A stored pack answers with its bytes.
 #[test]
 fn stored_pack_returned() {
     let bytes = Bytes::from_static(b"pack");
-    let stored = publish::pack_record(&owner(), bytes.clone());
+    let owner = record(1, GitChange::Unlock { id: Ulid::from(9) });
+    let stored = publish::pack_record(&owner, bytes.clone());
     let answer = reading().next(child(Ok::<_, GitError>(Some(stored))));
     assert_eq!(answer, Ok(Next::Done(bytes)));
 }
 
-// A pack neither in Fjall nor kept as an object cannot be read here.
+// A pack this holder does not store yet cannot be read here.
 #[test]
-fn missing_copy_unavailable() {
-    let mut read = reading();
-    let none = || child(Ok::<Option<GitPackRecord>, GitError>(None));
-    assert!(asks_child(&read.next(none())));
-    let copy = child(Ok::<Option<StoredObject>, GitError>(None));
-    assert_eq!(read.next(copy), Err(GitError::Unavailable));
-}
-
-// Bytes that do not match the recorded pack are refused.
-#[test]
-fn wrong_bytes_refused() {
-    let mut read = reading();
-    read.step = PackStep::Collect;
-    let bytes = answered(GitAnswer::Collected(Bytes::from_static(b"other")));
-    assert_eq!(read.next(bytes), Err(GitError::Invalid));
+fn missing_pack_unavailable() {
+    let none = child(Ok::<Option<GitPackRecord>, GitError>(None));
+    assert_eq!(reading().next(none), Err(GitError::Unavailable));
 }
 
 #[test]

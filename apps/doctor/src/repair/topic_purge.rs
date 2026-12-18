@@ -3,8 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::info_topics::{self, InfoRows};
 use super::node_layout::{refuse_newer, stored_layout};
+use super::topic_rows::{self, InfoRows};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
 use aruna_core::keyspaces::{
@@ -60,7 +60,7 @@ fn purge_output(
     // Opening takes the store lock, so this refuses while the node runs.
     let db = OptimisticTxDatabase::builder(Path::new(database_path)).open()?;
     refuse_newer(stored_layout(&db)?)?;
-    let realm_id = info_topics::node_realm(&db)?
+    let realm_id = topic_rows::node_realm(&db)?
         .ok_or_else(|| ExplorerError::Refused("node has no realm".to_string()))?;
     let held = sync_path.exists()
         && FjallStorage::open(sync_path)?
@@ -76,7 +76,7 @@ fn purge_output(
         usage: &usage,
         outbox: &outbox,
     };
-    let cleanup = info_topics::topic_rows(&db, &[topic], rows, |record| {
+    let cleanup = topic_rows::topic_rows(&db, &[topic], rows, |record| {
         record.target.sync_topic_id(realm_id, &record.placement) == topic
     })?;
     // A run that removed the topic before its rows were durable repeats to remove the rows.
@@ -116,21 +116,22 @@ fn purge_output(
     // The node rows go first and durably, so an interrupted purge still finds the topic.
     if held {
         (output.ops_deleted, output.fanout_deleted) =
-            info_topics::purge_topics(sync_path, &cleanup.topics)?;
+            topic_rows::purge_topics(sync_path, &cleanup.topics)?;
     }
     Ok(output)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::info_topics::tests::{genesis, node, outbox};
     use super::super::tests::{node_state, read, write};
+    use super::super::topic_rows::tests::{genesis, node, outbox};
     use super::*;
     use aruna_core::document::DocumentTarget;
     use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
     use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::placement::record::PlacementRef;
+    use aruna_core::structs::sync_quarantine::SyncQuarantineUsage;
     use tempfile::tempdir;
 
     const REALM: RealmId = RealmId([3u8; 32]);
@@ -174,8 +175,8 @@ mod tests {
             ],
         );
         let (gone, stay) = (
-            info_topics::cursor_key(&purged),
-            info_topics::cursor_key(&kept),
+            topic_rows::cursor_key(&purged),
+            topic_rows::cursor_key(&kept),
         );
         write(
             &path,
@@ -206,10 +207,43 @@ mod tests {
     #[test]
     fn removes_one_topic() {
         let store = two_topics();
+        let gone = [store.purged.as_bytes().as_slice(), b"actor"].concat();
+        let stay = [store.kept.as_bytes().as_slice(), b"actor"].concat();
+        write(
+            &store.path,
+            SYNC_QUARANTINE_KEYSPACE,
+            vec![
+                (gone.as_slice(), vec![0; 10]),
+                (stay.as_slice(), vec![0; 6]),
+            ],
+        );
+        let total = SyncQuarantineUsage {
+            records: 2,
+            bytes: 16,
+        };
+        write(
+            &store.path,
+            QUARANTINE_USAGE_KEYSPACE,
+            vec![(QUARANTINE_USAGE_KEY, total.to_bytes().unwrap())],
+        );
+        let fanout = "document-sync-fanout";
+        let cursor = topic_rows::cursor_key(&store.purged);
+        write(
+            &store.sync,
+            fanout,
+            vec![(cursor.as_slice(), b"cursor".to_vec())],
+        );
 
         let output = run(&store, &store.purged.to_string(), true).unwrap();
 
         assert_eq!((output.cursors, output.outbox), (1, 1));
+        assert_eq!((output.quarantine, output.fanout_deleted), (1, 1));
+        let quarantined = read(&store.path, SYNC_QUARANTINE_KEYSPACE);
+        assert_eq!(quarantined.into_keys().collect::<Vec<_>>(), vec![stay]);
+        let usage_row = &read(&store.path, QUARANTINE_USAGE_KEYSPACE)[QUARANTINE_USAGE_KEY];
+        let left = SyncQuarantineUsage::from_bytes(usage_row).unwrap();
+        assert_eq!((left.records, left.bytes), (1, 6));
+        assert!(read(&store.sync, fanout).is_empty());
         assert_eq!(output.ops_deleted, 1);
         assert!(!topic_exists(&store, &store.purged));
         assert!(topic_exists(&store, &store.kept));
@@ -221,7 +255,7 @@ mod tests {
         let cursors = read(&store.path, APPLIED_OPS_KEYSPACE);
         assert_eq!(
             cursors.into_keys().collect::<Vec<_>>(),
-            vec![info_topics::cursor_key(&store.kept)]
+            vec![topic_rows::cursor_key(&store.kept)]
         );
     }
 
@@ -256,7 +290,7 @@ mod tests {
     fn retry_removes_rows() {
         // A crash after the topic went but before its rows were durable leaves only the rows.
         let store = two_topics();
-        info_topics::purge_topics(&store.sync, &[store.purged]).unwrap();
+        topic_rows::purge_topics(&store.sync, &[store.purged]).unwrap();
 
         let output = run(&store, &store.purged.to_string(), true).unwrap();
 

@@ -9,10 +9,10 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::MATERIALIZATION_JOB_KEYSPACE;
 use aruna_core::metadata::{
-    ApplyRoCrateRequest, MaterializationState, MaterializationStatusRecord, MetadataBatch,
+    ApplyRoCrateRequest, MaterializationState, MaterializationStatusRecord, MetadataBatchSource,
     MetadataCrateRequest, MetadataEffect, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
     MetadataGraphPolicy, MetadataMaterializationRecord, MetadataRequestDurability,
-    UpsertEntityRequest, deterministic_materialization_actor, resolve_raw_revision,
+    deterministic_materialization_actor, resolve_raw_revision,
 };
 use aruna_core::storage_entries::{
     create_event_entry, document_job_entry, materialization_job_entry,
@@ -22,6 +22,7 @@ use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_core::testing::batch_payload;
 use aruna_rdf_graph::GraphHandle;
 use aruna_runner::driver::DriverContext;
 use aruna_runner::testing::send_metadata_effect;
@@ -192,28 +193,28 @@ async fn raw_projection_diverges() -> Result<(), Box<dyn std::error::Error>> {
         document_id,
         Ulid::from_parts(41, 1),
         "divergence",
-        MetadataEventPayload::UpsertContextualEntity {
+        batch_payload(MetadataBatchSource::UpsertContextualEntity {
             jsonld: serde_json::json!({
                 "@id": "#lab",
                 "@type": "Organization",
                 "name": "Peer A"
             })
             .to_string(),
-        },
+        }),
     );
     let update_b = create_payload_event(
         &test,
         document_id,
         Ulid::from_parts(41, 2),
         "divergence",
-        MetadataEventPayload::UpsertContextualEntity {
+        batch_payload(MetadataBatchSource::UpsertContextualEntity {
             jsonld: serde_json::json!({
                 "@id": "#lab",
                 "@type": "Organization",
                 "name": "Peer B"
             })
             .to_string(),
-        },
+        }),
     );
     let revision = resolve_raw_revision(&[base, update_a, update_b])?.expect("raw base exists");
     let raw: serde_json::Value = serde_json::from_str(&revision.jsonld)?;
@@ -327,99 +328,6 @@ async fn cleans_leftover_job() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[tokio::test]
-async fn upsert_replay_idempotent() -> Result<(), Box<dyn std::error::Error>> {
-    let test = build_context(true).await?;
-    let document_id = Ulid::from_bytes([3u8; 16]);
-    let create_event = create_event(&test, document_id, Ulid::from_parts(30, 1), "entity-replay");
-    let metadata_handle = test.context.as_ref();
-    match send_metadata_effect(metadata_handle, materialization_effect(&create_event)).await {
-        Event::Metadata(MetadataEvent::CreateCrateResult { .. }) => {}
-        other => return Err(format!("unexpected metadata event: {other:?}").into()),
-    }
-
-    let upsert_event_id = Ulid::from_parts(30, 2);
-    let upsert_event = create_payload_event(
-        &test,
-        document_id,
-        upsert_event_id,
-        "entity-replay",
-        MetadataEventPayload::UpsertDataEntity {
-            jsonld: r#"{"@id":"./data/file.txt","@type":"File","name":"file","description":"preserved"}"#.to_string(),
-        },
-    );
-
-    assert_upsert_replayed(metadata_handle, &upsert_event).await?;
-
-    let patch_event = create_payload_event(
-        &test,
-        document_id,
-        Ulid::from_parts(30, 3),
-        "entity-replay",
-        MetadataEventPayload::UpsertDataEntity {
-            jsonld: r#"{"@id":"./data/file.txt","@type":"File","name":"renamed"}"#.to_string(),
-        },
-    );
-    materialize_entity_upsert(metadata_handle, &patch_event).await?;
-    let projected: serde_json::Value = serde_json::from_str(
-        &aruna_test_harness::metadata::export_rocrate_jsonld(
-            metadata_handle,
-            create_event.record.graph_iri.clone(),
-        )
-        .await?,
-    )?;
-    let entity = projected["@graph"]
-        .as_array()
-        .and_then(|graph| graph.iter().find(|entry| entry["@id"] == "./data/file.txt"))
-        .expect("patched entity exists");
-    assert_eq!(entity["name"], "renamed");
-    assert_eq!(entity["description"], "preserved");
-
-    let contextual_event_id = Ulid::from_parts(30, 4);
-    let contextual_event = create_payload_event(
-        &test,
-        document_id,
-        contextual_event_id,
-        "entity-replay",
-        MetadataEventPayload::UpsertContextualEntity {
-            jsonld: r##"{"@id":"#lab","@type":"Organization","name":"lab"}"##.to_string(),
-        },
-    );
-    assert_upsert_replayed(metadata_handle, &contextual_event).await?;
-    Ok(())
-}
-
-async fn assert_upsert_replayed(
-    metadata_handle: &DriverContext,
-    event: &MetadataEventRecord,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let first_batch = materialize_entity_upsert(metadata_handle, event).await?;
-    assert_eq!(
-        first_batch.actor,
-        deterministic_materialization_actor(event.event_id)
-    );
-    assert!(!first_batch.ops.is_empty());
-
-    let replay_batch = materialize_entity_upsert(metadata_handle, event).await?;
-    assert_eq!(
-        replay_batch.actor,
-        deterministic_materialization_actor(event.event_id)
-    );
-    assert_eq!(replay_batch.counter, 0);
-    assert!(replay_batch.ops.is_empty());
-    Ok(())
-}
-
-async fn materialize_entity_upsert(
-    metadata_handle: &DriverContext,
-    event: &MetadataEventRecord,
-) -> Result<MetadataBatch, Box<dyn std::error::Error>> {
-    match send_metadata_effect(metadata_handle, materialization_effect(event)).await {
-        Event::Metadata(MetadataEvent::EntityUpsertResult { batch, .. }) => Ok(batch),
-        other => Err(format!("unexpected metadata event: {other:?}").into()),
-    }
-}
-
 fn create_event(
     test: &TestContext,
     document_id: Ulid,
@@ -504,8 +412,7 @@ fn materialization_effect(event: &MetadataEventRecord) -> MetadataEffect {
                 deterministic_actor,
             }),
         },
-        MetadataEventPayload::RoCrate { jsonld }
-        | MetadataEventPayload::ReplaceRoCrate { jsonld } => MetadataEffect::ApplyRoCrate {
+        MetadataEventPayload::RoCrate { jsonld } => MetadataEffect::ApplyRoCrate {
             request: ApplyRoCrateRequest {
                 graph_iri: event.record.graph_iri.clone(),
                 jsonld: jsonld.clone(),
@@ -514,24 +421,6 @@ fn materialization_effect(event: &MetadataEventRecord) -> MetadataEffect {
                 deterministic_actor,
             },
         },
-        MetadataEventPayload::UpsertDataEntity { jsonld } => MetadataEffect::UpsertDataEntity {
-            request: UpsertEntityRequest {
-                graph_iri: event.record.graph_iri.clone(),
-                jsonld: jsonld.clone(),
-                durability: MetadataRequestDurability::WalAlreadyDurable,
-                deterministic_actor,
-            },
-        },
-        MetadataEventPayload::UpsertContextualEntity { jsonld } => {
-            MetadataEffect::UpsertContextualEntity {
-                request: UpsertEntityRequest {
-                    graph_iri: event.record.graph_iri.clone(),
-                    jsonld: jsonld.clone(),
-                    durability: MetadataRequestDurability::WalAlreadyDurable,
-                    deterministic_actor,
-                },
-            }
-        }
         MetadataEventPayload::ApplyBatch { batch, .. } => MetadataEffect::MergeBatch {
             graph_iri: event.record.graph_iri.clone(),
             batch: batch.clone(),

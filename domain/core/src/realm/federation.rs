@@ -60,12 +60,6 @@ pub trait Signable: Serialize {
     fn signing_bytes(&self) -> Result<Vec<u8>, FederationError> {
         encode(&(Self::DOMAIN, self))
     }
-
-    /// The bytes of a payload type's older layout, which nodes from before it grew signed;
-    /// checked only when the current layout does not verify.
-    fn legacy_signing_bytes(&self) -> Option<Result<Vec<u8>, FederationError>> {
-        None
-    }
 }
 
 /// Public realm facts. A newer `issued_at` supersedes older descriptors.
@@ -96,31 +90,10 @@ impl RealmDescriptor {
     }
 }
 
-impl RealmDescriptor {
-    /// The descriptor in the older layout, which can only carry one without the newer facts.
-    fn factless(&self) -> Option<FactlessDescriptor<'_>> {
-        if self.contact.is_some() || !self.login_providers.is_empty() {
-            return None;
-        }
-        Some(FactlessDescriptor {
-            realm_id: self.realm_id,
-            name: &self.name,
-            description: &self.description,
-            api_url: &self.api_url,
-            portal_url: &self.portal_url,
-            issued_at: self.issued_at,
-        })
-    }
-}
-
 impl Signable for RealmDescriptor {
     const DOMAIN: &'static str = DESCRIPTOR_DOMAIN;
     fn realm_id(&self) -> RealmId {
         self.realm_id
-    }
-
-    fn legacy_signing_bytes(&self) -> Option<Result<Vec<u8>, FederationError>> {
-        Some(encode(&(Self::DOMAIN, self.factless()?)))
     }
 }
 
@@ -137,17 +110,6 @@ pub struct Signed<T> {
     pub signer: Signer,
     /// Hex ed25519 signature over the domain-tagged postcard payload.
     pub signature: String,
-}
-
-impl Signed<RealmDescriptor> {
-    /// The signed descriptor in the older layout, if its descriptor fits it.
-    pub(crate) fn factless(&self) -> Option<FactlessSigned<'_>> {
-        Some(FactlessSigned {
-            payload: self.payload.factless()?,
-            signer: &self.signer,
-            signature: &self.signature,
-        })
-    }
 }
 
 impl<T: Signable> Signed<T> {
@@ -169,11 +131,6 @@ impl<T: Signable> Signed<T> {
 
     /// Accepts only a payload naming `realm_id`, signed by that realm's key or its delegate.
     pub fn verify(&self, realm_id: &RealmId) -> Result<(), FederationError> {
-        self.verified_layout(realm_id).map(|_| ())
-    }
-
-    /// The layout the signature verifies in: the current one, else the payload's older one.
-    pub(crate) fn verified_layout(&self, realm_id: &RealmId) -> Result<Layout, FederationError> {
         if self.payload.realm_id() != *realm_id {
             return Err(FederationError::RealmMismatch);
         }
@@ -198,19 +155,8 @@ impl<T: Signable> Signed<T> {
             }
         };
         let signature = parse_signature(&self.signature)?;
-        if key
-            .verify_strict(&signing_bytes(&self.payload)?, &signature)
-            .is_ok()
-        {
-            return Ok(Layout::Current);
-        }
-        let legacy = self
-            .payload
-            .legacy_signing_bytes()
-            .ok_or(FederationError::BadSignature)??;
-        key.verify_strict(&legacy, &signature)
-            .map_err(|_| FederationError::BadSignature)?;
-        Ok(Layout::Older)
+        key.verify_strict(&signing_bytes(&self.payload)?, &signature)
+            .map_err(|_| FederationError::BadSignature)
     }
 }
 
@@ -230,13 +176,6 @@ pub enum Signer {
 pub struct FederationSignature {
     pub signer: Signer,
     pub signature: String,
-}
-
-/// Which layout of a payload its signature covers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Layout {
-    Current,
-    Older,
 }
 
 /// Self-reported realm totals. `None` means unknown, never zero.
@@ -259,16 +198,6 @@ impl Signable for Registration {
     const DOMAIN: &'static str = REGISTRATION_DOMAIN;
     fn realm_id(&self) -> RealmId {
         self.descriptor.payload.realm_id
-    }
-
-    fn legacy_signing_bytes(&self) -> Option<Result<Vec<u8>, FederationError>> {
-        let layout = (
-            self.descriptor.factless()?,
-            &self.kpis,
-            self.observed_at,
-            self.issued_at,
-        );
-        Some(encode(&(Self::DOMAIN, layout)))
     }
 }
 
@@ -455,25 +384,6 @@ pub fn valid_federation_url(url: &Url) -> bool {
     }
 }
 
-/// A descriptor in the layout of nodes that predate the contact and login provider facts.
-#[derive(Serialize)]
-struct FactlessDescriptor<'a> {
-    realm_id: RealmId,
-    name: &'a str,
-    description: &'a str,
-    api_url: &'a Url,
-    portal_url: &'a Url,
-    issued_at: u64,
-}
-
-/// `Signed<RealmDescriptor>` with its descriptor in the older layout.
-#[derive(Serialize)]
-pub(crate) struct FactlessSigned<'a> {
-    payload: FactlessDescriptor<'a>,
-    signer: &'a Signer,
-    signature: &'a str,
-}
-
 fn encode(value: &impl Serialize) -> Result<Vec<u8>, FederationError> {
     postcard::to_allocvec(value).map_err(|error| FederationError::Encoding(error.to_string()))
 }
@@ -556,90 +466,9 @@ mod tests {
         }
     }
 
-    /// The descriptor of nodes that predate the contact and login provider facts.
-    #[derive(Clone, Serialize)]
-    struct OldDescriptor {
-        realm_id: RealmId,
-        name: String,
-        description: String,
-        api_url: Url,
-        portal_url: Url,
-        issued_at: u64,
-    }
-
-    #[derive(Clone, Serialize)]
-    struct OldSigned<T> {
-        payload: T,
-        signer: Signer,
-        signature: String,
-    }
-
-    #[derive(Serialize)]
-    struct OldRegistration {
-        descriptor: OldSigned<OldDescriptor>,
-        kpis: RealmKpis,
-        observed_at: u64,
-        issued_at: u64,
-    }
-
-    /// What an older node sends: its own layout, signed with the realm key.
-    fn old_signed<T: Serialize>(key: &SigningKey, domain: &str, payload: T) -> OldSigned<T> {
-        let bytes = postcard::to_allocvec(&(domain, &payload)).unwrap();
-        OldSigned {
-            signature: sign_hex(key, &bytes),
-            signer: Signer::Realm,
-            payload,
-        }
-    }
-
-    #[test]
-    fn old_descriptors_verify() {
-        let key = realm_key(9);
-        let realm_id = realm_of(&key);
-        let old = OldDescriptor {
-            realm_id,
-            name: "Realm".to_string(),
-            description: "Old node".to_string(),
-            api_url: Url::parse("https://api.example.org/api/v1").unwrap(),
-            portal_url: Url::parse("https://portal.example.org/").unwrap(),
-            issued_at: 10,
-        };
-        let old_payload = old.clone();
-        let old_descriptor = old_signed(&key, DESCRIPTOR_DOMAIN, old);
-        let json = serde_json::to_value(&old_descriptor).unwrap();
-        assert!(json["payload"].get("login_providers").is_none());
-        let descriptor: Signed<RealmDescriptor> = serde_json::from_value(json).unwrap();
-        assert_eq!(descriptor.payload.contact, None);
-        assert!(descriptor.payload.login_providers.is_empty());
-        descriptor.verify(&realm_id).unwrap();
-        // A registration that embeds the old descriptor verifies too.
-        let registration = OldRegistration {
-            descriptor: old_descriptor,
-            kpis: RealmKpis::default(),
-            observed_at: 11,
-            issued_at: 12,
-        };
-        let wire = serde_json::to_value(old_signed(&key, REGISTRATION_DOMAIN, registration));
-        let parsed: Signed<Registration> = serde_json::from_value(wire.unwrap()).unwrap();
-        parsed.verify(&realm_id).unwrap();
-        parsed.payload.descriptor.verify(&realm_id).unwrap();
-        assert_eq!(descriptor.verified_layout(&realm_id), Ok(Layout::Older));
-        // An older node digests its own layout; the digest here must match it.
-        let old_bytes = postcard::to_allocvec(&old_signed(&key, DESCRIPTOR_DOMAIN, old_payload));
-        let old_digest = hex::encode(Sha256::digest(old_bytes.unwrap()));
-        assert_eq!(
-            crate::handoff::descriptor_digest(&descriptor).unwrap(),
-            old_digest
-        );
-        // The new facts are signed: adding one breaks the old signature.
-        let mut changed = descriptor;
-        changed.payload.contact = Some("ops@example.org".to_string());
-        assert!(changed.verify(&realm_id).is_err());
-    }
-
     #[test]
     fn factless_signed_fully() {
-        // Descriptors and registrations without facts are signed in the full layout, as before.
+        // Descriptors and registrations without facts are signed in the full layout.
         let key = realm_key(9);
         let realm_id = realm_of(&key);
         let signed = Signed::sign(descriptor(realm_id), &management(&key)).unwrap();
@@ -648,7 +477,7 @@ mod tests {
         key.verifying_key()
             .verify_strict(&full, &signature)
             .unwrap();
-        assert_eq!(signed.verified_layout(&realm_id), Ok(Layout::Current));
+        signed.verify(&realm_id).unwrap();
         let registration = Registration {
             descriptor: signed.clone(),
             kpis: RealmKpis::default(),
@@ -661,8 +490,8 @@ mod tests {
         key.verifying_key()
             .verify_strict(&full, &signature)
             .unwrap();
-        assert_eq!(outer.verified_layout(&realm_id), Ok(Layout::Current));
-        // The digest is that of the full layout, as nodes on the full layout compute it.
+        outer.verify(&realm_id).unwrap();
+        // The digest is that of the full layout.
         let digest = hex::encode(Sha256::digest(postcard::to_allocvec(&signed).unwrap()));
         assert_eq!(crate::handoff::descriptor_digest(&signed).unwrap(), digest);
     }

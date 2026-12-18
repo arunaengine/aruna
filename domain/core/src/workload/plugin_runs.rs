@@ -328,10 +328,7 @@ impl SourceEvent {
             MetadataEventPayload::Scaffold { .. } | MetadataEventPayload::RoCrate { .. } => {
                 Some(Self::dataset_created(event, now_ms))
             }
-            MetadataEventPayload::ReplaceRoCrate { .. }
-            | MetadataEventPayload::UpsertDataEntity { .. }
-            | MetadataEventPayload::UpsertContextualEntity { .. }
-            | MetadataEventPayload::ApplyBatch { .. } => Some(Self::dataset_updated(event, now_ms)),
+            MetadataEventPayload::ApplyBatch { .. } => Some(Self::dataset_updated(event, now_ms)),
             MetadataEventPayload::Checkpoint { .. } => None,
         }
     }

@@ -5,7 +5,7 @@
 
 use crate::backup::publish_file;
 use crate::error::CliError;
-use crate::migrate::node_state;
+use crate::repair::node_state;
 use crate::storage::unix_now;
 use aruna_storage::snapshot::{GIT_KEYSPACE, PREFIXES};
 use aruna_storage::snapshot::{SnapshotError, SnapshotStats, SnapshotWriter};

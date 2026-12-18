@@ -449,8 +449,7 @@ fn binds_run_areas() {
         "executor_constraint": null, "inputs": [], "file_outputs": [], "workspace_outputs": [],
         "output_prefixes": [], "collision_policy": "reject", "backend": null
     }))
-    .expect("a spec without gpus still reads");
-    assert_eq!(spec.resources.gpus, None);
+    .expect("a spec");
     spec.file_outputs = vec![output("run-1/tasks/a/work/"), output("run-2/work")];
     let encoded = serde_json::to_string(&spec.file_outputs[0]).expect("encodes");
     assert_eq!(
@@ -479,16 +478,6 @@ fn binds_run_areas() {
         ]
     );
     assert_eq!(spec.bind_run_areas(here), None);
-}
-
-#[test]
-fn reads_missing_gpus() {
-    let resources: EffectiveResources = serde_json::from_value(serde_json::json!({
-        "cpu_cores": 1, "ram_bytes": 2, "disk_bytes": 0, "max_walltime_ms": 3,
-        "preemptible": false
-    }))
-    .expect("stored resources without gpus still read");
-    assert_eq!(resources.gpus, 0);
 }
 
 #[test]
