@@ -852,7 +852,7 @@ fn pending_copy_confirmed() {
         if answer == Some(false) {
             assert_eq!(op.state, IncomingVersionState::ReadQuotaConfig);
             assert_eq!(op.replaced_logical_bytes, archive.blob_size);
-            // The replacement drops the missing archive's owner row and reads its envelope.
+            // The replacement drops the missing archive's owner row once it knows the others.
             let Ok(Next::Call(IoCall::Delete(deletes))) =
                 op.delete_replaced_metadata(vec![], false)
             else {
@@ -865,8 +865,87 @@ fn pending_copy_confirmed() {
             );
             let stored = Some(version.to_bytes().unwrap().into());
             op.accept_replaced_version(stored).unwrap();
-            assert_eq!(op.state, IncomingVersionState::ReadReplacedEnvelope);
+            assert_eq!(op.state, IncomingVersionState::ScanArchiveOwners);
         }
+    }
+}
+
+#[test]
+fn missing_archive_released() {
+    // The last owner takes a missing archive's pending rows along, and its charge leaves the
+    // archive's own shard once; while another version owns the archive, all of it stays.
+    use aruna_core::keyspaces::{
+        COPY_OWNER_KEYSPACE, PENDING_CLAIM_KEYSPACE, PENDING_LOCATION_KEYSPACE,
+        PENDING_RECLAIM_KEYSPACE,
+    };
+    use aruna_core::structs::storage::blob::{ArchiveKey, CopyOwner};
+    use aruna_core::structs::storage::encryption::BucketKeyRef;
+    use aruna_core::structs::storage::format::PithosLayout;
+    use aruna_core::structs::storage::usage::{global_shard_key, shard_for_archive, shard_for_hash};
+    let layout = PithosLayout {
+        stored_size: 300,
+        metadata_digest: [6; 32],
+        storage_generation: 1,
+    };
+    let mut archive = make_location();
+    archive.hashes.clear();
+    archive.format = StoredFormat::pithos(layout, BucketKeyRef::new(Ulid::from_parts(43, 43), 1));
+    // The replacement is booked on the shard of its hash, so the debit stands alone.
+    archive.ulid = (1..)
+        .map(|id| Ulid::from_parts(id, 1))
+        .find(|id| shard_for_archive(*id) != shard_for_hash(&[1; 32]))
+        .unwrap();
+    let key = ArchiveKey::of(&archive);
+    let manifest = make_manifest(ReplicationItemKind::Materialized);
+    let (created, writer) = (manifest.created_at, manifest.created_by);
+    let version = BlobVersion::pending(key.clone(), created, writer, None);
+    let owner = |name: &str| {
+        let version = VersionKey::new("bucket", name, trace_version_id());
+        let row = CopyOwner::new(key.clone(), version).key().unwrap();
+        (Key::from(row), Value::from(Vec::new()))
+    };
+    for shared in [false, true] {
+        let mut op = IncomingVersionOperation::new(
+            Ulid::from_parts(6, 10),
+            iroh::SecretKey::from_bytes(&[70; 32]).public(),
+            test_realm_id(),
+            manifest.clone(),
+        );
+        op.destination_group_id = Some(test_group_id());
+        op.replaced_version = Some(version.clone());
+        op.missing_archive = Some(archive.clone());
+        let mut op = op.apply_child();
+        op.received_blob = Some(ReceivedBlob::reserved(make_location()));
+        let stored = Some(version.to_bytes().unwrap().into());
+        op.accept_replaced_version(stored).unwrap();
+        assert_eq!(op.state, IncomingVersionState::ScanArchiveOwners);
+        let mut owners = vec![owner("dir/file.txt")];
+        owners.extend(shared.then(|| owner("dir/other.txt")));
+        op.next(page(owners, None)).unwrap();
+        assert_eq!(op.state, IncomingVersionState::ReadReplacedEnvelope);
+
+        let turn = op.delete_replaced_metadata(vec![], false);
+        let Ok(Next::Call(IoCall::Delete(deletes))) = turn else {
+            panic!("expected the replaced rows to be deleted, got {turn:?}")
+        };
+        let dropped = |space: &str| deletes.iter().any(|(deleted, _)| *deleted == space);
+        assert!(dropped(COPY_OWNER_KEYSPACE));
+        assert_eq!(dropped(PENDING_LOCATION_KEYSPACE), !shared);
+        assert_eq!(dropped(PENDING_CLAIM_KEYSPACE), !shared);
+        assert_eq!(dropped(PENDING_RECLAIM_KEYSPACE), !shared);
+
+        let turn = op.start_commit_quota();
+        let Ok(Next::Call(IoCall::AddUsage { deltas, .. })) = turn else {
+            panic!("expected the usage update, got {turn:?}")
+        };
+        let shard = global_shard_key(shard_for_archive(archive.ulid));
+        let stored: Vec<_> = (deltas.iter())
+            .filter(|(row, _)| row.as_ref() == shard)
+            .map(|(_, delta)| (delta.stored_blobs, delta.stored_bytes))
+            .filter(|stored| *stored != (0, 0))
+            .collect();
+        let debit = if shared { vec![] } else { vec![(-1, -300)] };
+        assert_eq!(stored, debit);
     }
 }
 

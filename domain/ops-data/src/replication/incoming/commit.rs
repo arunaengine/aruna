@@ -822,8 +822,12 @@ impl IncomingVersionOperation {
                 None => return self.fail(IncomingVersionError::MissingBlobInfo),
             },
         };
+        // A released archive leaves the shard its own id was booked on.
+        let released = (self.missing_archive.as_ref())
+            .and_then(|old| StoredDelta::of_copy(old, -1, -i128::from(old.stored_size())));
         self.usage_update = Some(
             update
+                .and_stored(released)
                 .in_bucket(&self.manifest.bucket, row)
                 .with_inventory(inventory),
         );

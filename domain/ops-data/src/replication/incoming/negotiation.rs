@@ -597,6 +597,7 @@ impl IncomingVersionOperation {
             Ok(Some(location)) if same => {
                 // A replacement of a missing archive releases its logical size.
                 self.replaced_logical_bytes = location.blob_size;
+                self.missing_archive = Some(location.clone());
                 let stat = BlobEffect::StatCopy { location };
                 self.blob(IncomingVersionState::StatPendingCopy, stat)
             }

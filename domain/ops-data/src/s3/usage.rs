@@ -104,6 +104,14 @@ impl UsageCounterUpdate {
         }
     }
 
+    /// Also books the `stored_*` change of another physical copy, such as one the write releases.
+    pub fn and_stored(mut self, stored: Option<StoredDelta>) -> Self {
+        for (key, delta) in stored.iter().flat_map(StoredDelta::entries) {
+            merge_entry(&mut self.entries, key, delta);
+        }
+        self
+    }
+
     /// Also books the group delta and the version `row` change on the row of `bucket`.
     pub fn in_bucket(mut self, bucket: &str, row: RowChange) -> Self {
         let group = self.dirty_group.map(usage_group_key);
