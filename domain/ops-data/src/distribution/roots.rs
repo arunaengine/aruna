@@ -15,6 +15,7 @@ use aruna_core::errors::{ConversionError, SourceResolutionError, StagingSourceEr
 use aruna_core::events::StagingSourceEvent;
 use aruna_core::keyspaces::{BLOB_VERSIONS_KEYSPACE, INVENTORY_KEYSPACE, SOURCE_ROOT_KEYSPACE};
 use aruna_core::operation::Operation;
+use aruna_core::rows::PrefixPages;
 use aruna_core::structs::execution::source_access::ResolvedSourceAccess;
 use aruna_core::structs::execution::staging::VersionSourceBinding;
 use aruna_core::structs::storage::blob::{BlobVersion, VersionKey};
@@ -24,7 +25,7 @@ use aruna_core::structs::storage::distribution::inventory::{
 };
 use aruna_core::structs::storage::distribution::source_root::{RootEntry, SourceRoot};
 use aruna_core::structs::storage::origin::public_source_url;
-use aruna_core::types::{GroupId, Key};
+use aruna_core::types::GroupId;
 use thiserror::Error;
 use ulid::Ulid;
 
@@ -77,12 +78,12 @@ pub enum RootsError {
 /// root answers through any of its references, so one lost source object refuses nothing.
 #[derive(Debug, PartialEq)]
 pub struct RootsCheckOperation {
-    set_id: Ulid,
     group_id: GroupId,
     bucket: String,
     bounds: (Vec<u8>, Vec<u8>),
     sweep: Sweep,
     state: State,
+    roots: PrefixPages,
     /// The roots recorded for the set that have not answered yet.
     open: BTreeMap<[u8; 32], SourceRoot>,
     /// The inventory rows of the page's references, until their versions are read.
@@ -120,23 +121,22 @@ impl Operation for RootsCheckOperation {
     type Error = RootsError;
 
     fn first(&mut self) -> RootsNext {
-        Ok(self.read_roots(None))
+        Ok(Next::Call(self.roots.call()))
     }
 
     fn next(&mut self, result: IoResult) -> RootsNext {
         match self.state {
             State::Roots => {
-                let (rows, next) = result.page()?;
-                for (_, value) in rows {
+                for (_, value) in self.roots.take(result)? {
                     let root = SourceRoot::from_bytes(&value)?;
                     let digest = root.digest()?;
                     if !self.sweep.answered.contains(&digest) {
                         self.open.insert(digest, root);
                     }
                 }
-                match next {
-                    Some(after) => Ok(self.read_roots(Some(after))),
-                    None => self.advance(),
+                match self.roots.done() {
+                    true => self.advance(),
+                    false => Ok(Next::Call(self.roots.call())),
                 }
             }
             State::Rows => self.rows_read(result),
@@ -174,13 +174,14 @@ impl RootsCheckOperation {
         range: &KeyRange,
         sweep: Option<Sweep>,
     ) -> Self {
+        let roots = set_id.to_bytes().to_vec();
         Self {
-            set_id,
             group_id,
             bucket: bucket.to_string(),
             bounds: range_interval(set_id, &range.lower, range.upper.as_deref()),
             sweep: sweep.unwrap_or_default(),
             state: State::Roots,
+            roots: PrefixPages::new(SOURCE_ROOT_KEYSPACE, roots, PAGE_ROWS),
             open: BTreeMap::new(),
             page: Vec::new(),
             queue: VecDeque::new(),
@@ -190,15 +191,6 @@ impl RootsCheckOperation {
             pages: 0,
             probes: 0,
         }
-    }
-
-    fn read_roots(&self, after: Option<Key>) -> Next<RootsOutcome> {
-        Next::Call(IoCall::Page {
-            space: SOURCE_ROOT_KEYSPACE,
-            prefix: self.set_id.to_bytes().to_vec().into(),
-            after,
-            limit: PAGE_ROWS,
-        })
     }
 
     fn paused(&mut self) -> RootsNext {
@@ -358,7 +350,7 @@ mod tests {
     use aruna_core::structs::execution::staging::{PortableSourceDescriptor, StagingStrategy};
     use aruna_core::structs::storage::distribution::OriginalEpoch;
     use aruna_core::structs::storage::distribution::inventory::version_position;
-    use aruna_core::types::Value;
+    use aruna_core::types::{Key, Value};
     use aruna_test_harness::staging::sized_source;
     use std::collections::HashMap;
     use std::time::SystemTime;
