@@ -1212,6 +1212,32 @@ fn node_history_kept() {
 }
 
 #[test]
+fn promotion_keeps_interval() {
+    // A promotion adds an interval beside the server's first one, which work admitted before cites.
+    use crate::structs::execution::job::membership::{Membership, membership};
+    let mut state = realm_config_state();
+    let mut ensure = |kind| {
+        let node_id = node(5);
+        let ensured = AdminDocumentOperation::ConfigNodeEnsured { node_id, kind };
+        state
+            .apply_operation(&actor(node(1)), ensured, Ulid::generate())
+            .unwrap();
+        state.clock.clone()
+    };
+    let cited = ensure(RealmNodeKind::Server);
+    let promoted = ensure(RealmNodeKind::Management);
+    let intervals = state.node_intervals();
+    let open = |clock| {
+        let open = intervals.iter().filter(|interval| interval.open_at(clock));
+        open.count()
+    };
+    assert_eq!(intervals.len(), 2, "the first add and the promotion");
+    assert_eq!((open(&cited), open(&promoted)), (1, 2));
+    let verdict = membership(node(5), &cited, &intervals, &state.clock);
+    assert_eq!(verdict, Membership::Open);
+}
+
+#[test]
 fn clocks_compare_componentwise() {
     use crate::admin_documents::AdminDocumentClock;
     let one = AdminDocumentClock::default().with_observed(node(1), 2);
