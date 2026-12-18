@@ -715,7 +715,10 @@ mod tests {
         let family = Family::new([15u8; 32]);
         let refused = Admission::Rejected(JobRecordError::BadSignature);
         let (_, next) = cancelled(&family, refused);
-        assert!(matches!(next, Ok(Next::Call(IoCall::Delete(_)))), "{next:?}");
+        assert!(
+            matches!(next, Ok(Next::Call(IoCall::Delete(_)))),
+            "{next:?}"
+        );
         let (_, next) = cancelled(&family, Admission::Pending(PendingNeed::HolderView));
         assert!(keeps_entry(&next), "{next:?}");
         let spec = config(&family, Vec::new()).record;
@@ -733,7 +736,10 @@ mod tests {
         let family = Family::new([17u8; 32]);
         let reply = MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) };
         let (mut operation, next) = answered(&family, &reply);
-        assert!(matches!(next, Ok(Next::Call(IoCall::Delete(_)))), "{next:?}");
+        assert!(
+            matches!(next, Ok(Next::Call(IoCall::Delete(_)))),
+            "{next:?}"
+        );
         let done = operation.next(IoResult::Done);
         assert_eq!(done, Ok(Next::Done(PublishOutcome::Cleared)));
     }
