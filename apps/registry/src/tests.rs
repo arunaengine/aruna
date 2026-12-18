@@ -61,57 +61,6 @@ async fn resolve_route_split() {
     assert_eq!(resolving.headers()[header::CACHE_CONTROL], "no-store");
 }
 
-/// What an older node signs: its own layout, without contact, login providers or totals.
-fn old_registration(api: &str, portal: &str) -> Signed<Registration> {
-    use aruna_core::federation::{DESCRIPTOR_DOMAIN, REGISTRATION_DOMAIN, RealmKpis, Signer};
-    use ed25519_dalek::Signer as _;
-    let key = SigningKey::from_bytes(&[7; 32]);
-    let sign = |domain: &str, payload: &[u8]| {
-        let mut bytes = postcard::to_allocvec(&domain).unwrap();
-        bytes.extend_from_slice(payload);
-        key.sign(&bytes).to_string()
-    };
-    let fields = (realm_id(), "Realm", "", api, portal, 1_u64);
-    let signature = sign(DESCRIPTOR_DOMAIN, &postcard::to_allocvec(&fields).unwrap());
-    let kpis = RealmKpis::default();
-    let registration = (fields, Signer::Realm, &signature, kpis, 10_u64, 10_u64);
-    let outer = sign(
-        REGISTRATION_DOMAIN,
-        &postcard::to_allocvec(&registration).unwrap(),
-    );
-    let wire = serde_json::json!({
-        "payload": {
-            "descriptor": {
-                "payload": {
-                    "realm_id": realm_id(),
-                    "name": "Realm",
-                    "description": "",
-                    "api_url": api,
-                    "portal_url": portal,
-                    "issued_at": 1,
-                },
-                "signer": "Realm",
-                "signature": signature,
-            },
-            "kpis": kpis,
-            "observed_at": 10,
-            "issued_at": 10,
-        },
-        "signer": "Realm",
-        "signature": outer,
-    });
-    serde_json::from_value(wire).unwrap()
-}
-
-#[test]
-fn accepts_old_registration() {
-    let signed = old_registration(
-        "https://realm.example.org/api/v1",
-        "https://realm.example.org/",
-    );
-    check_registration(&realm_id(), &signed).unwrap();
-}
-
 fn test_state(dir: &std::path::Path) -> Arc<RegistryState> {
     Arc::new(RegistryState::new(
         Store::open(dir).unwrap(),
@@ -136,22 +85,6 @@ async fn send_totals(
     signed: Signed<RealmTotals>,
 ) -> Result<StatusCode, RegistryError> {
     put_totals(State(state.clone()), Path(path.to_string()), Json(signed)).await
-}
-
-#[tokio::test]
-async fn old_node_registers() {
-    // An older node sends no totals; it still registers and its listing shows none.
-    let dir = tempfile::tempdir().unwrap();
-    let state = test_state(dir.path());
-    let signed = old_registration("http://127.0.0.1:9/api/v1", "http://127.0.0.1:9/");
-    let path = Path(realm_id().to_string());
-    let listing = put_realm(State(state.clone()), path, Json(signed))
-        .await
-        .unwrap();
-    assert!(listing.totals.is_none());
-    let none = Query(RealmsQuery::default());
-    let listed = body(list_realms(State(state), none).await.unwrap()).await;
-    assert_eq!(listed[0]["totals"], serde_json::Value::Null);
 }
 
 #[tokio::test]

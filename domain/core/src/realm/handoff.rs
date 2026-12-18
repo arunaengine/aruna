@@ -8,7 +8,7 @@ use thiserror::Error;
 use ulid::Ulid;
 
 use crate::federation::{
-    FederationError, FederationSettings, Layout, MAX_NAME_LEN, RealmDescriptor, Signable, Signed,
+    FederationError, FederationSettings, MAX_NAME_LEN, RealmDescriptor, Signable, Signed,
     valid_federation_url,
 };
 use crate::structs::identity::realm::RealmId;
@@ -66,16 +66,10 @@ pub enum HandoffError {
     NameTooLong,
 }
 
-/// Hex SHA-256 over the postcard encoding of the signed descriptor, in the older layout when
-/// only that verifies, so nodes from before the newer descriptor facts compute the same digest.
+/// Hex SHA-256 over the postcard encoding of the signed descriptor.
 pub fn descriptor_digest(descriptor: &Signed<RealmDescriptor>) -> Result<String, FederationError> {
-    let realm_id = descriptor.payload.realm_id;
-    let older = descriptor.verified_layout(&realm_id) == Ok(Layout::Older);
-    let bytes = match descriptor.factless().filter(|_| older) {
-        Some(factless) => postcard::to_allocvec(&factless),
-        None => postcard::to_allocvec(descriptor),
-    }
-    .map_err(|error| FederationError::Encoding(error.to_string()))?;
+    let bytes = postcard::to_allocvec(descriptor)
+        .map_err(|error| FederationError::Encoding(error.to_string()))?;
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 
