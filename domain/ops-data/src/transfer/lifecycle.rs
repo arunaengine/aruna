@@ -1037,7 +1037,7 @@ impl Operation for TakeOverOperation {
                 self.checked(outcome.map_err(failed)?)
             }
             TakeStep::Imports => match result.child::<bool, ImportError>()?.map_err(failed)? {
-                true => self.complete(),
+                true => self.check_sources(),
                 false => self.waiting(),
             },
             TakeStep::State => {
@@ -1105,9 +1105,13 @@ impl TakeOverOperation {
             warn!(%set_id, %transfer_id, "A transfer epoch is not above the range's versions");
             return self.waiting();
         }
+        self.fetch_imports()
+    }
+
+    fn check_sources(&mut self) -> Working {
         // An earlier pass ended the check, and the fence keeps the range's references since.
         if self.sweep.as_ref().is_some_and(|sweep| sweep.readable) {
-            return self.fetch_imports();
+            return self.complete();
         }
         // Every source of what it applied must be readable here before it takes over.
         let mut ranges = self.scope.snapshot.config.ranges.iter();
@@ -1128,7 +1132,7 @@ impl TakeOverOperation {
                     readable: true,
                     ..Sweep::default()
                 });
-                return self.fetch_imports();
+                return self.complete();
             }
             RootsOutcome::Refused(reason) => Some(reason),
             RootsOutcome::Continue(sweep) => {
@@ -1148,10 +1152,10 @@ impl TakeOverOperation {
     fn fetch_imports(&mut self) -> Working {
         let (_, _, imports) = self.fenced.as_ref().ok_or(IoError::Unfinished)?;
         let Some(imports) = imports else {
-            return self.complete();
+            return self.check_sources();
         };
-        // The former coordinator's open imports are fetched now, while it still holds them,
-        // and run once this node coordinates.
+        // The former coordinator's open imports are fetched while it still holds them. They
+        // bring connectors without credentials along, which the source check needs.
         let jobs: Vec<JobId> = postcard::from_bytes(imports).map_err(failed)?;
         let members = self.scope.snapshot.config.members.iter();
         let from = members.into_iter().find(|m| m.member_id == self.open.from);
@@ -2841,6 +2845,35 @@ mod tests {
         let kept = left.sweeps.remove(&take.open.transfer_id);
         assert!(kept.as_ref().is_some_and(|sweep| sweep.readable));
         assert_eq!(taking(kept).counted(counters), stated);
+    }
+
+    #[test]
+    fn imports_precede_check() {
+        // Handed imports may bring the connector the check needs, so they are fetched first.
+        let jobs = vec![JobId::from_bytes([5; 16])];
+        let fetching = || {
+            let mut take = taking(None);
+            let named = take.fenced.as_mut().unwrap();
+            named.2 = Some(postcard::to_allocvec(&jobs).unwrap());
+            let range = (take.scope.set_id, take.open.range_id, take.open.transfer_id);
+            let (local, from) = (secret(2).public(), secret(1).public());
+            let fetch = FetchImportsOperation::new(range, local, from, jobs.clone());
+            let asked = take.counted(Some(RangeCounters::default()));
+            assert_eq!(asked, Ok(Next::Call(IoCall::child(fetch))));
+            take
+        };
+        let fetched = |all: bool| {
+            let outcome = Ok::<_, ImportError>(all);
+            IoResult::Child(aruna_core::calls::ChildOutcome::new(outcome))
+        };
+        let mut take = fetching();
+        assert!(matches!(
+            take.next(fetched(true)),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        assert_eq!(take.step, TakeStep::Roots);
+        let waits = fetching().next(fetched(false));
+        assert_eq!(waits, Ok(worked(Left::Waiting, 1)));
     }
 
     #[test]
