@@ -13,11 +13,10 @@ use aruna_core::metadata::{
     MaterializationState, MaterializationStatusRecord, MetadataEffect, MetadataEvent,
 };
 use aruna_core::operation::{HoldScope, Operation, boxed_suboperation};
-use aruna_core::repo_layout::{Layout, metadata_layout};
+use aruna_core::repo_layout::Layout;
 use aruna_core::storage_entries::{document_job_prefix, materialization_status_key};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
-use aruna_core::user::id::UserId;
 use bytes::Bytes;
 use tracing::warn;
 use ulid::Ulid;
@@ -425,7 +424,6 @@ enum UpdateStep {
     Pending,
     Current,
     Canonical,
-    Misplaced,
     Generate,
     Reproject,
     Checkpoint,
@@ -471,13 +469,6 @@ impl Operation for UpdateOperation {
             }
             UpdateStep::Current => self.canonicalize(result.child::<Source, GitError>()??),
             UpdateStep::Canonical => self.with_digest(canonical_answer(result)?),
-            UpdateStep::Misplaced => {
-                // A switch records no digest, so the next refresh confirms the new snapshot.
-                match git_event(result)? {
-                    GitEvent::Layout(Some(Layout::Arc)) => self.generate(None),
-                    _ => self.fold(),
-                }
-            }
             UpdateStep::Generate => {
                 result.child::<(), GitError>()??;
                 self.project(UpdateStep::Reproject)
@@ -549,33 +540,7 @@ impl UpdateOperation {
         if self.projection()?.state.digest != Some(digest) {
             return self.generate(Some(digest));
         }
-        match self.misplaced_call()? {
-            Some(call) => {
-                self.step = UpdateStep::Misplaced;
-                Ok(Next::Call(call))
-            }
-            None => self.fold(),
-        }
-    }
-
-    /// Asks the layout of a main that Aruna made as an ARC although the metadata has no ARC
-    /// markers, as earlier versions did for every dataset; such a main becomes a plain RO-Crate.
-    fn misplaced_call(&self) -> Result<Option<IoCall>, GitError> {
-        let (_, jsonld) = self.source.as_ref().ok_or(IoError::Unfinished)?;
-        let state = &self.projection()?.state;
-        let Some(main) = state.refs.get("refs/heads/main") else {
-            return Ok(None);
-        };
-        let plain = serde_json::from_str(jsonld)
-            .is_ok_and(|value| metadata_layout(&value) == Layout::RoCrate);
-        if !plain || !state.made.contains(main) {
-            return Ok(None);
-        }
-        let effect = GitEffect::Layout {
-            document_id: self.document.document_id,
-            revision: main.clone(),
-        };
-        Ok(Some(git_call(effect, UserId::nil(self.document.realm_id))))
+        self.fold()
     }
 
     fn fold(&mut self) -> UpdateTurn {

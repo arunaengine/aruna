@@ -22,7 +22,7 @@ use byteview::ByteView;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
-/// This node's own stored copies of Git packs and LFS content, keyed by document and SHA-256.
+/// This node's own stored copies of LFS content, keyed by document and SHA-256.
 pub const LOCAL_OBJECTS: &str = "git_local_objects";
 pub const STATUS: &str = "git_status";
 /// Accepted pushes to main whose metadata this node still has to apply.
