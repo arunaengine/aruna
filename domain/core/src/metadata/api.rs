@@ -28,8 +28,7 @@ pub struct MetadataPreflightLocation {
 pub struct MetadataResolvedTarget {
     /// The content w3id, or the `s3://` location IRI of a location target; it keys the target.
     pub content_w3id: String,
-    /// All zeros for a location target; a node of an earlier build then finds no copy by it and
-    /// still looks up the target's IRIs.
+    /// All zeros for a location target.
     pub content_hash: [u8; 32],
     pub queried_iris: Vec<String>,
     pub targeted_versions: Vec<MetadataPreflightLocation>,
