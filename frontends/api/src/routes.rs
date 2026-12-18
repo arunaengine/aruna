@@ -17,9 +17,6 @@ pub use aruna_api_metadata::routes::*;
 pub use aruna_api_storage::routes::*;
 pub use aruna_api_work::routes::*;
 
-// Temporary aliases for the pre-family module paths; the access, execution
-// and storage families own these modules now. Remove once consumers migrate.
-
 pub fn rest_router(state: Arc<ServerState>) -> Router {
     let (router, _) = rest_api().split_for_parts();
     router
