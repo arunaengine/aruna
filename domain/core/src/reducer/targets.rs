@@ -21,7 +21,7 @@ use crate::admin_documents::{AdminDocumentDot, AdminDocumentEvent, AdminDocument
 use crate::id::NodeId;
 use crate::structs::identity::realm::{
     MetadataReplicationConfig, NodePlace, OidcProviderConfig, QuotaConfig, RealmDiscoveryConfig,
-    RealmId, RealmNodeKind, ReplicaQuota,
+    RealmId, ReplicaQuota,
 };
 use crate::structs::placement::compute_config::RealmComputeConfig;
 use crate::structs::storage::distribution::PublisherCutoff;

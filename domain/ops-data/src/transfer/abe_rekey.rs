@@ -44,25 +44,12 @@ pub struct RekeyProgress {
 }
 
 impl RekeyProgress {
-    /// Decodes a stored pass, reading older four-field rows with revision zero.
+    /// Decodes a stored pass; trailing bytes are refused.
     pub fn decode(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        if let Ok((progress, rest)) = postcard::take_from_bytes::<Self>(bytes)
-            && rest.is_empty()
-        {
-            return Ok(progress);
+        match postcard::take_from_bytes(bytes)? {
+            (progress, []) => Ok(progress),
+            _ => Err(postcard::Error::DeserializeBadEncoding),
         }
-        let ((prefix, epoch, cursor, rekeyed), rest) =
-            postcard::take_from_bytes::<(String, u64, Vec<u8>, u64)>(bytes)?;
-        if !rest.is_empty() {
-            return Err(postcard::Error::DeserializeBadEncoding);
-        }
-        Ok(Self {
-            prefix,
-            epoch,
-            cursor,
-            rekeyed,
-            revision: 0,
-        })
     }
 }
 
@@ -916,28 +903,17 @@ mod tests {
     }
 
     #[test]
-    fn legacy_rekey_decodes() {
-        // Older four-field rows without a revision still decode cleanly.
-        let old = postcard::to_allocvec(&("foo/".to_string(), 2u64, vec![1u8, 2], 5u64)).unwrap();
-        let decoded = RekeyProgress::decode(&old).unwrap();
-        assert_eq!(
-            decoded,
-            RekeyProgress {
-                prefix: "foo/".to_string(),
-                epoch: 2,
-                cursor: vec![1, 2],
-                rekeyed: 5,
-                revision: 0,
-            }
-        );
-        let current = RekeyProgress {
+    fn stored_pass_decodes() {
+        let pass = RekeyProgress {
+            prefix: "foo/".to_string(),
+            epoch: 2,
+            cursor: vec![1, 2],
+            rekeyed: 5,
             revision: 9,
-            ..decoded
         };
-        let bytes = postcard::to_allocvec(&current).unwrap();
-        assert_eq!(RekeyProgress::decode(&bytes).unwrap(), current);
-        let mut corrupt = old;
-        corrupt.push(0xFF);
-        assert!(RekeyProgress::decode(&corrupt).is_err());
+        let mut bytes = postcard::to_allocvec(&pass).unwrap();
+        assert_eq!(RekeyProgress::decode(&bytes).unwrap(), pass);
+        bytes.push(0xFF);
+        assert!(RekeyProgress::decode(&bytes).is_err());
     }
 }

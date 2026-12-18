@@ -439,14 +439,12 @@ impl MultipartObjectSummary {
             composite_hashes: HashMap<String, Vec<u8>>,
         }
 
-        match postcard::from_bytes::<StoredSummary>(bytes) {
-            Ok(summary) => Ok(Self {
-                checksum_type: summary.checksum_type,
-                part_count: summary.part_count,
-                composite_hashes: summary.composite_hashes,
-            }),
-            Err(_) => Ok(postcard::from_bytes(bytes)?),
-        }
+        let summary = postcard::from_bytes::<StoredSummary>(bytes)?;
+        Ok(Self {
+            checksum_type: summary.checksum_type,
+            part_count: summary.part_count,
+            composite_hashes: summary.composite_hashes,
+        })
     }
 }
 
@@ -474,7 +472,6 @@ mod test {
         MultipartChecksumType, MultipartObjectKey, MultipartObjectSummary, VersionKey,
         content_offset,
     };
-    use serde::{Deserialize, Serialize};
     use std::collections::HashMap;
     use ulid::Ulid;
 
@@ -594,62 +591,12 @@ mod test {
     }
 
     #[test]
-    fn keys_keep_legacy() {
-        let version_id = Ulid::from_bytes([9u8; 16]);
-        for key in [
-            MultipartObjectKey::summary(version_id),
-            MultipartObjectKey::part(version_id, 256),
-        ] {
-            let legacy_bytes = postcard::to_allocvec(&key).unwrap();
-            assert_eq!(key.to_bytes().unwrap(), legacy_bytes);
-            assert_eq!(MultipartObjectKey::from_bytes(&legacy_bytes).unwrap(), key);
-        }
-    }
-
-    #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
-    struct LegacySummary {
-        checksum_type: MultipartChecksumType,
-        part_count: usize,
-    }
-
-    #[test]
-    fn decodes_legacy_summary() {
-        let legacy = LegacySummary {
-            checksum_type: MultipartChecksumType::Composite,
-            part_count: 3,
-        };
-
-        assert_eq!(
-            MultipartObjectSummary::from_bytes(&postcard::to_allocvec(&legacy).unwrap()).unwrap(),
-            MultipartObjectSummary {
-                checksum_type: MultipartChecksumType::Composite,
-                part_count: 3,
-                composite_hashes: HashMap::new(),
-            }
-        );
-    }
-
-    #[test]
     fn retains_summary_hashes() {
         let summary = MultipartObjectSummary {
             checksum_type: MultipartChecksumType::Composite,
             part_count: 2,
             composite_hashes: HashMap::from([("sha256".to_string(), vec![7u8; 32])]),
         };
-        let legacy = LegacySummary {
-            checksum_type: summary.checksum_type,
-            part_count: summary.part_count,
-        };
-
-        assert_eq!(
-            postcard::to_allocvec(&summary).unwrap(),
-            postcard::to_allocvec(&legacy).unwrap()
-        );
-        assert_eq!(
-            postcard::from_bytes::<LegacySummary>(&postcard::to_allocvec(&summary).unwrap())
-                .unwrap(),
-            legacy
-        );
         assert_eq!(
             MultipartObjectSummary::from_bytes(&summary.to_bytes().unwrap()).unwrap(),
             summary
