@@ -8,9 +8,10 @@ use aruna_core::effects::{JobRecordFrame, LaunchFrame};
 use aruna_core::errors::StorageError;
 use aruna_core::keyspaces::JOB_RESERVATION_KEYSPACE;
 use aruna_core::structs::execution::job::family::{
-    JobFamilyRecord, JobRecordKind, PhysicalExecutionState,
+    JobFamilyRecord, JobRecordEnvelope, JobRecordKind, PhysicalExecutionState,
 };
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
+use aruna_core::structs::execution::job::record_rows::PendingNeed;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::user::id::UserId;
 
@@ -18,10 +19,11 @@ use super::admission_race::{commit_receipt, commit_with, config, envelope, rows,
 use super::terminal::{node_context, physical, reserve_execution, seed_family};
 use super::{admit_launch, cancel_family};
 use crate::jobs::lifecycle::LifecycleError;
+use crate::jobs::lifecycle::cancel::CancelRunsOperation;
 use crate::jobs::records::admit::Admission;
 use crate::jobs::records::append::{AppendRecordConfig, AppendRecordOperation, RecordOrigin};
 use crate::jobs::records::family::LoadFamilyOperation;
-use crate::tests::records::{Family, REALM, serve_job_record, user};
+use crate::tests::records::{Family, REALM, secret, serve_job_record, user};
 use aruna_core::metadata::protocol::MetadataTransportMessage;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_test_harness::jobs::read_job_record;
@@ -190,24 +192,57 @@ async fn promoted_cancel_stops() {
 }
 
 async fn store_cancel(ctx: &DriverContext, family: &Family) {
-    let outcome = drive(
-        AppendRecordOperation::new(AppendRecordConfig {
-            realm_id: REALM,
-            local_node_id: family.target.public(),
-            record: JobRecordFrame::new(family.sign(
-                &family.holder,
-                JobFamilyRecord::Cancel(family.cancel(&family.spec())),
-            ))
-            .unwrap(),
-            local: None,
-            origin: RecordOrigin::Peer(family.holder.public()),
-            now_ms: 5_000,
-        }),
-        ctx,
+    let cancel = JobFamilyRecord::Cancel(family.cancel(&family.spec()));
+    let cancel = family.sign(&family.holder, cancel);
+    let admission = append_record(ctx, family, cancel).await;
+    assert_eq!(admission, Admission::Authentic);
+}
+
+/// Appends `record` at the target as its publisher sent it.
+async fn append_record(
+    ctx: &DriverContext,
+    family: &Family,
+    record: JobRecordEnvelope,
+) -> Admission {
+    let append = AppendRecordOperation::new(AppendRecordConfig {
+        realm_id: REALM,
+        local_node_id: family.target.public(),
+        origin: RecordOrigin::Peer(record.published_by),
+        record: JobRecordFrame::new(record).unwrap(),
+        local: None,
+        now_ms: 5_000,
+    });
+    drive(append, ctx).await.unwrap().admission
+}
+
+#[tokio::test]
+async fn second_alias_stops() {
+    // A second holder admitted the request under its own alias and signed the cancel for that
+    // one. The executor admits the cancel only once the pulled spec of that alias is here.
+    let family = Family::new([53u8; 32]);
+    let (_dir, ctx) = node_context(&family, &family.target).await;
+    let receipt = seed_family(&ctx, &family).await;
+    reserve_execution(&ctx, &family, &receipt).await;
+    let spec = family.spec_for(JobId::from_bytes([47u8; 16]), secret(2).public());
+    let cancel = family.sign(&secret(2), JobFamilyRecord::Cancel(family.cancel(&spec)));
+    let spec = family.sign(&secret(2), JobFamilyRecord::Spec(Box::new(spec)));
+
+    let waiting = append_record(&ctx, &family, cancel.clone()).await;
+    let need = PendingNeed::Evidence(JobRecordKind::Spec);
+    assert_eq!(waiting, Admission::Pending(need));
+    assert!(!flagged(&ctx).await);
+    let pulled = append_record(&ctx, &family, spec).await;
+    assert_eq!(pulled, Admission::Authentic);
+    let again = append_record(&ctx, &family, cancel).await;
+    assert_eq!(again, Admission::Duplicate);
+    let serving = Some((family.target.public(), REALM));
+    drive(
+        CancelRunsOperation::new(family.family(), serving, 5_000),
+        &ctx,
     )
     .await
-    .unwrap();
-    assert_eq!(outcome.admission, Admission::Authentic);
+    .expect("the runs stop");
+    assert!(flagged(&ctx).await);
 }
 
 #[tokio::test]
@@ -390,7 +425,6 @@ async fn unrecorded_deletion_kept() {
     // delete records it again; a holder records it before the run goes.
     use crate::jobs::job::reads::tests::delete_owned_run;
     use crate::jobs::store::RunDelete;
-    use crate::tests::records::secret;
     use aruna_core::structs::execution::job::input::{ComputeResources, ExecutionSpec, JobPayload};
     use aruna_core::structs::execution::job::local::JobRecord;
     use aruna_test_harness::jobs::insert_job;
