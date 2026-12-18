@@ -414,9 +414,11 @@ async fn listing_marks_stale() {
     let kpis = &listed[0]["registration"]["payload"]["kpis"];
     assert_eq!(kpis["groups"], serde_json::Value::Null);
     assert_eq!(kpis["live_datasets"], 3);
+    assert_eq!(listed[0]["totals"], serde_json::Value::Null);
     let path = Path(realm_id().to_string());
     let one = body(get_realm(State(state.clone()), path).await.unwrap()).await;
     assert_eq!(one["stale"], true);
+    assert_eq!(one["totals"], serde_json::Value::Null);
     // A renewal with fresh KPIs clears the mark.
     state.store.register(&realm_id(), &entry(now), now).unwrap();
     let none = Query(RealmsQuery::default());
