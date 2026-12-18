@@ -16,6 +16,7 @@ use crate::plugins::rows::page_call;
 use crate::plugins::rows::read_call;
 use crate::plugins::rows::tests::{page_result, values_result};
 use crate::plugins::test_support::edit_work;
+use aruna_core::install_work::task_key;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_runner::driver::drive;
 use aruna_test_harness::plugins::Fixture;
@@ -814,7 +815,7 @@ fn reserve_decisions() {
     };
     let stored = values_result(vec![Some(encode(&row).unwrap())]);
     assert_eq!(conflict.next(stored), Err(WorkError::Conflict));
-    // A new row writes its index and itself.
+    // A new row writes its index, itself and its open index row.
     let mut fresh = ReserveWork {
         proposed: Some(Box::new(row.clone())),
         phase: ReservePhase::Reading,
@@ -823,11 +824,30 @@ fn reserve_decisions() {
     let Next::Call(IoCall::Write(rows)) = fresh.next(values_result(vec![None])).unwrap() else {
         panic!("a new row is written");
     };
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
+    let key = row_key(install.install_id, &call(0)).unwrap();
+    assert_eq!(rows[2], open_row(install.install_id, &row, &key));
     assert_eq!(
         fresh.next(IoResult::Done).unwrap(),
         Next::Done((row, Reserve::Fresh))
     );
+}
+
+#[test]
+fn former_indexes_deleted() {
+    let install = sample_install(Ulid::from_parts(1, 1));
+    let mut former = proposed(&install, 1);
+    former.account = UserId::local(Ulid::from_parts(9, 9), install.account.realm_id);
+    let mut replace = reserve((&install, &call(0)), proposed(&install, 1), None).unwrap();
+    replace.first().unwrap();
+    let keys = [
+        index_key(install.install_id, former.work_id),
+        open_key(install.install_id, former.work_id),
+    ];
+    let keys = keys.map(|key| (PLUGIN_WORK_KEYSPACE, key));
+    let stored = values_result(vec![Some(encode(&former).unwrap())]);
+    let deleted = Next::Call(delete_call(keys.into()));
+    assert_eq!(replace.next(stored), Ok(deleted));
 }
 
 // A pruned task goes with its task row in the same delete, and each work counts once however
@@ -854,7 +874,12 @@ fn task_row_pruned() {
     let task = task_key(install.install_id, work_id);
     assert_eq!(
         deleted,
-        vec![index_key(install.install_id, work_id), key, task]
+        vec![
+            index_key(install.install_id, work_id),
+            open_key(install.install_id, work_id),
+            key,
+            task,
+        ]
     );
     assert_eq!(prune.next(IoResult::Done), Ok(Next::Done(1)));
 }
@@ -933,6 +958,83 @@ fn change_applies_once() {
     settled.state = WorkState::Settled;
     WorkChange::Dispatched(job(2)).apply(&mut settled);
     assert_eq!((settled.state, settled.job), (WorkState::Settled, None));
+}
+
+/// The open index row of `work` stored under `key`.
+fn open_row(install_id: Ulid, work: &WorkRow, key: &[u8]) -> Row {
+    let open = open_key(install_id, work.work_id);
+    row(PLUGIN_WORK_KEYSPACE, open, key.to_vec())
+}
+
+#[test]
+fn open_until_notified() {
+    let mut work = proposed(&sample_install(Ulid::from_parts(1, 1)), 1);
+    for state in [
+        WorkState::Reserved,
+        WorkState::Dispatched,
+        WorkState::Settled,
+    ] {
+        work.state = state;
+        assert!(work.is_open(), "{state:?} and not notified");
+    }
+    work.notified = true;
+    assert!(!work.is_open());
+    work.cancel = true;
+    assert!(work.is_open(), "its cancel is open");
+}
+
+// Every change of an open work writes its open index row with it; a closed work has none until a
+// cancel opens it again.
+#[test]
+fn changes_mark_open() {
+    let install_id = Ulid::from_parts(1, 1);
+    let mut work = proposed(&sample_install(install_id), 1);
+    work.state = WorkState::Dispatched;
+    let changed = |work: &WorkRow, change: WorkChange| {
+        let mut update = update_work((install_id, work.work_id), change);
+        update.first().unwrap();
+        let [by_index, by_key] = found(b"key", work);
+        update.next(by_index).unwrap();
+        let Next::Call(IoCall::Write(rows)) = update.next(by_key).unwrap() else {
+            panic!("the changed row is written");
+        };
+        rows
+    };
+    let open = open_row(install_id, &work, b"key");
+    let summary = Box::new(Summary::of(FinalState::Succeeded));
+    for change in [
+        WorkChange::Dispatched(job(1)),
+        WorkChange::Reopened,
+        WorkChange::Settled(summary, 5),
+        WorkChange::Cancelling(job(1)),
+    ] {
+        assert_eq!(changed(&work, change)[1..], [open.clone()]);
+    }
+    (work.state, work.notified) = (WorkState::Settled, true);
+    assert_eq!(changed(&work, WorkChange::Reopened).len(), 1);
+    let cancelled = changed(&work, WorkChange::Cancelling(job(1)));
+    assert_eq!(cancelled[1..], [open]);
+}
+
+#[test]
+fn open_rows_paged() {
+    let mut works = open_works();
+    let page = |after| page_call(PLUGIN_WORK_KEYSPACE, vec![WORK_OPEN], after, 1_000);
+    assert_eq!(works.first(), Ok(Next::Call(page(None))));
+    let indexes = vec![
+        (b"o1".to_vec(), b"w1".to_vec()),
+        (b"o2".to_vec(), b"w2".to_vec()),
+    ];
+    let read = works.next(page_result(indexes, Some(b"o2".to_vec())));
+    let keys = [b"w1", b"w2"].map(|key| (PLUGIN_WORK_KEYSPACE, key.to_vec()));
+    assert_eq!(read, Ok(Next::Call(read_call(keys.into()))));
+    // A work deleted since its index row was read is left out.
+    let next = works.next(values_result(vec![Some(b"1".to_vec()), None]));
+    assert_eq!(next, Ok(Next::Call(page(Some(b"o2".to_vec())))));
+    works.next(page_result(Vec::new(), None)).unwrap();
+    let done = works.next(values_result(Vec::new()));
+    let found = vec![(b"w1".to_vec(), b"1".to_vec())];
+    assert_eq!(done, Ok(Next::Done(found)));
 }
 
 #[test]

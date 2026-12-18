@@ -119,6 +119,7 @@ async fn cancel_stops_job() {
 }
 
 mod operations {
+    use aruna_core::install_work::{index_key, open_key, task_key};
     use aruna_core::structs::execution::job::local::JobRecord;
     use serde_json::json;
 
@@ -232,7 +233,9 @@ mod operations {
     #[test]
     fn settle_skips_running() {
         let mut settle = SettleWork::new(5);
-        assert!(is_child(&settle.first()));
+        // The pass reads only the open works.
+        let read = Next::Call(IoCall::child(open_works()));
+        assert_eq!(settle.first(), Ok(read));
         assert!(is_child(&settle.next(scanned(&[dispatched()]))));
         let running = settle.next(no_record());
         // A missing record settles as gone, so the row takes that summary.
@@ -302,6 +305,28 @@ mod operations {
         retire.first().unwrap();
         assert!(is_child(&retire.next(scanned(&[task]))));
         assert_eq!(retire.next(deleted()), Ok(Next::Done(0)));
+    }
+
+    // The settled task of a removed install goes with every row it has.
+    #[test]
+    fn retire_drops_task() {
+        let mut task = task_row();
+        (task.state, task.notified) = (WorkState::Settled, true);
+        let ids = (fixtures::install().install_id, task.work_id);
+        let keys = [
+            index_key(ids.0, ids.1),
+            open_key(ids.0, ids.1),
+            key_of(&task),
+            task_key(ids.0, ids.1),
+        ];
+        let keys = keys.map(|key| (PLUGIN_WORK_KEYSPACE, key));
+        let delete = Next::Call(IoCall::child(delete_rows(keys.into())));
+        let mut config = fixtures::config(&fixtures::install(), json!({}));
+        config.installs.clear();
+        let mut retire = RetireWork::new(&config, 5);
+        retire.first().unwrap();
+        assert_eq!(retire.next(scanned(&[task])), Ok(delete));
+        assert_eq!(retire.next(deleted()), Ok(Next::Done(1)));
     }
 
     #[test]

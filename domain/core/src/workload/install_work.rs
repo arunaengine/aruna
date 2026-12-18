@@ -21,6 +21,8 @@ use crate::user::id::UserId;
 /// Row kinds of the work keyspace: the work by install and identity, and its identity by work id.
 pub const WORK_ROW: u8 = b'w';
 pub const WORK_INDEX: u8 = b'i';
+/// Row kind that names the work as the index does, kept only while [`WorkRow::is_open`].
+pub const WORK_OPEN: u8 = b'o';
 
 /// What names one work across calls: the run and the ordinal of the call that started it, so a
 /// rerun of that run gets the same work back.
@@ -191,6 +193,11 @@ impl WorkRow {
             settled_ms: None,
         }
     }
+
+    /// Whether a pass still has to act on the work: not settled, not notified or a cancel open.
+    pub fn is_open(&self) -> bool {
+        self.state != WorkState::Settled || !self.notified || self.cancel
+    }
 }
 
 pub fn row_key(install_id: Ulid, identity: &Identity) -> Result<Vec<u8>, IoError> {
@@ -209,6 +216,11 @@ pub fn index_key(install_id: Ulid, work_id: Ulid) -> Vec<u8> {
         &work_id.to_bytes(),
     ]
     .concat()
+}
+
+/// The key that marks work `work_id` open.
+pub fn open_key(install_id: Ulid, work_id: Ulid) -> Vec<u8> {
+    [&[WORK_OPEN][..], &install_id.to_bytes(), &work_id.to_bytes()].concat()
 }
 
 /// A read of one row of the work keyspace.
@@ -248,6 +260,11 @@ impl WorkLookup {
     pub fn ask(&self) -> IoCall {
         let index = index_key(self.install_id, self.work_id);
         work_read(index)
+    }
+
+    /// The key that marks the work open.
+    pub fn open_key(&self) -> Vec<u8> {
+        open_key(self.install_id, self.work_id)
     }
 
     pub fn take(&mut self, answer: IoResult) -> Result<Found, IoError> {
@@ -297,6 +314,16 @@ pub struct TaskRow {
 /// The key of work `work_id`'s task row.
 pub fn task_key(install_id: Ulid, work_id: Ulid) -> Vec<u8> {
     [&[TASK_ROW][..], &install_id.to_bytes(), &work_id.to_bytes()].concat()
+}
+
+/// Every key of work `work_id` stored under `key`: its two indexes, its row and a task's row.
+pub fn work_keys(install_id: Ulid, work_id: Ulid, key: Vec<u8>) -> [Vec<u8>; 4] {
+    [
+        index_key(install_id, work_id),
+        open_key(install_id, work_id),
+        key,
+        task_key(install_id, work_id),
+    ]
 }
 
 /// Where a task row is read and written.
