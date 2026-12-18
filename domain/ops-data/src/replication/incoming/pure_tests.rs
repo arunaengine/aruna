@@ -881,7 +881,9 @@ fn missing_archive_released() {
     use aruna_core::structs::storage::blob::{ArchiveKey, CopyOwner};
     use aruna_core::structs::storage::encryption::BucketKeyRef;
     use aruna_core::structs::storage::format::PithosLayout;
-    use aruna_core::structs::storage::usage::{global_shard_key, shard_for_archive, shard_for_hash};
+    use aruna_core::structs::storage::usage::{
+        global_shard_key, shard_for_archive, shard_for_hash,
+    };
     let layout = PithosLayout {
         stored_size: 300,
         metadata_digest: [6; 32],
