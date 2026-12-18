@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::info_topics;
+use super::topic_rows;
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
 use aruna_core::keyspaces::EVENT_LOG_KEYSPACE;
@@ -424,7 +424,7 @@ fn local_writers(
     let db = OptimisticTxDatabase::builder(database_path).open()?;
     // Runs before the repair writes: a newer release's graph is not this release's to change.
     super::node_layout::refuse_newer(super::node_layout::stored_layout(&db)?)?;
-    let state = info_topics::persisted_node_state(&db)?
+    let state = topic_rows::persisted_node_state(&db)?
         .ok_or_else(|| ExplorerError::Refused("node has no stored identity".to_string()))?;
     let node_id = iroh::SecretKey::from_bytes(&state.net_secret_key).public();
     let mut writers = BTreeMap::from([(*node_id.as_bytes(), "this node".to_string())]);

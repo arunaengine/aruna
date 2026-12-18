@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::info_topics::{self, InfoRows};
+use super::topic_rows::{self, InfoRows};
 use super::node_layout::{refuse_newer, stored_layout};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
@@ -60,7 +60,7 @@ fn purge_output(
     // Opening takes the store lock, so this refuses while the node runs.
     let db = OptimisticTxDatabase::builder(Path::new(database_path)).open()?;
     refuse_newer(stored_layout(&db)?)?;
-    let realm_id = info_topics::node_realm(&db)?
+    let realm_id = topic_rows::node_realm(&db)?
         .ok_or_else(|| ExplorerError::Refused("node has no realm".to_string()))?;
     let held = sync_path.exists()
         && FjallStorage::open(sync_path)?
@@ -76,7 +76,7 @@ fn purge_output(
         usage: &usage,
         outbox: &outbox,
     };
-    let cleanup = info_topics::topic_rows(&db, &[topic], rows, |record| {
+    let cleanup = topic_rows::topic_rows(&db, &[topic], rows, |record| {
         record.target.sync_topic_id(realm_id, &record.placement) == topic
     })?;
     // A run that removed the topic before its rows were durable repeats to remove the rows.
@@ -116,14 +116,14 @@ fn purge_output(
     // The node rows go first and durably, so an interrupted purge still finds the topic.
     if held {
         (output.ops_deleted, output.fanout_deleted) =
-            info_topics::purge_topics(sync_path, &cleanup.topics)?;
+            topic_rows::purge_topics(sync_path, &cleanup.topics)?;
     }
     Ok(output)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::info_topics::tests::{genesis, node, outbox};
+    use super::super::topic_rows::tests::{genesis, node, outbox};
     use super::super::tests::{node_state, read, write};
     use super::*;
     use aruna_core::document::DocumentTarget;
@@ -174,8 +174,8 @@ mod tests {
             ],
         );
         let (gone, stay) = (
-            info_topics::cursor_key(&purged),
-            info_topics::cursor_key(&kept),
+            topic_rows::cursor_key(&purged),
+            topic_rows::cursor_key(&kept),
         );
         write(
             &path,
@@ -221,7 +221,7 @@ mod tests {
         let cursors = read(&store.path, APPLIED_OPS_KEYSPACE);
         assert_eq!(
             cursors.into_keys().collect::<Vec<_>>(),
-            vec![info_topics::cursor_key(&store.kept)]
+            vec![topic_rows::cursor_key(&store.kept)]
         );
     }
 
@@ -256,7 +256,7 @@ mod tests {
     fn retry_removes_rows() {
         // A crash after the topic went but before its rows were durable leaves only the rows.
         let store = two_topics();
-        info_topics::purge_topics(&store.sync, &[store.purged]).unwrap();
+        topic_rows::purge_topics(&store.sync, &[store.purged]).unwrap();
 
         let output = run(&store, &store.purged.to_string(), true).unwrap();
 

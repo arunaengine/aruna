@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::error::CliError;
-use crate::migrate::node_layout::FJALL_MARKER;
+use crate::repair::node_layout::FJALL_MARKER;
 use aruna_config::identity::IdentityStore;
 use aruna_config::settings::read_settings;
 use aruna_config::{Config, SetupError, resolve_config};

@@ -40,7 +40,7 @@ SMALL_DOMAINS = {
     "frontends/api-core/src/server": "grouped shared-prefix domain",
     "frontends/api-core/src/tests": "coherent ownership scope",
     "apps/doctor/src/explorer": "grouped shared-prefix domain",
-    "apps/doctor/src/migrate": "grouped shared-prefix domain",
+    "apps/doctor/src/repair": "grouped shared-prefix domain",
     "apps/node/src/compute_setup": "coherent ownership scope",
     "runtime/blob/src/blob/pithos": "grouped shared-prefix domain",
     "runtime/compute/src/executor/apptainer": "grouped shared-prefix domain",

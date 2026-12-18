@@ -199,11 +199,11 @@ pub(super) mod tests {
 
     const REALM: RealmId = RealmId([3u8; 32]);
 
-    pub(in crate::migrate) fn node(seed: u8) -> aruna_core::id::NodeId {
+    pub(in crate::repair) fn node(seed: u8) -> aruna_core::id::NodeId {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
     }
 
-    pub(in crate::migrate) fn genesis(storage: &FjallStorage, topic_id: TopicId) {
+    pub(in crate::repair) fn genesis(storage: &FjallStorage, topic_id: TopicId) {
         let signer = Ed25519Signer::from_bytes(&[5u8; 32]);
         let genesis = TopicGenesis {
             event_type_id: "test".to_string(),
@@ -220,7 +220,7 @@ pub(super) mod tests {
             .unwrap();
     }
 
-    pub(in crate::migrate) fn outbox(target: DocumentTarget) -> Vec<u8> {
+    pub(in crate::repair) fn outbox(target: DocumentTarget) -> Vec<u8> {
         let change = DocumentChange {
             base: None,
             current: DocumentSyncRevision {

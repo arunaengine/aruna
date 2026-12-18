@@ -7,8 +7,8 @@ use crate::bundle::{CONFIG_KEYSPACE, CONTENT_KEYSPACE, MANIFEST_KEYSPACE, NODE_K
 use crate::bundle::{check_bundle, config_root, content_root};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
-use crate::migrate::floor_repair::clock_floor;
-use crate::migrate::node_layout::{refuse_newer, stored_layout};
+use crate::repair::floor_repair::clock_floor;
+use crate::repair::node_layout::{refuse_newer, stored_layout};
 use crate::storage::{
     ImportKeyspaceState, ensure_target_path, keyspace_name, publish_dir, staging_dir, sync_dir,
     sync_dirs,
