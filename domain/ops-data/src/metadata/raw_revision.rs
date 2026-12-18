@@ -74,8 +74,6 @@ enum PrepareStage {
     Base(Ulid, Ulid),
     /// The events after the base event, with the base event itself.
     Rebuild(MetadataEventRecord),
-    /// Every event up to this one, for a document without cached state.
-    Initial,
 }
 
 /// The raw state after `event` and whether the graph must be rebuilt from it. The state the
@@ -132,24 +130,13 @@ impl PrepareRawOperation {
                 let read = (EVENT_LOG_KEYSPACE, event_log_key(document_id, start));
                 Ok(Next::Call(IoCall::Read(vec![read])))
             }
-            None => match &event.payload {
-                MetadataEventPayload::Scaffold { .. } | MetadataEventPayload::RoCrate { .. } => {
-                    let mut budget = RawLoadBudget::default();
-                    budget.inspect(event_size(event)?)?;
-                    budget.accept()?;
-                    let events = vec![event.clone()];
-                    self.initial(&events)
-                }
-                _ => {
-                    self.stage = PrepareStage::Initial;
-                    let until = event.event_id;
-                    Ok(Next::Call(self.events(
-                        None,
-                        until,
-                        RawLoadBudget::default(),
-                    )))
-                }
-            },
+            None => {
+                let mut budget = RawLoadBudget::default();
+                budget.inspect(event_size(event)?)?;
+                budget.accept()?;
+                let events = vec![event.clone()];
+                self.initial(&events)
+            }
         }
     }
 
@@ -178,7 +165,7 @@ impl Operation for PrepareRawOperation {
 
     fn next(&mut self, result: IoResult) -> PlanTurn {
         let document_id = self.event.record.document_id;
-        match std::mem::replace(&mut self.stage, PrepareStage::Initial) {
+        match std::mem::replace(&mut self.stage, PrepareStage::State) {
             PrepareStage::State => {
                 let state = result.child::<Option<RawRevisionState>, RawReadError>()??;
                 self.decide(state)
@@ -223,10 +210,6 @@ impl Operation for PrepareRawOperation {
                 })?;
                 let rebuild = next.revision.is_some();
                 Ok(Next::Done(RawEventPlan::new(&self.event, next, rebuild)?))
-            }
-            PrepareStage::Initial => {
-                let events = result.child::<Vec<MetadataEventRecord>, RawReadError>()??;
-                self.initial(&events)
             }
         }
     }
