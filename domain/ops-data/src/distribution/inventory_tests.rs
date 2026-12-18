@@ -109,7 +109,7 @@ async fn counts_versions_heads() {
 
 #[tokio::test]
 async fn reference_records_root() {
-    // A received reference leaves its source root for a later coordinator to check.
+    // A reference leaves its source root for a later coordinator to check.
     use aruna_core::structs::execution::source_connector::SourceConnectorKind;
     use aruna_core::structs::storage::distribution::source_root::SourceRoot;
     let (_dir, handle) = open();
@@ -120,15 +120,14 @@ async fn reference_records_root() {
             public_config: BTreeMap::from([("bucket".to_string(), "bakrep".to_string())]),
             namespace: None,
         },
-        probe_path: "a.fa".to_string(),
-        probe_config: BTreeMap::new(),
+        object_config: BTreeMap::new(),
     };
     let mut update = put("a", 1, 1, 10);
     change_mut(&mut update).root = Some(entry.clone());
     assert!(apply(&handle, update).await.unwrap());
     let key = root_key(set(), &entry.root.digest().unwrap());
     let stored = get(&handle, SOURCE_ROOT_KEYSPACE, key).await.unwrap();
-    assert_eq!(RootEntry::from_bytes(&stored).unwrap(), entry);
+    assert_eq!(SourceRoot::from_bytes(&stored).unwrap(), entry.root);
 }
 
 #[tokio::test]
