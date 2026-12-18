@@ -347,13 +347,11 @@ mod tests {
             let bytes = beat.to_bytes().unwrap();
             let edited = crate::testing::mutated(&bytes, edit.0, edit.1, edit.2);
             match NodeHeartbeat::from_bytes(&edited) {
-                Ok(_) if edited.len() < bytes.len() => {
-                    proptest::prop_assert!(false, "a cut heartbeat decoded");
-                }
                 Ok(decoded) if edited.len() > bytes.len() => {
                     proptest::prop_assert_eq!(decoded, beat);
                 }
                 Ok(decoded) => {
+                    proptest::prop_assert_eq!(edited.len(), bytes.len());
                     let encoded = decoded.to_bytes().unwrap();
                     // Padded varints only shrink.
                     proptest::prop_assert!(encoded.len() <= edited.len());
