@@ -589,6 +589,7 @@ fn register_rows(
         version_written(guards.binding.as_ref(), &entry.target_key, added, true).map(|change| {
             InventoryChange {
                 feed: guards.search,
+                root: version.source_binding().and_then(RootEntry::of),
                 ..change
             }
         });

@@ -713,7 +713,11 @@ impl WriteReferenceOperation {
             generation,
             entry: entry_of(&version, referenced_bytes),
         };
-        let inventory = version_written(self.binding.as_ref(), &write.key, added, true);
+        let mut inventory = version_written(self.binding.as_ref(), &write.key, added, true);
+        if let Some(change) = inventory.as_mut() {
+            // This member checks the source root when it takes the range back.
+            change.root = version.source_binding().and_then(RootEntry::of);
+        }
         let usage = UsageCounterUpdate::for_group(
             write.group_id,
             UsageDelta {

@@ -836,6 +836,46 @@ async fn reference_releases_observation() {
         usage
     );
 }
+
+// A reference written on a member records its source root, as a received one does.
+#[tokio::test]
+async fn reference_records_root() {
+    use crate::distribution::test_record::{binding, record};
+    use crate::distribution::test_store::{install, range};
+    use aruna_core::keyspaces::{DISTRIBUTION_KEYSPACE, SOURCE_ROOT_KEYSPACE};
+    use aruna_core::structs::storage::distribution::source_root::{SourceRoot, root_key};
+
+    let (_tempdir, context) = test_context();
+    let (snapshot, stored) = record(true);
+    let (set_id, group_id) = (snapshot.set_id(), snapshot.config.owner_group);
+    // Member 2 of the test set coordinates the key "object.txt".
+    let mut bucket = seeded_bucket(group_id);
+    bucket.distribution = Some(binding(&snapshot, 2, 5));
+    let rows = [
+        (DISTRIBUTION_KEYSPACE, set_id.to_bytes().to_vec(), stored),
+        (
+            S3_BUCKET_KEYSPACE,
+            b"bucket-a".to_vec(),
+            bucket.to_bytes().unwrap(),
+        ),
+    ];
+    for (key_space, key, value) in rows {
+        aruna_runner::testing::write_value(&context.storage_handle, key_space, key, value).await;
+    }
+    install(&context.storage_handle, set_id, &[range(1, "", None)]).await;
+
+    guarded(&context, group_id, None, None).await.unwrap();
+
+    let root = SourceRoot {
+        kind: SourceConnectorKind::S3,
+        public_config: connector().source_config().into_iter().collect(),
+        namespace: None,
+    };
+    let key = root_key(set_id, &root.digest().unwrap());
+    let found = read_value(&context, SOURCE_ROOT_KEYSPACE, key).await;
+    assert_eq!(SourceRoot::from_bytes(&found.unwrap()).unwrap(), root);
+}
+
 fn pure_write() -> WriteReferenceOperation {
     let realm_id = RealmId::from_bytes([6u8; 32]);
     let metadata = SourceMetadata {
