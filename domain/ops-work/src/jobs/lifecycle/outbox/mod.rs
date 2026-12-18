@@ -8,7 +8,7 @@ pub mod timers;
 
 use std::time::Duration;
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{
     Effect, EffectGroup, GroupForm, JobRecordFrame, MAX_RECORD_HOLDERS, NetEffect,
 };
@@ -18,14 +18,21 @@ use aruna_core::events::{
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::FAMILY_OUTBOX_KEYSPACE;
 use aruna_core::operation::Operation;
-use aruna_core::structs::execution::job::family::{JobFamilyRecord, JobRecordKey};
+use aruna_core::structs::execution::job::family::{JobFamilyRecord, JobRecordKey, JobRecordKind};
 use aruna_core::structs::execution::job::record_keys::record_key;
 use aruna_core::structs::execution::job::record_rows::{OutboxEntry, from_bytes, to_bytes};
+use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::task::{TaskEffect, TaskKey};
 use tracing::{debug, warn};
 
 use super::LifecycleError;
+use super::cancel::CancelRunsOperation;
+use crate::jobs::records::RecordStoreError;
+use crate::jobs::records::admit::Admission;
+use crate::jobs::records::append::{
+    AppendOutcome, AppendRecordConfig, AppendRecordOperation, RecordOrigin,
+};
 use aruna_core::metadata::protocol::{
     MetadataTransportMessage, decode_message, encode_message, metadata_request,
 };
@@ -56,6 +63,9 @@ pub struct PublishRecordConfig {
     pub key: JobRecordKey,
     /// The spec the record binds, offered with it to a holder that holds no spec of the family.
     pub attached: Vec<JobRecordFrame>,
+    /// This node and its realm, and the pass's time, for the cancel of a cancelled family.
+    pub serving: (NodeId, RealmId),
+    pub now_ms: u64,
 }
 
 /// What one offer of a queued record left behind.
@@ -71,7 +81,8 @@ pub enum PublishOutcome {
 }
 
 /// One queued record offered to the family holders at once. The entry is cleared only
-/// after every current holder durably accepted it; an unreachable family keeps it queued.
+/// after every current holder durably accepted it; an unreachable family keeps it queued, and so
+/// does a cancelled one until the runs here were stopped.
 #[derive(Debug, PartialEq)]
 pub struct PublishRecordOperation {
     config: PublishRecordConfig,
@@ -82,11 +93,27 @@ pub struct PublishRecordOperation {
     clearing: bool,
     spec_needed: bool,
     stale: bool,
+    /// Set while a cancel the holders answered with is checked and obeyed here.
+    stopping: Option<Stopping>,
+}
+
+/// A family the holders report as cancelled.
+#[derive(Debug, PartialEq)]
+struct Stopping {
+    /// The holders that have the record; they count as delivered once the runs stopped.
+    published: Vec<NodeId>,
+    /// The cancel records to check here, each with the holder that sent it.
+    cancels: Vec<(NodeId, Box<JobRecordFrame>)>,
+    /// Whether one was admitted here, so the runs are being stopped.
+    admitted: bool,
+    /// Whether one may still be admitted later, which keeps the entry queued.
+    undecided: bool,
 }
 
 /// What the asked holders answered together.
 enum Answers {
     Published(Vec<NodeId>),
+    Cancelled(Stopping),
     Rejected(NodeId, JobRecordRejection),
     Unavailable,
 }
@@ -103,6 +130,9 @@ impl Operation for PublishRecordOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<PublishOutcome>, LifecycleError> {
+        if let Some(stopping) = self.stopping.take() {
+            return self.obey(stopping, result);
+        }
         match result {
             IoResult::Values(values) => {
                 let Some(Some(value)) = values.into_iter().next() else {
@@ -117,6 +147,7 @@ impl Operation for PublishRecordOperation {
             }
             IoResult::Group(GroupEvent::Finished { results }) => match self.answers(results) {
                 Answers::Published(holders) => self.delivered_to(holders),
+                Answers::Cancelled(stopping) => self.check_cancel(stopping),
                 Answers::Rejected(holder, reason) => self.rejected(holder, reason),
                 Answers::Unavailable => {
                     debug!("No family holder accepted the record yet");
@@ -147,6 +178,7 @@ impl PublishRecordOperation {
             clearing: false,
             spec_needed: false,
             stale: false,
+            stopping: None,
         }
     }
 
@@ -245,6 +277,7 @@ impl PublishRecordOperation {
     /// may simply be stale, so the next drain can resolve the current set again.
     fn answers(&self, results: Vec<GroupResult>) -> Answers {
         let mut published = Vec::new();
+        let mut cancels = Vec::new();
         let mut rejected = None;
         for (holder, result) in self.asked.iter().copied().zip(results) {
             let GroupResult::Done(event) = result else {
@@ -265,6 +298,13 @@ impl PublishRecordOperation {
                 Ok(MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) }) => {
                     published.push(holder);
                 }
+                Ok(MetadataTransportMessage::CancelledJobRecord { cancel })
+                    if cancel.envelope().kind() == JobRecordKind::Cancel
+                        && cancel.envelope().family() == self.config.key.family =>
+                {
+                    published.push(holder);
+                    cancels.push((holder, cancel));
+                }
                 Ok(MetadataTransportMessage::ForwardedJobRecord {
                     result: Err(JobRecordRejection::NotHolder),
                 })
@@ -284,10 +324,80 @@ impl PublishRecordOperation {
                 }
             }
         }
+        if !cancels.is_empty() {
+            return Answers::Cancelled(Stopping {
+                published,
+                cancels,
+                admitted: false,
+                undecided: false,
+            });
+        }
         match (published.is_empty(), rejected) {
             (false, _) => Answers::Published(published),
             (true, Some((holder, reason))) => Answers::Rejected(holder, reason),
             (true, None) => Answers::Unavailable,
+        }
+    }
+
+    /// Appends the next cancel record here, which checks its signature and that a holder of the
+    /// family signed it. Without an admitted one nothing is stopped.
+    fn check_cancel(
+        &mut self,
+        mut stopping: Stopping,
+    ) -> Result<Next<PublishOutcome>, LifecycleError> {
+        let Some((holder, record)) = stopping.cancels.pop() else {
+            return match stopping.undecided {
+                true => self.store(),
+                false => self.delivered_to(stopping.published),
+            };
+        };
+        let (local_node_id, realm_id) = self.config.serving;
+        let append = AppendRecordOperation::new(AppendRecordConfig {
+            realm_id,
+            local_node_id,
+            record: *record,
+            local: None,
+            origin: RecordOrigin::Peer(holder),
+            now_ms: self.config.now_ms,
+        });
+        self.stopping = Some(stopping);
+        Ok(Next::Call(IoCall::child(append)))
+    }
+
+    /// Stops the runs here once a cancel was admitted. The entry goes only after that; a failed
+    /// stop keeps it, so the next drain pass offers the record and stops the runs again.
+    fn obey(
+        &mut self,
+        mut stopping: Stopping,
+        result: IoResult,
+    ) -> Result<Next<PublishOutcome>, LifecycleError> {
+        if stopping.admitted {
+            return match result.child::<(), IoError>()? {
+                Ok(()) => self.delivered_to(stopping.published),
+                Err(_) => self.store(),
+            };
+        }
+        match result.child::<AppendOutcome, RecordStoreError>()? {
+            Ok(AppendOutcome {
+                admission: Admission::Authentic | Admission::Duplicate,
+                ..
+            }) => {
+                let (family, serving) = (self.config.key.family, Some(self.config.serving));
+                let stop = CancelRunsOperation::new(family, serving, self.config.now_ms);
+                stopping.admitted = true;
+                self.stopping = Some(stopping);
+                Ok(Next::Call(IoCall::child(stop)))
+            }
+            // A record refused for good is not obeyed and leaves the delivery as it is.
+            Ok(AppendOutcome {
+                admission: Admission::Rejected(_),
+                ..
+            }) => self.check_cancel(stopping),
+            answer => {
+                debug!(?answer, "A holder's cancel record is not admitted here yet");
+                stopping.undecided = true;
+                self.check_cancel(stopping)
+            }
         }
     }
 
@@ -350,8 +460,13 @@ impl PublishRecordOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::records::{Family, node};
+    use crate::tests::records::{Family, REALM, node};
+    use aruna_core::calls::ChildOutcome;
+    use aruna_core::structs::execution::job::family::JobRecordError;
+    use aruna_core::structs::execution::job::record_rows::PendingNeed;
     use aruna_core::types::Value;
+
+    type Step = Result<Next<PublishOutcome>, LifecycleError>;
 
     fn config(family: &Family, holders: Vec<NodeId>) -> PublishRecordConfig {
         let envelope = family.sign(
@@ -367,6 +482,8 @@ mod tests {
             record: Box::new(JobRecordFrame::new(envelope).expect("record frame")),
             key,
             attached: Vec::new(),
+            serving: (family.target.public(), REALM),
+            now_ms: 5,
         }
     }
 
@@ -407,11 +524,15 @@ mod tests {
         let reply = MetadataTransportMessage::ForwardedJobRecord {
             result: Err(reason),
         };
+        replied(holder, &reply)
+    }
+
+    fn replied(holder: NodeId, reply: &MetadataTransportMessage) -> GroupResult {
         GroupResult::Done(Box::new(Event::Net(NetEvent::MetadataAnswer(Box::new(
             MetadataAnswer {
                 peer: holder,
                 elapsed: Duration::ZERO,
-                result: Ok(encode_message(&reply).expect("reply encodes")),
+                result: Ok(encode_message(reply).expect("reply encodes")),
             },
         )))))
     }
@@ -499,6 +620,122 @@ mod tests {
             asked(offer)[..holders.len() - MAX_RECORD_HOLDERS],
             holders[MAX_RECORD_HOLDERS..]
         );
+    }
+
+    /// A publish that offered its record to node 10 and got `reply`.
+    fn answered(
+        family: &Family,
+        reply: &MetadataTransportMessage,
+    ) -> (PublishRecordOperation, Step) {
+        let mut operation = PublishRecordOperation::new(config(family, vec![node(10)]));
+        operation.first().expect("outbox read");
+        operation.next(stored(&entry(0, 0))).expect("offer");
+        let results = vec![replied(node(10), reply)];
+        let next = operation.next(IoResult::Group(GroupEvent::Finished { results }));
+        (operation, next)
+    }
+
+    fn cancel_frame(family: &Family) -> JobRecordFrame {
+        let cancel = JobFamilyRecord::Cancel(family.cancel(&family.spec()));
+        JobRecordFrame::new(family.sign(&family.holder, cancel)).expect("record frame")
+    }
+
+    /// A publish whose holder answered with the family's cancel and whose append of that record
+    /// ended in `admission`.
+    fn cancelled(family: &Family, admission: Admission) -> (PublishRecordOperation, Step) {
+        let record = cancel_frame(family);
+        let outcome = AppendOutcome {
+            key: record.envelope().key(),
+            digest: [0; 32],
+            admission,
+            admitted: 0,
+            deferred: false,
+        };
+        let reply = MetadataTransportMessage::CancelledJobRecord {
+            cancel: Box::new(record.clone()),
+        };
+        let (mut operation, next) = answered(family, &reply);
+        let append = AppendRecordOperation::new(AppendRecordConfig {
+            realm_id: REALM,
+            local_node_id: family.target.public(),
+            record,
+            local: None,
+            origin: RecordOrigin::Peer(node(10)),
+            now_ms: 5,
+        });
+        assert_eq!(next, Ok(Next::Call(IoCall::child(append))));
+        let next = operation.next(child(Ok::<_, RecordStoreError>(outcome)));
+        (operation, next)
+    }
+
+    fn child<T, E>(result: Result<T, E>) -> IoResult
+    where
+        T: Send + std::fmt::Debug + PartialEq + 'static,
+        E: Send + std::fmt::Debug + PartialEq + 'static,
+    {
+        IoResult::Child(ChildOutcome::new(result))
+    }
+
+    /// Whether `step` writes the entry back with no holder delivered.
+    fn keeps_entry(step: &Step) -> bool {
+        let Ok(Next::Call(IoCall::Write(rows))) = step else {
+            return false;
+        };
+        let kept = from_bytes::<OutboxEntry>(&rows[0].2).expect("outbox entry decodes");
+        kept.delivered.is_empty()
+    }
+
+    // The executor stores the holder's cancel and stops its runs before the entry goes. A failed
+    // stop keeps the entry, so the next pass offers the record again.
+    #[test]
+    fn stops_before_clearing() {
+        let family = Family::new([14u8; 32]);
+        let serving = Some((family.target.public(), REALM));
+        let stop = || IoCall::child(CancelRunsOperation::new(family.family(), serving, 5));
+        for admission in [Admission::Authentic, Admission::Duplicate] {
+            let (mut operation, next) = cancelled(&family, admission);
+            assert_eq!(next, Ok(Next::Call(stop())));
+            let cleared = operation.next(child(Ok::<_, IoError>(())));
+            assert!(matches!(cleared, Ok(Next::Call(IoCall::Delete(_)))));
+            let done = operation.next(IoResult::Done);
+            assert_eq!(done, Ok(Next::Done(PublishOutcome::Cleared)));
+        }
+        let (mut operation, next) = cancelled(&family, Admission::Authentic);
+        assert_eq!(next, Ok(Next::Call(stop())));
+        let failed = operation.next(child(Err::<(), _>(IoError::Unfinished)));
+        assert!(keeps_entry(&failed), "{failed:?}");
+        let done = operation.next(IoResult::Done);
+        assert_eq!(done, Ok(Next::Done(PublishOutcome::Queued)));
+    }
+
+    // A cancel that is not admitted here stops nothing. One refused for good leaves the delivery
+    // as it is, one that waits for its evidence keeps the entry, and another record is no cancel.
+    #[test]
+    fn unproven_cancel_ignored() {
+        let family = Family::new([15u8; 32]);
+        let refused = Admission::Rejected(JobRecordError::BadSignature);
+        let (_, next) = cancelled(&family, refused);
+        assert!(matches!(next, Ok(Next::Call(IoCall::Delete(_)))), "{next:?}");
+        let (_, next) = cancelled(&family, Admission::Pending(PendingNeed::HolderView));
+        assert!(keeps_entry(&next), "{next:?}");
+        let spec = config(&family, Vec::new()).record;
+        let foreign = Box::new(cancel_frame(&Family::new([16u8; 32])));
+        for cancel in [spec, foreign] {
+            let reply = MetadataTransportMessage::CancelledJobRecord { cancel };
+            let (_, next) = answered(&family, &reply);
+            assert!(keeps_entry(&next), "{next:?}");
+        }
+    }
+
+    // The answer for an uncancelled family clears the entry at once.
+    #[test]
+    fn accepted_record_clears() {
+        let family = Family::new([17u8; 32]);
+        let reply = MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) };
+        let (mut operation, next) = answered(&family, &reply);
+        assert!(matches!(next, Ok(Next::Call(IoCall::Delete(_)))), "{next:?}");
+        let done = operation.next(IoResult::Done);
+        assert_eq!(done, Ok(Next::Done(PublishOutcome::Cleared)));
     }
 
     #[test]

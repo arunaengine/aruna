@@ -280,6 +280,8 @@ impl DrainOutboxOperation {
             record: Box::new(frame),
             key: record_key,
             attached: Vec::new(),
+            serving: (local, self.realm_id),
+            now_ms: self.now_ms,
         };
         match launch {
             Some(key) => self.read_bundled(Phase::Launch(Box::new(config)), key),
