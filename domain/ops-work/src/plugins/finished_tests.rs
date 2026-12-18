@@ -13,13 +13,12 @@ use serde_json::json;
 use super::*;
 use crate::plugins::host::calls::call_intent;
 use crate::plugins::rows::tests::child_result;
-use crate::plugins::rows::tests::page_result;
 use crate::plugins::rows::tests::values_result;
 use crate::plugins::runs::{list_runs, save_run};
 use crate::plugins::submit::WorkRequest;
 use crate::plugins::test_support::{edit_work, install_as, install_request, request, scope};
 use crate::plugins::work::{prune_work, read_work, summary_of};
-use aruna_core::install_work::FinalState;
+use aruna_core::install_work::{FinalState, open_key};
 use aruna_runner::testing::seed_bucket;
 use aruna_test_harness::plugins::Fixture;
 use aruna_test_harness::plugins::{path, ready};
@@ -110,6 +109,8 @@ async fn delivers_after_success() {
     // Delivered once: a later pass admits nothing more.
     assert_eq!(notify(&fixture).await, 0);
     assert_eq!(finish_runs(&fixture, &install).await, expected);
+    // The delivered work is no longer open, so no pass reads its row again.
+    assert_eq!(drive(open_works(), &fixture.ctx).await, Ok(Vec::new()));
 }
 
 #[tokio::test]
@@ -260,6 +261,12 @@ fn settled_work() -> (WorkRow, [IoResult; 2]) {
     (row, answers)
 }
 
+/// The delete of the open index row of work `work_id`.
+fn closing(work_id: Ulid) -> IoCall {
+    let open = open_key(Ulid::from_parts(1, 1), work_id);
+    delete_call(vec![(PLUGIN_WORK_KEYSPACE, open)])
+}
+
 #[test]
 fn notify_marks_once() {
     let (row, [by_index, by_key]) = settled_work();
@@ -271,6 +278,9 @@ fn notify_marks_once() {
     };
     let written: WorkRow = decode(&rows[0].2).unwrap();
     assert!(written.notified);
+    // The open index row goes in the same transaction.
+    let closed = Next::Call(closing(row.work_id));
+    assert_eq!(plan.next(IoResult::Done).unwrap(), closed);
     assert_eq!(plan.next(IoResult::Done).unwrap(), Next::Done(true));
     // A notified work is left alone.
     let (mut done, _) = settled_work();
@@ -284,11 +294,26 @@ fn notify_marks_once() {
 }
 
 #[test]
+fn cancelled_stays_open() {
+    let (mut row, [by_index, _]) = settled_work();
+    row.cancel = true;
+    let mut plan = NotifyWork::new(Ulid::from_parts(1, 1), row.work_id, None);
+    plan.next(by_index).unwrap();
+    let stored = values_result(vec![Some(encode(&row).unwrap())]);
+    assert!(matches!(
+        plan.next(stored),
+        Ok(Next::Call(IoCall::Write(_)))
+    ));
+    assert_eq!(plan.next(IoResult::Done), Ok(Next::Done(true)));
+}
+
+#[test]
 fn drop_needs_held() {
     let (row, [by_index, by_key]) = settled_work();
     let mut plan = DropCompletion {
         lookup: WorkLookup::new(Ulid::from_parts(1, 1), row.work_id),
         audit: Vec::new(),
+        closed: None,
         dropped: None,
     };
     plan.next(by_index).unwrap();
@@ -296,6 +321,8 @@ fn drop_needs_held() {
         plan.next(by_key).unwrap(),
         Next::Call(IoCall::Write(_))
     ));
+    let closed = Next::Call(closing(row.work_id));
+    assert_eq!(plan.next(IoResult::Done).unwrap(), closed);
     let Next::Done(dropped) = plan.next(IoResult::Done).unwrap() else {
         panic!("the drop answers the row");
     };
@@ -303,6 +330,7 @@ fn drop_needs_held() {
     let mut gone = DropCompletion {
         lookup: WorkLookup::new(Ulid::from_parts(1, 1), row.work_id),
         audit: Vec::new(),
+        closed: None,
         dropped: None,
     };
     assert_eq!(
@@ -322,14 +350,21 @@ fn work_row_of(install: &PluginInstall, row: &WorkRow) -> (Vec<u8>, Vec<u8>) {
     (key, encode(row).unwrap())
 }
 
+/// The open works the pass read: the one `row`.
+fn opened(install: &PluginInstall, row: &WorkRow) -> IoResult {
+    child_result(Ok::<_, StoreError>(vec![work_row_of(install, row)]))
+}
+
 #[test]
 fn due_after_success() {
     let install = crate::plugins::work::tests::sample_install(Ulid::from_parts(1, 1));
     let (row, _) = settled_work();
     let mut due = completions(&install);
-    assert!(matches!(due.first(), Ok(Next::Call(IoCall::Page { .. }))));
-    let page = page_result(vec![work_row_of(&install, &row)], None);
-    assert!(matches!(due.next(page), Ok(Next::Call(IoCall::Child(_)))));
+    // The pass reads only the open works.
+    let read = Next::Call(IoCall::child(open_works()));
+    assert_eq!(due.first(), Ok(read));
+    let found = due.next(opened(&install, &row));
+    assert!(matches!(found, Ok(Next::Call(IoCall::Child(_)))));
     let succeeded = child_result(Ok::<_, String>(Some(RunState::Succeeded)));
     let Next::Done(found) = due.next(succeeded).unwrap() else {
         panic!("the last row ends the pass");
@@ -345,16 +380,15 @@ fn failed_run_waits() {
     let install = crate::plugins::work::tests::sample_install(Ulid::from_parts(1, 1));
     let (row, _) = settled_work();
     let mut due = completions(&install);
-    due.next(page_result(vec![work_row_of(&install, &row)], None))
-        .unwrap();
+    due.next(opened(&install, &row)).unwrap();
     let failed = child_result(Ok::<_, String>(Some(RunState::Failed)));
     assert_eq!(due.next(failed), Ok(Next::Done(Vec::new())));
     // A row already notified needs no read of its run.
     let mut told = row;
     told.notified = true;
     let mut due = completions(&install);
-    let page = page_result(vec![work_row_of(&install, &told)], None);
-    assert_eq!(due.next(page), Ok(Next::Done(Vec::new())));
+    let next = due.next(opened(&install, &told));
+    assert_eq!(next, Ok(Next::Done(Vec::new())));
 }
 
 mod notify_pass {

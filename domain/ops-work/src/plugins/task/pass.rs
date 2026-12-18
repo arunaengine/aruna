@@ -16,8 +16,8 @@ use ulid::Ulid;
 
 use super::super::check::CallError;
 use super::super::install::{config_answer, config_call};
-use super::super::rows::{Rows, StoreError, decode, scan_rows};
-use super::super::work::{WorkChange, install_at, update_work, work_scan};
+use super::super::rows::{Rows, StoreError, decode};
+use super::super::work::{WorkChange, install_at, open_works, update_work};
 use super::cancel::CancelTask;
 use super::send::SendTask;
 use super::settle::{Followup, SettleTask, Settled};
@@ -119,7 +119,7 @@ impl Operation for SettleTasks {
                     .map_err(|error| StoreError::Message(error.to_string()))?;
                 self.config = Some(Arc::new(config));
                 self.phase = PassPhase::Scan;
-                Ok(Next::Call(IoCall::child(scan_rows(work_scan()))))
+                Ok(Next::Call(IoCall::child(open_works())))
             }
             PassPhase::Scan => {
                 self.rows = result.child::<Rows, StoreError>()??.into();

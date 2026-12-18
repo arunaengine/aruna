@@ -20,10 +20,11 @@ use ulid::Ulid;
 
 use super::intents::{intent_scan, undone_keys};
 use super::rows::{
-    Row, Scan, StoreError, decode, delete_call, done, encode, mapped_child, read_call, row, values,
+    Row, Rows, Scan, StoreError, decode, delete_call, done, encode, mapped_child, read_call, row,
+    values,
 };
 use super::runs::{Admission, RunError, audit_rows, event_run, read_run};
-use super::work::{work_scan, work_state};
+use super::work::{open_works, work_state};
 use aruna_core::install_work::{Found, WorkKind, WorkLookup, WorkRow, WorkState};
 
 /// Marks a settled work notified, with the `job_finished` run it starts admitted in the same
@@ -33,6 +34,8 @@ pub struct NotifyWork {
     work_id: Ulid,
     lookup: WorkLookup,
     admission: Option<Admission>,
+    /// The index row that goes after the write, unless the work is still open.
+    closed: Option<Vec<u8>>,
     phase: NotifyPhase,
 }
 
@@ -49,6 +52,7 @@ impl NotifyWork {
             work_id,
             lookup: WorkLookup::new(install_id, work_id),
             admission: run.map(Admission::new),
+            closed: None,
             phase: NotifyPhase::Looking,
         }
     }
@@ -92,6 +96,7 @@ impl Operation for NotifyWork {
                     return Ok(Next::Done(false));
                 }
                 stored.notified = true;
+                self.closed = (!stored.is_open()).then(|| self.lookup.open_key());
                 let work = row(PLUGIN_WORK_KEYSPACE, key, encode(&stored)?);
                 match &self.admission {
                     Some(admission) => {
@@ -114,7 +119,10 @@ impl Operation for NotifyWork {
             }
             NotifyPhase::Writing => {
                 done(answer)?;
-                Ok(Next::Done(true))
+                Ok(match self.closed.take() {
+                    Some(open) => Next::Call(delete_call(vec![(PLUGIN_WORK_KEYSPACE, open)])),
+                    None => Next::Done(true),
+                })
             }
         }
     }
@@ -240,6 +248,7 @@ pub fn drop_completion(
     Ok(DropCompletion {
         lookup: WorkLookup::new(install_id, work_id),
         audit: audit_rows(audit)?,
+        closed: None,
         dropped: None,
     })
 }
@@ -248,6 +257,8 @@ pub fn drop_completion(
 pub struct DropCompletion {
     lookup: WorkLookup,
     audit: Vec<Row>,
+    /// The index row that goes after the write, unless the work is still open.
+    closed: Option<Vec<u8>>,
     dropped: Option<Box<WorkRow>>,
 }
 
@@ -266,6 +277,10 @@ impl Operation for DropCompletion {
     fn next(&mut self, answer: IoResult) -> Result<Next<WorkRow>, RunError> {
         if let Some(row) = self.dropped.take() {
             done(answer)?;
+            if let Some(open) = self.closed.take() {
+                self.dropped = Some(row);
+                return Ok(Next::Call(delete_call(vec![(PLUGIN_WORK_KEYSPACE, open)])));
+            }
             return Ok(Next::Done(*row));
         }
         let (key, mut stored) = match self.lookup.take(answer)? {
@@ -277,6 +292,7 @@ impl Operation for DropCompletion {
             return Err(RunError::NotHeld);
         }
         stored.notified = true;
+        self.closed = (!stored.is_open()).then(|| self.lookup.open_key());
         let mut rows = vec![row(PLUGIN_WORK_KEYSPACE, key, encode(&stored)?)];
         rows.append(&mut self.audit);
         self.dropped = Some(Box::new(stored));
@@ -319,7 +335,6 @@ pub struct DueCompletions {
     config: Arc<RealmConfigDocument>,
     local: NodeId,
     now_ms: u64,
-    scan: Scan,
     rows: VecDeque<(Vec<u8>, Vec<u8>)>,
     current: Option<Box<Candidate>>,
     due: Vec<NotifyWork>,
@@ -332,7 +347,6 @@ impl DueCompletions {
             config,
             local,
             now_ms,
-            scan: work_scan(),
             rows: VecDeque::new(),
             current: None,
             due: Vec::new(),
@@ -384,18 +398,13 @@ impl Operation for DueCompletions {
     }
 
     fn first(&mut self) -> Result<Next<Self::Output>, StoreError> {
-        Ok(Next::Call(self.scan.ask()))
+        Ok(Next::Call(IoCall::child(open_works())))
     }
 
     fn next(&mut self, answer: IoResult) -> Result<Next<Self::Output>, StoreError> {
         let Some(candidate) = self.current.take() else {
-            return match self.scan.take(answer)? {
-                Some(rows) => {
-                    self.rows = rows.into();
-                    self.advance()
-                }
-                None => Ok(Next::Call(self.scan.ask())),
-            };
+            self.rows = answer.child::<Rows, StoreError>()??.into();
+            return self.advance();
         };
         let state = answer
             .child::<Option<RunState>, String>()?
