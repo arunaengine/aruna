@@ -1,4 +1,4 @@
-//! Applies pending Git merges at startup and every minute, then removes old Git objects.
+//! Applies pending Git merges at startup and every minute.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -9,7 +9,6 @@ use aruna_scheduler::shutdown::Shutdown;
 use tracing::warn;
 
 use aruna_core::git::GitNode;
-use aruna_ops_data::git::cleanup::remove_objects;
 use aruna_ops_data::git::pending::drain_merges;
 use aruna_runner::driver::{DriverContext, drive, node_routing};
 
@@ -27,9 +26,6 @@ pub fn spawn_drain(context: Arc<DriverContext>, shutdown: &Shutdown) {
             };
             if let Err(error) = drive(drain_merges(&node), &context).await {
                 warn!(%error, "Pending Git merges not drained");
-            }
-            if let Err(error) = drive(remove_objects(node.ids), &context).await {
-                warn!(%error, "Old Git objects not removed");
             }
             tokio::select! {
                 _ = token.cancelled() => return,

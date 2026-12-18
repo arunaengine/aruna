@@ -12,11 +12,9 @@ use aruna_core::git_state::{Ancestry, Projection, ProjectionInputs};
 use aruna_core::metadata::MetadataEvent;
 use aruna_core::operation::{Operation, SubOperation, boxed_suboperation};
 use aruna_core::user::id::UserId;
-use bytes::Bytes;
 use ulid::Ulid;
 
 use super::GitError;
-use super::objects::Blob;
 
 fn store_call(call: GitCall) -> IoCall {
     IoCall::from(Effect::Git(Box::new(call)))
@@ -35,11 +33,6 @@ pub(super) fn configured_call(document_id: Ulid) -> IoCall {
 /// Asks whether another run holds the document's repository.
 pub(super) fn busy_call(document_id: Ulid) -> IoCall {
     store_call(GitCall::Busy(document_id))
-}
-
-/// Reads `blob` to its end, stopping once it holds more than `limit` bytes.
-pub(super) fn collect_call(blob: Blob, limit: u64) -> IoCall {
-    store_call(GitCall::Collect { blob, limit })
 }
 
 fn answer(result: IoResult) -> Result<GitAnswer, GitError> {
@@ -68,14 +61,6 @@ pub(super) fn git_flag(result: IoResult) -> Result<bool, GitError> {
 /// Whether a [`configured_call`] reached a Git store; a node without one answers `Failed`.
 pub(super) fn has_store(result: IoResult) -> Result<bool, GitError> {
     Ok(!matches!(answer(result)?, GitAnswer::Failed(_)))
-}
-
-/// The bytes of a [`collect_call`].
-pub(super) fn collected(result: IoResult) -> Result<Bytes, GitError> {
-    match answer(result)? {
-        GitAnswer::Collected(bytes) => Ok(bytes),
-        _ => Err(GitError::Unavailable),
-    }
 }
 
 pub(super) fn metadata_event(result: IoResult) -> Result<MetadataEvent, GitError> {

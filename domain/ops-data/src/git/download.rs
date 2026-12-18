@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
-use aruna_core::git::{GitPack, GitPackRecord, GitRecord, StoredObject, git_pack_key};
+use aruna_core::git::{GitPack, GitPackRecord, StoredObject, git_pack_key};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::GIT_PACK_KEYSPACE;
 use aruna_core::operation::Operation;
@@ -18,9 +18,7 @@ use bytes::Bytes;
 use ulid::Ulid;
 
 use super::access::Repository;
-use super::calls::{
-    child_member, collect_call, collected, group_call, group_results, member_outcome,
-};
+use super::calls::{child_member, group_call, group_results, member_outcome};
 use super::lfs::{PermitObjectOperation, locate};
 use super::objects::{self, Blob};
 use super::{GitError, publish, records};
@@ -296,42 +294,18 @@ impl OpenBlobOperation {
     }
 }
 
-/// The bytes of a pack `owner` names first. A pack this node still keeps only as an object
-/// from before packs moved into Fjall is moved there once and replicated.
-pub(super) fn pack_bytes(
-    node: Option<NodeId>,
-    document: &Document,
-    pack: &GitPack,
-    owner: &GitRecord,
-) -> PackBytesOperation {
+/// The stored bytes of `pack`; one that has not reached this holder yet is unavailable.
+pub(super) fn pack_bytes(document: &Document, pack: &GitPack) -> PackBytesOperation {
     PackBytesOperation {
-        node,
-        document: document.clone(),
+        document_id: document.document_id,
         pack: pack.clone(),
-        owner: owner.clone(),
-        step: PackStep::Stored,
-        bytes: None,
     }
 }
 
 #[derive(Debug, PartialEq)]
 pub(super) struct PackBytesOperation {
-    node: Option<NodeId>,
-    document: Document,
+    document_id: Ulid,
     pack: GitPack,
-    owner: GitRecord,
-    step: PackStep,
-    bytes: Option<Bytes>,
-}
-
-/// What the pending call of reading a pack answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PackStep {
-    Stored,
-    Copy,
-    Open,
-    Collect,
-    Publish,
 }
 
 impl Operation for PackBytesOperation {
@@ -340,51 +314,14 @@ impl Operation for PackBytesOperation {
 
     fn first(&mut self) -> Result<Next<Bytes>, GitError> {
         let digest = self.pack.digest().ok_or(GitError::Invalid)?;
-        let key = git_pack_key(self.document.document_id, &digest).to_vec();
+        let key = git_pack_key(self.document_id, &digest).to_vec();
         let load = records::load::<GitPackRecord>(GIT_PACK_KEYSPACE, key);
         Ok(Next::Call(IoCall::child(load)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Bytes>, GitError> {
-        match self.step {
-            PackStep::Stored => {
-                if let Some(stored) = result.child::<Option<GitPackRecord>, GitError>()?? {
-                    return Ok(Next::Done(stored.bytes));
-                }
-                self.step = PackStep::Copy;
-                let copy = objects::copy(&self.document, &self.pack.sha256);
-                Ok(Next::Call(IoCall::child(copy)))
-            }
-            PackStep::Copy => {
-                let object = result.child::<Option<StoredObject>, GitError>()??;
-                let object = object.ok_or(GitError::Unavailable)?;
-                let auth = super::project::author(self.owner.user_id);
-                self.step = PackStep::Open;
-                let read = open(self.node, &auth, &self.document, &object, &[]);
-                Ok(Next::Call(IoCall::child(read)))
-            }
-            PackStep::Open => {
-                let blob = result.child::<Blob, GitError>()??;
-                self.step = PackStep::Collect;
-                Ok(Next::Call(collect_call(blob, self.pack.size)))
-            }
-            PackStep::Collect => {
-                let bytes = collected(result)?;
-                // A longer stream was cut at the size, so it fails this check too.
-                if objects::describe_pack(&bytes).ok().as_ref() != Some(&self.pack) {
-                    return Err(GitError::Invalid);
-                }
-                let record = publish::pack_record(&self.owner, bytes.clone());
-                self.bytes = Some(bytes);
-                self.step = PackStep::Publish;
-                let stored = publish::publish_pack(self.node, &self.document, record);
-                Ok(Next::Call(IoCall::child(stored)))
-            }
-            PackStep::Publish => {
-                result.child::<(), GitError>()??;
-                Ok(Next::Done(self.bytes.take().ok_or(IoError::Unfinished)?))
-            }
-        }
+        let stored = result.child::<Option<GitPackRecord>, GitError>()??;
+        Ok(Next::Done(stored.ok_or(GitError::Unavailable)?.bytes))
     }
 }
 

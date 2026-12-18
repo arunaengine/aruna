@@ -413,11 +413,6 @@ pub enum GitCall {
     Configured(Ulid),
     /// Whether another run holds the document's repository right now.
     Busy(Ulid),
-    /// Reads a stream to its end, stopping once it holds more than `limit` bytes.
-    Collect {
-        blob: crate::stream::BackendStream<Result<Bytes, crate::stream::StreamError>>,
-        limit: u64,
-    },
     /// Runs a receive-pack request under a new push key that lasts as long as the run.
     Push {
         request: Box<GitRequest>,
@@ -484,7 +479,6 @@ pub enum GitAnswer {
     Ran(GitEvent),
     Configured(bool),
     Busy(bool),
-    Collected(Bytes),
     /// The answer of [`GitCall::Recent`] or [`GitCall::Last`].
     Projection(Option<Box<Projection>>),
     Ancestry(Ancestry),
