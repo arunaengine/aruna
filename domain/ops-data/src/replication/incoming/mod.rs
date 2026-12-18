@@ -15,7 +15,7 @@ use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, PATHS_INDEX_KEYSPACE};
 use aruna_core::managed_copy::ManagedCopyError;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::replication_protocol::{VersionReplicationManifest, VersionReplicationMessage};
-use aruna_core::rows::read_row;
+use aruna_core::rows::{read_row, values};
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
@@ -284,7 +284,8 @@ impl Operation for IncomingVersionOperation {
             State::Init => self.negotiate(),
             State::ReadDestinationBucket => self.accept_destination_bucket(result.values()?),
             State::ReadDestinationKey => self.accept_destination_key(result.value()?),
-            State::ReadExistingClaim => self.accept_existing_claim(result.value()?),
+            State::ReadExistingClaim => self.accept_existing_claim(values::<2>(result)?),
+            State::StatPendingCopy => self.accept_pending_stat(result.event()?),
             State::CreateDestinationBucket => self.accept_bucket_created(result.event()?),
             State::LoadDestinationRouting => self.accept_routing_loaded(result.event()?),
             State::ReadExistingVersion => self.accept_existing_version(result.value()?),
@@ -630,6 +631,7 @@ impl IncomingVersionOperation {
             IncomingVersionState::ReadDestinationBucket => "ReadDestinationBucket",
             IncomingVersionState::ReadDestinationKey => "ReadDestinationKey",
             IncomingVersionState::ReadExistingClaim => "ReadExistingClaim",
+            IncomingVersionState::StatPendingCopy => "StatPendingCopy",
             IncomingVersionState::CreateDestinationBucket => "CreateDestinationBucket",
             IncomingVersionState::LoadDestinationRouting => "LoadDestinationRouting",
             IncomingVersionState::ReadExistingVersion => "ReadExistingVersion",
@@ -1144,8 +1146,10 @@ enum IncomingVersionState {
     CreateDestinationBucket,
     LoadDestinationRouting,
     ReadExistingVersion,
-    /// Reads the claimed content hash of a pending version with the same id.
+    /// Reads the claimed hash and the pending location of a pending version with the same id.
     ReadExistingClaim,
+    /// Asks the backend whether the pending archive of that claim is still there.
+    StatPendingCopy,
     ReadReplacedBlob,
     /// Asks the backend whether the copy of a version with the same content is still there.
     StatReplacedCopy,
