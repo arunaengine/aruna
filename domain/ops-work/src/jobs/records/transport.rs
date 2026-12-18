@@ -56,6 +56,10 @@ pub struct ServeRecordOperation {
     paging: bool,
     rejected: Option<String>,
     accepted: Option<Box<Accepted>>,
+    /// Whether the record is a receipt or an update, whose publisher is the executor.
+    executing: bool,
+    /// The family's cancel, for the executor once the runs here were stopped.
+    cancel: Option<Box<JobRecordFrame>>,
     step: ServeStep,
 }
 
@@ -169,7 +173,12 @@ impl Operation for ServeRecordOperation {
                 }
             }
             ServeStep::Stopped => match result.child::<(), IoError>()? {
-                Ok(()) => self.accepted_ok(),
+                Ok(()) => match self.cancel.take() {
+                    Some(cancel) => Ok(Next::Done(MetadataTransportMessage::CancelledJobRecord {
+                        cancel,
+                    })),
+                    None => self.accepted_ok(),
+                },
                 // Left unacknowledged, the publisher retries and the retry stops the runs again.
                 Err(error) => {
                     warn!(error = %error, "Local runs of a cancelled family were not stopped");
@@ -233,6 +242,8 @@ impl ServeRecordOperation {
             now_ms,
             rejected,
             accepted: None,
+            executing: false,
+            cancel: None,
             step: ServeStep::Config,
         }
     }
@@ -344,6 +355,8 @@ impl ServeRecordOperation {
             paged,
             bound: Some(bound),
         }));
+        let kind = envelope.kind();
+        self.executing = matches!(kind, JobRecordKind::Receipt | JobRecordKind::Update);
         self.step = ServeStep::Append;
         let append = AppendRecordOperation::new(AppendRecordConfig {
             realm_id,
@@ -447,8 +460,11 @@ impl ServeRecordOperation {
 
     /// Admission may promote a pending cancel, and retries must reapply its side effect.
     fn cancels_read(&mut self, cancels: Vec<JobRecordEnvelope>) -> ServeNext {
-        if cancels.is_empty() {
+        let Some(cancel) = cancels.into_iter().next() else {
             return self.accepted_ok();
+        };
+        if self.executing {
+            self.cancel = JobRecordFrame::new(cancel).ok().map(Box::new);
         }
         let family = self.accepted()?.family;
         self.step = ServeStep::Stopped;
@@ -824,6 +840,66 @@ mod pure_tests {
             serve.next(stopped).unwrap(),
             Next::Done(MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) })
         );
+    }
+
+    /// The reply to the executor's `record` by a holder that stores `cancels` of its family.
+    fn reply(
+        family: &Family,
+        record: &JobRecordEnvelope,
+        cancels: &[JobRecordEnvelope],
+    ) -> MetadataTransportMessage {
+        let request = MetadataTransportMessage::ForwardJobRecord {
+            placement: family.placement,
+            attached: Vec::new(),
+            record: Box::new(JobRecordFrame::new(record.clone()).expect("bounded record")),
+        };
+        let mut serve = ServeRecordOperation::new(family.target.public(), request, serving(), 5);
+        serve.first().expect("the config is read");
+        let mut answer = child(Ok::<_, GetConfigError>(family.config.clone()));
+        loop {
+            match serve.next(answer).expect("the answer fits the step") {
+                Next::Done(reply) => return reply,
+                next => assert!(matches!(next, Next::Call(_)), "{next:?}"),
+            }
+            answer = match &serve.step {
+                ServeStep::Append => child(Ok::<_, RecordStoreError>(AppendOutcome {
+                    key: record.key(),
+                    digest: [0; 32],
+                    admission: Admission::Duplicate,
+                    admitted: 0,
+                    deferred: false,
+                })),
+                ServeStep::BoundSpec { .. } => {
+                    child(Ok::<_, FamilyReadError>(Vec::<JobRecordEnvelope>::new()))
+                }
+                ServeStep::BoundLaunch => IoResult::Values(vec![None]),
+                ServeStep::Cancels => child(Ok::<_, FamilyReadError>(cancels.to_vec())),
+                ServeStep::Stopped => child(Ok::<_, IoError>(())),
+                step => panic!("unexpected step {step:?}"),
+            };
+        }
+    }
+
+    // The executor of a cancelled family gets the cancel record back for a receipt and an update;
+    // another record, and every record of an uncancelled family, is answered as before.
+    #[test]
+    fn executor_gets_cancel() {
+        let family = Family::new([24u8; 32]);
+        let run = family.run(1, 0, PhysicalExecutionState::Running);
+        let (claim, receipt, update) = (&run[1], &run[4], &run[6]);
+        let cancel = JobFamilyRecord::Cancel(family.cancel(&family.spec()));
+        let cancel = family.sign(&family.holder, cancel);
+        let stored = [cancel.clone()];
+        let accepted = MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) };
+        for record in [receipt, update] {
+            let frame = JobRecordFrame::new(cancel.clone()).expect("bounded record");
+            let cancelled = MetadataTransportMessage::CancelledJobRecord {
+                cancel: Box::new(frame),
+            };
+            assert_eq!(reply(&family, record, &stored), cancelled);
+            assert_eq!(reply(&family, record, &[]), accepted);
+        }
+        assert_eq!(reply(&family, claim, &stored), accepted);
     }
 
     // The dashboard notice goes on to the cancels once recorded; another answer is refused.
