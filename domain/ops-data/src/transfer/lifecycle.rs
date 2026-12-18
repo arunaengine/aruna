@@ -103,11 +103,11 @@ impl Watermark {
 }
 
 /// What lifecycle passes keep between them: the set marker after which the next continues, and
-/// where the open source root sweep of each transfer goes on.
+/// how far the source check of each set's open transfers got, by set and transfer.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct LifecycleCursors {
     marker: Option<Vec<u8>>,
-    sweeps: BTreeMap<Ulid, Sweep>,
+    sweeps: BTreeMap<Ulid, BTreeMap<Ulid, Sweep>>,
 }
 
 /// One finished pass: when to look again, if work waits, and the cursors for the next.
@@ -117,12 +117,12 @@ pub(super) struct LifecyclePass {
     pub(super) cursors: LifecycleCursors,
 }
 
-/// What working on one set left: its state, the purge budget, and changed transfer sweeps.
+/// What working on one set left: its state, the purge budget, and its open transfers' sweeps.
 #[derive(Debug, PartialEq)]
 pub(super) struct Worked {
     left: Left,
     budget: usize,
-    sweeps: Vec<(Ulid, Option<Sweep>)>,
+    sweeps: BTreeMap<Ulid, Sweep>,
 }
 
 /// One bounded pass over the sets with open lifecycle work. It reads the next batch of sets
@@ -234,9 +234,9 @@ impl TendLifecycleOperation {
             self.step = PassStep::DropMarker;
             return Ok(Next::Call(IoCall::child(DeleteRowsOperation { deletes })));
         };
-        let sweeps = self.cursors.sweeps.clone();
+        let sweeps = self.cursors.sweeps.get(&set_id).cloned();
         let ids = (self.realm_id, self.local);
-        let work = SetWorkOperation::new(ids, set_id, self.budget, sweeps);
+        let work = SetWorkOperation::new(ids, set_id, self.budget, sweeps.unwrap_or_default());
         self.current = Some((key, seen, set_id));
         self.step = PassStep::Set;
         Ok(Next::Call(IoCall::child(work)))
@@ -253,12 +253,11 @@ impl TendLifecycleOperation {
             }
         };
         self.budget = worked.budget;
-        for (transfer_id, sweep) in worked.sweeps {
-            match sweep {
-                Some(sweep) => self.cursors.sweeps.insert(transfer_id, sweep),
-                None => self.cursors.sweeps.remove(&transfer_id),
-            };
-        }
+        // Only the transfers still open keep a sweep, so a finished one leaves none behind.
+        match worked.sweeps.is_empty() {
+            true => self.cursors.sweeps.remove(&set_id),
+            false => self.cursors.sweeps.insert(set_id, worked.sweeps),
+        };
         if worked.left == Left::Waiting {
             self.waiting = true;
             return self.next_set();
@@ -333,7 +332,7 @@ struct SetWorkOperation {
     scope: Option<SetScope>,
     parts: VecDeque<Part>,
     left: Left,
-    changed: Vec<(Ulid, Option<Sweep>)>,
+    kept: BTreeMap<Ulid, Sweep>,
 }
 
 /// What the pending call of one set's work answers.
@@ -379,7 +378,7 @@ impl Operation for SetWorkOperation {
                 let done = result.child::<Worked, PurgeError>()??;
                 self.left = self.left.and(done.left);
                 self.budget = done.budget;
-                self.changed.extend(done.sweeps);
+                self.kept.extend(done.sweeps);
                 self.next_part()
             }
         }
@@ -404,7 +403,7 @@ impl SetWorkOperation {
             scope: None,
             parts: VecDeque::new(),
             left: Left::Settled,
-            changed: Vec::new(),
+            kept: BTreeMap::new(),
         }
     }
 
@@ -478,7 +477,7 @@ impl SetWorkOperation {
             return Ok(Next::Done(Worked {
                 left: self.left,
                 budget: self.budget,
-                sweeps: std::mem::take(&mut self.changed),
+                sweeps: std::mem::take(&mut self.kept),
             }));
         };
         let scope = self.scope.clone().ok_or(IoError::Unfinished)?;
@@ -994,8 +993,8 @@ impl HandOverOperation {
 /// The watermark, the imports and the optional completion a former coordinator's fence names.
 type FenceParts = ([u8; 32], Vec<u8>, Option<Vec<u8>>);
 
-/// The new coordinator's side: complete once its copy reached the fenced watermark and every
-/// source root it holds references of is checked.
+/// The new coordinator's side: complete once its copy reached the fenced watermark and the
+/// sources its references of the range point to answered here.
 #[derive(Debug, PartialEq)]
 struct TakeOverOperation {
     scope: SetScope,
@@ -1004,7 +1003,6 @@ struct TakeOverOperation {
     sweep: Option<Sweep>,
     step: TakeStep,
     fenced: Option<FenceParts>,
-    changed: Vec<(Ulid, Option<Sweep>)>,
 }
 
 /// What the pending call of a transfer take-over answers.
@@ -1059,15 +1057,16 @@ impl TakeOverOperation {
             sweep,
             step: TakeStep::Counters,
             fenced: None,
-            changed: Vec::new(),
         }
     }
 
     fn waiting(&mut self) -> Working {
+        let sweep = self.sweep.take();
+        let sweeps = sweep.map(|sweep| (self.open.transfer_id, sweep));
         Ok(Next::Done(Worked {
             left: Left::Waiting,
             budget: self.budget,
-            sweeps: std::mem::take(&mut self.changed),
+            sweeps: sweeps.into_iter().collect(),
         }))
     }
 
@@ -1106,22 +1105,47 @@ impl TakeOverOperation {
             warn!(%set_id, %transfer_id, "A transfer epoch is not above the range's versions");
             return self.waiting();
         }
-        // Every source root of what it applied must be readable here before it takes over.
-        let group_id = self.scope.snapshot.config.owner_group;
-        let check = RootsCheckOperation::new(self.scope.set_id, group_id, self.sweep.take());
+        // An earlier pass ended the check, and the fence keeps the range's references since.
+        if self.sweep.as_ref().is_some_and(|sweep| sweep.readable) {
+            return self.fetch_imports();
+        }
+        // Every source of what it applied must be readable here before it takes over.
+        let mut ranges = self.scope.snapshot.config.ranges.iter();
+        let Some(range) = ranges.find(|range| range.range_id == self.open.range_id) else {
+            return self.waiting();
+        };
+        let ids = (self.scope.set_id, self.scope.snapshot.config.owner_group);
+        let sweep = self.sweep.take();
+        let check = RootsCheckOperation::new(ids, self.scope.bucket(), range, sweep);
         self.step = TakeStep::Roots;
         Ok(Next::Call(IoCall::child(check)))
     }
 
     fn checked(&mut self, outcome: RootsOutcome) -> Working {
-        let transfer_id = self.open.transfer_id;
-        match &outcome {
-            RootsOutcome::Continue(sweep) => self.changed.push((transfer_id, Some(sweep.clone()))),
-            RootsOutcome::Done(_) => self.changed.push((transfer_id, None)),
+        let reason = match outcome {
+            RootsOutcome::Readable => {
+                self.sweep = Some(Sweep {
+                    readable: true,
+                    ..Sweep::default()
+                });
+                return self.fetch_imports();
+            }
+            RootsOutcome::Refused(reason) => Some(reason),
+            RootsOutcome::Continue(sweep) => {
+                let failure = sweep.failed.values().next();
+                let reason = failure.map(|failure| failure.reason.clone());
+                self.sweep = Some(sweep);
+                reason
+            }
+        };
+        if let Some(reason) = reason {
+            let (set_id, transfer_id) = (self.scope.set_id, self.open.transfer_id);
+            warn!(%set_id, %transfer_id, reason, "The transfer waits for an unreadable source");
         }
-        if outcome != RootsOutcome::Done(true) {
-            return self.waiting();
-        }
+        self.waiting()
+    }
+
+    fn fetch_imports(&mut self) -> Working {
         let (_, _, imports) = self.fenced.as_ref().ok_or(IoError::Unfinished)?;
         let Some(imports) = imports else {
             return self.complete();
@@ -1134,6 +1158,7 @@ impl TakeOverOperation {
         let Some(from) = from.map(|member| member.node_id) else {
             return self.waiting();
         };
+        let transfer_id = self.open.transfer_id;
         let range = (self.scope.set_id, self.open.range_id, transfer_id);
         let fetch = FetchImportsOperation::new(range, self.scope.local, from, jobs);
         self.step = TakeStep::Imports;
@@ -1556,7 +1581,7 @@ fn worked(left: Left, budget: usize) -> Next<Worked> {
     Next::Done(Worked {
         left,
         budget,
-        sweeps: Vec::new(),
+        sweeps: BTreeMap::new(),
     })
 }
 
@@ -2714,7 +2739,7 @@ mod tests {
         let settled = Worked {
             left: Left::Settled,
             budget: PURGE_PAGES,
-            sweeps: Vec::new(),
+            sweeps: BTreeMap::new(),
         };
         let answer = IoResult::Child(ChildOutcome::new(Ok::<_, PurgeError>(settled)));
         let space = DISTRIBUTION_LIFECYCLE_KEYSPACE;
