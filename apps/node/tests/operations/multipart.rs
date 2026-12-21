@@ -6,6 +6,7 @@ use aruna_blob::blob::BlobHandler;
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::calls::CallRun;
 use aruna_core::effects::{BlobEffect, Effect, StorageEffect};
+use aruna_core::egress::EgressPolicy;
 use aruna_core::events::{BlobEvent, Event, StorageEvent};
 use aruna_core::keyspaces::{
     BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
@@ -47,6 +48,7 @@ use aruna_storage::storage::memory::MemoryStorage;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{create_dir_all, exists, read_dir};
 use std::path::Path;
+use std::time::Duration;
 use tempfile::TempDir;
 use ulid::Ulid;
 
@@ -2116,11 +2118,13 @@ async fn s3_provider_flow() {
     .unwrap();
     assert_eq!(load().await, before - 1);
     let target = aborted.backend_upload.unwrap().location;
+    let guard = aruna_blob::egress::EgressGuard::new(EgressPolicy::loopback()).unwrap();
     let native = aruna_blob::s3::NativeMultipart::from_config(
         &config,
         &target.storage_bucket,
         &target.root,
-        None,
+        aruna_blob::s3::Transport::Direct(&guard),
+        Duration::from_secs(30),
     )
     .unwrap();
     assert_eq!(

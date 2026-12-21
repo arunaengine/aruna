@@ -22,6 +22,8 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::time::timeout;
 
 const DEFAULT_REGION: &str = "eu-central-1";
 /// A copy source names a key as a URL path: everything but unreserved characters and `/`.
@@ -43,20 +45,24 @@ pub struct NativeMultipart {
     client: Client,
     bucket: String,
     root: String,
+    /// Bounds the small reservation requests a write waits on.
+    control_timeout: Duration,
 }
 
 impl NativeMultipart {
-    /// Builds the client from an S3 backend's service config; tenant backends pass their guard.
+    /// Builds the client from an S3 backend's service config.
     pub fn from_config(
         config: &HashMap<String, String>,
         bucket: &str,
         root: &str,
-        guard: Option<&EgressGuard>,
+        transport: Transport<'_>,
+        control_timeout: Duration,
     ) -> Result<Self, BlobError> {
         Ok(Self {
-            client: config_client(config, guard)?,
+            client: config_client(config, transport)?,
             bucket: bucket.to_string(),
             root: root.to_string(),
+            control_timeout,
         })
     }
 
@@ -287,8 +293,10 @@ impl NativeMultipart {
             .metadata(RESERVATION, version)
             .body(ByteStream::from_static(b""))
             .send()
-            .boxed()
-            .await;
+            .boxed();
+        let Ok(put) = timeout(self.control_timeout, put).await else {
+            return Err(BlobError::WriteError("timed out reserving the path".into()));
+        };
         let Err(error) = put else {
             return Ok(());
         };
@@ -314,7 +322,13 @@ impl NativeMultipart {
     /// The empty reservation `path` holds now, if it holds one.
     async fn reservation(&self, path: &str) -> Result<Option<Reservation>, BlobError> {
         let head = self.client.head_object().bucket(&self.bucket);
-        let output = match head.key(self.key(path)).send().boxed().await {
+        let head = head.key(self.key(path)).send().boxed();
+        let Ok(head) = timeout(self.control_timeout, head).await else {
+            return Err(BlobError::ReadError(
+                "timed out reading the reservation".into(),
+            ));
+        };
+        let output = match head {
             Ok(output) => output,
             Err(error) if status(&error) == Some(404) => return Ok(None),
             Err(error) => {
@@ -344,8 +358,13 @@ impl NativeMultipart {
             return Ok(());
         };
         let delete = self.client.delete_object().bucket(&self.bucket);
-        let request = delete.key(self.key(path)).version_id(id);
-        let error = match request.send().boxed().await {
+        let request = delete.key(self.key(path)).version_id(id).send().boxed();
+        let Ok(deleted) = timeout(self.control_timeout, request).await else {
+            return Err(BlobError::DeleteError(
+                "timed out deleting the reservation".into(),
+            ));
+        };
+        let error = match deleted {
             Ok(_) => return Ok(()),
             Err(error) => error,
         };
@@ -466,6 +485,15 @@ impl NativeMultipart {
     }
 }
 
+/// The pooled connections an SDK client sends through, owned by one egress guard.
+#[derive(Clone, Copy, Debug)]
+pub enum Transport<'a> {
+    /// A tenant storage: every connection is screened against the egress policy.
+    Screened(&'a EgressGuard),
+    /// A node backend the operator configured, reached without the screen.
+    Direct(&'a EgressGuard),
+}
+
 pub async fn create_s3_client(
     endpoint: &str,
     region: Option<String>,
@@ -567,7 +595,7 @@ pub async fn ensure_bucket(
     bucket: &str,
     guard: &EgressGuard,
 ) -> Result<bool, BlobError> {
-    let client = config_client(config, Some(guard))?;
+    let client = config_client(config, Transport::Screened(guard))?;
     if head_bucket(&client, bucket).await? {
         return Ok(false);
     }
@@ -598,7 +626,7 @@ pub async fn bucket_exists(
     bucket: &str,
     guard: &EgressGuard,
 ) -> Result<bool, BlobError> {
-    head_bucket(&config_client(config, Some(guard))?, bucket).await
+    head_bucket(&config_client(config, Transport::Screened(guard))?, bucket).await
 }
 
 /// Deletes `bucket` only while it holds no object; answers whether it is gone. A missing
@@ -608,7 +636,7 @@ pub async fn delete_empty(
     bucket: &str,
     guard: &EgressGuard,
 ) -> Result<bool, BlobError> {
-    let client = config_client(config, Some(guard))?;
+    let client = config_client(config, Transport::Screened(guard))?;
     let listed = client.list_objects_v2().bucket(bucket).max_keys(1);
     let listed = listed.send().boxed().await;
     match listed {
@@ -632,7 +660,7 @@ pub async fn check_keys(
     config: &HashMap<String, String>,
     guard: &EgressGuard,
 ) -> Result<(), BlobError> {
-    let client = config_client(config, Some(guard))?;
+    let client = config_client(config, Transport::Screened(guard))?;
     let Err(error) = client.list_buckets().send().boxed().await else {
         return Ok(());
     };
@@ -685,10 +713,10 @@ fn required_key<'a>(config: &'a HashMap<String, String>, key: &str) -> Result<&'
     })
 }
 
-/// A client from an S3 backend's service config; tenant backends pass their guard.
+/// A client from an S3 backend's service config, sending through the guard's shared pool.
 fn config_client(
     config: &HashMap<String, String>,
-    guard: Option<&EgressGuard>,
+    transport: Transport<'_>,
 ) -> Result<Client, BlobError> {
     let endpoint = required_key(config, "endpoint")?;
     let credentials = Credentials::new(
@@ -705,21 +733,22 @@ fn config_client(
     let path_style = config
         .get("force_path_style")
         .is_none_or(|value| value.trim().parse::<bool>().unwrap_or(true));
+    let http = match transport {
+        Transport::Screened(guard) => guard
+            .sdk_client(endpoint)
+            .map_err(|error| BlobError::OperatorCreationFailed(error.to_string()))?,
+        Transport::Direct(guard) => guard.direct_sdk_client(),
+    };
     // Built without the shared config loader, so no environment or profile setting applies.
-    let mut builder = aws_sdk_s3::config::Builder::new()
+    let builder = aws_sdk_s3::config::Builder::new()
         .behavior_version(BehaviorVersion::latest())
         .region(Region::new(region))
         .credentials_provider(credentials)
         .endpoint_url(endpoint)
         .force_path_style(path_style)
         .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
-        .response_checksum_validation(ResponseChecksumValidation::WhenRequired);
-    if let Some(guard) = guard {
-        let client = guard
-            .sdk_client(endpoint)
-            .map_err(|error| BlobError::OperatorCreationFailed(error.to_string()))?;
-        builder = builder.http_client(client);
-    }
+        .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
+        .http_client(http);
     Ok(Client::from_conf(builder.build()))
 }
 
@@ -795,7 +824,11 @@ where
 mod tests {
     use super::*;
     use aws_sdk_s3::error::SdkError;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
+
+    const TIMEOUT: Duration = Duration::from_secs(30);
 
     // The AWS SDK only ships an HTTPS connector with `default-https-client`;
     // a ConstructionFailure here means it was dropped from the build.
@@ -877,7 +910,9 @@ mod tests {
             ("access_key_id".to_string(), "key".to_string()),
             ("secret_access_key".to_string(), "secret".to_string()),
         ]);
-        let native = NativeMultipart::from_config(&config, "bucket", "", Some(&guard)).unwrap();
+        let transport = Transport::Screened(&guard);
+        let native =
+            NativeMultipart::from_config(&config, "bucket", "", transport, TIMEOUT).unwrap();
         let errors = [
             native.create("a").await.unwrap_err(),
             native
@@ -893,6 +928,87 @@ mod tests {
             assert!(text.contains("status 403, code AccessDenied"), "{text}");
             assert!(!text.contains("leaked"), "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn reserve_times_out() {
+        // The provider accepts and never answers, so only the control timeout ends the write.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let guard = EgressGuard::new(aruna_core::egress::EgressPolicy::loopback()).unwrap();
+        let config = storage(format!("http://{addr}"));
+        let transport = Transport::Screened(&guard);
+        let short = Duration::from_millis(50);
+        let native = NativeMultipart::from_config(&config, "bucket", "", transport, short).unwrap();
+
+        let refused = BlobError::WriteError("timed out reserving the path".into());
+        assert_eq!(native.reserve("a", "v").await, Err(refused));
+        let unread = BlobError::ReadError("timed out reading the reservation".into());
+        assert_eq!(native.holds("a", "v").await, Err(unread));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn clients_share_connections() {
+        // Each write builds its own SDK client; the guard's pool must still reuse one connection.
+        let (endpoint, accepted) = keeping_alive().await;
+        let guard = EgressGuard::new(aruna_core::egress::EgressPolicy::loopback()).unwrap();
+        let config = storage(endpoint);
+        for bucket in ["first", "second", "third"] {
+            let transport = Transport::Screened(&guard);
+            let native = NativeMultipart::from_config(&config, bucket, "", transport, TIMEOUT);
+            assert_eq!(native.unwrap().holds("a", "v").await, Ok(false));
+            // Lets the finished connection return to the pool before the next request.
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    fn storage(endpoint: String) -> HashMap<String, String> {
+        HashMap::from([
+            ("endpoint".to_string(), endpoint),
+            ("region".to_string(), "us-east-1".to_string()),
+            ("access_key_id".to_string(), "key".to_string()),
+            ("secret_access_key".to_string(), "secret".to_string()),
+        ])
+    }
+
+    /// Answers every request with an empty 404 on a kept-alive connection; counts connections.
+    async fn keeping_alive() -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let (mut request, mut buffer) = (Vec::new(), vec![0u8; 8192]);
+                    while let Ok(read) = stream.read(&mut buffer).await
+                        && read > 0
+                    {
+                        request.extend_from_slice(&buffer[..read]);
+                        while let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            request.drain(..end + 4);
+                            let answer = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                            if stream.write_all(answer).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), accepted)
     }
 
     #[test]

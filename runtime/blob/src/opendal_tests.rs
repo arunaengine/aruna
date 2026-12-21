@@ -1158,7 +1158,11 @@ fn native_signs_alike() {
         ("access_key_id".to_string(), "key".to_string()),
         ("secret_access_key".to_string(), "secret".to_string()),
     ]));
-    let native = crate::s3::NativeMultipart::from_config(&config, "data", "/", None).unwrap();
+    let guard = test_guard();
+    let transport = crate::s3::Transport::Direct(&guard);
+    let timeout = std::time::Duration::from_secs(30);
+    let native = crate::s3::NativeMultipart::from_config(&config, "data", "/", transport, timeout);
+    let native = native.unwrap();
 
     assert_eq!(
         native.region().as_deref(),

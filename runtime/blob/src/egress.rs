@@ -47,6 +47,10 @@ pub struct EgressGuard {
     plain: reqwest::Client,
     /// Unscreened client of operator backends, owned here instead of opendal's process default.
     direct: reqwest::Client,
+    /// AWS SDK clients share these pools, so a provider request reuses an open connection
+    /// instead of paying DNS, TCP and a TLS handshake each time.
+    sdk_screened: SharedHttpClient,
+    sdk_direct: SharedHttpClient,
 }
 
 impl EgressGuard {
@@ -55,6 +59,10 @@ impl EgressGuard {
     }
 
     fn build(policy: EgressPolicy, lookup: Lookup) -> Result<Self, BlobLibError> {
+        let screen = ScreenedDns {
+            policy: policy.clone(),
+            lookup: lookup.clone(),
+        };
         Ok(Self {
             opendal: guarded_client(policy.clone(), lookup.clone(), None, READ_TIMEOUT)?,
             plain: guarded_client(
@@ -64,6 +72,8 @@ impl EgressGuard {
                 READ_TIMEOUT,
             )?,
             direct: reqwest::Client::new(),
+            sdk_screened: sdk_transport(Some(screen)),
+            sdk_direct: sdk_transport(None),
             lookup,
             policy,
         })
@@ -77,12 +87,12 @@ impl EgressGuard {
             .and_then(|url| url.host_str().map(str::to_string))
             .ok_or_else(|| EgressError::MissingHost(endpoint.to_string()))?;
         self.policy.check_host(&host)?;
-        Ok(aws_smithy_http_client::Builder::new()
-            .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
-            .build_with_resolver(ScreenedDns {
-                policy: self.policy.clone(),
-                lookup: self.lookup.clone(),
-            }))
+        Ok(self.sdk_screened.clone())
+    }
+
+    /// The unscreened AWS SDK http client of operator backends, pooled like `direct`.
+    pub fn direct_sdk_client(&self) -> SharedHttpClient {
+        self.sdk_direct.clone()
     }
 
     /// Replaces the transport opendal uses for data-plane requests *and* for the
@@ -299,6 +309,17 @@ fn guarded_client(
         .read_timeout(read_timeout)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .build()?)
+}
+
+/// A pooled AWS SDK http client; with a screen, every name it connects to resolves through it.
+fn sdk_transport(screen: Option<ScreenedDns>) -> SharedHttpClient {
+    let builder = aws_smithy_http_client::Builder::new()
+        .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT);
+    match screen {
+        Some(screen) => builder.build_with_resolver(screen),
+        None => builder.build_https(),
+    }
 }
 
 /// A hop may never weaken the transport the caller chose: once the original
