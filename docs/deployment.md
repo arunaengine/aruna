@@ -56,7 +56,7 @@ boot.
 
 | Use case | Tag |
 | --- | --- |
-| Persistent or production servers | Pinned release tag (`v3.0.0-alpha.210` or newer) from the [releases page](https://github.com/arunaengine/aruna/releases) |
+| Persistent or production servers | Pinned release tag (`v3.0.0-alpha.232` or newer) from the [releases page](https://github.com/arunaengine/aruna/releases) |
 | Node with the bundled web portal | Portal-qualified tag `v<version>-portal.<portal-tag>`, or its pinned `reference` digest, from `release-images.json` |
 | Throwaway evaluation | Floating `v3` tag |
 
@@ -65,10 +65,13 @@ not upgrade the binary before you take a backup. Note that the floating `v3` tag
 whenever a backend release ships without a new frontend build, `v3` omits `/run/portal`. Also keep [Aruna Desktop](https://github.com/arunaengine/aruna-desktop/releases)
 and `aruna-cli` aligned with the server release running on your realm.
 
+This guide on the `main` branch can describe features that no release contains yet. Read the guide
+of the release you deploy at `https://github.com/arunaengine/aruna/blob/<tag>/docs/deployment.md`.
+
 To find the portal-qualified tag and pinned digest for a given release:
 
 ```bash
-curl -fsSL https://github.com/arunaengine/aruna/releases/download/v3.0.0-alpha.210/release-images.json \
+curl -fsSL https://github.com/arunaengine/aruna/releases/download/v3.0.0-alpha.232/release-images.json \
   | jq -er '.images[] | select(.name == "aruna" and any(.tags[]; contains("-portal."))) | (.tags[] | select(contains("-portal."))), .reference'
 ```
 
@@ -107,6 +110,12 @@ Before going live, adjust two Fjall database settings in your environment file. 
 which can drop the last few writes on a sudden power loss. On machines with 16 to 32+ GiB RAM, also
 consider raising `ARUNA_FJALL_CACHE_MIB` from its `256` MiB default to `2048` or `4096` to reduce
 disk reads on busy nodes.
+
+SSD storage for the database is recommended, not required. The node logs a `Slow storage effect` or
+`Slow storage read` warning whenever one database call takes 50 ms or longer. With `sync_all`, every
+write waits for the disk, so on a disk that is not an SSD these warnings also appear on an idle
+node. They report latency and do not mean that data is at risk. Issue
+[#759](https://github.com/arunaengine/aruna/issues/759) tracks quieter, configurable warnings.
 
 If you are setting up an internal test or pre-production realm with public URLs and do not want it
 listed in `https://registry.aruna-engine.org`, set `FEDERATION_REGISTRY_URL=` (empty) before the
@@ -206,8 +215,9 @@ firewalls so peer nodes and Desktop clients connect directly without relaying tr
 sits behind strict NAT or blocked UDP, Iroh falls back to outbound TLS/QUIC through the default n0
 relay servers plus any URLs in `P2P_ADDITIONAL_RELAY_URLS`, though direct `3001/udp` is much faster.
 
-After starting the node, check peer reachability with `/run/aruna-doctor iroh check` or
-`/run/iroh-doctor`. Also allow outbound `443/tcp` from the node to:
+After you claim the first admin, check peer reachability with `aruna-doctor iroh check` (see
+[First start](#first-start-and-claiming-the-first-admin), step 4). Also allow outbound `443/tcp`
+from the node to:
 
 - your OIDC identity provider (discovery document and JWKS keys)
 - Iroh relay servers (peer discovery and fallback transport)
@@ -219,6 +229,34 @@ node operator or a realm administrator can set them: the OIDC provider endpoints
 token) and the SMTP host of the realm email profile. Both may point at internal addresses, for
 example a mail relay on the same network. Give the realm administrator role only to people you
 trust with that reach.
+
+### Private CAs for outgoing connections
+
+The node checks the certificate of every HTTPS server it connects to, such as the OIDC provider,
+external S3 storage, Zenodo or InvenioRDM. It trusts the Debian CA list in the image.
+`HTTPS_CA_PATH` does not change that list; it only completes the chain of the node's own
+certificate. When one of these servers has a certificate from a private CA, the connection fails.
+For the OIDC provider, every sign-in is rejected with `401` and the node logs
+`invalid peer certificate: UnknownIssuer`.
+
+To trust your own root as well, create `/srv/aruna/ca`, put the root certificate in it as a PEM
+file, and add these lines to the `aruna` service in `compose.yaml`:
+
+```yaml
+    environment:
+      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+      SSL_CERT_DIR: /etc/aruna/ca
+    volumes:
+      - /srv/aruna/ca:/etc/aruna/ca:ro
+```
+
+Set both variables. The node then trusts the Debian list of the image and every certificate in the
+folder, and CA updates still arrive with new images. Do not replace `SSL_CERT_FILE` with your own
+copy of the Debian list: that copy stays frozen when the image updates.
+
+This does not cover the SMTP server of the realm email profile, which needs a certificate from a
+public CA. Issue [#757](https://github.com/arunaengine/aruna/issues/757) tracks one setting for
+extra CAs on every outgoing connection.
 
 ## Deploying with Docker Compose
 
@@ -297,8 +335,8 @@ RUST_LOG=info
 services:
   aruna:
     # Copy the portal-qualified tag or digest from the release's release-images.json
-    # (or use ghcr.io/arunaengine/aruna:v3.0.0-alpha.210 if headless or using PORTAL_ARTIFACT_URL).
-    image: ghcr.io/arunaengine/aruna:v3.0.0-alpha.210-portal.<portal-tag>
+    # (or use ghcr.io/arunaengine/aruna:v3.0.0-alpha.232 if headless or using PORTAL_ARTIFACT_URL).
+    image: ghcr.io/arunaengine/aruna:v3.0.0-alpha.232-portal.<portal-tag>
     container_name: aruna
     restart: unless-stopped
     stop_grace_period: 30s
@@ -324,7 +362,9 @@ services:
 Place the leaf certificate first and any intermediates after it in `/srv/aruna/tls/fullchain.pem`,
 and place a single private key in `/srv/aruna/tls/privkey.pem`. If your certificate is signed by a
 private institutional CA outside public trust stores, put its root certificate in
-`/srv/aruna/tls/ca.pem` and set `HTTPS_CA_PATH=/tls/ca.pem`.
+`/srv/aruna/tls/ca.pem` and set `HTTPS_CA_PATH=/tls/ca.pem`. This covers only the node's own
+certificate. If your OIDC provider or S3 storage also uses the private CA, see
+[Private CAs for outgoing connections](#private-cas-for-outgoing-connections).
 
 At startup, Aruna verifies that the key matches the certificate, the chain is valid and unexpired,
 and all configured hostnames (`API_PUBLIC_URL`, `S3_PUBLIC_URL`, `PORTAL_PUBLIC_URL`) appear on the
@@ -434,8 +474,12 @@ and plug in upstream identity brokers later without changing Aruna's `OIDC_*` va
 user accounts. Authentik, Dex, Microsoft Entra ID, Life Science AAI, and other standards-compliant
 providers also work directly as long as the client and token claims match below.
 
-Create a public OIDC client (see [`scripts/keycloak/realm-import/aruna-realm.json`](../scripts/keycloak/realm-import/aruna-realm.json)
-for a complete working example):
+If you run your own Keycloak, it holds state the node depends on. Aruna links each account to the
+issuer URL and the user's subject ID (`sub`) in the token. A Keycloak rebuilt without its database
+issues new subject IDs, so users can no longer sign in to their existing Aruna accounts. Back up
+Keycloak and its database on the same schedule as the node, and never change the issuer URL.
+
+Create a public OIDC client with these settings:
 
 | Setting | Value |
 | --- | --- |
@@ -446,6 +490,12 @@ for a complete working example):
 | Valid redirect URIs | `https://<your-portal-host>/*` (for example `https://rdm.example.org/*`), plus `aruna://auth/callback` if users connect with [Aruna Desktop](https://github.com/arunaengine/aruna-desktop). |
 | Web origins | `https://<your-portal-host>`, plus `tauri://localhost` and `http://tauri.localhost` for Aruna Desktop. |
 | Scopes | `openid`, `profile`, `email`. |
+
+> [!WARNING]
+> [`scripts/keycloak/realm-import/aruna-realm.json`](../scripts/keycloak/realm-import/aruna-realm.json)
+> is the development realm of `just preview`, not a template for this table. It allows any redirect
+> URI and web origin, enables Direct Access Grants, and contains demo users with known passwords.
+> Use it only for local tests.
 
 Incoming OIDC tokens must pass these checks:
 
@@ -501,7 +551,10 @@ cd /srv/aruna
 docker compose stop aruna
 SECRET=$(docker compose run --rm --no-deps aruna /run/aruna-doctor recover-admin | tail -n 1)
 docker compose start aruna
+echo "$SECRET"
 ```
+
+Copy the printed secret for the next step. The headless fallback below also reads it from `$SECRET`.
 
 **3. Claim admin by signing in through the browser (recommended):**
 
@@ -509,10 +562,8 @@ When the web portal or Aruna Desktop is available, you do not need `aruna-doctor
 Direct Access Grants, or raw `curl` calls. Sign in using a local OIDC provider configured on this
 node rather than federated login from another Aruna realm.
 
-In the web portal, open `https://<your-portal-host>/app/settings` while signed out, expand
-**Advanced: API connection**, paste the secret into **Onboarding secret (first admin, optional)**,
-and click **Sign in** in the Settings **Not signed in** card, then complete login at your OIDC
-provider.
+In the web portal, open the sign-in screen, expand **Claim initial administrator**, paste the secret
+into **Onboarding secret**, sign in, and complete login at your OIDC provider.
 
 In Aruna Desktop, open the welcome sign-in screen, expand **First user on a fresh realm?**, paste
 the secret into **Onboarding secret**, and click **Sign in**.
@@ -551,6 +602,25 @@ curl -sf -H "Authorization: Bearer $OIDC_TOKEN" \
   https://api.rdm.example.org/api/v1/access/token
 ```
 
+**4. Check peer connectivity:**
+
+`aruna-doctor iroh check` dials the node's own peer-to-peer endpoint. It reads the node's network
+details, which the node shows only to a signed-in user, so pass a realm token with `--token` or
+`ARUNA_TOKEN`. Without one, the check stops with `node reports no topology`. The fallback above
+shows how to get a token on the command line.
+
+```bash
+read -rsp "Realm token: " ARUNA_TOKEN && echo
+export ARUNA_TOKEN
+docker exec -e ARUNA_TOKEN aruna /run/aruna-doctor iroh check
+unset ARUNA_TOKEN
+```
+
+The image also ships `/run/iroh-doctor`. Its `relay-urls` command currently fails for every relay
+with `No rustls crypto provider configured`
+([#758](https://github.com/arunaengine/aruna/issues/758)); use `aruna-doctor iroh check` until that
+is fixed.
+
 ## Persistent directories, backups, and upgrades
 
 ### Directory layout
@@ -567,6 +637,7 @@ curl -sf -H "Authorization: Bearer $OIDC_TOKEN" \
 | `/srv/aruna/data/backup.sock` | `<DATABASE_DIR>/backup.sock` | Unix socket for live backups while running | No |
 | `/srv/aruna/config` | `/run/.env`, `BLOB_BACKENDS_PATH` | Node config file and `backends.toml` | No (in `aruna-doctor bundle`) |
 | `/srv/aruna/tls` | `HTTPS_CERTIFICATE_PATH`, `HTTPS_KEY_PATH` | TLS chain and private key (Option A) | No |
+| `/srv/aruna/ca` | `SSL_CERT_DIR` | Optional private root certificates for outgoing connections | No |
 | `/srv/aruna/legal` | `PORTAL_LEGAL` files | Optional Markdown legal documents | No |
 | `/srv/aruna/compute-state` | `ARUNA_COMPUTE_STATE_ROOT` | Active job workspaces and Apptainer SIF cache | No |
 
@@ -580,7 +651,8 @@ curl -sf -H "Authorization: Bearer $OIDC_TOKEN" \
 A complete backup covers three things: the database snapshot (`aruna-doctor backup`), the stored
 file bytes (`CONTENT_DIR` plus any external S3 backends), and `/srv/aruna/config`. It holds the job
 records but not the executors' own state, so drain compute and let running jobs finish before a
-backup that you will restore on another host.
+backup that you will restore on another host. If you run your own identity provider, back it up as
+well (see [Identity provider (OIDC) setup](#identity-provider-oidc-setup)).
 
 While the node is running, `aruna-doctor backup` connects to `<DATABASE_DIR>/backup.sock` (Unix
 only), writes an atomic snapshot across all Fjall stores and Git repos, verifies its BLAKE3
@@ -612,6 +684,44 @@ chmod 600 "$BACKUP_FILE"
 # 3. Prune local snapshots older than 14 days
 find /srv/aruna/backups -maxdepth 1 -name 'aruna-*.bak' -mtime +14 -delete
 ```
+
+### Keeping S3 backups in step with the database
+
+A copy of an external S3 backend, such as a Ceph cluster, is taken at another time than the
+database backup. The two still fit together, because Aruna never overwrites a stored object: each
+upload writes a new object under a new name. An object that no file version uses any more is
+deleted only after the backend's `reclaim_after_secs` (default 24 hours), or never with
+`cleanup = "retain"`.
+
+1. Take the database backup first (`aruna-doctor backup`).
+2. Then copy the buckets of the backend: every bucket whose name starts with its `bucket_prefix` (or
+   its single `bucket`), and its `multipart_bucket`.
+3. Let step 2 finish within `reclaim_after_secs` of step 1. If your S3 backup runs less often or
+   takes longer, raise `reclaim_after_secs`, or turn on versioning for those buckets: a delete by
+   Aruna then only hides the object, and the S3 backup keeps it.
+
+The same order applies to `CONTENT_DIR`, as in the script above. After a restore, the node checks
+every bucket, and `GET /api/v1/data/buckets/{bucket}/storage/check` lists versions whose object is
+missing. Objects written after the database backup stay in S3 without a file version that uses them.
+
+### Inspecting the database
+
+The node keeps its state in [Fjall](https://github.com/fjall-rs/fjall), an embedded key-value store
+in `DATABASE_DIR`. It has no SQL interface; `aruna-doctor` reads it instead. These commands open the
+database read-only, so stop the node first, or run them on a backup restored into a new folder:
+
+```bash
+cd /srv/aruna
+docker compose stop aruna
+docker compose run --rm --no-deps aruna /run/aruna-doctor explore keyspaces /data
+docker compose run --rm --no-deps aruna /run/aruna-doctor explore entries /data <keyspace>
+docker compose start aruna
+```
+
+`explore keyspaces` lists the keyspaces, and `explore entries` prints the rows of one keyspace as
+JSON. `explore locations /data --backends-path /etc/aruna/backends.toml` lists stored files whose
+backend is no longer configured. `report --database-path /data` prints a node report, and
+`reclaim status /data` shows the pending deletes of each backend.
 
 ### Quiesced node bundles (offline)
 
@@ -759,10 +869,27 @@ To configure multiple storage tiers, external S3 backends (Ceph RGW, MinIO, inst
 routing policies, or local/NFS import roots, mount a TOML file and set
 `BLOB_BACKENDS_PATH=/etc/aruna/backends.toml`.
 
+> [!IMPORTANT]
+> Backend names are immutable. Every stored file records the name of the backend that holds it, so
+> never rename or remove a backend once files are stored on it. A node that ran without a
+> `backends.toml` stored its files on a backend named `default` whose `root` is `CONTENT_DIR`. Keep
+> that name and root when you add the file, as the example below does.
+>
+> Today a renamed or removed backend makes its files unreadable: downloads fail with
+> `500 InternalError`, and the node starts without a warning
+> ([#756](https://github.com/arunaengine/aruna/issues/756)). Before you start the node on a changed
+> `backends.toml`, list stored files whose backend is no longer configured, with the node stopped:
+>
+> ```bash
+> docker compose run --rm --no-deps aruna /run/aruna-doctor explore locations /data \
+>   --backends-path /etc/aruna/backends.toml
+> ```
+
 Startup enforces a few rules on `backends.toml`:
 
 - Every `[backend.<name>]` block must set `multipart_bucket`.
-- Exactly one backend must set `default = true`.
+- Exactly one backend must set `default = true`. This flag picks the backend for new files; it is
+  unrelated to the backend named `default`.
 - Never place S3 credentials in the TOML file; pass `BLOB_BACKEND_<NAME>_ACCESS_KEY_ID` and
   `BLOB_BACKEND_<NAME>_SECRET_ACCESS_KEY` in `aruna.env`, with `<NAME>` uppercased and
   non-alphanumeric characters turned into `_` (`archive-s3` becomes
@@ -771,7 +898,7 @@ Startup enforces a few rules on `backends.toml`:
   variables instead.
 
 ```toml
-[backend.local]
+[backend.default]
 type = "filesystem"
 default = true
 class = "standard"
@@ -1244,6 +1371,8 @@ Verify before inviting users:
 - [ ] OIDC client is public, uses PKCE `S256`, sets matching `aud`, and lists portal plus optional
       `aruna://auth/callback` redirect URIs.
 - [ ] `FEDERATION_REGISTRY_URL` is empty if keeping a private or pilot deployment unlisted.
+- [ ] If you added a `backends.toml` to a node that already stored files, its local backend is still
+      named `default`, and `aruna-doctor explore locations` lists no files.
 - [ ] The first realm admin has signed in and verified portal login plus an S3 upload/download.
 - [ ] `aruna-doctor backup`, `CONTENT_DIR` backups, and config backups run on schedule and a test
       restore has succeeded.
