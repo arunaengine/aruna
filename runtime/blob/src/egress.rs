@@ -5,6 +5,8 @@
 
 use crate::error::BlobLibError;
 use aruna_core::egress::{EgressError, EgressPolicy};
+use aws_smithy_http_client::ConnectorBuilder;
+use aws_smithy_http_client::proxy::ProxyConfig;
 use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
 use aws_smithy_runtime_api::client::dns::{DnsFuture, ResolveDns, ResolveDnsError};
 use aws_smithy_runtime_api::client::http::SharedHttpClient;
@@ -67,11 +69,11 @@ impl EgressGuard {
                 READ_TIMEOUT,
             )?,
             direct: reqwest::Client::new(),
-            sdk_screened: sdk_transport(Some(ScreenedDns {
+            sdk_screened: screened_sdk(ScreenedDns {
                 policy: policy.clone(),
                 lookup,
-            })),
-            sdk_direct: sdk_transport(None),
+            }),
+            sdk_direct: direct_sdk(),
             policy,
         })
     }
@@ -308,15 +310,29 @@ fn guarded_client(
         .build()?)
 }
 
-/// A pooled AWS SDK http client; with a screen, every name it connects to resolves through it.
-fn sdk_transport(screen: Option<ScreenedDns>) -> SharedHttpClient {
-    let builder = aws_smithy_http_client::Builder::new()
+/// A pooled AWS SDK http client whose names resolve through the screen. It uses no proxy: a
+/// proxy would connect on its behalf and skip the screen.
+fn screened_sdk(screen: ScreenedDns) -> SharedHttpClient {
+    aws_smithy_http_client::Builder::new()
         .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
-        .pool_idle_timeout(POOL_IDLE_TIMEOUT);
-    match screen {
-        Some(screen) => builder.build_with_resolver(screen),
-        None => builder.build_https(),
-    }
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .build_with_resolver(screen)
+}
+
+/// The SDK's default client for operator backends, built once so its pool is reused. Like the
+/// default, it takes the proxy from `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`.
+fn direct_sdk() -> SharedHttpClient {
+    aws_smithy_http_client::Builder::new().build_with_connector_fn(|settings, components| {
+        let mut builder = ConnectorBuilder::default()
+            .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT);
+        builder.set_connector_settings(settings.cloned());
+        if let Some(components) = components {
+            builder.set_sleep_impl(components.sleep_impl());
+        }
+        builder.set_proxy_config(Some(ProxyConfig::from_env()));
+        builder.build()
+    })
 }
 
 /// A hop may never weaken the transport the caller chose: once the original
