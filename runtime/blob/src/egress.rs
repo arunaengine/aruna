@@ -42,7 +42,6 @@ type BoxedError = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Clone)]
 pub struct EgressGuard {
     policy: EgressPolicy,
-    lookup: Lookup,
     opendal: reqwest::Client,
     plain: reqwest::Client,
     /// Unscreened client of operator backends, owned here instead of opendal's process default.
@@ -59,10 +58,6 @@ impl EgressGuard {
     }
 
     fn build(policy: EgressPolicy, lookup: Lookup) -> Result<Self, BlobLibError> {
-        let screen = ScreenedDns {
-            policy: policy.clone(),
-            lookup: lookup.clone(),
-        };
         Ok(Self {
             opendal: guarded_client(policy.clone(), lookup.clone(), None, READ_TIMEOUT)?,
             plain: guarded_client(
@@ -72,9 +67,11 @@ impl EgressGuard {
                 READ_TIMEOUT,
             )?,
             direct: reqwest::Client::new(),
-            sdk_screened: sdk_transport(Some(screen)),
+            sdk_screened: sdk_transport(Some(ScreenedDns {
+                policy: policy.clone(),
+                lookup,
+            })),
             sdk_direct: sdk_transport(None),
-            lookup,
             policy,
         })
     }
