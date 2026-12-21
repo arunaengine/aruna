@@ -15,6 +15,7 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
     BucketLocationConstraint, CompletedMultipartUpload, CompletedPart, CreateBucketConfiguration,
 };
+use aws_smithy_runtime_api::client::http::SharedHttpClient;
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt};
 use http_body::{Frame, SizeHint};
@@ -62,6 +63,21 @@ impl NativeMultipart {
             client: config_client(config, transport)?,
             bucket: bucket.to_string(),
             root: root.to_string(),
+            control_timeout,
+        })
+    }
+
+    /// A client over a given http client, so a test can answer its requests without a network.
+    #[cfg(test)]
+    pub(crate) fn with_http(
+        config: &HashMap<String, String>,
+        http: SharedHttpClient,
+        control_timeout: Duration,
+    ) -> Result<Self, BlobError> {
+        Ok(Self {
+            client: build_client(config, http)?,
+            bucket: "bucket".to_string(),
+            root: String::new(),
             control_timeout,
         })
     }
@@ -724,6 +740,20 @@ fn config_client(
     transport: Transport<'_>,
 ) -> Result<Client, BlobError> {
     let endpoint = required_key(config, "endpoint")?;
+    let http = match transport {
+        Transport::Screened(guard) => guard
+            .sdk_client(endpoint)
+            .map_err(|error| BlobError::OperatorCreationFailed(error.to_string()))?,
+        Transport::Direct(guard) => guard.direct_sdk_client(),
+    };
+    build_client(config, http)
+}
+
+fn build_client(
+    config: &HashMap<String, String>,
+    http: SharedHttpClient,
+) -> Result<Client, BlobError> {
+    let endpoint = required_key(config, "endpoint")?;
     let credentials = Credentials::new(
         required_key(config, "access_key_id")?,
         required_key(config, "secret_access_key")?,
@@ -738,12 +768,6 @@ fn config_client(
     let path_style = config
         .get("force_path_style")
         .is_none_or(|value| value.trim().parse::<bool>().unwrap_or(true));
-    let http = match transport {
-        Transport::Screened(guard) => guard
-            .sdk_client(endpoint)
-            .map_err(|error| BlobError::OperatorCreationFailed(error.to_string()))?,
-        Transport::Direct(guard) => guard.direct_sdk_client(),
-    };
     // Built without the shared config loader, so no environment or profile setting applies.
     let builder = aws_sdk_s3::config::Builder::new()
         .behavior_version(BehaviorVersion::latest())
@@ -829,19 +853,17 @@ where
 mod tests {
     use super::*;
     use aws_sdk_s3::error::SdkError;
+    use aws_sdk_s3::primitives::SdkBody;
+    use aws_smithy_runtime_api::client::http::{
+        HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn,
+    };
+    use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
     use tokio::net::TcpListener;
-    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
     const TIMEOUT: Duration = Duration::from_secs(30);
-    /// The control timeout of the tests that hold a request unanswered.
-    const SHORT: Duration = Duration::from_millis(200);
-    /// Fails a test whose call no deadline ends, instead of letting it hang.
-    const HANG_CAP: Duration = Duration::from_secs(10);
-    const MISSING: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-    const OWN_MARKER: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\
-        x-amz-meta-aruna-reservation: v\r\nx-amz-version-id: 7\r\n\r\n";
-    const OTHER_MARKER: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\
-        x-amz-meta-aruna-reservation: w\r\nx-amz-version-id: 8\r\n\r\n";
+    /// Fails a test whose call no deadline ends; on paused time it passes at once.
+    const HANG_CAP: Duration = Duration::from_secs(3600);
 
     // The AWS SDK only ships an HTTPS connector with `default-https-client`;
     // a ConstructionFailure here means it was dropped from the build.
@@ -943,69 +965,45 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn reserve_times_out() {
         // The provider holds the reservation PUT and shows no reservation afterwards.
-        let (endpoint, mut received) = provider(|method| (method == "HEAD").then_some(MISSING));
-        let guard = loopback();
+        let (native, mut received) =
+            provider(|method| (method == "HEAD").then(|| reply(404, None)));
         let refused = BlobError::WriteError("timed out reserving the path".into());
-        let client = native(&guard, endpoint.await, SHORT);
-        let reserved = client.reserve("a", "v");
-        assert_eq!(capped(reserved).await, Err(refused));
-        assert_eq!(capped(received.recv()).await.as_deref(), Some("PUT"));
-        assert_eq!(capped(received.recv()).await.as_deref(), Some("HEAD"));
+        assert_eq!(capped(native.reserve("a", "v")).await, Err(refused));
+        assert_eq!(methods(&mut received), ["PUT", "HEAD"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn late_reservation_held() {
         // The provider stored the reservation but answered too late: only an empty file of this
         // version counts as reserved, one of another write does not.
-        let guard = loopback();
-        let (own, _) = provider(|method| (method == "HEAD").then_some(OWN_MARKER));
-        let client = native(&guard, own.await, SHORT);
-        let reserved = client.reserve("a", "v");
-        assert_eq!(capped(reserved).await, Ok(()));
+        let (own, mut received) =
+            provider(|method| (method == "HEAD").then(|| reply(200, Some("v"))));
+        assert_eq!(capped(own.reserve("a", "v")).await, Ok(()));
+        assert_eq!(methods(&mut received), ["PUT", "HEAD"]);
 
-        let (other, _) = provider(|method| (method == "HEAD").then_some(OTHER_MARKER));
+        let (other, mut received) =
+            provider(|method| (method == "HEAD").then(|| reply(200, Some("w"))));
         let refused = BlobError::WriteError("timed out reserving the path".into());
-        let client = native(&guard, other.await, SHORT);
-        let reserved = client.reserve("a", "v");
-        assert_eq!(capped(reserved).await, Err(refused));
+        assert_eq!(capped(other.reserve("a", "v")).await, Err(refused));
+        assert_eq!(methods(&mut received), ["PUT", "HEAD"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn reservation_checks_bounded() {
         // A held HEAD ends the check; a held DELETE ends the removal of a found reservation.
-        let guard = loopback();
-        let (endpoint, mut received) = provider(|_| None);
+        let (native, mut received) = provider(|_| None);
         let unread = BlobError::ReadError("timed out reading the reservation".into());
-        let client = native(&guard, endpoint.await, SHORT);
-        let held = client.holds("a", "v");
-        assert_eq!(capped(held).await, Err(unread));
-        assert_eq!(capped(received.recv()).await.as_deref(), Some("HEAD"));
+        assert_eq!(capped(native.holds("a", "v")).await, Err(unread));
+        assert_eq!(methods(&mut received), ["HEAD"]);
 
-        let (endpoint, mut received) = provider(|method| (method == "HEAD").then_some(OWN_MARKER));
+        let (native, mut received) =
+            provider(|method| (method == "HEAD").then(|| reply(200, Some("v"))));
         let undeleted = BlobError::DeleteError("timed out deleting the reservation".into());
-        let client = native(&guard, endpoint.await, SHORT);
-        let removed = client.unreserve("a", "v");
-        assert_eq!(capped(removed).await, Err(undeleted));
-        assert_eq!(capped(received.recv()).await.as_deref(), Some("HEAD"));
-        assert_eq!(capped(received.recv()).await.as_deref(), Some("DELETE"));
-    }
-
-    fn loopback() -> EgressGuard {
-        EgressGuard::new(aruna_core::egress::EgressPolicy::loopback()).unwrap()
-    }
-
-    fn native(guard: &EgressGuard, endpoint: String, limit: Duration) -> NativeMultipart {
-        let config = HashMap::from([
-            ("endpoint".to_string(), endpoint),
-            ("region".to_string(), "us-east-1".to_string()),
-            ("access_key_id".to_string(), "key".to_string()),
-            ("secret_access_key".to_string(), "secret".to_string()),
-        ]);
-        let transport = Transport::Screened(guard);
-        NativeMultipart::from_config(&config, "bucket", "", transport, limit).unwrap()
+        assert_eq!(capped(native.unreserve("a", "v")).await, Err(undeleted));
+        assert_eq!(methods(&mut received), ["HEAD", "DELETE"]);
     }
 
     async fn capped<F: Future>(call: F) -> F::Output {
@@ -1013,49 +1011,57 @@ mod tests {
         ended.expect("a deadline must end the call")
     }
 
-    /// A provider that answers each request by its method and holds a request it has no answer
-    /// for. Every received method is sent to the returned channel.
-    fn provider(
-        answer: fn(&str) -> Option<&'static str>,
-    ) -> (impl Future<Output = String>, UnboundedReceiver<String>) {
-        let (sender, received) = unbounded_channel();
-        let endpoint = async move {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
-                    tokio::spawn(answer_requests(stream, answer, sender.clone()));
-                }
-            });
-            format!("http://{addr}")
-        };
-        (endpoint, received)
+    /// The methods the provider received so far, in order.
+    fn methods(received: &mut UnboundedReceiver<String>) -> Vec<String> {
+        std::iter::from_fn(|| received.try_recv().ok()).collect()
     }
 
-    async fn answer_requests(
-        mut stream: tokio::net::TcpStream,
-        answer: fn(&str) -> Option<&'static str>,
-        sender: tokio::sync::mpsc::UnboundedSender<String>,
-    ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (mut request, mut buffer) = (Vec::new(), vec![0u8; 8192]);
-        while let Ok(read) = stream.read(&mut buffer).await
-            && read > 0
-        {
-            request.extend_from_slice(&buffer[..read]);
-            while let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                let line = String::from_utf8_lossy(&request[..end]).into_owned();
-                request.drain(..end + 4);
-                let method = line.split(' ').next().unwrap_or_default().to_string();
-                let reply = answer(&method);
-                let _ = sender.send(method);
-                let Some(reply) = reply else {
-                    // Keeps the connection open without ever answering.
-                    return std::future::pending().await;
-                };
-                if stream.write_all(reply.as_bytes()).await.is_err() {
-                    return;
-                }
+    /// A client whose provider answers in memory. Each method gets `answer`; a method without
+    /// one is held unanswered. Every received method goes to the returned channel.
+    fn provider(
+        answer: fn(&str) -> Option<HttpResponse>,
+    ) -> (NativeMultipart, UnboundedReceiver<String>) {
+        let (sender, received) = unbounded_channel();
+        let connector = SharedHttpConnector::new(Answering { answer, sender });
+        let http = http_client_fn(move |_, _| connector.clone());
+        let config = HashMap::from([
+            ("endpoint".to_string(), "http://provider.test".to_string()),
+            ("region".to_string(), "us-east-1".to_string()),
+            ("access_key_id".to_string(), "key".to_string()),
+            ("secret_access_key".to_string(), "secret".to_string()),
+        ]);
+        let native = NativeMultipart::with_http(&config, http, TIMEOUT).unwrap();
+        (native, received)
+    }
+
+    /// An empty S3 answer; with a version it is the empty reservation file of that version.
+    fn reply(status: u16, version: Option<&'static str>) -> HttpResponse {
+        let status = status.try_into().unwrap();
+        let mut response = HttpResponse::new(status, SdkBody::empty());
+        response.headers_mut().insert("content-length", "0");
+        if let Some(version) = version {
+            response
+                .headers_mut()
+                .insert("x-amz-meta-aruna-reservation", version);
+            response.headers_mut().insert("x-amz-version-id", "7");
+        }
+        response
+    }
+
+    #[derive(Debug)]
+    struct Answering {
+        answer: fn(&str) -> Option<HttpResponse>,
+        sender: UnboundedSender<String>,
+    }
+
+    impl HttpConnector for Answering {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let method = request.method().to_string();
+            let reply = (self.answer)(&method);
+            let _ = self.sender.send(method);
+            match reply {
+                Some(response) => HttpConnectorFuture::new(async move { Ok(response) }),
+                None => HttpConnectorFuture::new(std::future::pending()),
             }
         }
     }
