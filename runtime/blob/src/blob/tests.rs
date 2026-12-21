@@ -12,7 +12,7 @@ use super::{
     control_plane::{parse_replication_init, validate_init_ack, with_timeout},
 };
 use crate::messages::{MessageType, ReplicationMessage};
-use crate::s3::{NativeMultipart, create_s3_client, make_bucket};
+use crate::s3::{NativeMultipart, Transport, create_s3_client, make_bucket};
 use aruna_core::alpn::Alpn;
 use aruna_core::effects::{BlobEffect, StagingSourceEffect, StorageEffect};
 use aruna_core::egress::EgressPolicy;
@@ -3373,7 +3373,11 @@ async fn s3_native_multipart() {
     let bucket = unique_name("native-");
     let config = s3_config(&env, None);
     make_bucket(&bucket, &config).await.unwrap();
-    let native = NativeMultipart::from_config(&config, &bucket, "/", None).unwrap();
+    let guard = crate::egress::EgressGuard::new(EgressPolicy::loopback()).unwrap();
+    let transport = Transport::Direct(&guard);
+    let timeout = Duration::from_secs(30);
+    let native = NativeMultipart::from_config(&config, &bucket, "/", transport, timeout);
+    let native = native.unwrap();
     let path = "parts/object.bin";
     let upload_id = native.create(path).await.unwrap();
     let mib = 1024 * 1024;
@@ -3433,7 +3437,11 @@ async fn s3_abort_path() {
     let bucket = unique_name("abort-");
     let config = s3_config(&env, None);
     make_bucket(&bucket, &config).await.unwrap();
-    let native = NativeMultipart::from_config(&config, &bucket, "/root", None).unwrap();
+    let guard = crate::egress::EgressGuard::new(EgressPolicy::loopback()).unwrap();
+    let transport = Transport::Direct(&guard);
+    let timeout = Duration::from_secs(30);
+    let native = NativeMultipart::from_config(&config, &bucket, "/root", transport, timeout);
+    let native = native.unwrap();
     native.create("blob").await.unwrap();
     let kept = native.create("blob").await.unwrap();
     native

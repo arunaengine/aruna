@@ -5,6 +5,8 @@
 
 use crate::error::BlobLibError;
 use aruna_core::egress::{EgressError, EgressPolicy};
+use aws_smithy_http_client::ConnectorBuilder;
+use aws_smithy_http_client::proxy::ProxyConfig;
 use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
 use aws_smithy_runtime_api::client::dns::{DnsFuture, ResolveDns, ResolveDnsError};
 use aws_smithy_runtime_api::client::http::SharedHttpClient;
@@ -42,11 +44,14 @@ type BoxedError = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Clone)]
 pub struct EgressGuard {
     policy: EgressPolicy,
-    lookup: Lookup,
     opendal: reqwest::Client,
     plain: reqwest::Client,
     /// Unscreened client of operator backends, owned here instead of opendal's process default.
     direct: reqwest::Client,
+    /// AWS SDK clients share these pools, so a provider request reuses an open connection
+    /// instead of paying DNS, TCP and a TLS handshake each time.
+    sdk_screened: SharedHttpClient,
+    sdk_direct: SharedHttpClient,
 }
 
 impl EgressGuard {
@@ -64,7 +69,11 @@ impl EgressGuard {
                 READ_TIMEOUT,
             )?,
             direct: reqwest::Client::new(),
-            lookup,
+            sdk_screened: screened_sdk(ScreenedDns {
+                policy: policy.clone(),
+                lookup,
+            }),
+            sdk_direct: direct_sdk(),
             policy,
         })
     }
@@ -77,12 +86,12 @@ impl EgressGuard {
             .and_then(|url| url.host_str().map(str::to_string))
             .ok_or_else(|| EgressError::MissingHost(endpoint.to_string()))?;
         self.policy.check_host(&host)?;
-        Ok(aws_smithy_http_client::Builder::new()
-            .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
-            .build_with_resolver(ScreenedDns {
-                policy: self.policy.clone(),
-                lookup: self.lookup.clone(),
-            }))
+        Ok(self.sdk_screened.clone())
+    }
+
+    /// The unscreened AWS SDK http client of operator backends, pooled like `direct`.
+    pub fn direct_sdk_client(&self) -> SharedHttpClient {
+        self.sdk_direct.clone()
     }
 
     /// Replaces the transport opendal uses for data-plane requests *and* for the
@@ -299,6 +308,31 @@ fn guarded_client(
         .read_timeout(read_timeout)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .build()?)
+}
+
+/// A pooled AWS SDK http client whose names resolve through the screen. It uses no proxy: a
+/// proxy would connect on its behalf and skip the screen.
+fn screened_sdk(screen: ScreenedDns) -> SharedHttpClient {
+    aws_smithy_http_client::Builder::new()
+        .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .build_with_resolver(screen)
+}
+
+/// The SDK's default client for operator backends, built once so its pool is reused. Like the
+/// default, it takes the proxy from `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`.
+fn direct_sdk() -> SharedHttpClient {
+    aws_smithy_http_client::Builder::new().build_with_connector_fn(|settings, components| {
+        let mut builder = ConnectorBuilder::default()
+            .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT);
+        builder.set_connector_settings(settings.cloned());
+        if let Some(components) = components {
+            builder.set_sleep_impl(components.sleep_impl());
+        }
+        builder.set_proxy_config(Some(ProxyConfig::from_env()));
+        builder.build()
+    })
 }
 
 /// A hop may never weaken the transport the caller chose: once the original

@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::invenio::{InvenioClient, head_reference, read_reference};
+use crate::s3::{NativeMultipart, Transport};
 use aruna_core::repository::remote::InvenioError;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::execution::source_access::ResolvedSourceAccess;
@@ -16,6 +17,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+/// The origin a proxied child run reaches directly; set only for that child.
+const PROXY_ORIGIN: &str = "ARUNA_BLOB_PROXY_ORIGIN";
 
 /// Loopback server that counts accepted connections and records the raw
 /// request bytes, so both "did it connect" and "what did it send" are testable.
@@ -143,6 +147,97 @@ fn host_lookup(routes: Vec<(&'static str, SocketAddr)>) -> Lookup {
                 .ok_or(io::ErrorKind::NotFound.into())
         })
     })
+}
+
+/// Answers the first lookup and leaves every later one pending, so no second connection opens.
+fn once_lookup(address: SocketAddr) -> Lookup {
+    let calls = Arc::new(AtomicUsize::new(0));
+    Arc::new(move |_host| {
+        let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            if !first {
+                std::future::pending::<()>().await;
+            }
+            Ok(vec![address])
+        })
+    })
+}
+
+/// A loopback S3 fake on kept-alive connections: a PUT stores, anything else is missing. It
+/// records the first line of every request and counts accepted connections.
+struct S3Fake {
+    address: SocketAddr,
+    lines: Arc<Mutex<Vec<String>>>,
+    accepted: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl S3Fake {
+    async fn spawn() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (lines, accepted) = (
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let (recorder, counter) = (lines.clone(), accepted.clone());
+        let task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(keep_answering(socket, recorder.clone()));
+            }
+        });
+        Self {
+            address,
+            lines,
+            accepted,
+            task,
+        }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+}
+
+impl Drop for S3Fake {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn keep_answering(mut socket: tokio::net::TcpStream, lines: Arc<Mutex<Vec<String>>>) {
+    let (mut request, mut buffer) = (Vec::new(), vec![0u8; 4096]);
+    while let Ok(read) = socket.read(&mut buffer).await
+        && read > 0
+    {
+        request.extend_from_slice(&buffer[..read]);
+        while let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&request[..end]).into_owned();
+            request.drain(..end + 4);
+            let line = head.lines().next().unwrap_or_default().to_string();
+            let answer = match line.starts_with("PUT ") {
+                true => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+                false => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            };
+            lines.lock().unwrap().push(line);
+            if socket.write_all(answer.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Builds a native S3 client for `endpoint` with its own keys.
+fn native_client(endpoint: &str, key: &str, transport: Transport<'_>) -> NativeMultipart {
+    let config = HashMap::from([
+        ("endpoint".to_string(), endpoint.to_string()),
+        ("region".to_string(), "us-east-1".to_string()),
+        ("access_key_id".to_string(), key.to_string()),
+        ("secret_access_key".to_string(), key.to_string()),
+    ]);
+    let limit = Duration::from_secs(10);
+    NativeMultipart::from_config(&config, "bucket", "", transport, limit).unwrap()
 }
 
 #[tokio::test]
@@ -459,6 +554,75 @@ async fn sdk_client_screens() {
             .unwrap(),
         vec![loopback.ip()]
     );
+}
+
+#[tokio::test]
+async fn sdk_pool_shared() {
+    // Each write builds its own SDK client with its own keys. The name resolves only once, so
+    // every later request can finish only on the one pooled connection.
+    let server = S3Fake::spawn().await;
+    let guard = EgressGuard::build(EgressPolicy::loopback(), once_lookup(server.address)).unwrap();
+    let endpoint = format!("http://storage.test:{}", server.address.port());
+    let cap = Duration::from_secs(10);
+    for key in ["first", "second", "third"] {
+        let native = native_client(&endpoint, key, Transport::Screened(&guard));
+        let reserved = tokio::time::timeout(cap, native.reserve("a", key)).await;
+        assert_eq!(reserved.expect("the pooled connection answers"), Ok(()));
+        let held = tokio::time::timeout(cap, native.holds("a", key)).await;
+        assert_eq!(held.expect("the pooled connection answers"), Ok(false));
+    }
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(server.lines().len(), 6);
+}
+
+#[tokio::test]
+async fn direct_sdk_proxied() {
+    // The proxy variables are set only for a child run of this binary, so no test running
+    // beside this one sees them.
+    let (proxy, origin) = (S3Fake::spawn().await, S3Fake::spawn().await);
+    let proxy_url = format!("http://{}", proxy.address);
+    let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "egress::tests::proxied_child"])
+        .env(PROXY_ORIGIN, format!("http://{}", origin.address))
+        .env("HTTP_PROXY", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env("NO_PROXY", "")
+        .env("no_proxy", "")
+        // hyper-util ignores the proxy variables while a CGI `REQUEST_METHOD` is set.
+        .env_remove("REQUEST_METHOD")
+        .kill_on_drop(true)
+        .output();
+    let ended = tokio::time::timeout(Duration::from_secs(60), child).await;
+    let output = ended.expect("the child run ends").unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "child failed: {stderr}");
+
+    // The operator's backend goes through the proxy; a tenant storage never does.
+    let proxied = proxy.lines();
+    assert_eq!(proxied.len(), 1, "{proxied:?}");
+    assert!(
+        proxied[0].starts_with("HEAD http://storage.test:9/bucket/a"),
+        "{proxied:?}"
+    );
+    let reached = origin.lines();
+    assert_eq!(reached.len(), 1, "{reached:?}");
+    assert!(reached[0].starts_with("HEAD /bucket/a"), "{reached:?}");
+}
+
+#[tokio::test]
+#[ignore = "runs only as the child of direct_sdk_proxied, which sets the proxy variables"]
+async fn proxied_child() {
+    let Ok(origin) = std::env::var(PROXY_ORIGIN) else {
+        return;
+    };
+    let guard = EgressGuard::new(EgressPolicy::loopback()).unwrap();
+    let cap = Duration::from_secs(10);
+    let direct = native_client("http://storage.test:9", "key", Transport::Direct(&guard));
+    let held = tokio::time::timeout(cap, direct.holds("a", "v")).await;
+    assert_eq!(held.expect("the proxy answers"), Ok(false));
+    let screened = native_client(&origin, "key", Transport::Screened(&guard));
+    let held = tokio::time::timeout(cap, screened.holds("a", "v")).await;
+    assert_eq!(held.expect("the origin answers"), Ok(false));
 }
 
 // A refused redirect hop names its host, never the path or query it was sent to.

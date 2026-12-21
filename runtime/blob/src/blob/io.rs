@@ -12,7 +12,7 @@ use super::pithos::{ArchiveEncoder, Share, working_set};
 use super::plain::Held;
 use crate::codec::{FrameEncoder, Guard};
 use crate::opendal::{UnsupportedAbort, abort_partial_writer, abort_writer};
-use crate::s3::NativeMultipart;
+use crate::s3::{NativeMultipart, Transport};
 use aruna_core::effects::{Effect, IterStart, StorageEffect};
 use aruna_core::errors::BlobError;
 use aruna_core::events::{BlobEvent, Event, StorageEvent};
@@ -540,15 +540,22 @@ impl BlobHandler {
     ) -> Result<Option<NativeMultipart>, BlobError> {
         let entry = self.registry.backend(&location.backend)?;
         let config = &entry.config.service_config;
-        let (bucket, guard) = match entry.config.backend_type {
-            Backend::S3 => (location.storage_bucket.clone(), None),
+        let (bucket, transport) = match entry.config.backend_type {
+            Backend::S3 => (
+                location.storage_bucket.clone(),
+                Transport::Direct(&self.egress),
+            ),
             Backend::Group(GroupBackendKind::S3) => match config.get("bucket") {
-                Some(bucket) => (bucket.clone(), Some(&self.egress)),
-                None => (split_location(location)?.0, Some(&self.egress)),
+                Some(bucket) => (bucket.clone(), Transport::Screened(&self.egress)),
+                None => (
+                    split_location(location)?.0,
+                    Transport::Screened(&self.egress),
+                ),
             },
             _ => return Ok(None),
         };
-        NativeMultipart::from_config(config, &bucket, &location.root, guard).map(Some)
+        let root = &location.root;
+        NativeMultipart::from_config(config, &bucket, root, transport, self.io_timeout()).map(Some)
     }
 
     /// An abandoned writer took its provider upload id along, so deleting the path leaves the
