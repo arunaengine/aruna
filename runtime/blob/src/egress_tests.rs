@@ -588,6 +588,9 @@ async fn direct_sdk_proxied() {
         .env("http_proxy", &proxy_url)
         .env("NO_PROXY", "")
         .env("no_proxy", "")
+        // hyper-util ignores the proxy variables while a CGI `REQUEST_METHOD` is set.
+        .env_remove("REQUEST_METHOD")
+        .kill_on_drop(true)
         .output();
     let ended = tokio::time::timeout(Duration::from_secs(60), child).await;
     let output = ended.expect("the child run ends").unwrap();
