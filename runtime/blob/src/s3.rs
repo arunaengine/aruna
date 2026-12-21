@@ -295,7 +295,12 @@ impl NativeMultipart {
             .send()
             .boxed();
         let Ok(put) = timeout(self.control_timeout, put).await else {
-            return Err(BlobError::WriteError("timed out reserving the path".into()));
+            // The provider may have stored the reservation after the wait ended. Left there, it
+            // would hold the path with no write behind it, so a found one stays this write's own.
+            return match self.reservation(path).await {
+                Ok(Some(found)) if found.version == version => Ok(()),
+                _ => Err(BlobError::WriteError("timed out reserving the path".into())),
+            };
         };
         let Err(error) = put else {
             return Ok(());
@@ -824,11 +829,19 @@ where
 mod tests {
     use super::*;
     use aws_sdk_s3::error::SdkError;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     const TIMEOUT: Duration = Duration::from_secs(30);
+    /// The control timeout of the tests that hold a request unanswered.
+    const SHORT: Duration = Duration::from_millis(200);
+    /// Fails a test whose call no deadline ends, instead of letting it hang.
+    const HANG_CAP: Duration = Duration::from_secs(10);
+    const MISSING: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+    const OWN_MARKER: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\
+        x-amz-meta-aruna-reservation: v\r\nx-amz-version-id: 7\r\n\r\n";
+    const OTHER_MARKER: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\
+        x-amz-meta-aruna-reservation: w\r\nx-amz-version-id: 8\r\n\r\n";
 
     // The AWS SDK only ships an HTTPS connector with `default-https-client`;
     // a ConstructionFailure here means it was dropped from the build.
@@ -932,83 +945,119 @@ mod tests {
 
     #[tokio::test]
     async fn reserve_times_out() {
-        // The provider accepts and never answers, so only the control timeout ends the write.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((socket, _)) = listener.accept().await {
-                held.push(socket);
-            }
-        });
-        let guard = EgressGuard::new(aruna_core::egress::EgressPolicy::loopback()).unwrap();
-        let config = storage(format!("http://{addr}"));
-        let transport = Transport::Screened(&guard);
-        let short = Duration::from_millis(50);
-        let native = NativeMultipart::from_config(&config, "bucket", "", transport, short).unwrap();
-
+        // The provider holds the reservation PUT and shows no reservation afterwards.
+        let (endpoint, mut received) = provider(|method| (method == "HEAD").then_some(MISSING));
+        let guard = loopback();
         let refused = BlobError::WriteError("timed out reserving the path".into());
-        assert_eq!(native.reserve("a", "v").await, Err(refused));
-        let unread = BlobError::ReadError("timed out reading the reservation".into());
-        assert_eq!(native.holds("a", "v").await, Err(unread));
-        task.abort();
+        let client = native(&guard, endpoint.await, SHORT);
+        let reserved = client.reserve("a", "v");
+        assert_eq!(capped(reserved).await, Err(refused));
+        assert_eq!(capped(received.recv()).await.as_deref(), Some("PUT"));
+        assert_eq!(capped(received.recv()).await.as_deref(), Some("HEAD"));
     }
 
     #[tokio::test]
-    async fn clients_share_connections() {
-        // Each write builds its own SDK client; the guard's pool must still reuse one connection.
-        let (endpoint, accepted) = keeping_alive().await;
-        let guard = EgressGuard::new(aruna_core::egress::EgressPolicy::loopback()).unwrap();
-        let config = storage(endpoint);
-        for bucket in ["first", "second", "third"] {
-            let transport = Transport::Screened(&guard);
-            let native = NativeMultipart::from_config(&config, bucket, "", transport, TIMEOUT);
-            assert_eq!(native.unwrap().holds("a", "v").await, Ok(false));
-            // Lets the finished connection return to the pool before the next request.
-            for _ in 0..16 {
-                tokio::task::yield_now().await;
-            }
-        }
-        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    async fn late_reservation_held() {
+        // The provider stored the reservation but answered too late: only an empty file of this
+        // version counts as reserved, one of another write does not.
+        let guard = loopback();
+        let (own, _) = provider(|method| (method == "HEAD").then_some(OWN_MARKER));
+        let client = native(&guard, own.await, SHORT);
+        let reserved = client.reserve("a", "v");
+        assert_eq!(capped(reserved).await, Ok(()));
+
+        let (other, _) = provider(|method| (method == "HEAD").then_some(OTHER_MARKER));
+        let refused = BlobError::WriteError("timed out reserving the path".into());
+        let client = native(&guard, other.await, SHORT);
+        let reserved = client.reserve("a", "v");
+        assert_eq!(capped(reserved).await, Err(refused));
     }
 
-    fn storage(endpoint: String) -> HashMap<String, String> {
-        HashMap::from([
+    #[tokio::test]
+    async fn reservation_checks_bounded() {
+        // A held HEAD ends the check; a held DELETE ends the removal of a found reservation.
+        let guard = loopback();
+        let (endpoint, mut received) = provider(|_| None);
+        let unread = BlobError::ReadError("timed out reading the reservation".into());
+        let client = native(&guard, endpoint.await, SHORT);
+        let held = client.holds("a", "v");
+        assert_eq!(capped(held).await, Err(unread));
+        assert_eq!(capped(received.recv()).await.as_deref(), Some("HEAD"));
+
+        let (endpoint, mut received) = provider(|method| (method == "HEAD").then_some(OWN_MARKER));
+        let undeleted = BlobError::DeleteError("timed out deleting the reservation".into());
+        let client = native(&guard, endpoint.await, SHORT);
+        let removed = client.unreserve("a", "v");
+        assert_eq!(capped(removed).await, Err(undeleted));
+        assert_eq!(capped(received.recv()).await.as_deref(), Some("HEAD"));
+        assert_eq!(capped(received.recv()).await.as_deref(), Some("DELETE"));
+    }
+
+    fn loopback() -> EgressGuard {
+        EgressGuard::new(aruna_core::egress::EgressPolicy::loopback()).unwrap()
+    }
+
+    fn native(guard: &EgressGuard, endpoint: String, limit: Duration) -> NativeMultipart {
+        let config = HashMap::from([
             ("endpoint".to_string(), endpoint),
             ("region".to_string(), "us-east-1".to_string()),
             ("access_key_id".to_string(), "key".to_string()),
             ("secret_access_key".to_string(), "secret".to_string()),
-        ])
+        ]);
+        let transport = Transport::Screened(guard);
+        NativeMultipart::from_config(&config, "bucket", "", transport, limit).unwrap()
     }
 
-    /// Answers every request with an empty 404 on a kept-alive connection; counts connections.
-    async fn keeping_alive() -> (String, Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let accepted = Arc::new(AtomicUsize::new(0));
-        let counter = accepted.clone();
-        tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            while let Ok((mut stream, _)) = listener.accept().await {
-                counter.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let (mut request, mut buffer) = (Vec::new(), vec![0u8; 8192]);
-                    while let Ok(read) = stream.read(&mut buffer).await
-                        && read > 0
-                    {
-                        request.extend_from_slice(&buffer[..read]);
-                        while let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                            request.drain(..end + 4);
-                            let answer = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-                            if stream.write_all(answer).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                });
+    async fn capped<F: Future>(call: F) -> F::Output {
+        let ended = timeout(HANG_CAP, call).await;
+        ended.expect("a deadline must end the call")
+    }
+
+    /// A provider that answers each request by its method and holds a request it has no answer
+    /// for. Every received method is sent to the returned channel.
+    fn provider(
+        answer: fn(&str) -> Option<&'static str>,
+    ) -> (impl Future<Output = String>, UnboundedReceiver<String>) {
+        let (sender, received) = unbounded_channel();
+        let endpoint = async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(answer_requests(stream, answer, sender.clone()));
+                }
+            });
+            format!("http://{addr}")
+        };
+        (endpoint, received)
+    }
+
+    async fn answer_requests(
+        mut stream: tokio::net::TcpStream,
+        answer: fn(&str) -> Option<&'static str>,
+        sender: tokio::sync::mpsc::UnboundedSender<String>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut request, mut buffer) = (Vec::new(), vec![0u8; 8192]);
+        while let Ok(read) = stream.read(&mut buffer).await
+            && read > 0
+        {
+            request.extend_from_slice(&buffer[..read]);
+            while let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                let line = String::from_utf8_lossy(&request[..end]).into_owned();
+                request.drain(..end + 4);
+                let method = line.split(' ').next().unwrap_or_default().to_string();
+                let reply = answer(&method);
+                let _ = sender.send(method);
+                let Some(reply) = reply else {
+                    // Keeps the connection open without ever answering.
+                    return std::future::pending().await;
+                };
+                if stream.write_all(reply.as_bytes()).await.is_err() {
+                    return;
+                }
             }
-        });
-        (format!("http://{addr}"), accepted)
+        }
     }
 
     #[test]

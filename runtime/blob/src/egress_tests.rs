@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::invenio::{InvenioClient, head_reference, read_reference};
+use crate::s3::{NativeMultipart, Transport};
 use aruna_core::repository::remote::InvenioError;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::execution::source_access::ResolvedSourceAccess;
@@ -143,6 +144,41 @@ fn host_lookup(routes: Vec<(&'static str, SocketAddr)>) -> Lookup {
                 .ok_or(io::ErrorKind::NotFound.into())
         })
     })
+}
+
+/// Answers the first lookup and leaves every later one pending, so no second connection opens.
+fn once_lookup(address: SocketAddr) -> Lookup {
+    let calls = Arc::new(AtomicUsize::new(0));
+    Arc::new(move |_host| {
+        let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            if !first {
+                std::future::pending::<()>().await;
+            }
+            Ok(vec![address])
+        })
+    })
+}
+
+/// Answers each S3 request on a kept-alive connection: a PUT stores, anything else is missing.
+async fn keep_answering(mut socket: tokio::net::TcpStream) {
+    let (mut request, mut buffer) = (Vec::new(), vec![0u8; 4096]);
+    while let Ok(read) = socket.read(&mut buffer).await
+        && read > 0
+    {
+        request.extend_from_slice(&buffer[..read]);
+        while let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+            let stored = request.starts_with(b"PUT ");
+            request.drain(..end + 4);
+            let answer = match stored {
+                true => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+                false => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            };
+            if socket.write_all(answer.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -459,6 +495,41 @@ async fn sdk_client_screens() {
             .unwrap(),
         vec![loopback.ip()]
     );
+}
+
+#[tokio::test]
+async fn sdk_pool_shared() {
+    // Each write builds its own SDK client with its own keys. The name resolves only once, so
+    // every later request can finish only on the one pooled connection.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = accepted.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(keep_answering(socket));
+        }
+    });
+    let guard = EgressGuard::build(EgressPolicy::loopback(), once_lookup(address)).unwrap();
+    let endpoint = format!("http://storage.test:{}", address.port());
+    let cap = Duration::from_secs(10);
+    for key in ["first", "second", "third"] {
+        let config = HashMap::from([
+            ("endpoint".to_string(), endpoint.clone()),
+            ("region".to_string(), "us-east-1".to_string()),
+            ("access_key_id".to_string(), key.to_string()),
+            ("secret_access_key".to_string(), key.to_string()),
+        ]);
+        let transport = Transport::Screened(&guard);
+        let native = NativeMultipart::from_config(&config, "bucket", "", transport, cap).unwrap();
+        let reserved = tokio::time::timeout(cap, native.reserve("a", key)).await;
+        assert_eq!(reserved.expect("the pooled connection answers"), Ok(()));
+        let held = tokio::time::timeout(cap, native.holds("a", key)).await;
+        assert_eq!(held.expect("the pooled connection answers"), Ok(false));
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    server.abort();
 }
 
 // A refused redirect hop names its host, never the path or query it was sent to.
