@@ -37,6 +37,7 @@ fn frame(family: &Family) -> Vec<u8> {
         request_digest: Some(family.request_digest),
         cursor: None,
         limit: Default::default(),
+        left_in: None,
     })
     .expect("frame encodes")
 }
@@ -176,7 +177,7 @@ fn pulls_into_records() {
         local_node_id: node(9),
         record,
         local: None,
-        origin: RecordOrigin::Peer(node(2)),
+        origin: RecordOrigin::Handover(node(2)),
         now_ms: 5,
     });
     let appended = pull.next(IoResult::Child(ChildOutcome::new(page)));

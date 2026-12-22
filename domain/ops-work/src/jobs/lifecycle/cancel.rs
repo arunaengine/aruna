@@ -311,6 +311,8 @@ pub struct PublishCancelOperation {
     serving: ServingNode,
     ids: IdMint,
     now_ms: u64,
+    /// Whether this node still hands the family over, so a new holder may not know it yet.
+    departed: bool,
     step: PublishStep,
 }
 
@@ -382,6 +384,7 @@ impl PublishCancelOperation {
             serving,
             ids: IdMint::default(),
             now_ms,
+            departed: false,
             step: PublishStep::Config,
         }
     }
@@ -424,6 +427,7 @@ impl PublishCancelOperation {
         if self.authority == CancelAuthority::Deletion {
             return Err(unavailable("this node does not hold the job family"));
         }
+        self.departed = view.departed(local);
         let mut holders: Vec<NodeId> = view
             .holders()
             .iter()
@@ -466,6 +470,7 @@ impl PublishCancelOperation {
             JobResponse::Cancelled { .. } => Ok(Next::Done(())),
             JobResponse::Unauthorized => Err(JobRouteError::Unauthorized),
             JobResponse::Forbidden => Err(JobRouteError::Forbidden),
+            JobResponse::NotFound if self.departed => self.forward_next(holders),
             JobResponse::NotFound => Err(JobRouteError::NotFound),
             JobResponse::Unavailable(error) => {
                 debug!(error, "Family cancellation holder unavailable");

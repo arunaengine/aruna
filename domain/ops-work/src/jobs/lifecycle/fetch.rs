@@ -11,7 +11,7 @@ use aruna_core::effects::{Effect, JobRecordFrame, MAX_RECORD_HOLDERS, NetEffect,
 use aruna_core::events::{Event, MetadataAnswer, NetEvent, PeerRequestError};
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
-use aruna_core::placement::resolve_shard_holders;
+use aruna_core::placement::{former_holders, resolve_shard_holders};
 use aruna_core::structs::execution::job::family::SubmissionId;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::PlacementRef;
@@ -31,7 +31,7 @@ use aruna_core::metadata::protocol::{
 pub(crate) type FetchedFamily = (Option<NodeId>, Vec<JobRecordFrame>);
 
 /// Asks the holders in order for one page of a family, or of the submission without a digest.
-/// The first page ends it; a holder that refuses or fails is passed over until the deadline.
+/// The first page with records ends it; a holder that has none, refuses or fails is passed over.
 #[derive(Debug, PartialEq)]
 pub(crate) struct FetchFamilyOperation {
     holders: Vec<NodeId>,
@@ -53,6 +53,7 @@ impl FetchFamilyOperation {
             request_digest: family.1,
             cursor: None,
             limit: PageLimit::default(),
+            left_in: None,
         };
         let frame = encode_message(&message)
             .inspect_err(|error| warn!(error = %error, "Job record fetch frame does not encode"))
@@ -122,7 +123,11 @@ impl Operation for FetchFamilyOperation {
         match decode_message(&bytes) {
             Ok(MetadataTransportMessage::ForwardedRecordPage {
                 result: Ok(JobPageReply { page, .. }),
-            }) => Ok(Next::Done((Some(peer), page.into_inner()))),
+            }) => match page.records().is_empty() && self.asked < self.holders.len() {
+                // A new holder may still wait for the records a former one hands over.
+                true => Ok(self.ask()),
+                false => Ok(Next::Done((Some(peer), page.into_inner()))),
+            },
             Ok(MetadataTransportMessage::ForwardedRecordPage {
                 result: Err(reason),
             }) => {
@@ -183,7 +188,7 @@ impl Operation for PullFamilyOperation {
             None => {
                 let fetched = result.child::<FetchedFamily, LifecycleError>()?;
                 let (source, frames) = fetched.unwrap_or_default();
-                let origin = source.map_or(RecordOrigin::Local, RecordOrigin::Peer);
+                let origin = source.map_or(RecordOrigin::Local, RecordOrigin::Handover);
                 (frames.into(), origin)
             }
             Some(appending) => {
@@ -215,6 +220,12 @@ impl PullFamilyOperation {
         let offset = turn.checked_rem(holders.len()).unwrap_or(0);
         holders.rotate_left(offset);
         holders.truncate(MAX_RECORD_HOLDERS);
+        // A former holder answers until it handed everything over, so it is asked last.
+        for former in former_holders(config, &placement, local) {
+            if !holders.contains(&former.node_id) {
+                holders.push(former.node_id);
+            }
+        }
         Some(Self {
             fetch: Some(FetchFamilyOperation::new(
                 placement,

@@ -27,6 +27,7 @@ use aruna_core::structs::identity::realm::RealmConfigDocument;
 use tracing::{debug, warn};
 
 use super::super::LifecycleError;
+use super::super::handover::AskFormerOperation;
 use super::super::outbox::schedule_outbox_drain;
 use super::super::witness::arm::{ArmFamilyOperation, schedule_witness_drain};
 use super::{
@@ -38,7 +39,7 @@ use crate::jobs::records::project::{
     FamilyRef, ProjectFamilyConfig, ProjectFamilyOperation, ProjectedFamily,
 };
 use aruna_core::job_request::{
-    RequestIdentity, SubmissionRequest, SubmitJobError, effective_resources,
+    RequestIdentity, SubmissionRequest, SubmissionScope, SubmitJobError, effective_resources,
 };
 
 /// Launches one witness may spend on a request over its whole lifetime. It is
@@ -113,6 +114,8 @@ pub(in crate::jobs::lifecycle) struct AdmitHereOperation {
     claim: Option<SubmissionClaim>,
     spec_frame: Option<JobRecordFrame>,
     candidate: Option<AdmissionCandidate>,
+    /// Whether nothing the former holders of a moved bucket know can be missing here, once asked.
+    former: Option<bool>,
     attempt: usize,
     admitted: Option<AdmittedSubmission>,
     step: AdmitStep,
@@ -123,6 +126,7 @@ enum AdmitStep {
     SignSpec,
     SignClaim,
     Claims,
+    Former,
     Quota,
     Admit,
     Backoff,
@@ -176,9 +180,13 @@ impl Operation for AdmitHereOperation {
             AdmitStep::Claims => {
                 let (rows, _) = result.page()?;
                 match rows.is_empty() {
-                    true => self.quota(),
+                    true => self.unclaimed(),
                     false => self.admit((None, None)),
                 }
+            }
+            AdmitStep::Former => {
+                self.former = Some(result.child::<bool, IoError>()?.unwrap_or(false));
+                self.claims()
             }
             AdmitStep::Quota => {
                 let verdict = result
@@ -233,6 +241,7 @@ impl AdmitHereOperation {
             claim: None,
             spec_frame: None,
             candidate: None,
+            former: None,
             attempt: 0,
             admitted: None,
             step: AdmitStep::SignSpec,
@@ -313,6 +322,28 @@ impl AdmitHereOperation {
             after: None,
             limit: 1,
         }))
+    }
+
+    /// A keyed request without a claim here may have one at the former holders of a bucket that
+    /// just moved. While one of them does not answer, the request is refused as unavailable.
+    fn unclaimed(&mut self) -> AdmitNext {
+        if self.former == Some(false) {
+            return Err(unavailable(
+                "a former holder of the job family does not answer; retry later",
+            ));
+        }
+        let admission = &self.admission;
+        let keyed = matches!(admission.request.scope, SubmissionScope::Keyed(_));
+        if keyed && self.former.is_none() {
+            let family = (admission.identity.submission_id, None);
+            let (config, local, now_ms) = (&admission.config, admission.local, admission.now_ms);
+            let ask = AskFormerOperation::new(config, local, family, &admission.fresh, now_ms);
+            if let Some(ask) = ask {
+                self.step = AdmitStep::Former;
+                return Ok(Next::Call(IoCall::child(ask)));
+            }
+        }
+        self.quota()
     }
 
     fn quota(&mut self) -> AdmitNext {
@@ -495,7 +526,7 @@ mod tests {
     use crate::tests::records::{Family, payload, user};
     use aruna_core::calls::ChildOutcome;
     use aruna_core::events::StorageEvent;
-    use aruna_core::job_request::{SubmissionScope, store_workspace};
+    use aruna_core::job_request::store_workspace;
     use aruna_core::structs::execution::job::family::{JobProjection, OutputSet};
     use aruna_core::structs::execution::job::local::WorkspaceMode;
     use aruna_core::structs::execution::job::record_rows::PROJECTION_CACHE_VERSION;
@@ -582,6 +613,68 @@ mod tests {
             Ok(Next::Call(IoCall::Child(_)))
         ));
         assert_eq!(replay.step, AdmitStep::Admit);
+    }
+
+    /// An admission at node 3, which a cutover made the only holder of the family, up to the read
+    /// of its claims.
+    fn newcomer(family: &Family, scope: SubmissionScope) -> AdmitHereOperation {
+        let mut admission = admission(family);
+        assert_eq!(admission.identity.submission_id, family.submission_id);
+        admission.local = crate::tests::records::node(3);
+        admission.request.scope = scope;
+        let mut operation = AdmitHereOperation::new(admission);
+        let spec = operation.first();
+        let claim = operation.next(signed(family, spec));
+        let page = operation.next(signed(family, claim));
+        assert!(matches!(page, Ok(Next::Call(IoCall::Page { .. }))));
+        operation
+    }
+
+    // A new holder asks the former ones before it admits a keyed request it knows no claim of.
+    // While one does not answer, it refuses with an error the client retries.
+    #[test]
+    fn asks_former_holders() {
+        let moved = || Family::new([7u8; 32]).moved(&[1, 2], &[3]);
+        let keyed = || SubmissionScope::Keyed("idempotency".to_string());
+        let answered = |complete: bool| {
+            let mut operation = newcomer(&moved(), keyed());
+            let asked = operation.next(claims(Vec::new()));
+            assert!(matches!(asked, Ok(Next::Call(IoCall::Child(_)))));
+            assert_eq!(operation.step, AdmitStep::Former);
+            let answer = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(complete)));
+            let again = operation.next(answer);
+            assert!(matches!(again, Ok(Next::Call(IoCall::Page { .. }))));
+            operation
+        };
+        let mut absent = answered(true);
+        assert!(absent.next(claims(Vec::new())).is_ok());
+        assert_eq!(absent.step, AdmitStep::Quota);
+        let refused = answered(false).next(claims(Vec::new()));
+        assert!(matches!(
+            refused,
+            Err(SubmitJobError::PlacementUnavailable(_))
+        ));
+        // A claim the question brought here is replayed, whoever else did not answer.
+        for complete in [true, false] {
+            let row = (Key::from(vec![1u8]), Value::from(vec![1u8]));
+            let mut replay = answered(complete);
+            assert!(replay.next(claims(vec![row])).is_ok());
+            assert_eq!(replay.step, AdmitStep::Admit);
+        }
+    }
+
+    // An unkeyed request, and a bucket every former holder handed over, asks nobody.
+    #[test]
+    fn unasked_goes_on() {
+        let moved = || Family::new([8u8; 32]).moved(&[1, 2], &[3]);
+        let unkeyed = SubmissionScope::Unkeyed(ulid::Ulid(1));
+        let keyed = SubmissionScope::Keyed("idempotency".to_string());
+        let handed = moved().drained(1).drained(2);
+        for (family, scope) in [(moved(), unkeyed), (handed, keyed)] {
+            let mut operation = newcomer(&family, scope);
+            assert!(operation.next(claims(Vec::new())).is_ok());
+            assert_eq!(operation.step, AdmitStep::Quota);
+        }
     }
 
     /// An admission waiting for the answer of its admit child.

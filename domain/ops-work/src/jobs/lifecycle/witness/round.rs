@@ -37,6 +37,7 @@ use super::super::LifecycleError;
 use super::super::cancel::PublishCancelOperation;
 use super::super::closure::CloseLaunchesOperation;
 use super::super::deferred::{DeferKind, DeferredTarget, defer};
+use super::super::handover::AskFormerOperation;
 use super::super::launch_admit::{
     AdmitLaunchOperation, LaunchDecision, LaunchNode, LaunchUndecided,
 };
@@ -125,6 +126,8 @@ enum RoundStep {
     Family,
     Interval,
     Silence,
+    /// The former holders of a moved bucket are asked for the family before it is scheduled.
+    Former,
     BudgetSigned,
     BudgetStored,
     Explain,
@@ -187,6 +190,14 @@ impl Operation for WitnessRoundOperation {
             RoundStep::Family => self.family_read(result),
             RoundStep::Interval => self.interval_read(result),
             RoundStep::Silence => self.silence_read(result),
+            RoundStep::Former => match result.child::<bool, IoError>()? {
+                // What came with the answer may suppress a launch, so the family is read again.
+                Ok(true) => {
+                    let read = LoadFamilyOperation::family(self.family);
+                    self.call(RoundStep::Family, IoCall::child(read))
+                }
+                Ok(false) | Err(_) => retry(self.base_ms()?),
+            },
             RoundStep::BudgetSigned => {
                 let Some(frame) = signed_frame(result)? else {
                     return retry(self.base_ms()?);
@@ -286,6 +297,7 @@ impl WitnessRoundOperation {
             view,
             base_ms,
             window_ms,
+            asked: false,
             records: Vec::new(),
             clock: AdminDocumentClock::default(),
             not_run: NotRun::default(),
@@ -363,6 +375,10 @@ impl WitnessRoundOperation {
                 false => retry(facts.window_ms),
             };
         }
+        if let Some(ask) = self.former_ask()? {
+            return self.call(RoundStep::Former, IoCall::child(ask));
+        }
+        let facts = self.facts()?;
         let Some(spec) = stored_spec(family, &facts.records) else {
             return retry(facts.base_ms);
         };
@@ -386,6 +402,22 @@ impl WitnessRoundOperation {
             JobFamilyRecord::Budget(budget),
             RoundStep::BudgetSigned,
         )
+    }
+
+    /// The question to the former holders of a moved bucket, once per round. Without it a launch
+    /// only they know of would run a second time.
+    fn former_ask(&mut self) -> Result<Option<AskFormerOperation>, IoError> {
+        let (Some(node), Some(facts)) = (self.node.as_ref(), self.facts.as_deref_mut()) else {
+            return Err(IoError::Unfinished);
+        };
+        if std::mem::replace(&mut facts.asked, true) {
+            return Ok(None);
+        }
+        let ids = (self.family.submission_id, Some(self.family.request_digest));
+        let (config, fresh) = (&facts.config, &node.fresh);
+        let ask = AskFormerOperation::new(config, node.local, ids, fresh, self.now_ms);
+        let ask = ask.filter(|ask| ask.may_add(&facts.view, &facts.records));
+        Ok(ask.map(|ask| ask.unless_silent(fresh)))
     }
 
     fn sign(&mut self, realm_id: RealmId, record: JobFamilyRecord, step: RoundStep) -> RoundNext {
@@ -913,6 +945,8 @@ struct RoundFacts {
     view: FamilyView,
     base_ms: u64,
     window_ms: u64,
+    /// Whether this round asked the former holders already.
+    asked: bool,
     records: Vec<JobRecordEnvelope>,
     /// This node's applied realm config clock, which a new launch cites.
     clock: AdminDocumentClock,
