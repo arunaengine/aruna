@@ -12,8 +12,9 @@ on:
 permissions:
   contents: read
 
+# A restarted job belongs to its old run only, so it never cancels a newer one.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.run_attempt > 1 && github.run_id || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -1088,10 +1089,9 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Its own cache would take 0.7 GB of the 10 GB all build caches share.
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
-        with:
-          cache: coordinator
 
       - name: Lint coordinator
         run: |
@@ -1113,11 +1113,6 @@ jobs:
           path: coordinator-binary.tar
           if-no-files-found: error
           retention-days: 1
-
-      - name: Save the build cache
-        uses: ./.github/actions/rust-save
-        with:
-          cache: coordinator
 
   # The example's own Python tests; the plugin examples job runs it in the plugin runtime.
   elabftw-python:
@@ -1561,38 +1556,53 @@ jobs:
           compression-level: 1
           retention-days: 1
 
-  # Removes all but the newest build cache of each name, so they stay within GitHub's 10 GB.
+  # Removes a build cache as soon as a newer one of its name is saved. All old and new ones together
+  # pass GitHub's 10 GB, and GitHub then also throws out new ones.
   old-caches:
     name: Remove old build caches
-    needs:
-      - test-build-crates
-      - test-build-api
-      - test-build-node
-      - platform-tests
-      - windows-node-check
-      - coordinator
-      - feature-checks
-      - elabftw-example
-      - static-checks
-      - clippy
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 90
     permissions:
       actions: write
 
-    steps:
-      - name: Remove old build caches
+    steps: &remove-old-caches
+      - name: Remove old build caches while the other jobs run
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh cache list --ref refs/heads/main --key kache- --limit 1000 --json id,key,createdAt --jq '
-            group_by(.key | sub("-[0-9]+-[0-9]+$"; "")) | .[] | sort_by(.createdAt) | .[:-1][].id' |
-            while read -r id; do
-              gh cache delete "$id" || echo "::warning::could not delete the build cache $id"
-            done
+          remove_old() {
+            gh cache list --ref refs/heads/main --key kache- --limit 1000 --json id,key,createdAt --jq '
+              group_by(.key | sub("-[0-9]+-[0-9]+$"; "")) | .[] | sort_by(.createdAt) | .[:-1][].id' |
+              while read -r id; do
+                gh cache delete "$id" || echo "::warning::could not delete the build cache $id"
+              done
+          }
+          # A job that needs another one is not listed before it can start, so the end is four quiet
+          # looks in a row. The time limit is for a macOS job that waits for a machine.
+          quiet=0
+          while [ "$quiet" -lt 4 ] && [ "$SECONDS" -lt 4800 ]; do
+            sleep 30
+            remove_old || echo "::warning::could not list the build caches"
+            open=$(gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '
+              .jobs[] | select(.status != "completed" and (.name | startswith("Remove old") | not)) | .id' |
+              wc -l) || open=1
+            if [ "$open" -eq 0 ]; then quiet=$((quiet + 1)); else quiet=0; fi
+          done
+
+  # A restarted macOS job saves its cache after the job above has ended.
+  late-caches:
+    name: Remove old build caches after a restart
+    needs: platform-tests
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.run_attempt > 1 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      actions: write
+
+    steps: *remove-old-caches
 
   # Pull requests start the instrumented node test binaries; main starts the release binaries.
   cluster-start:

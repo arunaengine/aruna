@@ -1,0 +1,47 @@
+# Restarts the macOS tests of a CI run when GitHub had no macOS machine free.
+# Copyright (c) 2026 The Aruna Contributors
+# SPDX-License-Identifier: MIT or Apache-2.0
+
+name: Restart macOS tests
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  restart:
+    name: Restart macOS tests
+    # A run that a newer commit replaced ends as cancelled and stays as it is.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 6
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+
+    steps:
+      # GitHub gives up on a job without a machine and reports it as cancelled, with runner 0. A
+      # restart in an older run would cancel the newer run of the same branch.
+      - name: Restart a job that never got a machine
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTIONS: repos/${{ github.repository }}/actions
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          newest=$(gh api -X GET "$ACTIONS/workflows/ci.yml/runs" -f branch="$BRANCH" -F per_page=1 \
+            --jq '.workflow_runs[0].id')
+          if [ "$newest" != "$RUN_ID" ]; then
+            echo "the branch has a newer run"
+            exit 0
+          fi
+          gh api --paginate "$ACTIONS/runs/$RUN_ID/jobs?per_page=100" --jq '
+            .jobs[] | select(.name | contains("macos"))
+            | select(.conclusion == "cancelled" and .runner_id == 0) | .id' |
+            while read -r id; do
+              gh api -X POST "$ACTIONS/jobs/$id/rerun"
+              echo "restarted job $id"
+            done
