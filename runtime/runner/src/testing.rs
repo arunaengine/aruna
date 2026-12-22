@@ -18,6 +18,7 @@ use aruna_core::structs::execution::job::input::{
     RoCrateLimits,
 };
 use aruna_core::structs::execution::job::local::JobRecord;
+use aruna_core::structs::execution::job::rows::job_insert_entries;
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::{
@@ -175,6 +176,12 @@ pub async fn write_entries(
         Event::Storage(StorageEvent::BatchWriteResult { .. }) => {}
         other => panic!("unexpected storage event: {other:?}"),
     }
+}
+
+/// Stores `record` with its index rows, as every writer of a new job does.
+pub async fn insert_job(storage: &StorageHandle, record: &JobRecord) {
+    let rows = job_insert_entries(record).expect("the job record encodes");
+    write_entries(storage, rows).await;
 }
 
 /// The stored value of `key`; panics on any answer but a read result.

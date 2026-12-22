@@ -135,6 +135,7 @@ async fn rejoin_peer(
             joiner.config.document_sync_runtime,
         )),
         fjall_persist_policy: joiner.config.fjall_persist_policy,
+        extra_roots: joiner.config.extra_roots.clone(),
     };
     let peer = NetHandle::new(config, context_storage.clone()).await?;
     let graph = match aruna_rdf_graph::GraphHandle::open(

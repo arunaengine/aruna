@@ -15,6 +15,7 @@ use aruna_core::user::id::UserId;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
 use iroh::endpoint::{QuicTransportConfig, VarInt, presets};
+use iroh::tls::CaTlsConfig;
 use iroh::{Endpoint, RelayMap, RelayMode};
 use parking_lot::RwLock;
 use tokio::sync::{Mutex, Notify, SetOnce, broadcast, mpsc, watch};
@@ -163,11 +164,14 @@ impl NetworkEndpoint {
             Alpn::Heartbeat.as_bytes().to_vec(),
         ];
 
+        let extra_roots = config.extra_roots.iter().map(|der| der.to_vec().into());
+        let relay_trust = CaTlsConfig::default().with_extra_roots(extra_roots);
         let mut endpoint_builder = Endpoint::builder(presets::Minimal)
             .hooks(monitor.clone())
             .transport_config(transport_config.build())
             .secret_key(secret_key)
             .address_lookup(address_lookup.clone())
+            .ca_tls_config(relay_trust)
             .alpns(app_alpns.clone());
 
         match &config.relay_method {

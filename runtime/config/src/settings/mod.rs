@@ -5,6 +5,7 @@
 mod applets;
 mod backends;
 mod env;
+mod extra_ca;
 mod https;
 mod portal;
 mod vfs;
@@ -19,6 +20,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use aruna_core::calls::HangLimits;
+use aruna_core::extra_roots::ExtraRoots;
 use aruna_core::listener::{MAX_BODY_SIZE, S3ServerTimeouts};
 use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy};
 use aruna_core::search::MetadataSearchStorage;
@@ -42,6 +44,7 @@ use https::https_env;
 use portal::portal_config_env;
 use vfs::vfs_env;
 
+pub use extra_ca::{EXTRA_CA_PATH, extra_ca_env};
 pub use https::HttpsSettings;
 pub use vfs::VfsSettings;
 
@@ -147,6 +150,8 @@ pub struct Settings {
     pub node_weight: Option<u32>,
     /// `None` unless `HTTPS_SOCKET_ADDRESS` turns native HTTPS on.
     pub https: Option<HttpsSettings>,
+    /// The certificates that every outgoing connection trusts beside the system list.
+    pub extra_roots: ExtraRoots,
     pub vfs: VfsSettings,
 }
 
@@ -419,6 +424,7 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
         node_location,
         node_weight,
         https: None,
+        extra_roots: extra_ca_env(env)?,
         vfs,
     };
     settings.https = https_env(env, &mut settings)?;

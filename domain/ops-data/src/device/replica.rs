@@ -8,7 +8,7 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::errors::ConversionError;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{DEVICE_GRAPH_KEYSPACE, DEVICE_REPLICA_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{HoldScope, Operation};
 use aruna_core::rows::read_row;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::{GroupId, Key, Value};
@@ -259,6 +259,11 @@ impl Operation for DeselectDocumentOperation {
     type Output = ReplicaRecord;
     type Error = SelectionError;
 
+    /// A refresh that installs the document writes its row at the end, so neither overlaps.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::DocumentWrite(self.document_id))
+    }
+
     fn first(&mut self) -> Result<Next<ReplicaRecord>, SelectionError> {
         Ok(Next::Call(read_call(self.document_id)))
     }
@@ -427,8 +432,7 @@ impl Operation for CacheUsageOperation {
 }
 
 /// Records that this device now holds an edit the realm has not seen.
-pub fn mark_edited(replica: &mut ReplicaRecord, local_clock: VectorClock) {
-    replica.local_clock = local_clock;
+pub fn mark_edited(replica: &mut ReplicaRecord) {
     replica.pending_edits = replica.pending_edits.saturating_add(1);
     replica.selected = true;
 }
@@ -612,6 +616,8 @@ mod pure_tests {
         let held = replica();
         let id = held.document_id;
         let mut deselect = DeselectDocumentOperation::new(id);
+        let hold = HoldScope::DocumentWrite(id);
+        assert_eq!(deselect.hold_scope(), Some(hold));
         assert_eq!(deselect.first(), Ok(Next::Call(read_call(id))));
         let delete = IoCall::Delete(vec![(DEVICE_REPLICA_KEYSPACE, replica_key(id))]);
         assert_eq!(deselect.next(stored(Some(&held))), Ok(Next::Call(delete)));
@@ -661,8 +667,8 @@ mod pure_tests {
     fn counts_local_edits() {
         let mut replica = replica();
         replica.selected = false;
-        mark_edited(&mut replica, VectorClock::default());
-        mark_edited(&mut replica, VectorClock::default());
+        mark_edited(&mut replica);
+        mark_edited(&mut replica);
         assert_eq!(replica.pending_edits, 2);
         assert!(replica.selected, "an edited document is selected again");
     }

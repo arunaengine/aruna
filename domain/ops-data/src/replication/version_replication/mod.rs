@@ -5,6 +5,7 @@
 
 mod authorization;
 mod fingerprint;
+mod left_versions;
 mod scope;
 mod sync;
 
@@ -1646,8 +1647,10 @@ impl ReplicateObjectOperation {
 impl ReplicateObjectOperation {
     fn accept_connection_established(&mut self, event: Event) -> ObjectTurn {
         let received = event.label();
-        let Ok(BlobEvent::ConnectionEstablished { stream_id }) = event.into_blob() else {
-            return self.invalid("Event::Blob(BlobEvent::ConnectionEstablished)", received);
+        let stream_id = match event.into_blob() {
+            Ok(BlobEvent::ConnectionEstablished { stream_id }) => stream_id,
+            Ok(BlobEvent::Error(error)) => return self.fail(error.into()),
+            _ => return self.invalid("Event::Blob(BlobEvent::ConnectionEstablished)", received),
         };
         self.stream_id = Some(stream_id);
         debug!(

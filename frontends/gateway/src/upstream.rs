@@ -67,10 +67,15 @@ pub struct Upstream {
 }
 
 impl Upstream {
-    pub fn new(mut bases: Vec<String>, key: String) -> Result<Self, GatewayError> {
+    pub fn new(
+        mut bases: Vec<String>,
+        key: String,
+        roots: Vec<reqwest::Certificate>,
+    ) -> Result<Self, GatewayError> {
         let client = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
+            .tls_certs_merge(roots)
             .build()
             .map_err(|error| GatewayError::Settings(error.to_string()))?;
         for base in &mut bases {
@@ -140,7 +145,7 @@ mod tests {
             "http://aruna:3000/".into(),
             "https://node.example/api/v1/".into(),
         ];
-        let upstream = Upstream::new(bases, "test".into()).unwrap();
+        let upstream = Upstream::new(bases, "test".into(), Vec::new()).unwrap();
         let path = Upstream::with_query("/edge/v1/notices", &[("after", "a+b")]);
         for (node, origin) in ["http://aruna:3000", "https://node.example"]
             .into_iter()

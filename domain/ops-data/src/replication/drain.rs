@@ -16,7 +16,7 @@ use aruna_core::keyspaces::{
     REPLICATION_OBLIGATION_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::{outside_answer, outside_call, read_row};
+use aruna_core::rows::{SettleRowsOperation, SettledRow, outside_answer, outside_call, read_row};
 use aruna_core::structs::execution::notification_watch::{
     WatchEvent, WatchEventDetail, WatchEventKind, schedule_watch_drain, watch_event_entry,
     watch_resource_path,
@@ -45,7 +45,7 @@ use super::page::PAGE_RECORDS;
 use super::page::deliver::{DeliverPagesOperation, PageReport, PageTransport, pageable};
 use super::parking::{PARKED_DUE, ParkJobOperation};
 use super::plaintext::{HolderCheckOperation, PlaintextError, job_consent, relationship_consent};
-use super::queue::BlobQueueError;
+use super::queue::{BlobQueueError, settled_job};
 use super::retire::{BlobJobOutcome, RetireJobOperation, resume_row};
 use super::source_rules::SourceAuthOperation;
 use super::version_replication::{
@@ -345,7 +345,7 @@ impl<T: PageTransport> Operation for ProcessBatchOperation<T> {
                 self.next_job()
             }
             BatchStep::Rescheduled => {
-                result.child::<(), BlobQueueError>()??;
+                result.child::<(), IoError>()??;
                 self.next_job()
             }
             BatchStep::Parked => {
@@ -475,11 +475,11 @@ impl<T: PageTransport> ProcessBatchOperation<T> {
     }
 
     fn reschedule(&mut self, (key, job): Job, error: String) -> BatchTurn {
-        let (write, due) = reschedule_call(key.clone(), &job, error, self.now_ms)?;
+        let (row, due) = reschedule_row(key, &job, error, self.now_ms)?;
         self.next_due_ms = min_due_at(self.next_due_ms, due);
         self.failed = self.failed.saturating_add(1);
-        let reschedule = RescheduleJobOperation::new(key, job.job_id, write);
-        self.call(BatchStep::Rescheduled, IoCall::child(reschedule))
+        let settle = SettleRowsOperation::new(vec![row]);
+        self.call(BatchStep::Rescheduled, settle.into_call())
     }
 
     fn job_done(&mut self, job: Job, run: JobRun) -> BatchTurn {
@@ -1159,7 +1159,7 @@ impl ProcessJobOperation {
         let routing = self.node_routing.take().ok_or(IoError::Unfinished)?;
         let resume = ScopeResume {
             row: resume_row(&self.job)?,
-            job_id: self.job.job_id,
+            job: self.job.clone(),
         };
         let mut operation = ReplicateScopeOperation::new(self.job.input.clone())
             .with_routing(routing)
@@ -1434,7 +1434,7 @@ impl ProcessJobOperation {
             Ok(result) => result,
             Err(error) => return self.failure(Some(scope_failure(&error)), error.to_string()),
         };
-        if result.failed == 0 && (result.resumes || !result.awaiting.is_empty()) {
+        if result.resumes || (result.failed == 0 && !result.awaiting.is_empty()) {
             let outcome = Ok(match result.resumes {
                 true => BlobJobOutcome::Continues,
                 false => BlobJobOutcome::AwaitingKey(result.awaiting),
@@ -1462,9 +1462,9 @@ impl ProcessJobOperation {
             return self.store(Some((result.replicated, None)), outcome);
         }
         let failure = result.failure;
-        // A missing source must not retire another version still waiting for its key.
-        if failure == Some(ReplicationFailure::SourceVersionMissing) && !result.awaiting.is_empty()
-        {
+        // A version failed for good must not retire another one still waiting for its key.
+        let ended = failure.is_some_and(|failure| failure != ReplicationFailure::Other);
+        if ended && !result.awaiting.is_empty() {
             return self.finish(Ok(BlobJobOutcome::AwaitingKey(result.awaiting)));
         }
         if failure.is_some_and(ReplicationFailure::is_writer_denied) {
@@ -1601,13 +1601,13 @@ pub(super) fn job_source_auth<'a>(
     }
 }
 
-/// The write that puts a failed job back with a backoff, and when it is due.
-pub(super) fn reschedule_call(
+/// The settle that puts a failed job back with a backoff, and when it is due.
+pub(super) fn reschedule_row(
     key: Vec<u8>,
     job: &BlobJobRecord,
     error: String,
     now_ms: u64,
-) -> Result<(IoCall, u64), BlobQueueError> {
+) -> Result<(SettledRow, u64), BlobQueueError> {
     let attempts = job.attempts.saturating_add(1);
     let due_at_ms = now_ms.saturating_add(retry_delay_ms(attempts));
     let next_job = BlobJobRecord {
@@ -1625,59 +1625,7 @@ pub(super) fn reschedule_call(
         distribution: job.distribution.clone(),
         job_id: job.job_id,
     };
-    let row = (
-        REPLICATION_JOB_KEYSPACE,
-        ByteView::from(key),
-        ByteView::from(next_job.to_bytes()?),
-    );
-    Ok((IoCall::Write(vec![row]), due_at_ms))
-}
-
-/// Writes a failed job back in one transaction only while its row still holds this job, so an
-/// enqueue that wrote the row again during the run keeps its own id and due time.
-#[derive(Debug, PartialEq)]
-pub(super) struct RescheduleJobOperation {
-    key: Vec<u8>,
-    job_id: Ulid,
-    write: Option<IoCall>,
-}
-
-impl Operation for RescheduleJobOperation {
-    type Output = ();
-    type Error = BlobQueueError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Turn<()> {
-        Ok(Next::Call(read_row(
-            REPLICATION_JOB_KEYSPACE,
-            self.key.clone(),
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<()> {
-        let Some(write) = self.write.take() else {
-            result.done()?;
-            return Ok(Next::Done(()));
-        };
-        let stored = (result.value()?).and_then(|value| BlobJobRecord::from_bytes(&value).ok());
-        match stored.is_some_and(|stored| stored.job_id == self.job_id) {
-            true => Ok(Next::Call(write)),
-            false => Ok(Next::Done(())),
-        }
-    }
-}
-
-impl RescheduleJobOperation {
-    pub(super) fn new(key: Vec<u8>, job_id: Ulid, write: IoCall) -> Self {
-        Self {
-            key,
-            job_id,
-            write: Some(write),
-        }
-    }
+    Ok((settled_job(key, job, Some(&next_job))?, due_at_ms))
 }
 
 fn cursor_key() -> Key {
@@ -1801,6 +1749,7 @@ mod step_tests {
     use super::*;
     use aruna_core::calls::ChildOutcome;
     use aruna_core::errors::StorageError;
+    use aruna_core::structs::storage::encryption::BucketKeyRef;
     use aruna_core::structs::storage::replication_queue::{ReplicateScopeInput, ReplicationMode};
 
     fn empty_page() -> IoResult {
@@ -1874,8 +1823,6 @@ mod step_tests {
 
     #[test]
     fn missing_source_fails() {
-        use aruna_core::structs::storage::encryption::BucketKeyRef;
-
         let failed = |failure| ReplicateScopeResult {
             failed: 1,
             last_error: Some("failed".to_string()),
@@ -1897,6 +1844,26 @@ mod step_tests {
         assert!(scoped(Ok(failed(ReplicationFailure::Other))).is_err());
         let storage = Err(ReplicateScopeError::StorageError(StorageError::KeyNotFound));
         assert!(scoped(storage).is_err());
+    }
+
+    #[test]
+    fn refusal_keeps_waiting() {
+        // A version refused for good does not retire one that still waits for its key.
+        let key = BucketKeyRef::new(Ulid::from_parts(7, 7), 1);
+        for failure in [
+            ReplicationFailure::AccessDenied,
+            ReplicationFailure::WriterDenied,
+            ReplicationFailure::PlaintextRefused,
+        ] {
+            let refused = ReplicateScopeResult {
+                failed: 1,
+                failure: Some(failure),
+                awaiting: vec![key],
+                ..Default::default()
+            };
+            let waits = BlobJobOutcome::AwaitingKey(vec![key]);
+            assert_eq!(scoped(Ok(refused)), Ok(waits));
+        }
     }
 
     #[test]

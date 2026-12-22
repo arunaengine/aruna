@@ -18,8 +18,8 @@ use aruna_storage::storage::handle::StorageHandle;
 use super::super::drain::{
     AdvanceCursorOperation, BlobDrainResult, BlobJobScan, JobRelationshipsOperation,
     LoadAuthOperation, ProcessBatchOperation, REPLICATION_CURSOR_KEY, ReplicationScanCursor,
-    RescheduleJobOperation, ScanJobsOperation, SourceRefusal, StoreRelationshipOperation,
-    job_source_auth, mark_failure, mark_progress, mark_success, reschedule_call,
+    ScanJobsOperation, SourceRefusal, StoreRelationshipOperation, job_source_auth, mark_failure,
+    mark_progress, mark_success, reschedule_row,
 };
 use super::super::page::deliver::MetadataPages;
 use super::super::retire::{BlobJobOutcome, RetireJobOperation};
@@ -53,14 +53,15 @@ async fn retire_job(
     .await
 }
 
-/// Reschedules a failed job through the fenced operation, as the drain does.
+/// Reschedules a failed job through the shared settle, as the drain does.
 async fn reschedule_job(
     context: &DriverContext,
     key: Vec<u8>,
     job: &BlobJobRecord,
 ) -> Result<(), BlobQueueError> {
-    let (write, _) = reschedule_call(key.clone(), job, "unavailable".to_string(), 7)?;
-    drive(RescheduleJobOperation::new(key, job.job_id, write), context).await
+    let (row, _) = reschedule_row(key, job, "unavailable".to_string(), 7)?;
+    let settle = aruna_core::rows::SettleRowsOperation::new(vec![row]);
+    Ok(drive(settle, context).await?)
 }
 use super::super::obligations::{
     DeleteObligationOperation, LiveRepairResult, LiveRepairWrite, OBLIGATION_BATCH_SIZE,
@@ -177,11 +178,8 @@ async fn reschedule_blob_job(
     job: &BlobJobRecord,
     error: String,
 ) -> Result<u64, BlobQueueError> {
-    let (call, due) = reschedule_call(key, job, error, unix_timestamp_millis())?;
-    let aruna_core::calls::IoCall::Write(writes) = call else {
-        panic!("a reschedule writes its job");
-    };
-    write_rows(storage, writes).await?;
+    let (row, due) = reschedule_row(key, job, error, unix_timestamp_millis())?;
+    write_rows(storage, row.write.into_iter().collect()).await?;
     Ok(due)
 }
 
@@ -3205,6 +3203,31 @@ async fn long_scope_resumes() {
     let second = process_blob_batch(&context).await.expect("drain runs");
     assert_eq!((second.succeeded, second.failed), (1, 0));
     assert!(read_jobs(&storage).await.is_empty());
+    assert_eq!(saved_places(&storage).await, 0);
+}
+
+#[tokio::test]
+async fn failed_version_requeues() {
+    // A version whose stored bytes are missing cannot be copied. It goes on as a job of its own,
+    // and the scope job passes it and finishes the versions behind the budget.
+    let (storage, context) = marker_context(1100).await;
+    let version_id = Ulid::from_parts(3, 3);
+    write_materialized_version(&storage, "bucket", "broken", version_id).await;
+    queue_markers(&context, ReplicateScopeTarget::Bucket).await;
+
+    process_blob_batch(&context).await.expect("drain runs");
+    assert_eq!(read_jobs(&storage).await.len(), 2);
+    assert_eq!(saved_places(&storage).await, 1);
+
+    process_blob_batch(&context).await.expect("drain runs");
+    let jobs = read_jobs(&storage).await;
+    assert_eq!(jobs.len(), 1, "the scope job is done");
+    let target = ReplicateScopeTarget::Version {
+        key: "broken".to_string(),
+        version_id,
+    };
+    assert_eq!(jobs[0].1.input.target, target);
+    assert!(jobs[0].1.attempts >= 1 && jobs[0].1.last_error.is_some());
     assert_eq!(saved_places(&storage).await, 0);
 }
 

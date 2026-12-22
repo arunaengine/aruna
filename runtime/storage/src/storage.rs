@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 mod commit_group;
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod faults;
 pub mod handle;
 mod hot_cache;
 #[cfg(debug_assertions)]

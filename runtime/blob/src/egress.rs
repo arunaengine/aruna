@@ -5,11 +5,14 @@
 
 use crate::error::BlobLibError;
 use aruna_core::egress::{EgressError, EgressPolicy};
+use aruna_core::extra_roots::ExtraRoots;
 use aws_smithy_http_client::ConnectorBuilder;
 use aws_smithy_http_client::proxy::ProxyConfig;
-use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
+use aws_smithy_http_client::tls::{Provider, TlsContext, TrustStore, rustls_provider::CryptoMode};
 use aws_smithy_runtime_api::client::dns::{DnsFuture, ResolveDns, ResolveDnsError};
 use aws_smithy_runtime_api::client::http::SharedHttpClient;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use opendal::{
     Buffer, ErrorKind, HttpBody, HttpRedirect, HttpTransport, HttpTransporter, OperationContext,
 };
@@ -56,24 +59,51 @@ pub struct EgressGuard {
 
 impl EgressGuard {
     pub fn new(policy: EgressPolicy) -> Result<Self, BlobLibError> {
-        Self::build(policy, system_lookup())
+        Self::with_roots(policy, &ExtraRoots::default())
     }
 
+    /// Like [`EgressGuard::new`], with every client also trusting `roots`.
+    pub fn with_roots(policy: EgressPolicy, roots: &ExtraRoots) -> Result<Self, BlobLibError> {
+        Self::assemble(policy, system_lookup(), roots)
+    }
+
+    #[cfg(test)]
     fn build(policy: EgressPolicy, lookup: Lookup) -> Result<Self, BlobLibError> {
+        Self::assemble(policy, lookup, &ExtraRoots::default())
+    }
+
+    fn assemble(
+        policy: EgressPolicy,
+        lookup: Lookup,
+        roots: &ExtraRoots,
+    ) -> Result<Self, BlobLibError> {
+        let certificates = roots.parsed(reqwest::Certificate::from_der)?;
+        let trusted = || reqwest::Client::builder().tls_certs_merge(certificates.clone());
+        let trust = sdk_trust(roots)?;
         Ok(Self {
-            opendal: guarded_client(policy.clone(), lookup.clone(), None, READ_TIMEOUT)?,
+            opendal: guarded_client(
+                trusted(),
+                policy.clone(),
+                lookup.clone(),
+                None,
+                READ_TIMEOUT,
+            )?,
             plain: guarded_client(
+                trusted(),
                 policy.clone(),
                 lookup.clone(),
                 Some(REDIRECT_HOPS),
                 READ_TIMEOUT,
             )?,
-            direct: reqwest::Client::new(),
-            sdk_screened: screened_sdk(ScreenedDns {
-                policy: policy.clone(),
-                lookup,
-            }),
-            sdk_direct: direct_sdk(),
+            direct: trusted().build()?,
+            sdk_screened: screened_sdk(
+                ScreenedDns {
+                    policy: policy.clone(),
+                    lookup,
+                },
+                trust.clone(),
+            ),
+            sdk_direct: direct_sdk(trust),
             policy,
         })
     }
@@ -271,6 +301,7 @@ impl HttpTransport for ScreenedFetch {
 }
 
 fn guarded_client(
+    builder: reqwest::ClientBuilder,
     policy: EgressPolicy,
     lookup: Lookup,
     hops: Option<usize>,
@@ -299,7 +330,7 @@ fn guarded_client(
     };
 
     // Some repositories, such as Zenodo, refuse requests without a user agent.
-    Ok(reqwest::Client::builder()
+    Ok(builder
         .user_agent(concat!("aruna/", env!("CARGO_PKG_VERSION")))
         .dns_resolver(Arc::new(ScreenedResolver { policy, lookup }))
         .redirect(redirect)
@@ -312,19 +343,21 @@ fn guarded_client(
 
 /// A pooled AWS SDK http client whose names resolve through the screen. It uses no proxy: a
 /// proxy would connect on its behalf and skip the screen.
-fn screened_sdk(screen: ScreenedDns) -> SharedHttpClient {
+fn screened_sdk(screen: ScreenedDns, trust: TlsContext) -> SharedHttpClient {
     aws_smithy_http_client::Builder::new()
         .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
+        .tls_context(trust)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .build_with_resolver(screen)
 }
 
 /// The SDK's default client for operator backends, built once so its pool is reused. Like the
 /// default, it takes the proxy from `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`.
-fn direct_sdk() -> SharedHttpClient {
-    aws_smithy_http_client::Builder::new().build_with_connector_fn(|settings, components| {
+fn direct_sdk(trust: TlsContext) -> SharedHttpClient {
+    aws_smithy_http_client::Builder::new().build_with_connector_fn(move |settings, components| {
         let mut builder = ConnectorBuilder::default()
             .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
+            .tls_context(trust.clone())
             .pool_idle_timeout(POOL_IDLE_TIMEOUT);
         builder.set_connector_settings(settings.cloned());
         if let Some(components) = components {
@@ -333,6 +366,18 @@ fn direct_sdk() -> SharedHttpClient {
         builder.set_proxy_config(Some(ProxyConfig::from_env()));
         builder.build()
     })
+}
+
+/// The system roots and `roots`, as the AWS SDK clients take them: PEM text.
+fn sdk_trust(roots: &ExtraRoots) -> Result<TlsContext, BlobLibError> {
+    let store = roots.iter().fold(TrustStore::default(), |store, der| {
+        let body = STANDARD.encode(der);
+        store.with_pem_certificate(format!(
+            "-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n"
+        ))
+    });
+    (TlsContext::builder().with_trust_store(store).build())
+        .map_err(|error| std::io::Error::other(error).into())
 }
 
 /// A hop may never weaken the transport the caller chose: once the original

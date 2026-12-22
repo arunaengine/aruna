@@ -140,7 +140,10 @@ impl Operation for ApplyEditOperation {
             EditStep::Actor => self.plan(actor_answer(result)?),
             EditStep::Plan => self.queue(metadata_event(result)?),
             EditStep::Queue => match result.child::<PublishEntry, EnqueueDraftError>()? {
-                Ok(_) => self.merge(),
+                Ok(_) => {
+                    mark_edited(&mut self.replica);
+                    self.merge()
+                }
                 Err(EnqueueDraftError::QueueFull { limit }) => {
                     Err(DeviceEditError::QueueFull { limit })
                 }
@@ -261,10 +264,11 @@ impl ApplyEditOperation {
         );
         let enqueue = EnqueueDraftOperation::new(EnqueueDraftInput { entry })
             .with_actor(actor)
+            .with_replica(self.replica.clone())
             .with_fence(self.issued_at);
         self.batch = Some(batch);
         self.step = EditStep::Queue;
-        Ok(Next::Call(IoCall::child(enqueue)))
+        Ok(Next::Call(IoCall::retry(enqueue, &draft_id.to_bytes())))
     }
 
     fn merge(&mut self) -> EditTurn {
@@ -277,7 +281,8 @@ impl ApplyEditOperation {
         Ok(Next::Call(metadata_call(merge)))
     }
 
-    /// Stores the replica with the merged graph this device displays from now on.
+    /// Stores the replica with the merged graph this device displays from now on. The edit was
+    /// counted when it was queued.
     fn store(&mut self, jsonld: String) -> EditTurn {
         let record = self.record()?.clone();
         let batch = self.batch.as_ref().ok_or(IoError::Unfinished)?;
@@ -285,7 +290,7 @@ impl ApplyEditOperation {
         local_clock.advance(ActorId::from_bytes(batch.actor), batch.counter);
         let mut edited = self.replica.clone();
         edited.record = Some(Box::new(record));
-        mark_edited(&mut edited, local_clock);
+        edited.local_clock = local_clock;
         edited.dataset_digest = craqle::canonicalize_jsonld(&jsonld)
             .ok()
             .map(|canonical| canonical.digest);

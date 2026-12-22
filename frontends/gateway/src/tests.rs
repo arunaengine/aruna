@@ -331,5 +331,6 @@ fn settings() -> Settings {
         trusted_proxy: None,
         host_cache: NonZeroUsize::MIN,
         metrics: None,
+        extra_roots: Vec::new(),
     }
 }

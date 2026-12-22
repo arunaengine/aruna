@@ -420,12 +420,7 @@ impl Fixture {
             claim_token,
             lease_expires_ms: u64::MAX,
         });
-        aruna_runner::driver::drive(
-            aruna_ops_work::jobs::store::row_calls::insert_job(&record),
-            &self.driver,
-        )
-        .await
-        .unwrap();
+        aruna_runner::testing::insert_job(&self.driver.storage_handle, &record).await;
         JobContext {
             driver: self.driver.clone(),
             job_id,
