@@ -381,7 +381,7 @@ impl StartedListeners {
             config.node_id,
             config.node_capabilities.clone(),
             is_initial_node,
-            Some(Arc::new(OidcValidator::new()?)),
+            Some(Arc::new(OidcValidator::with_roots(&config.extra_roots)?)),
             jobs_runtime,
         )
         .await
@@ -395,6 +395,7 @@ impl StartedListeners {
         .with_rate_limits(aruna_api::rate_limit::ApiRateLimits::from_shared(
             shared_limits.clone(),
         ))
+        .with_extra_roots(config.extra_roots.clone())
         .with_shutdown_token(shutdown.token());
         if let Some(wipe) = device_wipe.clone() {
             state = state.with_device_wipe(wipe);
@@ -404,7 +405,12 @@ impl StartedListeners {
         }
         state = state.with_query_image(config.query_job_image.clone());
         let state = Arc::new(state);
-        portal::initialize(config.portal.clone(), state.clone()).await;
+        portal::initialize(
+            config.portal.clone(),
+            config.extra_roots.clone(),
+            state.clone(),
+        )
+        .await;
 
         let cors =
             CorsConfig::new(config.cors_allowed_origins.clone()).with_desktop(config.desktop_cors);

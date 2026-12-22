@@ -28,6 +28,9 @@ pub struct Settings {
     pub host_cache: NonZeroUsize,
     /// The loopback address that serves `/metrics`; none serves no metrics.
     pub metrics: Option<SocketAddr>,
+    /// Certificates the node client trusts beside the system list. The caller sets them, since
+    /// the process that runs the gateway loads them.
+    pub extra_roots: Vec<reqwest::Certificate>,
 }
 
 // Shows everything except the edge key.
@@ -100,6 +103,7 @@ impl Settings {
             trusted_proxy,
             host_cache,
             metrics,
+            extra_roots: Vec::new(),
         })
     }
 }

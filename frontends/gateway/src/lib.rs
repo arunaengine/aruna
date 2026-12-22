@@ -106,7 +106,11 @@ pub fn metrics_router(gateway: Arc<Gateway>) -> Router {
 
 impl Gateway {
     pub fn new(settings: Settings) -> Result<Arc<Self>, GatewayError> {
-        let upstream = Upstream::new(settings.upstreams.clone(), settings.edge_key.clone())?;
+        let upstream = Upstream::new(
+            settings.upstreams.clone(),
+            settings.edge_key.clone(),
+            settings.extra_roots.clone(),
+        )?;
         Ok(Arc::new(Self {
             hosts: HostCache::new(settings.host_cache),
             sealer: Sealer::new(&settings.edge_key),
