@@ -139,6 +139,13 @@ async fn run_case(
     if let (None, Some(Err(refusal))) = (armed, answer) {
         problems.push(format!("the action fails without a fault: {refusal}"));
     }
+    match armed {
+        None if calls.is_empty() => problems.push("the action makes no storage call".to_string()),
+        Some((call, _)) if call >= calls.len() => {
+            problems.push("the fault never fired".to_string());
+        }
+        _ => {}
+    }
     if recovered != again {
         let spaces: BTreeSet<_> = (again.iter())
             .filter(|(row, value)| recovered.get(row) != Some(value))
@@ -231,6 +238,8 @@ mod tests {
         atomic: bool,
         /// Whether a recovery completes half a pair.
         repairs: bool,
+        /// Whether the action makes no storage call.
+        idle: bool,
     }
 
     async fn stored(context: &DriverContext, name: &str) -> bool {
@@ -248,6 +257,9 @@ mod tests {
         async fn seed(&self, _context: &DriverContext) {}
 
         async fn act(&self, context: &DriverContext) -> Result<(), String> {
+            if self.idle {
+                return Ok(());
+            }
             let store = StorePair {
                 atomic: self.atomic,
                 written: 0,
@@ -284,11 +296,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn rejects_untested_actions() {
+        let idle = Pair {
+            atomic: true,
+            repairs: false,
+            idle: true,
+        };
+        assert_eq!(
+            explore(&idle).await[0].problems,
+            ["the action makes no storage call"]
+        );
+        let missed = replay(&idle, 0, Fault::Refuse).await.unwrap();
+        assert_eq!(missed.problems, ["the fault never fired"]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn finds_torn_writes() {
         let torn = Pair {
             atomic: false,
             repairs: false,
+            idle: false,
         };
         let findings = explore(&torn).await;
         assert!(!findings.is_empty());
@@ -304,6 +332,7 @@ mod tests {
         assert_sound(&Pair {
             atomic: true,
             repairs: false,
+            idle: false,
         })
         .await;
     }
@@ -313,6 +342,7 @@ mod tests {
         assert_sound(&Pair {
             atomic: false,
             repairs: true,
+            idle: false,
         })
         .await;
     }
