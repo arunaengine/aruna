@@ -1402,6 +1402,13 @@ impl BlobHandler {
         if let Some(event) = self.linked_read(file, &location, whole).await {
             return event;
         }
+        // As for a range below: a kept copy that is gone must fail before the stream starts.
+        if kept_copy(&location)
+            && let BlobEvent::CopyStat { exists: false } = self.stat_copy(location.clone()).await
+        {
+            let message = "the kept copy is gone".to_string();
+            return BlobEvent::Error(BlobError::ReadError(message));
+        }
         let opened = reader_at(&operator, &storage_path, version.as_deref());
         let reader = match timeout(self.io_timeout(), opened).await {
             Ok(Ok(reader)) => {

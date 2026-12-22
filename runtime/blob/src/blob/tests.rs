@@ -3107,7 +3107,7 @@ async fn running_spool_unlisted() {
     assert_eq!(listed().await, 1);
 }
 
-// A range of a kept copy that is gone fails before any byte, so the read can go elsewhere.
+// A read of a kept copy that is gone fails before any byte, so the read can go elsewhere.
 #[tokio::test]
 async fn missing_kept_refused() {
     use aruna_core::structs::storage::distribution::on_use::CACHE_NAMESPACE;
@@ -3124,7 +3124,9 @@ async fn missing_kept_refused() {
     let key = HiddenBlobKey::try_from(&location).unwrap();
     let deleted = handler.delete_hidden_blob(key).await;
     assert!(matches!(deleted, BlobEvent::HiddenDeleted));
-    let read = handler.read_blob_range(location, 1..4).await;
+    let read = handler.read_blob_range(location.clone(), 1..4).await;
+    assert!(matches!(read, BlobEvent::Error(BlobError::ReadError(_))));
+    let read = handler.read_blob(location).await;
     assert!(matches!(read, BlobEvent::Error(BlobError::ReadError(_))));
 }
 
