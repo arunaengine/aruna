@@ -41,7 +41,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data = PathBuf::from(std::env::var(DATA_VAR).unwrap_or_else(|_| "data".to_string()));
     let database = std::env::var(DATABASE_VAR)
         .map_or(Ok(DatabaseKind::default()), |name| name.parse())
-        .map_err(|error: commonstorage::Error| format!("{DATABASE_VAR}: {error}"))?;
+        .map_err(|_: commonstorage::Error| {
+            let known: Vec<_> = DatabaseKind::DURABLE
+                .iter()
+                .map(|kind| kind.label())
+                .collect();
+            format!(
+                "invalid {DATABASE_VAR} value: expected one of: {}",
+                known.join(", ")
+            )
+        })?;
     let admin_auth = AdminAuth::from_env()?;
     let admin_enabled = admin_auth.enabled();
     let state = Arc::new(
