@@ -312,6 +312,11 @@ unsafe impl VTabCursor for RowCursor {
         _text: Option<&str>,
         arguments: &Filters<'_>,
     ) -> rusqlite::Result<()> {
+        // No comparison with NULL holds, so a join on an empty cell reads nothing.
+        if (arguments.iter()).any(|argument| matches!(argument, ValueRef::Null)) {
+            (self.pairs, self.row) = (Box::new(std::iter::empty()), None);
+            return Ok(());
+        }
         let texts = arguments.iter().map(|argument| match argument {
             ValueRef::Text(text) => std::str::from_utf8(text).ok(),
             _ => None,
