@@ -173,7 +173,8 @@ impl OfferDirectoryOperation {
         };
         self.step = OfferStep::Guard;
         let root = self.input.root.clone();
-        let walked = self.entries.iter().map(|entry| entry.path.clone());
+        let walked =
+            (self.entries.iter()).map(|entry| (entry.path.clone(), entry_fingerprint(entry)));
         let check = GuardRootOperation::new(guard, root, opened, walked.collect());
         Ok(Next::Call(IoCall::child(check)))
     }

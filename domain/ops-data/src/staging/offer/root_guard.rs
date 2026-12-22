@@ -11,7 +11,7 @@ use aruna_core::operation::Operation;
 use aruna_core::rows::{PrefixPages, read_row};
 use aruna_core::structs::synced_folder::SyncBase;
 use aruna_core::types::{Key, Value};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use ulid::Ulid;
 
 use super::super::offered_directory::OfferedDirectoryError;
@@ -27,7 +27,7 @@ pub struct RootGuard {
 
 /// Runs after a walk and before its result is recorded. An unmounted drive leaves a directory with
 /// another file id, so only the remembered one may miss synced files. Another one is remembered
-/// once it holds all of them, the first one, as after an upgrade, once it holds any.
+/// once it holds all of them, the first one, as after an upgrade, once it holds any unchanged.
 #[derive(Debug, PartialEq)]
 pub(super) struct GuardRootOperation {
     guard: RootGuard,
@@ -38,10 +38,11 @@ pub(super) struct GuardRootOperation {
     steady: bool,
     /// Whether an earlier pass remembered a directory.
     known: bool,
-    /// Whether the walk found any synced file, and whether it missed one.
+    /// Whether the walk found any synced file unchanged, and whether it missed one.
     found: bool,
     missed: bool,
-    walked: BTreeSet<String>,
+    /// The fingerprint of each file by its path.
+    walked: BTreeMap<String, String>,
     bases: PrefixPages,
     step: GuardStep,
 }
@@ -75,10 +76,12 @@ impl Operation for GuardRootOperation {
             GuardStep::Remembered => self.remembered(result.value()?),
             GuardStep::Bases => {
                 for (key, base) in self.bases.take(result)? {
-                    match self.holds(&key, &base) {
-                        Some(true) => self.found = true,
-                        Some(false) => self.missed = true,
-                        None => {}
+                    let Some((path, fingerprint)) = synced_file(&key, &base) else {
+                        continue;
+                    };
+                    match self.walked.get(&path) {
+                        Some(walked) => self.found |= fingerprint.as_ref() == Some(walked),
+                        None => self.missed = true,
                     }
                 }
                 let strict = self.known || !self.steady;
@@ -102,7 +105,7 @@ impl GuardRootOperation {
         guard: RootGuard,
         root: String,
         opened: u64,
-        walked: BTreeSet<String>,
+        walked: BTreeMap<String, String>,
     ) -> Self {
         let prefix = Key::from(guard.folder_id.to_bytes().to_vec());
         Self {
@@ -129,14 +132,6 @@ impl GuardRootOperation {
         Ok(Next::Call(self.bases.call()))
     }
 
-    /// Whether the walk found the file of a base row, keyed by folder and path; `None` for a file
-    /// that was not synced or not in the folder when it was last looked at.
-    fn holds(&self, key: &[u8], base: &[u8]) -> Option<bool> {
-        let base = SyncBase::from_bytes(base).ok()?;
-        let path = std::str::from_utf8(key.get(16..)?).ok()?;
-        (base.synced.is_some() && base.local.is_some()).then(|| self.walked.contains(path))
-    }
-
     /// Remembers the walked directory; one that changed during the walk proves nothing.
     fn remember(&mut self) -> GuardTurn {
         if !self.steady {
@@ -147,6 +142,15 @@ impl GuardRootOperation {
         let row = (NODE_STATE_KEYSPACE, root_key(self.guard.folder_id), value);
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
+}
+
+/// Path and fingerprint of a base row, keyed by folder and path; `None` for a file that was not
+/// synced or not in the folder when it was last looked at.
+fn synced_file(key: &[u8], base: &[u8]) -> Option<(String, Option<String>)> {
+    let base = SyncBase::from_bytes(base).ok()?;
+    let path = std::str::from_utf8(key.get(16..)?).ok()?;
+    let local = base.local.filter(|_| base.synced.is_some())?;
+    Some((path.to_string(), local.fingerprint))
 }
 
 /// The node state row that remembers the directory of one synced folder.
@@ -201,7 +205,7 @@ mod tests {
             local: Some(EntrySide {
                 size: 0,
                 modified_at_ms: None,
-                fingerprint: None,
+                fingerprint: Some(path.to_string()),
                 blake3: None,
                 version_id: None,
             }),
@@ -218,7 +222,10 @@ mod tests {
         (walked, bases): (&[&str], &[&str]),
     ) -> GuardTurn {
         let guard = RootGuard { folder_id: FOLDER };
-        let walked = walked.iter().map(|path| path.to_string()).collect();
+        // A changed file is named with a mark, which its fingerprint keeps and its path drops.
+        let walked = (walked.iter())
+            .map(|path| (path.trim_end_matches('*').to_string(), path.to_string()))
+            .collect();
         let mut operation = GuardRootOperation::new(guard, "/data".to_string(), opened, walked);
         operation.first().unwrap();
         operation.next(root_id(closed)).unwrap();
@@ -256,14 +263,16 @@ mod tests {
         assert_eq!(refused, Err(OfferError::RootReplaced));
     }
 
-    // The first look after an upgrade knows no directory. One with a synced file is the folder, and
-    // the others were deleted meanwhile; one with none is taken for a missing drive.
+    // The first look after an upgrade knows no directory. One with an unchanged synced file is the
+    // folder, and the others were deleted meanwhile; one with none is taken for a missing drive.
     #[test]
     fn first_look_adopts() {
         let turn = judged((VOLUME, VOLUME), None, (&["a"], &["a", "b"]));
         assert_eq!(stored(turn), VOLUME);
-        let refused = judged((MOUNT_POINT, MOUNT_POINT), None, (&["stray"], &["a", "b"]));
-        assert_eq!(refused, Err(OfferError::RootReplaced));
+        for stray in ["stray", "a*"] {
+            let refused = judged((MOUNT_POINT, MOUNT_POINT), None, (&[stray], &["a", "b"]));
+            assert_eq!(refused, Err(OfferError::RootReplaced));
+        }
     }
 
     // Deleting files of the same directory, up to the last one, is a deletion like any other.
