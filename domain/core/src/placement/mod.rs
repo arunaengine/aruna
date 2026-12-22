@@ -531,6 +531,67 @@ pub fn retained_departing_holder(
     })
 }
 
+/// A holder a cutover took a bucket from that has not reported the bucket drained yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormerHolder {
+    pub node_id: NodeId,
+    pub transition_id: Ulid,
+    pub completed_at_ms: u64,
+    /// The cutover kept no old holder, so no current holder knows what this one knows.
+    pub replaced: bool,
+}
+
+/// The former holders that may know more about `placement` than `node_id`, which a cutover made a
+/// holder. An old holder has nobody to ask, and a node that left the realm cannot answer.
+pub fn former_holders(
+    config: &RealmConfigDocument,
+    placement: &PlacementRef,
+    node_id: NodeId,
+) -> Vec<FormerHolder> {
+    let shard = placement.shard;
+    let members = config.sync_eligible_nodes().unwrap_or_default();
+    let mut former = Vec::new();
+    for transition in &config.placement_transitions {
+        let moved = (transition.plan.bucket_plan(shard))
+            .filter(|_| transition.plan.strategy_id == placement.strategy_id)
+            .filter(|bucket| !bucket.old_holders.contains(&node_id));
+        let (Some(bucket), Some(completion)) = (moved, transition.completion(shard)) else {
+            continue;
+        };
+        let departing = transition.departing_holders(shard);
+        let replaced = departing.len() == bucket.old_holders.len();
+        former.extend(
+            (departing.into_iter())
+                .filter(|holder| members.contains(holder))
+                .filter(|holder| !transition.drain_reported(shard, *holder))
+                .map(|holder| FormerHolder {
+                    node_id: holder,
+                    transition_id: transition.plan.transition_id,
+                    completed_at_ms: completion.completed_at_ms,
+                    replaced,
+                }),
+        );
+    }
+    former
+}
+
+/// Whether this config shows `node_id` leaving `placement` in the completed cutover
+/// `transition_id`. From then on the node admits and authors nothing for the bucket.
+pub fn left_in_cutover(
+    config: &RealmConfigDocument,
+    placement: &PlacementRef,
+    transition_id: Ulid,
+    node_id: NodeId,
+) -> bool {
+    config.transition(&transition_id).is_some_and(|transition| {
+        transition.plan.strategy_id == placement.strategy_id
+            && transition.completion(placement.shard).is_some()
+            && transition
+                .departing_holders(placement.shard)
+                .contains(&node_id)
+    })
+}
+
 /// Whether `node_id` holds `placement` and may publish onto its topic. NIL means
 /// no strategy governs the bucket during bootstrap, so all nodes count as
 /// holders. A local document copy is never evidence of holdership.

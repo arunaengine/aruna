@@ -1115,3 +1115,77 @@ fn holders_limit_order() {
     assert_eq!(full.len(), 64);
     assert_eq!(bounded, full[..MAX_READ_HOLDERS].to_vec());
 }
+
+/// The bucket of the default config after a cutover from the `old` nodes to the `new` ones.
+fn cut_over(old: &[u8], new: &[u8]) -> (RealmConfigDocument, PlacementRef) {
+    use crate::structs::placement::transition::{
+        BucketCompletion, BucketPlan, PlacementTransition, TransitionPlan,
+    };
+    let (mut config, placement) = config_and_placement();
+    let nodes = |seeds: &[u8]| seeds.iter().map(|seed| node(*seed)).collect();
+    let mut transition = PlacementTransition::new(TransitionPlan {
+        transition_id: Ulid::from_bytes([7; 16]),
+        strategy_id: placement.strategy_id,
+        buckets: vec![BucketPlan {
+            bucket: placement.shard,
+            old_holders: nodes(old),
+            target_holders: nodes(new),
+            predecessor_epoch: 1,
+        }],
+        target_map_epoch: 2,
+        limits: Default::default(),
+        created_by: node(1),
+        created_at_ms: 1,
+    });
+    transition.completed.push(BucketCompletion {
+        bucket: placement.shard,
+        completed_at_ms: 9,
+    });
+    config.placement_transitions.push(transition);
+    (config, placement)
+}
+
+#[test]
+fn former_holders_named() {
+    // A new holder asks each departed one until it reports drained or leaves the realm.
+    use crate::structs::placement::transition::BucketDrain;
+    let (mut config, placement) = cut_over(&[1, 2], &[3]);
+    let former = |config: &RealmConfigDocument, asker| {
+        let named = former_holders(config, &placement, node(asker));
+        assert!(named.iter().all(|holder| holder.completed_at_ms == 9));
+        (named.iter())
+            .map(|holder| (holder.node_id, holder.replaced))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(former(&config, 3), vec![(node(1), true), (node(2), true)]);
+    assert!(former(&config, 1).is_empty(), "an old holder asks nobody");
+    config.placement_transitions[0].drained.push(BucketDrain {
+        bucket: placement.shard,
+        reported_by: node(1),
+    });
+    assert_eq!(former(&config, 3), vec![(node(2), true)]);
+    (config.nodes).retain(|entry| entry.node_id != node(2).to_string());
+    assert!(former(&config, 3).is_empty());
+
+    // A cutover that keeps one old holder says so, and one without completion names nobody.
+    let (mut kept, _) = cut_over(&[1, 2], &[2, 3]);
+    assert_eq!(former(&kept, 3), vec![(node(1), false)]);
+    assert!(former(&kept, 2).is_empty());
+    kept.placement_transitions[0].completed.clear();
+    assert!(former(&kept, 3).is_empty());
+}
+
+#[test]
+fn cutover_seen_first() {
+    // Only a node whose own config completed the cutover it left in knows that it left.
+    let (mut config, placement) = cut_over(&[1, 2], &[2, 3]);
+    let cutover = Ulid::from_bytes([7; 16]);
+    let left = |config: &RealmConfigDocument, id, seed| {
+        left_in_cutover(config, &placement, id, node(seed))
+    };
+    assert!(left(&config, cutover, 1));
+    assert!(!left(&config, cutover, 2), "the cutover kept this holder");
+    assert!(!left(&config, Ulid::from_bytes([8; 16]), 1));
+    config.placement_transitions[0].completed.clear();
+    assert!(!left(&config, cutover, 1));
+}

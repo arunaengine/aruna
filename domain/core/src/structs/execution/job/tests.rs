@@ -671,6 +671,7 @@ impl LocalView {
             view: HolderView {
                 members: &self.members,
                 holders: &self.holders,
+                vouched: false,
             },
             ..JobRecordContext::new(RealmId([8u8; 32]), family(), placement())
         }
@@ -2691,4 +2692,25 @@ fn names_active_install() {
     installs[0].state = InstallState::Removing;
     let state = Err(TagError::Install(InstallState::Removing.as_str()));
     assert_eq!(named_install(&installs, named), state);
+}
+
+#[test]
+fn vouched_author_accepted() {
+    // After the family moved, a record of its former holder needs the word of the node that hands
+    // it over. That word stands in for the holder check alone, not for author or signature.
+    let moved = LocalView::moved();
+    let signed = envelope(JobFamilyRecord::Spec(Box::new(sample_spec())), 1);
+    let plain = moved.context();
+    let refused = Err(JobRecordError::NotHolder(JobRecordKind::Spec));
+    assert_eq!(signed.verify(&plain), refused);
+    let mut vouched = plain;
+    vouched.view.vouched = true;
+    assert_eq!(signed.verify(&vouched), Ok(RecordVerdict::Authentic));
+
+    let foreign = envelope(JobFamilyRecord::Spec(Box::new(sample_spec())), 2);
+    let wrong = Err(JobRecordError::WrongPublisher(JobRecordKind::Spec));
+    assert_eq!(foreign.verify(&vouched), wrong);
+    let mut forged = signed;
+    forged.published_by = node_id(2);
+    assert_eq!(forged.verify(&vouched), Err(JobRecordError::BadSignature));
 }
