@@ -73,6 +73,14 @@ runs:
         if [ -f kache.tar.zst ]; then
           zstd -dc --long=27 kache.tar.zst | tar -xf - -C kache || { rm -rf kache; mkdir kache; }
           rm kache.tar.zst
+          # rust-save can drop only what nobody used for an hour, and the run before may be younger.
+          # So all of it counts as a day older until this job uses it.
+          "$(command -v python3 || command -v python)" -c '
+        import sqlite3
+        db = sqlite3.connect("kache/index.db")
+        aged = "UPDATE entries SET last_accessed = datetime(last_accessed, ?)"
+        print(db.execute(aged, ["-1 day"]).rowcount, "entries of earlier runs")
+        db.commit()' || true
         fi
         kache daemon start || true
         echo "USE_KACHE=1" >> "$GITHUB_ENV"
