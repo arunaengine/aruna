@@ -588,8 +588,8 @@ pub async fn make_bucket(bucket: &str, config: &HashMap<String, String>) -> Resu
                 .send()
                 .await
                 .map(|_| ())
-                .map_err(|_| BlobError::MakeBucketError(err.to_string())),
-            _ => Err(BlobError::MakeBucketError(err.to_string())),
+                .map_err(|_| bucket_refusal(&err, config)),
+            _ => Err(bucket_refusal(&err, config)),
         },
     }
 }
@@ -835,6 +835,17 @@ fn reason<E: ProvideErrorMetadata>(call: &str, error: &SdkError<E>) -> String {
     )
 }
 
+/// Adds the provider's own message, which the operator of this node needs, without the key id.
+fn bucket_refusal<E>(error: &SdkError<E>, config: &HashMap<String, String>) -> BlobError
+where
+    E: ProvideErrorMetadata,
+{
+    let key_id = config.get("access_key_id").map_or("", String::as_str);
+    let message = error.message().unwrap_or("none").replace(key_id, "***");
+    let reason = reason("create bucket", error);
+    BlobError::MakeBucketError(format!("{reason}, message {message}"))
+}
+
 /// A refused copy: a source that lost its ETag, a storage that cannot copy, or another error.
 fn copy_error<E>(call: &str, error: aws_sdk_s3::error::SdkError<E>) -> BlobError
 where
@@ -852,7 +863,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aws_sdk_s3::error::SdkError;
+    use aws_sdk_s3::error::{ErrorMetadata, SdkError};
     use aws_sdk_s3::primitives::SdkBody;
     use aws_smithy_runtime_api::client::http::{
         HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn,
@@ -963,6 +974,20 @@ mod tests {
             assert!(text.contains("status 403, code AccessDenied"), "{text}");
             assert!(!text.contains("leaked"), "{text}");
         }
+    }
+
+    #[test]
+    fn bucket_refusal_named() {
+        let error = ErrorMetadata::builder()
+            .code("InvalidAccessKeyId")
+            .message("no key AKIDTEST")
+            .build();
+        let raw = HttpResponse::new(403.try_into().unwrap(), SdkBody::empty());
+        let config = HashMap::from([("access_key_id".to_string(), "AKIDTEST".to_string())]);
+        assert_eq!(
+            bucket_refusal(&SdkError::service_error(error, raw), &config).reason(),
+            "create bucket: status 403, code InvalidAccessKeyId, message no key ***"
+        );
     }
 
     #[tokio::test(start_paused = true)]
