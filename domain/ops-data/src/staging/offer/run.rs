@@ -61,7 +61,7 @@ pub fn offer_directory(input: OfferDirectoryInput) -> OfferDirectoryOperation {
 #[derive(Debug, PartialEq)]
 pub struct OfferDirectoryOperation {
     pub(crate) recover_kept: bool,
-    /// Set for a synced folder, whose empty walk must be the owner's doing.
+    /// Set for a synced folder, whose missing files must be the owner's doing.
     pub(crate) guard: Option<RootGuard>,
     /// The file id of a guarded root before the walk.
     opened: Option<u64>,
@@ -173,7 +173,8 @@ impl OfferDirectoryOperation {
         };
         self.step = OfferStep::Guard;
         let root = self.input.root.clone();
-        let check = GuardRootOperation::new(guard, root, opened, self.entries.is_empty());
+        let walked = self.entries.iter().map(|entry| entry.path.clone());
+        let check = GuardRootOperation::new(guard, root, opened, walked.collect());
         Ok(Next::Call(IoCall::child(check)))
     }
 

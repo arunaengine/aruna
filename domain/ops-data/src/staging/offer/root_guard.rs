@@ -8,8 +8,10 @@ use aruna_core::errors::StagingSourceError;
 use aruna_core::events::StagingSourceEvent;
 use aruna_core::keyspaces::{NODE_STATE_KEYSPACE, SYNC_BASE_KEYSPACE};
 use aruna_core::operation::Operation;
-use aruna_core::rows::read_row;
+use aruna_core::rows::{PrefixPages, read_row};
+use aruna_core::structs::synced_folder::SyncBase;
 use aruna_core::types::{Key, Value};
+use std::collections::BTreeSet;
 use ulid::Ulid;
 
 use super::super::offered_directory::OfferedDirectoryError;
@@ -21,13 +23,11 @@ type OfferError = OfferedDirectoryError;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RootGuard {
     pub folder_id: Ulid,
-    /// Whether the last pass saw files in the folder.
-    pub had_files: bool,
 }
 
 /// Runs after a complete walk and before its result is recorded. The path of an unmounted drive
-/// is an empty directory with another file id, so an empty walk counts only in the directory
-/// remembered from earlier passes; any other walk makes its directory the remembered one.
+/// is a directory with another file id, so a missing file counts as deleted only in the directory
+/// remembered from earlier passes; another one is remembered once it holds every synced file.
 #[derive(Debug, PartialEq)]
 pub(super) struct GuardRootOperation {
     guard: RootGuard,
@@ -36,7 +36,8 @@ pub(super) struct GuardRootOperation {
     opened: u64,
     /// Whether the root was the same directory after the walk.
     steady: bool,
-    empty: bool,
+    walked: BTreeSet<String>,
+    bases: PrefixPages,
     step: GuardStep,
 }
 
@@ -67,10 +68,16 @@ impl Operation for GuardRootOperation {
                 Ok(Next::Call(read_row(NODE_STATE_KEYSPACE, key)))
             }
             GuardStep::Remembered => self.remembered(result.value()?),
-            GuardStep::Bases => match result.page()?.0.is_empty() {
-                true => self.remember(),
-                false => Err(OfferError::RootReplaced),
-            },
+            GuardStep::Bases => {
+                let rows = self.bases.take(result)?;
+                if rows.iter().any(|(key, base)| self.lacks(key, base)) {
+                    return Err(OfferError::RootReplaced);
+                }
+                match self.bases.done() {
+                    true => self.remember(),
+                    false => Ok(Next::Call(self.bases.call())),
+                }
+            }
             GuardStep::Store => {
                 result.done()?;
                 Ok(Next::Done(()))
@@ -80,13 +87,20 @@ impl Operation for GuardRootOperation {
 }
 
 impl GuardRootOperation {
-    pub(super) fn new(guard: RootGuard, root: String, opened: u64, empty: bool) -> Self {
+    pub(super) fn new(
+        guard: RootGuard,
+        root: String,
+        opened: u64,
+        walked: BTreeSet<String>,
+    ) -> Self {
+        let prefix = Key::from(guard.folder_id.to_bytes().to_vec());
         Self {
             guard,
             root,
             opened,
             steady: false,
-            empty,
+            walked,
+            bases: PrefixPages::new(SYNC_BASE_KEYSPACE, prefix, 256),
             step: GuardStep::Identify,
         }
     }
@@ -96,24 +110,19 @@ impl GuardRootOperation {
         if same && self.steady {
             return Ok(Next::Done(()));
         }
-        if !self.empty {
-            return self.remember();
-        }
-        if self.guard.had_files {
-            return Err(OfferError::RootReplaced);
-        }
-        // A folder from before the id was kept may have been emptied long ago.
-        if row.is_none() && self.steady {
-            return self.remember();
-        }
-        // Files may have been downloaded since the last walk; each one has a base row.
         self.step = GuardStep::Bases;
-        Ok(Next::Call(IoCall::Page {
-            space: SYNC_BASE_KEYSPACE,
-            prefix: self.guard.folder_id.to_bytes().to_vec().into(),
-            after: None,
-            limit: 1,
-        }))
+        Ok(Next::Call(self.bases.call()))
+    }
+
+    /// Whether the walk missed the file of a base row, keyed by folder and path, that was synced
+    /// and in the folder when it was last looked at.
+    fn lacks(&self, key: &[u8], base: &[u8]) -> bool {
+        let base = SyncBase::from_bytes(base).ok();
+        let present = base.is_some_and(|base| base.synced.is_some() && base.local.is_some());
+        let path = key
+            .get(16..)
+            .and_then(|path| std::str::from_utf8(path).ok());
+        present && path.is_some_and(|path| !self.walked.contains(path))
     }
 
     /// Remembers the walked directory; one that changed during the walk proves nothing.
@@ -153,6 +162,7 @@ pub(super) fn root_answer(result: IoResult) -> Result<u64, OfferError> {
 mod tests {
     use super::*;
     use aruna_core::events::Event;
+    use aruna_core::structs::synced_folder::{EntrySide, EntryState, SyncedBytes};
 
     const FOLDER: Ulid = Ulid::from_bytes([1; 16]);
     const VOLUME: u64 = 2;
@@ -163,22 +173,50 @@ mod tests {
         IoResult::Event(Box::new(Event::staging(event)))
     }
 
-    /// The guard's answer to a walk between two looks at the root, with the remembered id read.
+    /// The base row of a synced file that was in the folder.
+    fn base(path: &str) -> (Key, Value) {
+        let base = SyncBase {
+            synced: Some(SyncedBytes {
+                fingerprint: String::new(),
+                blake3: [0; 32],
+                size: 0,
+                remote_version_id: FOLDER,
+            }),
+            local_version_id: None,
+            synced_at_ms: 0,
+            entry: EntryState::InSync,
+            pending_at: None,
+            local: Some(EntrySide {
+                size: 0,
+                modified_at_ms: None,
+                fingerprint: None,
+                blake3: None,
+                version_id: None,
+            }),
+            remote: None,
+        };
+        let key = [&FOLDER.to_bytes(), path.as_bytes()].concat();
+        (key.into(), base.to_bytes().unwrap().into())
+    }
+
+    /// The guard's answer to a walk between two looks at the root, over the synced files `bases`.
     fn judged(
         (opened, closed): (u64, u64),
         remembered: Option<u64>,
-        (empty, had_files): (bool, bool),
-    ) -> (GuardRootOperation, GuardTurn) {
-        let guard = RootGuard {
-            folder_id: FOLDER,
-            had_files,
-        };
-        let mut operation = GuardRootOperation::new(guard, "/data".to_string(), opened, empty);
+        (walked, bases): (&[&str], &[&str]),
+    ) -> GuardTurn {
+        let guard = RootGuard { folder_id: FOLDER };
+        let walked = walked.iter().map(|path| path.to_string()).collect();
+        let mut operation = GuardRootOperation::new(guard, "/data".to_string(), opened, walked);
         operation.first().unwrap();
         operation.next(root_id(closed)).unwrap();
         let row = remembered.map(|id| Value::from(id.to_be_bytes().to_vec()));
         let turn = operation.next(IoResult::Values(vec![row]));
-        (operation, turn)
+        if operation.step != GuardStep::Bases {
+            return turn;
+        }
+        let rows = bases.iter().map(|path| base(path)).collect();
+        operation.next(IoResult::Page { rows, next: None })
     }
 
     fn stored(turn: GuardTurn) -> u64 {
@@ -189,53 +227,42 @@ mod tests {
         u64::from_be_bytes(rows[0].2[..].try_into().unwrap())
     }
 
-    // An empty mount point is refused, also when the drive appears or vanishes during the walk.
+    // A synced file missing from a mount point is refused, whatever else lies there, also without
+    // a remembered id as after an upgrade, and when the drive appears or vanishes in the walk.
     #[test]
     fn refuses_unmounted_root() {
+        let files: (&[&str], &[&str]) = (&["a", "stray"], &["a", "b"]);
         for looks in [
             (MOUNT_POINT, MOUNT_POINT),
             (MOUNT_POINT, VOLUME),
             (VOLUME, MOUNT_POINT),
         ] {
-            let (_, turn) = judged(looks, Some(VOLUME), (true, true));
-            assert_eq!(turn, Err(OfferError::RootReplaced));
+            let refused = judged(looks, Some(VOLUME), files);
+            assert_eq!(refused, Err(OfferError::RootReplaced));
         }
-        // Without a remembered id, as after an upgrade, the files of the last pass decide.
-        let (_, turn) = judged((MOUNT_POINT, MOUNT_POINT), None, (true, true));
-        assert_eq!(turn, Err(OfferError::RootReplaced));
-    }
-
-    // Files that only the last pass downloaded are known by their base rows.
-    #[test]
-    fn downloaded_files_count() {
-        let look = (MOUNT_POINT, MOUNT_POINT);
-        let page = |rows| IoResult::Page { rows, next: None };
-        let (mut guard, turn) = judged(look, Some(VOLUME), (true, false));
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Page { .. }))));
-        let base = (Key::from(vec![1]), Value::from(Vec::new()));
-        let refused = guard.next(page(vec![base]));
+        let refused = judged((MOUNT_POINT, MOUNT_POINT), None, files);
         assert_eq!(refused, Err(OfferError::RootReplaced));
-        let (mut guard, _) = judged(look, Some(VOLUME), (true, false));
-        assert_eq!(stored(guard.next(page(Vec::new()))), MOUNT_POINT);
     }
 
-    // Deleting the last file of the same directory is a deletion like any other.
+    // Deleting files of the same directory, up to the last one, is a deletion like any other.
     #[test]
     fn admits_emptied_folder() {
-        let (_, turn) = judged((VOLUME, VOLUME), Some(VOLUME), (true, true));
+        let turn = judged((VOLUME, VOLUME), Some(VOLUME), (&[], &["a"]));
         assert_eq!(turn, Ok(Next::Done(())));
     }
 
-    // Any walk with files adopts its directory, unless that changed meanwhile.
+    // A directory with every synced file is adopted, unless it changed meanwhile.
     #[test]
     fn remembers_walked_root() {
         for remembered in [None, Some(MOUNT_POINT)] {
-            let (_, turn) = judged((VOLUME, VOLUME), remembered, (false, true));
+            let turn = judged((VOLUME, VOLUME), remembered, (&["a", "new"], &["a"]));
             assert_eq!(stored(turn), VOLUME);
+            assert_eq!(
+                stored(judged((VOLUME, VOLUME), remembered, (&[], &[]))),
+                VOLUME
+            );
         }
-        let (_, turn) = judged((VOLUME, VOLUME), None, (true, false));
-        assert_eq!(stored(turn), VOLUME);
-        let (_, turn) = judged((VOLUME, MOUNT_POINT), None, (false, true));
+        let turn = judged((VOLUME, MOUNT_POINT), None, (&["a"], &["a"]));
         assert_eq!(turn, Ok(Next::Done(())));
     }
 }
