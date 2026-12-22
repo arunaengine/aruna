@@ -240,7 +240,7 @@ impl BackendCatalog {
     }
 
     /// A backend the operator's file no longer names while stored files still do: its bytes
-    /// stay readable and reclaimable, but no write resolves to it and it adds no capacity.
+    /// stay readable, but no write resolves to it, cleanup waits and it adds no capacity.
     pub fn with_retired(self, name: &str) -> Self {
         let mut catalog = self.with_reserved(name, None);
         if let Some(entry) = catalog.backends.get_mut(name) {
@@ -249,10 +249,11 @@ impl BackendCatalog {
         catalog
     }
 
-    /// The strategy a node backend's unreferenced bytes follow. An unknown name
-    /// answers `None`, and the sweep keeps its queue rows.
+    /// The strategy a node backend's unreferenced bytes follow. An unknown or retired
+    /// name answers `None`, and the sweep keeps its queue rows.
     pub fn cleanup_of(&self, name: &str) -> Option<CleanupStrategy> {
-        self.backends.get(name).map(|entry| entry.cleanup)
+        let entry = self.backends.get(name).filter(|entry| !entry.retired);
+        entry.map(|entry| entry.cleanup)
     }
 
     /// The bytes the node's backends may store together: the sum of their quotas, `None` while

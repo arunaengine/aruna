@@ -757,6 +757,20 @@ impl BlobHandler {
             },
             effect => effect,
         };
+        let cleaned = match &effect {
+            BlobEffect::Delete { location }
+            | BlobEffect::DiscardTarget { location }
+            | BlobEffect::AbortTarget { location }
+            | BlobEffect::ReconcileReservation { location } => Some(&location.backend),
+            BlobEffect::DeleteHidden { key } => Some(&key.backend),
+            _ => None,
+        };
+        // A retired backend serves reads only, so cleanup keeps its rows as for a missing one.
+        if let Some(backend) = cleaned
+            && (self.registry.backend(backend)).is_ok_and(|entry| entry.retired)
+        {
+            return BlobEvent::Error(BlobError::UnknownBackend(backend.to_string()));
+        }
         let _hold = match self.hold_backends(&effect) {
             Ok(hold) => hold,
             Err(error) => return BlobEvent::Error(error),

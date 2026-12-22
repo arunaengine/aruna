@@ -1886,6 +1886,7 @@ impl BlobHandler {
         let mut backends = self
             .registry
             .entries()
+            .filter(|(_, backend)| !backend.retired)
             .map(|(name, _)| BackendRef::Node(name.clone()))
             .collect::<Vec<_>>();
         if backends.len() > HIDDEN_BACKEND_LIMIT {
