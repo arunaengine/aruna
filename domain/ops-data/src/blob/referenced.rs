@@ -10,7 +10,7 @@ use aruna_core::operation::Operation;
 use aruna_core::rows::PrefixPages;
 use aruna_core::structs::storage::blob::BackendRef;
 use aruna_core::structs::storage::usage::{USAGE_BACKEND_PREFIX, UsageCounters};
-use aruna_core::types::{Key, Value};
+use aruna_core::types::Key;
 
 const PAGE_LIMIT: usize = 256;
 
@@ -124,6 +124,7 @@ fn bucket_page(after: Option<Key>) -> IoCall {
 mod tests {
     use super::*;
     use aruna_core::structs::storage::usage::usage_backend_key;
+    use aruna_core::types::Value;
     use ulid::Ulid;
 
     fn node(name: &str) -> BackendRef {
