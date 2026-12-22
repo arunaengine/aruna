@@ -246,7 +246,7 @@ impl Operation for CancelRunOperation {
             CancelStep::Stopped => {
                 let record = Box::new(changed(result)?);
                 // The coordinator that hands the end of a started run on is gone with its job.
-                if self.job.is_some() && record.attempts > 0 {
+                if record.attempts > 0 {
                     let finalize = FinalizeRunOperation::new(self.run_id, self.serving);
                     self.step = CancelStep::Finalize(record);
                     return Ok(Next::Call(IoCall::child(finalize)));
