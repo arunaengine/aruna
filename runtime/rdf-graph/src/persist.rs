@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use aruna_core::metadata::{MetadataEffect, MetadataError, MetadataRequestDurability};
 use aruna_core::telemetry::{record_elapsed_ms, record_error};
+use commonstorage::Durability;
 use tracing::{debug_span, field, warn};
 
 use crate::GraphInner;
@@ -31,10 +32,10 @@ pub(crate) fn flush_sync_journal(
     );
     let started = Instant::now();
     let result = span.in_scope(|| {
-        db.persist(if inner.sync_all {
-            fjall::PersistMode::SyncAll
+        db.sync(if inner.sync_all {
+            Durability::SyncAll
         } else {
-            fjall::PersistMode::Buffer
+            Durability::Buffer
         })
     });
     record_elapsed_ms(&span, "elapsed_ms", started);
@@ -59,7 +60,7 @@ pub(crate) fn flush_metadata_persistence(
 ) -> Result<(), MetadataError> {
     inner
         .node
-        .persist_fjall()
+        .persist_store()
         .map_err(|error| MetadataError::Persist(error.to_string()))?;
     flush_sync_journal(inner, effect_name, graph_iri)
 }
