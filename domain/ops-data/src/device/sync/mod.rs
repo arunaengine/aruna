@@ -272,7 +272,6 @@ impl FolderPassOperation {
         offer.recover_kept = folder.mode != FolderMode::UploadOnly;
         offer.guard = Some(RootGuard {
             folder_id: folder.folder_id,
-            had_files: folder.observed_files > 0,
         });
         self.step = PassStep::Sweep;
         Ok(Next::Call(IoCall::child(offer)))

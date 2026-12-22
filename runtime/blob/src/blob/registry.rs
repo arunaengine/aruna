@@ -16,6 +16,7 @@ use aruna_core::structs::storage::group_backend::{DEFAULT_BUCKET, GroupBackendKi
 use aruna_core::structs::storage::routing::{BackendCatalog, NodeRouting, NodeRoutingRule};
 use opendal::Operator;
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::RwLock;
@@ -226,6 +227,10 @@ impl BackendRegistry {
         guard: &EgressGuard,
     ) -> Result<Operator, BlobError> {
         let entry = self.backend(backend)?;
+        // Files elsewhere were stored under settings of this backend that are gone.
+        if entry.retired && Path::new(root) != Path::new(&entry.config.root) {
+            return Err(BlobError::UnknownBackend(backend.to_string()));
+        }
         let mut config = entry.config.service_config.clone();
         config.remove(DEFAULT_BUCKET);
         config.insert("root".to_string(), root.to_string());
