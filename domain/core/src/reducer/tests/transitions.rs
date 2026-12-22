@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::placement::fence::write_generation;
+use crate::placement::{bucket_membership, resolve_shard_holders};
+use crate::structs::placement::record::PlacementRef;
 
 fn secret(seed: u8) -> iroh::SecretKey {
     iroh::SecretKey::from_bytes(&[seed; 32])
@@ -761,4 +764,161 @@ fn drops_unreferenced_maps() {
     assert!(config.candidate_map(2).is_none());
     assert!(config.candidate_map(1).is_some());
     assert!(config.candidate_map(3).is_some());
+}
+
+/// Reduces complete turnovers of bucket zero one after the other, at injected times.
+struct Turnovers {
+    state: AdminDocumentState,
+    now_ms: u64,
+    epoch: u64,
+}
+
+impl Turnovers {
+    const GRACE_MS: u64 = 1_000;
+
+    /// The bucket at its `first` holders under map one.
+    fn new(first: &[u8]) -> Self {
+        let mut turnovers = Self {
+            state: realm_config_state(),
+            now_ms: 10_000,
+            epoch: 1,
+        };
+        let strategy = transition_strategy();
+        let strategy_id = strategy.strategy_id;
+        turnovers.report(
+            1,
+            AdminDocumentOperation::PlacementStrategyUpserted { strategy },
+        );
+        turnovers.publish(1, first);
+        turnovers.report(
+            1,
+            AdminDocumentOperation::ConfigActivationsInitialized {
+                strategy_id,
+                candidate_map_epoch: 1,
+            },
+        );
+        turnovers
+    }
+
+    fn report(&mut self, origin: u8, op: AdminDocumentOperation) {
+        self.now_ms += 1;
+        let event_id = Ulid::from_parts(self.now_ms, u128::from(origin));
+        (self
+            .state
+            .apply_operation(&actor(node(origin)), op, event_id))
+        .expect("the report applies");
+    }
+
+    fn publish(&mut self, epoch: u64, holders: &[u8]) {
+        let mut map = map_with(epoch, holders);
+        map.selectors[0].replica_count = None;
+        self.report(1, AdminDocumentOperation::CandidateMapPublished { map });
+    }
+
+    /// Moves the bucket from every `old` holder to the `new` ones under transition `id`.
+    fn turn_over(&mut self, id: Ulid, old: &[u8], new: &[u8]) {
+        let mut plan = transition_plan(old, new);
+        plan.transition_id = id;
+        plan.buckets.truncate(1);
+        plan.buckets[0].predecessor_epoch = self.epoch;
+        plan.target_map_epoch = self.epoch + 1;
+        plan.limits.grace_ms = Self::GRACE_MS;
+        self.publish(plan.target_map_epoch, new);
+        self.report(
+            1,
+            AdminDocumentOperation::ConfigTransitionStarted { plan: plan.clone() },
+        );
+        for seed in old {
+            self.report(
+                *seed,
+                AdminDocumentOperation::TransitionBarrierReported {
+                    transition_id: id,
+                    bucket: 0,
+                    reported_by: node(*seed),
+                    frontier: vec![*seed],
+                },
+            );
+        }
+        let transitions = self.state.materialized_transitions();
+        let started = (transitions.iter()).find(|entry| entry.plan.transition_id == id);
+        let barrier_digest = started.expect("the plan reduces").barrier_digest(0);
+        for seed in new {
+            let claim = ProofClaim {
+                realm_id: realm_id(),
+                transition_id: id,
+                strategy_id: plan.strategy_id,
+                bucket: 0,
+                old_activation_epoch: self.epoch,
+                target_map_epoch: plan.target_map_epoch,
+                barrier_digest,
+                checkpoint_root: [7; 32],
+                holder: node(*seed),
+            };
+            self.report(
+                *seed,
+                AdminDocumentOperation::TransitionProofSubmitted {
+                    transition_id: id,
+                    strategy_id: plan.strategy_id,
+                    proof: claim.sign(&secret(*seed)),
+                },
+            );
+        }
+        self.epoch += 1;
+    }
+
+    fn drain(&mut self, id: Ulid, seed: u8) {
+        self.report(
+            seed,
+            AdminDocumentOperation::TransitionDrainReported {
+                transition_id: id,
+                bucket: 0,
+                reported_by: node(seed),
+            },
+        );
+    }
+
+    fn config(&self) -> RealmConfigDocument {
+        let mut config = RealmConfigDocument::new(realm_id(), Vec::new(), 3);
+        overlay_placement(&mut config, &self.state, self.now_ms);
+        config
+    }
+
+    /// The members of the bucket now, checked to be its only publishers.
+    fn members(&self) -> BTreeSet<NodeId> {
+        let membership = bucket_membership(&self.config(), &moved_bucket(), self.now_ms);
+        assert_eq!(membership.members, membership.publishers);
+        membership.members.into_iter().collect()
+    }
+}
+
+fn moved_bucket() -> PlacementRef {
+    PlacementRef {
+        strategy_id: transition_strategy().strategy_id,
+        shard: 0,
+    }
+}
+
+fn nodes_of(seeds: &[u8]) -> BTreeSet<NodeId> {
+    seeds.iter().map(|seed| node(*seed)).collect()
+}
+
+#[test]
+fn earlier_id_succeeds() {
+    // The issuers' clocks differ, so a second turnover may carry the smaller id. It follows the
+    // first one all the same: its holders get the bucket the first ones report drained.
+    let mut turnovers = Turnovers::new(&[1, 2]);
+    let (first, second) = (Ulid::from_parts(9_000, 0), Ulid::from_parts(8_000, 0));
+    turnovers.turn_over(first, &[1, 2], &[3, 4]);
+    turnovers.turn_over(second, &[3, 4], &[5, 6]);
+    let config = turnovers.config();
+    let record = config.transition(&second).expect("the grace keeps it");
+    assert!(record.completion(0).is_some());
+    let holders = resolve_shard_holders(&config, &moved_bucket());
+    assert_eq!(
+        holders.into_iter().collect::<BTreeSet<_>>(),
+        nodes_of(&[5, 6])
+    );
+    // The departing holders close the epoch they held, which must not be the one writes use now.
+    let closed = record.plan.buckets[0].predecessor_epoch;
+    assert!(write_generation(&config, &moved_bucket()).is_some_and(|epoch| epoch > closed));
 }
