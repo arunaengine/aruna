@@ -629,10 +629,17 @@ async fn end_run(context: &DriverContext, record: &JobRecord) {
         return;
     };
     let (run_id, local) = (spec.run_id, (record.owner_node_id, spec.realm_id));
-    let interrupt = InterruptRunOperation::new(run_id, true, PROCESS_ENDED);
-    let ended = match drive(interrupt, context).await {
-        Ok(_) => drive(FinalizeRunOperation::new(run_id, local), context).await,
-        Err(error) => Err(error),
+    // A cancel that the stop broke off is finished first, so the child jobs stop too.
+    let cancel = CancelRunOperation::resume(run_id, record.job_id, local);
+    let ended = match drive(cancel, context).await {
+        Err(error) if CancelRunOperation::expected_error(&error) => {
+            let interrupt = InterruptRunOperation::new(run_id, true, PROCESS_ENDED);
+            match drive(interrupt, context).await {
+                Ok(_) => drive(FinalizeRunOperation::new(run_id, local), context).await,
+                Err(error) => Err(error),
+            }
+        }
+        cancelled => cancelled.map(|_| ()),
     };
     if let Err(error) = ended {
         warn!(run = %run_id, %error, "The run of a given up job was not ended");

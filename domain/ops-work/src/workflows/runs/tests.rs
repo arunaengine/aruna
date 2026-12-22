@@ -1186,6 +1186,8 @@ async fn cancels_for_job() {
     let parent = run_job(&runs, &record).await.expect("the run's job");
     record = stored_run(&runs, record.run_id).await;
     record.local_only = true;
+    record.provenance_crate = true;
+    record.attempts = 1;
     write(
         context,
         WORKFLOW_RUN_KEYSPACE,
@@ -1230,6 +1232,8 @@ async fn cancels_for_job() {
     assert_eq!(ended.state, RunState::Cancelled);
     let stored = stored_run(&runs, record.run_id).await;
     assert_eq!(stored.state, RunState::Cancelled);
+    // The run had started, so its end is handed on as its coordinator would have done.
+    assert!(stored.provenance_status.is_some());
     let stopped = drive(read_job_record(child_id), context).await.unwrap();
     assert_eq!(stopped.map(|job| job.state), Some(JobState::Cancelled));
     assert_eq!(CancelRunOperation::for_job(&local), None);

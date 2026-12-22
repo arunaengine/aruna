@@ -25,7 +25,7 @@ use tracing::warn;
 use ulid::Ulid;
 
 use super::admit::{ReconcileRunOperation, ReconciledRun};
-use super::run::{cancel_job_call, wake_call};
+use super::run::{FinalizeRunOperation, cancel_job_call, wake_call};
 use super::{
     RunAccessOperation, RunChange, RunTasksOperation, access_of, change_call, changed,
     creator_auth, tasks_answer,
@@ -48,6 +48,7 @@ enum CancelStep {
     Reread,
     Parent(Box<WorkflowRunRecord>),
     Stopped,
+    Finalize(Box<WorkflowRunRecord>),
     Tasks(Box<WorkflowRunRecord>),
     Child(Box<WorkflowRunRecord>, Vec<JobId>),
     LocalChild(Box<WorkflowRunRecord>, Vec<JobId>),
@@ -130,7 +131,7 @@ impl CancelRunOperation {
             if std::mem::take(&mut self.ended) {
                 let change = RunChange::State {
                     state: RunState::Cancelled,
-                    error: Some("cancelled before it started".into()),
+                    error: (record.attempts == 0).then(|| "cancelled before it started".into()),
                 };
                 self.step = CancelStep::Stopped;
                 return Ok(Next::Call(change_call(self.run_id, vec![change])));
@@ -244,6 +245,18 @@ impl Operation for CancelRunOperation {
             }
             CancelStep::Stopped => {
                 let record = Box::new(changed(result)?);
+                // The coordinator that hands the end of a started run on is gone with its job.
+                if self.job.is_some() && record.attempts > 0 {
+                    let finalize = FinalizeRunOperation::new(self.run_id, self.serving);
+                    self.step = CancelStep::Finalize(record);
+                    return Ok(Next::Call(IoCall::child(finalize)));
+                }
+                self.next_child(record, Vec::new())
+            }
+            CancelStep::Finalize(record) => {
+                if let Err(error) = result.child::<(), CatalogError>()? {
+                    warn!(%error, run = %self.run_id, "the end of a cancelled run was not handed on");
+                }
                 self.next_child(record, Vec::new())
             }
             CancelStep::Tasks(record) => {
