@@ -557,13 +557,9 @@ impl DocumentSyncService {
         Err(NetError::LineageMoved(topic_id.to_string()))
     }
 
-    /// Marks locally published ops as applied by advancing the per-topic
-    /// cursor, so the origin's own reconcile does not re-emit them. Their
-    /// effects are always applied locally before the outbox publish runs.
-    ///
-    /// It takes no reconcile lock, so a publish never waits for a running reconcile: a cursor a
-    /// reconcile or an eviction moves meanwhile voids the commit, and the advance runs again. An
-    /// advance that is lost only makes the next reconcile repeat ops that already applied.
+    /// Marks locally published ops, which always applied before their publish, as applied in the
+    /// topic cursors, so the origin's own reconcile does not emit them again. It takes no lock: a
+    /// lost advance only makes the next reconcile repeat ops that already applied.
     pub(in crate::document_sync) async fn advance_topic_cursors(
         &self,
         published: BTreeMap<::irokle::TopicId, PublishedOps>,
@@ -571,6 +567,7 @@ impl DocumentSyncService {
         if published.is_empty() {
             return Ok(());
         }
+        // A cursor a reconcile or an eviction moves meanwhile voids the commit.
         let seed = self.node.peer_id();
         for attempt in 0..CURSOR_ATTEMPTS {
             if self.advance_once(&published).await? {

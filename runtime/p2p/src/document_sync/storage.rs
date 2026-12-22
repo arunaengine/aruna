@@ -103,6 +103,16 @@ pub(super) async fn storage_read_from(
     }
 }
 
+fn written(event: Event) -> Result<()> {
+    match event {
+        Event::Storage(StorageEvent::BatchWriteResult { .. }) => Ok(()),
+        Event::Storage(StorageEvent::Error { error }) => Err(error.into()),
+        other => Err(NetError::Dht(format!(
+            "unexpected storage event while applying document sync batch write: {other:?}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 pub(crate) async fn batch_write_to(
     storage: &dyn StoragePort,
@@ -113,14 +123,4 @@ pub(crate) async fn batch_write_to(
         txn_id: None,
     };
     written(storage.send_storage_effect(effect).await)
-}
-
-fn written(event: Event) -> Result<()> {
-    match event {
-        Event::Storage(StorageEvent::BatchWriteResult { .. }) => Ok(()),
-        Event::Storage(StorageEvent::Error { error }) => Err(error.into()),
-        other => Err(NetError::Dht(format!(
-            "unexpected storage event while applying document sync batch write: {other:?}"
-        ))),
-    }
 }
