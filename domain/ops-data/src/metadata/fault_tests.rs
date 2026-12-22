@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aruna_core::calls::{IoResult, Next};
 use aruna_core::document::{DocumentOutboxRecord, DocumentTarget};
@@ -42,7 +43,11 @@ use super::projection::DrainProjectionOperation;
 const LATER_MS: u64 = 60 * 60 * 1000;
 
 /// Creates one document on the only node of a realm and works off what the create queued.
-struct CreateDocument;
+#[derive(Default)]
+struct CreateDocument {
+    /// Whether the caller heard of the create, which a crash in the work behind it cannot undo.
+    created: AtomicBool,
+}
 
 fn actor() -> Actor {
     let realm_id = RealmId::from_bytes([7; 32]);
@@ -92,15 +97,18 @@ impl<O: Operation> Operation for Later<O> {
 }
 
 /// One run of the projection drain and of the materialization drain; a fault may end either.
-async fn drain(context: &DriverContext) -> bool {
+/// Answers how many documents it built, or none when it failed or left one for later.
+async fn drain(context: &DriverContext) -> Option<usize> {
     let project = DrainProjectionOperation::new(Some(actor().node_id));
-    let projected = drive(project, context).await.is_ok();
+    let projected = drive(project, context).await;
     let node = GitNode {
         ids: context.node_and_realm(),
         routing: node_routing(context),
     };
     let build = MaterializationBatchOperation::new(node, 1, false);
-    drive(Later(build), context).await.is_ok() && projected
+    let built = drive(Later(build), context).await.ok()?;
+    projected.ok()?;
+    (!built.has_more_due && built.next_due_after.is_none()).then_some(built.processed)
 }
 
 async fn rows(context: &DriverContext, space: &'static str) -> Vec<Vec<u8>> {
@@ -156,13 +164,21 @@ impl Scenario for CreateDocument {
     }
 
     async fn act(&self, context: &DriverContext) -> Result<(), String> {
+        self.created.store(false, Ordering::Relaxed);
         let created = drive(create(), context).await;
-        drain(context).await;
-        created.map(|_| ()).map_err(|error| error.to_string())
+        self.created.store(created.is_ok(), Ordering::Relaxed);
+        let built = drain(context).await;
+        created.map_err(|error| error.to_string())?;
+        // Without a fault the document is built here, so each of its calls is tried.
+        match built {
+            Some(1) => Ok(()),
+            built => Err(format!("the drains built {built:?} documents")),
+        }
     }
 
     async fn recover(&self, context: &DriverContext) {
-        assert!(drain(context).await, "the drains run without a fault");
+        let built = drain(context).await;
+        assert!(built.is_some(), "the drains run without a fault");
     }
 
     async fn check(
@@ -171,6 +187,7 @@ impl Scenario for CreateDocument {
         _files: &Path,
         acknowledged: bool,
     ) -> Vec<String> {
+        let acknowledged = acknowledged || self.created.load(Ordering::Relaxed);
         let mut problems = Vec::new();
         let events = rows(context, EVENT_LOG_KEYSPACE).await;
         if events.is_empty() {
@@ -226,5 +243,5 @@ impl Scenario for CreateDocument {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn creating_survives_faults() {
-    assert_sound(&CreateDocument).await;
+    assert_sound(&CreateDocument::default()).await;
 }
