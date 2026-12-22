@@ -910,18 +910,24 @@ impl PlacementWrite {
             .clone()
             .unwrap_or_else(|| AdminDocumentState::new(target));
         let pre_document = document.clone();
-        let mutations = match self.mutations.as_slice() {
+        let (mutations, restart) = match self.mutations.as_slice() {
             [RealmPlacementMutation::RestartTransition(strategy_id)] => {
                 let transition_id = self.ids.mint(self.now_ms);
                 let issuer = self.actor.node_id;
-                restart_steps(&document, *strategy_id, transition_id, issuer, self.now_ms)?
+                let now_ms = self.now_ms;
+                let steps = restart_steps(&document, *strategy_id, transition_id, issuer, now_ms)?;
+                (steps, true)
             }
-            mutations => mutations.to_vec(),
+            mutations => (mutations.to_vec(), false),
         };
         let mut admin_events = Vec::with_capacity(mutations.len());
         for mutation in &mutations {
             mutation.authorize(&document, &self.actor)?;
-            mutation.validate(&document)?;
+            // The steps of a restart come from this document. Its abort can drop the target map, which
+            // the start brings back.
+            if !restart {
+                mutation.validate(&document)?;
+            }
             let admin_event = reducer_state.apply_operation(
                 &self.actor,
                 mutation.admin_operation(&document)?,
@@ -1137,9 +1143,9 @@ impl PlacementWrite {
     }
 }
 
-/// Aborts every running move of a strategy, then starts the expansion that is still open under
-/// `transition_id`, so every fence is taken anew. Both go into one transaction: a released move
-/// leaves no record, and without one no pass would start it again.
+/// Aborts every running move of a strategy and starts what the first one left open, with new fences.
+/// One transaction, since no pass starts a move whose record is gone. The target stays the same,
+/// since a late proof can still finish the aborted move.
 fn restart_steps(
     document: &RealmConfigDocument,
     strategy_id: Ulid,
@@ -1156,13 +1162,13 @@ fn restart_steps(
             transition.plan.strategy_id == strategy_id && !transition.is_terminal()
         });
     idle.placement_transitions = others;
-    let limits = (running.first().map(|transition| transition.plan.limits))
+    let first = (running.iter().map(|transition| &transition.plan))
+        .min_by_key(|plan| plan.transition_id)
         .ok_or_else(|| invalid(format!("strategy {strategy_id} has no running transition")))?;
+    let (target_map_epoch, limits) = (first.target_map_epoch, first.limits);
     let mut steps: Vec<_> = (running.iter())
         .map(|transition| RealmPlacementMutation::AbortTransition(transition.plan.transition_id))
         .collect();
-    // An abort can drop the map a move aimed at, but never the newest one.
-    let target_map_epoch = document.newest_map_epoch().unwrap_or(0);
     let buckets = expansion_buckets(&idle, strategy_id, target_map_epoch)
         .map_err(|error| invalid(error.to_string()))?;
     if !buckets.is_empty() {

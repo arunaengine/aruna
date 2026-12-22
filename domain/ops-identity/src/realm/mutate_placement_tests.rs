@@ -1172,7 +1172,7 @@ async fn restart_renews_fences() {
         reported_by: node(1),
         frontier: vec![1],
     };
-    // Another node joins while the move is stuck, so its map is no longer the newest.
+    // Another node joins while the move is stuck, so the abort drops the map of the move.
     for mutation in [start, fence, joined(3)] {
         config = mutate(&context, &actor, mutation).await.unwrap();
     }
@@ -1188,10 +1188,9 @@ async fn restart_renews_fences() {
     assert!(!running.is_terminal());
     assert!(running.barriers.is_empty());
     assert_ne!(running.plan.transition_id, plan.transition_id);
-    assert_eq!(running.plan.target_map_epoch, 3);
-    assert_eq!(running.plan.buckets.len(), plan.buckets.len());
-    let mut buckets = running.plan.buckets.iter();
-    assert!(buckets.all(|bucket| bucket.target_holders.contains(&node(3))));
+    assert_eq!(running.plan.buckets, plan.buckets);
+    assert_eq!(running.plan.target_map_epoch, 2);
+    assert!(config.candidate_map(2).is_some());
 
     let idle = RealmPlacementMutation::RestartTransition(config.family_strategy_id);
     assert!(matches!(
