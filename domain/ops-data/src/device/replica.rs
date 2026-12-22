@@ -427,8 +427,7 @@ impl Operation for CacheUsageOperation {
 }
 
 /// Records that this device now holds an edit the realm has not seen.
-pub fn mark_edited(replica: &mut ReplicaRecord, local_clock: VectorClock) {
-    replica.local_clock = local_clock;
+pub fn mark_edited(replica: &mut ReplicaRecord) {
     replica.pending_edits = replica.pending_edits.saturating_add(1);
     replica.selected = true;
 }
@@ -661,8 +660,8 @@ mod pure_tests {
     fn counts_local_edits() {
         let mut replica = replica();
         replica.selected = false;
-        mark_edited(&mut replica, VectorClock::default());
-        mark_edited(&mut replica, VectorClock::default());
+        mark_edited(&mut replica);
+        mark_edited(&mut replica);
         assert_eq!(replica.pending_edits, 2);
         assert!(replica.selected, "an edited document is selected again");
     }

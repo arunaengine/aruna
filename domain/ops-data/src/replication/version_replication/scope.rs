@@ -4,12 +4,15 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::authorization::SourceAuthorization;
+use super::left_versions::{LeftVersion, MovePlaceOperation};
 use super::sync::{SyncTransferContext, map_sync_key, target_key};
 use super::{ITER_PAGE_SIZE, ReplicateObjectError, ReplicateObjectOperation};
 use crate::replication::error::ReplicationError;
+use crate::replication::plaintext::{consent_row, job_consent};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
-use aruna_core::errors::{ConversionError, StorageError};
+use aruna_core::errors::{BlobError, ConversionError, StorageError};
 use aruna_core::id::NodeId;
+use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE, NODE_STATE_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
@@ -24,7 +27,8 @@ use aruna_core::structs::storage::replication::{
     ArunaArn, ReplicationFailure, ReplicationItemError, ReplicationSuboperationResult,
 };
 use aruna_core::structs::storage::replication_queue::{
-    ReferenceAdvance, ReplicateScopeInput, ReplicateScopeTarget, ReplicationMode, SyncOrigin,
+    BlobJobRecord, ReferenceAdvance, ReplicateScopeInput, ReplicateScopeTarget, ReplicationMode,
+    SyncOrigin, blob_job_entry,
 };
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::structs::sync_relationship::{ReferenceHandling, SyncMode, SyncRelationship};
@@ -51,15 +55,16 @@ pub struct ReplicateScopeResult {
     pub failure: Option<ReplicationFailure>,
     /// Source keys locked here that items wait for; they run again after an unlock.
     pub awaiting: Vec<BucketKeyRef>,
-    /// The run stopped at its version budget after saving where the next run goes on.
+    /// The run stopped at its version budget after saving where the next run goes on. Versions
+    /// that failed or wait before that place go on as jobs of their own.
     pub resumes: bool,
 }
 
-/// The `NODE_STATE_KEYSPACE` row where a queued job's scope run saves its place.
+/// A queued scope job and the `NODE_STATE_KEYSPACE` row where its run saves its place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeResume {
     pub row: Key,
-    pub job_id: Ulid,
+    pub job: BlobJobRecord,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -113,6 +118,7 @@ pub(super) enum ReplicateScopeState {
     RunVersionReplication,
     ReadResume,
     SaveResume,
+    MovePlace,
 }
 
 type ScopeTurn = Result<Next<ReplicateScopeResult>, ReplicateScopeError>;
@@ -140,6 +146,16 @@ pub struct ReplicateScopeOperation {
     /// A holder's permitted plaintext request, checked by the caller before each run.
     plaintext: bool,
     resume: Option<ScopeResume>,
+    now_ms: u64,
+    ids: IdMint,
+    /// The version whose replication runs.
+    running: Option<(String, Ulid)>,
+    /// The versions this run could not copy, for jobs of their own.
+    pub(super) left: Vec<LeftVersion>,
+    /// The latest item that needed the target could not connect to it.
+    unreachable: bool,
+    /// Items the target or the source refused, such as for a full quota.
+    refused: usize,
 }
 
 impl From<IoError> for ReplicateScopeError {
@@ -151,6 +167,14 @@ impl From<IoError> for ReplicateScopeError {
 impl Operation for ReplicateScopeOperation {
     type Output = ReplicateScopeResult;
     type Error = ReplicateScopeError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 
     fn first(&mut self) -> ScopeTurn {
         self.read_bucket()
@@ -165,6 +189,16 @@ impl Operation for ReplicateScopeOperation {
             ReplicateScopeState::IterateVersions => self.accept_page(result.page()?),
             ReplicateScopeState::RunVersionReplication => {
                 let item = result.child::<ReplicationSuboperationResult, ReplicateObjectError>()?;
+                match &item {
+                    Err(ReplicateObjectError::Blob(BlobError::ConnectionFailed(_))) => {
+                        self.unreachable = true;
+                    }
+                    Err(ReplicateObjectError::ReplicationError(
+                        ReplicationError::ReplicationRejected(_),
+                    )) => self.refused += 1,
+                    Err(_) | Ok(ReplicationSuboperationResult::AwaitingKey(_)) => {}
+                    Ok(_) => self.unreachable = false,
+                }
                 self.accept_item(item.map_err(|error| ReplicationItemError {
                     failure: error.failure_category(),
                     message: error.to_string(),
@@ -173,6 +207,10 @@ impl Operation for ReplicateScopeOperation {
             ReplicateScopeState::ReadResume => self.accept_resume(result.value()?),
             ReplicateScopeState::SaveResume => {
                 result.done()?;
+                Ok(Next::Done(self.result.clone()))
+            }
+            ReplicateScopeState::MovePlace => {
+                result.child::<(), IoError>()??;
                 Ok(Next::Done(self.result.clone()))
             }
         }
@@ -310,7 +348,7 @@ impl ReplicateScopeOperation {
 
     /// Goes on after the place this job saved; another job's place is ignored.
     fn accept_resume(&mut self, value: Option<Value>) -> ScopeTurn {
-        let job_id = self.resume.as_ref().map(|resume| resume.job_id);
+        let job_id = self.resume.as_ref().map(|resume| resume.job.job_id);
         let saved = value.and_then(|value| postcard::from_bytes::<SavedPlace>(value.as_ref()).ok());
         if let Some(saved) = saved.filter(|saved| Some(saved.job_id) == job_id) {
             self.next_start_after = Some(saved.after.into());
@@ -323,6 +361,7 @@ impl ReplicateScopeOperation {
         &mut self,
         result: Result<ReplicationSuboperationResult, ReplicationItemError>,
     ) -> ScopeTurn {
+        let running = self.running.take();
         match &result {
             Ok(ReplicationSuboperationResult::Replicated) => self.result.replicated += 1,
             Ok(ReplicationSuboperationResult::Skipped) => self.result.skipped += 1,
@@ -330,6 +369,7 @@ impl ReplicateScopeOperation {
                 if !self.result.awaiting.contains(key) {
                     self.result.awaiting.push(*key);
                 }
+                self.leave(running, None);
             }
             Ok(ReplicationSuboperationResult::ReplicatedBytes(bytes)) => {
                 self.result.replicated = self.result.replicated.saturating_add(1);
@@ -343,6 +383,7 @@ impl ReplicateScopeOperation {
                     self.result.failure = Some(error.failure);
                     self.result.last_error = Some(error.message.clone());
                 }
+                self.leave(running, Some(error.clone()));
             }
         }
 
@@ -392,6 +433,12 @@ impl ReplicateScopeOperation {
             },
             plaintext: false,
             resume: None,
+            now_ms: 0,
+            ids: IdMint::default(),
+            running: None,
+            left: Vec::new(),
+            unreachable: false,
+            refused: 0,
         }
     }
 
@@ -530,6 +577,7 @@ impl ReplicateScopeOperation {
             ReplicateScopeState::RunVersionReplication => "RunVersionReplication",
             ReplicateScopeState::ReadResume => "ReadResume",
             ReplicateScopeState::SaveResume => "SaveResume",
+            ReplicateScopeState::MovePlace => "MovePlace",
         }
     }
 
@@ -666,9 +714,14 @@ impl ReplicateScopeOperation {
         if let Some(authorization) = self.source_authorization.as_ref()
             && let Err(error) = authorization.allows(&version_key.bucket, &version_key.key)
         {
+            let error = ReplicationItemError {
+                failure: ReplicationFailure::AccessDenied,
+                message: error.to_string(),
+            };
             self.result.failed = self.result.failed.saturating_add(1);
-            self.result.failure = Some(ReplicationFailure::AccessDenied);
-            self.result.last_error = Some(error.to_string());
+            self.result.failure = Some(error.failure);
+            self.result.last_error = Some(error.message.clone());
+            self.leave(Some((version_key.key, version_key.version_id)), Some(error));
             return Ok(());
         }
 
@@ -721,11 +774,18 @@ impl ReplicateScopeOperation {
             "Starting version replication suboperation"
         );
         self.state = ReplicateScopeState::RunVersionReplication;
+        self.running = Some((request.key.clone(), request.version_id));
         let writer_auth_context = self.writer_auth_context.clone();
         let operation = match self.sync.clone() {
             Some(mut sync) => {
                 let Some(target_key) = target_key(&sync, &request.key) else {
                     self.result.failed = self.result.failed.saturating_add(1);
+                    let error = ReplicationItemError {
+                        failure: ReplicationFailure::Other,
+                        message: "the version has no key in the target".to_string(),
+                    };
+                    let running = self.running.take();
+                    self.leave(running, Some(error));
                     return self.run_next_replication();
                 };
                 sync.target_prefix = Some(target_key);
@@ -751,8 +811,17 @@ impl ReplicateScopeOperation {
         Ok(Next::Call(IoCall::child(operation)))
     }
 
+    fn leave(&mut self, version: Option<(String, Ulid)>, error: Option<ReplicationItemError>) {
+        self.left
+            .extend(version.map(|(key, version_id)| LeftVersion {
+                key,
+                version_id,
+                error,
+            }));
+    }
+
     /// Reads the next page within the version budget. At the budget the run saves its place and
-    /// ends; a run with failed or waiting items keeps the earlier place, so they run again.
+    /// ends; versions that failed or wait go on as jobs of their own, so they hold up nothing.
     fn page_done(&mut self) -> ScopeTurn {
         let Some(after) = self.next_start_after.clone() else {
             return self.finish_scope();
@@ -761,16 +830,16 @@ impl ReplicateScopeOperation {
             self.state = ReplicateScopeState::IterateVersions;
             return self.request_iteration_page();
         }
-        if !self.is_clean() {
+        if self.scope_refused() {
             return self.finish_scope();
         }
-        let Some(resume) = self.resume.as_ref() else {
+        let Some(resume) = self.resume.clone() else {
             return self.fail(ReplicateScopeError::ScopeLimit {
                 limit: MAX_SCOPE_VERSIONS,
             });
         };
         let saved = SavedPlace {
-            job_id: resume.job_id,
+            job_id: resume.job.job_id,
             after: after.to_vec(),
         };
         let value = match postcard::to_allocvec(&saved) {
@@ -783,11 +852,41 @@ impl ReplicateScopeOperation {
             target = ?self.input.target,
             target_node = %self.input.target_node_id,
             examined = self.examined_versions,
+            left = self.left.len(),
             "Scope replication saved its place at the version budget"
         );
-        self.state = ReplicateScopeState::SaveResume;
         self.result.resumes = true;
-        Ok(Next::Call(IoCall::Write(vec![row])))
+        if self.left.is_empty() {
+            self.state = ReplicateScopeState::SaveResume;
+            return Ok(Next::Call(IoCall::Write(vec![row])));
+        }
+        self.state = ReplicateScopeState::MovePlace;
+        let mut jobs = Vec::with_capacity(self.left.len());
+        for left in std::mem::take(&mut self.left) {
+            let job = left.job(&resume.job, self.now_ms, self.ids.mint(self.now_ms));
+            let entry = blob_job_entry(&job)?;
+            // A plaintext request is kept under its job's key; a relationship has its own.
+            let consent = (job.writer_auth_context.as_ref())
+                .filter(|_| self.plaintext && job.relationship_id.is_none())
+                .and_then(|writer| consent_row(job_consent(&entry.1), writer.user_id).ok());
+            jobs.push((entry, consent));
+        }
+        let place = MovePlaceOperation::new(row, jobs);
+        Ok(Next::Call(IoCall::retry(place, &resume.row)))
+    }
+
+    /// Whether the failures concern the whole scope: the target is out of reach, or every version
+    /// was refused, as by a denied caller or a full target. The run then keeps its place and its
+    /// job ends or retries whole, instead of queueing one job for each version of the bucket.
+    fn scope_refused(&self) -> bool {
+        let denied = |left: &&LeftVersion| {
+            (left.error.as_ref()).is_some_and(|error| error.failure.is_denied())
+        };
+        let left = self.left.len();
+        self.unreachable
+            || (self.result.replicated + self.result.skipped == 0
+                && left > 0
+                && (self.refused == left || self.left.iter().filter(denied).count() == left))
     }
 
     fn finish_scope(&self) -> ScopeTurn {
@@ -802,10 +901,6 @@ impl ReplicateScopeOperation {
             "Scope replication finished"
         );
         Ok(Next::Done(self.result.clone()))
-    }
-
-    fn is_clean(&self) -> bool {
-        self.result.failed == 0 && self.result.awaiting.is_empty()
     }
 }
 

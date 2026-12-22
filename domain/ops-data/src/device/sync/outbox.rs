@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::rows::{outside_answer, outside_call};
+use aruna_core::rows::{SettleRowsOperation, outside_answer, outside_call};
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -245,7 +245,7 @@ impl Operation for ForwardUploadOperation {
                 self.foldered(folder)
             }
             UploadStep::Drop => {
-                if outside_answer(result).is_err() {
+                if result.child::<(), IoError>()?.is_err() {
                     let relative = &self.upload.relative;
                     warn!(%relative, "Failed to drop an orphaned upload row");
                 }
@@ -299,11 +299,14 @@ impl ForwardUploadOperation {
         }
     }
 
-    /// Removes the row of a folder that is gone or of a delete that stays local.
+    /// Removes the row of a folder that is gone or of a delete that stays local, unless a pass
+    /// wrote it again since the scan.
     fn drop_row(&mut self) -> Forwarding {
+        let seen = (self.upload.to_bytes()).map_err(|error| IoError::Codec(error.to_string()))?;
+        let (space, key) = upload_row(&self.upload);
         self.step = UploadStep::Drop;
-        let delete = IoCall::Delete(vec![upload_row(&self.upload)]);
-        Ok(Next::Call(outside_call(delete)))
+        let settle = SettleRowsOperation::delete(space, key, seen);
+        Ok(Next::Call(settle.into_call()))
     }
 
     fn park(&mut self, reason: String) -> Forwarding {
@@ -830,6 +833,23 @@ mod tests {
             .await
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn drop_keeps_newer() {
+        // A pass wrote the row again after the scan read it: the drop leaves the newer one.
+        let (_tempdir, context) = context().await;
+        let context = Arc::new(context);
+        let read = upload(Ulid::generate());
+        let newer = SyncUpload {
+            local_version: Some(Ulid::generate()),
+            queued_at_ms: 9,
+            ..read.clone()
+        };
+        store(&context, &newer).await;
+
+        assert_eq!(forward(&context, read).await, ForwardOutcome::Settled);
+        assert_eq!(stored(&context, &newer).await, newer);
     }
 
     #[tokio::test]

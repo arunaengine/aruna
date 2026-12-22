@@ -4,32 +4,42 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::ConversionError;
-use aruna_core::keyspaces::DEVICE_INTAKE_KEYSPACE;
+use aruna_core::keyspaces::{DEVICE_INTAKE_KEYSPACE, DEVICE_REPLICA_KEYSPACE};
 use aruna_core::metadata::MetadataActor;
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::PrefixPages;
+use aruna_core::rows::{PrefixPages, read_row};
 use aruna_core::storage_entries::metadata_actor_entry;
 use thiserror::Error;
 
 use super::publish_queue::{
     MAX_PUBLISH_ENTRIES, PublishEntry, PublishKind, fence_entry, publish_entry,
 };
+use super::replica::{ReplicaRecord, mark_edited, replica_entry, replica_key};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnqueueDraftInput {
     pub entry: PublishEntry,
 }
 
-/// Counts the queue and writes the entry, its fence row and the advanced actor in one
-/// transaction while the queue holds fewer than [`MAX_PUBLISH_ENTRIES`].
-#[derive(Debug, PartialEq)]
+/// Counts the queue and writes the entry, its fence row, the advanced actor and the edited
+/// replica's count in one transaction while the queue holds fewer than [`MAX_PUBLISH_ENTRIES`].
+#[derive(Clone, Debug, PartialEq)]
 pub struct EnqueueDraftOperation {
     input: EnqueueDraftInput,
     /// The edit's advanced CRDT actor, stored atomically with the entry.
     actor: Option<MetadataActor>,
+    /// The replica the edit changes; its count of pending edits rises with the entry.
+    replica: Option<ReplicaRecord>,
     /// Issue time of the token that authored the entry, stored atomically with it.
     issued_at: u64,
-    written: bool,
+    step: EnqueueStep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnqueueStep {
+    Count,
+    Replica,
+    Write,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -51,13 +61,20 @@ impl EnqueueDraftOperation {
         Self {
             input,
             actor: None,
+            replica: None,
             issued_at: 0,
-            written: false,
+            step: EnqueueStep::Count,
         }
     }
 
     pub fn with_actor(mut self, actor: MetadataActor) -> Self {
         self.actor = Some(actor);
+        self
+    }
+
+    /// Counts the edit onto the stored replica, or onto `replica` when no row is readable.
+    pub fn with_replica(mut self, replica: ReplicaRecord) -> Self {
+        self.replica = Some(replica);
         self
     }
 
@@ -74,7 +91,11 @@ impl EnqueueDraftOperation {
         if let Some(actor) = &self.actor {
             writes.push(metadata_actor_entry(actor)?);
         }
-        self.written = true;
+        if let Some(replica) = &mut self.replica {
+            mark_edited(replica);
+            writes.push(replica_entry(replica)?);
+        }
+        self.step = EnqueueStep::Write;
         Ok(IoCall::Write(writes))
     }
 }
@@ -103,17 +124,32 @@ impl Operation for EnqueueDraftOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<PublishEntry>, EnqueueDraftError> {
-        if self.written {
-            result.done()?;
-            return Ok(Next::Done(self.input.entry.clone()));
+        match self.step {
+            EnqueueStep::Count => {
+                let (rows, _) = result.page()?;
+                if rows.len() >= MAX_PUBLISH_ENTRIES {
+                    return Err(EnqueueDraftError::QueueFull {
+                        limit: MAX_PUBLISH_ENTRIES,
+                    });
+                }
+                let Some(replica) = &self.replica else {
+                    return Ok(Next::Call(self.write()?));
+                };
+                let key = replica_key(replica.document_id);
+                self.step = EnqueueStep::Replica;
+                Ok(Next::Call(read_row(DEVICE_REPLICA_KEYSPACE, key)))
+            }
+            EnqueueStep::Replica => {
+                let stored =
+                    (result.value()?).and_then(|bytes| ReplicaRecord::from_bytes(&bytes).ok());
+                self.replica = stored.or_else(|| self.replica.take());
+                Ok(Next::Call(self.write()?))
+            }
+            EnqueueStep::Write => {
+                result.done()?;
+                Ok(Next::Done(self.input.entry.clone()))
+            }
         }
-        let (rows, _) = result.page()?;
-        if rows.len() >= MAX_PUBLISH_ENTRIES {
-            return Err(EnqueueDraftError::QueueFull {
-                limit: MAX_PUBLISH_ENTRIES,
-            });
-        }
-        Ok(Next::Call(self.write()?))
     }
 
     fn transaction(&self) -> TransactionMode {
@@ -195,6 +231,52 @@ mod tests {
         };
         assert_eq!(enqueue.next(empty), Ok(Next::Call(rows)));
         assert_eq!(enqueue.next(IoResult::Done), Ok(Next::Done(queued)));
+    }
+
+    // The replica's count of pending edits commits with the queued edit, on top of the stored
+    // count, so no crash between them leaves an edit the replica does not know about.
+    #[tokio::test]
+    async fn edit_counts_atomically() {
+        use crate::device::replica::{ReplicaOrigin, ReplicaRecord};
+        use crate::device::replica_store::{read_replica, store_replica};
+        use aruna_core::calls::{IoCall, IoResult, Next};
+        use aruna_core::operation::Operation;
+        let (_tempdir, context) = context().await;
+        let document_id = Ulid::generate();
+        let read = ReplicaRecord::new(
+            document_id,
+            Ulid::generate(),
+            "notes".to_string(),
+            ReplicaOrigin::Realm,
+        );
+        let mut stored = read.clone();
+        stored.pending_edits = 1;
+        drive(store_replica(&stored), &context).await.unwrap();
+        let queued = entry(owner());
+        let input = EnqueueDraftInput { entry: queued };
+        let enqueue = EnqueueDraftOperation::new(input).with_replica(read);
+
+        let mut steps = enqueue.clone();
+        steps.first().unwrap();
+        let empty = IoResult::Page {
+            rows: Vec::new(),
+            next: None,
+        };
+        steps.next(empty).unwrap();
+        let row = stored.to_bytes().unwrap().into();
+        let Ok(Next::Call(IoCall::Write(rows))) = steps.next(IoResult::Values(vec![Some(row)]))
+        else {
+            panic!("the entry and the replica are written");
+        };
+        assert_eq!(
+            rows.len(),
+            3,
+            "one write holds the entry, fence and replica"
+        );
+
+        drive(enqueue, &context).await.unwrap();
+        let counted = drive(read_replica(document_id), &context).await.unwrap();
+        assert_eq!(counted.unwrap().pending_edits, 2);
     }
 
     #[tokio::test]

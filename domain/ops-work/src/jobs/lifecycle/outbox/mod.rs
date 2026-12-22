@@ -6,6 +6,7 @@
 pub mod drain;
 pub mod timers;
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -91,6 +92,10 @@ pub struct PublishRecordOperation {
     entry: OutboxEntry,
     /// The holders asked in this offer, in the order of the group's members.
     asked: Vec<NodeId>,
+    /// The holders this drain pass could not reach; they are not asked again before the next one.
+    away: BTreeSet<NodeId>,
+    /// The asked holders that gave no answer.
+    unreached: Vec<NodeId>,
     /// Whether the last call clears the entry instead of storing it.
     clearing: bool,
     spec_needed: bool,
@@ -179,12 +184,20 @@ impl PublishRecordOperation {
                 rejections: 0,
             },
             asked: Vec::new(),
+            away: BTreeSet::new(),
+            unreached: Vec::new(),
             clearing: false,
             spec_needed: false,
             spec_missing: None,
             stale: false,
             stopping: None,
         }
+    }
+
+    /// Leaves out the holders of `away`; the record stays queued for them.
+    pub fn without(mut self, away: BTreeSet<NodeId>) -> Self {
+        self.away = away;
+        self
     }
 
     fn spec_attached(&self) -> bool {
@@ -228,10 +241,15 @@ impl PublishRecordOperation {
         let start = self.entry.next_holder as usize % holder_count.max(1);
         let mut pending = Vec::new();
         let mut last_index = None;
+        let mut waits = false;
         for offset in 0..holder_count {
             let index = (start + offset) % holder_count;
             let holder = self.config.holders[index];
             if self.entry.delivered.contains(&holder) {
+                continue;
+            }
+            if self.away.contains(&holder) {
+                waits = true;
                 continue;
             }
             pending.push(holder);
@@ -240,11 +258,19 @@ impl PublishRecordOperation {
                 break;
             }
         }
+        if pending.is_empty() && waits {
+            if !never_offered(&self.entry) {
+                return Ok(Next::Done(PublishOutcome::Queued));
+            }
+            self.entry.next_holder = 1;
+            return self.store();
+        }
         if pending.is_empty() {
             return Ok(self.clear());
         }
+        // Counted on past the last holder, so zero stays the mark of a record never offered.
         if let Some(index) = last_index {
-            self.entry.next_holder = u32::try_from((index + 1) % holder_count).unwrap_or_default();
+            self.entry.next_holder = u32::try_from(index + 1).unwrap_or(1);
         }
         let message = MetadataTransportMessage::ForwardJobRecord {
             placement: self.config.placement,
@@ -280,12 +306,13 @@ impl PublishRecordOperation {
 
     /// Reads the holders' answers. A holder that is not a holder of the family
     /// may simply be stale, so the next drain can resolve the current set again.
-    fn answers(&self, results: Vec<GroupResult>) -> Answers {
+    fn answers(&mut self, results: Vec<GroupResult>) -> Answers {
         let mut published = Vec::new();
         let mut cancels = Vec::new();
         let mut rejected = None;
         for (holder, result) in self.asked.iter().copied().zip(results) {
             let GroupResult::Done(event) = result else {
+                self.unreached.push(holder);
                 continue;
             };
             let Event::Net(NetEvent::MetadataAnswer(answer)) = *event else {
@@ -296,6 +323,7 @@ impl PublishRecordOperation {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     warn!(peer = %holder, error = ?error, "Job record publish failed");
+                    self.unreached.push(holder);
                     continue;
                 }
             };
@@ -464,6 +492,11 @@ impl PublishRecordOperation {
     }
 }
 
+/// Whether no drain pass has offered the record yet; such records go before the ones that failed.
+fn never_offered(entry: &OutboxEntry) -> bool {
+    entry.next_holder == 0 && entry.delivered.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,6 +658,45 @@ mod tests {
         assert_eq!(
             asked(offer)[..holders.len() - MAX_RECORD_HOLDERS],
             holders[MAX_RECORD_HOLDERS..]
+        );
+    }
+
+    // Holders this pass could not reach are not asked again, and the record keeps waiting for
+    // them. One owed only to them is marked once, so it no longer counts as never offered.
+    #[test]
+    fn skips_away_holders() {
+        let family = Family::new([18u8; 32]);
+        let holders = vec![node(10), node(11)];
+        let mut lost = PublishRecordOperation::new(config(&family, holders.clone()));
+        lost.first().expect("outbox read");
+        assert_eq!(asked(lost.next(stored(&entry(0, 0)))), holders);
+        let accepted = MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) };
+        let results = vec![GroupResult::Unfinished, replied(node(11), &accepted)];
+        let kept = lost.next(IoResult::Group(GroupEvent::Finished { results }));
+        assert!(matches!(kept, Ok(Next::Call(IoCall::Write(_)))));
+        assert_eq!(lost.unreached, vec![node(10)]);
+
+        let away = BTreeSet::from([node(10)]);
+        let mut other = PublishRecordOperation::new(config(&family, holders)).without(away.clone());
+        other.first().expect("outbox read");
+        assert_eq!(asked(other.next(stored(&entry(0, 0)))), vec![node(11)]);
+
+        let owed = || {
+            let publish = PublishRecordOperation::new(config(&family, vec![node(10)]));
+            publish.without(away.clone())
+        };
+        let mut fresh = owed();
+        fresh.first().expect("outbox read");
+        let Ok(Next::Call(IoCall::Write(rows))) = fresh.next(stored(&entry(0, 0))) else {
+            panic!("expected the outbox row write")
+        };
+        let marked = from_bytes::<OutboxEntry>(&rows[0].2).expect("outbox entry decodes");
+        assert!(!never_offered(&marked));
+        let mut failed = owed();
+        failed.first().expect("outbox read");
+        assert_eq!(
+            failed.next(stored(&marked)),
+            Ok(Next::Done(PublishOutcome::Queued))
         );
     }
 

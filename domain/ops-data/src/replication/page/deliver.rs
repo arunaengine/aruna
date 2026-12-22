@@ -1,17 +1,18 @@
-//! Sends due member jobs of reference records as pages and retires each acknowledged page's
-//! jobs in one storage batch; other jobs stay for single delivery.
+//! Sends due member jobs of reference records as pages and settles each page's jobs in one
+//! transaction; other jobs stay for single delivery.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, NetEffect};
+use aruna_core::errors::ConversionError;
 use aruna_core::events::{Event, MetadataAnswer, NetEvent};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::REPLICATION_JOB_KEYSPACE;
 use aruna_core::operation::Operation;
+use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::distribution::delivery::Publication;
 use tracing::{info, warn};
@@ -23,7 +24,7 @@ use super::plan::PageError;
 use crate::replication::members::{
     BoundRecord, BoundRecordOperation, RecordError, member_publication,
 };
-use crate::replication::queue::BlobQueueError;
+use crate::replication::queue::{BlobQueueError, settled_job};
 use aruna_core::metadata::protocol::{
     MetadataTransportMessage, decode_message, encode_message, metadata_request,
 };
@@ -115,7 +116,7 @@ pub(crate) struct DeliverPagesOperation<T> {
     jobs: VecDeque<Job>,
     records: HashMap<String, Option<BoundRecord>>,
     pages: Vec<(Publication, Vec<Job>)>,
-    retire: Vec<Vec<u8>>,
+    settle: Vec<SettledRow>,
     report: PageReport,
     step: DeliverStep,
 }
@@ -123,7 +124,7 @@ pub(crate) struct DeliverPagesOperation<T> {
 #[derive(Debug, PartialEq)]
 enum DeliverStep {
     Record(Box<Job>),
-    Deleted,
+    Settled,
     Page,
 }
 
@@ -141,11 +142,11 @@ impl<T: PageTransport> Operation for DeliverPagesOperation<T> {
                 let record = (result.child::<Option<BoundRecord>, RecordError>()?)
                     .map_err(|error| BlobQueueError::UnexpectedEvent(error.to_string()))?;
                 self.records.insert(job.1.input.bucket.clone(), record);
-                self.place(*job);
+                self.place(*job)?;
                 self.next_job()
             }
-            DeliverStep::Deleted => {
-                result.done()?;
+            DeliverStep::Settled => {
+                result.child::<(), IoError>()??;
                 self.next_page()
             }
             DeliverStep::Page => {
@@ -164,7 +165,7 @@ impl<T: PageTransport> DeliverPagesOperation<T> {
             jobs: jobs.into(),
             records: HashMap::new(),
             pages: Vec::new(),
-            retire: Vec::new(),
+            settle: Vec::new(),
             report: PageReport::default(),
             step: DeliverStep::Page,
         }
@@ -177,22 +178,23 @@ impl<T: PageTransport> DeliverPagesOperation<T> {
                 self.step = DeliverStep::Record(Box::new((key, job)));
                 return Ok(Next::Call(IoCall::child(read)));
             }
-            self.place((key, job));
+            self.place((key, job))?;
         }
-        self.report.delivered += self.retire.len();
-        self.step = DeliverStep::Deleted;
-        match delete_call(std::mem::take(&mut self.retire)) {
-            Some(call) => Ok(Next::Call(call)),
-            None => self.next_page(),
+        self.report.delivered += self.settle.len();
+        if self.settle.is_empty() {
+            return self.next_page();
         }
+        self.step = DeliverStep::Settled;
+        let settle = SettleRowsOperation::new(std::mem::take(&mut self.settle));
+        Ok(Next::Call(settle.into_call()))
     }
 
-    fn place(&mut self, (key, job): Job) {
+    fn place(&mut self, (key, job): Job) -> Result<(), ConversionError> {
         let record = self.records.get(&job.input.bucket).and_then(Option::as_ref);
         let Some(publication) = publication(record, &job) else {
             // This node no longer owes it: the current coordinator does.
-            self.retire.push(key);
-            return;
+            self.settle.push(settled_job(key, &job, None)?);
+            return Ok(());
         };
         let limit = page_limit(&job);
         let target = (&job.input.bucket, job.input.target_node_id);
@@ -207,6 +209,7 @@ impl<T: PageTransport> DeliverPagesOperation<T> {
             Some((_, jobs)) => jobs.push((key, job)),
             None => self.pages.push((publication, vec![(key, job)])),
         }
+        Ok(())
     }
 
     fn next_page(&mut self) -> Turn<PageReport> {
@@ -271,9 +274,9 @@ struct DeliverPageOperation<T> {
     node: NodeId,
     jobs: Vec<Job>,
     paged: Vec<Job>,
-    retire: Vec<Vec<u8>>,
+    /// How the page's jobs end, settled together once its outcome is known.
+    settle: Vec<SettledRow>,
     count: usize,
-    calls: VecDeque<IoCall>,
     report: PageReport,
     now_ms: u64,
     step: PageStep,
@@ -283,7 +286,7 @@ struct DeliverPageOperation<T> {
 enum PageStep {
     Build,
     Sent,
-    Stored,
+    Settled,
 }
 
 impl<T: PageTransport> Operation for DeliverPageOperation<T> {
@@ -296,8 +299,7 @@ impl<T: PageTransport> Operation for DeliverPageOperation<T> {
 
     fn first(&mut self) -> Turn<PageReport> {
         let publication = self.publication.clone();
-        let publication =
-            publication.ok_or(BlobQueueError::Io(aruna_core::calls::IoError::Unfinished))?;
+        let publication = publication.ok_or(BlobQueueError::Io(IoError::Unfinished))?;
         let input = BuildInput {
             bucket: self.bucket.clone(),
             publication,
@@ -313,9 +315,9 @@ impl<T: PageTransport> Operation for DeliverPageOperation<T> {
                 let answer = self.transport.answer(result);
                 self.answered(answer)
             }
-            PageStep::Stored => {
-                result.done()?;
-                self.next_store()
+            PageStep::Settled => {
+                result.child::<(), IoError>()??;
+                self.finish()
             }
         }
     }
@@ -332,32 +334,33 @@ impl<T: PageTransport> DeliverPageOperation<T> {
             node,
             jobs,
             paged: Vec::new(),
-            retire: Vec::new(),
+            settle: Vec::new(),
             count: 0,
-            calls: VecDeque::new(),
             report: PageReport::default(),
             now_ms: 0,
             step: PageStep::Build,
         }
     }
 
-    fn next_store(&mut self) -> Turn<PageReport> {
-        self.step = PageStep::Stored;
-        match self.calls.pop_front() {
-            Some(call) => Ok(Next::Call(call)),
-            None => Ok(Next::Done(std::mem::take(&mut self.report))),
-        }
+    fn finish(&mut self) -> Turn<PageReport> {
+        Ok(Next::Done(std::mem::take(&mut self.report)))
     }
 
-    fn queue_delete(&mut self) {
-        self.calls
-            .extend(delete_call(std::mem::take(&mut self.retire)));
+    /// Ends every job of the page together; a job an enqueue replaced while the page was away
+    /// keeps its newer row.
+    fn settle_jobs(&mut self) -> Turn<PageReport> {
+        if self.settle.is_empty() {
+            return self.finish();
+        }
+        self.step = PageStep::Settled;
+        let settle = SettleRowsOperation::new(std::mem::take(&mut self.settle));
+        Ok(Next::Call(settle.into_call()))
     }
 
     /// The page could not go out or was not acknowledged: its jobs retry after a backoff.
     fn retry(&mut self, jobs: Vec<Job>, reason: &str) -> Result<(), BlobQueueError> {
-        let (write, due) = reschedule_call(jobs, Some(reason), self.now_ms)?;
-        self.calls.extend(write);
+        let (rows, due) = reschedule_rows(jobs, Some(reason), self.now_ms)?;
+        self.settle.extend(rows);
         self.report.note_due(due);
         Ok(())
     }
@@ -369,7 +372,7 @@ impl<T: PageTransport> DeliverPageOperation<T> {
             Err(error) => {
                 self.report.failed += jobs.len();
                 self.retry(jobs, &error.to_string())?;
-                return self.next_store();
+                return self.settle_jobs();
             }
         };
         let mut manifests = Vec::new();
@@ -379,17 +382,18 @@ impl<T: PageTransport> DeliverPageOperation<T> {
                     manifests.push(*manifest);
                     self.paged.push((key, job));
                 }
-                Built::Gone => self.retire.push(key),
+                Built::Gone => {
+                    self.settle.push(settled_job(key, &job, None)?);
+                    self.report.delivered += 1;
+                }
                 Built::Single => self.report.single.push((key, job)),
                 // Still due; a later drain pages it.
                 Built::Later => self.report.later += 1,
             }
         }
-        self.report.delivered += self.retire.len();
         let publication = self.publication.take();
         let (true, Some(publication)) = (!manifests.is_empty(), publication) else {
-            self.queue_delete();
-            return self.next_store();
+            return self.settle_jobs();
         };
         self.count = manifests.len();
         let page = ReferencePage {
@@ -433,18 +437,17 @@ impl<T: PageTransport> DeliverPageOperation<T> {
             warn!(%bucket, %node, %reason, "A reference page was not acknowledged; retrying later");
             self.report.failed += paged.len();
             self.retry(paged, &reason)?;
-            self.queue_delete();
-            return self.next_store();
+            return self.settle_jobs();
         }
         let (left, taken): (Vec<_>, Vec<_>) = (paged.into_iter())
             .partition(|(_, job)| version_of(job).is_some_and(|id| single.contains(&id)));
         self.report.delivered += taken.len();
-        self.retire.extend(taken.into_iter().map(|(key, _)| key));
-        // The acknowledged page's jobs go in one batch, never one delete per record.
-        self.queue_delete();
-        let (write, _) = reschedule_call(left, None, self.now_ms)?;
-        self.calls.extend(write);
-        self.next_store()
+        for (key, job) in taken {
+            self.settle.push(settled_job(key, &job, None)?);
+        }
+        let (rows, _) = reschedule_rows(left, None, self.now_ms)?;
+        self.settle.extend(rows);
+        self.settle_jobs()
     }
 }
 
@@ -484,24 +487,17 @@ fn version_of(job: &BlobJobRecord) -> Option<ulid::Ulid> {
     }
 }
 
-/// The batch delete of finished jobs; the jobs of a page go together, never one by one.
-fn delete_call(keys: Vec<Vec<u8>>) -> Option<IoCall> {
-    let deletes: Vec<_> = (keys.into_iter())
-        .map(|key| (REPLICATION_JOB_KEYSPACE, key.into()))
-        .collect();
-    (!deletes.is_empty()).then_some(IoCall::Delete(deletes))
-}
-
-/// Writes the jobs back in one batch: with an error after a backoff, without one due now for
-/// single delivery. Also gives the earliest due time.
-fn reschedule_call(
+/// Puts the jobs back: with an error after a backoff, without one due now for single delivery.
+/// Also gives the earliest due time.
+fn reschedule_rows(
     jobs: Vec<Job>,
     error: Option<&str>,
     now_ms: u64,
-) -> Result<(Option<IoCall>, Option<u64>), BlobQueueError> {
+) -> Result<(Vec<SettledRow>, Option<u64>), BlobQueueError> {
     let mut due = None;
-    let mut writes = Vec::with_capacity(jobs.len());
-    for (key, mut job) in jobs {
+    let mut rows = Vec::with_capacity(jobs.len());
+    for (key, seen) in jobs {
+        let mut job = seen.clone();
         match error {
             Some(error) => {
                 job.attempts = job.attempts.saturating_add(1);
@@ -514,9 +510,9 @@ fn reschedule_call(
             }
         }
         due = min_due_at(due, job.due_at_ms);
-        writes.push((REPLICATION_JOB_KEYSPACE, key.into(), job.to_bytes()?.into()));
+        rows.push(settled_job(key, &seen, Some(&job))?);
     }
-    Ok(((!writes.is_empty()).then_some(IoCall::Write(writes)), due))
+    Ok((rows, due))
 }
 
 #[cfg(test)]

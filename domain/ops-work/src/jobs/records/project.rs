@@ -273,7 +273,7 @@ impl ProjectFamilyOperation {
 
     /// Bridges the reduced state into the unscheduled logical cache rows. A row
     /// that already settled terminally, or whose state machine forbids the
-    /// transition, is left untouched, except a late success over a bridged cancel.
+    /// transition, is left untouched, except by a late result that outranks it.
     fn bridge(&self, values: Vec<Option<Value>>) -> JobWrites {
         let mut writes: JobWrites = Vec::new();
         let Some(projection) = self.projection.as_ref() else {
@@ -287,7 +287,7 @@ impl ProjectFamilyOperation {
                 continue;
             };
             let corrected =
-                projection.aliases.contains(&record.job_id) && late_success(&record, state);
+                projection.aliases.contains(&record.job_id) && late_result(&record, state);
             if (record.state.is_terminal() && !corrected)
                 || (record.state == state && record.cancel_requested == projection.cancel_requested)
             {
@@ -400,13 +400,16 @@ fn outside(effect: StorageEffect) -> Next<ProjectedFamily> {
     Next::Call(OutsideRead::call(effect))
 }
 
-/// A complete projection's success corrects an alias row bridged cancelled before the success
-/// arrived. A row that ran or recorded a physical attempt keeps that attempt's outcome.
-fn late_success(record: &JobRecord, state: JobState) -> bool {
-    state == JobState::Succeeded
-        && record.state == JobState::Cancelled
-        && record.attempt_intent.is_none()
-        && !record.has_run
+/// A complete projection's result corrects an alias row bridged before the result arrived, by the
+/// order of `logical_state`: success over failure over cancel. A row that ran or recorded a
+/// physical attempt keeps that attempt's outcome.
+fn late_result(record: &JobRecord, state: JobState) -> bool {
+    let outranks = matches!(
+        (state, record.state),
+        (JobState::Succeeded, JobState::Failed | JobState::Cancelled)
+            | (JobState::Failed, JobState::Cancelled)
+    );
+    outranks && record.attempt_intent.is_none() && !record.has_run
 }
 
 /// Local job state the replicated projection implies. `Queued` is not bridged:

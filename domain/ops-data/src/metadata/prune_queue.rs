@@ -10,24 +10,24 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::Event;
 use aruna_core::keyspaces::{
     DATA_LINK_KEYSPACE, DOCUMENT_IRI_KEYSPACE, DOCUMENT_LINK_KEYSPACE, IRI_INDEX_KEYSPACE,
-    PRUNE_JOB_KEYSPACE,
 };
 use aruna_core::metadata::{GraphLifecycleRecord, GraphPruneRecord, MetadataEffect, MetadataError};
 use aruna_core::operation::Operation;
 use aruna_core::repository::link::{link_change_entry, schedule_drain};
 use aruna_core::repository::remote::NodeScope;
-use aruna_core::rows::{PrefixPages, outside_answer, outside_call};
+use aruna_core::rows::{
+    PrefixPages, SettleRowsOperation, SettledRow, outside_answer, outside_call,
+};
 use aruna_core::storage_entries::graph_prune_entry;
 use aruna_core::structs::storage::data::link::document_key;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::task::TaskEvent;
 use aruna_core::types::{Key, KeySpace};
-use byteview::ByteView;
 use thiserror::Error;
 use tracing::{info, warn};
 use ulid::Ulid;
 
-use super::prune_jobs::{DuePrune, DuePruneOperation, RescheduleOperation};
+use super::prune_jobs::{DuePrune, DuePruneOperation, settled_prune};
 use crate::metadata::deletion_guard::{PruneGraphOperation, metadata_call};
 use crate::metadata::graph_deleted::{GraphDeletedError, GraphDeletedOperation};
 use crate::metadata::repository::schedule_prune_drain;
@@ -395,7 +395,7 @@ pub struct PruneBatchOperation {
     stage: BatchStage,
     groups: VecDeque<PruneGroup>,
     current: Option<PruneGroup>,
-    completed: Vec<Vec<u8>>,
+    completed: Vec<SettledRow>,
     processed: usize,
     jobs: usize,
     has_more_due: bool,
@@ -481,7 +481,7 @@ impl Operation for PruneBatchOperation {
                 self.next_group()
             }
             BatchStage::Finish => {
-                result.done()?;
+                result.child::<(), IoError>()??;
                 Ok(self.result())
             }
         }
@@ -535,9 +535,11 @@ impl PruneBatchOperation {
         ))))
     }
 
-    fn keys(&self) -> Vec<Vec<u8>> {
+    /// How the current graph's jobs settle: gone, or at their next attempt after `error`.
+    fn settled(&self, error: Option<&str>) -> Result<Vec<SettledRow>, ConversionError> {
         (self.current.iter())
-            .flat_map(|(_, jobs)| jobs.iter().map(|(key, _)| key.clone()))
+            .flat_map(|(_, jobs)| jobs)
+            .map(|(key, job)| settled_prune(key, job, error, self.now_ms))
             .collect()
     }
 
@@ -549,7 +551,7 @@ impl PruneBatchOperation {
     }
 
     fn complete(&mut self) -> BatchTurn {
-        self.completed.extend(self.keys());
+        self.completed.extend(self.settled(None)?);
         self.next_group()
     }
 
@@ -569,28 +571,18 @@ impl PruneBatchOperation {
     }
 
     fn reschedule(&mut self, error: String) -> BatchTurn {
-        let Some((graph_iri, jobs)) = self.current.as_ref() else {
-            return self.next_group();
-        };
-        let job = (jobs.iter().map(|(_, job)| job))
-            .max_by_key(|job| (job.attempts, job.due_at_ms))
-            .cloned()
-            .unwrap_or_else(|| GraphPruneRecord::new(graph_iri.clone(), self.now_ms));
-        let reschedule = RescheduleOperation::new(&self.keys(), &job, error, self.now_ms)?;
+        let settle = SettleRowsOperation::new(self.settled(Some(&error))?);
         self.stage = BatchStage::Reschedule;
-        Ok(Next::Call(IoCall::child(reschedule)))
+        Ok(Next::Call(settle.into_call()))
     }
 
     fn finish(&mut self) -> BatchTurn {
         self.stage = BatchStage::Finish;
-        let deletes: Vec<(KeySpace, Key)> = std::mem::take(&mut self.completed)
-            .into_iter()
-            .map(|key| (PRUNE_JOB_KEYSPACE, ByteView::from(key)))
-            .collect();
-        if deletes.is_empty() {
+        let completed = std::mem::take(&mut self.completed);
+        if completed.is_empty() {
             return Ok(self.result());
         }
-        Ok(Next::Call(IoCall::Delete(deletes)))
+        Ok(Next::Call(SettleRowsOperation::new(completed).into_call()))
     }
 
     fn result(&self) -> Next<GraphDrainResult> {

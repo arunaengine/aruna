@@ -1,14 +1,15 @@
-//! Reads the due graph prune jobs and reschedules failed ones, one job per graph under its key.
+//! Reads the due graph prune jobs and settles finished ones, one job per graph under its key.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::PRUNE_JOB_KEYSPACE;
 use aruna_core::metadata::GraphPruneRecord;
 use aruna_core::operation::Operation;
-use aruna_core::rows::PrefixPages;
+use aruna_core::rows::{PrefixPages, SettledRow};
 use aruna_core::storage_entries::{graph_prune_entry, graph_prune_key};
 use aruna_core::types::{Key, KeySpace, Value};
 
@@ -172,65 +173,28 @@ impl Operation for DuePruneOperation {
     }
 }
 
-/// Moves a failed job to its next attempt in one transaction: writes the job due after the
-/// retry delay and deletes its old rows.
-#[derive(Debug, PartialEq)]
-pub struct RescheduleOperation {
-    write: (KeySpace, Key, Value),
-    deletes: Vec<(KeySpace, Key)>,
-    written: bool,
-}
-
-impl RescheduleOperation {
-    pub fn new(
-        old_keys: &[Vec<u8>],
-        job: &GraphPruneRecord,
-        error: String,
-        now_ms: u64,
-    ) -> Result<Self, IoError> {
-        let attempts = job.attempts.saturating_add(1);
-        let next_job = GraphPruneRecord {
-            graph_iri: job.graph_iri.clone(),
-            due_at_ms: now_ms.saturating_add(retry_delay_ms(attempts)),
-            attempts,
-            last_error: Some(error),
-        };
-        let write = graph_prune_entry(&next_job).map_err(|e| IoError::Codec(e.to_string()))?;
-        let deletes = old_keys
-            .iter()
-            .filter(|key| key.as_slice() != write.1.as_ref())
-            .map(|key| (PRUNE_JOB_KEYSPACE, Key::from(key.clone())))
-            .collect();
-        Ok(Self {
-            write,
-            deletes,
-            written: false,
-        })
-    }
-}
-
-impl Operation for RescheduleOperation {
-    type Output = ();
-    type Error = IoError;
-
-    fn transaction(&self) -> aruna_core::operation::TransactionMode {
-        aruna_core::operation::TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        Ok(Next::Call(IoCall::Write(vec![self.write.clone()])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        result.done()?;
-        if self.written {
-            return Ok(Next::Done(()));
-        }
-        self.written = true;
-        Ok(Next::Call(IoCall::Delete(std::mem::take(
-            &mut self.deletes,
-        ))))
-    }
+/// How a due job read under `key` settles: it moves to its next attempt after `error`, or its row
+/// goes without one. A row written again during the prune stays.
+pub fn settled_prune(
+    key: &[u8],
+    job: &GraphPruneRecord,
+    error: Option<&str>,
+    now_ms: u64,
+) -> Result<SettledRow, ConversionError> {
+    let attempts = job.attempts.saturating_add(1);
+    let next = error.map(|error| GraphPruneRecord {
+        graph_iri: job.graph_iri.clone(),
+        due_at_ms: now_ms.saturating_add(retry_delay_ms(attempts)),
+        attempts,
+        last_error: Some(error.to_string()),
+    });
+    let (space, _, seen) = graph_prune_entry(job)?;
+    Ok(SettledRow {
+        space,
+        key: Key::from(key.to_vec()),
+        seen,
+        write: next.as_ref().map(graph_prune_entry).transpose()?,
+    })
 }
 
 #[cfg(test)]
@@ -362,35 +326,26 @@ mod call_tests {
     }
 
     #[test]
-    fn reschedule_moves_job() {
+    fn failed_job_moves() {
         let failed = job("urn:graph", 1, 0);
-        let old_key = graph_prune_key(&failed).to_vec();
-        let mut operation = RescheduleOperation::new(
-            std::slice::from_ref(&old_key),
-            &failed,
-            "down".into(),
-            NOW_MS,
-        )
-        .unwrap();
-        assert_eq!(
-            operation.transaction(),
-            aruna_core::operation::TransactionMode::Write
-        );
+        let (key, seen) = canonical(&failed);
         let next_job = GraphPruneRecord {
             due_at_ms: NOW_MS + retry_delay_ms(1),
             attempts: 1,
             last_error: Some("down".to_string()),
-            ..failed
+            ..failed.clone()
         };
-        let write = graph_prune_entry(&next_job).unwrap();
+        let row = |write| SettledRow {
+            space: PRUNE_JOB_KEYSPACE,
+            key: key.clone(),
+            seen: seen.clone(),
+            write,
+        };
         assert_eq!(
-            operation.first(),
-            Ok(Next::Call(IoCall::Write(vec![write])))
+            settled_prune(&key, &failed, Some("down"), NOW_MS),
+            Ok(row(Some(graph_prune_entry(&next_job).unwrap())))
         );
-        assert_eq!(
-            operation.next(IoResult::Done),
-            Ok(Next::Call(IoCall::Delete(vec![row_key(&old_key)])))
-        );
-        assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(())));
+        let done = settled_prune(&key, &failed, None, NOW_MS);
+        assert_eq!(done, Ok(row(None)));
     }
 }
