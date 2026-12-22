@@ -276,8 +276,30 @@ fn only_newcomers_ask() {
     assert!(asking(&kept.drained(1), &silent).is_none());
 }
 
-// A holder the cutover kept answers alone, and so do the replaced ones together, whoever else is
-// down. Without either answer the family may be known elsewhere, silent holders or not.
+// A replaced holder that reports is asked although a kept one answered, since a claim may still
+// wait in its outbox. Only its missing answer is made up for.
+#[test]
+fn healthy_holder_asked() {
+    let family = Family::new([69; 32]).moved(&[1, 2], &[2, 3]);
+    let alive = [1, 2].map(|seed| (node(seed), heartbeat(node(seed))));
+    let claim = &family.run(1, 0, PhysicalExecutionState::Running)[1];
+    let answers = [
+        peer_answer(node(1), &page_of(std::slice::from_ref(claim), false)),
+        failed_answer(node(1), PeerRequestError::TimedOut),
+    ];
+    let [pulled, missed] = answers.map(|answer| {
+        let mut ask = asking(&family, &BTreeMap::from(alive.clone())).expect("a question");
+        assert_eq!(question(ask.first()), (node(2), None));
+        let next = ask.next(peer_answer(node(2), &page_of(&[], false)));
+        assert_eq!(asked(next), node(1));
+        ask.next(answer)
+    });
+    assert!(matches!(pulled, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(missed, Ok(Next::Done(true)));
+}
+
+// A holder the cutover kept makes up for a silent one, and so do the replaced ones together.
+// Without either answer the family may be known elsewhere, silent holders or not.
 #[test]
 fn kept_holder_answers() {
     let family = Family::new([68; 32]).moved(&[1, 2], &[2, 3]);
@@ -290,12 +312,13 @@ fn kept_holder_answers() {
     let lost = |peer| failed_answer(peer, PeerRequestError::TimedOut);
     let (kept, replaced) = ((node(2), None), (node(1), Some(CUTOVER)));
 
-    for alive in [&[1, 2][..], &[2]] {
-        let (mut both, fresh) = ask(alive);
-        assert_eq!(question(both.first()), kept);
-        assert_eq!(both.next(nothing(node(2))), Ok(Next::Done(true)));
-        let (skipping, _) = ask(alive);
-        assert_eq!(question(skipping.unless_silent(&fresh).first()), kept);
+    for skip in [false, true] {
+        let (mut alone, fresh) = ask(&[2]);
+        if skip {
+            alone = alone.unless_silent(&fresh);
+        }
+        assert_eq!(question(alone.first()), kept);
+        assert_eq!(alone.next(nothing(node(2))), Ok(Next::Done(true)));
     }
     let (mut only, fresh) = ask(&[1]);
     only = only.unless_silent(&fresh);
