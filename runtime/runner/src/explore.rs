@@ -8,6 +8,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::Path;
 
+use aruna_core::effects::StorageEffect;
 use aruna_storage::storage::faults::{Fault, WatchedCall};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
@@ -19,11 +20,7 @@ use crate::driver::DriverContext;
 pub trait Scenario {
     /// The context of a node on `storage` with its files below `files`; it is built again after a
     /// crash, over the same files.
-    fn context(
-        &self,
-        storage: StorageHandle,
-        files: &Path,
-    ) -> impl Future<Output = DriverContext>;
+    fn context(&self, storage: StorageHandle, files: &Path) -> impl Future<Output = DriverContext>;
 
     /// Stores what the action needs.
     fn seed(&self, context: &DriverContext) -> impl Future<Output = ()>;
@@ -34,10 +31,11 @@ pub trait Scenario {
     /// Runs what a start and the timers of the node run, until nothing is due.
     fn recover(&self, context: &DriverContext) -> impl Future<Output = ()>;
 
-    /// What is wrong with the stored state, given whether the caller heard success.
+    /// What is wrong with the stored state and `files`, given whether the caller heard success.
     fn check(
         &self,
         context: &DriverContext,
+        files: &Path,
         acknowledged: bool,
     ) -> impl Future<Output = Vec<String>>;
 }
@@ -107,6 +105,7 @@ async fn run_case(
     MemoryStorage::watch(&storage, armed);
     let acknowledged = scenario.act(&context).await;
     let calls = MemoryStorage::watched(&storage);
+    settle(&storage).await;
     drop(context);
 
     // Only a crash ends the node; after another fault the same node goes on.
@@ -122,6 +121,10 @@ async fn run_case(
     let again = MemoryStorage::rows(&storage);
 
     let mut problems = Vec::new();
+    // A scenario whose action always fails would check nothing.
+    if armed.is_none() && !acknowledged {
+        problems.push("the action fails without a fault".to_string());
+    }
     if recovered != again {
         let spaces: BTreeSet<_> = (again.iter())
             .filter(|(row, value)| recovered.get(row) != Some(value))
@@ -130,7 +133,7 @@ async fn run_case(
             .collect();
         problems.push(format!("a second recovery changed rows of {spaces:?}"));
     }
-    problems.extend(scenario.check(&context, acknowledged).await);
+    problems.extend(scenario.check(&context, files.path(), acknowledged).await);
     let finding = (!problems.is_empty()).then(|| Finding {
         call: armed.map_or(calls.len(), |(call, _)| call),
         kind: armed
@@ -141,6 +144,19 @@ async fn run_case(
         problems,
     });
     (calls, finding)
+}
+
+/// The store repeats a commit nobody heard of behind the calls that follow, so any call lets it
+/// settle; a crash leaves nothing to repeat.
+async fn settle(storage: &StorageHandle) {
+    for _ in 0..storage.pending_transactions() {
+        let read = StorageEffect::Read {
+            key_space: "node_state",
+            key: Vec::new().into(),
+            txn_id: None,
+        };
+        storage.send_storage_effect(read).await;
+    }
 }
 
 #[cfg(test)]
@@ -231,7 +247,12 @@ mod tests {
             }
         }
 
-        async fn check(&self, context: &DriverContext, acknowledged: bool) -> Vec<String> {
+        async fn check(
+            &self,
+            context: &DriverContext,
+            _files: &Path,
+            acknowledged: bool,
+        ) -> Vec<String> {
             let rows = (
                 stored(context, "value").await,
                 stored(context, "copy").await,
