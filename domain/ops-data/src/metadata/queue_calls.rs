@@ -14,16 +14,15 @@ use super::job_apply::{
 use super::parked_requeue::{RequeueJobOperation, RequeueParkedOperation};
 use super::tests::{create_event, node};
 use super::{
-    CommitFinishOperation, CompletedMaterializationJob, CompletedMaterializationSync,
-    FinishedMaterializationJob, GroupJobs, GroupJobsOperation, JobGroupOperation,
-    MATERIALIZATION_PAGE_SIZE, MaterializationBatchOperation, MaterializationGroupOutcome,
-    MaterializationTurn, MetadataDrainResult, MetadataMaterializationError, NextTimerOperation,
+    CommitFinishOperation, CompletedMaterializationJob, FinishedMaterializationJob, GroupJobs,
+    GroupJobsOperation, JobGroupOperation, MATERIALIZATION_PAGE_SIZE,
+    MaterializationBatchOperation, MaterializationGroupOutcome, MaterializationTurn,
+    MetadataDrainResult, MetadataMaterializationError, NextTimerOperation,
     ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, event_read, graph_call, sidecar_read,
     status_read,
 };
 use crate::metadata::graph_deleted::GraphDeletedError;
 use crate::metadata::raw_events::RawRevisionState;
-use crate::metadata::topic_sync::GraphSyncOperation;
 use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, GroupEvent, GroupResult};
@@ -672,8 +671,8 @@ fn group_answer(outcome: MaterializationGroupOutcome) -> IoResult {
     })
 }
 
-// Walks a drain of one completed job to the detached start of its graph sync.
-fn syncing(graph_iri: &str) -> MaterializationBatchOperation {
+// Walks a drain of one completed job to its finish commit.
+fn finishing() -> MaterializationBatchOperation {
     let mut batch = MaterializationBatchOperation::new(GitNode::default(), 2, true);
     batch.stamp(100);
     batch.first().unwrap();
@@ -683,27 +682,14 @@ fn syncing(graph_iri: &str) -> MaterializationBatchOperation {
         panic!("expected the job groups, got {groups:?}");
     };
     assert_eq!((group.members.len(), group.limit), (1, 2));
-    let mut completed = CompletedMaterializationJob::without_rows(job_key(), sidecar_key(), None);
-    completed.sync = Some(CompletedMaterializationSync {
-        graph_iri: graph_iri.to_string(),
-        peers: vec![node(2)],
-    });
+    let completed = CompletedMaterializationJob::without_rows(job_key(), sidecar_key(), None);
     let outcome = MaterializationGroupOutcome {
         finished: vec![FinishedMaterializationJob::Completed(completed)],
         processed: 1,
         ..MaterializationGroupOutcome::default()
     };
     assert!(is_child(&batch.next(group_answer(outcome))));
-    let sync = GraphSyncOperation::new(graph_iri.to_string(), vec![node(2)]);
-    let call = IoCall::detached(sync);
-    same_call(batch.next(child(Ok::<(), Error>(()))), Ok(Next::Call(call)));
     batch
-}
-
-fn started(started: bool) -> IoResult {
-    IoResult::Event(Box::new(Event::Task(TaskEvent::BackgroundStarted {
-        started,
-    })))
 }
 
 fn scheduled(key: TaskKey) -> IoResult {
@@ -729,9 +715,9 @@ fn armed(
 }
 
 #[test]
-fn batch_syncs_graphs() {
-    let mut batch = syncing(&event().record.graph_iri);
-    let turn = batch.next(started(true));
+fn batch_arms_drains() {
+    let mut batch = finishing();
+    let turn = batch.next(child(Ok::<(), Error>(())));
     let armed = armed(&mut batch, turn);
     let result = drain_result(batch.next(armed));
     assert_eq!(result.processed, 1);

@@ -1569,7 +1569,6 @@ async fn finish_keeps_newer() {
             link_deletes: Vec::new(),
             raw_state_write: None,
             validation_write: None,
-            sync: None,
             merge: false,
             capture: None,
         },
@@ -1680,7 +1679,6 @@ async fn finish_not_regress() {
                     ByteView::from(vec![1]),
                 )),
                 validation_write: None,
-                sync: None,
                 merge: false,
                 capture: None,
             },
@@ -1767,7 +1765,6 @@ async fn finish_stores_merge() {
             ByteView::from(vec![1]),
         )),
         validation_write: None,
-        sync: None,
         merge: true,
         capture: Some(CaptureMark {
             event_id: late_event.event_id,
@@ -1870,7 +1867,6 @@ async fn late_merges_chain() {
                 link_deletes: Vec::new(),
                 raw_state_write: Some(plan.state_write),
                 validation_write: None,
-                sync: None,
                 merge: true,
                 capture: None,
             },
@@ -2058,7 +2054,6 @@ async fn supersedes_prior_rows() {
                 ByteView::from(event_id.to_bytes().to_vec()),
             )),
             validation_write: None,
-            sync: None,
             merge: false,
             capture: None,
         }
@@ -2375,35 +2370,6 @@ async fn failing_apply_reschedules() {
     assert_eq!(index_keys[0].1, document_id);
     assert_eq!(index_keys[0].2, event_id);
     assert_ne!(index_keys[0].0, job.due_at_ms);
-}
-
-#[test]
-fn sync_dedupes_graphs() {
-    let graph_iri = MetadataRegistryRecord::graph_iri_for(Ulid::from_bytes([50u8; 16]));
-    let completed = |peers: Vec<NodeId>| {
-        FinishedMaterializationJob::Completed(CompletedMaterializationJob {
-            job_key: vec![1],
-            document_job_key: None,
-            status: None,
-            iri_index_writes: Vec::new(),
-            link_deletes: Vec::new(),
-            raw_state_write: None,
-            validation_write: None,
-            sync: Some(CompletedMaterializationSync {
-                graph_iri: graph_iri.clone(),
-                peers,
-            }),
-            merge: false,
-            capture: None,
-        })
-    };
-    let finished = vec![completed(vec![node(1)]), completed(vec![node(2)])];
-
-    let syncs = dedupe_graph_syncs(&finished);
-
-    assert_eq!(syncs.len(), 1);
-    assert_eq!(syncs[0].graph_iri, graph_iri);
-    assert_eq!(syncs[0].peers, vec![node(2)]);
 }
 
 // A dependency that stays missing is checked every two seconds at first, then up to every five

@@ -13,11 +13,10 @@ use super::super::raw_revision::{
 };
 use super::due_scan::{PruneJobsOperation, StaleJob, pruned};
 use super::{
-    CompletedMaterializationJob, CompletedMaterializationSync, GroupJobs,
-    MaterializationJobObsolescence, MaterializationTurn, MetadataMaterializationError,
-    ProcessedMaterializationJob, defer_materialization_job, elapsed, event_policy, event_read,
-    graph_call, graph_event, job_obsolescence, logged_event, merges, status_obsoletes_job,
-    unexpected,
+    CompletedMaterializationJob, GroupJobs, MaterializationJobObsolescence, MaterializationTurn,
+    MetadataMaterializationError, ProcessedMaterializationJob, defer_materialization_job, elapsed,
+    event_policy, event_read, graph_call, graph_event, job_obsolescence, logged_event, merges,
+    status_obsoletes_job, unexpected,
 };
 use crate::metadata::checkpoint::{CheckpointError, CheckpointOperation};
 use crate::metadata::graph_deleted::{GraphDeletedError, GraphDeletedOperation};
@@ -563,10 +562,6 @@ impl MaterializationJobOperation {
             link_deletes: rows.deletes,
             raw_state_write: Some(materialized.raw_state_write),
             validation_write: materialized.validation_write,
-            sync: Some(CompletedMaterializationSync {
-                graph_iri: event.record.graph_iri.clone(),
-                peers: event.record.holder_node_ids.clone(),
-            }),
             merge: merges(event),
             capture: self.capture.take(),
         };

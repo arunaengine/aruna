@@ -10,7 +10,6 @@ use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, EffectGroup, GroupForm};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::{Event, GroupEvent, GroupResult};
-use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE,
     MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
@@ -37,7 +36,6 @@ use tracing::{info, warn};
 use ulid::Ulid;
 
 use crate::metadata::deletion_guard::metadata_call;
-use crate::metadata::topic_sync::GraphSyncOperation;
 use aruna_core::git::{CaptureMark, GitNode, schedule_capture_drain};
 use aruna_ops_identity::queue_backoff::{RETRY_BASE_MS, due_after, retry_delay_ms};
 
@@ -208,7 +206,6 @@ pub struct MaterializationBatchOperation {
     next_due_ms: Option<u64>,
     timings: MaterializationBatchTimings,
     chunks: VecDeque<Vec<FinishedMaterializationJob>>,
-    syncs: VecDeque<CompletedMaterializationSync>,
     first_error: Option<MetadataMaterializationError>,
     stage: BatchStage,
 }
@@ -218,7 +215,6 @@ enum BatchStage {
     Scan,
     Groups,
     Commit,
-    Sync(CompletedMaterializationSync),
     Timer,
     Captures,
 }
@@ -250,7 +246,6 @@ impl Operation for MaterializationBatchOperation {
             BatchStage::Groups => {
                 let finished = self.collect(result);
                 self.finish_started_ms = self.now_ms;
-                self.syncs = dedupe_graph_syncs(&finished).into();
                 let mut finished = finished.into_iter().peekable();
                 while finished.peek().is_some() {
                     let chunk = finished.by_ref().take(MATERIALIZATION_FINISH_CHUNK);
@@ -262,14 +257,6 @@ impl Operation for MaterializationBatchOperation {
                 Ok(Ok(())) => self.finish(),
                 Ok(Err(error)) => self.finish_failed(error),
                 Err(error) => self.finish_failed(error.into()),
-            },
-            // Each sync runs detached without a slot limit, so the drain never waits for one.
-            BatchStage::Sync(sync) => match result.event() {
-                Ok(Event::Task(TaskEvent::BackgroundStarted { started: true })) => self.sync(),
-                other => {
-                    warn!(event = ?other, graph_iri = %sync.graph_iri, "Unexpected metadata graph sync result after materialization");
-                    self.sync()
-                }
             },
             BatchStage::Timer => {
                 match result.event() {
@@ -316,7 +303,6 @@ impl MaterializationBatchOperation {
             next_due_ms: None,
             timings: MaterializationBatchTimings::default(),
             chunks: VecDeque::new(),
-            syncs: VecDeque::new(),
             first_error: None,
             stage: BatchStage::Scan,
         }
@@ -406,7 +392,7 @@ impl MaterializationBatchOperation {
     fn finish(&mut self) -> MaterializationTurn<MetadataDrainResult> {
         let Some(chunk) = self.chunks.pop_front() else {
             self.timings.finish_elapsed = elapsed(self.finish_started_ms, self.now_ms);
-            return self.sync();
+            return self.timer();
         };
         self.stage = BatchStage::Commit;
         let build = move || CommitFinishOperation::new(chunk.clone());
@@ -423,16 +409,6 @@ impl MaterializationBatchOperation {
         self.chunks.clear();
         self.first_error.get_or_insert(error);
         self.finish()
-    }
-
-    // Schedule syncs for committed chunks because their deleted job rows cannot retry them.
-    fn sync(&mut self) -> MaterializationTurn<MetadataDrainResult> {
-        let Some(sync) = self.syncs.pop_front() else {
-            return self.timer();
-        };
-        let graph_sync = GraphSyncOperation::new(sync.graph_iri.clone(), sync.peers.clone());
-        self.stage = BatchStage::Sync(sync);
-        Ok(Next::Call(IoCall::detached(graph_sync)))
     }
 
     // Finished jobs may queue link pushes and Git snapshots, and both drains stop once their
@@ -487,7 +463,6 @@ struct CompletedMaterializationJob {
     link_deletes: Vec<(&'static str, ByteView)>,
     raw_state_write: Option<(&'static str, ByteView, ByteView)>,
     validation_write: Option<(&'static str, ByteView, ByteView)>,
-    sync: Option<CompletedMaterializationSync>,
     /// A merge renders the whole merged graph, so its raw state stays valid under a newer status.
     merge: bool,
     /// The capture mark the job wrote; the finish that stores the graph marks it ready.
@@ -505,7 +480,6 @@ impl CompletedMaterializationJob {
             link_deletes: Vec::new(),
             raw_state_write: None,
             validation_write: None,
-            sync: None,
             merge: false,
             capture: None,
         }
@@ -513,12 +487,6 @@ impl CompletedMaterializationJob {
 }
 
 type Status = MaterializationStatusRecord;
-
-#[derive(Debug, Clone, PartialEq)]
-struct CompletedMaterializationSync {
-    graph_iri: String,
-    peers: Vec<NodeId>,
-}
 
 /// The outcome of one job attempt, resolved together in the per-batch finish
 /// transaction so a batch of failures costs one transaction, not one each.
@@ -566,22 +534,6 @@ enum MaterializationJobObsolescence {
 
 fn elapsed(started_ms: u64, now_ms: u64) -> Duration {
     Duration::from_millis(now_ms.saturating_sub(started_ms))
-}
-
-// One SyncGraphBestEffort per graph, keeping the last peers seen, so a batch
-// carrying many events for one document schedules a single sync.
-fn dedupe_graph_syncs(
-    finished: &[FinishedMaterializationJob],
-) -> Vec<CompletedMaterializationSync> {
-    let mut by_graph: BTreeMap<String, CompletedMaterializationSync> = BTreeMap::new();
-    for job in finished {
-        if let FinishedMaterializationJob::Completed(job) = job
-            && let Some(sync) = &job.sync
-        {
-            by_graph.insert(sync.graph_iri.clone(), sync.clone());
-        }
-    }
-    by_graph.into_values().collect()
 }
 
 /// Row changes for one finish chunk, resolved in the transaction that writes them.
