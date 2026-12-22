@@ -144,7 +144,7 @@ fn list_keyspaces(database_path: &str) -> Result<KeyspacesOutput, ExplorerError>
     })
 }
 
-fn defined_keyspaces() -> Vec<&'static str> {
+pub(super) fn defined_keyspaces() -> Vec<&'static str> {
     let mut keyspaces = KEYSPACE_CATALOG.to_vec();
     keyspaces.extend([
         BULK_INTENT_KEYSPACE,
