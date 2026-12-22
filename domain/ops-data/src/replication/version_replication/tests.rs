@@ -40,6 +40,7 @@ use super::{
     ReplicateScopeResult, ReplicationFailure, ReplicationVersion, SourceAuthorization,
 };
 use crate::replication::error::ReplicationError;
+use crate::replication::plaintext::{consent_row, job_consent};
 use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect, StagingSourceEffect, StorageEffect};
 use aruna_core::errors::{BlobError, SourceResolutionError, StagingSourceError};
@@ -47,7 +48,7 @@ use aruna_core::events::{BlobEvent, Event, StagingSourceEvent, StorageEvent, Sub
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, BLOB_HEAD_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE,
-    OBJECT_METADATA_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    OBJECT_METADATA_KEYSPACE, PLAINTEXT_COPY_KEYSPACE, REALM_CONFIG_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::replication_protocol::{VersionReplicationMessage, VersionReplicationRequest};
@@ -650,7 +651,9 @@ fn failed_versions_move() {
         };
         let moved = MovePlaceOperation::new(
             (NODE_STATE_KEYSPACE, resume.row.clone(), place),
-            vec![(blob_job_entry(&own).unwrap(), None)],
+            [&resume.job, &own]
+                .map(|job| blob_job_entry(job).unwrap())
+                .to_vec(),
         );
         assert_eq!(turn, Ok(Next::Call(IoCall::retry(moved, &resume.row))));
         let stored = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
@@ -659,6 +662,112 @@ fn failed_versions_move() {
         };
         assert!(result.resumes);
         assert_eq!(result.replicated, 1);
+    }
+}
+
+/// Runs one call as the runner does.
+#[derive(Debug, PartialEq)]
+struct OneCall(Option<IoCall>);
+
+impl Operation for OneCall {
+    type Output = IoResult;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<IoResult>, IoError> {
+        self.0.take().map(Next::Call).ok_or(IoError::Unfinished)
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<IoResult>, IoError> {
+        Ok(Next::Done(result))
+    }
+}
+
+/// Ends a window that leaves `key-0` behind while storage holds `rows`. Answers whether the run
+/// went on, and whether that version now has a job, a plaintext request, and the copy a place.
+async fn leaves_version(
+    resume: &ScopeResume,
+    rows: Vec<(&'static str, Key, Value)>,
+) -> (bool, [bool; 3]) {
+    let context = aruna_runner::testing::memory_context();
+    assert!(crate::tests::device::write_rows(&context, rows, None).await);
+    let (mut op, turn) = ended_window(resume, Err(ReplicateObjectError::PlaintextRefused));
+    let Ok(Next::Call(call)) = turn else {
+        panic!("the version left behind is queued");
+    };
+    let answer = drive(OneCall(Some(call)), &context).await.unwrap();
+    let goes_on = op.next(answer).is_ok();
+    let (space, key, _) = blob_job_entry(&left_job(resume)).unwrap();
+    let consent = job_consent(&key).into();
+    let mut found = [false; 3];
+    let reads = [
+        (space, key),
+        (PLAINTEXT_COPY_KEYSPACE, consent),
+        (NODE_STATE_KEYSPACE, resume.row.clone()),
+    ];
+    for (found, (space, key)) in found.iter_mut().zip(reads) {
+        let value = crate::tests::device::read_value(&context, space, key, None).await;
+        *found = value.is_some();
+    }
+    (goes_on, found)
+}
+
+/// The job `key-0` gets under the request of `resume`.
+fn left_job(resume: &ScopeResume) -> BlobJobRecord {
+    let mut job = resume.job.clone();
+    job.input.target = ReplicateScopeTarget::Version {
+        key: "key-0".to_string(),
+        version_id: Ulid::from_parts(2, 0),
+    };
+    job
+}
+
+fn plaintext_row(job: &BlobJobRecord) -> (&'static str, Key, Value) {
+    let (_, key, _) = blob_job_entry(job).unwrap();
+    consent_row(job_consent(&key), test_user_id()).unwrap()
+}
+
+// A version left behind is sent as plaintext only while its copy asks for that. A request an
+// earlier copy left under the same key goes, and a copy asked for again leaves no job.
+#[tokio::test]
+async fn left_jobs_consent() {
+    let resume = scope_resume();
+    let queued = blob_job_entry(&resume.job).unwrap();
+    let mut newer = resume.job.clone();
+    newer.job_id = Ulid::from_parts(8, 8);
+    let newer = blob_job_entry(&newer).unwrap();
+    let cases = [
+        (
+            vec![queued.clone(), plaintext_row(&left_job(&resume))],
+            [true, false, true],
+        ),
+        (vec![queued, plaintext_row(&resume.job)], [true, true, true]),
+        (vec![newer], [false; 3]),
+    ];
+    for (rows, expected) in cases {
+        assert_eq!(leaves_version(&resume, rows).await.1, expected);
+    }
+}
+
+// The job another requester queued for the version may fail for good, so the copy keeps its
+// place and tries again. Another login of the same user is the same requester, whose job now
+// follows the copy and asks for no plaintext.
+#[tokio::test]
+async fn foreign_job_holds() {
+    let resume = scope_resume();
+    let mut foreign = left_job(&resume);
+    foreign.input.auth_context.user_id = UserId::local(Ulid::from_bytes([9; 16]), test_realm_id());
+    let mut login = left_job(&resume);
+    login.input.auth_context.session = Some(aruna_core::structs::identity::auth::SessionRef {
+        sid: "earlier".to_string(),
+        kind: aruna_core::structs::identity::auth::SessionKind::Portal,
+        name: None,
+        via: None,
+    });
+    for (job, goes_on) in [(foreign, false), (login, true)] {
+        let [scope, queued] = [&resume.job, &job].map(|job| blob_job_entry(job).unwrap());
+        let rows = vec![scope, queued, plaintext_row(&job)];
+        let expected = (goes_on, [true, !goes_on, goes_on]);
+        assert_eq!(leaves_version(&resume, rows).await, expected);
     }
 }
 
@@ -697,16 +806,18 @@ fn queued_version_stays() {
         Value::from(vec![2]),
     );
     let job = |id: u8| ("jobs", Key::from(vec![id]), Value::from(vec![id]));
-    let consent = ("consents", Key::from(vec![9]), Value::from(vec![9]));
-    let jobs = vec![(job(1), None), (job(2), Some(consent.clone()))];
-    let mut moved = MovePlaceOperation::new(place.clone(), jobs);
+    let mut moved = MovePlaceOperation::new(place.clone(), vec![job(9), job(1), job(2)]);
     assert_eq!(moved.transaction(), TransactionMode::Write);
-    let reads = vec![("jobs", vec![1].into()), ("jobs", vec![2].into())];
-    assert_eq!(moved.first(), Ok(Next::Call(IoCall::Read(reads))));
-    let queued = IoResult::Values(vec![Some(vec![7].into()), None]);
+    let turn = moved.first();
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Read(rows))) if rows.len() == 6));
+    let (scope, queued) = (Some(job(9).2), Some(Value::from(vec![7])));
+    let turn = moved.next(IoResult::Values(vec![
+        scope, None, queued, None, None, None,
+    ]));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Delete(rows))) if rows.len() == 2));
     assert_eq!(
-        moved.next(queued),
-        Ok(Next::Call(IoCall::Write(vec![place, job(2), consent])))
+        moved.next(IoResult::Done),
+        Ok(Next::Call(IoCall::Write(vec![place, job(2)])))
     );
     assert_eq!(moved.next(IoResult::Done), Ok(Next::Done(())));
 }

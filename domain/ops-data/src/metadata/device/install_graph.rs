@@ -9,12 +9,13 @@ use aruna_core::keyspaces::DEVICE_GRAPH_KEYSPACE;
 use aruna_core::metadata::{
     MetadataClockRelation, MetadataEffect, MetadataEvent, compare_metadata_clocks,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{HoldScope, Operation};
 use byteview::ByteView;
 use thiserror::Error;
 use tracing::warn;
 
 use crate::device::replica::{ReplicaRecord, ReplicaState, replica_entry, replica_key};
+use crate::device::replica_store::read_replica;
 use crate::metadata::deletion_guard::metadata_call;
 use aruna_core::metadata::protocol::GraphState;
 
@@ -97,15 +98,24 @@ impl Operation for InstallGraphOperation {
     type Output = bool;
     type Error = InstallError;
 
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::DocumentWrite(self.replica.document_id))
+    }
+
     fn first(&mut self) -> Result<Next<bool>, InstallError> {
-        let Some(graph) = self.graph.take() else {
-            return Ok(Next::Done(false));
-        };
-        let install = self.join(graph);
-        Ok(Next::Call(metadata_call(install)))
+        let current = read_replica(self.replica.document_id);
+        Ok(Next::Call(IoCall::child(current)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, InstallError> {
+        if let Some(graph) = self.graph.take() {
+            // The caller read the replica before this hold; an edit may be queued since.
+            if let Some(current) = result.child::<Option<ReplicaRecord>, IoError>()?? {
+                self.replica = current;
+            }
+            let install = self.join(graph);
+            return Ok(Next::Call(metadata_call(install)));
+        }
         if self.installed {
             result.done()?;
             return Ok(Next::Done(true));
@@ -133,6 +143,7 @@ fn local_is_ahead(local: &craqle::VectorClock, remote: &craqle::VectorClock) -> 
 mod tests {
     use super::*;
     use crate::device::replica::ReplicaOrigin;
+    use aruna_core::calls::ChildOutcome;
     use craqle::{ActorId, GraphId, GraphReplicaSnapshot, VectorClock};
 
     fn replica() -> ReplicaRecord {
@@ -167,6 +178,10 @@ mod tests {
         )))
     }
 
+    fn stored(replica: ReplicaRecord) -> IoResult {
+        IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(Some(replica))))
+    }
+
     // The snapshot is installed, then its size and the refreshed row are written together.
     #[test]
     fn installs_and_stores() {
@@ -174,7 +189,9 @@ mod tests {
         let mut joined = InstallGraphOperation::new(replica(), graph(1), 9);
         let snapshot = joined.join(graph(1));
         let rows = joined.store_rows();
-        assert_eq!(install.first(), Ok(Next::Call(metadata_call(snapshot))));
+        install.first().unwrap();
+        let turn = install.next(stored(replica()));
+        assert_eq!(turn, Ok(Next::Call(metadata_call(snapshot))));
         assert_eq!(install.next(installed()), Ok(rows));
         assert_eq!(joined.replica.last_synced_ms, Some(9));
         assert_eq!(joined.replica.displayed_jsonld, "{}");
@@ -187,8 +204,9 @@ mod tests {
         let mut ahead = replica();
         ahead.local_clock.advance(ActorId::from_bytes([1u8; 32]), 2);
         ahead.displayed_jsonld = "local".to_string();
-        let mut install = InstallGraphOperation::new(ahead, graph(1), 9);
+        let mut install = InstallGraphOperation::new(replica(), graph(1), 9);
         install.first().unwrap();
+        install.next(stored(ahead)).unwrap();
         assert_eq!(install.replica.displayed_jsonld, "local");
         let refused = IoResult::Event(Box::new(Event::Metadata(MetadataEvent::ValidationResult {
             graph_iri: String::new(),
