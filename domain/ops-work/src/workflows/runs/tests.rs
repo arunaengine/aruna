@@ -585,11 +585,11 @@ async fn recovers_unattached_runs() {
     assert!(later.is_empty());
     let (mut found, _) = drive(list(u64::MAX), context).await.unwrap();
     found.sort();
-    let mut expected = vec![unsubmitted.run_id, submitted.run_id];
+    let mut expected = vec![(unsubmitted.run_id, None), (submitted.run_id, None)];
     expected.sort();
     assert_eq!(found, expected);
 
-    for run_id in found {
+    for (run_id, _) in found {
         let reconcile = ReconcileRunOperation::new(run_id, local, false, None).keeping();
         let reconciled = drive(reconcile, context).await.unwrap();
         assert!(

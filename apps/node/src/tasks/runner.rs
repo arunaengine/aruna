@@ -578,8 +578,9 @@ impl JobHost for ExecutionHost {
     }
 }
 
-/// Queues or attaches the job of each local run a stop left without one. Runs admitted from
-/// `before_ms` on belong to live admissions; a failure is logged and the next start tries again.
+/// Queues or attaches the job of each local run a stop left without one and finishes the cancels
+/// it broke off. Runs admitted from `before_ms` on belong to live admissions; a failure is logged
+/// and the next start tries again.
 async fn recover_runs(context: &DriverContext, before_ms: u64, stopped: &impl Fn() -> bool) {
     let Some(local) = context.node_and_realm() else {
         return;
@@ -587,16 +588,23 @@ async fn recover_runs(context: &DriverContext, before_ms: u64, stopped: &impl Fn
     let mut after = None;
     while !stopped() {
         let page = UnattachedRunsOperation::new(local.0, before_ms, after);
-        let (run_ids, next) = match drive(page, context).await {
+        let (runs, next) = match drive(page, context).await {
             Ok(page) => page,
             Err(error) => {
                 warn!(error = %error, "Failed to list workflow runs without a job");
                 return;
             }
         };
-        for run_id in run_ids {
+        for (run_id, cancelling) in runs {
             if stopped() {
                 return;
+            }
+            if let Some(job_id) = cancelling {
+                let cancel = CancelRunOperation::resume(run_id, job_id, local);
+                if let Err(error) = drive(cancel, context).await {
+                    warn!(run = %run_id, error = %error, "Failed to finish a run cancel");
+                }
+                continue;
             }
             let reconcile = ReconcileRunOperation::new(run_id, local, false, None).keeping();
             match drive(reconcile, context).await {

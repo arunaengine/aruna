@@ -92,10 +92,14 @@ impl CancelRunOperation {
     /// Only a run that an authorized cancel already turned `cancelling` is finished.
     pub fn for_job(record: &JobRecord) -> Option<Self> {
         let (run_id, serving) = run_target(record)?;
-        let auth = AuthContext::new(record.created_by, serving.1);
-        let mut cancel = Self::new(&auth, run_id, serving);
-        cancel.job = Some(record.job_id);
-        Some(cancel)
+        Some(Self::resume(run_id, record.job_id, serving))
+    }
+
+    /// Finishes the cancel of a run that a stop left `cancelling` with its job `job_id`.
+    pub fn resume(run_id: Ulid, job_id: JobId, serving: (NodeId, RealmId)) -> Self {
+        let mut cancel = Self::new(&AuthContext::anonymous(serving.1), run_id, serving);
+        cancel.job = Some(job_id);
+        cancel
     }
 
     fn children(&mut self, record: Box<WorkflowRunRecord>) -> CancelNext {
