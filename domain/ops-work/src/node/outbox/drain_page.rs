@@ -474,15 +474,20 @@ impl DrainPageOperation {
     /// peers as genesis sources above, then asks which of the page's topics exist now.
     fn after_missing(&mut self) -> PageTurn {
         if let Some(config) = self.config.clone() {
-            for (_, record, _) in &mut self.records {
+            let mut unknown = Vec::new();
+            for (_, record, topic) in &mut self.records {
                 if !record.target.uses_shard_topic() {
                     continue;
                 }
                 let bucket = bucket_membership(&config, &record.placement, self.now_ms);
                 if !bucket.receivers.is_empty() {
                     record.peers = bucket.receivers;
+                } else if !bucket.members.is_empty() {
+                    // Only former holders past their grace are known: the write waits for a holder.
+                    unknown.push(*topic);
                 }
             }
+            self.invocation()?.defer.deferred_topics.extend(unknown);
         }
         let topics: BTreeSet<TopicId> = self.records.iter().map(|(_, _, topic)| *topic).collect();
         self.existing(PageStep::Available, topics.into_iter().collect())
@@ -691,20 +696,33 @@ mod tests {
         let stamped = vec![node(1), node(2), node(3)];
         let record =
             new_identified_record(id, node(3), target, stamped, event, family.placement, false);
-        let peers = |now_ms| {
+        let topic = TopicId::from_bytes([4; 32]);
+        let peers = |config: &RealmConfigDocument, now_ms| {
             let mut run = page();
-            run.config = Some(Arc::new(family.config.clone()));
+            run.config = Some(Arc::new(config.clone()));
             run.now_ms = now_ms;
-            let topic = TopicId::from_bytes([4; 32]);
             run.records = vec![(vec![1], record.clone(), topic)];
             run.after_missing().expect("the topics are looked up");
+            let waits = run
+                .invocation()
+                .unwrap()
+                .defer
+                .deferred_topics
+                .contains(&topic);
             let peers = run.records[0].1.peers.iter().copied();
-            peers.collect::<BTreeSet<NodeId>>()
+            (peers.collect::<BTreeSet<NodeId>>(), waits)
         };
         let all = BTreeSet::from([node(1), node(2), node(3)]);
-        assert_eq!(peers(CUTOVER_MS), all);
+        assert_eq!(peers(&family.config, CUTOVER_MS), (all.clone(), false));
         let late = CUTOVER_MS + TRANSITION_GRACE_MS;
-        assert_eq!(peers(late), BTreeSet::from([node(3)]));
+        let holder = BTreeSet::from([node(3)]);
+        assert_eq!(peers(&family.config, late), (holder, false));
+
+        // Without a usable activation no holder is known, so the row waits instead of going out.
+        let mut unknown = family.config.clone();
+        unknown.snapshot_candidate_map();
+        unknown.placement_activations.clear();
+        assert_eq!(peers(&unknown, late), (all, true));
     }
 
     // An empty page at the tail ends the rotation.

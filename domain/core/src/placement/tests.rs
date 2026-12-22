@@ -1206,12 +1206,4 @@ fn late_holder_unowed() {
     let (returned, placement) = cut_over(&[1], &[3]);
     let late = bucket_membership(&returned, &placement, 9 + TRANSITION_GRACE_MS);
     assert!(late.receivers.contains(&node(1)));
-
-    // Without a usable activation no holder is known, so the write waits for the former one again.
-    let (mut unknown, placement) = cut_over(&[9], &[3]);
-    unknown.snapshot_candidate_map();
-    unknown.placement_activations.clear();
-    assert!(resolve_shard_holders(&unknown, &placement).is_empty());
-    let late = bucket_membership(&unknown, &placement, 9 + TRANSITION_GRACE_MS);
-    assert_eq!(late.receivers, vec![node(9)]);
 }
