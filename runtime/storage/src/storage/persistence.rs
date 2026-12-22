@@ -35,6 +35,8 @@ impl FjallStorage {
     }
 
     fn persist_with_mode(&self, mode: PersistMode) -> Result<(), StorageError> {
+        #[cfg(test)]
+        probe::meet()?;
         let persist_started = Instant::now();
         self.store
             .db
@@ -67,6 +69,27 @@ impl FjallStorage {
                 Span::current().record("commit_ms", duration_ms(commit_started.elapsed()));
                 Err(StorageError::WriteError(error.to_string()))
             }
+        }
+    }
+}
+
+/// Counts the persist calls of a test's thread and lets the next one fail.
+#[cfg(test)]
+pub(super) mod probe {
+    use std::cell::Cell;
+
+    use super::StorageError;
+
+    thread_local! {
+        pub(in crate::storage) static CALLS: Cell<usize> = const { Cell::new(0) };
+        pub(in crate::storage) static REFUSED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn meet() -> Result<(), StorageError> {
+        CALLS.set(CALLS.get() + 1);
+        match REFUSED.take() {
+            true => Err(StorageError::PersistError("refused by the test".into())),
+            false => Ok(()),
         }
     }
 }
