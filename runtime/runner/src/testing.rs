@@ -285,10 +285,17 @@ pub async fn read_user(
 
 /// `context` with a file system blob backend below `root` on the same storage.
 pub async fn with_blob(context: &DriverContext, root: &std::path::Path) -> DriverContext {
+    let net_handle = NetHandle::new(local_net(), context.storage_handle.clone());
+    blob_over(context, root, net_handle.await.unwrap()).await
+}
+
+/// [`with_blob`] whose copies between nodes travel over `net_handle`.
+pub async fn blob_over(
+    context: &DriverContext,
+    root: &std::path::Path,
+    net_handle: NetHandle,
+) -> DriverContext {
     let storage_handle = context.storage_handle.clone();
-    let net_handle = NetHandle::new(local_net(), storage_handle.clone())
-        .await
-        .unwrap();
     let config = BackendConfig {
         backend_type: Backend::FileSystem,
         bucket_prefix: Some("aruna_".to_string()),

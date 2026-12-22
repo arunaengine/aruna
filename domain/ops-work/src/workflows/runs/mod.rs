@@ -10,6 +10,8 @@ pub mod control;
 pub mod data;
 mod device_crates;
 pub mod events;
+#[cfg(test)]
+mod fault_tests;
 pub mod log;
 pub mod plan;
 pub mod provenance;

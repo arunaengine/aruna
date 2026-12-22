@@ -131,41 +131,60 @@ pub(super) struct Runs {
 }
 
 pub(super) async fn runs() -> Runs {
-    let mut fixture = fixture().await;
-    let host = Arc::new(RunHost::default());
-    let registry = ExecutorRegistry::new().with_workflow(host.clone());
-    fixture.context.compute_handle = Some(Arc::new(registry));
-    let (context, group, owner) = (&fixture.context, fixture.group_a, fixture.alice.user_id);
-    aruna_runner::testing::seed_bucket(context, "results", group, owner, Vec::new()).await;
-    // Run jobs are minted on this node, so it holds a job-control band like an onboarded node.
-    let realm_id = fixture.alice.realm_id;
-    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
-    config.ensure_node(fixture.node, RealmNodeKind::Server);
-    config.seed_default_placement();
-    config.seed_job_control(fixture.node, 0);
-    let actor = Actor {
-        node_id: fixture.node,
-        user_id: owner,
-        realm_id,
-    };
-    let bytes = config.to_bytes(&actor).unwrap();
-    write(
-        context,
-        REALM_CONFIG_KEYSPACE,
-        realm_id.as_bytes().to_vec(),
-        bytes,
-    )
-    .await;
-    let workflow = new_workflow(fixture.group_a, "hello", upload(CWL));
-    let created = fixture.create(&fixture.alice, workflow).await.unwrap();
-    Runs {
-        fixture,
-        host,
-        workflow_id: created.workflow_id,
-    }
+    let mut runs = Runs::over(fixture().await);
+    runs.seed().await;
+    runs
 }
 
 impl Runs {
+    /// The runs of `fixture` with a coordinator to script; [`Self::seed`] stores a workflow.
+    pub(super) fn over(mut fixture: Fixture) -> Self {
+        let host = Arc::new(RunHost::default());
+        let registry = ExecutorRegistry::new().with_workflow(host.clone());
+        fixture.context.compute_handle = Some(Arc::new(registry));
+        Self {
+            fixture,
+            host,
+            workflow_id: Ulid::nil(),
+        }
+    }
+
+    /// Stores the output bucket, a node that mints run jobs and the workflow the runs start.
+    pub(super) async fn seed(&mut self) {
+        let (context, group, owner) = (
+            &self.fixture.context,
+            self.fixture.group_a,
+            self.fixture.alice.user_id,
+        );
+        aruna_runner::testing::seed_bucket(context, "results", group, owner, Vec::new()).await;
+        // Run jobs are minted on this node, so it holds a job-control band like an onboarded node.
+        let realm_id = self.fixture.alice.realm_id;
+        let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+        config.ensure_node(self.fixture.node, RealmNodeKind::Server);
+        config.seed_default_placement();
+        config.seed_job_control(self.fixture.node, 0);
+        let actor = Actor {
+            node_id: self.fixture.node,
+            user_id: owner,
+            realm_id,
+        };
+        let bytes = config.to_bytes(&actor).unwrap();
+        write(
+            context,
+            REALM_CONFIG_KEYSPACE,
+            realm_id.as_bytes().to_vec(),
+            bytes,
+        )
+        .await;
+        let workflow = new_workflow(self.fixture.group_a, "hello", upload(CWL));
+        let created = self
+            .fixture
+            .create(&self.fixture.alice, workflow)
+            .await
+            .unwrap();
+        self.workflow_id = created.workflow_id;
+    }
+
     pub(super) fn request(&self, key: Option<&str>, values: Value) -> RunRequest {
         RunRequest {
             group_id: self.fixture.group_a,
@@ -566,11 +585,11 @@ async fn recovers_unattached_runs() {
     assert!(later.is_empty());
     let (mut found, _) = drive(list(u64::MAX), context).await.unwrap();
     found.sort();
-    let mut expected = vec![unsubmitted.run_id, submitted.run_id];
+    let mut expected = vec![(unsubmitted.run_id, None), (submitted.run_id, None)];
     expected.sort();
     assert_eq!(found, expected);
 
-    for run_id in found {
+    for (run_id, _) in found {
         let reconcile = ReconcileRunOperation::new(run_id, local, false, None).keeping();
         let reconciled = drive(reconcile, context).await.unwrap();
         assert!(
@@ -1167,6 +1186,8 @@ async fn cancels_for_job() {
     let parent = run_job(&runs, &record).await.expect("the run's job");
     record = stored_run(&runs, record.run_id).await;
     record.local_only = true;
+    record.provenance_crate = true;
+    record.attempts = 1;
     write(
         context,
         WORKFLOW_RUN_KEYSPACE,
@@ -1211,6 +1232,8 @@ async fn cancels_for_job() {
     assert_eq!(ended.state, RunState::Cancelled);
     let stored = stored_run(&runs, record.run_id).await;
     assert_eq!(stored.state, RunState::Cancelled);
+    // The run had started, so its end is handed on as its coordinator would have done.
+    assert!(stored.provenance_status.is_some());
     let stopped = drive(read_job_record(child_id), context).await.unwrap();
     assert_eq!(stopped.map(|job| job.state), Some(JobState::Cancelled));
     assert_eq!(CancelRunOperation::for_job(&local), None);
@@ -1239,6 +1262,8 @@ async fn cancels_through_job() {
     let parent = run_job(&runs, &record).await.expect("the run's job");
     record = stored_run(&runs, record.run_id).await;
     record.local_only = true;
+    record.provenance_crate = true;
+    record.attempts = 1;
     write(
         context,
         WORKFLOW_RUN_KEYSPACE,
@@ -1310,6 +1335,10 @@ async fn cancels_through_job() {
     assert_eq!(job.state, JobState::Cancelled);
     let run = stored_run(&runs, record.run_id).await;
     assert_eq!(run.state, RunState::Cancelled);
+    assert!(
+        run.provenance_status.is_some(),
+        "a run that had started is handed on"
+    );
     let stopped = drive(read_job_record(child_id), context).await.unwrap();
     assert_eq!(stopped.map(|job| job.state), Some(JobState::Cancelled));
 }
