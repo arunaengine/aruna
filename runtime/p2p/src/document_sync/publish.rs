@@ -12,7 +12,6 @@ use ::irokle::{
     Event as _, EventEnvelope, PeerId, ReplicationPolicy, Storage as _, TopicControl, TopicGenesis,
 };
 use aruna_core::admin_documents::AdminDocumentEvent;
-use aruna_core::backoff::conflict_backoff;
 use aruna_core::document::{DocumentEvent, DocumentNetEvent, DocumentSyncPublish, HeldDomains};
 use aruna_core::document_apply::cursor::AppliedCursor;
 use aruna_core::document_apply::topic_cursor_key;
@@ -24,9 +23,6 @@ use aruna_core::types::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 use tracing::{debug, error, info, warn};
-
-/// Commits one cursor advance tries before it leaves the ops to the next reconcile.
-const CURSOR_ATTEMPTS: usize = 4;
 
 /// The lineage an appended event may be reported on: the one read after the append, `None` when
 /// the event left it, the read failed, or it differs from the lineage the event was `bound` to.
@@ -558,8 +554,8 @@ impl DocumentSyncService {
     }
 
     /// Marks locally published ops, which always applied before their publish, as applied in the
-    /// topic cursors, so the origin's own reconcile does not emit them again. It takes no lock: a
-    /// lost advance only makes the next reconcile repeat ops that already applied.
+    /// topic cursors, so the origin's own reconcile does not emit them again. A publish never
+    /// waits for a running reconcile; the next one advances first.
     pub(in crate::document_sync) async fn advance_topic_cursors(
         &self,
         published: BTreeMap<::irokle::TopicId, PublishedOps>,
@@ -567,41 +563,48 @@ impl DocumentSyncService {
         if published.is_empty() {
             return Ok(());
         }
-        // A cursor a reconcile or an eviction moves meanwhile voids the commit.
-        let seed = self.node.peer_id();
-        for attempt in 0..CURSOR_ATTEMPTS {
-            if self.advance_once(&published).await? {
-                return Ok(());
-            }
-            tokio::time::sleep(conflict_backoff(attempt, seed.as_bytes())).await;
+        self.leave_ops(published);
+        match self.reconcile_lock.try_lock() {
+            Ok(_reconcile_guard) => self.advance_waiting().await,
+            Err(_) => Ok(()),
         }
-        debug!(
-            topics = published.len(),
-            "Leaving published ops to the next reconcile"
-        );
-        Ok(())
     }
 
-    /// Advances the cursors in one transaction; `false` when another writer moved one.
-    async fn advance_once(
+    fn leave_ops(&self, published: BTreeMap<::irokle::TopicId, PublishedOps>) {
+        let mut waiting = self.waiting_ops.lock();
+        for (topic_id, ops) in published {
+            waiting.entry(topic_id).or_default().join(ops);
+        }
+    }
+
+    /// Advances the cursors of all ops that wait. The caller holds the reconcile lock, since the
+    /// cursor read and write must not interleave with a reconcile or an eviction.
+    pub(in crate::document_sync) async fn advance_waiting(&self) -> Result<()> {
+        let published = std::mem::take(&mut *self.waiting_ops.lock());
+        if published.is_empty() {
+            return Ok(());
+        }
+        let advanced = self.advance_cursors(&published).await;
+        if advanced.is_err() {
+            self.leave_ops(published);
+        }
+        advanced
+    }
+
+    async fn advance_cursors(
         &self,
         published: &BTreeMap<::irokle::TopicId, PublishedOps>,
-    ) -> Result<bool> {
-        let reads = (published.keys())
-            .map(|topic_id| (APPLIED_OPS_KEYSPACE, topic_cursor_key(*topic_id)))
-            .collect();
-        let mut owner = self.storage.start_transaction(false).await?;
-        let stored = self.txn_read(&owner, reads).await?;
+    ) -> Result<()> {
         let mut writes = Vec::with_capacity(published.len());
-        for ((topic_id, ops), (cursor_key, value)) in published.iter().zip(stored) {
-            if let Some(cursor) = self.advanced_cursor(*topic_id, ops, value)? {
-                writes.push((APPLIED_OPS_KEYSPACE, cursor_key, cursor_bytes(&cursor)?));
+        for (topic_id, ops) in published {
+            let cursor_key = topic_cursor_key(*topic_id);
+            let key_space = APPLIED_OPS_KEYSPACE;
+            let stored = self.storage_read(key_space, cursor_key.clone()).await?;
+            if let Some(cursor) = self.advanced_cursor(*topic_id, ops, stored)? {
+                writes.push((key_space, cursor_key, cursor_bytes(&cursor)?));
             }
         }
-        if !writes.is_empty() {
-            self.txn_write(&owner, writes).await?;
-        }
-        self.txn_commit(&mut owner).await
+        self.storage_batch_write(writes).await
     }
 
     /// The stored cursor advanced over `ops`, with the genesis and every position read from one
