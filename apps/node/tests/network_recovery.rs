@@ -134,6 +134,7 @@ async fn rejoin_peer(
         document_sync_runtime: Some(aruna::startup::resources::sync_runtime(
             joiner.config.document_sync_runtime,
         )),
+        database: joiner.config.database,
         fjall_persist_policy: joiner.config.fjall_persist_policy,
         extra_roots: joiner.config.extra_roots.clone(),
     };

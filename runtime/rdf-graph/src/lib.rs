@@ -11,13 +11,14 @@ use std::time::Duration;
 use aruna_core::id::NodeId;
 use aruna_core::metadata::{MetadataError, MetadataGraphPolicy};
 use aruna_core::profile_shapes::ProfileShaclError;
+use commonstorage::{Database, DatabaseKind};
 use craqle::{
     ActorId, AllowAllAuthorizer, CraqleError, CraqleIrokleOptions, CraqleNode, CraqleOptions,
     GraphId,
 };
 use tokio::sync::{OwnedMutexGuard, Semaphore};
 
-use crate::convert::{error_from_craqle, fjall_persist_mode, irokle_peer_id, policy_from_craqle};
+use crate::convert::{error_from_craqle, irokle_peer_id, persist_mode, policy_from_craqle};
 use crate::persist::flush_metadata_persistence;
 
 mod caches;
@@ -46,6 +47,8 @@ static CRAQLE_LATENCY: LazyLock<aruna_core::telemetry::LatencyAggregator> =
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct GraphOptions {
     pub search_storage: MetadataSearchStorage,
+    /// The database of the graph store and of the Profile validation store.
+    pub database: DatabaseKind,
     /// Flush every durable write with `SyncAll` instead of buffering it.
     pub sync_all: bool,
     /// Size of the craqle mutation and read permit pools. Defaults to the
@@ -60,6 +63,11 @@ pub struct GraphOptions {
 impl GraphOptions {
     pub fn with_search_storage(mut self, search_storage: MetadataSearchStorage) -> Self {
         self.search_storage = search_storage;
+        self
+    }
+
+    pub fn with_database(mut self, database: DatabaseKind) -> Self {
+        self.database = database;
         self
     }
 
@@ -87,7 +95,7 @@ pub struct GraphHandle {
 
 struct GraphInner {
     node: CraqleNode,
-    document_sync_db: Option<fjall::OptimisticTxDatabase>,
+    document_sync_db: Option<Database>,
     sync_all: bool,
     write_permits: Arc<Semaphore>,
     read_permits: Arc<Semaphore>,
@@ -121,15 +129,16 @@ impl GraphHandle {
     pub fn open(
         path: impl AsRef<Path>,
         node_id: NodeId,
-        document_sync_node: Option<irokle::Irokle<irokle::FjallStorage>>,
-        document_sync_db: Option<fjall::OptimisticTxDatabase>,
+        document_sync_node: Option<irokle::Irokle<irokle::DatabaseStorage>>,
+        document_sync_db: Option<Database>,
         options: GraphOptions,
     ) -> Result<Self, MetadataError> {
         let path = path.as_ref();
         let craqle_options = CraqleOptions::new()
             .with_actor(ActorId::from_bytes(*node_id.as_bytes()))
             .with_search_storage(options.search_storage.into())
-            .with_graph_store_persist_mode(fjall_persist_mode(options.sync_all));
+            .with_database(options.database)
+            .with_graph_store_persist_mode(persist_mode(options.sync_all));
         let craqle_options = match document_sync_node {
             Some(document_sync_node) => {
                 craqle_options.with_irokle(document_sync_node, CraqleIrokleOptions::new())
@@ -142,7 +151,7 @@ impl GraphHandle {
             None
         } else {
             Some(Arc::new(
-                ProfileShaclEngine::open(&path.join("profile-validation"))
+                ProfileShaclEngine::open(&path.join("profile-validation"), options.database)
                     .map_err(|error| MetadataError::Backend(error.to_string()))?,
             ))
         };
@@ -187,8 +196,8 @@ impl GraphHandle {
         self.inner.document_holds[stripe].clone().lock_owned().await
     }
 
-    /// The store's Fjall database, for consistent read snapshots such as live backups.
-    pub fn store_database(&self) -> fjall::Database {
+    /// The store's database, for consistent read snapshots such as live backups.
+    pub fn store_database(&self) -> Database {
         self.inner.node.store_database()
     }
 
@@ -373,7 +382,8 @@ impl GraphHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craqle::CraqleFjallPersistMode;
+    use commonstorage::OpenOptions;
+    use craqle::CraqlePersistMode;
 
     fn node_id(seed: u8) -> NodeId {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
@@ -468,7 +478,7 @@ mod tests {
 
         assert_eq!(
             graph.inner.node.graph_store_persist_mode(),
-            CraqleFjallPersistMode::Buffer
+            CraqlePersistMode::Buffer
         );
         graph
             .flush_persistence()
@@ -478,26 +488,29 @@ mod tests {
 
     #[tokio::test]
     async fn flush_with_sync() {
+        for database in DatabaseKind::DURABLE {
+            sync_stores(*database).await;
+        }
+    }
+
+    async fn sync_stores(database: DatabaseKind) {
         let dir = tempfile::tempdir().expect("graph dir");
         let sync_dir = tempfile::tempdir().expect("document sync dir");
-        let sync_db = fjall::OptimisticTxDatabase::builder(
-            sync_dir.path().to_str().expect("document sync path"),
-        )
-        .manual_journal_persist(true)
-        .open()
-        .expect("document sync db opens");
+        let sync_db = Database::open(database, sync_dir.path(), OpenOptions::new())
+            .expect("document sync db opens");
         let graph = GraphHandle::open(
             dir.path(),
             node_id(2),
             None,
             Some(sync_db),
-            memory_options().with_sync_all(true),
+            memory_options().with_database(database).with_sync_all(true),
         )
         .expect("graph store opens");
+        assert_eq!(graph.store_database().kind(), database);
 
         assert_eq!(
             graph.inner.node.graph_store_persist_mode(),
-            CraqleFjallPersistMode::SyncAll
+            CraqlePersistMode::SyncAll
         );
         graph
             .flush_persistence()

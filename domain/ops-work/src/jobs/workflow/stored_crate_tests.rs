@@ -200,7 +200,7 @@ fn meets_builtin_profile() {
         Some(&launch()),
     );
     let directory = tempfile::tempdir().unwrap();
-    let engine = ProfileShaclEngine::open(directory.path()).unwrap();
+    let engine = ProfileShaclEngine::open(directory.path(), Default::default()).unwrap();
     let report = engine
         .evaluate(
             &ProfileShapes {

@@ -14,10 +14,13 @@ use aruna_registry::host::on_host;
 use aruna_registry::resolver::{ClientSource, Resolver, parse_proxies};
 use aruna_registry::store::Store;
 use aruna_registry::{RegistryState, resolve_router, resolver, router};
+use commonstorage::DatabaseKind;
 use tracing::info;
 
 const LISTEN_VAR: &str = "ARUNA_REGISTRY_LISTEN";
 const DATA_VAR: &str = "ARUNA_REGISTRY_DATA";
+/// The database of the store, as for a node; Fjall if unset.
+const DATABASE_VAR: &str = "ARUNA_DATABASE";
 /// The host name the registry and admin routes answer on; every host if unset.
 const REGISTRY_HOST_VAR: &str = "ARUNA_REGISTRY_HOST";
 /// The host name the resolver routes answer on; every host if unset.
@@ -36,11 +39,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
     let listen = std::env::var(LISTEN_VAR).unwrap_or_else(|_| "0.0.0.0:8080".to_string());
     let data = PathBuf::from(std::env::var(DATA_VAR).unwrap_or_else(|_| "data".to_string()));
+    let database = std::env::var(DATABASE_VAR)
+        .map_or(Ok(DatabaseKind::default()), |name| name.parse())
+        .map_err(|_: commonstorage::Error| {
+            let known: Vec<_> = DatabaseKind::DURABLE
+                .iter()
+                .map(|kind| kind.label())
+                .collect();
+            format!(
+                "invalid {DATABASE_VAR} value: expected one of: {}",
+                known.join(", ")
+            )
+        })?;
     let admin_auth = AdminAuth::from_env()?;
     let admin_enabled = admin_auth.enabled();
     let state = Arc::new(
         RegistryState::new(
-            Store::open(&data)?,
+            Store::open_database(database, &data)?,
             EgressGuard::new(EgressPolicy::strict())?,
         )
         .with_admin(admin_auth),

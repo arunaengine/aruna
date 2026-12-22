@@ -46,6 +46,7 @@ use tracing::{error, info, warn};
 use crate::compute_setup::build_registry;
 use crate::shutdown::{NodeShutdown, ShutdownOutcome, shutdown_grace_env};
 use crate::startup::backends::open_registry;
+use crate::startup::layout::{DatabaseRefused, check_database};
 use aruna_config::settings::{DocumentSyncSettings, Settings, VfsSettings};
 use aruna_config::{Config, SetupError, resolve_config};
 
@@ -138,20 +139,25 @@ impl std::error::Error for StartupCleanupIncomplete {}
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveError {
     #[error(transparent)]
+    Refused(#[from] DatabaseRefused),
+    #[error(transparent)]
     Storage(#[from] StorageLibError),
     #[error(transparent)]
     Setup(#[from] SetupError),
 }
 
-/// Opens the local store for parsed settings. The caller owns the handle from
-/// here on, before any identity or enrollment I/O needs it.
-pub fn open_storage(settings: &Settings) -> Result<StorageHandle, StorageLibError> {
-    FjallStorage::open_with_threshold(
+/// Opens the local store for parsed settings, once no folder of the node holds another database
+/// than they name. The caller owns the handle from here on, before any identity or enrollment
+/// I/O needs it.
+pub fn open_storage(settings: &Settings) -> Result<StorageHandle, ResolveError> {
+    check_database(settings)?;
+    Ok(FjallStorage::open_database(
+        settings.database,
         &settings.storage_path,
         settings.fjall_persist_policy,
         settings.fjall_cache_bytes,
         settings.fjall_slow_call,
-    )
+    )?)
 }
 
 /// Convenience for callers that want the store and the resolved configuration
@@ -496,6 +502,7 @@ async fn fill(
             max_bidi_streams: config.max_bidi_streams,
             sync_storage_path: Some(config.sync_storage_path.clone()),
             document_sync_runtime: Some(sync_runtime(config.document_sync_runtime)),
+            database: config.database,
             fjall_persist_policy: config.fjall_persist_policy,
             extra_roots: config.extra_roots.clone(),
         },
@@ -518,6 +525,7 @@ async fn fill(
         Some(net_handle.document_sync_database()),
         GraphOptions::default()
             .with_search_storage(config.metadata_search_storage)
+            .with_database(config.database)
             .with_sync_all(config.fjall_persist_policy == FjallPersistPolicy::SyncAll),
     )?;
     acquired.graph_handle = Some(graph_handle.clone());

@@ -31,16 +31,17 @@ use aruna_core::structs::identity::realm::OidcProviderConfig;
 use aruna_core::structs::storage::backends::NodeBackendsConfig;
 use aruna_core::structs::storage::blob::{Backend, BackendConfig, BlobTimeoutConfig};
 use aruna_core::telemetry::duration_ms;
+use commonstorage::DatabaseKind;
 
 use crate::{PortalConfig, RateLimitSettings, SetupError};
 use applets::{applets_env, check_applets};
 use backends::load_backends_config;
 use env::{
-    assistant_proxy_env, desktop_cors_env, disabled_features_env, event_recording_env,
-    hang_limits_env, load_oidc_providers, load_sync_config, mcp_env, number_env,
-    optional_nonempty_env, optional_public_url, parse_list_env, parse_node_labels, parse_number,
-    persist_policy_env, positive_u64_env, query_image_env, rate_limits_env, registry_url_env,
-    required_var, rocrate_limits_env, search_storage_env, trusted_proxies_env,
+    assistant_proxy_env, database_env, desktop_cors_env, disabled_features_env,
+    event_recording_env, hang_limits_env, load_oidc_providers, load_sync_config, mcp_env,
+    number_env, optional_nonempty_env, optional_public_url, parse_list_env, parse_node_labels,
+    parse_number, persist_policy_env, positive_u64_env, query_image_env, rate_limits_env,
+    registry_url_env, required_var, rocrate_limits_env, search_storage_env, trusted_proxies_env,
 };
 use https::https_env;
 use portal::portal_config_env;
@@ -89,6 +90,8 @@ pub struct Settings {
     pub storage_path: String,
     pub metadata_storage_path: String,
     pub metadata_search_storage: MetadataSearchStorage,
+    /// The database of every store of the node, from `ARUNA_DATABASE`.
+    pub database: DatabaseKind,
     pub fjall_persist_policy: FjallPersistPolicy,
     /// Block cache of the node database, from `ARUNA_FJALL_CACHE_MIB`.
     pub fjall_cache_bytes: u64,
@@ -197,6 +200,7 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
         .var("CRAQLE_STORAGE_PATH")
         .unwrap_or_else(|| format!("{storage_path}/craqle"));
     let metadata_search_storage = search_storage_env(env)?;
+    let database = database_env(env)?;
     let fjall_persist_policy = persist_policy_env(env)?;
     let fjall_cache_mib = positive_u64_env(env, "ARUNA_FJALL_CACHE_MIB", CACHE_BYTES >> 20)?;
     let fjall_cache_bytes = fjall_cache_mib.saturating_mul(1 << 20);
@@ -349,6 +353,7 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
         storage_path,
         metadata_storage_path,
         metadata_search_storage,
+        database,
         fjall_persist_policy,
         fjall_cache_bytes,
         fjall_slow_call,

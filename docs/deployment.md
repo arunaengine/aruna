@@ -105,11 +105,25 @@ a large RO-Crate dataset temporarily uses roughly twice the size of the crate. K
 (`systemd-timesyncd` or `chrony`) on every node, because Aruna rejects metadata events whose clock
 skew exceeds `MAX_CLOCK_SKEW_SECS` (default 300 seconds).
 
-Before going live, adjust two Fjall database settings in your environment file. Set
+A node keeps its state in one embedded database, chosen with `ARUNA_DATABASE`. The default `fjall`
+is what all nodes ran on so far. `sqlite` is new: it has not yet run in production, so try it on a
+test node first. The setting applies to the main store, the document sync store and the metadata
+graph together. It is a choice for a new node: a node whose folders hold the other database does not
+start, writes nothing, and names the folder and what to do.
+
+The settings that start with `ARUNA_FJALL_` keep their names and apply to both databases:
+
+| Setting | With `fjall` | With `sqlite` |
+| :--- | :--- | :--- |
+| `ARUNA_FJALL_PERSIST_MODE` | when a write counts as stored | the same |
+| `ARUNA_FJALL_CACHE_MIB` | block cache of the main store | cache for writes; reads use the file cache of the system, so a larger value helps little |
+| `ARUNA_FJALL_SLOW_CALL_MS` | when a database call is reported as slow | the same |
+
+Before going live, adjust two database settings in your environment file. Set
 `ARUNA_FJALL_PERSIST_MODE=sync_all`: by default Aruna uses `buffer` for higher write throughput,
-which can drop the last few writes on a sudden power loss. On machines with 16 to 32+ GiB RAM, also
-consider raising `ARUNA_FJALL_CACHE_MIB` from its `256` MiB default to `2048` or `4096` to reduce
-disk reads on busy nodes.
+which can drop the last few writes on a sudden power loss. On machines with 16 to 32+ GiB RAM and
+the database `fjall`, also consider raising `ARUNA_FJALL_CACHE_MIB` from its `256` MiB default to
+`2048` or `4096` to reduce disk reads on busy nodes.
 
 SSD storage for the database is recommended, not required. A database call that takes 50 ms or
 longer counts as slow, and the node sums slow calls up in one warning at most once a minute:
@@ -292,6 +306,7 @@ keys are present.
 DATABASE_DIR=/data
 CONTENT_DIR=/blobs
 SPOOL_PATH=/data/spool
+ARUNA_DATABASE=fjall
 ARUNA_FJALL_PERSIST_MODE=sync_all
 ARUNA_FJALL_CACHE_MIB=2048
 
@@ -637,7 +652,7 @@ upstream revision after release `0.101.0`, whose `relay-urls` command fails for 
 
 | Host path | Container path / variable | Contents | In `aruna-doctor backup` |
 | :--- | :--- | :--- | :--- |
-| `/srv/aruna/data` | `/data` (`DATABASE_DIR`) | Main Fjall DB, node and realm keys, users, groups, buckets, object metadata, tokens, sync state | Yes (`main/`) |
+| `/srv/aruna/data` | `/data` (`DATABASE_DIR`) | Main database, node and realm keys, users, groups, buckets, object metadata, tokens, sync state | Yes (`main/`) |
 | `/srv/aruna/data/craqle` | `CRAQLE_STORAGE_PATH` | RO-Crate RDF graph (`craqle/store`) and Tantivy search index | Yes (`craqle/store`; index rebuilds) |
 | `/srv/aruna/data/document-sync` | `DOCUMENT_SYNC_STORAGE_PATH` | Replicated realm, group, and user documents | Yes (`document-sync/`) |
 | `/srv/aruna/data/git` | `<DATABASE_DIR>/git` | Bare Git repositories for native Git and ARC datasets | Yes (`git`) |
@@ -665,7 +680,7 @@ backup that you will restore on another host. If you run your own identity provi
 well (see [Identity provider (OIDC) setup](#identity-provider-oidc-setup)).
 
 While the node is running, `aruna-doctor backup` connects to `<DATABASE_DIR>/backup.sock` (Unix
-only), writes an atomic snapshot across all Fjall stores and Git repos, verifies its BLAKE3
+only), writes an atomic snapshot across all three databases and the Git repos, verifies its BLAKE3
 checksum, and refuses to overwrite an existing destination file:
 
 > [!IMPORTANT]
@@ -716,8 +731,9 @@ missing. Objects written after the database backup stay in S3 without a file ver
 
 ### Inspecting the database
 
-The node keeps its state in [Fjall](https://github.com/fjall-rs/fjall), an embedded key-value store
-in `DATABASE_DIR`. It has no SQL interface; `aruna-doctor` reads it instead. These commands open the
+The node keeps its state in `DATABASE_DIR`, by default in [Fjall](https://github.com/fjall-rs/fjall),
+an embedded key-value store, or in SQLite with `ARUNA_DATABASE=sqlite`. The values are binary records
+in both, so use `aruna-doctor` to read them instead of an SQL tool. These commands open the
 database read-only, so stop the node first, or run them on a backup restored into a new folder:
 
 ```bash

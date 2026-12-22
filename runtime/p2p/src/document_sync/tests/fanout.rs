@@ -17,6 +17,7 @@ use crate::error::NetError;
 use crate::streams::sent_stream;
 use crate::test_support::sync_options;
 use ::irokle::PeerId;
+use commonstorage::{Database, DatabaseKind, Durability, KeyspaceOptions, OpenOptions};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -118,30 +119,31 @@ fn sync_peers_cover() {
 
 #[test]
 fn fanout_cursor_restart() {
+    for database in DatabaseKind::DURABLE {
+        restart_cursor(*database);
+    }
+}
+
+fn restart_cursor(database: DatabaseKind) {
     let root = TempDir::new().expect("fanout cursor tempdir");
     let topic_id = topic(42);
     {
-        let db = fjall::OptimisticTxDatabase::builder(root.path())
-            .manual_journal_persist(true)
-            .open()
+        let db = Database::open(database, root.path(), OpenOptions::new())
             .expect("fanout cursor database");
         let cursors = db
-            .keyspace(SYNC_FANOUT_KEYSPACE, fjall::KeyspaceCreateOptions::default)
+            .keyspace(SYNC_FANOUT_KEYSPACE, KeyspaceOptions::default())
             .expect("fanout cursor keyspace");
         assert_eq!(
             current_cursor(&cursors, topic_id, test_genesis(1)).expect("first cursor"),
             0
         );
         advance_cursor(&cursors, topic_id, test_genesis(1), 0).expect("advance cursor");
-        db.persist(fjall::PersistMode::SyncAll)
-            .expect("persist fanout cursor");
+        db.sync(Durability::SyncAll).expect("persist fanout cursor");
     }
-    let db = fjall::OptimisticTxDatabase::builder(root.path())
-        .manual_journal_persist(true)
-        .open()
+    let db = Database::open(database, root.path(), OpenOptions::new())
         .expect("reopen fanout cursor database");
     let cursors = db
-        .keyspace(SYNC_FANOUT_KEYSPACE, fjall::KeyspaceCreateOptions::default)
+        .keyspace(SYNC_FANOUT_KEYSPACE, KeyspaceOptions::default())
         .expect("reopen fanout cursor keyspace");
     assert_eq!(
         current_cursor(&cursors, topic_id, test_genesis(1)).expect("restarted cursor"),
@@ -162,6 +164,12 @@ fn fanout_cursor_restart() {
 
 #[test]
 fn fanout_cursor_clear() {
+    for database in DatabaseKind::DURABLE {
+        clear_cursor(*database);
+    }
+}
+
+fn clear_cursor(database: DatabaseKind) {
     // A topic reset can remove stale fan-out progress before re-emission.
     let selection = select_sync_peers((1u8..=9).map(peer), peer(0), b"missing-topic", 0);
     assert_eq!(selection.peers.len(), OUTBOUND_PEER_LIMIT);
@@ -169,12 +177,10 @@ fn fanout_cursor_clear() {
     let root = TempDir::new().expect("fanout cursor clear tempdir");
     let topic_id = topic(43);
     {
-        let db = fjall::OptimisticTxDatabase::builder(root.path())
-            .manual_journal_persist(true)
-            .open()
+        let db = Database::open(database, root.path(), OpenOptions::new())
             .expect("fanout cursor clear database");
         let cursors = db
-            .keyspace(SYNC_FANOUT_KEYSPACE, fjall::KeyspaceCreateOptions::default)
+            .keyspace(SYNC_FANOUT_KEYSPACE, KeyspaceOptions::default())
             .expect("fanout cursor clear keyspace");
         advance_cursor(&cursors, topic_id, test_genesis(3), 0).expect("create fanout cursor");
         assert!(
@@ -183,15 +189,13 @@ fn fanout_cursor_clear() {
                 .expect("find fanout cursor")
         );
         remove_cursor(&cursors, topic_id).expect("clear fanout cursor");
-        db.persist(fjall::PersistMode::SyncAll)
+        db.sync(Durability::SyncAll)
             .expect("persist cleared fanout cursor");
     }
-    let db = fjall::OptimisticTxDatabase::builder(root.path())
-        .manual_journal_persist(true)
-        .open()
+    let db = Database::open(database, root.path(), OpenOptions::new())
         .expect("reopen fanout cursor clear database");
     let cursors = db
-        .keyspace(SYNC_FANOUT_KEYSPACE, fjall::KeyspaceCreateOptions::default)
+        .keyspace(SYNC_FANOUT_KEYSPACE, KeyspaceOptions::default())
         .expect("reopen fanout cursor clear keyspace");
     assert!(
         !cursors

@@ -19,6 +19,8 @@ use aruna_core::structs::storage::node_info::{
     CLASS_LABEL_PREFIX, KIND_LABEL_KEY, LOCATION_LABEL_KEY,
 };
 
+use commonstorage::DatabaseKind;
+
 use super::{DocumentSyncSettings, SettingsEnv};
 use crate::{RateLimitSettings, SetupError};
 
@@ -62,6 +64,22 @@ pub(super) fn search_storage_env(
             "expected one of: disk, memory",
         )),
     }
+}
+
+/// The database of every store of the node; only a durable one can be named.
+pub(super) fn database_env(env: &dyn SettingsEnv) -> Result<DatabaseKind, SetupError> {
+    const KEY: &str = "ARUNA_DATABASE";
+    let Some(value) = env.var(KEY) else {
+        return Ok(DatabaseKind::default());
+    };
+    value.parse::<DatabaseKind>().map_err(|_| {
+        let known: Vec<_> = DatabaseKind::DURABLE
+            .iter()
+            .map(|kind| kind.label())
+            .collect();
+        let message = format!("expected one of: {}", known.join(", "));
+        invalid_config_value(KEY, value, message)
+    })
 }
 
 pub(super) fn persist_policy_env(env: &dyn SettingsEnv) -> Result<FjallPersistPolicy, SetupError> {

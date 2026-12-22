@@ -51,7 +51,7 @@ use aruna_ops_identity::sync::notification_outbox::{
 use aruna_p2p::NetHandle;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::storage::handle::StorageHandle;
-use aruna_storage::storage::worker::FjallStorage;
+use aruna_storage::storage::persistence::FjallPersistPolicy;
 use aruna_test_harness::projection::project_logged_events;
 use convergence::{NO_PROGRESS_TIMEOUT, wait_empty_queues, wait_for_visibility};
 use futures_util::StreamExt;
@@ -59,7 +59,7 @@ use tempfile::TempDir;
 use tokio::time::{MissedTickBehavior, sleep};
 use topology::{
     BoxError, TestNode, WriterSettings, build_realm_nodes, init_logging, make_runtime,
-    mixed_payload, node_targets, run_writers, scaffold_payload, shutdown_nodes,
+    mixed_payload, node_targets, open_store, run_writers, scaffold_payload, shutdown_nodes,
 };
 use ulid::Ulid;
 
@@ -749,7 +749,8 @@ async fn measure_objects(single: &Node) -> Result<(), BoxError> {
 /// One node outside any realm with production storage and a file system blob backend.
 async fn spawn_single() -> Result<Node, BoxError> {
     let dir = tempfile::tempdir()?;
-    let storage = FjallStorage::open(dir.path().to_str().ok_or("invalid storage path")?)?;
+    let path = dir.path().to_str().ok_or("invalid storage path")?;
+    let storage = open_store(path, FjallPersistPolicy::default())?;
     let blob_root = dir.path().join("blobstore");
     std::fs::create_dir_all(&blob_root)?;
     let net = NetHandle::new(aruna_runner::testing::local_net(), storage.clone()).await?;
@@ -802,7 +803,8 @@ fn read_failed() -> IoError {
 /// another, and the same reads as one effect group.
 async fn measure_runner() -> Result<(), BoxError> {
     let dir = tempfile::tempdir()?;
-    let storage = FjallStorage::open(dir.path().to_str().ok_or("invalid storage path")?)?;
+    let path = dir.path().to_str().ok_or("invalid storage path")?;
+    let storage = open_store(path, FjallPersistPolicy::default())?;
     let writes = (0..RUNNER_READS)
         .map(|index| {
             let key = format!("runner/{index:04}").into_bytes();

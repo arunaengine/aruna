@@ -14,6 +14,7 @@ use aruna_core::user::id::UserId;
 use byteview::ByteView;
 
 use crate::convergence::TestResult;
+use crate::topology::open_store;
 use aruna_core::effects::{BlobEffect, StorageEffect};
 use aruna_core::events::{BlobEvent, Event, StorageEvent};
 use aruna_core::keyspaces::{
@@ -32,7 +33,6 @@ use aruna_ops_data::s3::bucket::create::CreateBucketOperation;
 use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectInput, PutObjectOperation};
 use aruna_p2p::NetHandle;
 use aruna_runner::driver::{DriverContext, drive, node_routing};
-use aruna_storage::storage;
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
 use futures_util::TryStreamExt;
@@ -57,11 +57,11 @@ pub async fn setup_context() -> TestContext {
     setup_store(tempfile::tempdir().unwrap(), MemoryStorage::open()).await
 }
 
-/// The same node over fjall storage in its temporary directory, for restart tests.
+/// The same node over a database in its temporary directory, for restart tests.
 pub async fn setup_durable() -> TestContext {
     let temp_dir = tempfile::tempdir().unwrap();
-    let storage_handle =
-        storage::worker::FjallStorage::open(temp_dir.path().to_str().unwrap()).unwrap();
+    let path = temp_dir.path().to_str().unwrap();
+    let storage_handle = open_store(path, Default::default()).unwrap();
     setup_store(temp_dir, storage_handle).await
 }
 

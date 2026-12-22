@@ -136,7 +136,7 @@ pub async fn write_rejection(stream: &mut BiStream, reason: String) -> Result<()
 /// The root [`NetHandle::shard_frontier_root`] answers, read from `storage`; with an empty
 /// frontier it is the topic's lineage root.
 pub(crate) fn frontier_root(
-    storage: &irokle::FjallStorage,
+    storage: &irokle::DatabaseStorage,
     topic: irokle::TopicId,
     frontier: &irokle::ActorClock,
 ) -> Result<[u8; 32], String> {

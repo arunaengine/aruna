@@ -18,7 +18,7 @@ aruna-blob = { workspace = true }
 aruna-clock = { workspace = true }
 aruna-core = { workspace = true }
 axum = { workspace = true }
-fjall = { workspace = true }
+commonstorage = { workspace = true }
 futures = { workspace = true }
 governor = { workspace = true }
 ipnet = { workspace = true }

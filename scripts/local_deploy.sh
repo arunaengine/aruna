@@ -145,7 +145,8 @@ clear_data_dir() {
 compose_database_exists() {
   local journal
 
-  if [[ -f "$COMPOSE_DATA_DIR/version" || -d "$COMPOSE_DATA_DIR/keyspaces" ]]; then
+  if [[ -f "$COMPOSE_DATA_DIR/version" || -d "$COMPOSE_DATA_DIR/keyspaces" ||
+    -f "$COMPOSE_DATA_DIR/database.sqlite" ]]; then
     return 0
   fi
 

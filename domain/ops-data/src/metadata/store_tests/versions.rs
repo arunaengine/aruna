@@ -135,7 +135,7 @@ async fn policy_mints_nothing() {
     let (_storage_dir, storage) = auth_storage();
     let dir = tempdir().expect("metadata dir");
     let sync_node = irokle::Irokle::builder()
-        .with_fjall_path(dir.path().join("sync"))
+        .with_database_path(Default::default(), dir.path().join("sync"))
         .and_then(|builder| builder.build())
         .expect("sync node builds");
     let graph = aruna_rdf_graph::GraphHandle::open(

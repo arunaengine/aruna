@@ -14,6 +14,7 @@ use crate::error::NetError;
 use ::irokle::Event as _;
 use ::irokle::sync::SyncMessage;
 use aruna_core::document::DocumentEvent;
+use commonstorage::DatabaseKind;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -82,10 +83,12 @@ fn buffered_publish_child() {
         return;
     };
     let root = PathBuf::from(root);
+    let name = env::var(CHILD_DATABASE_ENV).expect("child database");
+    let database = name.parse().expect("child database name");
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
 
     runtime.block_on(async {
-        let service = open_restart_service(&root, "child-storage").await;
+        let service = open_restart_on(database, &root, "child-storage").await;
         let target = restart_target();
         // Shard topics are join-only at publish time; this node plays the
         // shard's rank-0 holder and creates the genesis eagerly first.
@@ -133,13 +136,19 @@ fn event_envelope_roundtrip() {
 
 #[tokio::test]
 async fn buffered_publish_survives() {
+    for database in DatabaseKind::DURABLE {
+        survive_restart(*database).await;
+    }
+}
+
+async fn survive_restart(database: DatabaseKind) {
     let dir = tempfile::tempdir().expect("temp dir");
     let root = dir.path();
     let target = restart_target();
 
-    run_restart_child(root);
+    run_restart_child(database, root);
 
-    let service = open_restart_service(root, "parent-storage").await;
+    let service = open_restart_on(database, root, "parent-storage").await;
     let topic = service
         .node()
         .open_topic::<DocumentEvent>(restart_topic())
@@ -204,9 +213,15 @@ async fn publish_again(service: &DocumentSyncService) {
 // repeats finds the op, also when the process stopped before recording it.
 #[tokio::test]
 async fn restart_appends_nothing() {
+    for database in DatabaseKind::DURABLE {
+        repeat_after_restart(*database).await;
+    }
+}
+
+async fn repeat_after_restart(database: DatabaseKind) {
     let dir = tempfile::tempdir().expect("temp dir");
-    run_restart_child(dir.path());
-    let service = open_restart_service(dir.path(), "parent-storage").await;
+    run_restart_child(database, dir.path());
+    let service = open_restart_on(database, dir.path(), "parent-storage").await;
     let tip = own_tip(&service);
     assert!(tip.is_some(), "the child appended the event");
 
@@ -236,7 +251,8 @@ async fn lost_lineage_republishes() {
 
     let removed = ::irokle::OpId::hash(b"removed with its lineage");
     service
-        .store_row(&restart_key(), removed.as_bytes())
+        .published
+        .insert(restart_key(), removed.as_bytes())
         .expect("record points at it");
     publish_again(&service).await;
     assert_eq!(own_tip(&service), Some(tip + 1));

@@ -9,7 +9,7 @@ use aruna_core::metadata::{
     MetadataGraphPolicy, MetadataQuadOp, MetadataRequestDurability, MetadataRoCratePage,
 };
 use craqle::{
-    ActorId, AllowAllAuthorizer, Batch, CraqleError, CraqleFjallPersistMode, CraqleNode,
+    ActorId, AllowAllAuthorizer, Batch, CraqleError, CraqleNode, CraqlePersistMode,
     CraqleRequestDurability, CreateCrateRequest, DescribeRequest, GraphId, GraphPolicy,
     RemoveEntityRequest, RoCrateError,
 };
@@ -85,11 +85,11 @@ pub(crate) fn craqle_request_durability(
     }
 }
 
-pub(crate) fn fjall_persist_mode(sync_all: bool) -> CraqleFjallPersistMode {
+pub(crate) fn persist_mode(sync_all: bool) -> CraqlePersistMode {
     if sync_all {
-        CraqleFjallPersistMode::SyncAll
+        CraqlePersistMode::SyncAll
     } else {
-        CraqleFjallPersistMode::Buffer
+        CraqlePersistMode::Buffer
     }
 }
 

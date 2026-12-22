@@ -12,6 +12,7 @@ use std::time::Duration;
 use crate::job_calls::insert_job;
 use crate::job_calls::set_cancel_requested;
 use crate::job_calls::{claim_job, read_job_record, transition_to_running};
+use crate::topology::open_store;
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::id::NodeId;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
@@ -27,7 +28,6 @@ use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_runner::testing::test_context;
 use aruna_scheduler::TaskHandle;
 use aruna_storage::storage::persistence::FjallPersistPolicy;
-use aruna_storage::storage::worker::FjallStorage;
 use ulid::Ulid;
 
 const CHILD_MODE_ENV: &str = "ARUNA_JOB_RESTART_CHILD";
@@ -98,7 +98,8 @@ async fn restart_recovers_jobs() -> Result<(), Box<dyn std::error::Error>> {
     }
     assert!(marker_b.exists(), "child should leave partial state behind");
 
-    let storage = FjallStorage::open(storage_dir.path().to_str().unwrap())?;
+    let path = storage_dir.path().to_str().unwrap();
+    let storage = open_store(path, FjallPersistPolicy::default())?;
     let runtime = JobsRuntime::new();
     let context = Arc::new(DriverContext {
         storage_handle: storage.clone(),
@@ -171,7 +172,7 @@ async fn restart_recovery_child() -> Result<(), Box<dyn std::error::Error>> {
     let marker_a = child_env(MARKER_A_ENV)?;
     let marker_b = child_env(MARKER_B_ENV)?;
 
-    let storage = FjallStorage::open_with_policy(
+    let storage = open_store(
         storage_path.to_str().ok_or("invalid storage path")?,
         FjallPersistPolicy::SyncAll,
     )?;

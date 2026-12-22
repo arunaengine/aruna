@@ -13,6 +13,7 @@ use aruna_storage::snapshot::{
     BACKUP_SOCKET, GIT_KEYSPACE, PREFIXES, SnapshotError, SnapshotStats, SnapshotWriter,
     consistent_snapshots,
 };
+use commonstorage::Database;
 #[cfg(unix)]
 use {
     aruna_runner::driver::DriverContext,
@@ -32,9 +33,9 @@ const BACKUP_STALL: Duration = Duration::from_secs(60);
 /// The stores one backup covers.
 #[derive(Clone)]
 pub struct BackupSources {
-    pub main: fjall::Database,
-    pub sync: fjall::Database,
-    pub metadata: fjall::Database,
+    pub main: Database,
+    pub sync: Database,
+    pub metadata: Database,
     pub git_root: PathBuf,
     /// Holds each repository while it is read, so a backup has its refs with their objects.
     pub git: Option<Arc<GitStore>>,
@@ -155,12 +156,7 @@ fn blocking_stream(
 fn node_sources(storage_path: &Path, ctx: &DriverContext) -> Option<BackupSources> {
     Some(BackupSources {
         main: ctx.storage_handle.database()?,
-        sync: ctx
-            .net_handle
-            .as_ref()?
-            .document_sync_database()
-            .inner()
-            .clone(),
+        sync: ctx.net_handle.as_ref()?.document_sync_database(),
         metadata: ctx.graph_handle.as_ref()?.store_database(),
         git_root: storage_path.join("git"),
         git: ctx.blob_handle.as_ref().and_then(|blob| blob.git_store()),
@@ -190,9 +186,11 @@ fn bind_socket(path: &Path) -> std::io::Result<UnixListener> {
 mod tests {
     use super::*;
     use aruna_storage::snapshot::{SnapshotReader, SnapshotRecord};
+    use commonstorage::{DatabaseKind, OpenOptions};
 
     fn open_sources(root: &Path) -> BackupSources {
-        let open = |name: &str| fjall::Database::builder(root.join(name)).open().unwrap();
+        let kind = DatabaseKind::default();
+        let open = |name: &str| Database::open(kind, root.join(name), OpenOptions::new()).unwrap();
         BackupSources {
             main: open("main"),
             sync: open("sync"),
