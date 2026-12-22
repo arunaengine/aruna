@@ -4,6 +4,7 @@
 
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
+use crate::repair::node_layout::open_stopped;
 use aruna_core::compute::quota::JobReservationRecord;
 use aruna_core::install_work::{WORK_ROW, WorkRow, WorkState, index_key};
 use aruna_core::keyspaces::{
@@ -30,10 +31,9 @@ use aruna_core::structs::execution::job::local::{
 use aruna_core::structs::execution::job::record_rows::{
     OutboxEntry, PendingRecord, ProjectionCache,
 };
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, OpenOptions, Readable};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Every keyspace whose rows the report counts.
 const COUNTED_KEYSPACES: &[&str] = &[
@@ -171,9 +171,10 @@ pub async fn print_report(database_path: String) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Reads the database at `database_path` at `now_ms` and adds every section in turn.
+/// Reads the database at `database_path` at `now_ms` and adds every section in turn. It writes no
+/// records and creates no keyspace.
 pub(crate) fn build_report(database_path: &str, now_ms: u64) -> Result<Report, CliError> {
-    let database = Database::open(database_path)?;
+    let database = open_stopped(database_path, OpenOptions::new().read_only(true))?;
     let mut report = Report {
         database_path: database_path.to_string(),
         now_ms,
@@ -183,59 +184,24 @@ pub(crate) fn build_report(database_path: &str, now_ms: u64) -> Result<Report, C
     Ok(report)
 }
 
-/// The file Fjall writes when it creates a database and checks before it recovers one
-/// (`fjall::file::VERSION_MARKER`, which Fjall keeps private).
-const FJALL_MARKER: &str = "version";
-
-/// A stopped node's database, opened the way `explore` and `export` open it. The report writes no
-/// records and opens only keyspaces that exist, so it creates none.
-struct Database {
-    db: OptimisticTxDatabase,
-    existing: HashSet<String>,
-}
-
-impl Database {
-    /// Refuses a path without a Fjall database, which Fjall would otherwise create empty.
-    fn open(database_path: &str) -> Result<Self, ExplorerError> {
-        if !Path::new(database_path).join(FJALL_MARKER).is_file() {
-            return Err(ExplorerError::MissingDatabase(database_path.to_string()));
-        }
-        let db = OptimisticTxDatabase::builder(Path::new(database_path)).open()?;
-        let existing = (db.list_keyspace_names().iter())
-            .map(|name| name.as_ref().to_string())
-            .collect();
-        Ok(Self { db, existing })
-    }
-
-    fn keyspace(&self, name: &str) -> Result<Option<OptimisticTxKeyspace>, ExplorerError> {
-        match self.existing.contains(name) {
-            true => Ok(Some(
-                self.db.keyspace(name, KeyspaceCreateOptions::default)?,
-            )),
-            false => Ok(None),
-        }
-    }
-}
-
 /// Adds the "Job records" section.
 fn job_records(database: &Database, report: &mut Report) -> Result<(), CliError> {
     let now_ms = report.now_ms;
-    let snapshot = database.db.read_tx();
+    let snapshot = database.snapshot();
     let mut records = JobRecords::default();
 
     for name in COUNTED_KEYSPACES {
-        if let Some(keyspace) = database.keyspace(name)? {
-            records
-                .rows
-                .insert(name.to_string(), snapshot.len(&keyspace)? as u64);
+        if let Some(keyspace) = database.existing_keyspace(name)? {
+            let rows = count_rows(&snapshot, &keyspace)?;
+            records.rows.insert(name.to_string(), rows);
         }
     }
-    let jobs = database.keyspace(JOB_KEYSPACE)?;
-    let work = database.keyspace(PLUGIN_WORK_KEYSPACE)?;
+    let jobs = database.existing_keyspace(JOB_KEYSPACE)?;
+    let work = database.existing_keyspace(PLUGIN_WORK_KEYSPACE)?;
     if let Some(keyspace) = &jobs {
         count_jobs(&snapshot, keyspace, &mut records)?;
     }
-    if let Some(keyspace) = database.keyspace(COMPUTE_DEPARTURE_KEYSPACE)? {
+    if let Some(keyspace) = database.existing_keyspace(COMPUTE_DEPARTURE_KEYSPACE)? {
         records.discard.marker = snapshot.get(&keyspace, DISCARD_KEY)?.is_some();
         let contact = snapshot.get(&keyspace, LAST_CONTACT_KEY)?;
         records.discard.last_contact_ms = contact
@@ -243,7 +209,7 @@ fn job_records(database: &Database, report: &mut Report) -> Result<(), CliError>
             .map(u64::from_be_bytes);
     }
     let mut reserved = BTreeSet::new();
-    if let Some(keyspace) = database.keyspace(JOB_RESERVATION_KEYSPACE)? {
+    if let Some(keyspace) = database.existing_keyspace(JOB_RESERVATION_KEYSPACE)? {
         for entry in snapshot.iter(&keyspace) {
             let value = entry.value()?;
             let Ok(row) = postcard::from_bytes::<JobReservationRecord>(value.as_ref()) else {
@@ -258,7 +224,7 @@ fn job_records(database: &Database, report: &mut Report) -> Result<(), CliError>
             reserved.insert(row.job_id);
         }
     }
-    if let Some(keyspace) = database.keyspace(SCHEDULE_INDEX_KEYSPACE)? {
+    if let Some(keyspace) = database.existing_keyspace(SCHEDULE_INDEX_KEYSPACE)? {
         let holds = Holds {
             jobs: jobs.as_ref(),
             work: work.as_ref(),
@@ -266,7 +232,7 @@ fn job_records(database: &Database, report: &mut Report) -> Result<(), CliError>
         };
         count_schedule(&snapshot, &keyspace, &holds, now_ms, &mut records)?;
     }
-    if let Some(keyspace) = database.keyspace(FAMILY_RECORD_KEYSPACE)? {
+    if let Some(keyspace) = database.existing_keyspace(FAMILY_RECORD_KEYSPACE)? {
         for entry in snapshot.iter(&keyspace) {
             let key = entry.key()?;
             let kind = JobRecordKey::from_bytes(key.as_ref())
@@ -276,7 +242,7 @@ fn job_records(database: &Database, report: &mut Report) -> Result<(), CliError>
             bump(&mut records.families.records, kind);
         }
     }
-    if let Some(keyspace) = database.keyspace(FAMILY_PROJECTION_KEYSPACE)? {
+    if let Some(keyspace) = database.existing_keyspace(FAMILY_PROJECTION_KEYSPACE)? {
         for entry in snapshot.iter(&keyspace) {
             let value = entry.value()?;
             let state = match ProjectionCache::decode(value.as_ref()) {
@@ -288,7 +254,7 @@ fn job_records(database: &Database, report: &mut Report) -> Result<(), CliError>
             bump(&mut records.families.projections, state.to_string());
         }
     }
-    if let Some(keyspace) = database.keyspace(FAMILY_PENDING_KEYSPACE)? {
+    if let Some(keyspace) = database.existing_keyspace(FAMILY_PENDING_KEYSPACE)? {
         for entry in snapshot.iter(&keyspace) {
             let value = entry.value()?;
             records.families.pending += 1;
@@ -297,7 +263,7 @@ fn job_records(database: &Database, report: &mut Report) -> Result<(), CliError>
             }
         }
     }
-    if let Some(keyspace) = database.keyspace(FAMILY_OUTBOX_KEYSPACE)? {
+    if let Some(keyspace) = database.existing_keyspace(FAMILY_OUTBOX_KEYSPACE)? {
         for entry in snapshot.iter(&keyspace) {
             let value = entry.value()?;
             records.outbox.entries += 1;
@@ -319,7 +285,7 @@ fn job_records(database: &Database, report: &mut Report) -> Result<(), CliError>
             records.plugins.not_notified += u64::from(!row.notified);
         }
     }
-    if let Some(keyspace) = database.keyspace(PLUGIN_RUNS_KEYSPACE)? {
+    if let Some(keyspace) = database.existing_keyspace(PLUGIN_RUNS_KEYSPACE)? {
         for entry in snapshot.prefix(&keyspace, [RUN_ROW]) {
             let value = entry.value()?;
             let state = postcard::from_bytes::<PluginRun>(value.as_ref())
@@ -330,17 +296,27 @@ fn job_records(database: &Database, report: &mut Report) -> Result<(), CliError>
     report.add("Job records", &records)
 }
 
+/// Counts rows by their keys, since a row that cannot be read is an error and no row.
+fn count_rows(snapshot: &impl Readable, keyspace: &Keyspace) -> Result<u64, ExplorerError> {
+    let mut rows = 0;
+    for entry in snapshot.iter(keyspace) {
+        entry.key()?;
+        rows += 1;
+    }
+    Ok(rows)
+}
+
 /// The keyspaces the local prune holds read.
 struct Holds<'a> {
-    jobs: Option<&'a OptimisticTxKeyspace>,
-    work: Option<&'a OptimisticTxKeyspace>,
+    jobs: Option<&'a Keyspace>,
+    work: Option<&'a Keyspace>,
     /// Jobs whose reservation is not released yet.
     reserved: &'a BTreeSet<JobId>,
 }
 
 fn count_jobs(
     snapshot: &impl Readable,
-    jobs: &OptimisticTxKeyspace,
+    jobs: &Keyspace,
     records: &mut JobRecords,
 ) -> Result<(), ExplorerError> {
     for entry in snapshot.iter(jobs) {
@@ -357,7 +333,7 @@ fn count_jobs(
 
 fn count_schedule(
     snapshot: &impl Readable,
-    schedule: &OptimisticTxKeyspace,
+    schedule: &Keyspace,
     holds: &Holds<'_>,
     now_ms: u64,
     records: &mut JobRecords,
@@ -430,7 +406,7 @@ fn hold_reason(
 
 fn read_job(
     snapshot: &impl Readable,
-    jobs: &OptimisticTxKeyspace,
+    jobs: &Keyspace,
     key: &[u8],
 ) -> Result<Option<JobRecord>, ExplorerError> {
     Ok(snapshot

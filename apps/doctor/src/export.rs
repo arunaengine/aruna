@@ -5,6 +5,7 @@
 
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
+use crate::repair::node_layout::open_stopped;
 use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE};
 use aruna_core::structs::checksum::ChecksumAlgorithm;
 use aruna_core::structs::execution::source_access::DigestScope;
@@ -12,7 +13,7 @@ use aruna_core::structs::storage::blob::{
     BlobHeadKey, BlobVersion, BlobVersionState, CurrentVersionPointer, VersionKey,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, Readable};
+use commonstorage::{KeyspaceOptions, OpenOptions, Readable};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -55,11 +56,11 @@ fn export_rows(
     bucket: &str,
     target: &str,
 ) -> Result<ExportOutput, ExplorerError> {
-    let db = OptimisticTxDatabase::builder(Path::new(database_path)).open()?;
-    let heads = db.keyspace(BLOB_HEAD_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let versions = db.keyspace(BLOB_VERSIONS_KEYSPACE, KeyspaceCreateOptions::default)?;
+    let db = open_stopped(database_path, OpenOptions::new())?;
+    let heads = db.keyspace(BLOB_HEAD_KEYSPACE, KeyspaceOptions::default())?;
+    let versions = db.keyspace(BLOB_VERSIONS_KEYSPACE, KeyspaceOptions::default())?;
     std::fs::create_dir_all(target)?;
-    let read = db.read_tx();
+    let read = db.snapshot();
     let mut output = ExportOutput {
         bucket: bucket.to_string(),
         ..Default::default()

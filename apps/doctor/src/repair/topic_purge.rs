@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::node_layout::{refuse_newer, stored_layout};
+use super::node_layout::{open_stopped, refuse_newer, stored_layout};
 use super::topic_rows::{self, InfoRows};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
@@ -11,8 +11,8 @@ use aruna_core::keyspaces::{
     APPLIED_OPS_KEYSPACE, QUARANTINE_USAGE_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_QUARANTINE_KEYSPACE,
 };
 use aruna_core::structs::sync_quarantine::QUARANTINE_USAGE_KEY;
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, PersistMode};
-use irokle::{FjallStorage, Storage, TopicId};
+use commonstorage::{DatabaseKind, Durability, KeyspaceOptions, OpenOptions};
+use irokle::{DatabaseStorage, Storage, TopicId};
 use serde::Serialize;
 use std::path::Path;
 
@@ -58,18 +58,18 @@ fn purge_output(
         .parse::<TopicId>()
         .map_err(|error| ExplorerError::Refused(format!("topic id: {error}")))?;
     // Opening takes the store lock, so this refuses while the node runs.
-    let db = OptimisticTxDatabase::builder(Path::new(database_path)).open()?;
+    let db = open_stopped(database_path, OpenOptions::new())?;
     refuse_newer(stored_layout(&db)?)?;
     let realm_id = topic_rows::node_realm(&db)?
         .ok_or_else(|| ExplorerError::Refused("node has no realm".to_string()))?;
-    let held = sync_path.exists()
-        && FjallStorage::open(sync_path)?
+    let held = DatabaseKind::detect(sync_path)?.is_some()
+        && DatabaseStorage::from_database(open_stopped(sync_path, OpenOptions::new())?)?
             .topic_state(&topic)?
             .is_some();
-    let applied = db.keyspace(APPLIED_OPS_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let quarantine = db.keyspace(SYNC_QUARANTINE_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let usage = db.keyspace(QUARANTINE_USAGE_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let outbox = db.keyspace(SYNC_OUTBOX_KEYSPACE, KeyspaceCreateOptions::default)?;
+    let applied = db.keyspace(APPLIED_OPS_KEYSPACE, KeyspaceOptions::default())?;
+    let quarantine = db.keyspace(SYNC_QUARANTINE_KEYSPACE, KeyspaceOptions::default())?;
+    let usage = db.keyspace(QUARANTINE_USAGE_KEYSPACE, KeyspaceOptions::default())?;
+    let outbox = db.keyspace(SYNC_OUTBOX_KEYSPACE, KeyspaceOptions::default())?;
     let rows = InfoRows {
         applied: &applied,
         quarantine: &quarantine,
@@ -98,21 +98,20 @@ fn purge_output(
     if !apply {
         return Ok(output);
     }
-    let mut txn = db.write_tx()?.durability(Some(PersistMode::SyncAll));
+    let mut batch = db.batch().durability(Durability::SyncAll);
     for (keyspace, keys) in [
         (&applied, &cleanup.cursors),
         (&quarantine, &cleanup.quarantine),
         (&outbox, &cleanup.outbox),
     ] {
         for key in keys {
-            txn.remove(keyspace.clone(), key.clone());
+            batch.remove(keyspace, key.clone());
         }
     }
     if let Some(value) = &cleanup.usage {
-        txn.insert(usage.clone(), QUARANTINE_USAGE_KEY, value.clone());
+        batch.insert(&usage, QUARANTINE_USAGE_KEY, value.clone());
     }
-    txn.commit()?
-        .map_err(|_| ExplorerError::Refused("conflicted with a running node".to_string()))?;
+    batch.commit()?;
     // The node rows go first and durably, so an interrupted purge still finds the topic.
     if held {
         (output.ops_deleted, output.fanout_deleted) =
@@ -126,6 +125,7 @@ mod tests {
     use super::super::tests::{node_state, read, write};
     use super::super::topic_rows::tests::{genesis, node, outbox};
     use super::*;
+    use crate::tests::fixtures::open_database;
     use aruna_core::document::DocumentTarget;
     use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
     use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
@@ -162,7 +162,7 @@ mod tests {
         let purged = usage.sync_topic_id(REALM, &PlacementRef::NIL);
         let kept = info.sync_topic_id(REALM, &PlacementRef::NIL);
         {
-            let storage = FjallStorage::open(&sync).unwrap();
+            let storage = DatabaseStorage::from_database(open_database(&sync)).unwrap();
             genesis(&storage, purged);
             genesis(&storage, kept);
         }
@@ -200,7 +200,7 @@ mod tests {
     }
 
     fn topic_exists(store: &Store, topic_id: &TopicId) -> bool {
-        let storage = FjallStorage::open(&store.sync).unwrap();
+        let storage = DatabaseStorage::from_database(open_database(&store.sync)).unwrap();
         storage.topic_state(topic_id).unwrap().is_some()
     }
 
@@ -320,11 +320,11 @@ mod tests {
     #[test]
     fn refuses_running_node() {
         let store = two_topics();
-        let _running = OptimisticTxDatabase::builder(&store.path).open().unwrap();
+        let _running = open_database(&store.path);
 
         let error = run(&store, &store.purged.to_string(), true).unwrap_err();
 
-        assert!(matches!(error, ExplorerError::Fjall(fjall::Error::Locked)));
+        assert!(matches!(error, ExplorerError::InUse(_)), "{error}");
         assert!(topic_exists(&store, &store.purged));
     }
 }

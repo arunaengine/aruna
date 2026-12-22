@@ -131,9 +131,7 @@ impl LayoutView {
                 stored,
                 unread: None,
             },
-            Err(ExplorerError::Fjall(fjall::Error::Locked)) => {
-                Self::unread(RUNNING_NODE.to_string())
-            }
+            Err(ExplorerError::InUse(_)) => Self::unread(RUNNING_NODE.to_string()),
             Err(error) => Self::unread(error.to_string()),
         })
     }

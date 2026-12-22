@@ -2,7 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use commonstorage::DatabaseKind;
 use std::path::PathBuf;
 
 /// Operational CLI for inspecting, recovering and maintaining an Aruna node.
@@ -65,6 +66,9 @@ pub enum Commands {
     Import {
         snapshot_path: String,
         target_path: String,
+        /// Database to create: `fjall` or `sqlite`. The node needs the same `ARUNA_DATABASE`.
+        #[arg(long, default_value_t)]
+        database: DatabaseKind,
     },
     /// Write a consistent backup of the running node that uses `database_dir` to a new file,
     /// read from its `backup.sock` (Unix only). The node keeps serving while the backup runs.
@@ -101,6 +105,29 @@ pub enum Commands {
     Restore {
         backup_path: String,
         target_path: String,
+        /// Database to create: `fjall` or `sqlite`. The node needs the same `ARUNA_DATABASE`.
+        #[arg(long, default_value_t)]
+        database: DatabaseKind,
+    },
+    /// Copy a stopped node into a new folder on another database: its three stores, Git
+    /// repositories, open file server writes and full text index. Compares every row and file
+    /// before the new folder appears. Refuses while the node runs.
+    CopyDatabase {
+        /// Folder of the stopped node (`DATABASE_DIR`).
+        #[arg(long)]
+        from: PathBuf,
+        /// New folder for the copy; it must not exist, but its parent must.
+        #[arg(long)]
+        to: PathBuf,
+        /// Database of the copy: `fjall` or `sqlite`.
+        #[arg(long)]
+        database: DatabaseKind,
+        /// Document sync store (`DOCUMENT_SYNC_STORAGE_PATH`); defaults to `<from>/document-sync`.
+        #[arg(long)]
+        sync_path: Option<PathBuf>,
+        /// Craqle metadata store root (`CRAQLE_STORAGE_PATH`); defaults to `<from>/craqle`.
+        #[arg(long)]
+        craqle_path: Option<PathBuf>,
     },
     Iroh {
         #[command(subcommand)]
@@ -128,6 +155,20 @@ pub enum Commands {
         bucket: String,
         target_path: String,
     },
+    /// Write the stored rows of one database of a stopped node to a new file for other programs.
+    /// The file holds every secret of the node, such as its private key: keep it as safe as the
+    /// node. On Unix only its owner can read it. Refuses while the node runs.
+    ExportRaw {
+        /// Folder of the database: `DATABASE_DIR`, or in it `document-sync` or `craqle/store`.
+        database_path: PathBuf,
+        /// New file, for example `node.sqlite`.
+        target_path: PathBuf,
+        #[arg(long, value_enum, default_value_t = RawFormat::Sqlite)]
+        format: RawFormat,
+        /// Keyspace to write; repeat it for more. Without it all are written.
+        #[arg(long = "keyspace")]
+        keyspaces: Vec<String>,
+    },
     /// Print the node report, one section per subject; its first section counts job records.
     /// Writes no records and creates no keyspace; it opens the database like `explore` and
     /// `export`, so stop the node first.
@@ -135,6 +176,14 @@ pub enum Commands {
         #[arg(long)]
         database_path: String,
     },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum RawFormat {
+    /// One SQLite file with a table for each keyspace.
+    Sqlite,
+    /// One JSON object for each row, with keys and values in hex.
+    JsonLines,
 }
 
 #[derive(Subcommand, Debug)]

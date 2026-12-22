@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::tests::fixtures::open_database;
 use aruna_core::metadata::{MetadataBatch, MetadataBatchSource, MetadataEventPayload};
 use aruna_core::testing::batch_payload;
+use commonstorage::ErrorKind;
 use craqle::{
     AllowAllAuthorizer, CraqleIrokleOptions, CraqleNode, CraqleOptions, CraqleRequestDurability,
     CreateCrateRequest, GraphPolicy, SearchStorage,
@@ -145,10 +147,10 @@ fn signed(seed: u8) -> Irokle {
         .unwrap()
 }
 
-fn replica_irokle(path: &Path) -> Irokle<FjallStorage> {
+fn replica_irokle(path: &Path) -> Irokle<DatabaseStorage> {
     Irokle::builder()
         .with_signer(Ed25519Signer::from_bytes(&[REPLICA_SEED; 32]))
-        .with_fjall_path(path.join("document-sync"))
+        .with_database_path(DatabaseKind::default(), path.join("document-sync"))
         .unwrap()
         .build()
         .unwrap()
@@ -382,32 +384,22 @@ fn dry_run_reports() {
 /// Every key and value of the Craqle, sync and node stores, read without starting a node.
 fn store_state(path: &Path) -> BTreeMap<(String, Vec<u8>), Vec<u8>> {
     let mut state = BTreeMap::new();
-    let craqle = Database::builder(path.join("craqle").join("store"))
-        .open()
-        .unwrap();
-    for name in craqle.list_keyspace_names() {
-        let keyspace = craqle
-            .keyspace(&name, KeyspaceCreateOptions::default)
-            .unwrap();
+    let craqle = open_database(path.join("craqle").join("store"));
+    for name in craqle.keyspace_names().unwrap() {
+        let keyspace = craqle.keyspace(&name, KeyspaceOptions::default()).unwrap();
         for guard in keyspace.iter() {
             let (key, value) = guard.into_inner().unwrap();
-            state.insert((format!("craqle {}", &*name), key.to_vec()), value.to_vec());
+            state.insert((format!("craqle {name}"), key.to_vec()), value.to_vec());
         }
     }
     drop(craqle);
     for (label, store) in [("sync", path.join("document-sync")), ("node", path.into())] {
-        let db = OptimisticTxDatabase::builder(store).open().unwrap();
-        for name in db.list_keyspace_names() {
-            let keyspace = db
-                .inner()
-                .keyspace(&name, KeyspaceCreateOptions::default)
-                .unwrap();
+        let db = open_database(store);
+        for name in db.keyspace_names().unwrap() {
+            let keyspace = db.keyspace(&name, KeyspaceOptions::default()).unwrap();
             for guard in keyspace.iter() {
                 let (key, value) = guard.into_inner().unwrap();
-                state.insert(
-                    (format!("{label} {}", &*name), key.to_vec()),
-                    value.to_vec(),
-                );
+                state.insert((format!("{label} {name}"), key.to_vec()), value.to_vec());
             }
         }
     }
@@ -437,8 +429,11 @@ fn holds_store_locks() {
     let seen = locked.clone();
     BEFORE_WRITE.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
-            let craqle = Database::builder(&store).open().is_err();
-            seen.set((craqle, FjallStorage::open(&sync).is_err()));
+            let locked = |folder: &Path| {
+                let refused = Database::open_existing(folder, OpenOptions::new()).err();
+                refused.is_some_and(|error| error.kind() == ErrorKind::Locked)
+            };
+            seen.set((locked(&store), locked(&sync)));
         }));
     });
     request.apply = true;

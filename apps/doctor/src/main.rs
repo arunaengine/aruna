@@ -10,6 +10,7 @@ use crate::cli::{
     Cli, Commands, ExploreCommands, HeartbeatCommands, IrohCommands, MetadataCommands,
     PortalCommands, ReclaimCommands, TopicCommands, TopicsCommands,
 };
+use crate::copy::{CopyRequest, copy_database};
 use crate::error::{CliError, error_text};
 use crate::explorer::commands::{
     explore_entries, explore_keyspaces, print_node_state, print_topic_placements,
@@ -19,6 +20,7 @@ use crate::export::export_bucket;
 use crate::info::print_info;
 use crate::iroh_check::print_iroh_check;
 use crate::portal::update_portal;
+use crate::raw_export::{RawExport, export_raw};
 use crate::reclaim::{print_status as reclaim_status, seed_backend};
 use crate::repair::cursor_repair::{CursorRepair, repair_cursor};
 use crate::repair::floor_repair::repair_floor;
@@ -32,12 +34,14 @@ use std::process::ExitCode;
 mod backup;
 mod bundle;
 mod cli;
+mod copy;
 mod error;
 mod explorer;
 mod export;
 mod info;
 mod iroh_check;
 mod portal;
+mod raw_export;
 mod reclaim;
 mod repair;
 mod report;
@@ -149,7 +153,8 @@ async fn run_command() -> Result<(), CliError> {
         Commands::Import {
             snapshot_path,
             target_path,
-        } => import(snapshot_path, target_path).await?,
+            database,
+        } => import(snapshot_path, target_path, database).await?,
         Commands::Backup {
             database_dir,
             target_path,
@@ -179,7 +184,24 @@ async fn run_command() -> Result<(), CliError> {
         Commands::Restore {
             backup_path,
             target_path,
-        } => restore(backup_path, target_path).await?,
+            database,
+        } => restore(backup_path, target_path, database).await?,
+        Commands::CopyDatabase {
+            from,
+            to,
+            database,
+            sync_path,
+            craqle_path,
+        } => {
+            copy_database(CopyRequest {
+                from,
+                to,
+                kind: database,
+                sync_path,
+                craqle_path,
+            })
+            .await?
+        }
         Commands::Iroh { command } => match command {
             IrohCommands::Check {
                 info_url,
@@ -216,6 +238,20 @@ async fn run_command() -> Result<(), CliError> {
             bucket,
             target_path,
         } => export_bucket(database_path, bucket, target_path).await?,
+        Commands::ExportRaw {
+            database_path,
+            target_path,
+            format,
+            keyspaces,
+        } => {
+            export_raw(RawExport {
+                database_path,
+                target_path,
+                format,
+                keyspaces,
+            })
+            .await?
+        }
         Commands::Report { database_path } => print_report(database_path).await?,
     };
 

@@ -29,10 +29,10 @@ blake3 = { workspace = true }
 byteview = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
+commonstorage = { workspace = true, features = ["tools"] }
 craqle = { workspace = true }
 dotenvy = { workspace = true }
 ed25519-dalek = { workspace = true }
-fjall = { workspace = true }
 hex = { workspace = true }
 iroh = { workspace = true }
 irokle = { workspace = true }

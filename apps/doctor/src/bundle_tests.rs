@@ -5,7 +5,7 @@
 use super::{BundleSources, CONFIG_KEYSPACE, CONTENT_KEYSPACE, MANIFEST_KEYSPACE, write_bundle};
 use crate::backup::restore_backup;
 use crate::tests::fixtures::{BUCKET, OBJECT_DATA, OBJECT_KEY};
-use crate::tests::fixtures::{env_lock, node_env, seed_node, start_node};
+use crate::tests::fixtures::{env_lock, node_env, open_database, seed_node, start_node};
 use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
 use aruna_core::structs::identity::node_state::{
     BootOrigin, PersistedNodeIdentity, PersistedNodeState, PersistedNodeStatus,
@@ -15,26 +15,22 @@ use aruna_core::testing::EnvGuard;
 use aruna_ops_data::s3::access::get::GetAccessOperation;
 use aruna_ops_data::s3::object::get::{GetObjectInput, GetObjectOperation};
 use aruna_runner::driver::drive;
-use aruna_storage::snapshot::{SnapshotError, SnapshotReader, SnapshotRecord, SnapshotWriter};
+use commonstorage::backup::{BackupError, BackupReader, BackupRecord, BackupWriter};
+use commonstorage::{Database, DatabaseKind, Durability, KeyspaceOptions, Readable};
 use craqle::CraqleNode;
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, Readable};
 use futures_util::StreamExt;
 use std::path::Path;
 
 const NODE_SECRET: [u8; 32] = [7; 32];
 const BLOB: &[u8] = b"stored object bytes";
 
-fn insert(db: &fjall::Database, keyspace: &str, key: &[u8], value: &[u8]) {
-    let keyspace = db
-        .keyspace(keyspace, KeyspaceCreateOptions::default)
-        .unwrap();
+pub(crate) fn insert(db: &Database, keyspace: &str, key: &[u8], value: &[u8]) {
+    let keyspace = db.keyspace(keyspace, KeyspaceOptions::default()).unwrap();
     keyspace.insert(key, value).unwrap();
 }
 
-fn read_value(db: &fjall::Database, keyspace: &str, key: &[u8]) -> Option<Vec<u8>> {
-    let keyspace = db
-        .keyspace(keyspace, KeyspaceCreateOptions::default)
-        .unwrap();
+fn read_value(db: &Database, keyspace: &str, key: &[u8]) -> Option<Vec<u8>> {
+    let keyspace = db.keyspace(keyspace, KeyspaceOptions::default()).unwrap();
     let value = db.snapshot().get(&keyspace, key).unwrap();
     value.map(|value| value.to_vec())
 }
@@ -57,21 +53,14 @@ fn identity() -> Vec<u8> {
 
 /// A stopped node below `root`: its three stores with an identity record, a Git repository,
 /// local blobs, `.env` and `backends.toml`.
-fn stopped_node(root: &Path) -> BundleSources {
+pub(crate) fn stopped_node(root: &Path) -> BundleSources {
     let data = root.join("data");
-    let main = OptimisticTxDatabase::builder(&data).open().unwrap();
-    insert(
-        main.inner(),
-        NODE_STATE_KEYSPACE,
-        NODE_STATE_KEY,
-        &identity(),
-    );
-    insert(main.inner(), "bundle-test", b"key", b"main");
-    let sync = OptimisticTxDatabase::builder(data.join("document-sync"))
-        .open()
-        .unwrap();
-    irokle::FjallStorage::from_database(sync.clone()).unwrap();
-    insert(sync.inner(), "bundle-test", b"key", b"sync");
+    let main = open_database(&data);
+    insert(&main, NODE_STATE_KEYSPACE, NODE_STATE_KEY, &identity());
+    insert(&main, "bundle-test", b"key", b"main");
+    let sync = open_database(data.join("document-sync"));
+    irokle::DatabaseStorage::from_database(sync.clone()).unwrap();
+    insert(&sync, "bundle-test", b"key", b"sync");
     let metadata = CraqleNode::open(data.join("craqle")).unwrap();
     insert(
         &metadata.store_database(),
@@ -99,7 +88,7 @@ fn stopped_node(root: &Path) -> BundleSources {
 }
 
 /// Whether `dir` holds a restore staging folder or a partial bundle file.
-fn leftovers(dir: &Path) -> bool {
+pub(crate) fn leftovers(dir: &Path) -> bool {
     std::fs::read_dir(dir).unwrap().any(|entry| {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         name.starts_with(".restore-") || name.ends_with(".partial")
@@ -115,25 +104,17 @@ fn restores_whole_node() {
     assert_eq!(bytes, std::fs::metadata(&file).unwrap().len());
 
     let target = dir.path().join("restored");
-    let restored = restore_backup(&file, &target).unwrap();
+    let restored = restore_backup(&file, &target, DatabaseKind::default()).unwrap();
     assert!(restored.bundle);
     assert_eq!(restored.stats, stats);
     assert!(!leftovers(dir.path()));
 
-    let main = OptimisticTxDatabase::builder(&target).open().unwrap();
-    let state = read_value(main.inner(), NODE_STATE_KEYSPACE, NODE_STATE_KEY);
+    let main = open_database(&target);
+    let state = read_value(&main, NODE_STATE_KEYSPACE, NODE_STATE_KEY);
     assert_eq!(state, Some(identity()), "the identity record and its keys");
-    assert_eq!(
-        read_value(main.inner(), "bundle-test", b"key").unwrap(),
-        b"main"
-    );
-    let sync = OptimisticTxDatabase::builder(target.join("document-sync"))
-        .open()
-        .unwrap();
-    assert_eq!(
-        read_value(sync.inner(), "bundle-test", b"key").unwrap(),
-        b"sync"
-    );
+    assert_eq!(read_value(&main, "bundle-test", b"key").unwrap(), b"main");
+    let sync = open_database(target.join("document-sync"));
+    assert_eq!(read_value(&sync, "bundle-test", b"key").unwrap(), b"sync");
     let metadata = CraqleNode::open(target.join("craqle")).unwrap();
     let value = read_value(&metadata.store_database(), "bundle-test", b"key");
     assert_eq!(value.unwrap(), b"metadata");
@@ -162,13 +143,11 @@ fn restores_whole_node() {
 fn refuses_running_node() {
     let dir = tempfile::tempdir().unwrap();
     let sources = stopped_node(dir.path());
-    let running = OptimisticTxDatabase::builder(&sources.database_dir)
-        .open()
-        .unwrap();
+    let running = open_database(&sources.database_dir);
     let file = dir.path().join("node.bundle");
     let refused = write_bundle(&sources, &file);
     assert!(
-        matches!(&refused, Err(SnapshotError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock),
+        matches!(&refused, Err(BackupError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock),
         "{refused:?}"
     );
     assert!(!file.exists() && !leftovers(dir.path()));
@@ -184,17 +163,15 @@ fn refuses_retained_checkpoint() {
 
     let dir = tempfile::tempdir().unwrap();
     let sources = stopped_node(dir.path());
-    let main = OptimisticTxDatabase::builder(&sources.database_dir)
-        .open()
-        .unwrap();
+    let main = open_database(&sources.database_dir);
     let stage = VfsKey::RetainedStage(BucketScope::new("photos", 1), ulid::Ulid::from(9_u128));
     let stage = stage.to_bytes().unwrap();
-    insert(main.inner(), NFS_STATE_KEYSPACE, &stage, b"stage");
+    insert(&main, NFS_STATE_KEYSPACE, &stage, b"stage");
     drop(main);
     let file = dir.path().join("node.bundle");
     let refused = write_bundle(&sources, &file);
     assert!(
-        matches!(&refused, Err(SnapshotError::Io(error)) if error.to_string().contains("(count 1)")),
+        matches!(&refused, Err(BackupError::Io(error)) if error.to_string().contains("(count 1)")),
         "{refused:?}"
     );
     assert!(!file.exists() && !leftovers(dir.path()));
@@ -202,23 +179,23 @@ fn refuses_retained_checkpoint() {
 
 /// `bytes` written again without the section `skip`, with the manifest naming `node` if given.
 fn rewrite(bytes: &[u8], skip: &str, node: Option<&[u8]>) -> Vec<u8> {
-    let mut reader = SnapshotReader::new(bytes).unwrap();
-    let mut writer = SnapshotWriter::new(Vec::new(), 1).unwrap();
+    let mut reader = BackupReader::new(bytes).unwrap();
+    let mut writer = BackupWriter::new(Vec::new(), 1).unwrap();
     let mut section = String::new();
     while let Some(record) = reader.next_record().unwrap() {
         match record {
-            SnapshotRecord::Keyspace(name) => {
+            BackupRecord::Keyspace(name) => {
                 section = name;
                 if section != skip {
                     writer.begin_keyspace(&section).unwrap();
                 }
             }
             _ if section == skip => {}
-            SnapshotRecord::Entry { key, value } if section == MANIFEST_KEYSPACE => {
+            BackupRecord::Entry { key, value } if section == MANIFEST_KEYSPACE => {
                 writer.entry(&key, node.unwrap_or(&value)).unwrap();
             }
-            SnapshotRecord::Entry { key, value } => writer.entry(&key, &value).unwrap(),
-            SnapshotRecord::EndKeyspace => writer.end_keyspace().unwrap(),
+            BackupRecord::Entry { key, value } => writer.entry(&key, &value).unwrap(),
+            BackupRecord::EndKeyspace => writer.end_keyspace().unwrap(),
         }
     }
     writer.finish().unwrap().0
@@ -248,13 +225,16 @@ fn rejects_damaged_bundles() {
         let file = dir.path().join(format!("{name}.bundle"));
         std::fs::write(&file, bytes).unwrap();
         let target = dir.path().join("restored");
-        assert!(restore_backup(&file, &target).is_err(), "{name} restored");
+        assert!(
+            restore_backup(&file, &target, DatabaseKind::default()).is_err(),
+            "{name} restored"
+        );
         assert!(!target.exists(), "{name} published a target");
         assert!(!leftovers(dir.path()), "{name} left a staging folder");
     }
     let file = dir.path().join("whole.bundle");
     std::fs::write(&file, rewrite(&bytes, "", None)).unwrap();
-    restore_backup(&file, &dir.path().join("restored")).unwrap();
+    restore_backup(&file, &dir.path().join("restored"), DatabaseKind::default()).unwrap();
 }
 
 const CHILD_ENV: &str = "ARUNA_DOCTOR_BUNDLE_CHILD";
@@ -283,21 +263,17 @@ async fn child_seeds_node() {
     let metadata = CraqleNode::open(craqle).unwrap();
     let store = metadata.store_database();
     insert(&store, "bundle-test", b"key", b"metadata");
-    store.persist(fjall::PersistMode::SyncAll).unwrap();
+    store.sync(Durability::SyncAll).unwrap();
     std::fs::write(Path::new(&dir).join("seeded"), facts).unwrap();
 }
 
-// A node restored into a fresh directory keeps its identity, opens its stored credentials with
-// the restored key and serves its object, while the source directories are gone.
-#[tokio::test]
-async fn restored_node_serves() {
-    let _guard = env_lock().lock().await;
-    let dir = tempfile::tempdir().unwrap();
-    let (source, blobs) = (dir.path().join("source"), dir.path().join("blobs"));
+/// Seeds a node in `source` and `blobs` below `dir` through [`child_seeds_node`] and answers what
+/// the child recorded. The caller holds the environment lock.
+pub(crate) fn seed_stopped(dir: &Path, source: &Path, blobs: &Path) -> String {
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", CHILD_TEST, "--nocapture"])
-        .env(CHILD_ENV, dir.path())
-        .envs(node_env(&source, &blobs))
+        .env(CHILD_ENV, dir)
+        .envs(node_env(source, blobs))
         .output()
         .unwrap();
     assert!(
@@ -305,30 +281,16 @@ async fn restored_node_serves() {
         "{}",
         String::from_utf8_lossy(&child.stderr)
     );
-    let facts = std::fs::read_to_string(dir.path().join("seeded")).unwrap();
+    std::fs::read_to_string(dir.join("seeded")).unwrap()
+}
+
+/// Starts the node `env` names and checks that it keeps the identity in `facts`, opens its stored
+/// credentials and serves its object. The caller holds the environment lock.
+pub(crate) async fn check_serves(env: &[(&str, String)], facts: &str) {
     let [access_key, secret_hash, node_id] = facts.lines().collect::<Vec<_>>()[..] else {
         panic!("the child records three facts");
     };
-
-    std::fs::write(dir.path().join(".env"), "DATABASE_DIR=/data\n").unwrap();
-    let sources = BundleSources {
-        database_dir: source.clone(),
-        sync_path: source.join("document-sync"),
-        craqle_path: source.join("craqle"),
-        content_dir: blobs.clone(),
-        env_file: dir.path().join(".env"),
-        backends_file: None,
-    };
-    let file = dir.path().join("node.bundle");
-    write_bundle(&sources, &file).unwrap();
-    std::fs::remove_dir_all(&source).unwrap();
-    std::fs::remove_dir_all(&blobs).unwrap();
-    let target = dir.path().join("restored");
-    assert!(restore_backup(&file, &target).unwrap().bundle);
-    // Stored blob locations name the blob folder, so the blobs return to `CONTENT_DIR`.
-    std::fs::rename(target.join("blobstore"), &blobs).unwrap();
-
-    let _env = EnvGuard::set(&node_env(&target, &blobs));
+    let _env = EnvGuard::set(env);
     let node = start_node().await;
     assert_eq!(node.config.node_id.to_string(), node_id);
     let context = node.context.as_ref();
@@ -362,6 +324,40 @@ async fn restored_node_serves() {
     }
     assert_eq!(read, OBJECT_DATA);
     node.stop().await;
+}
+
+// A node restored into a fresh directory keeps its identity, opens its stored credentials with
+// the restored key and serves its object, while the source directories are gone.
+#[tokio::test]
+async fn restored_node_serves() {
+    let _guard = env_lock().lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (source, blobs) = (dir.path().join("source"), dir.path().join("blobs"));
+    let facts = seed_stopped(dir.path(), &source, &blobs);
+
+    std::fs::write(dir.path().join(".env"), "DATABASE_DIR=/data\n").unwrap();
+    let sources = BundleSources {
+        database_dir: source.clone(),
+        sync_path: source.join("document-sync"),
+        craqle_path: source.join("craqle"),
+        content_dir: blobs.clone(),
+        env_file: dir.path().join(".env"),
+        backends_file: None,
+    };
+    let file = dir.path().join("node.bundle");
+    write_bundle(&sources, &file).unwrap();
+    std::fs::remove_dir_all(&source).unwrap();
+    std::fs::remove_dir_all(&blobs).unwrap();
+    let target = dir.path().join("restored");
+    assert!(
+        restore_backup(&file, &target, DatabaseKind::default())
+            .unwrap()
+            .bundle
+    );
+    // Stored blob locations name the blob folder, so the blobs return to `CONTENT_DIR`.
+    std::fs::rename(target.join("blobstore"), &blobs).unwrap();
+
+    check_serves(&node_env(&target, &blobs), &facts).await;
     let metadata = CraqleNode::open(target.join("craqle")).unwrap();
     let value = read_value(&metadata.store_database(), "bundle-test", b"key");
     assert_eq!(value.unwrap(), b"metadata");
@@ -377,7 +373,7 @@ fn rejects_empty_mount() {
 
     let file = dir.path().join("node.bundle");
     assert!(write_bundle(&sources, &file).is_err());
-    assert!(!empty_sync.join("version").exists());
+    assert_eq!(DatabaseKind::detect(&empty_sync).unwrap(), None);
     assert!(!file.exists());
 }
 
@@ -389,7 +385,7 @@ fn rejects_nested_target() {
 
     let error = write_bundle(&sources, &file).expect_err("nested target must be rejected");
     assert!(
-        matches!(error, SnapshotError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
+        matches!(error, BackupError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
         "unexpected error: {error}"
     );
     assert!(!leftovers(&sources.content_dir));
@@ -400,17 +396,14 @@ fn bundles_moved_stores() {
     let dir = tempfile::tempdir().unwrap();
     let mut sources = stopped_node(dir.path());
     insert(
-        OptimisticTxDatabase::builder(&sources.sync_path)
-            .open()
-            .unwrap()
-            .inner(),
+        &open_database(&sources.sync_path),
         "bundle-test",
         b"state",
         b"stale",
     );
     let moved_sync = dir.path().join("moved-sync");
-    let sync = OptimisticTxDatabase::builder(&moved_sync).open().unwrap();
-    insert(sync.inner(), "bundle-test", b"state", b"fresh-sync");
+    let sync = open_database(&moved_sync);
+    insert(&sync, "bundle-test", b"state", b"fresh-sync");
     drop(sync);
     let moved_craqle = dir.path().join("moved-craqle");
     let metadata = CraqleNode::open(&moved_craqle).unwrap();
@@ -428,12 +421,14 @@ fn bundles_moved_stores() {
     write_bundle(&sources, &file).unwrap();
 
     let target = dir.path().join("restored");
-    assert!(restore_backup(&file, &target).unwrap().bundle);
-    let sync = OptimisticTxDatabase::builder(target.join("document-sync"))
-        .open()
-        .unwrap();
+    assert!(
+        restore_backup(&file, &target, DatabaseKind::default())
+            .unwrap()
+            .bundle
+    );
+    let sync = open_database(target.join("document-sync"));
     assert_eq!(
-        read_value(sync.inner(), "bundle-test", b"state").unwrap(),
+        read_value(&sync, "bundle-test", b"state").unwrap(),
         b"fresh-sync"
     );
     let metadata = CraqleNode::open(target.join("craqle")).unwrap();
@@ -458,7 +453,7 @@ fn rejects_dangling_git() {
     let file = dir.path().join("node.bundle");
     let error = write_bundle(&sources, &file).expect_err("dangling git symlink must fail");
     assert!(
-        matches!(error, SnapshotError::Io(ref io) if io.kind() == std::io::ErrorKind::Unsupported),
+        matches!(error, BackupError::Io(ref io) if io.kind() == std::io::ErrorKind::Unsupported),
         "unexpected error: {error}"
     );
     assert!(!file.exists());
