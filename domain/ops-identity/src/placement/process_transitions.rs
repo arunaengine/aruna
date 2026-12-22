@@ -22,11 +22,10 @@ use aruna_core::placement::transition::{
     TransitionRequest, expansion_buckets, holders_in_map, plan_transition,
 };
 use aruna_core::rows::{PrefixPages, read_row};
-use aruna_core::structs::execution::job::family::JobRecordKey;
 use aruna_core::structs::execution::job::record_keys::handover_key;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
-use aruna_core::structs::placement::record::{PlacementRef, shard_for_subject};
+use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::placement::transition::{
     PlacementTransition, ProofClaim, TransitionLimits, TransitionStatus,
 };
@@ -39,7 +38,7 @@ use crate::document_repository::{GetConfigError, GetConfigOperation};
 use crate::placement::mutation::PlacementMutationOperation;
 use crate::realm::mutate_placement::{
     CONFLICT_ATTEMPTS, MutatePlacementConfig, MutatePlacementError, MutatePlacementOperation,
-    RealmPlacementMutation, is_management,
+    RealmPlacementMutation, is_management, record_shard,
 };
 use crate::shard::pull::PullTopicsOperation;
 use crate::shard::verify::ConvergeOperation;
@@ -569,12 +568,8 @@ impl Operation for FamilyBlockerOperation {
             self.pages = Some(pages);
             return Ok(Next::Call(call));
         };
-        let waits = pages.take(result)?.iter().any(|(key, _)| {
-            JobRecordKey::from_bytes(key).is_ok_and(|key| {
-                let subject = &key.family.submission_id.0;
-                shard_for_subject(subject, self.shard_count) == self.shard
-            })
-        });
+        let waits = (pages.take(result)?.iter())
+            .any(|(key, _)| record_shard(key, self.shard_count) == Some(self.shard));
         if waits {
             return Ok(Next::Done(Some(DrainBlocker::FamilyRow)));
         }
