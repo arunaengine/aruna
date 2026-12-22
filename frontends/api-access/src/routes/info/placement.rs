@@ -582,7 +582,8 @@ management node serves the call and every other node relays it to one.
 - `restart_transition` is for a transition that no longer makes progress; `stalled_buckets` and
   `overdue` are hints, since a slow transition raises them too. It starts the running transition of
   the strategy once more, towards the same holders for the buckets that have not moved yet, with new
-  write fences. The stuck one is aborted once they have moved. It cannot replace a holder that is gone.
+  write fences. Once they have moved, the one of the two that is still unfinished is aborted. It
+  cannot replace a holder that is gone.
 - The whole strategy set after the change is returned, so a client never has to re-read to learn
   the new state.
 - The change is written to the replicated realm configuration: it is durable here when the response
