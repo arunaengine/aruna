@@ -1,26 +1,14 @@
-# Shared Rust setup: the pinned toolchain, the mold linker and the build cache.
+# Shared Rust setup: the pinned toolchain, the mold linker and the kache build cache.
 # Copyright (c) 2026 The Aruna Contributors
 # SPDX-License-Identifier: MIT or Apache-2.0
 
 name: Set up Rust
-description: Toolchain from rust-toolchain.toml, mold for .cargo/config.toml and the Rust cache.
+description: Toolchain from rust-toolchain.toml, mold for .cargo/config.toml and the build cache.
 inputs:
-  shared-key:
-    description: Cache key shared by jobs that build the same artifacts; empty keys by job.
+  cache:
+    description: Name of the build cache, which rust-save keeps under the same name; empty for none.
     required: false
     default: ""
-  save:
-    description: Save the Rust cache on main; set false when another job owns the same shared-key.
-    required: false
-    default: "true"
-  workspaces:
-    description: Cargo workspaces to cache, as rust-cache takes them; empty caches the root one.
-    required: false
-    default: ""
-outputs:
-  cache-hit:
-    description: Whether the Rust cache was restored from an exact key match.
-    value: ${{ steps.cache.outputs.cache-hit }}
 runs:
   using: composite
   steps:
@@ -47,12 +35,51 @@ runs:
         done
         exit 1
 
-    # Pull requests restore the caches of main and never save their own, so the
-    # repository stays below the cache limit and main's caches are not evicted.
-    - name: Cache Rust build artifacts
-      id: cache
-      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+    # kache runs in front of rustc and takes each crate, our own ones too, from its store when no
+    # input changed. The action's own upload is off: it saves nothing while Cargo.lock is unchanged.
+    - name: Install kache
+      if: inputs.cache != ''
+      continue-on-error: true
+      uses: kunobi-ninja/kache-action@66f8e9fa2c4dc1d4e3e1b2018a2cd8161ae41288 # v1
       with:
-        shared-key: ${{ inputs.shared-key }}
-        workspaces: ${{ inputs.workspaces }}
-        save-if: ${{ inputs.save == 'true' && github.ref == 'refs/heads/main' }}
+        version: 2.5.1
+        github-cache: "false"
+        cache-dir: ${{ runner.temp }}/kache
+        max-size: 40GB
+        pr-comment: "false"
+
+    # Pull requests read the caches of main and never save their own.
+    - name: Restore the build cache
+      if: inputs.cache != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/kache.tar.zst
+        key: kache-${{ inputs.cache }}-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: kache-${{ inputs.cache }}-${{ runner.os }}-
+
+    # The daemon records which entries a build uses; rust-save drops the others. Linked programs take
+    # half of the space and change with nearly every commit, so they are left out.
+    - name: Unpack the build cache
+      if: inputs.cache != ''
+      shell: bash
+      run: |
+        # Without a working kache the build runs as if there were none.
+        if ! kache --version; then
+          echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          exit 0
+        fi
+        cd "$RUNNER_TEMP"
+        mkdir -p kache
+        if [ -f kache.tar.zst ]; then
+          zstd -dc --long=27 kache.tar.zst | tar -xf - -C kache || { rm -rf kache; mkdir kache; }
+          rm kache.tar.zst
+        fi
+        kache daemon start || true
+        echo "USE_KACHE=1" >> "$GITHUB_ENV"
+        echo "KACHE_CACHE_EXECUTABLES=0" >> "$GITHUB_ENV"
+        # A single Cargo build needs no pacing between builds.
+        echo "KACHE_SCHEDULER=0" >> "$GITHUB_ENV"
+        # Nobody reads what a pull request would store, so it stores no result.
+        if [ "$GITHUB_REF" != refs/heads/main ]; then
+          echo "KACHE_MIN_STORE_COMPILE_MS=99999999" >> "$GITHUB_ENV"
+        fi
