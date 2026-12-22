@@ -52,6 +52,8 @@ pub struct PlanRows {
     wanted: BTreeSet<(KeySpace, Key)>,
     scans: BTreeMap<ScanRequest, Vec<(Key, Value)>>,
     wanted_scan: Option<ScanRequest>,
+    /// Changes earlier plans of the same run decided; a deleted row is `None`.
+    staged: BTreeMap<(KeySpace, Key), Option<Value>>,
     now_ms: u64,
     /// The realm config decoded from its row; decoding checks every node key, so replays reuse it.
     config: Option<(Value, RealmConfigDocument)>,
@@ -86,6 +88,31 @@ impl PlanRows {
         Ok(config)
     }
 
+    /// Starts a run of plans that change rows together; each replay starts the run again.
+    pub fn start_run(&mut self) {
+        self.staged.clear();
+    }
+
+    /// Shows the changes of one plan to the later plans of its run. Single reads see them, range
+    /// reads do not.
+    pub fn stage(&mut self, deletes: Vec<(KeySpace, Key)>, writes: Vec<(KeySpace, Key, Value)>) {
+        let deletes = deletes.into_iter().map(|row| (row, None));
+        let writes = (writes.into_iter()).map(|(space, key, value)| ((space, key), Some(value)));
+        self.staged.extend(deletes.chain(writes));
+    }
+
+    /// Ends the run with the last state of each row its plans changed, as deletes and writes.
+    pub fn end_run(&mut self) -> (Vec<(KeySpace, Key)>, Vec<(KeySpace, Key, Value)>) {
+        let (mut deletes, mut writes) = (Vec::new(), Vec::new());
+        for ((space, key), value) in std::mem::take(&mut self.staged) {
+            match value {
+                Some(value) => writes.push((space, key, value)),
+                None => deletes.push((space, key)),
+            }
+        }
+        (deletes, writes)
+    }
+
     /// The row, or a stop that asks for it and for every row wanted before.
     pub fn read(
         &mut self,
@@ -93,6 +120,9 @@ impl PlanRows {
         key: impl Into<Key>,
     ) -> Result<Option<Value>, NeedsRows> {
         let row = (space, key.into());
+        if let Some(value) = self.staged.get(&row) {
+            return Ok(value.clone());
+        }
         match self.known.get(&row) {
             Some(value) => Ok(value.clone()),
             None => {

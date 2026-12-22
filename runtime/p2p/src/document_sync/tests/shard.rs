@@ -414,7 +414,8 @@ async fn advance_holds_reconcile() {
             {
                 let gated = matches!(
                     &effect,
-                    StorageEffect::Read { key_space, .. } if *key_space == APPLIED_OPS_KEYSPACE
+                    StorageEffect::BatchRead { reads, txn_id: Some(_) }
+                        if reads.iter().any(|(space, _)| *space == APPLIED_OPS_KEYSPACE)
                 ) && armed.swap(false, Ordering::AcqRel);
                 let Event::Storage(event) = runtime.block_on(real.send_storage_effect(effect))
                 else {
@@ -509,23 +510,17 @@ async fn advance_holds_reconcile() {
         }
     });
     admission.await.expect("the advance reads its cursor");
-    assert!(
-        service.reconcile_lock.try_lock().is_err(),
-        "the advance reads its cursor under the reconcile lock"
-    );
-    let reconcile = tokio::spawn({
-        let service = service.clone();
-        async move { service.reconcile_document_topics([topic_id]).await }
-    });
+    // The reconcile runs to its end while the advance still waits for its read, so the advance
+    // commits over a moved cursor and has to run again.
+    service
+        .reconcile_document_topics([topic_id])
+        .await
+        .expect("a reconcile never waits for an advance");
     release.send(()).expect("the proxy holds the read");
     advance
         .await
         .expect("advance task ends")
         .expect("cursor advance succeeds");
-    reconcile
-        .await
-        .expect("reconcile task ends")
-        .expect("reconcile succeeds");
 
     let cursor = read_test_cursor(&real, topic_id)
         .await

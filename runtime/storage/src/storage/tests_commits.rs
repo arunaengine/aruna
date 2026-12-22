@@ -1,0 +1,179 @@
+//! Tests that commits waiting together share one sync and keep their order and answers.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use std::future::Future;
+use std::pin::Pin;
+
+use aruna_core::effects::StorageEffect;
+use aruna_core::errors::StorageError;
+use aruna_core::events::{Event, StorageEvent};
+use tempfile::tempdir;
+use ulid::Ulid;
+
+use super::handle::{EffectHandle, StorageHandle, StorageReceivers};
+use super::persistence::FjallPersistPolicy;
+use super::tests::{poll_queued, worker};
+use super::worker::{FjallStorage, SlowQueueAggregator};
+
+const SPACE: &str = "grouped";
+
+type Answer<'a> = Pin<Box<dyn Future<Output = Event> + 'a>>;
+
+fn write(key: &str, txn_id: Ulid) -> StorageEffect {
+    StorageEffect::Write {
+        key_space: SPACE,
+        key: key.as_bytes().to_vec().into(),
+        value: b"value".to_vec().into(),
+        txn_id: Some(txn_id),
+    }
+}
+
+fn read(key: &str, txn_id: Option<Ulid>) -> StorageEffect {
+    StorageEffect::Read {
+        key_space: SPACE,
+        key: key.as_bytes().to_vec().into(),
+        txn_id,
+    }
+}
+
+/// Queues `effect` without serving it.
+async fn queue(handle: &StorageHandle, effect: StorageEffect) -> Answer<'_> {
+    let mut answer = Box::pin(handle.send_storage_effect(effect));
+    poll_queued(&mut answer).await;
+    answer
+}
+
+async fn commit(handle: &StorageHandle, txn_id: Ulid) -> Answer<'_> {
+    queue(handle, StorageEffect::CommitTransaction { txn_id }).await
+}
+
+fn waiting(receivers: &StorageReceivers) -> Vec<EffectHandle> {
+    std::iter::from_fn(|| receivers.foreground.try_recv().ok()).collect()
+}
+
+fn serve(storage: &mut FjallStorage, items: Vec<EffectHandle>) {
+    for item in items {
+        storage.process_single(item, &mut SlowQueueAggregator::default());
+    }
+}
+
+/// Runs one effect to its answer.
+async fn run(
+    storage: &mut FjallStorage,
+    (handle, receivers): (&StorageHandle, &StorageReceivers),
+    effect: StorageEffect,
+) -> StorageEvent {
+    let answer = queue(handle, effect).await;
+    serve(storage, waiting(receivers));
+    let Event::Storage(event) = answer.await else {
+        panic!("storage answers with a storage event");
+    };
+    event
+}
+
+async fn begin(storage: &mut FjallStorage, node: (&StorageHandle, &StorageReceivers)) -> Ulid {
+    let start = StorageEffect::StartTransaction { read: false };
+    match run(storage, node, start).await {
+        StorageEvent::TransactionStarted { txn_id } => txn_id,
+        other => panic!("the transaction starts: {other:?}"),
+    }
+}
+
+fn committed(event: Event) -> u64 {
+    match event {
+        Event::Storage(StorageEvent::TransactionCommitted { sequence, .. }) => sequence,
+        other => panic!("the transaction commits: {other:?}"),
+    }
+}
+
+// Commits that wait together run in their order before the effects between them, each with its
+// own answer, and a commit that lost a conflict to an earlier one of the group says so.
+#[tokio::test]
+async fn waiting_commits_group() {
+    let dir = tempdir().unwrap();
+    let (handle, receivers) = StorageHandle::new();
+    let mut storage = worker(&dir, &handle);
+    storage.persist_policy = FjallPersistPolicy::SyncAll;
+    let node = (&handle, &receivers);
+    let mut txns = Vec::new();
+    for _ in 0..3 {
+        txns.push(begin(&mut storage, node).await);
+    }
+    run(&mut storage, node, write("first", txns[0])).await;
+    run(&mut storage, node, write("second", txns[1])).await;
+    run(&mut storage, node, read("first", Some(txns[2]))).await;
+    run(&mut storage, node, write("third", txns[2])).await;
+
+    let first = commit(&handle, txns[0]).await;
+    let seen = queue(&handle, read("first", None)).await;
+    let second = commit(&handle, txns[1]).await;
+    let lost = commit(&handle, txns[2]).await;
+    let rest = storage.commit_waiting(waiting(&receivers), &mut SlowQueueAggregator::default());
+    assert_eq!(rest.len(), 1);
+    assert!(storage.unsynced.is_none());
+    assert_eq!(committed(first.await), 1);
+    assert_eq!(committed(second.await), 2);
+    assert_eq!(
+        lost.await,
+        Event::Storage(StorageEvent::Error {
+            error: StorageError::TransactionConflict
+        })
+    );
+    serve(&mut storage, rest);
+    assert!(matches!(
+        seen.await,
+        Event::Storage(StorageEvent::ReadResult { value: Some(_), .. })
+    ));
+}
+
+// A commit never overtakes an effect of its own transaction that waits before it.
+#[tokio::test]
+async fn commit_follows_writes() {
+    let dir = tempdir().unwrap();
+    let (handle, receivers) = StorageHandle::new();
+    let mut storage = worker(&dir, &handle);
+    storage.persist_policy = FjallPersistPolicy::SyncAll;
+    let node = (&handle, &receivers);
+    let own = begin(&mut storage, node).await;
+    let other = begin(&mut storage, node).await;
+    run(&mut storage, node, write("other", other)).await;
+
+    let late = queue(&handle, write("late", own)).await;
+    let follows = commit(&handle, own).await;
+    let free = commit(&handle, other).await;
+    let rest = storage.commit_waiting(waiting(&receivers), &mut SlowQueueAggregator::default());
+    assert_eq!(rest.len(), 2);
+    serve(&mut storage, rest);
+    late.await;
+    assert_eq!(committed(free.await), 1);
+    assert_eq!(committed(follows.await), 2);
+    let stored = run(&mut storage, node, read("late", None)).await;
+    assert!(matches!(
+        stored,
+        StorageEvent::ReadResult { value: Some(_), .. }
+    ));
+}
+
+// Buffered commits do not wait for the disk, so nothing is reordered for them.
+#[tokio::test]
+async fn buffered_keeps_order() {
+    let dir = tempdir().unwrap();
+    let (handle, receivers) = StorageHandle::new();
+    let mut storage = worker(&dir, &handle);
+    let node = (&handle, &receivers);
+    let txns = [
+        begin(&mut storage, node).await,
+        begin(&mut storage, node).await,
+    ];
+    let answers = [
+        commit(&handle, txns[0]).await,
+        commit(&handle, txns[1]).await,
+    ];
+    let rest = storage.commit_waiting(waiting(&receivers), &mut SlowQueueAggregator::default());
+    assert_eq!(rest.len(), 2);
+    serve(&mut storage, rest);
+    for answer in answers {
+        committed(answer.await);
+    }
+}

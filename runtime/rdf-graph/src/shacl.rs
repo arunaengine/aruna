@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::{BTreeSet, VecDeque};
-use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use craqle::{
     AllowAllAuthorizer, CompiledRoCratePolicy, CraqleError, CraqleErrorKind,
@@ -50,24 +50,42 @@ struct CachedProfile {
 }
 
 pub struct ProfileShaclEngine {
-    node: CraqleNode,
+    path: PathBuf,
+    /// The validation store, created by the first check. Creating it syncs about 200 files,
+    /// which takes seconds on a slow disk and would hold up every start.
+    node: Mutex<Option<Arc<CraqleNode>>>,
     cached: Mutex<VecDeque<CachedProfile>>,
 }
 
 impl ProfileShaclEngine {
-    /// Opens the validation store. Its contents are derived from registered
+    /// Prepares the validation store. Its contents are derived from registered
     /// Profiles, so a previous directory is discarded instead of recovered.
-    pub fn open(path: &Path) -> Result<Self, Box<CraqleError>> {
+    pub fn open(path: &Path) -> std::io::Result<Self> {
         if path.exists() {
-            std::fs::remove_dir_all(path).map_err(|error| Box::new(CraqleError::Io(error)))?;
+            std::fs::remove_dir_all(path)?;
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            node: Mutex::new(None),
+            cached: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    /// The validation store; a creation that failed is tried again by the next check.
+    fn node(&self) -> Result<Arc<CraqleNode>, ProfileShaclError> {
+        let mut opened = self.node.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(node) = opened.as_ref() {
+            return Ok(node.clone());
         }
         let options = CraqleOptions::new()
             .with_search_storage(SearchStorage::Memory)
             .with_graph_store_persist_mode(CraqleFjallPersistMode::Buffer);
-        Ok(Self {
-            node: CraqleNode::open_with_options(path, options)?,
-            cached: Mutex::new(VecDeque::new()),
-        })
+        let node = CraqleNode::open_with_options(&self.path, options).map_err(|error| {
+            ProfileShaclError::Unavailable {
+                message: error.to_string(),
+            }
+        })?;
+        Ok(opened.insert(Arc::new(node)).clone())
     }
 
     /// Structural RO-Crate findings only, for a document with no Profile tag.
@@ -87,7 +105,7 @@ impl ProfileShaclEngine {
             self.compiled_policy(&mut cached, index, prepared.detected_version)?
         };
         let report = self
-            .node
+            .node()?
             .evaluate_rocrate_policy(
                 &AllowAllAuthorizer,
                 &prepared,
@@ -102,7 +120,7 @@ impl ProfileShaclEngine {
     }
 
     fn prepare(&self, jsonld: &str) -> Result<PreparedRoCrateDocument, ProfileShaclError> {
-        self.node
+        self.node()?
             .prepare_rocrate_document(
                 &AllowAllAuthorizer,
                 &GraphId::new(VALIDATION_GRAPH_IRI),
@@ -120,6 +138,7 @@ impl ProfileShaclEngine {
         profile: &ProfileShapes,
     ) -> Result<usize, ProfileShaclError> {
         let graph = GraphId::new(&profile.graph_iri);
+        let node = self.node()?;
         if let Some(index) = cached.iter().position(|entry| entry.graph == graph) {
             return Ok(index);
         }
@@ -127,18 +146,16 @@ impl ProfileShaclEngine {
             let Some(evicted) = cached.pop_front() else {
                 break;
             };
-            if let Err(error) = self.node.delete_graph(&AllowAllAuthorizer, &evicted.graph) {
+            if let Err(error) = node.delete_graph(&AllowAllAuthorizer, &evicted.graph) {
                 warn!(error = %error, graph = %evicted.graph, "Evicting a cached Profile shapes graph failed");
             }
         }
-        let present = self
-            .node
+        let present = node
             .contains_graph(&graph)
             .map_err(|error| classify(&error))?;
         if !present {
             let changes = shapes_changes(&graph, &profile.sources)?;
-            self.node
-                .apply_changes(&AllowAllAuthorizer, &graph, changes)
+            node.apply_changes(&AllowAllAuthorizer, &graph, changes)
                 .map_err(|error| classify(&error))?;
         }
         cached.push_back(CachedProfile {
@@ -167,7 +184,7 @@ impl ProfileShaclEngine {
             return Ok(policy.clone());
         }
         let policy = self
-            .node
+            .node()?
             .compile_rocrate_policy(
                 &AllowAllAuthorizer,
                 &entry.graph,
