@@ -6,6 +6,7 @@ use super::*;
 use crate::metadata::registry_cache::{Registry, RegistryReadOperation};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
+use aruna_core::keyspaces::PRUNE_JOB_KEYSPACE;
 use aruna_core::storage_entries::{graph_lifecycle_entry, registry_write_entries};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -16,6 +17,7 @@ use aruna_storage::storage::memory::MemoryStorage;
 use aruna_test_harness::metadata::{
     process_graph_tombstones, process_prune_batch, prune_jobs_exist, refusing,
 };
+use byteview::ByteView;
 use tempfile::tempdir;
 
 use crate::tests::metadata::storage_key_exists;
@@ -130,11 +132,31 @@ fn deletion_queues_links() {
 #[test]
 fn foreign_graph_ignored() {
     let mut batch = pruned_batch("urn:other".to_string());
-    let job = (PRUNE_JOB_KEYSPACE, ByteView::from(vec![1]));
-    assert_eq!(
-        batch.next(pruned()),
-        Ok(Next::Call(IoCall::Delete(vec![job])))
-    );
+    let job = GraphPruneRecord::new("urn:other".to_string(), 5);
+    let settled = settled_prune(&[1], &job, None, 5).unwrap();
+    let settle = SettleRowsOperation::new(vec![settled]);
+    assert_eq!(batch.next(pruned()), Ok(Next::Call(settle.into_call())));
+}
+
+// A row written again under the job's key while its graph was pruned stays, whether the prune
+// ended or failed.
+#[tokio::test]
+async fn replaced_job_stays() {
+    let storage = MemoryStorage::open();
+    let read = GraphPruneRecord::new("urn:other".to_string(), 5);
+    let newer = GraphPruneRecord {
+        attempts: 3,
+        ..read.clone()
+    };
+    let entry = graph_prune_entry(&newer).unwrap();
+    let key = entry.1.clone();
+    write_entries(&storage, vec![entry]).await;
+    for error in [None, Some("down")] {
+        let settled = settled_prune(&key, &read, error, 7).unwrap();
+        let settle = SettleRowsOperation::new(vec![settled]);
+        drive(settle, &storage_context(&storage)).await.unwrap();
+        assert_eq!(read_jobs(&storage).await, vec![newer.clone()]);
+    }
 }
 
 #[tokio::test]
