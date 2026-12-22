@@ -570,6 +570,17 @@ fn ended_window(
     ReplicateScopeOperation,
     Result<Next<ReplicateScopeResult>, ReplicateScopeError>,
 ) {
+    ended_with(resume, Ok(ReplicationSuboperationResult::Replicated), last)
+}
+
+fn ended_with(
+    resume: &ScopeResume,
+    first: Result<ReplicationSuboperationResult, ReplicateObjectError>,
+    last: Result<ReplicationSuboperationResult, ReplicateObjectError>,
+) -> (
+    ReplicateScopeOperation,
+    Result<Next<ReplicateScopeResult>, ReplicateScopeError>,
+) {
     let mut op = ReplicateScopeOperation::new(scope_input(ReplicateScopeTarget::Bucket))
         .with_resume(resume.clone());
     op.stamp(1_000);
@@ -583,8 +594,7 @@ fn ended_window(
         .collect();
     let turn = op.next(page(selected, Some(vec![3u8].into())));
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-    let delivered = Ok::<_, ReplicateObjectError>(ReplicationSuboperationResult::Replicated);
-    let turn = op.next(IoResult::Child(ChildOutcome::new(delivered)));
+    let turn = op.next(IoResult::Child(ChildOutcome::new(first)));
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
     let turn = op.next(IoResult::Child(ChildOutcome::new(last)));
     (op, turn)
@@ -657,14 +667,24 @@ fn unreachable_target_waits() {
     // A target that is out of reach fails every version, so the run keeps its place and its job
     // backs off whole; one job for each version of the bucket would only fill the queue.
     // A target that refuses every version, as with a full quota, is the same.
+    let full = || {
+        let refusal =
+            crate::replication::error::ReplicationError::ReplicationRejected("quota".into());
+        Err(ReplicateObjectError::ReplicationError(refusal))
+    };
     let lost = ReplicateObjectError::Blob(BlobError::ConnectionFailed("down".to_string()));
-    let full = crate::replication::error::ReplicationError::ReplicationRejected("quota".into());
-    for error in [lost, ReplicateObjectError::ReplicationError(full)] {
-        let (op, turn) = ended_window(&scope_resume(), Err(error));
-        assert_eq!(op.result.failed, 1);
+    let windows = [
+        (ended_window(&scope_resume(), Err(lost)), 1),
+        (ended_with(&scope_resume(), full(), full()), 2),
+    ];
+    for ((op, turn), failed) in windows {
+        assert_eq!(op.result.failed, failed);
         assert!(!op.result.resumes);
         assert_eq!(turn, Ok(Next::Done(op.result.clone())));
     }
+    // One version it took means that only the refused one goes on as a job.
+    let (op, _) = ended_window(&scope_resume(), full());
+    assert!(op.result.resumes);
 }
 
 #[test]
