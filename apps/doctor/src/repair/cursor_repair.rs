@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::node_layout::open_stopped;
 use super::topic_rows;
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
@@ -12,12 +13,12 @@ use aruna_core::metadata::{
 };
 use aruna_core::storage_entries::{event_log_key, event_log_prefix};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use commonstorage::{Database, DatabaseKind, Durability, Keyspace};
+use commonstorage::{KeyspaceOptions, OpenOptions, Readable};
 use craqle::{
     GraphId, GraphPolicy, PolicyTag, TopicCursorRepairAudit, VectorClock, topic_cursor_digest,
 };
-use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
-use fjall::{OptimisticTxDatabase, Readable};
-use irokle::{ActorClock, FjallStorage, OpId, Storage, TopicId};
+use irokle::{ActorClock, DatabaseStorage, OpId, Storage, TopicId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -151,7 +152,7 @@ fn repair_output(request: &CursorRepair) -> Result<RepairOutput, ExplorerError> 
         craqle_path.join("store"),
         sync_path.clone(),
     ] {
-        if !fjall_database(&path) {
+        if DatabaseKind::detect(&path)?.is_none() {
             return Err(ExplorerError::Refused(format!(
                 "{} is not an existing database",
                 path.display()
@@ -162,7 +163,7 @@ fn repair_output(request: &CursorRepair) -> Result<RepairOutput, ExplorerError> 
     let writers = local_writers(storage, document_id)?;
     // Both stores stay open, and so locked, from validation through the durable write; the
     // locks also refuse while the node runs.
-    let sync = FjallStorage::open(&sync_path)?;
+    let sync = DatabaseStorage::from_database(open_stopped(&sync_path, OpenOptions::new())?)?;
     let (db, graphs) = open_graphs(&craqle_path)?;
     let topic = graph_topic(&graph);
     let applied = applied_dots(&db, &graphs, &graph)?;
@@ -274,13 +275,15 @@ fn open_graphs(craqle_path: &Path) -> Result<(Database, Keyspace), ExplorerError
     let store = craqle_path.join("store");
     let not_craqle =
         || ExplorerError::Refused(format!("{} is not a Craqle store", store.display()));
-    let db = Database::builder(&store).open()?;
-    // Opening a missing keyspace would create it, and an inspection must write nothing.
-    if !db.keyspace_exists("graphs") || !db.keyspace_exists("terms") {
-        return Err(not_craqle());
+    let db = open_stopped(&store, OpenOptions::new().transactions(false))?;
+    // An inspection must write nothing, so it creates no missing keyspace.
+    match (
+        db.existing_keyspace("graphs")?,
+        db.keyspace_exists("terms")?,
+    ) {
+        (Some(graphs), true) => Ok((db, graphs)),
+        _ => Err(not_craqle()),
     }
-    let graphs = db.keyspace("graphs", KeyspaceCreateOptions::default)?;
-    Ok((db, graphs))
 }
 
 /// Compare-and-replace with an audit record, as Craqle's authorized cursor repair writes it.
@@ -318,7 +321,7 @@ fn replace_cursor(
     batch.insert(graphs, key, replacement.to_vec());
     batch.insert(graphs, audit_key, audit_value);
     batch.commit()?;
-    db.persist(PersistMode::SyncAll)?;
+    db.sync(Durability::SyncAll)?;
     Ok(audit)
 }
 
@@ -336,7 +339,7 @@ fn applied_dots(
     let hash = hasher.finalize();
     let id = &hash.as_bytes()[..16];
     let graph_key = |prefix: u8| [&[prefix][..], id].concat();
-    let terms = db.keyspace("terms", KeyspaceCreateOptions::default)?;
+    let terms = db.keyspace("terms", KeyspaceOptions::default())?;
     let known = terms.get(id)?.as_deref() == Some(term.as_bytes());
     let Some(meta) = graphs.get(graph_key(META_PREFIX))?.filter(|_| known) else {
         return Err(ExplorerError::Refused(format!("graph {graph} not found")));
@@ -409,11 +412,6 @@ fn actor_overlap(
         .collect()
 }
 
-/// Fjall recovers a database only where its version marker exists and creates one anywhere else.
-fn fjall_database(path: &Path) -> bool {
-    path.join("version").is_file()
-}
-
 /// The actors Aruna writes this document's graph with locally, each with its derivation: the
 /// node id, and per logged event its materialization actor and the document actor its node
 /// starts there. These are domain-separated hashes, so none is an Irokle topic actor.
@@ -421,19 +419,17 @@ fn local_writers(
     database_path: &Path,
     document_id: Ulid,
 ) -> Result<BTreeMap<[u8; 32], String>, ExplorerError> {
-    let db = OptimisticTxDatabase::builder(database_path).open()?;
+    let db = open_stopped(database_path, OpenOptions::new())?;
     // Runs before the repair writes: a newer release's graph is not this release's to change.
     super::node_layout::refuse_newer(super::node_layout::stored_layout(&db)?)?;
     let state = topic_rows::persisted_node_state(&db)?
         .ok_or_else(|| ExplorerError::Refused("node has no stored identity".to_string()))?;
     let node_id = iroh::SecretKey::from_bytes(&state.net_secret_key).public();
     let mut writers = BTreeMap::from([(*node_id.as_bytes(), "this node".to_string())]);
-    // Opening a missing keyspace would create it.
-    if !db.keyspace_exists(EVENT_LOG_KEYSPACE) {
+    let Some(events) = db.existing_keyspace(EVENT_LOG_KEYSPACE)? else {
         return Ok(writers);
-    }
-    let events = db.keyspace(EVENT_LOG_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let read = db.read_tx();
+    };
+    let read = db.snapshot();
     for entry in read.prefix(&events, event_log_prefix(document_id)) {
         let (key, value) = entry.into_inner()?;
         let event: MetadataEventRecord = postcard::from_bytes(&value)

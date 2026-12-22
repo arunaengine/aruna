@@ -52,7 +52,7 @@ pub enum CliError {
     #[error(transparent)]
     SetupError(#[from] Box<SetupError>),
     #[error(transparent)]
-    FjallError(#[from] fjall::Error),
+    Database(#[from] commonstorage::Error),
     #[error(transparent)]
     StorageError(#[from] StorageLibError),
     #[error(transparent)]
@@ -86,6 +86,21 @@ pub enum CliError {
          an existing node"
     )]
     MissingDatabase(String),
+}
+
+/// Backups, bundles and copies report one error type, so a store that does not open for them
+/// keeps its reason as an I/O error kind.
+impl From<ExplorerError> for SnapshotError {
+    fn from(error: ExplorerError) -> Self {
+        let kind = match error {
+            ExplorerError::Io(error) => return error.into(),
+            ExplorerError::Database(error) => return error.into(),
+            ExplorerError::MissingDatabase(_) => std::io::ErrorKind::NotFound,
+            ExplorerError::InUse(_) => std::io::ErrorKind::WouldBlock,
+            _ => std::io::ErrorKind::Other,
+        };
+        std::io::Error::new(kind, error).into()
+    }
 }
 
 /// The text of a failed command: the error, then each cause on its own line. A cause whose text

@@ -3,14 +3,15 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::node_layout::open_stopped;
 use crate::explorer::ExplorerError;
 use aruna_core::document::DocumentOutboxRecord;
 use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
 use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::sync_quarantine::{QUARANTINE_USAGE_KEY, SyncQuarantineUsage};
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
-use irokle::{FjallStorage, Storage, TopicId};
+use commonstorage::{Database, Keyspace, KeyspaceOptions, OpenOptions, Readable};
+use irokle::{DatabaseStorage, Storage, TopicId};
 use std::path::Path;
 
 /// Rows one purge transaction deletes: large, since each step rescans the rows earlier steps
@@ -33,10 +34,10 @@ pub(super) struct InfoCleanup {
 
 /// The node database keyspaces the cleanup reads and writes.
 pub(super) struct InfoRows<'a> {
-    pub(super) applied: &'a OptimisticTxKeyspace,
-    pub(super) quarantine: &'a OptimisticTxKeyspace,
-    pub(super) usage: &'a OptimisticTxKeyspace,
-    pub(super) outbox: &'a OptimisticTxKeyspace,
+    pub(super) applied: &'a Keyspace,
+    pub(super) quarantine: &'a Keyspace,
+    pub(super) usage: &'a Keyspace,
+    pub(super) outbox: &'a Keyspace,
 }
 
 pub(super) fn cursor_key(topic_id: &TopicId) -> Vec<u8> {
@@ -44,20 +45,18 @@ pub(super) fn cursor_key(topic_id: &TopicId) -> Vec<u8> {
 }
 
 /// The realm of the node, or `None` before it joined one.
-pub(super) fn node_realm(db: &OptimisticTxDatabase) -> Result<Option<RealmId>, ExplorerError> {
+pub(super) fn node_realm(db: &Database) -> Result<Option<RealmId>, ExplorerError> {
     Ok(persisted_node_state(db)?.map(|state| state.realm_id))
 }
 
 /// The node's stored identity, or `None` before it has one.
 pub(super) fn persisted_node_state(
-    db: &OptimisticTxDatabase,
+    db: &Database,
 ) -> Result<Option<PersistedNodeState>, ExplorerError> {
-    // Opening a missing keyspace would create it.
-    if !db.keyspace_exists(NODE_STATE_KEYSPACE) {
+    let Some(states) = db.existing_keyspace(NODE_STATE_KEYSPACE)? else {
         return Ok(None);
-    }
-    let states = db.keyspace(NODE_STATE_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let Some(state) = db.read_tx().get(&states, NODE_STATE_KEY)? else {
+    };
+    let Some(state) = db.snapshot().get(&states, NODE_STATE_KEY)? else {
         return Ok(None);
     };
     postcard::from_bytes::<PersistedNodeState>(&state)
@@ -67,12 +66,12 @@ pub(super) fn persisted_node_state(
 
 /// Collects the cursor, quarantine and `queued` outbox rows of `topics` in the node database.
 pub(super) fn topic_rows(
-    db: &OptimisticTxDatabase,
+    db: &Database,
     topics: &[TopicId],
     rows: InfoRows<'_>,
     queued: impl Fn(&DocumentOutboxRecord) -> bool,
 ) -> Result<InfoCleanup, ExplorerError> {
-    let read = db.read_tx();
+    let read = db.snapshot();
     let mut cleanup = InfoCleanup {
         topics: topics.to_vec(),
         ..InfoCleanup::default()
@@ -119,11 +118,9 @@ pub(super) fn purge_topics(
     if topics.is_empty() {
         return Ok((0, 0));
     }
-    let db = OptimisticTxDatabase::builder(sync_path)
-        .cache_size(PURGE_CACHE)
-        .open()?;
-    let fanout = db.keyspace(FANOUT_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let storage = FjallStorage::from_database(db.clone())?;
+    let db = open_stopped(sync_path, OpenOptions::new().cache_bytes(PURGE_CACHE))?;
+    let fanout = db.keyspace(FANOUT_KEYSPACE, KeyspaceOptions::default())?;
+    let storage = DatabaseStorage::from_database(db.clone())?;
     let (mut ops, mut cursors) = (0, 0);
     for topic_id in topics {
         for provisional in storage.provisional_topics()? {
@@ -157,7 +154,7 @@ pub(super) mod tests {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
     }
 
-    pub(in crate::repair) fn genesis(storage: &FjallStorage, topic_id: TopicId) {
+    pub(in crate::repair) fn genesis(storage: &DatabaseStorage, topic_id: TopicId) {
         let signer = Ed25519Signer::from_bytes(&[5u8; 32]);
         let genesis = TopicGenesis {
             event_type_id: "test".to_string(),
