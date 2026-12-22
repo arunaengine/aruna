@@ -5,11 +5,14 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use aruna_core::extra_roots::ExtraRoots;
 use aruna_core::outbound::{OutboundError, OutgoingMail, SmtpSettings};
 use aruna_core::structs::execution::email::SmtpTls;
 use lettre::message::Mailbox;
 use lettre::message::header::ContentType;
 use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters, TlsParametersBuilder};
+use lettre::transport::smtp::{SUBMISSION_PORT, SUBMISSIONS_PORT};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use ulid::Ulid;
 
@@ -27,20 +30,22 @@ pub struct SmtpMailer {
 }
 
 impl SmtpMailer {
-    pub fn new(settings: &SmtpSettings) -> Result<Self, String> {
+    pub fn new(settings: &SmtpSettings, roots: &ExtraRoots) -> Result<Self, String> {
         let from: Mailbox = settings
             .from
             .parse()
             .map_err(|_| "the SMTP sender address is invalid".to_string())?;
         let host = settings.host.as_str();
+        let builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host);
         let mut builder = match settings.tls {
-            SmtpTls::Starttls => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host),
-            SmtpTls::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(host),
-            SmtpTls::Plain => Ok(AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(
-                host,
-            )),
+            SmtpTls::Starttls => builder
+                .port(SUBMISSION_PORT)
+                .tls(Tls::Required(smtp_trust(host, roots)?)),
+            SmtpTls::Tls => builder
+                .port(SUBMISSIONS_PORT)
+                .tls(Tls::Wrapper(smtp_trust(host, roots)?)),
+            SmtpTls::Plain => builder,
         }
-        .map_err(|_| "the SMTP host is invalid".to_string())?
         .timeout(Some(SMTP_TIMEOUT));
         if let Some(port) = settings.port {
             builder = builder.port(port);
@@ -80,6 +85,18 @@ impl MailSender for SmtpMailer {
     }
 }
 
+/// TLS to `host` that trusts the system list and `roots`.
+fn smtp_trust(host: &str, roots: &ExtraRoots) -> Result<TlsParameters, String> {
+    (roots.parsed(|der| Certificate::from_der(der.to_vec())))
+        .and_then(|roots| {
+            let builder = TlsParameters::builder(host.to_string());
+            (roots.into_iter())
+                .fold(builder, TlsParametersBuilder::add_root_certificate)
+                .build()
+        })
+        .map_err(|error| format!("the SMTP trust list is unusable: {error}"))
+}
+
 fn status(error: &lettre::transport::smtp::Error) -> String {
     match error.status() {
         Some(code) => format!("SMTP status {code}"),
@@ -89,8 +106,8 @@ fn status(error: &lettre::transport::smtp::Error) -> String {
 }
 
 /// Whether a mail sender can be built from `settings`: a valid sender address and host.
-pub fn check_smtp(settings: &SmtpSettings) -> Result<(), String> {
-    SmtpMailer::new(settings).map(|_| ())
+pub fn check_smtp(settings: &SmtpSettings, roots: &ExtraRoots) -> Result<(), String> {
+    SmtpMailer::new(settings, roots).map(|_| ())
 }
 
 /// Whether `address` is one mail address a sender can send to.
@@ -145,6 +162,8 @@ impl MailProfiles {
     }
 }
 
-pub(crate) fn smtp_builder() -> MailBuilder {
-    Arc::new(|settings| Ok(Arc::new(SmtpMailer::new(settings)?) as Arc<dyn MailSender>))
+pub(crate) fn smtp_builder(roots: ExtraRoots) -> MailBuilder {
+    Arc::new(
+        move |settings| Ok(Arc::new(SmtpMailer::new(settings, &roots)?) as Arc<dyn MailSender>),
+    )
 }

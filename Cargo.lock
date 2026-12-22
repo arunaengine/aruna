@@ -7494,11 +7494,11 @@ dependencies = [
  "percent-encoding",
  "quoted_printable",
  "rustls",
+ "rustls-platform-verifier",
  "socket2",
  "tokio",
  "tokio-rustls",
  "url",
- "webpki-roots 1.0.12",
 ]
 
 [[package]]
