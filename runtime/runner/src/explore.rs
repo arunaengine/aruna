@@ -25,8 +25,8 @@ pub trait Scenario {
     /// Stores what the action needs.
     fn seed(&self, context: &DriverContext) -> impl Future<Output = ()>;
 
-    /// Runs the action once; `true` when its caller heard success.
-    fn act(&self, context: &DriverContext) -> impl Future<Output = bool>;
+    /// Runs the action once; its caller heard success, or this refusal.
+    fn act(&self, context: &DriverContext) -> impl Future<Output = Result<(), String>>;
 
     /// Runs what a start and the timers of the node run, until nothing is due.
     fn recover(&self, context: &DriverContext) -> impl Future<Output = ()>;
@@ -103,7 +103,8 @@ async fn run_case(
     let context = scenario.context(storage.clone(), files.path()).await;
     scenario.seed(&context).await;
     MemoryStorage::watch(&storage, armed);
-    let acknowledged = scenario.act(&context).await;
+    let answer = scenario.act(&context).await;
+    let acknowledged = answer.is_ok();
     let calls = MemoryStorage::watched(&storage);
     settle(&storage).await;
     drop(context);
@@ -122,8 +123,8 @@ async fn run_case(
 
     let mut problems = Vec::new();
     // A scenario whose action always fails would check nothing.
-    if armed.is_none() && !acknowledged {
-        problems.push("the action fails without a fault".to_string());
+    if let (None, Err(refusal)) = (armed, answer) {
+        problems.push(format!("the action fails without a fault: {refusal}"));
     }
     if recovered != again {
         let spaces: BTreeSet<_> = (again.iter())
@@ -229,12 +230,13 @@ mod tests {
 
         async fn seed(&self, _context: &DriverContext) {}
 
-        async fn act(&self, context: &DriverContext) -> bool {
+        async fn act(&self, context: &DriverContext) -> Result<(), String> {
             let store = StorePair {
                 atomic: self.atomic,
                 written: 0,
             };
-            drive(store, context).await.is_ok()
+            let stored = drive(store, context).await;
+            stored.map_err(|error| error.to_string())
         }
 
         async fn recover(&self, context: &DriverContext) {
