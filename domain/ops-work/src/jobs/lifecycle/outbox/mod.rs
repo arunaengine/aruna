@@ -96,6 +96,8 @@ pub struct PublishRecordOperation {
     away: BTreeSet<NodeId>,
     /// The asked holders that gave no answer.
     unreached: Vec<NodeId>,
+    /// Whether this node vouches for the authors, as a holder or as one a cutover replaced.
+    handover: bool,
     /// Whether the last call clears the entry instead of storing it.
     clearing: bool,
     spec_needed: bool,
@@ -186,6 +188,7 @@ impl PublishRecordOperation {
             asked: Vec::new(),
             away: BTreeSet::new(),
             unreached: Vec::new(),
+            handover: false,
             clearing: false,
             spec_needed: false,
             spec_missing: None,
@@ -197,6 +200,12 @@ impl PublishRecordOperation {
     /// Leaves out the holders of `away`; the record stays queued for them.
     pub fn without(mut self, away: BTreeSet<NodeId>) -> Self {
         self.away = away;
+        self
+    }
+
+    /// Hands the records over instead of publishing them.
+    pub fn handing_over(mut self, handover: bool) -> Self {
+        self.handover = handover;
         self
     }
 
@@ -272,10 +281,20 @@ impl PublishRecordOperation {
         if let Some(index) = last_index {
             self.entry.next_holder = u32::try_from(index + 1).unwrap_or(1);
         }
-        let message = MetadataTransportMessage::ForwardJobRecord {
-            placement: self.config.placement,
-            record: self.config.record.clone(),
-            attached: self.config.attached.clone(),
+        let placement = self.config.placement;
+        let record = self.config.record.clone();
+        let attached = self.config.attached.clone();
+        let message = match self.handover {
+            true => MetadataTransportMessage::HandoverJobRecord {
+                placement,
+                record,
+                attached,
+            },
+            false => MetadataTransportMessage::ForwardJobRecord {
+                placement,
+                record,
+                attached,
+            },
         };
         let frame = match encode_message(&message) {
             Ok(frame) => frame,
@@ -387,7 +406,7 @@ impl PublishRecordOperation {
             local_node_id,
             record: *record,
             local: None,
-            origin: RecordOrigin::Peer(holder),
+            origin: RecordOrigin::Handover(holder),
             now_ms: self.config.now_ms,
         });
         self.stopping = Some(stopping);
@@ -738,7 +757,7 @@ mod tests {
             local_node_id: family.target.public(),
             record,
             local: None,
-            origin: RecordOrigin::Peer(node(10)),
+            origin: RecordOrigin::Handover(node(10)),
             now_ms: 5,
         });
         assert_eq!(next, Ok(Next::Call(IoCall::child(append))));

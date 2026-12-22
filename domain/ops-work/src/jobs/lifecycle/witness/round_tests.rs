@@ -449,6 +449,41 @@ fn deferred_gates_launch() {
     assert_eq!(left.step, RoundStep::Inputs);
 }
 
+// A launch without a receipt whose scheduler lost the family may have been accepted, so a new
+// holder plans its own only once the target answered that it never was.
+#[test]
+fn orphaned_launch_gates() {
+    let fixture = Family::new([71u8; 32]).moved(&[1, 2], &[2, 3]);
+    let spec = fixture.spec();
+    let planned = |scheduler: u8| {
+        let mut operation = round(&fixture, node(3));
+        operation.first().unwrap();
+        let config = child(Ok::<_, GetConfigError>(fixture.config.clone()));
+        operation.next(config).unwrap();
+        let launch = fixture.launch(&spec, node(scheduler), 0);
+        let record = JobFamilyRecord::Launch(Box::new(launch.clone()));
+        let key = crate::tests::records::secret(scheduler);
+        let facts = operation.facts().unwrap();
+        facts.records = vec![fixture.sign(&key, record)];
+        facts.spec = Some(spec.clone());
+        facts.window_ms = 1;
+        facts.max_launches = 3;
+        assert!(is_child(&operation.plan_new()));
+        (operation, launch.launch_id)
+    };
+    let base = fixture.config.compute.witness_delay_ms;
+    let (mut open, launch_id) = planned(1);
+    assert_eq!(open.step, RoundStep::Gate(launch_id));
+    let unanswered = child(Ok::<_, LifecycleError>(BTreeSet::<Ulid>::new()));
+    let after = RoundOutcome::Retry { after_ms: base };
+    assert_eq!(outcome(open.next(unanswered)), after);
+    let (mut closed, launch_id) = planned(1);
+    let answered = child(Ok::<_, LifecycleError>(BTreeSet::from([launch_id])));
+    assert!(is_child(&closed.next(answered)));
+    assert_eq!(closed.step, RoundStep::Inputs);
+    assert_eq!(planned(2).0.step, RoundStep::Inputs, "a holder's own duty");
+}
+
 // A target that refused for good is remembered, so the next round plans around it.
 #[test]
 fn permanent_decline_recorded() {
@@ -582,4 +617,53 @@ fn used_budget_expires() {
     let closed = child(Ok::<_, LifecycleError>(BTreeSet::<Ulid>::new()));
     let after = RoundOutcome::Retry { after_ms: window };
     assert_eq!(outcome(waiting.next(closed)), after);
+}
+
+/// The first schedule step of node 3 for a family whose bucket a cutover just gave it, with the
+/// spec and claim of the holder with key `origin`, created at `created_at_ms`.
+fn inherited(origin: u8, created_at_ms: u64) -> (WitnessRoundOperation, RoundNext) {
+    let fixture = Family::new([70u8; 32]).moved(&[1], &[3]);
+    let mut operation = round(&fixture, node(3));
+    operation.first().unwrap();
+    let config = child(Ok::<_, GetConfigError>(fixture.config.clone()));
+    operation.next(config).unwrap();
+    operation.next(IoResult::Values(vec![None])).unwrap();
+    let key = crate::tests::records::secret(origin);
+    let mut spec = fixture.spec_for(fixture.job_id, node(origin));
+    spec.created_at_ms = created_at_ms;
+    let spec = spec.store_digest().unwrap();
+    let records = vec![
+        fixture.sign(&key, JobFamilyRecord::Claim(fixture.claim(&spec))),
+        fixture.sign(&key, JobFamilyRecord::Spec(Box::new(spec))),
+    ];
+    let next = viewed(&mut operation, records, WriterView::default());
+    (operation, next)
+}
+
+// A new holder asks the former one before it schedules a family that one may have launched. It
+// reads the family again after the answer, and looks later without one.
+#[test]
+fn inherited_family_waits() {
+    let (mut answered, next) = inherited(1, 1_000);
+    assert!(is_child(&next));
+    assert_eq!(answered.step, RoundStep::Former);
+    let read = IoCall::child(LoadFamilyOperation::family(answered.family));
+    let again = answered.next(child(Ok::<_, IoError>(true)));
+    assert_eq!(again, Ok(Next::Call(read)));
+    assert_eq!(answered.step, RoundStep::Family);
+    assert_eq!(answered.former_ask(), Ok(None), "one question a round");
+
+    let (mut open, _) = inherited(1, 1_000);
+    let after_ms = open.base_ms().unwrap();
+    let missing = open.next(child(Ok::<_, IoError>(false)));
+    assert_eq!(outcome(missing), RoundOutcome::Retry { after_ms });
+}
+
+// A family this node admitted after the cutover is new to the former holder: no question.
+#[test]
+fn fresh_family_scheduled() {
+    let later = crate::tests::records::CUTOVER_MS + 1;
+    let (fresh, next) = inherited(3, later);
+    assert!(matches!(next, Ok(Next::Call(IoCall::Effect(_)))));
+    assert_eq!(fresh.step, RoundStep::BudgetSigned);
 }

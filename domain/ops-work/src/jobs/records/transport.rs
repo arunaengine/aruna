@@ -9,7 +9,7 @@ use aruna_core::events::{Event, JobRecordPage, JobRecordRejection, LaunchDecline
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::FAMILY_RECORD_KEYSPACE;
 use aruna_core::operation::Operation;
-use aruna_core::placement::holds_placement;
+use aruna_core::placement::{holds_placement, left_in_cutover, retained_departing_holder};
 use aruna_core::structs::execution::job::family::{
     JobFamilyId, JobFamilyRecord, JobRecordEnvelope, JobRecordError, JobRecordKind, LaunchIntent,
     PhysicalExecutionState, SubmissionId,
@@ -54,6 +54,8 @@ pub struct ServeRecordOperation {
     now_ms: u64,
     /// Whether the peer asked for a page, which picks the answer's form.
     paging: bool,
+    /// Whether the peer hands its records over and vouches for their authors.
+    handover: bool,
     rejected: Option<String>,
     accepted: Option<Box<Accepted>>,
     /// Whether the record is a receipt or an update, whose publisher is the executor.
@@ -136,8 +138,10 @@ impl Operation for ServeRecordOperation {
                 }),
             },
             ServeStep::Armed => {
+                // Left unacknowledged, the publisher retries and the retry arms it again.
                 if let Err(error) = result.child::<(), LifecycleError>()? {
                     warn!(error = %error, "Witness deadline was not armed");
+                    return self.fail(ServeError::Unavailable);
                 }
                 self.settle()
             }
@@ -203,8 +207,14 @@ impl ServeRecordOperation {
         serving: ServingNode,
         now_ms: u64,
     ) -> Self {
+        let handover = matches!(message, MetadataTransportMessage::HandoverJobRecord { .. });
         let (placement, request, rejected) = match message {
             MetadataTransportMessage::ForwardJobRecord {
+                placement,
+                record,
+                attached,
+            }
+            | MetadataTransportMessage::HandoverJobRecord {
                 placement,
                 record,
                 attached,
@@ -219,12 +229,14 @@ impl ServeRecordOperation {
                 request_digest,
                 cursor,
                 limit,
+                left_in,
             } => {
                 let page = PageRequest {
                     submission_id,
                     request_digest,
                     cursor,
                     limit,
+                    left_in,
                 };
                 (placement, Some(RecordRequest::Page(page)), None)
             }
@@ -237,6 +249,7 @@ impl ServeRecordOperation {
             peer,
             placement,
             paging: matches!(request, Some(RecordRequest::Page(_))),
+            handover,
             request,
             serving,
             now_ms,
@@ -260,11 +273,12 @@ impl ServeRecordOperation {
     }
 
     /// Checks this node's authority, and that the family placement it derives itself is the
-    /// one the requester named.
+    /// one the requester named. `left_in` is the cutover a page question names.
     fn authorized(
         &self,
         config: &RealmConfigDocument,
         submission: SubmissionId,
+        left_in: Option<Ulid>,
     ) -> Result<(), ServeError> {
         let (local, _) = self.serving.ok_or(ServeError::Unavailable)?;
         let eligible = config
@@ -273,7 +287,15 @@ impl ServeRecordOperation {
         if !eligible {
             return Err(ServeError::Refused(JobRecordRejection::Unauthorized));
         }
-        if !holds_placement(config, &self.placement, local) {
+        let answers = match left_in {
+            Some(cutover) => left_in_cutover(config, &self.placement, cutover, local),
+            // A former holder still reads its pages out, but takes no records any more.
+            None => {
+                holds_placement(config, &self.placement, local)
+                    || (self.paging && retained_departing_holder(config, &self.placement, local))
+            }
+        };
+        if !answers {
             return Err(ServeError::Refused(JobRecordRejection::NotHolder));
         }
         let derived = config
@@ -292,7 +314,7 @@ impl ServeRecordOperation {
         match request {
             RecordRequest::Publish(record, attached) => {
                 let family = record.envelope().family();
-                if let Err(error) = self.authorized(&config, family.submission_id) {
+                if let Err(error) = self.authorized(&config, family.submission_id, None) {
                     return self.fail(error);
                 }
                 if !attached.iter().any(|frame| launch_of(frame).is_some()) {
@@ -307,7 +329,8 @@ impl ServeRecordOperation {
                 Ok(Next::Call(IoCall::child(view)))
             }
             RecordRequest::Page(request) => {
-                if let Err(error) = self.authorized(&config, request.submission_id) {
+                let left_in = request.left_in;
+                if let Err(error) = self.authorized(&config, request.submission_id, left_in) {
                     return self.fail(error);
                 }
                 let scope = match request.request_digest {
@@ -358,12 +381,16 @@ impl ServeRecordOperation {
         let kind = envelope.kind();
         self.executing = matches!(kind, JobRecordKind::Receipt | JobRecordKind::Update);
         self.step = ServeStep::Append;
+        let origin = match self.handover {
+            true => RecordOrigin::Handover(self.peer),
+            false => RecordOrigin::Peer(self.peer),
+        };
         let append = AppendRecordOperation::new(AppendRecordConfig {
             realm_id,
             local_node_id: local,
             record,
             local: None,
-            origin: RecordOrigin::Peer(self.peer),
+            origin,
             now_ms: self.now_ms,
         });
         let attached = attached.into_iter().map(JobRecordFrame::into_inner);
@@ -377,7 +404,13 @@ impl ServeRecordOperation {
 
     fn appended(&mut self, outcome: AppendOutcome) -> ServeNext {
         let authentic = matches!(outcome.admission, Admission::Authentic);
+        // The record may be stored without its witness round: by a question to a former holder,
+        // or by an earlier publish whose deadline was not armed.
+        let again = matches!(outcome.admission, Admission::Duplicate);
         self.accepted()?.admission = outcome.admission;
+        if again {
+            return self.notified();
+        }
         if !authentic {
             return self.settle();
         }
@@ -549,6 +582,7 @@ struct PageRequest {
     request_digest: Option<[u8; 32]>,
     cursor: Option<FetchCursor>,
     limit: PageLimit,
+    left_in: Option<Ulid>,
 }
 
 /// What a peer asks of this holder.
@@ -721,7 +755,7 @@ mod pure_tests {
     use crate::jobs::store::job_calls::CancelRequestOutcome;
     use crate::jobs::store::mutation_error::JobMutationError;
     use crate::jobs::submit::schedule_drain_effect;
-    use crate::tests::records::{Family, node};
+    use crate::tests::records::{CUTOVER, Family, node};
     use aruna_core::jobs::JobEvent;
     use aruna_core::structs::execution::job::family::JobRecordBody;
     use aruna_core::structs::execution::job::identity::JobId;
@@ -771,6 +805,83 @@ mod pure_tests {
                 result: Err(JobRecordRejection::Unauthorized),
             })
         );
+    }
+
+    // A former holder reads its pages out until it handed everything over. It answers a question
+    // that names the cutover only once its own config shows it, and it takes no more records.
+    #[test]
+    fn former_holder_answers() {
+        let fresh = || Family::new([25u8; 32]);
+        let answer = |family: &Family, left_in, publish: bool| {
+            let message = match publish {
+                true => record_request(family),
+                false => MetadataTransportMessage::ForwardRecordPage {
+                    placement: family.placement,
+                    submission_id: family.submission_id,
+                    request_digest: None,
+                    cursor: None,
+                    limit: PageLimit::default(),
+                    left_in,
+                },
+            };
+            let mut serve = ServeRecordOperation::new(node(3), message, serving(), 5);
+            serve.first().expect("the config is read");
+            let config = child(Ok::<_, GetConfigError>(family.config.clone()));
+            is_child(&serve.next(config).expect("the request is judged"))
+        };
+        let moved = fresh().moved(&[1, 2], &[3]);
+        assert!(answer(&moved, Some(CUTOVER), false));
+        assert!(answer(&moved, None, false));
+        assert!(!answer(&moved, None, true));
+        let drained = moved.drained(1);
+        assert!(answer(&drained, Some(CUTOVER), false));
+        assert!(!answer(&drained, None, false));
+        // Before the cutover is visible here, this node may still admit the asked family.
+        assert!(!answer(&fresh(), Some(CUTOVER), false));
+        assert!(answer(&fresh(), None, false));
+        let kept = fresh().moved(&[1, 2], &[1, 3]);
+        assert!(!answer(&kept, Some(CUTOVER), false));
+    }
+
+    // A claim stored here before still gets its witness round, and is not confirmed without one.
+    #[test]
+    fn stored_claim_rearmed() {
+        let family = Family::new([26u8; 32]);
+        let settled = |handover| {
+            let mut serve =
+                ServeRecordOperation::new(node(2), record_request(&family), serving(), 5);
+            serve.handover = handover;
+            serve.accepted = Some(Box::new(Accepted {
+                family: family.family(),
+                admission: Admission::Duplicate,
+                rearms: true,
+                paged: Vec::new(),
+                bound: None,
+            }));
+            let claim = family.sign(
+                &family.holder,
+                JobFamilyRecord::Claim(family.claim(&family.spec())),
+            );
+            let outcome = AppendOutcome {
+                key: claim.key(),
+                digest: [0; 32],
+                admission: Admission::Duplicate,
+                admitted: 0,
+                deferred: false,
+            };
+            serve.appended(outcome).expect("the claim is settled");
+            assert_eq!(serve.step, ServeStep::Armed);
+            serve
+        };
+        for handover in [true, false] {
+            let armed = child(Ok::<_, LifecycleError>(()));
+            assert!(is_child(&settled(handover).next(armed).unwrap()));
+            let failed = child(Err::<(), _>(LifecycleError::NotHolder));
+            assert_eq!(
+                settled(handover).next(failed).unwrap(),
+                Next::Done(MetadataTransportMessage::ForwardedWriteUnavailable)
+            );
+        }
     }
 
     // A deleted group refuses the record, while other store failures stay retryable.
@@ -869,6 +980,7 @@ mod pure_tests {
                     admitted: 0,
                     deferred: false,
                 })),
+                ServeStep::Armed => child(Ok::<_, LifecycleError>(())),
                 ServeStep::BoundSpec { .. } => {
                     child(Ok::<_, FamilyReadError>(Vec::<JobRecordEnvelope>::new()))
                 }

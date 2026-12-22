@@ -50,6 +50,9 @@ pub enum RecordOrigin {
     Local,
     /// Relayed by an authenticated peer, which is never its author.
     Peer(NodeId),
+    /// Handed over by an authenticated peer, which vouches for the author. That counts only while
+    /// this node's config names the peer as a holder, or as one a cutover replaced.
+    Handover(NodeId),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -249,7 +252,12 @@ impl AppendRecordOperation {
             return Err(RecordStoreError::RealmConfigMissing);
         };
         let config = RealmConfigDocument::from_bytes(&value)?;
-        self.view = FamilyView::resolve(&config, self.config.realm_id, self.family());
+        let sender = match self.config.origin {
+            RecordOrigin::Handover(peer) => Some(peer),
+            RecordOrigin::Local | RecordOrigin::Peer(_) => None,
+        };
+        self.view = FamilyView::resolve(&config, self.config.realm_id, self.family())
+            .map(|view| view.handed_by(sender));
         Ok(())
     }
 
@@ -432,7 +440,7 @@ impl AppendRecordOperation {
     fn plan_writes(&mut self) -> Step {
         let relayed = match self.config.origin {
             RecordOrigin::Local => None,
-            RecordOrigin::Peer(peer) => Some(peer),
+            RecordOrigin::Peer(peer) | RecordOrigin::Handover(peer) => Some(peer),
         };
         let state = FamilyState {
             view: self.view.as_ref(),
@@ -475,7 +483,7 @@ impl AppendRecordOperation {
                 Value::from(claim_key.to_bytes().as_slice()),
             ));
         }
-        for key in relayable(plan, self.config.local_node_id) {
+        for key in self.relayed(plan) {
             writes.push((
                 FAMILY_OUTBOX_KEYSPACE,
                 record_key(&key),
@@ -527,6 +535,26 @@ impl AppendRecordOperation {
             ));
         }
         Ok(writes)
+    }
+
+    /// The admitted records this node sends on: its own, and every one while it hands the family
+    /// over, since one may arrive after the others were queued. A holder's records are there.
+    fn relayed(&self, plan: &AppendPlan) -> Vec<JobRecordKey> {
+        let local = self.config.local_node_id;
+        let handing = self.view.as_ref().is_some_and(|view| {
+            let held = match self.config.origin {
+                RecordOrigin::Peer(peer) | RecordOrigin::Handover(peer) => view.holds(peer),
+                RecordOrigin::Local => false,
+            };
+            view.departed(local) && !held
+        });
+        if !handing {
+            return relayable(plan, local);
+        }
+        (plan.admitted.iter())
+            .filter(|admitted| admitted.authentic)
+            .map(|admitted| admitted.envelope.key())
+            .collect()
     }
 
     fn clear_pending(&mut self) -> Step {

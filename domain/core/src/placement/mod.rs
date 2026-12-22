@@ -531,6 +531,83 @@ pub fn retained_departing_holder(
     })
 }
 
+/// An old holder of a moved bucket that may know more than a node the cutover made a holder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormerHolder {
+    pub node_id: NodeId,
+    pub transition_id: Ulid,
+    pub completed_at_ms: u64,
+    /// The cutover kept this holder, so its answer makes up for one that is missing.
+    pub kept: bool,
+}
+
+/// The old holders that may know more about `placement` than `node_id`, which a cutover made a
+/// holder, until those it replaced reported drained. A node that left the realm cannot answer.
+pub fn former_holders(
+    config: &RealmConfigDocument,
+    placement: &PlacementRef,
+    node_id: NodeId,
+) -> Vec<FormerHolder> {
+    let shard = placement.shard;
+    let members = config.sync_eligible_nodes().unwrap_or_default();
+    let moves: Vec<_> = (config.placement_transitions.iter())
+        .filter(|transition| transition.plan.strategy_id == placement.strategy_id)
+        .filter_map(|transition| {
+            let bucket = transition.plan.bucket_plan(shard)?;
+            Some((transition, bucket, transition.completion(shard)?))
+        })
+        .collect();
+    let mut former = Vec::new();
+    for (transition, bucket, completion) in &moves {
+        // Whoever left in this cutover or a later one and reported drained handed all over. The
+        // document drops a later one after its reports, so its nodes neither hold nor retain.
+        let handed = |holder: &NodeId| {
+            moves.iter().any(|(later, plan, _)| {
+                plan.predecessor_epoch >= bucket.predecessor_epoch
+                    && later.drain_reported(shard, *holder)
+            }) || !(holds_placement(config, placement, *holder)
+                || retained_departing_holder(config, placement, *holder))
+        };
+        let kept = |holder: &NodeId| bucket.target_holders.contains(holder);
+        let mut old = bucket.old_holders.iter();
+        if old.clone().any(|holder| kept(holder) && *holder == node_id)
+            || old.clone().any(|holder| kept(holder) && handed(holder))
+            || old.all(|holder| kept(holder) || handed(holder))
+        {
+            continue;
+        }
+        former.extend(
+            (bucket.old_holders.iter().copied())
+                .filter(|holder| *holder != node_id && !handed(holder))
+                .filter(|holder| members.contains(holder))
+                .map(|holder| FormerHolder {
+                    node_id: holder,
+                    transition_id: transition.plan.transition_id,
+                    completed_at_ms: completion.completed_at_ms,
+                    kept: kept(&holder),
+                }),
+        );
+    }
+    former
+}
+
+/// Whether this config shows `node_id` leaving `placement` in the completed cutover
+/// `transition_id`. From then on the node admits and authors nothing for the bucket.
+pub fn left_in_cutover(
+    config: &RealmConfigDocument,
+    placement: &PlacementRef,
+    transition_id: Ulid,
+    node_id: NodeId,
+) -> bool {
+    config.transition(&transition_id).is_some_and(|transition| {
+        transition.plan.strategy_id == placement.strategy_id
+            && transition.completion(placement.shard).is_some()
+            && transition
+                .departing_holders(placement.shard)
+                .contains(&node_id)
+    })
+}
+
 /// Whether `node_id` holds `placement` and may publish onto its topic. NIL means
 /// no strategy governs the bucket during bootstrap, so all nodes count as
 /// holders. A local document copy is never evidence of holdership.

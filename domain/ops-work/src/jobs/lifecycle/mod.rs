@@ -24,6 +24,7 @@ pub mod deferred;
 pub mod family_reads;
 pub(crate) mod fetch;
 mod forward;
+pub(crate) mod handover;
 pub mod held;
 #[cfg(test)]
 mod ingress;

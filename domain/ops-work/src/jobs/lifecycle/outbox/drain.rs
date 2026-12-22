@@ -12,7 +12,7 @@ use aruna_core::entropy::shuffle;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{FAMILY_OUTBOX_KEYSPACE, FAMILY_RECORD_KEYSPACE, NODE_STATE_KEYSPACE};
 use aruna_core::operation::Operation;
-use aruna_core::placement::try_resolve_holders;
+use aruna_core::placement::{holds_placement, retained_departing_holder, try_resolve_holders};
 use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use aruna_core::structs::execution::job::family::{
     ExpiryReason, JobFamilyRecord, JobRecordEnvelope, JobRecordKey, JobRecordKind, LogicalJobSpec,
@@ -29,6 +29,7 @@ use super::{
 use crate::jobs::lifecycle::LifecycleError;
 use crate::jobs::lifecycle::cancel::PublishCancelOperation;
 use crate::jobs::lifecycle::fetch::PullFamilyOperation;
+use crate::jobs::lifecycle::handover::QueueFamiliesOperation;
 use crate::jobs::records::family::{FamilyReadError, LoadFamilyOperation};
 use crate::jobs::route::JobRouteError;
 
@@ -57,6 +58,8 @@ pub struct DrainOutboxOperation {
     away: BTreeSet<NodeId>,
     entries: VecDeque<Key>,
     next_cursor: Option<Key>,
+    /// Records this node still has to hand over could not be queued, so the pass runs again.
+    unqueued: bool,
     phase: Phase,
 }
 
@@ -64,6 +67,9 @@ pub struct DrainOutboxOperation {
 #[derive(Debug, PartialEq)]
 enum Phase {
     Config,
+    /// The records of the buckets a cutover took from this node are queued for the new holders.
+    /// No other pass runs meanwhile, so none clears an entry queued here.
+    Handover,
     Fresh,
     Cursor,
     Scan,
@@ -115,7 +121,12 @@ impl Operation for DrainOutboxOperation {
                 let realm = single(result)?.map(|value| RealmConfigDocument::from_bytes(&value));
                 match realm {
                     Some(Ok(realm)) => {
+                        let queue = QueueFamiliesOperation::new(&realm, self.local, self.now_ms);
                         self.realm = Some(Box::new(realm));
+                        if let Some(queue) = queue {
+                            self.phase = Phase::Handover;
+                            return Ok(Next::Call(IoCall::child(queue)));
+                        }
                         self.phase = Phase::Fresh;
                         scan(None, FRESH_SCAN_PAGE)
                     }
@@ -128,6 +139,14 @@ impl Operation for DrainOutboxOperation {
                         Ok(Next::Done(true))
                     }
                 }
+            }
+            Phase::Handover => {
+                if let Err(error) = result.child::<(), IoError>()? {
+                    warn!(error = %error, "Job families of a moved bucket were not queued");
+                    self.unqueued = true;
+                }
+                self.phase = Phase::Fresh;
+                scan(None, FRESH_SCAN_PAGE)
             }
             Phase::Fresh => {
                 let IoResult::Page { rows, next } = result else {
@@ -253,7 +272,7 @@ impl Operation for DrainOutboxOperation {
                 _ => Err(unfit("cursor write")),
             },
             Phase::Rescan => match result {
-                IoResult::Page { rows, .. } => Ok(Next::Done(!rows.is_empty())),
+                IoResult::Page { rows, .. } => Ok(Next::Done(!rows.is_empty() || self.unqueued)),
                 _ => Err(unfit("outbox rescan")),
             },
         }
@@ -274,6 +293,7 @@ impl DrainOutboxOperation {
             away: BTreeSet::new(),
             entries: VecDeque::new(),
             next_cursor: None,
+            unqueued: false,
             phase: Phase::Config,
         }
     }
@@ -402,10 +422,26 @@ impl DrainOutboxOperation {
     }
 
     fn publish(&mut self, config: PublishRecordConfig) -> Step {
-        let mut publish = PublishRecordOperation::new(config).without(self.away.clone());
+        let handover = self.hands_over(&config);
+        let mut publish = PublishRecordOperation::new(config)
+            .without(self.away.clone())
+            .handing_over(handover);
         let step = publish.first();
         self.phase = Phase::Publish(Box::new(publish));
         self.after_publish(step)
+    }
+
+    /// Whether the record goes out as a hand over: a cutover took its bucket from this node, or
+    /// this holder sends a record of an older holder along.
+    fn hands_over(&self, config: &PublishRecordConfig) -> bool {
+        let Some(realm) = self.realm.as_deref() else {
+            return false;
+        };
+        let older = (config.attached.iter())
+            .map(|frame| frame.envelope().published_by)
+            .any(|author| author != self.local && !config.holders.contains(&author));
+        retained_departing_holder(realm, &config.placement, self.local)
+            || (older && holds_placement(realm, &config.placement, self.local))
     }
 
     /// Reads the family's specs for a record a holder wants together with its spec.

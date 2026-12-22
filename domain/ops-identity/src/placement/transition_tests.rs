@@ -10,7 +10,8 @@ use aruna_core::document::{
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::placement::record::PlacementStrategy;
 use aruna_core::structs::placement::transition::{
-    BucketBarrier, BucketCompletion, BucketPlan, CompletionProof, StallReport, TransitionPlan,
+    BucketBarrier, BucketCompletion, BucketDrain, BucketPlan, CompletionProof, StallReport,
+    TransitionPlan,
 };
 use aruna_core::types::Value;
 use ulid::Ulid;
@@ -951,4 +952,147 @@ fn stale_plan_aborted() {
     operation.next(child(Ok::<_, IoError>(false))).unwrap();
     assert!(runs_child(operation.next(no_expansion())));
     assert_eq!(operation.stage, PassStage::Submit);
+}
+
+fn family_blocker() -> FamilyBlockerOperation {
+    FamilyBlockerOperation {
+        handover: handover_key(transition_id(), 0),
+        shard: 0,
+        shard_count: 2,
+        pages: None,
+    }
+}
+
+/// The outbox key of a job family record in `shard` of two.
+fn family_row(shard: u32) -> Key {
+    use aruna_core::structs::execution::job::family::{JobFamilyId, JobRecordKind, SubmissionId};
+    let submission = (0..=u8::MAX)
+        .map(|seed| [seed; 32])
+        .find(|seed| shard_for_subject(seed, 2) == shard)
+        .expect("some submission falls into each shard");
+    let key = JobRecordKey {
+        family: JobFamilyId {
+            submission_id: SubmissionId(submission),
+            request_digest: [1; 32],
+        },
+        kind: JobRecordKind::Spec,
+        subject: [2; 32],
+        sequence: 0,
+    };
+    Key::from(key.to_bytes().as_slice())
+}
+
+fn family_page(keys: Vec<Key>, next: Option<Key>) -> IoResult {
+    IoResult::Page {
+        rows: (keys.into_iter())
+            .map(|key| (key, Value::from(Vec::new())))
+            .collect(),
+        next,
+    }
+}
+
+// The bucket waits for its handover row, then until no queued record of its families is left.
+#[test]
+fn family_rows_block() {
+    let row = IoCall::Read(vec![(
+        NODE_STATE_KEYSPACE,
+        handover_key(transition_id(), 0),
+    )]);
+    let mut unqueued = family_blocker();
+    assert_eq!(called(unqueued.first()), row);
+    assert_eq!(
+        unqueued.next(IoResult::Values(vec![None])),
+        Ok(Next::Done(Some(DrainBlocker::Handover)))
+    );
+
+    let queued = || {
+        let mut operation = family_blocker();
+        operation.first().unwrap();
+        let marked = IoResult::Values(vec![Some(Value::from(Vec::new()))]);
+        let IoCall::Page { space, .. } = called(operation.next(marked)) else {
+            panic!("expected a page of the job outbox");
+        };
+        assert_eq!(space, FAMILY_OUTBOX_KEYSPACE);
+        operation
+    };
+    let mut waiting = queued();
+    let more = waiting.next(family_page(vec![family_row(1)], Some(family_row(1))));
+    assert!(matches!(called(more), IoCall::Page { .. }));
+    assert_eq!(
+        waiting.next(family_page(vec![family_row(0)], None)),
+        Ok(Next::Done(Some(DrainBlocker::FamilyRow)))
+    );
+    let others = vec![family_row(1), Key::from(vec![1])];
+    assert_eq!(
+        queued().next(family_page(others, None)),
+        Ok(Next::Done(None))
+    );
+}
+
+// A bucket with job families is reported drained only after both checks found nothing.
+#[test]
+fn families_checked_last() {
+    let checked = || {
+        let mut operation = drain_checked();
+        operation.families = Some(family_blocker());
+        let clear = child(Ok::<_, IoError>(None::<DrainBlocker>));
+        let families = IoCall::child(family_blocker());
+        assert_eq!(called(operation.next(clear)), families);
+        operation
+    };
+    let clear = child(Ok::<_, IoError>(None::<DrainBlocker>));
+    assert_eq!(checked().next(clear), Ok(Next::Done(drained())));
+    for blocker in [DrainBlocker::Handover, DrainBlocker::FamilyRow] {
+        let blocked = child(Ok::<_, IoError>(Some(blocker)));
+        assert_eq!(checked().next(blocked), Ok(Next::Done(StepPlan::Pending)));
+    }
+}
+
+// The pass wakes the job outbox while this node still hands job families over, and gives the
+// drain step of such a bucket the check of its families.
+#[test]
+fn handover_wakes_outbox() {
+    let kicked = |transition: PlacementTransition, now_ms| {
+        let mut config = config(&[node(1), node(2)], RealmNodeKind::Server);
+        config.family_strategy_id = strategy_id();
+        config.placement_transitions.push(transition);
+        let mut operation = ProcessTransitionsOperation::new(realm(), node(1), Arc::new(config));
+        operation.stamp(now_ms);
+        operation.first().unwrap();
+        operation.next(child(Ok::<_, IoError>(false))).unwrap();
+        let next = operation.next(no_expansion());
+        (operation, next)
+    };
+    let sent = || child(Ok::<(), ApplyError>(()));
+    let (mut handing, _) = kicked(departed(), 1_000);
+    assert_eq!(handing.stage, PassStage::Kick);
+    let wake = IoCall::task(TaskEffect::ResetTimer {
+        key: TaskKey::DrainFamilyOutbox,
+        after: Duration::ZERO,
+    });
+    assert_eq!(
+        handing.next(sent()),
+        Ok(Next::Then {
+            output: false,
+            calls: vec![wake],
+        })
+    );
+
+    let mut reported = departed();
+    reported.drained.push(BucketDrain {
+        bucket: 0,
+        reported_by: node(1),
+    });
+    let (mut done, _) = kicked(reported, 1_000);
+    assert_eq!(done.next(sent()), Ok(Next::Done(false)));
+
+    let mut late = departed();
+    late.plan.limits.grace_ms = 10;
+    let mut step = DrainStepOperation::new(realm(), &late, &placement(), node(1));
+    step.families = Some(FamilyBlockerOperation {
+        shard_count: 1,
+        ..family_blocker()
+    });
+    let (_, next) = kicked(late, 1_000);
+    assert_eq!(called(next), IoCall::child(step));
 }

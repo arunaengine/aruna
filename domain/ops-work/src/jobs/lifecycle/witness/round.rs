@@ -37,6 +37,7 @@ use super::super::LifecycleError;
 use super::super::cancel::PublishCancelOperation;
 use super::super::closure::CloseLaunchesOperation;
 use super::super::deferred::{DeferKind, DeferredTarget, defer};
+use super::super::handover::AskFormerOperation;
 use super::super::launch_admit::{
     AdmitLaunchOperation, LaunchDecision, LaunchNode, LaunchUndecided,
 };
@@ -125,6 +126,8 @@ enum RoundStep {
     Family,
     Interval,
     Silence,
+    /// The former holders of a moved bucket are asked for the family before it is scheduled.
+    Former,
     BudgetSigned,
     BudgetStored,
     Explain,
@@ -142,7 +145,7 @@ enum RoundStep {
     ReceiptStored,
     /// A deferred target is screened before its launch goes out again.
     Ready,
-    /// The closure of a deferred launch, before a new launch is planned.
+    /// The closure of a deferred or orphaned launch, before a new launch is planned.
     Gate(Ulid),
     AmendRead,
     /// The explain row is written; the round looks again after this many milliseconds.
@@ -187,6 +190,14 @@ impl Operation for WitnessRoundOperation {
             RoundStep::Family => self.family_read(result),
             RoundStep::Interval => self.interval_read(result),
             RoundStep::Silence => self.silence_read(result),
+            RoundStep::Former => match result.child::<bool, IoError>()? {
+                // What came with the answer may suppress a launch, so the family is read again.
+                Ok(true) => {
+                    let read = LoadFamilyOperation::family(self.family);
+                    self.call(RoundStep::Family, IoCall::child(read))
+                }
+                Ok(false) | Err(_) => retry(self.base_ms()?),
+            },
             RoundStep::BudgetSigned => {
                 let Some(frame) = signed_frame(result)? else {
                     return retry(self.base_ms()?);
@@ -286,6 +297,7 @@ impl WitnessRoundOperation {
             view,
             base_ms,
             window_ms,
+            asked: false,
             records: Vec::new(),
             clock: AdminDocumentClock::default(),
             not_run: NotRun::default(),
@@ -363,6 +375,10 @@ impl WitnessRoundOperation {
                 false => retry(facts.window_ms),
             };
         }
+        if let Some(ask) = self.former_ask()? {
+            return self.call(RoundStep::Former, IoCall::child(ask));
+        }
+        let facts = self.facts()?;
         let Some(spec) = stored_spec(family, &facts.records) else {
             return retry(facts.base_ms);
         };
@@ -386,6 +402,22 @@ impl WitnessRoundOperation {
             JobFamilyRecord::Budget(budget),
             RoundStep::BudgetSigned,
         )
+    }
+
+    /// The question to the former holders of a moved bucket, once per round. Without it a launch
+    /// only they know of would run a second time.
+    fn former_ask(&mut self) -> Result<Option<AskFormerOperation>, IoError> {
+        let (Some(node), Some(facts)) = (self.node.as_ref(), self.facts.as_deref_mut()) else {
+            return Err(IoError::Unfinished);
+        };
+        if std::mem::replace(&mut facts.asked, true) {
+            return Ok(None);
+        }
+        let ids = (self.family.submission_id, Some(self.family.request_digest));
+        let (config, fresh) = (&facts.config, &node.fresh);
+        let ask = AskFormerOperation::new(config, node.local, ids, fresh, self.now_ms);
+        let ask = ask.filter(|ask| ask.may_add(&facts.view, &facts.records));
+        Ok(ask.map(|ask| ask.unless_silent(fresh)))
     }
 
     fn sign(&mut self, realm_id: RealmId, record: JobFamilyRecord, step: RoundStep) -> RoundNext {
@@ -553,6 +585,13 @@ impl WitnessRoundOperation {
             let close = CloseLaunchesOperation::new(self.family, records, serving);
             return self.call(RoundStep::Closures, IoCall::child(close));
         }
+        // Its scheduler no longer holds the family and never asks the target again, so this
+        // witness does before it plans a launch that may run beside it.
+        if let Some(launch_id) = orphaned_launch(facts) {
+            let records = facts.records.clone();
+            let close = CloseLaunchesOperation::new(self.family, records, serving);
+            return self.call(RoundStep::Gate(launch_id), IoCall::child(close));
+        }
         facts.sequence = sequence;
         facts.overlapping = !mine.is_empty();
         let spec = facts.spec.as_ref().ok_or(IoError::Unfinished)?;
@@ -573,11 +612,14 @@ impl WitnessRoundOperation {
         }
     }
 
-    /// Plans anew once the target confirmed it never accepted the deferred launch.
+    /// Plans anew once the target confirmed it never accepted the open launch.
     fn gated(&mut self, launch_id: Ulid, result: IoResult) -> RoundNext {
         let base_ms = self.base_ms()?;
         match result.child::<BTreeSet<Ulid>, LifecycleError>()? {
-            Ok(closed) if closed.contains(&launch_id) => self.plan_new(),
+            Ok(closed) if closed.contains(&launch_id) => {
+                self.facts()?.not_run.launches.extend(closed);
+                self.plan_new()
+            }
             Ok(_) => retry(base_ms),
             Err(error) => {
                 warn!(error = %error, "Launch closures could not be read");
@@ -913,6 +955,8 @@ struct RoundFacts {
     view: FamilyView,
     base_ms: u64,
     window_ms: u64,
+    /// Whether this round asked the former holders already.
+    asked: bool,
     records: Vec<JobRecordEnvelope>,
     /// This node's applied realm config clock, which a new launch cites.
     clock: AdminDocumentClock,
@@ -1093,6 +1137,18 @@ fn own_launches(
             _ => None,
         })
         .collect()
+}
+
+/// A launch without a receipt or a closure whose scheduler is no holder any more.
+fn orphaned_launch(facts: &RoundFacts) -> Option<Ulid> {
+    facts.records.iter().find_map(|envelope| {
+        let JobFamilyRecord::Launch(launch) = &envelope.record else {
+            return None;
+        };
+        let open = !received(&facts.records, launch.launch_id)
+            && !facts.not_run.launches.contains(&launch.launch_id);
+        (open && !facts.view.holds(launch.scheduler_node_id)).then_some(launch.launch_id)
+    })
 }
 
 /// The candidate map epoch this witness observed, recorded as audit evidence

@@ -225,7 +225,9 @@ impl MetadataPeerOperation {
         use MetadataTransportMessage as Message;
         let (peer, now_ms, serving) = (self.peer, self.now_ms, Some(self.local));
         match message {
-            record @ (Message::ForwardJobRecord { .. } | Message::ForwardRecordPage { .. }) => {
+            record @ (Message::ForwardJobRecord { .. }
+            | Message::HandoverJobRecord { .. }
+            | Message::ForwardRecordPage { .. }) => {
                 let serve = ServeRecordOperation::new(peer, record, serving, now_ms);
                 self.ask(Asked::Record, serve)
             }
