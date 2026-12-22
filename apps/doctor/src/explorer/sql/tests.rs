@@ -514,3 +514,164 @@ fn prompt_answers_lines() {
     assert_eq!(output, "");
 }
 
+/// Rows with [`MARKER`] in every place that can hold a secret.
+fn secret_rows() -> Vec<StoredRow> {
+    let marker = || MARKER.to_string();
+    let hidden = KEYSPACE_CATALOG
+        .iter()
+        .filter(|name| hidden_reason(name).is_some());
+    let bytes = |name: &&str| (name.to_string(), vec![0xfe], MARKER.as_bytes().to_vec());
+    let mut rows: Vec<_> = hidden.map(bytes).collect();
+    rows.push(bytes(&"later_release"));
+    // A sealed value cut in half, as a damaged row would be.
+    rows.push((
+        CONNECTOR_SECRET_KEYSPACE.to_string(),
+        vec![0xfd],
+        [&[0; 8], MARKER.as_bytes()].concat(),
+    ));
+
+    let (name, key, value) = sample_row(USER_KEYSPACE);
+    let mut user = User::from_bytes(&value).unwrap();
+    user.attributes.insert("api_token".to_string(), marker());
+    rows.push((name, key, postcard::to_allocvec(&user).unwrap()));
+
+    let (name, _, value) = sample_row(BLOB_VERSIONS_KEYSPACE);
+    let mut version = BlobVersion::from_bytes(&value).unwrap();
+    version
+        .metadata
+        .insert("x-session-token".to_string(), marker());
+    let link = format!("https://host/file?signature={MARKER}");
+    version.metadata.insert("from".to_string(), link.clone());
+    let key = VersionKey::new(BUCKET, "secret", Ulid::from_bytes([1; 16]));
+    rows.push((name, key.to_bytes().unwrap(), version.to_bytes().unwrap()));
+
+    let (name, key, value) = sample_row(UPLOAD_KEYSPACE);
+    let mut upload = MultipartUpload::from_bytes(&value).unwrap();
+    upload.metadata.insert("password".to_string(), marker());
+    rows.push((name, key, upload.to_bytes().unwrap()));
+
+    let (name, key, value) = sample_row(JOB_KEYSPACE);
+    let mut job = JobRecord::from_bytes(&value).unwrap();
+    let JobPayload::Execution(spec) = &mut job.payload else {
+        panic!("the sample job runs a container");
+    };
+    spec.command = vec!["login".to_string(), marker()];
+    job.last_error = Some(JobError {
+        message: format!("GET {link} failed"),
+        kind: JobErrorKind::Retryable,
+        locked: false,
+    });
+    rows.push((name, key, job.to_bytes().unwrap()));
+
+    let (name, key, value) = sample_row(REPLICATION_JOB_KEYSPACE);
+    let mut job = BlobJobRecord::from_bytes(&value).unwrap();
+    job.last_error = Some(format!("no answer from https://node:{MARKER}@host/"));
+    rows.push((name, key, job.to_bytes().unwrap()));
+
+    let (name, _, value) = sample_row(NODE_STATE_KEYSPACE);
+    let mut state: PersistedNodeState = postcard::from_bytes(&value).unwrap();
+    state.onboarding_sync_ticket = Some(marker());
+    state.identity = PersistedNodeIdentity::Management {
+        realm_private_pem: marker(),
+    };
+    let state = postcard::to_allocvec(&state).unwrap();
+    rows.push((name, NODE_STATE_KEY.to_vec(), state));
+
+    // The sample nonce has the bytes of the sample content hash, which outputs may show.
+    let (name, key, mut value) = sample_row(S3_SESSION_KEYSPACE);
+    let nonce = value.windows(24).position(|part| part == [0x66; 24]);
+    value[nonce.unwrap()..][..24].fill(b'q');
+    rows.push((name, key, value));
+
+    let record = OnboardingSecretRecord {
+        enrollment_id: Ulid::from_bytes([2; 16]),
+        secret_hash: marker(),
+        mode: OnboardingMode::Management,
+        purpose: OnboardingPurpose::InitialAdministrator,
+        expires_at: 1,
+        claimed_node_id: None,
+    };
+    let record = postcard::to_allocvec(&record).unwrap();
+    rows.push((ONBOARDING_KEYSPACE.to_string(), b"secret".to_vec(), record));
+    rows
+}
+
+/// The spellings of secret bytes an output could use.
+fn spellings(secret: &[u8]) -> Vec<String> {
+    let numbers: Vec<_> = secret.iter().map(ToString::to_string).collect();
+    vec![
+        String::from_utf8_lossy(secret).to_string(),
+        hex::encode(secret),
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(secret),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret),
+        numbers.join(","),
+        numbers.join(", "),
+    ]
+}
+
+#[test]
+fn hides_every_secret() {
+    let (temp, path) = sample_database();
+    let before = stored_pairs(&path);
+    write_rows(&path, secret_rows());
+    let mut needles = spellings(MARKER.as_bytes());
+    // The secrets of the sample rows: the node key, the nonces of sealed keys and token hashes.
+    for secret in [[0x22; 32].as_slice(), &[0x55; 24], &[b'q'; 24]] {
+        needles.extend(spellings(secret));
+    }
+    for secret in [
+        "sample issuer key",
+        "sample delegation",
+        "sample session token hash",
+        "sample previous token hash",
+        "sample login token hash",
+    ] {
+        needles.extend(spellings(secret.as_bytes()));
+    }
+
+    let engine = open(&path).unwrap();
+    let mut outputs = Vec::new();
+    for table in &engine.source.tables {
+        let names: Vec<_> = table.columns().map(|column| column.name).collect();
+        let query = format!("SELECT {} FROM \"{}\"", names.join(", "), table.name);
+        for format in [SqlFormat::Table, SqlFormat::Json, SqlFormat::Csv] {
+            outputs.push((query.clone(), answer(&engine, &query, format)));
+        }
+    }
+    for view in VIEWS {
+        let query = format!("SELECT * FROM {}", view.name);
+        outputs.push((query.clone(), answer(&engine, &query, SqlFormat::Csv)));
+    }
+    let lines = ".tables\nSELECT value FROM user_access\n".as_bytes();
+    let mut prompt = Vec::new();
+    run_prompt(&engine, SqlFormat::Json, &mut &*lines, &mut prompt, true).unwrap();
+    outputs.push(("prompt".into(), String::from_utf8(prompt).unwrap()));
+    for name in ["all.sql", "all.sqlite"] {
+        let target = temp.path().join(name);
+        export(&engine, &path, &target, &[]);
+        let bytes = std::fs::read(&target).unwrap();
+        outputs.push((name.into(), String::from_utf8_lossy(&bytes).to_string()));
+    }
+    let mut leaks = Vec::new();
+    for (source, output) in &outputs {
+        let found = needles.iter().filter(|needle| output.contains(*needle));
+        leaks.extend(found.map(|needle| format!("{source} shows {needle}")));
+    }
+    assert!(leaks.is_empty(), "{leaks:#?}");
+
+    // The rows with secrets are present and marked, not dropped.
+    let count = |table: &str| {
+        let hidden = format!("SELECT value FROM {table} WHERE value LIKE '%[hidden]%'");
+        cells(&engine.connection, &hidden).len()
+    };
+    assert_eq!(count(USER_ACCESS_KEYSPACE), 1);
+    assert_eq!(count(BLOB_VERSIONS_KEYSPACE), 1);
+    assert_eq!(count(NODE_STATE_KEYSPACE), 1);
+    let raw = "SELECT COUNT(*) FROM later_release WHERE value_hex IS NULL";
+    assert_eq!(
+        cells(&engine.connection, raw),
+        vec![vec![Value::Integer(1)]]
+    );
+    drop(engine);
+    assert!(stored_pairs(&path).len() > before.len());
+}
