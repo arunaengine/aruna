@@ -380,7 +380,6 @@ impl DocumentSyncService {
                 for (topic_id, round) in topics {
                     self.advance_cursor(topic_id, round)?;
                 }
-                self.flush_database()?;
                 result?;
             }
         }
