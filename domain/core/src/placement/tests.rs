@@ -1154,25 +1154,52 @@ fn former_holders_named() {
         let named = former_holders(config, &placement, node(asker));
         assert!(named.iter().all(|holder| holder.completed_at_ms == 9));
         (named.iter())
-            .map(|holder| (holder.node_id, holder.replaced))
+            .map(|holder| (holder.node_id, holder.kept))
             .collect::<Vec<_>>()
     };
-    assert_eq!(former(&config, 3), vec![(node(1), true), (node(2), true)]);
+    assert_eq!(former(&config, 3), vec![(node(1), false), (node(2), false)]);
     assert!(former(&config, 1).is_empty(), "an old holder asks nobody");
     config.placement_transitions[0].drained.push(BucketDrain {
         bucket: placement.shard,
         reported_by: node(1),
     });
-    assert_eq!(former(&config, 3), vec![(node(2), true)]);
+    assert_eq!(former(&config, 3), vec![(node(2), false)]);
     (config.nodes).retain(|entry| entry.node_id != node(2).to_string());
     assert!(former(&config, 3).is_empty());
 
-    // A cutover that keeps one old holder says so, and one without completion names nobody.
+    // A cutover that keeps one old holder names it too, and one without completion names nobody.
     let (mut kept, _) = cut_over(&[1, 2], &[2, 3]);
-    assert_eq!(former(&kept, 3), vec![(node(1), false)]);
+    assert_eq!(former(&kept, 3), vec![(node(1), false), (node(2), true)]);
     assert!(former(&kept, 2).is_empty());
     kept.placement_transitions[0].completed.clear();
     assert!(former(&kept, 3).is_empty());
+}
+
+// A kept holder that a later cutover replaced hands all it knows of the first one over too, so a
+// dead holder of the first cutover is no longer asked for.
+#[test]
+fn later_handover_counts() {
+    use crate::structs::placement::transition::BucketDrain;
+    let (mut config, placement) = cut_over(&[1, 2], &[2, 3]);
+    let (mut later, _) = cut_over(&[2, 3], &[3, 4]);
+    let mut later = later.placement_transitions.remove(0);
+    later.plan.transition_id = Ulid::from_bytes([8; 16]);
+    later.plan.buckets[0].predecessor_epoch = 2;
+    config.placement_transitions.push(later);
+    let former = |config: &RealmConfigDocument, asker| {
+        let named = former_holders(config, &placement, node(asker)).into_iter();
+        (named.map(|holder| (holder.node_id, holder.kept))).collect::<Vec<_>>()
+    };
+    let first = vec![(node(1), false), (node(2), true)];
+    assert_eq!(former(&config, 3), first);
+    let both = [first, vec![(node(2), false), (node(3), true)]].concat();
+    assert_eq!(former(&config, 4), both);
+    config.placement_transitions[1].drained.push(BucketDrain {
+        bucket: placement.shard,
+        reported_by: node(2),
+    });
+    assert!(former(&config, 3).is_empty());
+    assert!(former(&config, 4).is_empty());
 }
 
 #[test]

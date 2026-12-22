@@ -71,6 +71,13 @@ fn asking(family: &Family, fresh: &BTreeMap<NodeId, HeldHeartbeat>) -> Option<As
 
 /// The peer a page question goes to, checked to name the cutover.
 fn asked(next: Result<Next<bool>, IoError>) -> NodeId {
+    let (peer, left_in) = question(next);
+    assert_eq!(left_in, Some(CUTOVER));
+    peer
+}
+
+/// The peer a page question goes to and the cutover it names.
+fn question(next: Result<Next<bool>, IoError>) -> (NodeId, Option<ulid::Ulid>) {
     let Ok(Next::Call(IoCall::Effect(effect))) = next else {
         panic!("expected a question, got {next:?}");
     };
@@ -81,8 +88,7 @@ fn asked(next: Result<Next<bool>, IoError>) -> NodeId {
     let MetadataTransportMessage::ForwardRecordPage { left_in, .. } = message else {
         panic!("a former holder is asked for a page");
     };
-    assert_eq!(left_in, Some(CUTOVER));
-    request.peer
+    (request.peer, left_in)
 }
 
 fn page_of(records: &[JobRecordEnvelope], more: bool) -> MetadataTransportMessage {
@@ -265,11 +271,45 @@ fn only_newcomers_ask() {
     let replaced = Family::new([63; 32]).moved(&[1, 2], &[3]);
     assert!(asking(&replaced, &silent).is_some());
     assert!(asking(&replaced.drained(1).drained(2), &silent).is_none());
-    // Beside a kept holder a former one is asked only while it is known to be alive.
     let kept = Family::new([63; 32]).moved(&[1, 2], &[2, 3]);
-    assert!(asking(&kept, &silent).is_none());
-    let alive = BTreeMap::from([(node(1), heartbeat(node(1)))]);
-    assert!(asking(&kept, &alive).is_some());
+    assert!(asking(&kept, &silent).is_some());
+    assert!(asking(&kept.drained(1), &silent).is_none());
+}
+
+// A holder the cutover kept answers alone, and so do the replaced ones together, whoever else is
+// down. Without either answer the family may be known elsewhere, silent holders or not.
+#[test]
+fn kept_holder_answers() {
+    let family = Family::new([68; 32]).moved(&[1, 2], &[2, 3]);
+    let ask = |alive: &[u8]| {
+        let fresh = (alive.iter()).map(|seed| (node(*seed), heartbeat(node(*seed))));
+        let fresh = fresh.collect::<BTreeMap<_, _>>();
+        (asking(&family, &fresh).expect("a question"), fresh)
+    };
+    let nothing = |peer| peer_answer(peer, &page_of(&[], false));
+    let lost = |peer| failed_answer(peer, PeerRequestError::TimedOut);
+    let (kept, replaced) = ((node(2), None), (node(1), Some(CUTOVER)));
+
+    for alive in [&[1, 2][..], &[2]] {
+        let (mut both, fresh) = ask(alive);
+        assert_eq!(question(both.first()), kept);
+        assert_eq!(both.next(nothing(node(2))), Ok(Next::Done(true)));
+        let (skipping, _) = ask(alive);
+        assert_eq!(question(skipping.unless_silent(&fresh).first()), kept);
+    }
+    let (mut only, fresh) = ask(&[1]);
+    only = only.unless_silent(&fresh);
+    assert_eq!(question(only.first()), replaced);
+    assert_eq!(only.next(nothing(node(1))), Ok(Next::Done(true)));
+
+    for (answer, complete) in [(nothing(node(1)), true), (lost(node(1)), false)] {
+        let (mut second, _) = ask(&[1, 2]);
+        assert_eq!(question(second.first()), kept);
+        assert_eq!(question(second.next(lost(node(2)))), replaced);
+        assert_eq!(second.next(answer), Ok(Next::Done(complete)));
+    }
+    let (silent, fresh) = ask(&[]);
+    assert_eq!(silent.unless_silent(&fresh).first(), Ok(Next::Done(false)));
 }
 
 // Every page of every former holder is appended here before the answer counts as complete.
@@ -293,7 +333,7 @@ fn pulls_every_page() {
 }
 
 // A former holder that is gone, or did not see the cutover yet, leaves the answer open, and so
-// does a record that still waits here. Beside a kept holder its silence decides nothing.
+// does a record that still waits here.
 #[test]
 fn missing_answer_open() {
     let family = Family::new([65; 32]).moved(&[1], &[3]);
@@ -320,13 +360,6 @@ fn missing_answer_open() {
     .expect("the record is appended");
     let waits = Admission::Pending(PendingNeed::Evidence(JobRecordKind::Spec));
     assert_eq!(ask.next(appended(record, waits)), Ok(Next::Done(false)));
-
-    let kept = Family::new([65; 32]).moved(&[1, 2], &[2, 3]);
-    let alive = BTreeMap::from([(node(1), heartbeat(node(1)))]);
-    let mut ask = asking(&kept, &alive).expect("a question");
-    ask.first().expect("a question");
-    let lost = failed_answer(node(1), PeerRequestError::TimedOut);
-    assert_eq!(ask.next(lost), Ok(Next::Done(true)));
 }
 
 // A caller that must not wait gives up at once while a former holder is silent.

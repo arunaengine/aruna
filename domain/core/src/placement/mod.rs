@@ -531,18 +531,18 @@ pub fn retained_departing_holder(
     })
 }
 
-/// A holder a cutover took a bucket from that has not reported the bucket drained yet.
+/// An old holder of a moved bucket that may know more than a node the cutover made a holder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormerHolder {
     pub node_id: NodeId,
     pub transition_id: Ulid,
     pub completed_at_ms: u64,
-    /// The cutover kept no old holder, so no current holder knows what this one knows.
-    pub replaced: bool,
+    /// The cutover kept this holder, so it alone knows all of the bucket up to now.
+    pub kept: bool,
 }
 
-/// The former holders that may know more about `placement` than `node_id`, which a cutover made a
-/// holder. An old holder has nobody to ask, and a node that left the realm cannot answer.
+/// The old holders that may know more about `placement` than `node_id`, which a cutover made a
+/// holder, until those it replaced reported drained. A node that left the realm cannot answer.
 pub fn former_holders(
     config: &RealmConfigDocument,
     placement: &PlacementRef,
@@ -550,25 +550,38 @@ pub fn former_holders(
 ) -> Vec<FormerHolder> {
     let shard = placement.shard;
     let members = config.sync_eligible_nodes().unwrap_or_default();
+    let moves: Vec<_> = (config.placement_transitions.iter())
+        .filter(|transition| transition.plan.strategy_id == placement.strategy_id)
+        .filter_map(|transition| {
+            let bucket = transition.plan.bucket_plan(shard)?;
+            Some((transition, bucket, transition.completion(shard)?))
+        })
+        .collect();
     let mut former = Vec::new();
-    for transition in &config.placement_transitions {
-        let moved = (transition.plan.bucket_plan(shard))
-            .filter(|_| transition.plan.strategy_id == placement.strategy_id)
-            .filter(|bucket| !bucket.old_holders.contains(&node_id));
-        let (Some(bucket), Some(completion)) = (moved, transition.completion(shard)) else {
-            continue;
+    for (transition, bucket, completion) in &moves {
+        // Whoever left in this cutover or a later one and reported drained handed all over.
+        let handed = |holder: &NodeId| {
+            moves.iter().any(|(later, plan, _)| {
+                plan.predecessor_epoch >= bucket.predecessor_epoch
+                    && later.drain_reported(shard, *holder)
+            })
         };
-        let departing = transition.departing_holders(shard);
-        let replaced = departing.len() == bucket.old_holders.len();
+        let kept = |holder: &NodeId| bucket.target_holders.contains(holder);
+        let mut old = bucket.old_holders.iter();
+        if bucket.old_holders.contains(&node_id)
+            || old.clone().any(|holder| kept(holder) && handed(holder))
+            || old.all(|holder| kept(holder) || handed(holder))
+        {
+            continue;
+        }
         former.extend(
-            (departing.into_iter())
-                .filter(|holder| members.contains(holder))
-                .filter(|holder| !transition.drain_reported(shard, *holder))
+            (bucket.old_holders.iter().copied())
+                .filter(|holder| members.contains(holder) && !handed(holder))
                 .map(|holder| FormerHolder {
                     node_id: holder,
                     transition_id: transition.plan.transition_id,
                     completed_at_ms: completion.completed_at_ms,
-                    replaced,
+                    kept: kept(&holder),
                 }),
         );
     }
