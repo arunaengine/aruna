@@ -108,7 +108,7 @@ async fn stuck_read_reported() {
         key: b"missing".to_vec().into(),
         txn_id: None,
     };
-    let mut read = Box::pin(handle.send_storage_effect(read));
+    let mut read = std::pin::pin!(handle.send_storage_effect(read));
     let polled = read.as_mut().poll(&mut Context::from_waker(&waker));
     assert!(polled.is_pending());
     let item = (receivers.foreground.recv().unwrap(), None);
