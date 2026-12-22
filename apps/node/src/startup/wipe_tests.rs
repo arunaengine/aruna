@@ -45,6 +45,7 @@ fn wipe_covers_backends() {
         serve_group_backends: true,
         extra_deny: Vec::new(),
         import_roots: Default::default(),
+        implicit: None,
     };
 
     let (roots, unsupported) = backend_wipe(&backends);

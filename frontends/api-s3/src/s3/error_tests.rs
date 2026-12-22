@@ -195,6 +195,15 @@ fn refuses_changed_file() {
     );
 }
 
+// A read from a backend the node no longer configures names it instead of a server fault.
+#[test]
+fn names_missing_backend() {
+    let backend = aruna_core::structs::storage::blob::BackendRef::node_default();
+    let error = GetObjectError::BackendMissing(backend).into_s3_error();
+    assert_eq!(*error.code(), S3ErrorCode::ServiceUnavailable);
+    assert!(error.message().unwrap().contains("node:default"));
+}
+
 #[test]
 fn maps_holder_failures() {
     let denied = GetObjectError::HolderAccessDenied.into_s3_error();

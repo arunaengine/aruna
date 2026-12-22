@@ -542,7 +542,11 @@ impl PutObjectOperation {
         )));
         let version = version.with_policies(self.effective_policies())?;
         let version_key = self.version_key(version_id);
-        let generation = self.head_pointer.as_ref().map_or(0, |head| head.generation);
+        // History joins an ordinary bucket beside the head it lies below; its older id sorts it.
+        let beside = self.existing_pointer.as_ref();
+        let beside = beside.filter(|_| self.keep_head && self.binding.is_none());
+        let head = self.head_pointer.as_ref().or(beside);
+        let generation = head.map_or(0, |head| head.generation);
         let version = stamp_version(
             version,
             self.binding.as_ref(),
@@ -943,7 +947,8 @@ impl PutObjectOperation {
         let pointer = CurrentVersionPointer::next_deleted(self.source_head.as_ref(), marker)?;
         let head = BlobHeadKey::new(bucket.clone(), source.key.clone()).to_bytes()?;
         let created_at = UNIX_EPOCH + Duration::from_millis(marker.timestamp_ms());
-        let version = BlobVersion::deleted(created_at, source.deleted_by);
+        let version =
+            BlobVersion::deleted(created_at, source.deleted_by).with_generation(pointer.generation);
         let version_key = VersionKey::new(bucket.clone(), source.key.clone(), marker);
         let auth = AuthContext {
             user_id: source.deleted_by,
@@ -1152,6 +1157,7 @@ impl PutObjectOperation {
             None,
         )
         .with_origin(Some(origin))
+        .with_generation(pointer.generation)
         .with_policies(self.bucket_policies.clone())?;
         let key = VersionKey::new(
             config.request.bucket.clone(),

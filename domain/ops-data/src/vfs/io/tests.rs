@@ -62,6 +62,17 @@ fn begun() -> VfsCommitOperation {
     operation
 }
 
+// A read from a backend the node lost names it and fails for good, so NFS hints no retry.
+#[test]
+fn missing_backend_fails() {
+    let backend = aruna_core::structs::storage::blob::BackendRef::node_default();
+    let error = read_error(GetObjectError::BackendMissing(backend));
+    let VfsError::Storage(text) = error else {
+        panic!("expected a storage failure, got {error:?}");
+    };
+    assert!(text.contains("node:default"), "{text}");
+}
+
 // A linked file with other bytes than the version fails for good, so NFS hints no retry.
 #[test]
 fn changed_file_fails() {

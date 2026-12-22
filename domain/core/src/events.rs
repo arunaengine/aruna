@@ -670,6 +670,11 @@ pub enum StagingSourceEvent {
         /// Uniformly random, so the operation can pick among sources deterministically.
         draw: u64,
     },
+    /// The file id the filesystem gives the directory; it differs between a mounted drive and
+    /// the empty directory below its mount point.
+    RootId {
+        file_id: u64,
+    },
     Error {
         error: StagingSourceError,
     },
@@ -686,6 +691,7 @@ impl StagingSourceEvent {
                 ListResult,
                 ReadResult,
                 HealthResult,
+                RootId,
                 Error,
             }
         )

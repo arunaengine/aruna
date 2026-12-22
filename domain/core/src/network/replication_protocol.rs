@@ -70,7 +70,7 @@ pub struct VersionReplicationManifest {
     pub placement_policies: Vec<PlacementPolicyRef>,
     /// The version's original epoch; it orders heads and never changes in transit.
     pub original_epoch: OriginalEpoch,
-    /// The generation the version was written as in a distributed bucket, current or not.
+    /// The generation the version was written as at its source, current or not.
     pub version_generation: u64,
     /// The logical identity the set fixed for the version, whatever form its bytes take.
     pub logical_identity: Option<[u8; 32]>,

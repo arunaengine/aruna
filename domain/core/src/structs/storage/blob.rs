@@ -1236,8 +1236,8 @@ pub struct BlobVersion {
     pub placement_policies: Vec<PlacementPolicyRef>,
     /// The coordinator epoch this version was written under; 0 in an ordinary bucket.
     pub original_epoch: OriginalEpoch,
-    /// The key's head generation this version was written as in a distributed bucket, so
-    /// history keeps its order on every member; 0 in an ordinary bucket.
+    /// The key's head generation this version was written as, so history keeps its commit order;
+    /// 0 in an ordinary bucket for a version from before it was recorded.
     pub generation: u64,
     /// The logical content identity a distributed bucket fixed when it minted the version; it
     /// stays when the bytes change form, as a reference materialized on another member.
@@ -1363,6 +1363,12 @@ impl BlobVersion {
     pub fn with_epoch(mut self, epoch: OriginalEpoch) -> Self {
         self.original_epoch = epoch;
         self
+    }
+
+    /// Where the version `version_id` stands in its key's history, the newest commit highest.
+    /// Versions of one generation, as those without a recorded one, order by their id.
+    pub fn commit_order(&self, version_id: Ulid) -> (OriginalEpoch, u64, Ulid) {
+        (self.original_epoch, self.generation, version_id)
     }
 
     pub fn with_generation(mut self, generation: u64) -> Self {

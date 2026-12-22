@@ -23,8 +23,8 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::abe::{AbeEffect, AbeError, EnvelopeArchive, ObjectEnvelope};
 use aruna_core::structs::storage::abe_access::{KeyGrant, MAX_REQUESTS};
-use aruna_core::structs::storage::blob::{ArchiveKey, BackendLocation, HiddenBlobKey};
-use aruna_core::structs::storage::distribution::on_use::{ATTACHMENT_NAMESPACE, CACHE_NAMESPACE};
+use aruna_core::structs::storage::blob::ArchiveKey;
+use aruna_core::structs::storage::distribution::on_use::kept_copy;
 use aruna_core::structs::storage::encryption::{BucketKeyError, ReadLease, TokenCredential};
 use aruna_core::structs::storage::multipart::{
     MultipartChecksumType, MultipartObjectKey, MultipartObjectSummary,
@@ -1190,13 +1190,6 @@ fn pull_request(
         },
         held,
     }
-}
-
-/// Whether `location` is a copy a member keeps on use, which eviction may remove.
-fn kept_copy(location: &BackendLocation) -> bool {
-    HiddenBlobKey::try_from(location)
-        .and_then(|key| key.namespace())
-        .is_ok_and(|namespace| namespace == ATTACHMENT_NAMESPACE || namespace == CACHE_NAMESPACE)
 }
 
 fn head_call(input: &GetObjectInput) -> IoCall {

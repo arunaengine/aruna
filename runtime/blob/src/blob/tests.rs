@@ -3006,6 +3006,66 @@ async fn unsupported_abort_deletes() {
     assert!(operator.stat("obj/partial").await.is_err());
 }
 
+// The hidden sweep takes a listed file by its age alone, so a file its writer still fills is
+// not listed, although its reservation row exists.
+#[tokio::test]
+async fn running_spool_unlisted() {
+    let context = setup_blob_handle(5).await;
+    let namespace = Ulid::from_bytes([12u8; 16]);
+    let listed = || async {
+        let list = BlobEffect::ListHidden {
+            namespace: Some(namespace),
+            cursor: None,
+        };
+        let listed = context.blob_handle.send_blob_effect(list).await;
+        let Ok(BlobEvent::HiddenListed { entries, .. }) = listed.into_blob() else {
+            panic!("hidden list failed")
+        };
+        entries.len()
+    };
+    let (opened, reached) = tokio::sync::oneshot::channel();
+    let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+    let blob = BackendStream(Box::pin(futures::stream::once(async move {
+        opened.send(()).unwrap();
+        finished.await.unwrap();
+        Ok(bytes::Bytes::from_static(b"late bytes"))
+    })));
+    let handler = context.blob_handle.handler.clone();
+    let spool = handler.spool_hidden_blob(namespace, "slow.bin", test_user_id(), None, None, blob);
+    let spool = Box::pin(spool);
+    let watch = async {
+        reached.await.unwrap();
+        let reserved = keyspace_count(&context.storage_handle, HIDDEN_RESERVATION_KEYSPACE);
+        assert_eq!(reserved.await, 1);
+        assert_eq!(listed().await, 0);
+        finish.send(()).unwrap();
+    };
+    let (spooled, ()) = tokio::join!(spool, watch);
+    assert!(matches!(spooled, BlobEvent::HiddenSpooled { .. }));
+    assert_eq!(listed().await, 1);
+}
+
+// A range of a kept copy that is gone fails before any byte, so the read can go elsewhere.
+#[tokio::test]
+async fn missing_kept_refused() {
+    use aruna_core::structs::storage::distribution::on_use::CACHE_NAMESPACE;
+    let context = setup_blob_handle(5).await;
+    let handler = context.blob_handle.handler.clone();
+    let blob = stream_from_bytes(b"kept bytes");
+    let spool =
+        handler.spool_hidden_blob(CACHE_NAMESPACE, "copy", test_user_id(), None, None, blob);
+    let BlobEvent::HiddenSpooled { location, .. } = Box::pin(spool).await else {
+        panic!("spool failed")
+    };
+    let read = handler.read_blob_range(location.clone(), 1..4).await;
+    assert!(matches!(read, BlobEvent::ReadFinished { .. }));
+    let key = HiddenBlobKey::try_from(&location).unwrap();
+    let deleted = handler.delete_hidden_blob(key).await;
+    assert!(matches!(deleted, BlobEvent::HiddenDeleted));
+    let read = handler.read_blob_range(location, 1..4).await;
+    assert!(matches!(read, BlobEvent::Error(BlobError::ReadError(_))));
+}
+
 #[tokio::test]
 async fn cancelled_spool_releases() {
     // A cancelled spool must release its bucket reservation even though the fs

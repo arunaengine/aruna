@@ -504,6 +504,10 @@ impl BlobHandle {
                     .await
             }
             StagingSourceEffect::Health { accesses } => self.handler.source_health(&accesses),
+            StagingSourceEffect::RootId { root } => match crate::fs_source::root_id(&root).await {
+                Ok(file_id) => StagingSourceEvent::RootId { file_id },
+                Err(error) => source_error(error),
+            },
         };
 
         Event::staging(staging_source_event)
@@ -658,6 +662,7 @@ impl BlobHandler {
             frame_indexes: Arc::new(std::sync::Mutex::new(super::frames::IndexCache::new())),
             source_stats: Default::default(),
             read_pins: Default::default(),
+            hidden_writes: Default::default(),
             reservation_active: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             stats_locks: Arc::default(),
             part_chains: Arc::default(),

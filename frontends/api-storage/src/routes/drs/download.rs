@@ -315,6 +315,9 @@ pub(super) fn download_error(error: GetObjectError) -> Response {
             StatusCode::PRECONDITION_FAILED,
             "the linked file changed outside Aruna",
         ),
+        error @ GetObjectError::BackendMissing(_) => {
+            drs_error(StatusCode::SERVICE_UNAVAILABLE, error.to_string())
+        }
         GetObjectError::ReferenceAdvanceExhausted => drs_error(
             StatusCode::CONFLICT,
             "the reference binding reached its automatic advance limit; rebind it with an explicit write",

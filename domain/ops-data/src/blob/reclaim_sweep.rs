@@ -205,7 +205,10 @@ impl ReclaimSweepOperation {
     /// Goes on with the current item once the cleanup strategy of `backend` is known.
     fn with_strategy(&mut self, backend: &BackendRef) -> SweepTurn {
         let strategy = match backend {
-            BackendRef::Node(name) => self.catalog.cleanup_of(name).unwrap_or_default(),
+            BackendRef::Node(name) => match self.catalog.cleanup_of(name) {
+                Some(strategy) => strategy,
+                None => return self.skip_item(),
+            },
             BackendRef::Group(id) => match self.strategies.get(id) {
                 Some(strategy) => *strategy,
                 None => {
@@ -215,6 +218,14 @@ impl ReclaimSweepOperation {
             },
         };
         self.strategy_known(strategy)
+    }
+
+    /// Leaves the item queued: its bytes can be freed once their backend is configured again.
+    fn skip_item(&mut self) -> SweepTurn {
+        match self.item.take() {
+            Some(SweepItem::Pending(_)) => self.next_pending(),
+            _ => self.next_candidate(),
+        }
     }
 
     fn strategy_known(&mut self, strategy: CleanupStrategy) -> SweepTurn {
@@ -560,6 +571,7 @@ fn cleanup_time(key: &Key) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aruna_core::structs::storage::format::EncodingClass;
 
     #[test]
     fn reclaim_retry_climbs() {
@@ -655,6 +667,31 @@ mod tests {
         };
         assert_eq!(deletes[0].0, BLOB_RECLAIM_KEYSPACE);
         assert_eq!(operation.outcome.dropped, 1);
+    }
+
+    // A backend the node does not configure keeps its rows; a retaining one drops them.
+    #[test]
+    fn unknown_backend_waits() {
+        let row = |name: &str| {
+            let backend = BackendRef::Node(name.to_string());
+            let key = ReclaimCandidateKey::new(backend, EncodingClass::Raw, [5; 32]);
+            let queued = ReclaimCandidate {
+                enqueued_at: SystemTime::UNIX_EPOCH,
+            };
+            (key.to_bytes().into(), queued.to_bytes().unwrap().into())
+        };
+        let catalog = BackendCatalog::new("default")
+            .with_backend("default", None)
+            .with_backend("tape", None)
+            .with_cleanup("tape", CleanupStrategy::Retain);
+        let mut operation = ReclaimSweepOperation::new(catalog, SystemTime::UNIX_EPOCH, None);
+        operation.first().unwrap();
+        let (gone, tape): ((Key, Value), (Key, Value)) = (row("gone"), row("tape"));
+        let turn = operation.next(page(vec![gone, tape.clone()]));
+        let Ok(Next::Call(IoCall::Delete(deletes))) = turn else {
+            panic!("expected the retained row delete, got {turn:?}");
+        };
+        assert_eq!(deletes, vec![(BLOB_RECLAIM_KEYSPACE, tape.0)]);
     }
 
     #[test]

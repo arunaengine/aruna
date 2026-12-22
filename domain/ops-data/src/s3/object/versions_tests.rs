@@ -244,6 +244,55 @@ async fn head_breaks_tie() {
     ));
 }
 
+// The current version leads and commits follow newest first, whatever ids and dates say;
+// versions without a recorded commit order keep their order by date behind them.
+#[tokio::test]
+async fn follows_commit_order() {
+    let storage_handle = storage::memory::MemoryStorage::open();
+    let driver_ctx = test_context(storage_handle.clone());
+    let ids = ordered_ulids(5);
+    // Each version's id, date and generation; the head was minted first and committed last.
+    let rows = [
+        (ids[0], 1, 4),
+        (ids[2], 3, 3),
+        (ids[1], 2, 2),
+        (ids[4], 9, 0),
+        (ids[3], 8, 0),
+    ];
+    for (version_id, seconds, generation) in rows {
+        let created_at = UNIX_EPOCH + Duration::from_secs(seconds);
+        let version = BlobVersion::deleted(created_at, created_by());
+        let version = version.with_generation(generation);
+        seed_version(&storage_handle, "obj", version_id, version).await;
+    }
+    seed_head(&storage_handle, "obj", ids[0]).await;
+
+    let listed = |items: &[ListVersionsItem]| -> Vec<(Ulid, bool)> {
+        let entry = |item: &ListVersionsItem| match item {
+            ListVersionsItem::DeleteMarker {
+                version_id,
+                is_latest,
+                ..
+            } => (*version_id, *is_latest),
+            other => panic!("expected a marker, got {other:?}"),
+        };
+        items.iter().map(entry).collect()
+    };
+    let expected: Vec<_> = (rows.iter()).map(|row| (row.0, row.0 == ids[0])).collect();
+    let list = ListVersionsOperation::new(input(ListVersionsOperation::DEFAULT_MAX_KEYS));
+    let result = drive(list, &driver_ctx).await.unwrap();
+    assert_eq!(listed(&result.items), expected);
+
+    // A page that starts after a version goes on in the same order.
+    let mut page = input(2);
+    page.key_marker = Some("obj".to_string());
+    page.version_id_marker = Some(ids[2]);
+    let result = drive(ListVersionsOperation::new(page), &driver_ctx)
+        .await
+        .unwrap();
+    assert_eq!(listed(&result.items), expected[2..4]);
+}
+
 #[tokio::test]
 async fn delete_markers_included() {
     let storage_handle = storage::memory::MemoryStorage::open();
