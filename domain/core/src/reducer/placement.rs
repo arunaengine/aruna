@@ -319,19 +319,13 @@ fn overlay_placement_transitions(
             chain.sort_by_key(|(bucket, transition)| {
                 (bucket.predecessor_epoch, transition.plan.transition_id)
             });
-            let mut held: Option<&Vec<NodeId>> = None;
             for (bucket_plan, transition) in chain {
                 // Predecessor gate: a plan derived from another activation epoch never applies to this bucket, in any
                 // replay order, so concurrent same-base plans cannot chain (see BucketPlan).
                 if bucket_plan.predecessor_epoch != activation.activation_epoch {
                     continue;
                 }
-                // Nor does the successor of a losing rival: the winner's holders gave it no fence.
-                if held.is_some_and(|held| *held != bucket_plan.old_holders) {
-                    continue;
-                }
                 if transition.bucket_ready(shard) {
-                    held = Some(&bucket_plan.target_holders);
                     activation.candidate_map_epoch = transition.plan.target_map_epoch;
                     activation.activation_epoch += 1;
                     activation.transition_id = None;
