@@ -99,6 +99,7 @@ mod group_targets;
 mod lifecycle;
 mod links;
 mod publish_eviction;
+mod publish_runs;
 mod quarantine;
 mod realm_config;
 mod reconcile;

@@ -8,7 +8,8 @@ use crate::error::{NetError, Result};
 use ::irokle::{Storage as _, TopicPayload};
 use aruna_core::document::DocumentEvent;
 use commonstorage::WriteBatch;
-use std::collections::BTreeSet;
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Event keys (topic, then a hash of event id and target) to the op id they became; a topic id
 /// alone keys the mark: the sequence and id of this node's last own op the keyspace covers.
@@ -44,13 +45,17 @@ fn read_mark(value: &[u8]) -> Option<(u64, ::irokle::OpId)> {
 }
 
 impl DocumentSyncService {
-    /// Holds the publish lock of `topic_id` while the guard lives.
-    pub(in crate::document_sync) fn publish_lock(
+    /// Holds the publish locks of all `topics` while the guards live. Each lock is taken once and
+    /// in one order, so topics that share a lock and two publishes never wait for each other.
+    pub(in crate::document_sync) fn lock_topics(
         &self,
-        topic_id: ::irokle::TopicId,
-    ) -> parking_lot::MutexGuard<'_, ()> {
-        let lock = usize::from(topic_id.as_bytes()[0]) % self.publish_locks.len();
-        self.publish_locks[lock].lock()
+        topics: impl Iterator<Item = ::irokle::TopicId>,
+    ) -> Vec<parking_lot::MutexGuard<'_, ()>> {
+        let places: BTreeSet<usize> = topics
+            .map(|topic_id| usize::from(topic_id.as_bytes()[0]) % self.publish_locks.len())
+            .collect();
+        let locks = places.into_iter().map(|place| &self.publish_locks[place]);
+        locks.map(Mutex::lock).collect()
     }
 
     /// The lineage root `op` is stored on, read with its actor index entry from one snapshot;
@@ -90,16 +95,22 @@ impl DocumentSyncService {
         self.node.storage().get_op(&op_id).map_err(failed)
     }
 
-    /// Records the event of `op` under `key` and moves the mark of its topic to it, in one commit.
-    pub(in crate::document_sync) fn keep_published(
+    /// Records the event of each op under its key and moves the mark of each topic to its last op,
+    /// in one commit. The ops of a topic come in the order they were appended.
+    pub(in crate::document_sync) fn keep_published<'a>(
         &self,
-        key: &[u8],
-        op: &::irokle::Op,
+        published: impl IntoIterator<Item = (&'a [u8], &'a ::irokle::Op)>,
     ) -> Result<()> {
-        let body = &op.signed.body;
         let mut rows = self.db.batch();
-        rows.insert(&self.published, key, op.id.as_bytes());
-        self.move_mark(&mut rows, body.topic_id, (body.actor_seq, op.id));
+        let mut marks = BTreeMap::new();
+        for (key, op) in published {
+            rows.insert(&self.published, key, op.id.as_bytes());
+            let body = &op.signed.body;
+            marks.insert(body.topic_id, (body.actor_seq, op.id));
+        }
+        for (topic_id, mark) in marks {
+            self.move_mark(&mut rows, topic_id, mark);
+        }
         rows.commit().map_err(failed)
     }
 
