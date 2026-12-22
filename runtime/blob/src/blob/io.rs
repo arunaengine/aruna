@@ -28,6 +28,7 @@ use aruna_core::structs::storage::blob::{
     ArchiveKey, Backend, BackendLocation, BackendRef, BlobLocationKey, CopyOwner,
     HIDDEN_BLOB_PREFIX, HiddenBlobEntry, HiddenBlobKey, ResolvedBackend,
 };
+use aruna_core::structs::storage::distribution::on_use::kept_copy;
 use aruna_core::structs::storage::encryption::{BucketKeyRef, SealPlan};
 use aruna_core::structs::storage::format::{Compression, FrameLayout, StoredFormat, StoredLayout};
 use aruna_core::structs::storage::group_backend::GroupBackendKind;
@@ -405,6 +406,7 @@ impl BlobHandler {
             Ok(path) => path,
             Err(err) => return BlobEvent::Error(BlobError::ConversionError(err)),
         };
+        let _write = self.hidden_writes.begin(&backend_path);
         let mut reservation = HiddenReservation::new(self.clone());
         let key = match with_deadline(
             deadline,
@@ -1400,6 +1402,17 @@ impl BlobHandler {
         if let Some(event) = self.linked_read(file, &location, whole).await {
             return event;
         }
+        // As for a range below: a kept copy that is gone must fail before the stream starts.
+        if kept_copy(&location) {
+            match self.stat_copy(location.clone()).await {
+                BlobEvent::CopyStat { exists: true } => {}
+                BlobEvent::CopyStat { exists: false } => {
+                    let message = "the kept copy is gone".to_string();
+                    return BlobEvent::Error(BlobError::ReadError(message));
+                }
+                failed => return failed,
+            }
+        }
         let opened = reader_at(&operator, &storage_path, version.as_deref());
         let reader = match timeout(self.io_timeout(), opened).await {
             Ok(Ok(reader)) => {
@@ -1495,6 +1508,18 @@ impl BlobHandler {
         if let Some(event) = self.linked_read(file, &location, wanted).await {
             return event;
         }
+        // A range opens its file only with the first chunk. A kept copy that is gone must fail
+        // here, while the caller can still read the bytes elsewhere.
+        if kept_copy(&location) {
+            match timeout(self.io_timeout(), operator.stat(&storage_path)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => return BlobEvent::Error(BlobError::ReadError(error.to_string())),
+                Err(_) => {
+                    let message = "timed out checking a kept copy".to_string();
+                    return BlobEvent::Error(BlobError::ReadError(message));
+                }
+            }
+        }
         let opened = reader_at(&operator, &storage_path, version.as_deref());
         let reader = match timeout(self.io_timeout(), opened).await {
             Ok(Ok(reader)) => {
@@ -1572,7 +1597,8 @@ impl BlobHandler {
         BlobEvent::HiddenDeleted
     }
 
-    /// Returns one bounded page and an opaque cursor for the next source.
+    /// Returns one bounded page and an opaque cursor for the next source. A file still being
+    /// written is left out: a caller that takes old files for orphans would delete it.
     pub async fn list_hidden_blobs(
         &self,
         namespace: Option<Ulid>,
@@ -1694,7 +1720,7 @@ impl BlobHandler {
                         BlobError::ListError("hidden blob path is not valid utf-8".to_string())
                     })?
                     .to_string();
-                if !backend_path.starts_with(&prefix) {
+                if !backend_path.starts_with(&prefix) || self.hidden_writes.active(&backend_path) {
                     continue;
                 }
                 let key = HiddenBlobKey::new(
@@ -1847,7 +1873,9 @@ impl BlobHandler {
         for (key, _) in values {
             let key: HiddenBlobKey = postcard::from_bytes(key.as_ref())
                 .map_err(|error| BlobError::ConversionError(error.into()))?;
-            if namespace.is_some_and(|namespace| key.namespace().ok() != Some(namespace)) {
+            if namespace.is_some_and(|namespace| key.namespace().ok() != Some(namespace))
+                || self.hidden_writes.active(&key.backend_path)
+            {
                 continue;
             }
             entries.push(HiddenBlobEntry {
@@ -1869,6 +1897,7 @@ impl BlobHandler {
         let mut backends = self
             .registry
             .entries()
+            .filter(|(_, backend)| !backend.retired)
             .map(|(name, _)| BackendRef::Node(name.clone()))
             .collect::<Vec<_>>();
         if backends.len() > HIDDEN_BACKEND_LIMIT {

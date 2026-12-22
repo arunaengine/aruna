@@ -21,6 +21,7 @@ use aruna_core::structs::storage::multipart::{
     MultipartPart, MultipartPartKey, MultipartUpload, MultipartUploadStatus,
 };
 use aruna_core::types::Value;
+use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use ulid::Ulid;
 
@@ -67,6 +68,8 @@ pub enum AbortUploadError {
     UploadNotOpen,
     #[error("The upload is being completed, retry shortly.")]
     CompletionInProgress,
+    #[error("The upload received a part recently.")]
+    StillActive,
     #[error("AbortMultipartUpload failed")]
     AbortUploadFailed,
     #[error(transparent)]
@@ -99,6 +102,7 @@ pub struct AbortUploadOperation {
     upload_parts: Vec<MultipartPart>,
     skip_status_check: bool,
     resume_abort: bool,
+    idle_ms: Option<u64>,
     cleanup: WriteCleanup<AbortUploadError>,
 }
 
@@ -113,7 +117,8 @@ impl Operation for AbortUploadOperation {
         let mark = MarkAborting {
             input: self.input.clone(),
             check: self.check(),
-            record: None,
+            idle_ms: self.idle_ms,
+            step: MarkStep::Record,
         };
         Ok(Next::Call(IoCall::child(mark)))
     }
@@ -153,6 +158,7 @@ impl Operation for AbortUploadOperation {
                 | AbortUploadError::UploadTargetMismatch
                 | AbortUploadError::UploadNotOpen
                 | AbortUploadError::CompletionInProgress
+                | AbortUploadError::StillActive
         )
     }
 }
@@ -166,6 +172,7 @@ impl AbortUploadOperation {
             upload_parts: Vec::new(),
             skip_status_check: false,
             resume_abort: false,
+            idle_ms: None,
             cleanup: WriteCleanup::default(),
         }
     }
@@ -179,6 +186,12 @@ impl AbortUploadOperation {
     /// Also finishes an abort that stopped midway, judged on the record read in this transaction.
     pub fn resuming_abort(mut self) -> Self {
         self.resume_abort = true;
+        self
+    }
+
+    /// Spares an open upload that was created or received a part in the last `idle_ms`.
+    pub fn only_idle(mut self, idle_ms: u64) -> Self {
+        self.idle_ms = Some(idle_ms);
         self
     }
 
@@ -225,17 +238,12 @@ impl AbortUploadOperation {
     }
 
     fn read_upload_parts(&mut self) -> Turn<()> {
-        let prefix = match MultipartPartKey::prefix(self.input.upload_id) {
-            Ok(prefix) => prefix,
+        let page = match parts_page(self.input.upload_id) {
+            Ok(page) => page,
             Err(err) => return self.reset(err.into()),
         };
         self.state = AbortUploadState::ReadUploadParts;
-        Ok(Next::Call(IoCall::Page {
-            space: UPLOAD_PART_KEYSPACE,
-            prefix: prefix.into(),
-            after: None,
-            limit: 10_000,
-        }))
+        Ok(Next::Call(page))
     }
 
     fn upload_parts_read(&mut self, result: IoResult) -> Turn<()> {
@@ -271,7 +279,16 @@ impl AbortUploadOperation {
 struct MarkAborting {
     input: AbortUploadInput,
     check: StatusCheck,
-    record: Option<MultipartUpload>,
+    idle_ms: Option<u64>,
+    step: MarkStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum MarkStep {
+    Record,
+    /// Reads the parts in the transaction, so a part that arrives meanwhile makes it conflict.
+    Parts(Box<MultipartUpload>),
+    Written(Box<MultipartUpload>),
 }
 
 impl Operation for MarkAborting {
@@ -279,6 +296,7 @@ impl Operation for MarkAborting {
     type Error = AbortUploadError;
 
     fn first(&mut self) -> Turn<MultipartUpload> {
+        self.step = MarkStep::Record;
         Ok(Next::Call(read_row(
             UPLOAD_KEYSPACE,
             self.input.upload_key(),
@@ -286,28 +304,61 @@ impl Operation for MarkAborting {
     }
 
     fn next(&mut self, result: IoResult) -> Turn<MultipartUpload> {
-        if let Some(record) = self.record.take() {
-            result
-                .done()
-                .map_err(|_| AbortUploadError::InvalidOperationState)?;
-            return Ok(Next::Done(record));
+        let invalid = |_| AbortUploadError::InvalidOperationState;
+        match std::mem::replace(&mut self.step, MarkStep::Record) {
+            MarkStep::Record => {
+                let value = result.value().map_err(invalid)?;
+                let value = value.ok_or(AbortUploadError::NoSuchUpload)?;
+                let record = MultipartUpload::from_bytes(value.as_ref())?;
+                validate_upload(&record, &self.input.bucket, &self.input.key, self.check)?;
+                if self.idle_ms.is_none() || record.status != MultipartUploadStatus::Open {
+                    return self.mark(record);
+                }
+                self.step = MarkStep::Parts(Box::new(record));
+                Ok(Next::Call(parts_page(self.input.upload_id)?))
+            }
+            MarkStep::Parts(record) => {
+                let (rows, _) = result.page().map_err(invalid)?;
+                let parts = rows.iter();
+                let parts = parts.filter_map(|(_, value)| MultipartPart::from_bytes(value).ok());
+                let newest = parts.map(|part| part.created_at).max();
+                let active = newest.map_or(record.created_at, |part| part.max(record.created_at));
+                let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.input.now_ms);
+                let idle = now.duration_since(active).unwrap_or_default();
+                if self
+                    .idle_ms
+                    .is_some_and(|limit| idle < Duration::from_millis(limit))
+                {
+                    return Err(AbortUploadError::StillActive);
+                }
+                self.mark(*record)
+            }
+            MarkStep::Written(record) => {
+                result.done().map_err(invalid)?;
+                Ok(Next::Done(*record))
+            }
         }
-        let value = (result.value()).map_err(|_| AbortUploadError::InvalidOperationState)?;
-        let value = value.ok_or(AbortUploadError::NoSuchUpload)?;
-        let mut record = MultipartUpload::from_bytes(value.as_ref())?;
-        validate_upload(&record, &self.input.bucket, &self.input.key, self.check)?;
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        AbortUploadOperation::expected_error(error)
+    }
+}
+
+impl MarkAborting {
+    fn mark(&mut self, mut record: MultipartUpload) -> Turn<MultipartUpload> {
         record.status = MultipartUploadStatus::Aborting;
         let row = (
             UPLOAD_KEYSPACE,
             self.input.upload_key().into(),
             record.to_bytes()?.into(),
         );
-        self.record = Some(record);
+        self.step = MarkStep::Written(Box::new(record));
         Ok(Next::Call(IoCall::Write(vec![row])))
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
     }
 }
 
@@ -504,6 +555,16 @@ impl Operation for ResetUpload {
     }
 }
 
+/// Every part of an upload: S3 allows no more than one page holds.
+fn parts_page(upload_id: Ulid) -> Result<IoCall, ConversionError> {
+    Ok(IoCall::Page {
+        space: UPLOAD_PART_KEYSPACE,
+        prefix: MultipartPartKey::prefix(upload_id)?.into(),
+        after: None,
+        limit: 10_000,
+    })
+}
+
 #[cfg(test)]
 mod pure_tests {
     use super::*;
@@ -513,7 +574,6 @@ mod pure_tests {
     use aruna_core::structs::storage::multipart::BackendUpload;
 
     use std::collections::HashMap;
-    use std::time::SystemTime;
 
     fn input() -> AbortUploadInput {
         AbortUploadInput {
@@ -575,7 +635,8 @@ mod pure_tests {
         let mut mark = MarkAborting {
             input: input(),
             check: operation.check(),
-            record: None,
+            idle_ms: None,
+            step: MarkStep::Record,
         };
         mark.first().unwrap();
 
@@ -583,6 +644,43 @@ mod pure_tests {
         let turn = mark.next(read);
 
         assert_eq!(turn.err(), Some(AbortUploadError::CompletionInProgress));
+    }
+
+    // The idle limit counts from the newest part read in the marking transaction.
+    #[test]
+    fn spares_active_upload() {
+        let day = 24 * 60 * 60 * 1000;
+        let judged = |part_ms: Option<u64>| {
+            let mut mark = MarkAborting {
+                input: AbortUploadInput {
+                    now_ms: 10 * day,
+                    ..input()
+                },
+                check: StatusCheck::Takeover { now_ms: 10 * day },
+                idle_ms: Some(7 * day),
+                step: MarkStep::Record,
+            };
+            mark.first().unwrap();
+            let mut open = record();
+            open.status = MultipartUploadStatus::Open;
+            let read = IoResult::Values(vec![Some(open.to_bytes().unwrap().into())]);
+            let turn = mark.next(read);
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Page { .. }))));
+            let later = part_ms.map(|created_ms| MultipartPart {
+                created_at: SystemTime::UNIX_EPOCH + Duration::from_millis(created_ms),
+                ..part()
+            });
+            let rows = [Some(part()), later].into_iter().flatten();
+            let rows = rows.map(|part| (Vec::new().into(), part.to_bytes().unwrap().into()));
+            mark.next(IoResult::Page {
+                rows: rows.collect(),
+                next: None,
+            })
+        };
+        assert_eq!(judged(Some(4 * day)), Err(AbortUploadError::StillActive));
+        for idle in [None, Some(3 * day)] {
+            assert!(matches!(judged(idle), Ok(Next::Call(IoCall::Write(_)))));
+        }
     }
 
     #[test]

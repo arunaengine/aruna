@@ -155,6 +155,9 @@ pub struct NodeBackendsConfig {
     pub serve_group_backends: bool,
     pub extra_deny: Vec<IpNet>,
     pub import_roots: BTreeMap<String, ImportRoot>,
+    /// The zero-config backend a file without a `default` entry replaced. Stored files may
+    /// still name it, so the node can keep it readable.
+    pub implicit: Option<BackendConfig>,
 }
 
 impl NodeBackendsConfig {
@@ -174,7 +177,15 @@ impl NodeBackendsConfig {
             serve_group_backends: true,
             extra_deny: Vec::new(),
             import_roots: BTreeMap::new(),
+            implicit: None,
         }
+    }
+
+    /// Keeps the zero-config backend `implicit` for reads when the file does not name it.
+    pub fn with_implicit(mut self, implicit: BackendConfig) -> Self {
+        let named = (self.backends.iter()).any(|entry| entry.name == BackendRef::DEFAULT_NODE_NAME);
+        self.implicit = (!named).then_some(implicit);
+        self
     }
 
     /// The import roots groups may use: none while the node withdraws group backends.
@@ -298,6 +309,7 @@ impl BackendsFile {
             serve_group_backends: self.egress.serve_group_backends,
             extra_deny,
             import_roots: self.import_root.clone(),
+            implicit: None,
         })
     }
 }

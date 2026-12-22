@@ -8,7 +8,7 @@ use ulid::Ulid;
 
 use super::{DataStrategy, RangeBehaviour};
 use crate::errors::ConversionError;
-use crate::structs::storage::blob::BackendLocation;
+use crate::structs::storage::blob::{BackendLocation, HiddenBlobKey};
 
 /// Hidden blob namespace of copy-on-use attachments; the attachment row protects each one.
 pub const ATTACHMENT_NAMESPACE: Ulid = Ulid::from_bytes(*b"attach-on-use-v1");
@@ -20,6 +20,13 @@ pub const CACHE_CAPACITY_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub const CLAIM_TTL_MS: u64 = 15 * 60 * 1000;
 /// The key of the cache totals row; entry keys are 32 bytes long.
 pub const CACHE_TOTALS_KEY: &[u8] = b"totals";
+
+/// Whether `location` is a copy a member keeps on use, which eviction may remove.
+pub fn kept_copy(location: &BackendLocation) -> bool {
+    HiddenBlobKey::try_from(location)
+        .and_then(|key| key.namespace())
+        .is_ok_and(|namespace| namespace == ATTACHMENT_NAMESPACE || namespace == CACHE_NAMESPACE)
+}
 
 /// A verified local copy of one version, attached without changing the version.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

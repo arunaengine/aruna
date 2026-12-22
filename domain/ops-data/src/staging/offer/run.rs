@@ -32,6 +32,7 @@ use super::super::offered_directory::{
     OfferedDirectoryError, WithdrawOfferInput,
 };
 use super::observe::{ObserveFileOperation, TombstoneOperation, entry_fingerprint};
+use super::root_guard::{GuardRootOperation, RootGuard, root_answer, root_call};
 
 type OfferError = OfferedDirectoryError;
 
@@ -49,6 +50,8 @@ pub fn offer_directory(input: OfferDirectoryInput) -> OfferDirectoryOperation {
     OfferDirectoryOperation {
         input,
         recover_kept: false,
+        guard: None,
+        opened: None,
         step: OfferStep::Check,
         entries: Vec::new(),
         observed: Vec::new(),
@@ -58,6 +61,10 @@ pub fn offer_directory(input: OfferDirectoryInput) -> OfferDirectoryOperation {
 #[derive(Debug, PartialEq)]
 pub struct OfferDirectoryOperation {
     pub(crate) recover_kept: bool,
+    /// Set for a synced folder, whose missing files must be the owner's doing.
+    pub(crate) guard: Option<RootGuard>,
+    /// The file id of a guarded root before the walk.
+    opened: Option<u64>,
     input: OfferDirectoryInput,
     step: OfferStep,
     entries: Vec<SourceEntry>,
@@ -68,7 +75,9 @@ pub struct OfferDirectoryOperation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum OfferStep {
     Check,
+    Identify,
     Walk,
+    Guard,
     Register,
     Observe,
     Sweep,
@@ -90,9 +99,21 @@ impl Operation for OfferDirectoryOperation {
         match self.step {
             OfferStep::Check => {
                 result.child::<(), OfferError>()??;
+                if self.guard.is_none() {
+                    return self.list(None);
+                }
+                self.step = OfferStep::Identify;
+                Ok(Next::Call(root_call(&self.input.root)))
+            }
+            OfferStep::Identify => {
+                self.opened = Some(root_answer(result)?);
                 self.list(None)
             }
             OfferStep::Walk => self.walked(source_answer(result)?),
+            OfferStep::Guard => {
+                result.child::<(), OfferError>()??;
+                self.register()
+            }
             OfferStep::Register => {
                 result.child::<(), OfferError>()??;
                 self.observe_next()
@@ -147,6 +168,18 @@ impl OfferDirectoryOperation {
         if next_cursor.is_some() {
             return self.list(next_cursor);
         }
+        let Some((guard, opened)) = self.guard.zip(self.opened) else {
+            return self.register();
+        };
+        self.step = OfferStep::Guard;
+        let root = self.input.root.clone();
+        let walked =
+            (self.entries.iter()).map(|entry| (entry.path.clone(), entry_fingerprint(entry)));
+        let check = GuardRootOperation::new(guard, root, opened, walked.collect());
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    fn register(&mut self) -> OfferTurn {
         self.step = OfferStep::Register;
         let register = RegisterBucketOperation::new(self.input.clone());
         Ok(Next::Call(IoCall::child(register)))
@@ -497,12 +530,12 @@ fn local_access(root: &str) -> ResolvedSourceAccess {
     }
 }
 
-fn source_call(effect: StagingSourceEffect) -> IoCall {
+pub(super) fn source_call(effect: StagingSourceEffect) -> IoCall {
     IoCall::from(Effect::staging(effect))
 }
 
 /// The source's answer; a node without local directory access says so.
-fn source_answer(result: IoResult) -> Result<StagingSourceEvent, OfferError> {
+pub(super) fn source_answer(result: IoResult) -> Result<StagingSourceEvent, OfferError> {
     match (result.event()?).into_staging() {
         Ok(StagingSourceEvent::Error { error }) => Err(match error {
             StagingSourceError::HandleMissing => OfferError::HandleMissing,

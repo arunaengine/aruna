@@ -51,6 +51,7 @@ use aruna_core::structs::storage::blob::{
     BlobVersionState, BucketInfo, CurrentVersionPointer, ManagedCopyKey, VersionKey,
     strong_validator,
 };
+use aruna_core::structs::storage::distribution::on_use::kept_copy;
 use aruna_core::structs::storage::distribution::source_root::RootEntry;
 use aruna_core::structs::storage::encryption::{
     BucketEncryption, BucketKeyError, BucketKeyRef, ReadLease,
@@ -266,6 +267,9 @@ pub enum GetObjectError {
     /// The linked file at the version's path no longer holds the bytes the version recorded.
     #[error("The stored file changed outside Aruna and no longer holds this version's bytes.")]
     FileChanged,
+    /// The bytes are on a backend this node does not have configured.
+    #[error("The object bytes are on the storage backend {0}, which this node does not provide.")]
+    BackendMissing(BackendRef),
     /// Policy-covered content the holders will not serve to a device, which is
     /// never a legal destination for governed data. Terminal: the S3 answer is
     /// an honest 403, not a fault a retry could clear.
@@ -355,7 +359,7 @@ pub struct GetObjectOperation {
     pending_copy: Option<ManagedCopyKey>,
     /// Refs of the version being read, carried to copy and advance writes.
     source_policies: Vec<PlacementPolicyRef>,
-    /// A distributed version this member keeps no bytes of, unless a kept copy turns up.
+    /// A distributed version this member holds no bytes of but a kept copy, if one turns up.
     held: Option<HeldElsewhere>,
     /// The logical identity of a reference in a distributed bucket, its kept copy's key.
     source_identity: Option<[u8; 32]>,
@@ -551,6 +555,13 @@ impl GetObjectOperation {
             state: self.state.clone(),
             expected,
             received: event.label(),
+        }
+    }
+
+    fn backend_missing(&self) -> GetObjectError {
+        match self.location.as_ref() {
+            Some(location) => GetObjectError::BackendMissing(location.backend.clone()),
+            None => GetObjectError::GetObjectFailed,
         }
     }
 
@@ -911,9 +922,26 @@ impl GetObjectOperation {
     fn kept_read(&mut self, values: Vec<(Key, Option<Value>)>) -> Turn {
         let held = self.held.take().ok_or(GetObjectError::GetObjectFailed)?;
         match kept_location(&held, &values) {
-            Some(location) => self.read_multipart_summary(location, Some(held.version_id)),
+            Some(location) => {
+                let version_id = held.version_id;
+                self.held = Some(held);
+                self.read_multipart_summary(location, Some(version_id))
+            }
             None => Err(GetObjectError::HeldElsewhere(Box::new(held))),
         }
+    }
+
+    /// An unreadable kept copy counts as absent: the holders serve the version, or its own
+    /// source serves an external reference.
+    fn kept_failed(&mut self, error: BlobError) -> Turn {
+        warn!(version_id = ?self.resolved_version_id, %error, "A kept copy could not be read");
+        self.location = None;
+        self.reference_lease = None;
+        if let Some(held) = self.held.take() {
+            return Err(GetObjectError::HeldElsewhere(Box::new(held)));
+        }
+        self.reading = true;
+        self.resolve_reference()
     }
 
     fn read_blob_location(&mut self, key: BlobLocationKey) -> Turn {
@@ -1156,6 +1184,7 @@ impl GetObjectOperation {
                 self.effect(GetObjectState::GetBlob, Effect::blob(read_effect))
             }
             Ok(BlobEvent::Error(BlobError::BucketKey(error))) => Err(locked(error)),
+            Ok(BlobEvent::Error(BlobError::UnknownBackend(_))) => Err(self.backend_missing()),
             Ok(BlobEvent::Error(_)) => Err(GetObjectError::GetObjectFailed),
             Ok(other) => {
                 let other = Event::blob(other);
@@ -1182,6 +1211,9 @@ impl GetObjectOperation {
             }
             Ok(BlobEvent::Error(BlobError::BucketKey(error))) => {
                 return Err(locked(error));
+            }
+            Ok(BlobEvent::Error(BlobError::UnknownBackend(_))) => {
+                return Err(self.backend_missing());
             }
             Ok(BlobEvent::Error(_)) => return Err(GetObjectError::GetObjectFailed),
             Ok(other) => {
@@ -1577,8 +1609,17 @@ impl GetObjectOperation {
     fn handle_received_blob(&mut self, event: Event) -> Turn {
         let mut blob = match event.into_blob() {
             Ok(BlobEvent::ReadFinished { blob, .. }) => blob,
+            Ok(BlobEvent::Error(error))
+                if (self.held.is_some() || self.source_identity.is_some())
+                    && self.location.as_ref().is_some_and(kept_copy) =>
+            {
+                return self.kept_failed(error);
+            }
             Ok(BlobEvent::Error(BlobError::FileChanged)) => {
                 return Err(GetObjectError::FileChanged);
+            }
+            Ok(BlobEvent::Error(BlobError::UnknownBackend(_))) => {
+                return Err(self.backend_missing());
             }
             Ok(blob) => {
                 return Err(
@@ -2000,6 +2041,7 @@ impl AdvanceReference {
         let life_id = self.ids.mint(self.now_ms);
         let next_pointer =
             CurrentVersionPointer::next_live_inherit(Some(&pointer), new_version_id, life_id)?;
+        let successor = successor.with_generation(next_pointer.generation);
         let reference_advance = ReferenceAdvance {
             generation: next_pointer.generation,
             predecessor: pointer.version_id,

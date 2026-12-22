@@ -357,6 +357,7 @@ fn sized_delete_op() -> DeleteObjectOperation {
     op.incarnation = Some(INCARNATION);
     op.target_version = Some(VersionSummary {
         version_id,
+        commit_order: (OriginalEpoch::default(), 0, version_id),
         materialized_hash: Some([4u8; 32]),
         logical_size: None,
         referenced: false,
@@ -575,6 +576,84 @@ fn rewrites_current_pointer() {
     );
     // The surviving version is a marker, so the head carries no live object identity.
     assert_eq!(head.life_id, None);
+}
+
+// Removing a delete marker brings back the version committed last, also when its id was minted
+// before an older commit's; versions without a recorded commit order count as the oldest.
+#[test]
+fn undelete_follows_commits() {
+    let user_id = test_user_id();
+    let marker = Ulid::from_bytes([1u8; 16]);
+    let (early, late) = (Ulid::from_bytes([2u8; 16]), Ulid::from_bytes([3u8; 16]));
+    let unrecorded = Ulid::from_bytes([9u8; 16]);
+    let row = |version_id: Ulid, generation: u64| {
+        let version = BlobVersion::deleted(SystemTime::UNIX_EPOCH, user_id);
+        let version = version.with_generation(generation);
+        let key = VersionKey::new("bucket", "key", version_id);
+        let value = version.to_bytes().unwrap().into();
+        (key.to_bytes().unwrap().into(), value)
+    };
+    let mut op = delete_until_lookup(marker, user_id);
+    op.next(head_answer(marker)).unwrap();
+    let rows = vec![row(marker, 20), row(early, 19), row(late, 18)];
+    let next = VersionKey::new("bucket", "key", late).to_bytes().unwrap();
+    let next = Some(next.into());
+    op.next(IoResult::Page { rows, next }).unwrap();
+    let rows = vec![row(unrecorded, 0)];
+    let written = call(op.next(IoResult::Page { rows, next: None }));
+    let IoCall::Write(rows) = &written else {
+        panic!("expected blob head write, got {written:?}");
+    };
+    let head = CurrentVersionPointer::from_bytes(rows[0].2.as_ref()).unwrap();
+    assert_eq!(head, CurrentVersionPointer::new_with_generation(early, 21));
+}
+
+// Removing the marker brings back the version it covered, also when that one was stored without
+// its order, or restored before an older version with a later order was imported.
+#[tokio::test]
+async fn undelete_restores_covered() {
+    for (order, other_order, other) in [(0, 0, 9), (1, 4, 1)] {
+        let storage = storage::memory::MemoryStorage::open();
+        let context = aruna_runner::testing::test_context(storage.clone());
+        let (current, other) = (Ulid::from_bytes([2; 16]), Ulid::from_bytes([other; 16]));
+        let version = |version_id: Ulid, order: u64| {
+            let version = BlobVersion::deleted(SystemTime::UNIX_EPOCH, test_user_id());
+            let value = version.with_generation(order).to_bytes().unwrap();
+            let key = VersionKey::new("bucket", "key", version_id);
+            let key = key.to_bytes().unwrap();
+            (BLOB_VERSIONS_KEYSPACE, key.into(), value.into())
+        };
+        let key = BlobHeadKey::new("bucket", "key").to_bytes().unwrap();
+        let head = CurrentVersionPointer::new_with_generation(current, 4);
+        let head = head.to_bytes().unwrap().into();
+        let writes = vec![
+            version(current, order),
+            version(other, other_order),
+            (BLOB_HEAD_KEYSPACE, key.clone().into(), head),
+        ];
+        let seed = StorageEffect::BatchWrite {
+            writes,
+            txn_id: None,
+        };
+        storage.send_storage_effect(seed).await;
+        let mut input = sized_delete_op().input;
+        input.version_id = None;
+        let marker = drive(DeleteObjectOperation::new(input.clone()), &context).await;
+        input.version_id = Some(marker.unwrap().version_id);
+        let removed = drive(DeleteObjectOperation::new(input), &context).await;
+        assert!(removed.unwrap().delete_marker);
+        let read = StorageEffect::Read {
+            key_space: BLOB_HEAD_KEYSPACE,
+            key: key.into(),
+            txn_id: None,
+        };
+        let event = storage.send_storage_effect(read).await;
+        let Event::Storage(StorageEvent::ReadResult { value, .. }) = event else {
+            panic!("expected the head, got {event:?}")
+        };
+        let head = CurrentVersionPointer::from_bytes(&value.unwrap()).unwrap();
+        assert_eq!(head.version_id, current);
+    }
 }
 
 #[test]

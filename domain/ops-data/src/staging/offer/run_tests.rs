@@ -91,6 +91,31 @@ fn walks_all_pages() {
     assert_eq!(offer.entries.len(), 2);
 }
 
+// A synced folder is judged between its walk and the first write, so a refused walk leaves
+// every offered version as it is.
+#[test]
+fn guards_before_register() {
+    use super::super::root_guard::RootGuard;
+    let mut offer = offer_directory(input());
+    offer.guard = Some(RootGuard {
+        folder_id: Ulid::from_bytes([9; 16]),
+    });
+    offer.first().unwrap();
+    offer.next(child(Ok::<_, OfferError>(()))).unwrap();
+    assert_eq!(offer.step, OfferStep::Identify);
+    offer
+        .next(source(StagingSourceEvent::RootId { file_id: 5 }))
+        .unwrap();
+    let nothing = StagingSourceEvent::ListResult {
+        entries: Vec::new(),
+        next_cursor: None,
+    };
+    offer.next(source(nothing)).unwrap();
+    assert_eq!(offer.step, OfferStep::Guard);
+    let refused = offer.next(child(Err::<(), _>(OfferError::RootReplaced)));
+    assert_eq!(refused, Err(OfferError::RootReplaced));
+}
+
 // Every file is recorded in walk order before the sweep starts.
 #[test]
 fn records_then_sweeps() {

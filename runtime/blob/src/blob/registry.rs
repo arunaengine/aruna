@@ -16,6 +16,7 @@ use aruna_core::structs::storage::group_backend::{DEFAULT_BUCKET, GroupBackendKi
 use aruna_core::structs::storage::routing::{BackendCatalog, NodeRouting, NodeRoutingRule};
 use opendal::Operator;
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::RwLock;
@@ -36,6 +37,8 @@ pub struct NodeBackend {
     pub allow_tenants: bool,
     pub quota_bytes: Option<u64>,
     pub cleanup: CleanupStrategy,
+    /// The file no longer names it: stored files stay readable, no write resolves to it.
+    pub retired: bool,
     pub status: Arc<RwLock<Status>>,
     pub(super) parts: Arc<PartsBucket>,
 }
@@ -56,6 +59,7 @@ impl NodeBackend {
             allow_tenants: true,
             quota_bytes: None,
             cleanup: CleanupStrategy::node_default(),
+            retired: false,
             status: Arc::new(RwLock::new(Status::Unavailable)),
             parts: Arc::default(),
         }
@@ -140,6 +144,19 @@ impl BackendRegistry {
         })
     }
 
+    /// Keeps a backend the file no longer names readable for the files stored on it.
+    pub fn with_retired(mut self, name: &str, config: BackendConfig) -> Self {
+        let backend = NodeBackend {
+            allow_tenants: false,
+            retired: true,
+            ..NodeBackend::new(config, None)
+        };
+        Arc::make_mut(&mut self.node)
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(backend));
+        self
+    }
+
     /// Pins tenant backends synthesized from their stored records, so the sync
     /// lookup path works for `BackendRef::Group` exactly as for node backends.
     pub fn with_groups(&self, group: HashMap<Ulid, Arc<NodeBackend>>) -> Self {
@@ -210,6 +227,10 @@ impl BackendRegistry {
         guard: &EgressGuard,
     ) -> Result<Operator, BlobError> {
         let entry = self.backend(backend)?;
+        // Files elsewhere were stored under settings of this backend that are gone.
+        if entry.retired && Path::new(root) != Path::new(&entry.config.root) {
+            return Err(BlobError::UnknownBackend(backend.to_string()));
+        }
         let mut config = entry.config.service_config.clone();
         config.remove(DEFAULT_BUCKET);
         config.insert("root".to_string(), root.to_string());
@@ -247,6 +268,9 @@ impl BackendRegistry {
         let catalog = self.node.iter().fold(
             BackendCatalog::new(self.default_name.clone()),
             |catalog, (name, backend)| {
+                if backend.retired {
+                    return catalog.with_retired(name);
+                }
                 let catalog = if backend.allow_tenants {
                     catalog.with_backend(name.clone(), backend.class.clone())
                 } else {

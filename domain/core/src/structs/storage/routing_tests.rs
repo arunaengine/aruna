@@ -368,6 +368,26 @@ fn capacity_needs_quotas() {
 }
 
 #[test]
+fn retired_takes_nothing() {
+    // A retired backend has no quota, yet it neither hides the capacity nor takes a write.
+    let catalog = BackendCatalog::new("local")
+        .with_backend("local", None)
+        .with_quota("local", Some(5))
+        .with_retired("default");
+    assert_eq!(catalog.capacity(), Some(5));
+    assert_eq!(catalog.cleanup_of("default"), None);
+    let named = RoutingSnapshot::new(Ulid::from_bytes([1u8; 16]), catalog)
+        .with_bucket_rules(vec![rule("a/", false, "default")]);
+    let default = BackendRef::node_default();
+    assert_eq!(
+        resolve_backend(&named, "b", "a/k"),
+        Err(RoutingError::UnknownBackend(default))
+    );
+    let other = resolve_backend(&named, "b", "k").unwrap();
+    assert_eq!(other.backend, BackendRef::Node("local".to_string()));
+}
+
+#[test]
 fn unknown_backend_fails() {
     let snapshot = snapshot().with_bucket_rules(vec![rule("", false, "ghost")]);
 

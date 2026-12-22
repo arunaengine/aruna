@@ -23,8 +23,8 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::abe::{AbeEffect, AbeError, EnvelopeArchive, ObjectEnvelope};
 use aruna_core::structs::storage::abe_access::{KeyGrant, MAX_REQUESTS};
-use aruna_core::structs::storage::blob::{ArchiveKey, BackendLocation, HiddenBlobKey};
-use aruna_core::structs::storage::distribution::on_use::{ATTACHMENT_NAMESPACE, CACHE_NAMESPACE};
+use aruna_core::structs::storage::blob::ArchiveKey;
+use aruna_core::structs::storage::distribution::on_use::kept_copy;
 use aruna_core::structs::storage::encryption::{BucketKeyError, ReadLease, TokenCredential};
 use aruna_core::structs::storage::multipart::{
     MultipartChecksumType, MultipartObjectKey, MultipartObjectSummary,
@@ -699,6 +699,9 @@ impl Operation for PromoteLeasedOperation {
             Err(PromoteError::Blob(BlobError::IntegrityCheckFailed(reason))) => self.drop_archive(
                 DropReceivedOperation::rejected(archive, self.origin, reason),
             ),
+            Err(PromoteError::Blob(BlobError::UnknownBackend(_))) => {
+                Err(GetObjectError::BackendMissing(archive.backend))
+            }
             Err(error) => {
                 warn!(error = %error, "Token promotion of a pending version failed");
                 Err(GetObjectError::GetObjectFailed)
@@ -1192,13 +1195,6 @@ fn pull_request(
     }
 }
 
-/// Whether `location` is a copy a member keeps on use, which eviction may remove.
-fn kept_copy(location: &BackendLocation) -> bool {
-    HiddenBlobKey::try_from(location)
-        .and_then(|key| key.namespace())
-        .is_ok_and(|namespace| namespace == ATTACHMENT_NAMESPACE || namespace == CACHE_NAMESPACE)
-}
-
 fn head_call(input: &GetObjectInput) -> IoCall {
     IoCall::child(HeadObjectOperation::new(HeadObjectInput {
         bucket: input.bucket.clone(),
@@ -1302,6 +1298,25 @@ mod tests {
     fn failed_read(error: GetObjectError) -> IoResult {
         let read: Read = Err(error);
         IoResult::Child(ChildOutcome::new(read))
+    }
+
+    // An archive that waits for its first read names its missing backend, too.
+    #[test]
+    fn names_archive_backend() {
+        use aruna_core::structs::storage::blob::BackendRef;
+        use aruna_core::structs::storage::encryption::BucketKeyRef;
+        let (id, tape) = (bucket_id(), BackendRef::Node("tape".to_string()));
+        let archive = ArchiveKey::new(id, tape.clone());
+        let key = BucketKeyRef::new(id, 1);
+        let lease = ReadLease::new(key, archive.clone(), id, std::sync::Arc::new(()));
+        let origin = (input().realm_id, input().node_id);
+        let mut promote =
+            PromoteLeasedOperation::new(origin, archive, lease, &RoCrateLimits::default());
+        promote.first().unwrap();
+        let unknown = BlobError::UnknownBackend("node:tape".to_string());
+        let failed: Result<Promotion, PromoteError> = Err(PromoteError::Blob(unknown));
+        let answer = promote.next(IoResult::Child(ChildOutcome::new(failed)));
+        assert_eq!(answer, Err(GetObjectError::BackendMissing(tape)));
     }
 
     #[test]

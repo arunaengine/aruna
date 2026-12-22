@@ -425,6 +425,9 @@ impl IntoS3Error for GetObjectError {
                     "A holder returned object bytes that failed integrity verification."
                 )
             }
+            error @ GetObjectError::BackendMissing(_) => {
+                s3_error!(ServiceUnavailable, "{}", error)
+            }
             // Not a fault a retry clears: the file at the path holds other bytes than the version.
             error @ GetObjectError::FileChanged => s3_error!(PreconditionFailed, "{}", error),
             GetObjectError::DeleteMarker => delete_marker_error(),

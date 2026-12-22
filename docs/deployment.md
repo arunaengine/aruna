@@ -886,10 +886,14 @@ routing policies, or local/NFS import roots, mount a TOML file and set
 > `backends.toml` stored its files on a backend named `default` whose `root` is `CONTENT_DIR`. Keep
 > that name and root when you add the file, as the example below does.
 >
-> Today a renamed or removed backend makes its files unreadable: downloads fail with
-> `500 InternalError`, and the node starts without a warning
-> ([#756](https://github.com/arunaengine/aruna/issues/756)). Before you start the node on a changed
-> `backends.toml`, list stored files whose backend is no longer configured, with the node stopped:
+> At startup the node logs one error for each backend that stored files use but `backends.toml` does
+> not name. Downloads of those files fail with `503 ServiceUnavailable` and name the backend, until
+> you add the backend with its former settings or give a renamed one its old name back. Files on
+> `default` in `CONTENT_DIR` are an exception: they stay readable, but the node stores and deletes no
+> file there and does not count that backend in its capacity. Still add `[backend.default]` with its
+> former settings to clear the error and to free the space of deleted files. Before you
+> start the node on a changed `backends.toml`, list stored files whose backend is no longer
+> configured, with the node stopped:
 >
 > ```bash
 > docker compose run --rm --no-deps aruna /run/aruna-doctor explore locations /data \

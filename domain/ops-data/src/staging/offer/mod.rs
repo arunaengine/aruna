@@ -4,4 +4,5 @@
 
 pub mod list;
 pub(super) mod observe;
+pub(crate) mod root_guard;
 pub mod run;

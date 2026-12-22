@@ -43,7 +43,7 @@ use aruna_ops_identity::groups::backends::backend_key;
 pub const BLOB_CLEANUP_AFTER: Duration = Duration::from_secs(300);
 pub const BLOB_CLEANUP_RETRY: Duration = Duration::from_secs(30);
 const CLEANUP_PAGE_SIZE: usize = 128;
-/// An `Open` upload nobody added to or aborted is abandoned; S3 lifecycle rules
+/// An `Open` upload that got no part for this long is abandoned; S3 lifecycle rules
 /// use the same order of magnitude.
 const OPEN_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// A `Completing` upload past the completion deadline lost the request that
@@ -328,6 +328,7 @@ impl Operation for SweepUploadsOperation {
                 self.outcome.aborted = self.outcome.aborted.saturating_add(1);
                 warn!(%upload_id, ?status, "Reclaimed a stale multipart upload");
             }
+            Err(AbortUploadError::StillActive) => {}
             Err(error) => {
                 self.outcome.failed = self.outcome.failed.saturating_add(1);
                 warn!(%upload_id, error = %error, "Failed to reclaim a stale multipart upload");
@@ -402,6 +403,8 @@ impl SweepUploadsOperation {
             upload_id,
             now_ms: self.now_ms,
         });
+        // The scan may be stale; the transaction judges the newest part of an open upload.
+        abort = abort.only_idle(OPEN_TTL_MS);
         // An abort is transactional, so finishing one that stopped midway is safe to repeat.
         // The status is checked again in that transaction: this scan may be stale.
         if record.status == MultipartUploadStatus::Aborting {
@@ -1092,8 +1095,8 @@ impl From<bool> for RowOutcome {
     }
 }
 
-/// An upload no client will finish: an `Open` record past its TTL, a `Completing` one whose
-/// lease lapsed long enough ago that its request is gone, or an abort that stopped midway.
+/// An upload that may be abandoned: an `Open` record past its TTL, unless parts still arrive, a
+/// `Completing` one whose lease lapsed long enough ago, or an abort that stopped midway.
 fn stale_upload(record: &MultipartUpload, now_ms: u64) -> bool {
     let age = record
         .created_at

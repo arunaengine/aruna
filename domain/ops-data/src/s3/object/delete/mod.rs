@@ -182,6 +182,9 @@ pub struct DeleteObjectOperation {
     pending_hash: Option<[u8; 32]>,
     head_transition_next: Option<HeadTransitionContinuation>,
     deleted_version_created: Option<SystemTime>,
+    /// The head version a marker covers, with the generation its pointer gave it, so removing
+    /// the marker brings back that version and no other.
+    covered: Option<(Ulid, BlobVersion)>,
     target_size: Option<u64>,
     envelope_bytes: u64,
     /// The envelope rows read last, in order, which the delete then removes.
@@ -358,6 +361,7 @@ impl DeleteObjectOperation {
             pending_hash: None,
             head_transition_next: None,
             deleted_version_created: None,
+            covered: None,
             target_size: None,
             envelope_bytes: 0,
             envelope_keys: Vec::new(),
@@ -699,8 +703,8 @@ impl DeleteObjectOperation {
         self.call(DeleteObjectState::ReadAllVersions, page)
     }
 
-    /// Keeps the newest version other than the target, page by page; the last page replaces
-    /// the head with it.
+    /// Keeps the version committed last other than the target, page by page; the last page
+    /// replaces the head with it.
     fn versions_read(&mut self, (values, next): (Vec<(Key, Value)>, Option<Key>)) -> Turn {
         let target_version_id = self.target_id()?;
         // An unreadable surviving version stops the delete, so no older head replaces it.
@@ -720,7 +724,9 @@ impl DeleteObjectOperation {
             .collect::<Result<Vec<_>, ConversionError>>()?;
         let newest = remaining.into_iter().flatten();
         let kept = self.latest_remaining.take();
-        self.latest_remaining = newest.chain(kept).max_by_key(|summary| summary.version_id);
+        self.latest_remaining = newest
+            .chain(kept)
+            .max_by_key(|summary| summary.commit_order);
         if next.is_some() {
             return self.scan_versions(next);
         }
@@ -787,6 +793,16 @@ impl DeleteObjectOperation {
     fn liveness_read(&mut self, value: Option<Value>) -> Turn {
         let head = value.and_then(|value| BlobVersion::from_bytes(value.as_ref()).ok());
         self.live_before_marker = head.as_ref().is_some_and(|version| !version.is_deleted());
+        let pointer = self.existing_pointer.as_ref();
+        let pointer = pointer.filter(|_| self.binding.is_none());
+        self.covered = pointer.zip(head.clone()).and_then(|(pointer, version)| {
+            (version.generation < pointer.generation).then(|| {
+                (
+                    pointer.version_id,
+                    version.with_generation(pointer.generation),
+                )
+            })
+        });
         self.released_bytes = head
             .as_ref()
             .and_then(|version| version.offered_size(&self.input.bucket, &self.input.key))
@@ -1289,10 +1305,13 @@ impl DeleteObjectOperation {
             self.version_key(version_id).to_bytes()?.into(),
             version.to_bytes()?.into(),
         );
-        self.call(
-            DeleteObjectState::WriteBlobVersion,
-            IoCall::Write(vec![row]),
-        )
+        let mut rows = vec![row];
+        if let Some((covered, version)) = self.covered.take() {
+            let key = self.version_key(covered).to_bytes()?;
+            let value = version.to_bytes()?;
+            rows.push((BLOB_VERSIONS_KEYSPACE, key.into(), value.into()));
+        }
+        self.call(DeleteObjectState::WriteBlobVersion, IoCall::Write(rows))
     }
 
     fn write_obligation(&mut self) -> Turn {
@@ -1347,6 +1366,7 @@ impl DeleteObjectOperation {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct VersionSummary {
     version_id: Ulid,
+    commit_order: (OriginalEpoch, u64, Ulid),
     materialized_hash: Option<[u8; 32]>,
     logical_size: Option<u64>,
     referenced: bool,
@@ -1369,6 +1389,7 @@ impl VersionSummary {
         };
         Self {
             version_id,
+            commit_order: version.commit_order(version_id),
             materialized_hash,
             logical_size,
             referenced,

@@ -35,6 +35,7 @@ use ulid::Ulid;
 
 use crate::device::sync_status::ArmTimerOperation;
 use crate::replication::managed_read::LocalUserOperation;
+use crate::staging::offer::root_guard::RootGuard;
 use crate::staging::offer::run::offer_directory;
 use crate::staging::offered_directory::{
     OfferDirectoryInput, OfferDirectoryResult, OfferedDirectoryError,
@@ -269,6 +270,9 @@ impl FolderPassOperation {
             user_id: folder.created_by,
         });
         offer.recover_kept = folder.mode != FolderMode::UploadOnly;
+        offer.guard = Some(RootGuard {
+            folder_id: folder.folder_id,
+        });
         self.step = PassStep::Sweep;
         Ok(Next::Call(IoCall::child(offer)))
     }

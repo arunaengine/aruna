@@ -699,6 +699,73 @@ fn due_receipts_dropped() {
     assert!(matches!(sweep.next(IoResult::Done), Ok(Next::Done(done)) if done == outcome));
 }
 
+// An old upload that still gets parts stays open; the idle time counts from its newest part.
+#[tokio::test]
+async fn sweep_spares_active() {
+    use super::SweepUploadsOperation;
+    use aruna_core::keyspaces::UPLOAD_PART_KEYSPACE;
+    use aruna_core::structs::storage::multipart::{MultipartPart, MultipartPartKey};
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+    let storage = MemoryStorage::open();
+    let context = aruna_runner::testing::test_context(storage.clone());
+    let BlobCleanupWork::DeleteBlob { location } =
+        BlobCleanupWork::from_bytes(&delete_work()).unwrap()
+    else {
+        unreachable!()
+    };
+    let upload_id = Ulid::from_parts(1, 1);
+    let upload = MultipartUpload {
+        upload_id,
+        backend: location.backend.clone(),
+        storage_class: None,
+        bucket: "bucket".to_string(),
+        key: "object".to_string(),
+        group_id: Ulid::from_parts(0, 2),
+        created_by: location.created_by,
+        created_at: SystemTime::UNIX_EPOCH,
+        status: MultipartUploadStatus::Open,
+        checksum_hint: None,
+        metadata: HashMap::new(),
+        placement_policies: Vec::new(),
+        subject_generation: 0,
+        completing_since_ms: None,
+        backend_upload: None,
+        encryption: None,
+    };
+    let part = MultipartPart {
+        part_number: 1,
+        location: location.clone(),
+        created_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(5 * DAY_MS),
+        backend_etag: None,
+        piece: None,
+    };
+    let part_key = MultipartPartKey::new(upload_id, 1).to_bytes().unwrap();
+    let writes = vec![
+        (
+            UPLOAD_KEYSPACE,
+            upload_id.to_bytes().to_vec().into(),
+            upload.to_bytes().unwrap().into(),
+        ),
+        (
+            UPLOAD_PART_KEYSPACE,
+            part_key.into(),
+            part.to_bytes().unwrap().into(),
+        ),
+    ];
+    let batch = StorageEffect::BatchWrite {
+        writes,
+        txn_id: None,
+    };
+    storage.send_storage_effect(batch).await;
+    for (day, reclaimed) in [(8, 0), (13, 1)] {
+        let sweep = SweepUploadsOperation::new(day * DAY_MS);
+        let outcome = drive(sweep, &context).await.unwrap();
+        assert_eq!((outcome.aborted, outcome.failed), (reclaimed, 0));
+        let open = iter_prefix_page(&storage, UPLOAD_KEYSPACE, None, None, 16, None);
+        assert_eq!(open.await.unwrap().0.len(), 1 - reclaimed);
+    }
+}
+
 #[test]
 fn sweep_reaches_later() {
     // A full page of uploads whose abort keeps failing does not end the pass before the next page.
@@ -754,6 +821,8 @@ fn sweep_reaches_later() {
             matches!(turn, Ok(Next::Call(IoCall::Child(_)))),
             "every stale upload is tried"
         );
+        // One reopened since this scan is judged by its newest part, so each abort asks for it.
+        assert!(format!("{turn:?}").contains("idle_ms: Some"));
         turn = sweep.next(failed());
     }
     let Ok(Next::Call(IoCall::Page { space, after, .. })) = turn else {

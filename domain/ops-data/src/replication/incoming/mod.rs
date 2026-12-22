@@ -1111,6 +1111,10 @@ pub fn same_reference(existing: &BlobVersion, incoming: &BlobVersion) -> bool {
     {
         *last_refresh = *incoming_refresh;
     }
+    // Without an epoch the generation only orders one node's history; nodes may differ in it.
+    if existing.original_epoch.0 == 0 && incoming.original_epoch.0 == 0 {
+        existing.generation = incoming.generation;
+    }
     existing == *incoming
 }
 

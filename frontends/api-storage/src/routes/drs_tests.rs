@@ -642,6 +642,10 @@ fn maps_reference_errors() {
             StatusCode::CONFLICT,
         ),
         (GetObjectError::FileChanged, StatusCode::PRECONDITION_FAILED),
+        (
+            GetObjectError::BackendMissing(BackendRef::node_default()),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
         (GetObjectError::NoSuchKey, StatusCode::NOT_FOUND),
         (
             GetObjectError::GetObjectFailed,

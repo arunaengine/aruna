@@ -1147,12 +1147,14 @@ fn epoch_needs_binding() {
 
 #[test]
 fn history_keeps_generation() {
-    // A historical version keeps the generation it was written as inside a distributed bucket.
-    let stored = |bound: bool| {
+    // A member keeps the generation a version was written as. An ordinary bucket records only
+    // that of a head it installed, so no replica sorts above its own current version.
+    let repaired = std::cell::Cell::new(None);
+    let stored = |bound: bool, current: Option<u64>, installed: Option<u64>| {
         let mut manifest = make_reference_manifest();
         manifest.writer_auth_context = None;
-        manifest.current_version = false;
-        manifest.current_version_generation = None;
+        manifest.current_version = current.is_some();
+        manifest.current_version_generation = current;
         manifest.version_generation = 5;
         let mut op = IncomingVersionOperation::new(
             Ulid::from_parts(12, 12),
@@ -1162,11 +1164,39 @@ fn history_keeps_generation() {
         )
         .with_publisher_node(iroh::SecretKey::from_bytes(&[42u8; 32]).public());
         op.destination_bound = bound;
+        op.installed_head = installed.map(|generation| {
+            CurrentVersionPointer::new_with_generation(Ulid::from_parts(12, 12), generation)
+        });
+        op.replaced_version = repaired.take();
         let effects = op.write_blob_version();
         let (_, _, value) = &written(&effects)[0];
-        BlobVersion::from_bytes(value.as_ref()).unwrap().generation
+        BlobVersion::from_bytes(value.as_ref()).unwrap()
     };
-    assert_eq!((stored(false), stored(true)), (0, 5));
+    assert_eq!(stored(false, None, None).generation, 0);
+    assert_eq!(stored(false, Some(8), None).generation, 0);
+    let head = stored(false, Some(8), Some(8));
+    assert_eq!(head.generation, 8);
+    assert_eq!(stored(true, None, None).generation, 5);
+    assert_eq!(stored(true, Some(8), Some(8)).generation, 5);
+    // The repair of a version that was the head here keeps its place.
+    repaired.set(Some(head));
+    assert_eq!(stored(false, None, None).generation, 8);
+}
+
+// Two nodes may order the same ordinary version differently; it still is the same version.
+#[test]
+fn ordinary_generation_ignored() {
+    let (manifest, _, publisher) = advance_fixture();
+    let op = advance_operation(manifest, publisher);
+    let incoming = op.reference_version().unwrap();
+    let stored = incoming.clone().with_generation(8);
+    assert_ne!(incoming.generation, stored.generation);
+    assert!(super::same_reference(&stored, &incoming));
+    let member = |generation| {
+        let version = incoming.clone().with_epoch(OriginalEpoch(3));
+        version.with_generation(generation)
+    };
+    assert!(!super::same_reference(&member(1), &member(2)));
 }
 
 #[test]

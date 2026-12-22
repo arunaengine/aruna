@@ -45,6 +45,9 @@ fn read_error(error: GetObjectError) -> ServerError {
         error @ (GetObjectError::ReferenceChecksumMismatch | GetObjectError::FileChanged) => {
             ServerError::PreconditionFailed(error.to_string())
         }
+        error @ GetObjectError::BackendMissing(_) => {
+            ServerError::ServiceUnavailableReason(error.to_string())
+        }
         _ => ServerError::ServiceUnavailable,
     }
 }

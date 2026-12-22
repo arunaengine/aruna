@@ -504,6 +504,10 @@ impl BlobHandle {
                     .await
             }
             StagingSourceEffect::Health { accesses } => self.handler.source_health(&accesses),
+            StagingSourceEffect::RootId { root } => match crate::fs_source::root_id(&root).await {
+                Ok(file_id) => StagingSourceEvent::RootId { file_id },
+                Err(error) => source_error(error),
+            },
         };
 
         Event::staging(staging_source_event)
@@ -669,6 +673,7 @@ impl BlobHandler {
             frame_indexes: Arc::new(std::sync::Mutex::new(super::frames::IndexCache::new())),
             source_stats: Default::default(),
             read_pins: Default::default(),
+            hidden_writes: Default::default(),
             reservation_active: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             stats_locks: Arc::default(),
             part_chains: Arc::default(),
@@ -762,6 +767,20 @@ impl BlobHandler {
             },
             effect => effect,
         };
+        let cleaned = match &effect {
+            BlobEffect::Delete { location }
+            | BlobEffect::DiscardTarget { location }
+            | BlobEffect::AbortTarget { location }
+            | BlobEffect::ReconcileReservation { location } => Some(&location.backend),
+            BlobEffect::DeleteHidden { key } => Some(&key.backend),
+            _ => None,
+        };
+        // A retired backend serves reads only, so cleanup keeps its rows as for a missing one.
+        if let Some(backend) = cleaned
+            && (self.registry.backend(backend)).is_ok_and(|entry| entry.retired)
+        {
+            return BlobEvent::Error(BlobError::UnknownBackend(backend.to_string()));
+        }
         let _hold = match self.hold_backends(&effect) {
             Ok(hold) => hold,
             Err(error) => return BlobEvent::Error(error),
