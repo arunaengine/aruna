@@ -401,6 +401,7 @@ async fn refuses_page_mismatch() {
             request_digest: None,
             cursor: None,
             limit: PageLimit::new(1),
+            left_in: None,
         },
     )
     .await;

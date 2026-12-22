@@ -327,6 +327,9 @@ pub enum MetadataTransportMessage {
         request_digest: Option<[u8; 32]>,
         cursor: Option<FetchCursor>,
         limit: PageLimit,
+        /// The cutover the asked node left the bucket in. It answers only once its own config
+        /// shows that cutover, so a record its page lacks can never appear there later.
+        left_in: Option<Ulid>,
     },
     #[serde(rename = "ForwardedJobRecordPage")]
     ForwardedRecordPage {
@@ -802,6 +805,13 @@ pub enum MetadataTransportMessage {
     CancelledJobRecord {
         cancel: Box<JobRecordFrame>,
     },
+    /// Like `ForwardJobRecord`, sent by a holder of the bucket or one a cutover replaced: the
+    /// sender accepted these records as a holder and vouches for their authors.
+    HandoverJobRecord {
+        placement: PlacementRef,
+        record: Box<JobRecordFrame>,
+        attached: Vec<JobRecordFrame>,
+    },
 }
 
 /// PKCS8 PEM of the realm signing key; Debug never prints it.
@@ -1229,6 +1239,7 @@ pub fn transport_message_kind(message: &MetadataTransportMessage) -> &'static st
         MetadataTransportMessage::ForwardJobRecord { .. } => "forward_job_record",
         MetadataTransportMessage::ForwardedJobRecord { .. } => "forwarded_job_record",
         MetadataTransportMessage::CancelledJobRecord { .. } => "cancelled_job_record",
+        MetadataTransportMessage::HandoverJobRecord { .. } => "handover_job_record",
         MetadataTransportMessage::ForwardRecordPage { .. } => "forward_job_record_page",
         MetadataTransportMessage::ForwardedRecordPage { .. } => "forwarded_job_record_page",
         MetadataTransportMessage::ForwardLaunchOffer { .. } => "forward_launch_offer",

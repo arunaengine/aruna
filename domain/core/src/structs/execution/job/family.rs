@@ -1065,13 +1065,16 @@ pub struct HolderView<'a> {
     pub members: &'a [NodeId],
     /// Current holders of the family placement, resolved over its activated map.
     pub holders: &'a [NodeId],
+    /// A holder, or one a cutover replaced, hands the record over and vouches for its author. A
+    /// holder may author such records itself, so vouching for an older one gives it no new power.
+    pub vouched: bool,
 }
 
 impl HolderView<'_> {
     /// Both are required: an activated candidate map may still rank a node that
-    /// has since left the realm.
+    /// has since left the realm. A vouched author may have left the bucket and the realm.
     fn grants(&self, node: NodeId) -> bool {
-        self.holders.contains(&node) && self.members.contains(&node)
+        self.vouched || (self.holders.contains(&node) && self.members.contains(&node))
     }
 }
 

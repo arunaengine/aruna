@@ -681,7 +681,7 @@ impl Operation for PullFamilyOperation {
                 else {
                     return Ok(Next::Done(()));
                 };
-                self.origin = source.map_or(RecordOrigin::Local, RecordOrigin::Peer);
+                self.origin = source.map_or(RecordOrigin::Local, RecordOrigin::Handover);
                 // Taken from the end, so the fetched order stays the append order.
                 frames.reverse();
                 self.append_next(frames)

@@ -10,6 +10,7 @@ use crate::structs::execution::job::family::{
 };
 use crate::structs::execution::job::identity::{JobId, RETENTION_MS};
 use crate::types::{Key, Value};
+use ulid::Ulid;
 
 /// Encoded width of a conflict row key: record key plus the rejected digest.
 pub const CONFLICT_KEY_BYTES: usize = RECORD_KEY_BYTES + 32;
@@ -116,6 +117,38 @@ pub fn prune_slot_key(family: &JobFamilyId) -> Key {
     Key::from(bytes.as_slice())
 }
 
+/// Prefix of the prune index rows that name each family this node holds rows of, once per family.
+pub fn prune_slot_prefix() -> Key {
+    Key::from([PRUNE_SLOT_PREFIX].as_slice())
+}
+
+/// The family of a slot row.
+pub fn parse_prune_slot(key: &[u8]) -> Option<JobFamilyId> {
+    let rest = key.strip_prefix(&[PRUNE_SLOT_PREFIX])?;
+    Some(JobFamilyId {
+        submission_id: SubmissionId(rest.get(..32)?.try_into().ok()?),
+        request_digest: rest.get(32..64)?.try_into().ok()?,
+    })
+}
+
+/// Prefix of the `NODE_STATE_KEYSPACE` rows of the buckets a cutover took from this node whose
+/// job family records are all queued for the new holders. Such a row has no value.
+pub const HANDOVER_PREFIX: &[u8] = b"job_family_handover/";
+
+/// The handover row of `bucket` in the cutover `transition_id`.
+pub fn handover_key(transition_id: Ulid, bucket: u32) -> Key {
+    let mut bytes = HANDOVER_PREFIX.to_vec();
+    bytes.extend_from_slice(&transition_id.to_bytes());
+    bytes.extend_from_slice(&bucket.to_be_bytes());
+    Key::from(bytes.as_slice())
+}
+
+/// The cutover a handover row belongs to.
+pub fn handover_transition(key: &[u8]) -> Option<Ulid> {
+    let id = key.strip_prefix(HANDOVER_PREFIX)?.get(..16)?;
+    Some(Ulid::from_bytes(id.try_into().ok()?))
+}
+
 /// The due time and family of a due row.
 pub fn parse_prune_due(key: &[u8]) -> Option<(u64, JobFamilyId)> {
     let rest = key.strip_prefix(&[PRUNE_DUE_PREFIX])?;
@@ -164,7 +197,6 @@ pub fn cursor_key(cursor: &FetchCursor) -> Result<JobRecordKey, JobRecordError> 
 #[cfg(test)]
 mod pure_tests {
     use super::*;
-    use ulid::Ulid;
 
     fn family() -> JobFamilyId {
         JobFamilyId {
@@ -220,6 +252,22 @@ mod pure_tests {
         let budget = budget_key(&family(), scheduler);
         assert_eq!(budget.subject, *scheduler.as_bytes());
         assert!(record_key(&budget).starts_with(kind_prefix(&family(), JobRecordKind::Budget)));
+    }
+
+    #[test]
+    fn handover_keys_parse() {
+        // The queue step reads the families from the slot rows and the cutover from its own rows.
+        let slot = prune_slot_key(&family());
+        assert!(slot.starts_with(&prune_slot_prefix()));
+        assert_eq!(parse_prune_slot(&slot), Some(family()));
+        assert_eq!(parse_prune_slot(&prune_due_key(1, &family())), None);
+
+        let cutover = Ulid::from_bytes([6u8; 16]);
+        let row = handover_key(cutover, 3);
+        assert!(row.starts_with(HANDOVER_PREFIX));
+        assert_eq!(handover_transition(&row), Some(cutover));
+        assert_ne!(row, handover_key(cutover, 4));
+        assert_eq!(handover_transition(b"job_family_outbox_cursor"), None);
     }
 
     #[test]

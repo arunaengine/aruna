@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use aruna_core::backoff::conflict_backoff;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -14,19 +15,22 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::ShardNetEvent;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE;
+use aruna_core::keyspaces::{FAMILY_OUTBOX_KEYSPACE, NODE_STATE_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::fence::{fence_read, stored_generation};
 use aruna_core::placement::transition::{
     TransitionRequest, expansion_buckets, holders_in_map, plan_transition,
 };
 use aruna_core::rows::{PrefixPages, read_row};
+use aruna_core::structs::execution::job::family::JobRecordKey;
+use aruna_core::structs::execution::job::record_keys::handover_key;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
-use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::structs::placement::record::{PlacementRef, shard_for_subject};
 use aruna_core::structs::placement::transition::{
     PlacementTransition, ProofClaim, TransitionLimits, TransitionStatus,
 };
+use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{Key, KeySpace};
 use aruna_core::user::id::UserId;
 use tracing::{debug, warn};
@@ -62,6 +66,8 @@ pub struct ProcessTransitionsOperation {
     stage: PassStage,
     pending: bool,
     departed: bool,
+    /// Whether this node still hands over the job families of a bucket a cutover took from it.
+    handing: bool,
     /// Batched, to avoid one conflict-prone realm-config transaction per bucket and node.
     steps: Vec<RealmPlacementMutation>,
     /// Reversed, so the next step pops off the end.
@@ -135,7 +141,18 @@ impl Operation for ProcessTransitionsOperation {
                 if let Err(error) = result.child::<(), ApplyError>()? {
                     warn!(%error, "Failed to scan document sync outbox");
                 }
-                Ok(Next::Done(self.pending))
+                if !self.handing {
+                    return Ok(Next::Done(self.pending));
+                }
+                // The job outbox pass queues the families of the moved buckets and sends them.
+                let wake = TaskEffect::ResetTimer {
+                    key: TaskKey::DrainFamilyOutbox,
+                    after: Duration::ZERO,
+                };
+                Ok(Next::Then {
+                    output: self.pending,
+                    calls: vec![IoCall::task(wake)],
+                })
             }
         }
     }
@@ -151,6 +168,7 @@ impl ProcessTransitionsOperation {
             stage: PassStage::Activations,
             pending: false,
             departed: false,
+            handing: false,
             steps: Vec::new(),
             work: Vec::new(),
         }
@@ -183,6 +201,9 @@ impl ProcessTransitionsOperation {
                     let departing = bucket.old_holders.contains(&local)
                         && !bucket.target_holders.contains(&local);
                     self.departed |= departing;
+                    self.handing |= departing
+                        && placement.strategy_id == config.family_strategy_id
+                        && !transition.drain_reported(bucket.bucket, local);
                     // Past the bucket's grace, a departing holder owes a drain
                     // report before its retention may end.
                     let grace = transition.plan.limits.grace_ms;
@@ -228,7 +249,8 @@ impl ProcessTransitionsOperation {
         match self.work.pop() {
             Some(BucketWork::Drain(index, placement)) => {
                 let transition = self.transition(index)?;
-                let step = DrainStepOperation::new(realm_id, &transition, &placement, local);
+                let mut step = DrainStepOperation::new(realm_id, &transition, &placement, local);
+                step.families = FamilyBlockerOperation::new(&self.config, &transition, &placement);
                 Ok(Next::Call(IoCall::child(step)))
             }
             Some(BucketWork::Barrier(index, placement)) => {
@@ -315,9 +337,9 @@ impl CloseFenceOperation {
     }
 }
 
-/// Closes the bucket's write fence, then reports it drained once no journalled
-/// eviction and no closed-generation record remains. The durable close comes
-/// first: an empty scan alone proves nothing about a pre-cutover writer.
+/// Closes the bucket's write fence, then reports it drained once no journalled eviction, no
+/// closed-generation record and no job family record to hand over remains. The durable close
+/// comes first: an empty scan alone proves nothing about a pre-cutover writer.
 #[derive(Debug, PartialEq)]
 struct DrainStepOperation {
     realm_id: RealmId,
@@ -325,6 +347,8 @@ struct DrainStepOperation {
     placement: PlacementRef,
     local: NodeId,
     closed: Option<u64>,
+    /// The check of a bucket that holds job families, after the one of the document outbox.
+    families: Option<FamilyBlockerOperation>,
     stage: DrainStage,
 }
 
@@ -382,6 +406,9 @@ impl Operation for DrainStepOperation {
             DrainStage::Blocker => {
                 let blocker = match result.child::<Option<DrainBlocker>, IoError>()? {
                     Ok(None) => {
+                        if let Some(families) = self.families.take() {
+                            return Ok(Next::Call(IoCall::child(families)));
+                        }
                         return Ok(Next::Done(StepPlan::Ready(
                             RealmPlacementMutation::ReportDrained {
                                 transition_id: self.transition_id,
@@ -419,6 +446,7 @@ impl DrainStepOperation {
             placement: *placement,
             local,
             closed: bucket.map(|bucket| bucket.predecessor_epoch),
+            families: None,
             stage: DrainStage::Close,
         }
     }
@@ -443,6 +471,10 @@ struct DrainBlockerOperation {
 enum DrainBlocker {
     Eviction,
     OutboxRow,
+    /// The job family records of the bucket are not all queued for its new holders yet.
+    Handover,
+    /// A queued job family record still waits for one of them.
+    FamilyRow,
 }
 
 impl Operation for DrainBlockerOperation {
@@ -503,6 +535,71 @@ impl DrainBlockerOperation {
         let call = pages.call();
         self.pages = Some(pages);
         Ok(Next::Call(call))
+    }
+}
+
+/// The first reason the job families of a moved bucket are not handed over yet. The handover row
+/// comes first: it follows every queued record, so without it an empty outbox proves nothing.
+#[derive(Debug, PartialEq)]
+struct FamilyBlockerOperation {
+    handover: Key,
+    shard: u32,
+    shard_count: u32,
+    pages: Option<PrefixPages>,
+}
+
+impl Operation for FamilyBlockerOperation {
+    type Output = Option<DrainBlocker>;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<Option<DrainBlocker>>, IoError> {
+        Ok(Next::Call(read_row(
+            NODE_STATE_KEYSPACE,
+            self.handover.clone(),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<DrainBlocker>>, IoError> {
+        let Some(pages) = self.pages.as_mut() else {
+            if result.value()?.is_none() {
+                return Ok(Next::Done(Some(DrainBlocker::Handover)));
+            }
+            let pages = PrefixPages::new(FAMILY_OUTBOX_KEYSPACE, Vec::new(), OUTBOX_PAGE_SIZE);
+            let call = pages.call();
+            self.pages = Some(pages);
+            return Ok(Next::Call(call));
+        };
+        let waits = pages.take(result)?.iter().any(|(key, _)| {
+            JobRecordKey::from_bytes(key).is_ok_and(|key| {
+                let subject = &key.family.submission_id.0;
+                shard_for_subject(subject, self.shard_count) == self.shard
+            })
+        });
+        if waits {
+            return Ok(Next::Done(Some(DrainBlocker::FamilyRow)));
+        }
+        if pages.done() {
+            return Ok(Next::Done(None));
+        }
+        Ok(Next::Call(pages.call()))
+    }
+}
+
+impl FamilyBlockerOperation {
+    /// `None` for a bucket of a strategy that places no job families.
+    fn new(
+        config: &RealmConfigDocument,
+        transition: &PlacementTransition,
+        placement: &PlacementRef,
+    ) -> Option<Self> {
+        let strategy = (config.strategy(&config.family_strategy_id))
+            .filter(|strategy| strategy.strategy_id == placement.strategy_id)?;
+        Some(Self {
+            handover: handover_key(transition.plan.transition_id, placement.shard),
+            shard: placement.shard,
+            shard_count: strategy.shard_count,
+            pages: None,
+        })
     }
 }
 

@@ -20,6 +20,9 @@ use aruna_core::structs::execution::job::input::{
 use aruna_core::structs::execution::job::local::OutputObject;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::structs::placement::transition::{
+    BucketCompletion, BucketDrain, BucketPlan, PlacementTransition, TransitionPlan,
+};
 use aruna_core::user::id::UserId;
 use ulid::Ulid;
 
@@ -42,6 +45,10 @@ use aruna_core::metadata::protocol::MetadataTransportMessage;
 use aruna_runner::driver::{DriverContext, drive};
 
 pub const REALM: RealmId = RealmId([3u8; 32]);
+
+/// The cutover of [`Family::moved`], after the time of every fixture record.
+pub const CUTOVER: Ulid = Ulid(5);
+pub const CUTOVER_MS: u64 = 10_000_000_000_000;
 
 pub fn secret(seed: u8) -> iroh::SecretKey {
     let mut bytes = [0u8; 32];
@@ -95,6 +102,50 @@ impl Family {
             target: secret(4),
             job_id: JobId::from_bytes([9u8; 16]),
         }
+    }
+
+    /// The realm after a cutover moved the family's bucket from the `old` nodes to the `new` ones.
+    pub fn moved(mut self, old: &[u8], new: &[u8]) -> Self {
+        let nodes = |seeds: &[u8]| seeds.iter().map(|seed| node(*seed)).collect::<Vec<_>>();
+        let (strategy_id, shard) = (self.placement.strategy_id, self.placement.shard);
+        let mut map = self.config.freeze_map(2);
+        (map.nodes).retain(|entry| nodes(new).contains(&entry.node_id));
+        self.config.candidate_maps.push(map);
+        let activation = (self.config.placement_activations.iter_mut())
+            .find(|entry| entry.strategy_id == strategy_id && entry.shard == shard)
+            .expect("the bucket is activated");
+        activation.activation_epoch = 2;
+        activation.candidate_map_epoch = 2;
+        let mut transition = PlacementTransition::new(TransitionPlan {
+            transition_id: CUTOVER,
+            strategy_id,
+            buckets: vec![BucketPlan {
+                bucket: shard,
+                old_holders: nodes(old),
+                target_holders: nodes(new),
+                predecessor_epoch: 1,
+            }],
+            target_map_epoch: 2,
+            limits: Default::default(),
+            created_by: node(1),
+            created_at_ms: 1,
+        });
+        transition.completed.push(BucketCompletion {
+            bucket: shard,
+            completed_at_ms: CUTOVER_MS,
+        });
+        self.config.placement_transitions.push(transition);
+        self
+    }
+
+    /// The realm after node `seed` reported the moved bucket drained.
+    pub fn drained(mut self, seed: u8) -> Self {
+        let report = BucketDrain {
+            bucket: self.placement.shard,
+            reported_by: node(seed),
+        };
+        self.config.placement_transitions[0].drained.push(report);
+        self
     }
 
     pub fn family(&self) -> JobFamilyId {
@@ -424,6 +475,23 @@ pub fn actor(node_id: NodeId) -> Actor {
         user_id: user(),
         realm_id: REALM,
     }
+}
+
+/// Stores this realm config in place of the one a context holds.
+pub async fn store_config(storage: &StorageHandle, config: &RealmConfigDocument) {
+    let target = DocumentTarget::RealmConfig { realm_id: REALM };
+    let value = config.to_bytes(&actor(node(1))).expect("config encodes");
+    let write = StorageEffect::Write {
+        key_space: target.storage_keyspace(),
+        key: target.storage_key(),
+        value: value.into(),
+        txn_id: None,
+    };
+    let event = storage.send_effect(Effect::Storage(write)).await;
+    assert!(matches!(
+        event,
+        Event::Storage(StorageEvent::WriteResult { .. })
+    ));
 }
 
 /// One storage-backed context holding this realm config, so operations that

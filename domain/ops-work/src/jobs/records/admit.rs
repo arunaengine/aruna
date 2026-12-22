@@ -209,7 +209,7 @@ fn gate(
 }
 
 /// An authentic spec that would start the family here must be newer than the horizon and than
-/// the last record of a pruned incarnation.
+/// the last record of a pruned incarnation. A former holder's family started before the horizon.
 fn fresh(state: &FamilyState<'_>, candidate: &JobRecordEnvelope) -> Option<Admission> {
     let JobFamilyRecord::Spec(spec) = &candidate.record else {
         return None;
@@ -220,6 +220,7 @@ fn fresh(state: &FamilyState<'_>, candidate: &JobRecordEnvelope) -> Option<Admis
     let pruned = state.tombstone.map(|tombstone| tombstone.last_record_ms);
     match spec_freshness(spec.created_at_ms, state.now_ms, pruned) {
         Freshness::Fresh => None,
+        Freshness::Stale if state.view.is_some_and(FamilyView::former_sender) => None,
         Freshness::Stale => Some(Admission::Stale),
         Freshness::Pruned => Some(Admission::Pruned),
     }
@@ -362,6 +363,12 @@ fn cascade(
     visible: &mut BTreeMap<JobRecordKey, [u8; 32]>,
     plan: &mut AppendPlan,
 ) {
+    // Nobody vouches for a retained record: its row does not say who sent it.
+    let view = state.view.map(|view| view.clone().handed_by(None));
+    let state = &FamilyState {
+        view: view.as_ref(),
+        ..*state
+    };
     let mut open: Vec<&(JobRecordKey, PendingRecord)> = retained.iter().collect();
     let mut still: BTreeMap<JobRecordKey, PendingRecord> = BTreeMap::new();
     for _ in 0..retained.len() {
