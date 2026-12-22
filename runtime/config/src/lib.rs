@@ -10,6 +10,7 @@ pub mod settings;
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::{Event, StorageEvent};
+use aruna_core::extra_roots::ExtraRoots;
 use aruna_core::handle::Handle;
 use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
 use aruna_core::listener::S3ServerTimeouts;
@@ -118,6 +119,8 @@ pub struct Config {
     pub node_location: Option<String>,
     pub node_weight: Option<u32>,
     pub https: Option<crate::settings::HttpsSettings>,
+    /// The certificates that every outgoing connection trusts beside the system list.
+    pub extra_roots: ExtraRoots,
 }
 
 /// Operator-configurable request admission limits for the REST and S3 planes.
@@ -302,6 +305,7 @@ pub async fn resolve_config<H: Handle>(
         node_location,
         node_weight,
         https,
+        extra_roots,
         fjall_cache_bytes: _,
         vfs: _,
     } = settings;
@@ -332,6 +336,7 @@ pub async fn resolve_config<H: Handle>(
                 node_weight,
                 node_labels.clone(),
                 bootstrap_timeout,
+                &extra_roots,
             )
             .await?;
             identity.persist(&bootstrapped.node_state).await?;
@@ -375,6 +380,7 @@ pub async fn resolve_config<H: Handle>(
             node_weight,
             node_labels.clone(),
             bootstrap_timeout,
+            &extra_roots,
         )
         .await?;
         temporary_bootstrap_endpoint = Some(response.temporary_bootstrap_endpoint);
@@ -471,6 +477,7 @@ pub async fn resolve_config<H: Handle>(
         node_location,
         node_weight,
         https,
+        extra_roots,
     }))
 }
 
