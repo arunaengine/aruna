@@ -1038,3 +1038,18 @@ async fn lost_commit_dropped() {
     session.send(get("a", None)).await;
     assert!(MemoryStorage::rows(&handle).is_empty());
 }
+
+#[tokio::test]
+async fn crash_answers_nobody() {
+    let handle = MemoryStorage::open();
+    MemoryStorage::watch(&handle, Some((0, Fault::Crash { applied: true })));
+    tokio::select! {
+        biased;
+        answer = handle.send_storage_effect(put("a", "1", None)) => panic!("heard {answer:?}"),
+        () = MemoryStorage::crashed(&handle) => {}
+    }
+    assert_eq!(
+        MemoryStorage::rows(&MemoryStorage::reopen(&handle)).len(),
+        1
+    );
+}

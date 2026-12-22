@@ -81,6 +81,14 @@ impl MemoryStorage {
             .unwrap_or_default()
     }
 
+    /// Returns once a fault ended the node of `handle`.
+    pub async fn crashed(handle: &StorageHandle) {
+        if let Some(memory) = &handle.memory {
+            let ended = memory.0.lock().faults.ended.clone();
+            ended.notified().await;
+        }
+    }
+
     /// Every committed row of `handle`.
     pub fn rows(handle: &StorageHandle) -> BTreeMap<(&'static str, ByteView), ByteView> {
         (handle.memory.as_ref())
@@ -134,6 +142,11 @@ impl MemoryStore {
             metrics: handle.metrics.clone(),
             faults: FaultPlan::default(),
         }))
+    }
+
+    /// Whether a fault ended the node, so nobody hears an answer any more.
+    pub(super) fn ended(&self) -> bool {
+        self.0.lock().faults.crashed
     }
 
     /// Answers one effect as the worker does: the drain fence, the effect, then the cleanup.
