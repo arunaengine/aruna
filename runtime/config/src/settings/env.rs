@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::num::ParseIntError;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -72,6 +73,25 @@ pub(super) fn persist_policy_env(env: &dyn SettingsEnv) -> Result<FjallPersistPo
     value
         .parse::<FjallPersistPolicy>()
         .map_err(|message| invalid_config_value(KEY, value, message))
+}
+
+/// An integer setting whose error names the key; unset keeps the caller's default.
+pub(super) fn number_env<T: FromStr<Err = ParseIntError>>(
+    env: &dyn SettingsEnv,
+    key: &'static str,
+) -> Result<Option<T>, SetupError> {
+    env.var(key)
+        .map(|value| parse_number(key, &value))
+        .transpose()
+}
+
+pub(super) fn parse_number<T: FromStr<Err = ParseIntError>>(
+    key: &'static str,
+    value: &str,
+) -> Result<T, SetupError> {
+    value
+        .parse()
+        .map_err(|error| invalid_config_value(key, value, error))
 }
 
 pub(super) fn positive_u64_env(
@@ -562,9 +582,8 @@ pub(super) fn load_oidc_providers(
 }
 
 fn required_dynamic_var(env: &dyn SettingsEnv, key: &str) -> Result<String, SetupError> {
-    env.var(key).ok_or_else(|| {
-        SetupError::ValueNotFound(dotenvy::Error::EnvVar(std::env::VarError::NotPresent))
-    })
+    env.var(key)
+        .ok_or_else(|| SetupError::MissingProviderValue(key.to_string()))
 }
 
 /// Rejects a relay list entry that is not a valid relay URL.

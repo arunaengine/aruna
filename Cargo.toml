@@ -318,6 +318,7 @@ sha2 = "0.11.3"
 smallvec = "1.16.6"
 spareval = "0.2.10"
 spargebra = { version = "0.4.9", features = ["sparql-12"] }
+strsim = "0.11.1"
 subtle = "2.6.1"
 sysinfo = { version = "0.40.5", default-features = false, features = [
     "system",

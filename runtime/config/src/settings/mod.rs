@@ -6,6 +6,7 @@ mod applets;
 mod backends;
 mod env;
 mod https;
+mod names;
 mod portal;
 mod vfs;
 
@@ -27,23 +28,24 @@ use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::OidcProviderConfig;
 use aruna_core::structs::storage::backends::NodeBackendsConfig;
 use aruna_core::structs::storage::blob::{Backend, BackendConfig, BlobTimeoutConfig};
-
 use aruna_core::telemetry::duration_ms;
+
 use crate::{PortalConfig, RateLimitSettings, SetupError};
 use applets::{applets_env, check_applets};
 use backends::load_backends_config;
 use env::{
     assistant_proxy_env, desktop_cors_env, disabled_features_env, event_recording_env,
-    hang_limits_env, load_oidc_providers, load_sync_config, mcp_env, optional_nonempty_env,
-    optional_public_url, parse_list_env, parse_node_labels, persist_policy_env, positive_u64_env,
-    query_image_env, rate_limits_env, registry_url_env, required_var, rocrate_limits_env,
-    search_storage_env, trusted_proxies_env,
+    hang_limits_env, load_oidc_providers, load_sync_config, mcp_env, number_env,
+    optional_nonempty_env, optional_public_url, parse_list_env, parse_node_labels, parse_number,
+    persist_policy_env, positive_u64_env, query_image_env, rate_limits_env, registry_url_env,
+    required_var, rocrate_limits_env, search_storage_env, trusted_proxies_env,
 };
 use https::https_env;
 use portal::portal_config_env;
 use vfs::vfs_env;
 
 pub use https::HttpsSettings;
+pub use names::{UnknownName, is_known, unknown_env};
 pub use vfs::VfsSettings;
 
 pub(crate) use env::{invalid_config_value, normalize_env_value, validate_relay_urls};
@@ -87,10 +89,10 @@ pub struct Settings {
     pub fjall_persist_policy: FjallPersistPolicy,
     /// Block cache of the node database, from `ARUNA_FJALL_CACHE_MIB`.
     pub fjall_cache_bytes: u64,
-    pub sync_storage_path: PathBuf,
-    /// Writable disk directory of unnamed temporary spool files.
     /// When a database call is reported as slow, from `ARUNA_FJALL_SLOW_CALL_MS`.
     pub fjall_slow_call: Duration,
+    pub sync_storage_path: PathBuf,
+    /// Writable disk directory of unnamed temporary spool files.
     pub spool_path: PathBuf,
     pub blob_root: String,
     pub blob_backends: NodeBackendsConfig,
@@ -193,11 +195,11 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
     let fjall_persist_policy = persist_policy_env(env)?;
     let fjall_cache_mib = positive_u64_env(env, "ARUNA_FJALL_CACHE_MIB", CACHE_BYTES >> 20)?;
     let fjall_cache_bytes = fjall_cache_mib.saturating_mul(1 << 20);
-    let sync_storage_path = env
-        .var("DOCUMENT_SYNC_STORAGE_PATH")
     let slow_call_ms = duration_ms(SLOW_CALL);
     let slow_call_ms = positive_u64_env(env, "ARUNA_FJALL_SLOW_CALL_MS", slow_call_ms)?;
     let fjall_slow_call = Duration::from_millis(slow_call_ms);
+    let sync_storage_path = env
+        .var("DOCUMENT_SYNC_STORAGE_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("{storage_path}/document-sync")));
     let document_sync_runtime = load_sync_config(env)?;
@@ -210,39 +212,18 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
         .unwrap_or_else(|| format!("{storage_path}/blobstore"));
     let blob_bucket_prefix = env.var("BLOB_BUCKET_PREFIX");
 
-    let max_uni_streams = env
-        .var("MAX_CONCURRENT_UNI_STREAMS")
-        .map(|value| value.parse::<u64>())
-        .transpose()?;
-    let max_bidi_streams = env
-        .var("MAX_CONCURRENT_BIDI_STREAMS")
-        .map(|value| value.parse::<u64>())
-        .transpose()?;
+    let max_uni_streams = number_env(env, "MAX_CONCURRENT_UNI_STREAMS")?;
+    let max_bidi_streams = number_env(env, "MAX_CONCURRENT_BIDI_STREAMS")?;
 
-    let blob_bucket_size = env
-        .var("BLOB_MAX_BUCKET_SIZE")
-        .map(|value| value.parse::<u64>())
-        .transpose()?
-        .or(Some(100_000));
+    let blob_bucket_size = number_env(env, "BLOB_MAX_BUCKET_SIZE")?.or(Some(100_000));
     let blob_multipart_bucket = env
         .var("BLOB_MULTIPART_BUCKET")
         .filter(|value| !value.trim().is_empty())
         .or(Some("uploaded-parts".to_string()));
-    let connect_timeout_secs = env
-        .var("BLOB_CONTROL_PLANE_CONNECT_TIMEOUT_SECS")
-        .map(|value| value.parse::<u64>())
-        .transpose()?
-        .unwrap_or(30);
-    let io_timeout_secs = env
-        .var("BLOB_CONTROL_PLANE_IO_TIMEOUT_SECS")
-        .map(|value| value.parse::<u64>())
-        .transpose()?
-        .unwrap_or(30);
-    let transfer_idle_secs = env
-        .var("BLOB_TRANSFER_IDLE_TIMEOUT_SECS")
-        .map(|value| value.parse::<u64>())
-        .transpose()?
-        .unwrap_or(30 * 60);
+    let connect_timeout_secs =
+        number_env(env, "BLOB_CONTROL_PLANE_CONNECT_TIMEOUT_SECS")?.unwrap_or(30);
+    let io_timeout_secs = number_env(env, "BLOB_CONTROL_PLANE_IO_TIMEOUT_SECS")?.unwrap_or(30);
+    let transfer_idle_secs = number_env(env, "BLOB_TRANSFER_IDLE_TIMEOUT_SECS")?.unwrap_or(30 * 60);
     let bootstrap_timeout_secs = positive_u64_env(
         env,
         "ONBOARDING_BOOTSTRAP_TIMEOUT_SECS",
@@ -294,11 +275,7 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
         .map(|value| SocketAddr::from_str(value.trim()))
         .transpose()?
         .unwrap_or(OPS_SOCKET_ADDR);
-    let max_body_size = env
-        .var("MAX_HTTP_BODY_SIZE")
-        .map(|value| value.parse::<usize>())
-        .transpose()?
-        .unwrap_or(MAX_BODY_SIZE);
+    let max_body_size = number_env(env, "MAX_HTTP_BODY_SIZE")?.unwrap_or(MAX_BODY_SIZE);
     let cors_allowed_origins = parse_list_env(env, "CORS_ALLOWED_ORIGINS");
     let desktop_cors = desktop_cors_env(env);
     let mcp_enabled = mcp_env(env)?;
@@ -311,10 +288,7 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
     )?;
     let additional_relay_urls = parse_list_env(env, "P2P_ADDITIONAL_RELAY_URLS");
     validate_relay_urls("P2P_ADDITIONAL_RELAY_URLS", &additional_relay_urls)?;
-    let metadata_replication_factor = env
-        .var("METADATA_REPLICATION_FACTOR")
-        .map(|value| value.parse::<u32>())
-        .transpose()?
+    let metadata_replication_factor = number_env::<u32>(env, "METADATA_REPLICATION_FACTOR")?
         .unwrap_or(3)
         .max(1);
     let api_public_url = optional_public_url(env, "API_PUBLIC_URL")?;
@@ -344,11 +318,8 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
         .var("ARUNA_NODE_LOCATION")
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
-    let node_weight = env
-        .var("ARUNA_NODE_WEIGHT")
-        fjall_slow_call,
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| value.trim().parse::<u32>())
+    let node_weight = optional_nonempty_env(env, "ARUNA_NODE_WEIGHT")?
+        .map(|value| parse_number("ARUNA_NODE_WEIGHT", value.trim()))
         .transpose()?;
     let realm_description = env
         .var("REALM_DESCRIPTION")
@@ -375,6 +346,7 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
         metadata_search_storage,
         fjall_persist_policy,
         fjall_cache_bytes,
+        fjall_slow_call,
         sync_storage_path,
         spool_path,
         blob_root,

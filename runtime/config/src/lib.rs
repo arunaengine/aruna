@@ -43,7 +43,6 @@ use iroh::EndpointAddr;
 use iroh::KeyParsingError;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::num::ParseIntError;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -176,15 +175,11 @@ pub enum StartupMode {
 #[derive(Error, Debug)]
 pub enum SetupError {
     #[error(transparent)]
-    ValueNotFound(#[from] dotenvy::Error),
-    #[error(transparent)]
     SocketParsingError(#[from] std::net::AddrParseError),
     #[error(transparent)]
     KeyPairError(#[from] ConversionError),
     #[error(transparent)]
     IrohKeyError(#[from] KeyParsingError),
-    #[error(transparent)]
-    ParseIntError(#[from] ParseIntError),
     #[error(transparent)]
     StorageError(#[from] StorageError),
     #[error("persisted node state does not match derived realm id")]
@@ -195,6 +190,9 @@ pub enum SetupError {
     BackendsFileError(#[from] std::io::Error),
     #[error("missing required config value {0}")]
     MissingConfigValue(&'static str),
+    /// A value whose key holds the id of a login provider.
+    #[error("missing required config value {0}")]
+    MissingProviderValue(String),
     #[error("unexpected storage event while loading node state: {0}")]
     UnexpectedStorageEvent(String),
     #[error("invalid {key} value {value:?}: {message}")]
@@ -301,9 +299,9 @@ pub async fn resolve_config<H: Handle>(
         node_labels,
         node_location,
         node_weight,
-        fjall_slow_call: _,
         https,
         fjall_cache_bytes: _,
+        fjall_slow_call: _,
         vfs: _,
     } = settings;
     let bootstrap_timeout = Duration::from_secs(bootstrap_timeout_secs);
