@@ -280,8 +280,9 @@ impl QueueFamilyOperation {
     }
 }
 
-/// Pulls what the former holders of a moved bucket have of one submission, or of one family of
-/// it, into this node's records. Answers whether nothing they know can be missing here.
+/// Pulls what the old holders of a moved bucket have of one submission, or of one family of it,
+/// into this node's records. Every one that reports is asked; one the cutover kept, or all it
+/// replaced, make up for those that give no answer.
 #[derive(Debug, PartialEq)]
 pub(crate) struct AskFormerOperation {
     realm_id: RealmId,
@@ -289,8 +290,12 @@ pub(crate) struct AskFormerOperation {
     now_ms: u64,
     placement: PlacementRef,
     family: (SubmissionId, Option<[u8; 32]>),
-    /// The former holders still to ask, the current one last.
+    /// The old holders still to ask, the current one last. The first `silent` sent no heartbeat.
     former: Vec<FormerHolder>,
+    silent: usize,
+    /// Those that gave no final answer, and the cutovers whose others make up for that.
+    failed: Vec<FormerHolder>,
+    covered: BTreeSet<Ulid>,
     cursor: Option<FetchCursor>,
     frames: VecDeque<JobRecordFrame>,
     appending: bool,
@@ -319,9 +324,7 @@ impl Operation for AskFormerOperation {
         let reply = peer_reply(holder.node_id, result)?;
         let Ok(MetadataTransportMessage::ForwardedRecordPage { result: Ok(reply) }) = reply else {
             debug!(peer = %holder.node_id, "Former holder gave no final answer");
-            // Without this answer an old holder the cutover kept still knows the family.
-            self.complete &= !holder.replaced;
-            self.former.pop();
+            self.failed.extend(self.former.pop());
             self.cursor = None;
             return self.ask();
         };
@@ -332,8 +335,8 @@ impl Operation for AskFormerOperation {
 }
 
 impl AskFormerOperation {
-    /// `None` when `local` has nobody to ask. Where the cutover kept another old holder, a former
-    /// one is asked only while it reports to this node, so a dead one costs no timeout.
+    /// `None` when `local` has nobody to ask. A holder that reports to this node goes first, so a
+    /// dead one costs a timeout only when no other makes up for it.
     pub(crate) fn new(
         config: &RealmConfigDocument,
         local: NodeId,
@@ -343,10 +346,11 @@ impl AskFormerOperation {
     ) -> Option<Self> {
         let placement = config.family_placement(family.0).ok()?;
         let mut former = former_holders(config, &placement, local);
-        former.retain(|holder| holder.replaced || fresh.contains_key(&holder.node_id));
+        former.sort_by_key(|holder| (fresh.contains_key(&holder.node_id), holder.kept));
         if former.is_empty() {
             return None;
         }
+        let silent = former.partition_point(|holder| !fresh.contains_key(&holder.node_id));
         Some(Self {
             realm_id: config.realm_id,
             local,
@@ -354,6 +358,9 @@ impl AskFormerOperation {
             placement,
             family,
             former,
+            silent,
+            failed: Vec::new(),
+            covered: BTreeSet::new(),
             cursor: None,
             frames: VecDeque::new(),
             appending: false,
@@ -361,12 +368,19 @@ impl AskFormerOperation {
         })
     }
 
-    /// Gives up at once while one of the former holders sent no recent heartbeat.
+    /// Asks no holder without a recent heartbeat, and gives up at once when the others cannot
+    /// make up for it.
     pub(crate) fn unless_silent(mut self, fresh: &BTreeMap<NodeId, HeldHeartbeat>) -> Self {
-        let silent = |holder: &FormerHolder| !fresh.contains_key(&holder.node_id);
-        if self.former.iter().any(silent) {
+        let alive = |holder: &FormerHolder| fresh.contains_key(&holder.node_id);
+        (self.former, self.failed) = self.former.into_iter().partition(alive);
+        self.silent = 0;
+        let answered_for = |lost: &FormerHolder| {
+            self.former.iter().any(|holder| {
+                holder.transition_id == lost.transition_id && (holder.kept || lost.kept)
+            })
+        };
+        if !self.failed.iter().all(answered_for) {
             self.former.clear();
-            self.complete = false;
         }
         self
     }
@@ -384,11 +398,16 @@ impl AskFormerOperation {
         })
     }
 
-    /// Asks for the next page. The holder answers only once it saw itself leave the bucket, since
-    /// it could still admit or launch the family before that.
+    /// Asks for the next page. A replaced holder answers only once it saw itself leave the bucket,
+    /// since it could still admit or launch the family before that.
     fn ask(&mut self) -> AskNext {
+        let covered = |holder: &FormerHolder| self.covered.contains(&holder.transition_id);
+        while self.former.len() <= self.silent && self.former.last().is_some_and(covered) {
+            self.former.pop();
+        }
         let Some(holder) = self.former.last() else {
-            return Ok(Next::Done(self.complete));
+            let complete = self.complete && self.failed.iter().all(covered);
+            return Ok(Next::Done(complete));
         };
         let message = MetadataTransportMessage::ForwardRecordPage {
             placement: self.placement,
@@ -396,7 +415,7 @@ impl AskFormerOperation {
             request_digest: self.family.1,
             cursor: self.cursor.clone(),
             limit: PageLimit::default(),
-            left_in: Some(holder.transition_id),
+            left_in: (!holder.kept).then_some(holder.transition_id),
         };
         let frame = encode_message(&message).map_err(|error| IoError::Codec(error.to_string()))?;
         Ok(Next::Call(peer_call(holder.node_id, frame, ASK_DEADLINE)))
@@ -407,7 +426,7 @@ impl AskFormerOperation {
         let holder = self.former.last().ok_or(IoError::Unfinished)?.node_id;
         let Some(record) = self.frames.pop_front() else {
             if self.cursor.is_none() {
-                self.former.pop();
+                self.answered();
             }
             return self.ask();
         };
@@ -423,6 +442,20 @@ impl AskFormerOperation {
         };
         let append = move || AppendRecordOperation::new(config.clone());
         Ok(Next::Call(IoCall::retry_with(append, &seed)))
+    }
+
+    /// The current holder gave all it has. A kept one, and the last of the replaced ones, makes up
+    /// for the old holders of its cutover that give no answer.
+    fn answered(&mut self) {
+        let Some(holder) = self.former.pop() else {
+            return;
+        };
+        let mut open = self.former.iter().chain(&self.failed);
+        let replaced =
+            |entry: &FormerHolder| entry.transition_id == holder.transition_id && !entry.kept;
+        if holder.kept || !open.any(replaced) {
+            self.covered.insert(holder.transition_id);
+        }
     }
 }
 

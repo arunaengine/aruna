@@ -9,6 +9,8 @@ pub mod catch_up;
 pub mod drain;
 pub mod drain_timer;
 mod error;
+#[cfg(test)]
+mod fault_tests;
 pub mod incoming;
 pub mod live_queue;
 pub mod locations;

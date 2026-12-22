@@ -8,7 +8,6 @@ use super::left_versions::{LeftVersion, MovePlaceOperation};
 use super::sync::{SyncTransferContext, map_sync_key, target_key};
 use super::{ITER_PAGE_SIZE, ReplicateObjectError, ReplicateObjectOperation};
 use crate::replication::error::ReplicationError;
-use crate::replication::plaintext::{consent_row, job_consent};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::{BlobError, ConversionError, StorageError};
 use aruna_core::id::NodeId;
@@ -210,7 +209,13 @@ impl Operation for ReplicateScopeOperation {
                 Ok(Next::Done(self.result.clone()))
             }
             ReplicateScopeState::MovePlace => {
-                result.child::<(), IoError>()??;
+                let moved = result.child::<(), IoError>()?;
+                let waits = self.result.failed == 0 && !self.result.awaiting.is_empty();
+                // Behind another request, a copy that only waits for keys parks until they unlock.
+                match moved {
+                    Err(IoError::Unfinished) if waits => self.result.resumes = false,
+                    moved => moved?,
+                }
                 Ok(Next::Done(self.result.clone()))
             }
         }
@@ -861,15 +866,10 @@ impl ReplicateScopeOperation {
             return Ok(Next::Call(IoCall::Write(vec![row])));
         }
         self.state = ReplicateScopeState::MovePlace;
-        let mut jobs = Vec::with_capacity(self.left.len());
+        let mut jobs = vec![blob_job_entry(&resume.job)?];
         for left in std::mem::take(&mut self.left) {
             let job = left.job(&resume.job, self.now_ms, self.ids.mint(self.now_ms));
-            let entry = blob_job_entry(&job)?;
-            // A plaintext request is kept under its job's key; a relationship has its own.
-            let consent = (job.writer_auth_context.as_ref())
-                .filter(|_| self.plaintext && job.relationship_id.is_none())
-                .and_then(|writer| consent_row(job_consent(&entry.1), writer.user_id).ok());
-            jobs.push((entry, consent));
+            jobs.push(blob_job_entry(&job)?);
         }
         let place = MovePlaceOperation::new(row, jobs);
         Ok(Next::Call(IoCall::retry(place, &resume.row)))
@@ -900,7 +900,14 @@ impl ReplicateScopeOperation {
             failed = self.result.failed,
             "Scope replication finished"
         );
-        Ok(Next::Done(self.result.clone()))
+        let mut result = self.result.clone();
+        // A failure that may pass keeps the job, or a version refused for good would end it too.
+        let mut errors = self.left.iter().filter_map(|left| left.error.as_ref());
+        if let Some(error) = errors.find(|error| error.failure == ReplicationFailure::Other) {
+            result.failure = Some(error.failure);
+            result.last_error = Some(error.message.clone());
+        }
+        Ok(Next::Done(result))
     }
 }
 

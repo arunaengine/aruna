@@ -1122,6 +1122,8 @@ fn cut_over(old: &[u8], new: &[u8]) -> (RealmConfigDocument, PlacementRef) {
         BucketCompletion, BucketPlan, PlacementTransition, TransitionPlan,
     };
     let (mut config, placement) = config_and_placement();
+    // Every node holds the bucket, so a test excludes the one that lost it.
+    config.strategies[0].replica_count = None;
     let nodes = |seeds: &[u8]| seeds.iter().map(|seed| node(*seed)).collect();
     let mut transition = PlacementTransition::new(TransitionPlan {
         transition_id: Ulid::from_bytes([7; 16]),
@@ -1154,25 +1156,85 @@ fn former_holders_named() {
         let named = former_holders(config, &placement, node(asker));
         assert!(named.iter().all(|holder| holder.completed_at_ms == 9));
         (named.iter())
-            .map(|holder| (holder.node_id, holder.replaced))
+            .map(|holder| (holder.node_id, holder.kept))
             .collect::<Vec<_>>()
     };
-    assert_eq!(former(&config, 3), vec![(node(1), true), (node(2), true)]);
-    assert!(former(&config, 1).is_empty(), "an old holder asks nobody");
+    assert_eq!(former(&config, 3), vec![(node(1), false), (node(2), false)]);
+    assert_eq!(former(&config, 1), vec![(node(2), false)]);
     config.placement_transitions[0].drained.push(BucketDrain {
         bucket: placement.shard,
         reported_by: node(1),
     });
-    assert_eq!(former(&config, 3), vec![(node(2), true)]);
+    assert_eq!(former(&config, 3), vec![(node(2), false)]);
     (config.nodes).retain(|entry| entry.node_id != node(2).to_string());
     assert!(former(&config, 3).is_empty());
 
-    // A cutover that keeps one old holder says so, and one without completion names nobody.
+    // A cutover that keeps one old holder names it too, and one without completion names nobody.
     let (mut kept, _) = cut_over(&[1, 2], &[2, 3]);
-    assert_eq!(former(&kept, 3), vec![(node(1), false)]);
+    assert_eq!(former(&kept, 3), vec![(node(1), false), (node(2), true)]);
     assert!(former(&kept, 2).is_empty());
     kept.placement_transitions[0].completed.clear();
     assert!(former(&kept, 3).is_empty());
+}
+
+// A node that comes back to a bucket asks every other old holder of the cutover it left in, since
+// one of them may hold the only copy.
+#[test]
+fn returning_holder_asks() {
+    let (mut config, placement) = cut_over(&[1, 2], &[3]);
+    let (mut back, _) = cut_over(&[3], &[1]);
+    let mut back = back.placement_transitions.remove(0);
+    back.plan.transition_id = Ulid::from_bytes([8; 16]);
+    back.plan.buckets[0].predecessor_epoch = 2;
+    config.placement_transitions.push(back);
+    let named = former_holders(&config, &placement, node(1)).into_iter();
+    let named: Vec<_> = named.map(|holder| holder.node_id).collect();
+    assert_eq!(named, vec![node(2), node(3)]);
+}
+
+// A kept holder that a later cutover replaced hands all it knows of the first one over too, so a
+// dead holder of the first cutover is no longer asked for.
+#[test]
+fn later_handover_counts() {
+    use crate::structs::placement::transition::BucketDrain;
+    let (mut config, placement) = cut_over(&[1, 2], &[2, 3]);
+    let (mut later, _) = cut_over(&[2, 3], &[3, 4]);
+    let mut later = later.placement_transitions.remove(0);
+    later.plan.transition_id = Ulid::from_bytes([8; 16]);
+    later.plan.buckets[0].predecessor_epoch = 2;
+    config.placement_transitions.push(later);
+    let former = |config: &RealmConfigDocument, asker| {
+        let named = former_holders(config, &placement, node(asker)).into_iter();
+        (named.map(|holder| (holder.node_id, holder.kept))).collect::<Vec<_>>()
+    };
+    let first = vec![(node(1), false), (node(2), true)];
+    assert_eq!(former(&config, 3), first);
+    let both = [first, vec![(node(2), false), (node(3), true)]].concat();
+    assert_eq!(former(&config, 4), both);
+    config.placement_transitions[1].drained.push(BucketDrain {
+        bucket: placement.shard,
+        reported_by: node(2),
+    });
+    assert!(former(&config, 3).is_empty());
+    assert!(former(&config, 4).is_empty());
+}
+
+// The document drops a later cutover once its nodes reported drained. A kept holder that lost the
+// bucket in it still counts as handed over, and is not asked: it would refuse.
+#[test]
+fn released_handover_counts() {
+    let (mut config, placement) = cut_over(&[1, 2], &[2, 3]);
+    let asked = |config: &RealmConfigDocument| {
+        [1, 3].map(|asker| former_holders(config, &placement, node(asker)).len())
+    };
+    assert_eq!(asked(&config), [1, 2]);
+    config.placement_overrides = vec![PlacementOverride {
+        subject: shard_subject_bytes(&placement),
+        pinned: Vec::new(),
+        excluded: vec![node(2)],
+        strategy_id: None,
+    }];
+    assert_eq!(asked(&config), [0, 0]);
 }
 
 #[test]

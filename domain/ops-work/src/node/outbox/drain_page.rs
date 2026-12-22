@@ -143,7 +143,7 @@ impl Operation for DrainPageOperation {
         let task_id = TaskKey::DrainSyncOutbox;
         match self.step {
             PageStep::Read => match result.child::<OutboxReadBatch, ApplyError>()? {
-                Ok(batch) if deletes_group(&batch) => {
+                Ok(batch) if must_sync(&batch) => {
                     self.batch = Some(batch);
                     self.ask(PageStep::Decision, SyncDecisionOperation)
                 }
@@ -162,7 +162,7 @@ impl Operation for DrainPageOperation {
                 if let Err(error) = result.child::<(), GroupDeletionError>()? {
                     warn!(
                         error = %error,
-                        "Group deletion decision is not durable; retaining outbox"
+                        "Outbox records are not durable; retaining outbox"
                     );
                     let invocation = self.invocation()?;
                     invocation.read_failed = true;
@@ -627,11 +627,16 @@ fn existing_topics(result: IoResult) -> Result<BTreeSet<TopicId>, IoError> {
     }
 }
 
-/// Whether a page holds a group deletion, whose decision must be durable before it publishes.
-fn deletes_group(batch: &OutboxReadBatch) -> bool {
+/// Whether a page holds a group deletion or a distribution revision, which must be durable before
+/// it publishes.
+fn must_sync(batch: &OutboxReadBatch) -> bool {
     batch.records.iter().any(|(_, record)| match &record.event {
         DocumentOutboxEvent::AdminOperation { event, .. } => {
-            matches!(event.op, AdminDocumentOperation::GroupDeleted { .. })
+            matches!(
+                event.op,
+                AdminDocumentOperation::GroupDeleted { .. }
+                    | AdminDocumentOperation::DistributionPublished { .. }
+            )
         }
         _ => false,
     })
@@ -806,6 +811,30 @@ mod tests {
             false,
         );
         (b"admin/2".to_vec(), record, TopicId::hash(b"group"))
+    }
+
+    // The drain may read a revision before its publisher synced it, so the page syncs first.
+    #[test]
+    fn revision_synced_first() {
+        use aruna_core::structs::storage::distribution::snapshot::SignedSnapshot;
+        use aruna_ops_data::distribution::test_record::{realm, record, secret};
+
+        let (key, mut row, _) = admin_record(secret(1).public());
+        let snapshot = SignedSnapshot::sign(record(true).0, realm(), &secret(1)).unwrap();
+        if let DocumentOutboxEvent::AdminOperation { event, .. } = &mut row.event {
+            let snapshot = Box::new(snapshot);
+            event.op = AdminDocumentOperation::DistributionPublished { snapshot };
+        }
+        let mut run = page();
+        run.first().unwrap();
+        let batch = OutboxReadBatch {
+            records: vec![(key, row)],
+            scanned: 1,
+            has_more: false,
+            next_start_after: None,
+        };
+        run.next(read(Ok(batch))).unwrap();
+        assert_eq!(run.step, PageStep::Decision);
     }
 
     // A record that waited for its origin's relay gets its own decision once a holder refused

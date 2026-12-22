@@ -81,6 +81,19 @@ impl MemoryStorage {
             .unwrap_or_default()
     }
 
+    /// Returns once a fault ended the node of `handle`.
+    pub async fn crashed(handle: &StorageHandle) {
+        if let Some(memory) = &handle.memory {
+            let ended = memory.0.lock().faults.ended.clone();
+            ended.notified().await;
+        }
+    }
+
+    /// How many handles share the store of `handle`; work that still runs holds one.
+    pub fn holders(handle: &StorageHandle) -> usize {
+        handle.memory.as_ref().map_or(0, Arc::strong_count)
+    }
+
     /// Every committed row of `handle`.
     pub fn rows(handle: &StorageHandle) -> BTreeMap<(&'static str, ByteView), ByteView> {
         (handle.memory.as_ref())
@@ -136,16 +149,20 @@ impl MemoryStore {
         }))
     }
 
+    /// Whether a fault ended the node, so nobody hears an answer any more.
+    pub(super) fn ended(&self) -> bool {
+        self.0.lock().faults.crashed
+    }
+
     /// Answers one effect as the worker does: the drain fence, the effect, then the cleanup.
     pub(super) fn run(&self, effect: StorageEffect) -> StorageEvent {
         let mut state = self.0.lock();
         let verdict = state.faults.meet(&effect);
         if let Verdict::Fail { applied, error } = verdict {
-            // A refused commit is over, so its transaction goes; a lost one stays for the cleanup.
+            // A commit that was not applied is over, so its transaction goes before the cleanup of
+            // a later call could commit it after all.
             match effect {
-                StorageEffect::CommitTransaction { txn_id } if !applied && refuses(&error) => {
-                    state.retire(txn_id);
-                }
+                StorageEffect::CommitTransaction { txn_id } if !applied => state.retire(txn_id),
                 effect if applied => {
                     state.process(effect);
                 }
@@ -205,10 +222,6 @@ struct State {
     cleanup: Arc<Mutex<BTreeMap<Ulid, CleanupEntry>>>,
     metrics: Arc<StorageMetrics>,
     faults: FaultPlan,
-}
-
-fn refuses(error: &StorageError) -> bool {
-    matches!(error, StorageError::TransactionConflict)
 }
 
 impl State {

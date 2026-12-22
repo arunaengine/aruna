@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use aruna_core::effects::StorageEffect;
+use aruna_core::effects::{StorageEffect, StoragePriority};
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
 use tempfile::tempdir;
@@ -13,6 +13,7 @@ use ulid::Ulid;
 
 use super::handle::{EffectHandle, StorageHandle, StorageReceivers};
 use super::persistence::{FjallPersistPolicy, probe};
+use super::records::run_read;
 use super::tests::{poll_queued, worker};
 use super::worker::{FjallStorage, SlowQueueAggregator};
 
@@ -127,6 +128,102 @@ async fn waiting_commits_group() {
         seen.await,
         Event::Storage(StorageEvent::ReadResult { value: Some(_), .. })
     ));
+}
+
+// Commits of background work share one sync too, and what waits between them is still answered.
+#[tokio::test]
+async fn bulk_commits_group() {
+    let dir = tempdir().unwrap();
+    let (handle, receivers) = StorageHandle::new();
+    let mut storage = worker(&dir, &handle);
+    storage.persist_policy = FjallPersistPolicy::SyncAll;
+    let node = (&handle, &receivers);
+    let txns = [
+        begin(&mut storage, node).await,
+        begin(&mut storage, node).await,
+    ];
+    run(&mut storage, node, write("first", txns[0])).await;
+    run(&mut storage, node, write("second", txns[1])).await;
+
+    let bulk = handle.bulk();
+    let first = commit(&bulk, txns[0]).await;
+    let seen = queue(&bulk, read("first", None)).await;
+    let second = commit(&bulk, txns[1]).await;
+    let opener = receivers.bulk.try_recv().expect("the first commit waits");
+    let syncs = probe::CALLS.get();
+    storage.serve_bulk_commit(&receivers, opener, &mut SlowQueueAggregator::default());
+    assert_eq!(probe::CALLS.get() - syncs, 1, "the group shares one sync");
+    assert_eq!(committed(first.await), 1);
+    assert_eq!(committed(second.await), 2);
+    assert!(matches!(
+        seen.await,
+        Event::Storage(StorageEvent::ReadResult { value: Some(_), .. })
+    ));
+}
+
+// A read that waits in its pool while a group commits sees none of the group, whose disk sync
+// comes last.
+#[tokio::test]
+async fn pooled_read_precedes() {
+    let dir = tempdir().unwrap();
+    let (handle, receivers) = StorageHandle::new();
+    let mut storage = worker(&dir, &handle);
+    storage.persist_policy = FjallPersistPolicy::SyncAll;
+    let (pool, held) = crossfire::mpmc::bounded_blocking(1);
+    storage.read_pool = pool;
+    let node = (&handle, &receivers);
+    let txns = [
+        begin(&mut storage, node).await,
+        begin(&mut storage, node).await,
+    ];
+    run(&mut storage, node, write("first", txns[0])).await;
+    let _seen = queue(&handle, read("first", None)).await;
+    let mut slow_queue = SlowQueueAggregator::default();
+    for item in waiting(&receivers) {
+        storage.forward_read((item, None), StoragePriority::Foreground, &mut slow_queue);
+    }
+    let answers = [
+        commit(&handle, txns[0]).await,
+        commit(&handle, txns[1]).await,
+    ];
+    storage.commit_waiting(waiting(&receivers), &mut slow_queue);
+    let ((effect, ..), txn) = held.recv().unwrap();
+    let row = run_read(&storage.store, txn.as_ref(), effect);
+    assert!(
+        matches!(row, StorageEvent::ReadResult { value: None, .. }),
+        "the read shows a commit from before its sync: {row:?}"
+    );
+    for answer in answers {
+        committed(answer.await);
+    }
+}
+
+// The end of a read transaction joins no group, so it causes no sync and fails with none.
+#[tokio::test]
+async fn reads_skip_group() {
+    let dir = tempdir().unwrap();
+    let (handle, receivers) = StorageHandle::new();
+    let mut storage = worker(&dir, &handle);
+    storage.persist_policy = FjallPersistPolicy::SyncAll;
+    let mut txns = Vec::new();
+    for _ in 0..2 {
+        let start = StorageEffect::StartTransaction { read: true };
+        let started = run(&mut storage, (&handle, &receivers), start).await;
+        let StorageEvent::TransactionStarted { txn_id } = started else {
+            panic!("the transaction starts: {started:?}");
+        };
+        txns.push(txn_id);
+    }
+    let mut ends = Vec::new();
+    for txn_id in txns {
+        ends.push(commit(&handle, txn_id).await);
+    }
+    let rest = storage.commit_waiting(waiting(&receivers), &mut SlowQueueAggregator::default());
+    assert_eq!(rest.len(), 2);
+    serve(&mut storage, rest);
+    for end in ends {
+        committed(end.await);
+    }
 }
 
 // Nobody hears of a commit whose shared sync failed.

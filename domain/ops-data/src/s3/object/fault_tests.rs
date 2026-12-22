@@ -5,11 +5,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
-    UPLOAD_KEYSPACE, USAGE_STATS_KEYSPACE,
+    BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE,
+    BLOB_VERSIONS_KEYSPACE, UPLOAD_KEYSPACE, USAGE_STATS_KEYSPACE,
 };
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::identity::realm::RealmId;
@@ -34,6 +35,7 @@ use ulid::Ulid;
 use super::delete::{DeleteObjectInput, DeleteObjectOperation};
 use super::put::{PutObjectConfig, PutObjectInput, PutObjectOperation};
 use crate::blob::cleanup::{CleanupNode, ProcessCleanupOperation, SweepUploadsOperation};
+use crate::blob::reclaim_sweep::ReclaimSweepOperation;
 use crate::s3::multipart::complete::{
     CompleteMultipartPart, CompleteUploadInput, CompleteUploadOperation,
 };
@@ -46,7 +48,7 @@ const BUCKET: &str = "faults";
 const KEY: &str = "data.bin";
 const OLD: &[u8] = b"the old content";
 const NEW: &[u8] = b"the new and longer content";
-/// Long after every grace of an upload that nobody continues.
+/// Long after every grace of an upload that nobody continues and of a copy that nobody names.
 const LATER_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// What happens to the object, and what a reader then finds.
@@ -65,13 +67,14 @@ enum Change {
 }
 
 impl Change {
-    /// The content before and after the change.
-    fn contents(self) -> [Option<&'static [u8]>; 2] {
+    /// The versions before and after the change, the current one last; `None` is a delete marker.
+    fn versions(self) -> [&'static [Option<&'static [u8]>]; 2] {
         match self {
-            Change::Store => [None, Some(NEW)],
-            Change::Replace | Change::Join => [Some(OLD), Some(NEW)],
-            Change::Cover | Change::Remove => [Some(OLD), None],
-            Change::Restore => [None, Some(OLD)],
+            Change::Store => [&[], &[Some(NEW)]],
+            Change::Replace | Change::Join => [&[Some(OLD)], &[Some(OLD), Some(NEW)]],
+            Change::Cover => [&[Some(OLD)], &[Some(OLD), None]],
+            Change::Remove => [&[Some(OLD)], &[]],
+            Change::Restore => [&[Some(OLD), None], &[Some(OLD)]],
         }
     }
 }
@@ -136,12 +139,9 @@ fn head(context: &DriverContext) -> Option<Ulid> {
     Some(CurrentVersionPointer::from_bytes(value).unwrap().version_id)
 }
 
-/// The content a reader of the object gets, or what is missing on the way to it.
-async fn served(context: &DriverContext) -> Result<Option<Vec<u8>>, String> {
+/// The content a reader of a version gets, or what is missing on the way to it.
+async fn served(context: &DriverContext, version_id: Ulid) -> Result<Option<Vec<u8>>, String> {
     let storage = &context.storage_handle;
-    let Some(version_id) = head(context) else {
-        return Ok(None);
-    };
     let key = VersionKey::new(BUCKET, KEY, version_id).to_bytes().unwrap();
     let version = read_value(storage, BLOB_VERSIONS_KEYSPACE, key).await;
     let version = version.ok_or("the head names a version that is not stored")?;
@@ -294,6 +294,9 @@ impl Scenario for Change {
         let later_ms = aruna_core::time::unix_timestamp_millis() + LATER_MS;
         let sweep = drive(SweepUploadsOperation::new(later_ms), context).await;
         assert_eq!(sweep.unwrap().failed, 0);
+        let later = UNIX_EPOCH + Duration::from_millis(later_ms);
+        let reclaim = ReclaimSweepOperation::new(node_routing(context).catalog, later, None);
+        assert_eq!(drive(reclaim, context).await.unwrap().failed, 0);
         loop {
             let node = CleanupNode {
                 routing: node_routing(context),
@@ -313,18 +316,38 @@ impl Scenario for Change {
         acknowledged: bool,
     ) -> Vec<String> {
         let mut problems = Vec::new();
-        let [before, after] = self.contents();
-        match served(context).await {
-            Ok(content) if content.as_deref() == after => {}
-            Ok(content) if content.as_deref() == before && !acknowledged => {}
-            Ok(content) => {
-                let content = content.map(|content| String::from_utf8_lossy(&content).into_owned());
-                problems.push(format!("a reader gets {content:?}"));
+        let storage = &context.storage_handle;
+        let current = head(context);
+        let rows = scan_prefix(storage, BLOB_VERSIONS_KEYSPACE, &[]).await;
+        let mut versions: Vec<_> = (rows.iter())
+            .map(|(key, _)| VersionKey::from_bytes(key).unwrap().version_id)
+            .filter(|version_id| Some(*version_id) != current)
+            .collect();
+        if current.is_none() && !versions.is_empty() {
+            problems.push("no version is the current one".to_string());
+        }
+        versions.extend(current);
+        let mut contents = Vec::new();
+        for version_id in versions {
+            match served(context, version_id).await {
+                Ok(content) => contents.push(content),
+                Err(problem) => problems.push(problem),
             }
-            Err(problem) => problems.push(problem),
+        }
+        let found: Vec<_> = contents.iter().map(Option::as_deref).collect();
+        let [before, after] = self.versions();
+        if found != after && (acknowledged || found != before) {
+            problems.push(format!("the versions hold {found:?}"));
         }
 
-        let copies = scan_prefix(&context.storage_handle, BLOB_LOCATIONS_KEYSPACE, &[]).await;
+        let copies = scan_prefix(storage, BLOB_LOCATIONS_KEYSPACE, &[]).await;
+        if copies.len() != found.iter().flatten().count() {
+            problems.push(format!("{} copies are kept for {found:?}", copies.len()));
+        }
+        let queued = scan_prefix(storage, BLOB_RECLAIM_KEYSPACE, &[]).await;
+        if !queued.is_empty() {
+            problems.push("a copy waits to be reclaimed".to_string());
+        }
         let named: BTreeSet<PathBuf> = (copies.iter())
             .map(|(_, value)| BackendLocation::from_bytes(value).unwrap())
             .map(|location| location.get_full_path().unwrap().into())

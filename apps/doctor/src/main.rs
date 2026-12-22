@@ -15,6 +15,7 @@ use crate::explorer::commands::{
     explore_entries, explore_keyspaces, print_node_state, print_topic_placements,
     print_topic_status, print_topics_list, scan_locations,
 };
+use crate::explorer::sql::{export_sql, run_sql};
 use crate::export::export_bucket;
 use crate::info::print_info;
 use crate::iroh_check::print_iroh_check;
@@ -104,6 +105,17 @@ async fn run_command() -> Result<(), CliError> {
                 backends_path,
             } => scan_locations(database_path, backends_path).await?,
         },
+        Commands::Sql {
+            database_path,
+            query,
+            format,
+        } => run_sql(database_path, query, format).await?,
+        Commands::SqlExport {
+            database_path,
+            target_path,
+            tables,
+            overwrite,
+        } => export_sql(database_path, target_path, tables, overwrite).await?,
         Commands::Topics { command } => match command {
             TopicsCommands::List { database_path } => print_topics_list(database_path).await?,
         },

@@ -1012,6 +1012,23 @@ async fn requeue_exhausts() {
     assert_eq!(failed.attempts, JOB_MAX_ATTEMPTS);
 }
 
+// A writer given up here writes no crate, and a pending status would block a publication for good.
+#[tokio::test]
+async fn exhausted_crate_fails() {
+    let (_dir, storage) = temp_storage();
+    let context = aruna_runner::testing::test_context(storage.clone());
+    let job_id = JobId::from_bytes([0xD6; 16]);
+    let for_job = JobId::from_bytes([0xD7; 16]);
+    let mut record = running_record(job_id, Ulid::generate(), 5_000);
+    record.payload = JobPayload::WriteRunCrate { for_job };
+    record.attempts = JOB_MAX_ATTEMPTS - 1;
+    insert_job(&context, &record).await.unwrap();
+    let requeue = super::job_calls::requeue_job(job_id, None, 6_000, None, None);
+    drive(requeue, &context).await.unwrap();
+    let status = read_crate_status(&context, for_job).await.unwrap();
+    assert_eq!(status.unwrap().name(), "failed");
+}
+
 // A job-specific permanent verdict is the only exhaustion that terminalizes.
 #[tokio::test]
 async fn permanent_cap_fails() {

@@ -31,8 +31,8 @@ use ulid::Ulid;
 use super::dispatch::dispatch_payload;
 use aruna_core::jobs::{JobRunOutcome, ProgressReporter};
 use aruna_ops_work::jobs::runtime_steps::{
-    LeasePageOperation, RecoverJobOperation, Recovery, SettleRunOperation, TerminalWrite,
-    TerminalWriteOperation, log_terminal,
+    LeasePageOperation, PROCESS_ENDED, RecoverJobOperation, Recovery, SettleRunOperation,
+    TerminalWrite, TerminalWriteOperation, log_terminal,
 };
 use aruna_ops_work::jobs::store::job_calls::{
     ReleaseOutcome, flush_progress, handoff_external_attempt, release_job, renew_lease,
@@ -50,7 +50,8 @@ use aruna_ops_work::jobs::workflow::supervise::AbandonSessionOperation;
 use aruna_ops_work::jobs::{FLUSH_INTERVAL_MS, JOB_HEARTBEAT_MS, JOB_MAX_ATTEMPTS};
 use aruna_ops_work::workflows::runs::admit::{ReconcileRunOperation, ReconciledRun};
 use aruna_ops_work::workflows::runs::cancel::CancelRunOperation;
-use aruna_ops_work::workflows::runs::recover::UnattachedRunsOperation;
+use aruna_ops_work::workflows::runs::recover::{InterruptRunOperation, UnattachedRunsOperation};
+use aruna_ops_work::workflows::runs::run::FinalizeRunOperation;
 use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_runner::effect_adapters::job::{JobHost, with_job_host};
 use aruna_runner::jobs::context::JobContext;
@@ -298,6 +299,10 @@ pub async fn recover_until_stopped(
             .map_err(|error| error.to_string())?;
         match recovery {
             Recovery::Recovered => recovered += 1,
+            Recovery::GaveUp(record) => {
+                recovered += 1;
+                end_run(context, &record).await;
+            }
             Recovery::Untouched => {}
             Recovery::Reconcile(record) => {
                 reconcile_lost_attempt(runtime, context, *record).await;
@@ -573,8 +578,9 @@ impl JobHost for ExecutionHost {
     }
 }
 
-/// Queues or attaches the job of each local run a stop left without one. Runs admitted from
-/// `before_ms` on belong to live admissions; a failure is logged and the next start tries again.
+/// Queues or attaches the job of each local run a stop left without one and finishes the cancels
+/// it broke off. Runs admitted from `before_ms` on belong to live admissions; a failure is logged
+/// and the next start tries again.
 async fn recover_runs(context: &DriverContext, before_ms: u64, stopped: &impl Fn() -> bool) {
     let Some(local) = context.node_and_realm() else {
         return;
@@ -582,16 +588,23 @@ async fn recover_runs(context: &DriverContext, before_ms: u64, stopped: &impl Fn
     let mut after = None;
     while !stopped() {
         let page = UnattachedRunsOperation::new(local.0, before_ms, after);
-        let (run_ids, next) = match drive(page, context).await {
+        let (runs, next) = match drive(page, context).await {
             Ok(page) => page,
             Err(error) => {
                 warn!(error = %error, "Failed to list workflow runs without a job");
                 return;
             }
         };
-        for run_id in run_ids {
+        for (run_id, cancelling) in runs {
             if stopped() {
                 return;
+            }
+            if let Some(job_id) = cancelling {
+                let cancel = CancelRunOperation::resume(run_id, job_id, local);
+                if let Err(error) = drive(cancel, context).await {
+                    warn!(run = %run_id, error = %error, "Failed to finish a run cancel");
+                }
+                continue;
             }
             let reconcile = ReconcileRunOperation::new(run_id, local, false, None).keeping();
             match drive(reconcile, context).await {
@@ -606,6 +619,30 @@ async fn recover_runs(context: &DriverContext, before_ms: u64, stopped: &impl Fn
             return;
         };
         after = Some(next);
+    }
+}
+
+/// Ends the run of a workflow job given up at a restart, as its coordinator does on the last
+/// attempt; nothing else ends it once the job is settled.
+async fn end_run(context: &DriverContext, record: &JobRecord) {
+    let JobPayload::WorkflowRun(spec) = &record.payload else {
+        return;
+    };
+    let (run_id, local) = (spec.run_id, (record.owner_node_id, spec.realm_id));
+    // A cancel that the stop broke off is finished first, so the child jobs stop too.
+    let cancel = CancelRunOperation::resume(run_id, record.job_id, local);
+    let ended = match drive(cancel, context).await {
+        Err(error) if CancelRunOperation::expected_error(&error) => {
+            let interrupt = InterruptRunOperation::new(run_id, true, PROCESS_ENDED);
+            match drive(interrupt, context).await {
+                Ok(_) => drive(FinalizeRunOperation::new(run_id, local), context).await,
+                Err(error) => Err(error),
+            }
+        }
+        cancelled => cancelled.map(|_| ()),
+    };
+    if let Err(error) = ended {
+        warn!(run = %run_id, %error, "The run of a given up job was not ended");
     }
 }
 

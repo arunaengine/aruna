@@ -11,6 +11,8 @@ pub mod create;
 pub mod dataset;
 pub mod delete;
 pub mod encryption;
+#[cfg(test)]
+mod fault_tests;
 pub mod forward;
 pub mod holders;
 pub mod job_progress;

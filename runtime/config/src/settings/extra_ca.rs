@@ -72,7 +72,9 @@ fn read_certificates(file: &Path) -> Result<Vec<Vec<u8>>, SetupError> {
 }
 
 fn refused(path: &Path, reason: impl std::fmt::Display) -> SetupError {
-    invalid_config_value(EXTRA_CA_PATH, path.display().to_string(), reason)
+    let path = path.display().to_string();
+    let reason = format!("{path:?}: {reason}");
+    invalid_config_value(EXTRA_CA_PATH, path, reason)
 }
 
 #[cfg(test)]
