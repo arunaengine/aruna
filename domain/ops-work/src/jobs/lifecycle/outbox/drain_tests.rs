@@ -194,6 +194,18 @@ fn clears_without_holders() {
 }
 
 #[test]
+fn keeps_unresolved_record() {
+    // Holders that do not resolve are not "no other holder": the entry stays queued.
+    let mut family = Family::new([18u8; 32]);
+    family.config.snapshot_candidate_map();
+    family.config.placement_activations.clear();
+    let (key, row) = queued(&family);
+    let mut drain = scanning(&family, None);
+    drain.next(page(vec![key], None)).expect("record read");
+    assert_eq!(drain.next(row), cursor_write(None));
+}
+
+#[test]
 fn retries_without_config() {
     let mut drain = DrainOutboxOperation::new(REALM, node(1));
     drain.first().expect("config read");

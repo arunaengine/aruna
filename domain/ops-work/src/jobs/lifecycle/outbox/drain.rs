@@ -11,7 +11,7 @@ use aruna_core::effects::JobRecordFrame;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{FAMILY_OUTBOX_KEYSPACE, FAMILY_RECORD_KEYSPACE, NODE_STATE_KEYSPACE};
 use aruna_core::operation::Operation;
-use aruna_core::placement::resolve_shard_holders;
+use aruna_core::placement::try_resolve_holders;
 use aruna_core::structs::execution::job::family::{
     ExpiryReason, JobFamilyRecord, JobRecordEnvelope, JobRecordKey, JobRecordKind, LogicalJobSpec,
 };
@@ -274,8 +274,16 @@ impl DrainOutboxOperation {
                 return self.next_entry();
             }
         };
+        // Holders that do not resolve now are unknown, so the entry waits for a readable placement.
+        let resolved = match try_resolve_holders(realm, &placement) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                warn!(error = %error, "Queued record's holders do not resolve; keeping it");
+                return self.next_entry();
+            }
+        };
         let local = self.local;
-        let holders: Vec<NodeId> = resolve_shard_holders(realm, &placement)
+        let holders: Vec<NodeId> = resolved
             .into_iter()
             .filter(|holder| *holder != local)
             .collect();
