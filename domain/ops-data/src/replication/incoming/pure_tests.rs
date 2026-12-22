@@ -1149,6 +1149,7 @@ fn epoch_needs_binding() {
 fn history_keeps_generation() {
     // A member keeps the generation a version was written as. An ordinary bucket records only
     // that of a head it installed, so no replica sorts above its own current version.
+    let repaired = std::cell::Cell::new(None);
     let stored = |bound: bool, current: Option<u64>, installed: Option<u64>| {
         let mut manifest = make_reference_manifest();
         manifest.writer_auth_context = None;
@@ -1166,15 +1167,20 @@ fn history_keeps_generation() {
         op.installed_head = installed.map(|generation| {
             CurrentVersionPointer::new_with_generation(Ulid::from_parts(12, 12), generation)
         });
+        op.replaced_version = repaired.take();
         let effects = op.write_blob_version();
         let (_, _, value) = &written(&effects)[0];
-        BlobVersion::from_bytes(value.as_ref()).unwrap().generation
+        BlobVersion::from_bytes(value.as_ref()).unwrap()
     };
-    assert_eq!(stored(false, None, None), 0);
-    assert_eq!(stored(false, Some(8), None), 0);
-    assert_eq!(stored(false, Some(8), Some(8)), 8);
-    assert_eq!(stored(true, None, None), 5);
-    assert_eq!(stored(true, Some(8), Some(8)), 5);
+    assert_eq!(stored(false, None, None).generation, 0);
+    assert_eq!(stored(false, Some(8), None).generation, 0);
+    let head = stored(false, Some(8), Some(8));
+    assert_eq!(head.generation, 8);
+    assert_eq!(stored(true, None, None).generation, 5);
+    assert_eq!(stored(true, Some(8), Some(8)).generation, 5);
+    // The repair of a version that was the head here keeps its place.
+    repaired.set(Some(head));
+    assert_eq!(stored(false, None, None).generation, 8);
 }
 
 // Two nodes may order the same ordinary version differently; it still is the same version.
