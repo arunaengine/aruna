@@ -17,6 +17,8 @@ pub mod deletion_guard;
 pub mod device;
 pub mod device_pull;
 pub mod entities;
+#[cfg(test)]
+mod fault_tests;
 pub mod forward;
 pub mod get_document;
 pub mod global_entries;
