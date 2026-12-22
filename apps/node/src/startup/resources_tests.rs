@@ -8,10 +8,14 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::USAGE_STATS_KEYSPACE;
+use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::storage::usage::{UsageCounters, global_shard_keys};
 use aruna_ops_work::node::counter_check::CounterCheckError;
 use aruna_runner::testing::test_context;
 use aruna_storage::storage::handle::StorageHandle;
+use commonstorage::{Database, DatabaseKind, OpenOptions};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
 fn open_storage(dir: &tempfile::TempDir) -> StorageHandle {
@@ -440,6 +444,109 @@ fn reopen_settings(path: &str) -> Settings {
     .map(|(key, value)| (key.to_string(), value.to_string()))
     .collect();
     aruna_config::settings::read_settings_from(&map).expect("settings parse")
+}
+
+/// Every file and folder below `root`, files with their bytes.
+fn folder_files(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    for entry in std::fs::read_dir(root).expect("folder lists") {
+        let path = entry.expect("entry reads").path();
+        let bytes = match path.is_dir() {
+            true => {
+                found.append(&mut folder_files(&path));
+                None
+            }
+            false => Some(std::fs::read(&path).expect("file reads")),
+        };
+        found.insert(path, bytes);
+    }
+    found
+}
+
+// Each database folder is checked before any is opened, and a refused start writes nothing.
+#[test]
+fn refuses_other_database() {
+    let kinds = [DatabaseKind::Fjall, DatabaseKind::Sqlite];
+    for (held, named) in [(kinds[0], kinds[1]), (kinds[1], kinds[0])] {
+        for store in ["", "document-sync", "craqle/store"] {
+            let temp = tempdir().expect("temp dir");
+            let folder: PathBuf = temp.path().join(store).components().collect();
+            drop(Database::open(held, &folder, OpenOptions::new()).expect("database opens"));
+            let before = folder_files(temp.path());
+            let mut settings = reopen_settings(temp.path().to_str().expect("utf8 path"));
+            settings.database = named;
+
+            let refused = super::open_storage(&settings).expect_err("start refused");
+
+            let refused = refused.to_string();
+            let folder = folder.display();
+            for part in [
+                format!("The folder {folder} holds a {held} database"),
+                format!("Set ARUNA_DATABASE={held} to start"),
+                format!("--to <new folder> --database {named}`"),
+            ] {
+                assert!(refused.contains(&part), "{part:?} is missing in {refused}");
+            }
+            let unchanged = folder_files(temp.path()) == before;
+            assert!(unchanged, "the refused start wrote below {folder}");
+        }
+    }
+}
+
+// Stores outside the node folder are checked at their own paths, which the copy command names.
+#[test]
+fn refusal_names_paths() {
+    let temp = tempdir().expect("temp dir");
+    let place = |name: &str| temp.path().join(name);
+    let mut settings = reopen_settings(place("node").to_str().expect("utf8 path"));
+    settings.sync_storage_path = place("sync");
+    settings.metadata_storage_path = place("graph").to_str().expect("utf8 path").to_string();
+    settings.database = DatabaseKind::Sqlite;
+    let held = place("graph/store");
+    drop(Database::open(DatabaseKind::Fjall, &held, OpenOptions::new()).expect("database opens"));
+
+    let refused = super::open_storage(&settings).expect_err("start refused");
+
+    let refused = refused.to_string();
+    for part in [
+        format!("The folder {} holds a fjall database", held.display()),
+        format!("--sync-path {}", place("sync").display()),
+        format!("--craqle-path {}", place("graph").display()),
+    ] {
+        assert!(refused.contains(&part), "{part:?} is missing in {refused}");
+    }
+    assert!(!place("node").exists(), "the refused start made a folder");
+}
+
+// The named database holds every store of the node, and a restart finds the node's identity in it.
+#[tokio::test]
+async fn setting_reaches_stores() {
+    for kind in [DatabaseKind::Fjall, DatabaseKind::Sqlite] {
+        let temp = tempdir().expect("temp dir");
+        let first = start_stores(kind, temp.path()).await;
+        assert_eq!(start_stores(kind, temp.path()).await, first, "{kind}");
+    }
+}
+
+/// Starts a node on `kind` below `root` until its stores are open, stops it, and answers the
+/// identity it started with.
+async fn start_stores(kind: DatabaseKind, root: &Path) -> PersistedNodeState {
+    let mut settings = reopen_settings(root.to_str().expect("utf8 path"));
+    settings.database = kind;
+    settings.p2p_addr = "127.0.0.1:0".parse().expect("loopback address");
+    let (config, storage) = resolve_settings(settings).await.expect("settings resolve");
+    let identity = config.node_state.clone();
+    let opened = acquire_resources(config, storage, TaskHandle::new(), |stage| match stage {
+        StartupStage::Metadata => Err("every store is open".into()),
+        _ => Ok(()),
+    })
+    .await;
+    assert!(opened.is_err_and(|error| error.to_string() == "every store is open"));
+    for store in ["", "document-sync", "craqle/store"] {
+        let held = DatabaseKind::detect(root.join(store)).expect("folder reads");
+        assert_eq!(held, Some(kind), "{store:?}");
+    }
+    identity
 }
 
 // A persisted identity loads unchanged from a reopened store on the repeat boot.

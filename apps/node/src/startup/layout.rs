@@ -1,19 +1,43 @@
-//! Refuses to start the node on a database whose storage layout number is not this build's.
+//! Refuses to start the node on another database than the setting names, and on one whose storage
+//! layout number is not this build's.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_config::settings::Settings;
 use aruna_core::calls::IoError;
 use aruna_core::errors::StorageError;
 use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, REFUSED_EXIT_CODE};
 use aruna_ops_identity::node_layout::{CheckLayoutOperation, LayoutError, LayoutStart};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::storage::handle::StorageHandle;
-use std::path::Path;
+use commonstorage::{DatabaseKind, KeyspaceOptions};
+use std::path::{Path, PathBuf};
 use tracing::{error, info};
 
 /// What a refusal of older data names, as no step brings it to this build's layout.
 const NO_UPGRADE: &str = "This build has no upgrade path before the beta: start the release that \
      wrote the data, or start a new node on an empty folder.";
+
+/// Refuses a node whose folders hold another database than `ARUNA_DATABASE` names. It opens and
+/// creates nothing, so a refused start leaves every folder as it was.
+pub(crate) fn check_database(settings: &Settings) -> Result<(), DatabaseRefused> {
+    let main = Path::new(&settings.storage_path);
+    let graph = Path::new(&settings.metadata_storage_path).join("store");
+    for folder in [main, &settings.sync_storage_path, &graph] {
+        match DatabaseKind::detect(folder)? {
+            Some(held) if held != settings.database => {
+                return Err(DatabaseRefused::Mismatch {
+                    folder: absolute(folder),
+                    held,
+                    named: settings.database,
+                    command: copy_command(settings),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 /// Checks the layout number of the store at `database_path` before the node reads its rows
 /// through an operation. A fresh store gets this build's number; any other mismatch stops it.
@@ -41,12 +65,9 @@ pub(crate) async fn check_layout(
         Err(error) => error,
     };
     let stored = stored_number(&error);
-    // The doctor may run in another folder, so the command names absolute paths.
-    let path = Path::new(database_path);
-    let database = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let refused = LayoutRefused {
         error,
-        database_path: database.display().to_string(),
+        database_path: absolute(Path::new(database_path)).display().to_string(),
     };
     error!(
         event = "startup.layout_refused",
@@ -56,6 +77,26 @@ pub(crate) async fn check_layout(
         "{refused}"
     );
     Err(refused)
+}
+
+/// A start refused before any database was opened.
+#[derive(Debug, thiserror::Error)]
+pub enum DatabaseRefused {
+    #[error(
+        "The folder {} holds a {held} database, but ARUNA_DATABASE names {named}. Set \
+         ARUNA_DATABASE={held} to start this node on it. To move the node to {named}, stop it and \
+         copy it into a new folder with `{command}`.",
+        .folder.display()
+    )]
+    Mismatch {
+        folder: PathBuf,
+        held: DatabaseKind,
+        named: DatabaseKind,
+        command: String,
+    },
+    /// A folder that cannot be read or holds two databases.
+    #[error(transparent)]
+    Unclear(#[from] commonstorage::Error),
 }
 
 /// A start refused on the layout number, with the database path its action names.
@@ -141,21 +182,53 @@ fn stored_number(error: &LayoutError) -> Option<u32> {
 }
 
 /// Whether any keyspace of the store holds a row, read for the check to decide on. A handle
-/// without a fjall database behind it, as in tests, counts as holding none.
+/// without a database behind it, as in tests, counts as holding none.
 fn holds_rows(storage: &StorageHandle) -> Result<bool, IoError> {
     let Some(database) = storage.database() else {
         return Ok(false);
     };
-    let failed = |error: fjall::Error| IoError::Storage(StorageError::ReadError(error.to_string()));
-    for name in database.list_keyspace_names() {
+    let failed =
+        |error: commonstorage::Error| IoError::Storage(StorageError::ReadError(error.to_string()));
+    for name in database.keyspace_names().map_err(failed)? {
         let keyspace = database
-            .keyspace(&name, fjall::KeyspaceCreateOptions::default)
+            .keyspace(&name, KeyspaceOptions::default())
             .map_err(failed)?;
         if !keyspace.is_empty().map_err(failed)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// The doctor command that copies the node of `settings` to the database they name. It names the
+/// document sync and metadata stores only where they lie outside the node folder.
+fn copy_command(settings: &Settings) -> String {
+    let word = |path: &Path| shell_word(&absolute(path).display().to_string());
+    let main = Path::new(&settings.storage_path);
+    let mut command = format!(
+        "aruna-doctor copy-database --from {} --to <new folder> --database {}",
+        word(main),
+        settings.database
+    );
+    let metadata = Path::new(&settings.metadata_storage_path);
+    for (flag, path, default) in [
+        (
+            "--sync-path",
+            settings.sync_storage_path.as_path(),
+            "document-sync",
+        ),
+        ("--craqle-path", metadata, "craqle"),
+    ] {
+        if path != main.join(default) {
+            command.push_str(&format!(" {flag} {}", word(path)));
+        }
+    }
+    command
+}
+
+/// `path` from the root, since an operator may run the named command in another folder.
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// `path` as one word for a POSIX shell: unchanged when every character is safe, else in single
@@ -174,14 +247,25 @@ mod tests {
     use aruna_core::effects::StorageEffect;
     use aruna_core::events::{Event, StorageEvent};
     use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
+    use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
     use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, encode_layout};
     use aruna_storage::storage::worker::FjallStorage;
     use tempfile::tempdir;
 
     /// A store in `dir` that holds `rows` in the node state keyspace.
     async fn store_with(dir: &tempfile::TempDir, rows: &[(&[u8], Vec<u8>)]) -> StorageHandle {
+        store_on(DatabaseKind::default(), dir, rows).await
+    }
+
+    async fn store_on(
+        kind: DatabaseKind,
+        dir: &tempfile::TempDir,
+        rows: &[(&[u8], Vec<u8>)],
+    ) -> StorageHandle {
         let path = dir.path().to_str().expect("utf8 path");
-        let storage = FjallStorage::open(path).expect("storage opens");
+        let policy = FjallPersistPolicy::default();
+        let storage = FjallStorage::open_database(kind, path, policy, CACHE_BYTES, SLOW_CALL);
+        let storage = storage.expect("storage opens");
         for (key, value) in rows {
             storage
                 .send_storage_effect(StorageEffect::Write {
@@ -244,9 +328,15 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_unidentified_store() {
+        for kind in DatabaseKind::DURABLE {
+            refuse_unidentified(*kind).await;
+        }
+    }
+
+    async fn refuse_unidentified(kind: DatabaseKind) {
         // A backup file loaded with `import` keeps its prefixed keyspaces and has no identity.
         let temp = tempdir().expect("temp dir");
-        let storage = store_with(&temp, &[]).await;
+        let storage = store_on(kind, &temp, &[]).await;
         storage
             .send_storage_effect(StorageEffect::Write {
                 key_space: "main/node_state",
