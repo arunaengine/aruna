@@ -117,7 +117,7 @@ impl BlobHandler {
             let Some(bucket) = backend.config.multipart_bucket.as_deref() else {
                 continue;
             };
-            make_bucket(bucket, &backend.config.service_config).await?;
+            make_bucket(bucket, &backend.config.service_config, &self.egress).await?;
         }
         Ok(())
     }
@@ -170,7 +170,7 @@ impl BlobHandler {
         let bucket_name = generate_bucket_name(config.bucket_prefix.as_deref());
 
         if Backend::S3 == config.backend_type {
-            make_bucket(&bucket_name, &config.service_config).await?;
+            make_bucket(&bucket_name, &config.service_config, &self.egress).await?;
         }
 
         self.write_bucket_load(backend, &bucket_name, 0).await?;

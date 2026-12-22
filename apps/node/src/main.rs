@@ -12,6 +12,8 @@ use aruna::application::run_node;
 use aruna::default_env;
 use aruna::startup::layout::LayoutRefused;
 use aruna::telemetry::{init_tracing, shutdown_tracing};
+use aruna_config::settings::{ProcessEnv, extra_ca_env};
+use aruna_gateway::settings::Settings;
 use tracing::warn;
 
 /// Process entry. Prerequisites and helper dispatch happen before the node
@@ -47,10 +49,7 @@ fn main() {
                 .is_some_and(|name| name == "pre-receive")
         })
     {
-        let result = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .and_then(|runtime| runtime.block_on(aruna_blob::receive_hook::validate()));
+        let result = run_hook();
         if let Err(error) = &result {
             // Git relays hook stderr to the pushing client as its rejection reason.
             eprintln!("aruna: {error}");
@@ -58,6 +57,16 @@ fn main() {
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
     start_runtime();
+}
+
+/// The Git hook mode: checks one push. Git started it from the node, whose settings it inherits.
+fn run_hook() -> std::io::Result<()> {
+    let roots =
+        extra_ca_env(&ProcessEnv).map_err(|error| std::io::Error::other(error.to_string()))?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(aruna_blob::receive_hook::validate(&roots))
 }
 
 /// The `applet-gateway` mode: serves applet hosts in front of the nodes and never starts one.
@@ -78,9 +87,8 @@ fn run_gateway() -> i32 {
             return 1;
         }
         init_tracing();
-        let settings = aruna_gateway::settings::Settings::from_env();
-        let result = match settings {
-            Ok(settings) => aruna_gateway::run(settings).await,
+        let result = match gateway_settings() {
+            Ok(settings) => aruna_gateway::run(settings).await.map_err(Into::into),
             Err(error) => Err(error),
         };
         shutdown_tracing();
@@ -92,6 +100,12 @@ fn run_gateway() -> i32 {
             }
         }
     })
+}
+
+fn gateway_settings() -> Result<Settings, Box<dyn std::error::Error>> {
+    let mut settings = Settings::from_env()?;
+    settings.extra_roots = extra_ca_env(&ProcessEnv)?.parsed(reqwest::Certificate::from_der)?;
+    Ok(settings)
 }
 
 /// Stack of each runtime worker thread; deep node futures overflow the smaller default.

@@ -1,5 +1,5 @@
-//! Tests that a backlog larger than a reference page arrives exactly once, in head order, and
-//! that a lost answer is replayed without counting twice.
+//! Tests that a backlog larger than a reference page arrives exactly once, in head order, that a
+//! lost answer is replayed without counting twice, and that replaced jobs keep their newer rows.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -167,7 +167,11 @@ struct MemberState {
     /// Records of each page sent.
     pages: Mutex<Vec<usize>>,
     answer: Mutex<Option<Result<PageAnswer, String>>>,
+    /// Rows written to the sender's store while the next page is away.
+    meanwhile: Mutex<Option<(StorageHandle, Vec<Row>)>>,
 }
+
+type Row = (&'static str, Key, Value);
 
 #[derive(Clone)]
 struct Member(Arc<MemberState>);
@@ -179,6 +183,7 @@ impl Member {
             lost: Mutex::new(lost),
             pages: Mutex::default(),
             answer: Mutex::default(),
+            meanwhile: Mutex::default(),
         }))
     }
 }
@@ -214,9 +219,14 @@ impl PageTransport for Member {
             local: secret(9).public(),
         };
         let member = context(&self.handle);
+        let meanwhile = self.meanwhile.lock().unwrap().take();
         let applied = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current()
-                .block_on(drive(PageApplyOperation::new(input), &member))
+            tokio::runtime::Handle::current().block_on(async {
+                if let Some((sender, rows)) = meanwhile {
+                    write(&sender, rows).await;
+                }
+                drive(PageApplyOperation::new(input), &member).await
+            })
         });
         let mut lost = self.lost.lock().unwrap();
         let answer = match *lost > 0 {
@@ -423,4 +433,53 @@ async fn failed_page_shrinks() {
     assert_eq!(report.delivered, PAGE_RECORDS);
     let half = PAGE_RECORDS / 2;
     assert_eq!(*sender.pages.lock().unwrap(), [PAGE_RECORDS, half, half]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replaced_jobs_stay() {
+    // An enqueue writes the jobs again while their page is away. Acknowledged or not, the page
+    // ends only the jobs it carried, so the newer requests stay and stay due.
+    for lost in [false, true] {
+        let (snapshot, bytes) = replicated(true, 1);
+        let coordinator = node(&snapshot, &bytes, 1).await;
+        let member = node(&snapshot, &bytes, 2).await;
+        let mut writes = committed("e/1", 1, 1, true);
+        writes.extend(committed("e/2", 2, 1, true));
+        write(&coordinator.handle, writes).await;
+        let sender = Member::new(&member.handle, 1 + usize::from(lost));
+        let context = context(&coordinator.handle);
+        // The first answer is lost, which leaves both jobs in the queue.
+        drain_batch(&context, &sender).await.unwrap();
+        let queued = rows(&coordinator.handle, REPLICATION_JOB_KEYSPACE).await;
+        let jobs: Vec<_> = (queued.into_iter())
+            .map(|(key, value)| (key, BlobJobRecord::from_bytes(&value).unwrap()))
+            .collect();
+        assert_eq!(jobs.len(), 2);
+        let newer: Vec<_> = (jobs.iter().zip(1u128..))
+            .map(|((key, job), id)| {
+                let job = BlobJobRecord {
+                    due_at_ms: 1,
+                    attempts: 0,
+                    last_error: None,
+                    job_id: Ulid::from_parts(9, id),
+                    ..job.clone()
+                };
+                (key.clone(), job.to_bytes().unwrap())
+            })
+            .collect();
+        let replaced = (newer.iter())
+            .map(|(key, job)| {
+                let (key, job) = (key.clone().into(), job.clone().into());
+                (REPLICATION_JOB_KEYSPACE, key, job)
+            })
+            .collect();
+        *sender.meanwhile.lock().unwrap() = Some((coordinator.handle.clone(), replaced));
+        let report = deliver_pages(&context, jobs, &sender).await.unwrap();
+        assert_eq!(
+            (report.delivered, report.failed),
+            if lost { (0, 2) } else { (2, 0) }
+        );
+        let stored = rows(&coordinator.handle, REPLICATION_JOB_KEYSPACE).await;
+        assert_eq!(stored, newer, "lost answer: {lost}");
+    }
 }

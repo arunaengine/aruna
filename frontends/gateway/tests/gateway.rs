@@ -113,6 +113,7 @@ async fn gateway(upstreams: Vec<String>) -> String {
         trusted_proxy: None,
         host_cache: NonZeroUsize::new(16).expect("non-zero"),
         metrics: None,
+        extra_roots: Vec::new(),
     };
     let gateway = Gateway::new(settings).expect("gateway");
     format!("http://{}", serve(router(gateway)).await)
@@ -609,6 +610,7 @@ async fn metrics_absent_public() {
         trusted_proxy: None,
         host_cache: NonZeroUsize::new(16).expect("non-zero"),
         metrics: Some("127.0.0.1:0".parse().expect("address")),
+        extra_roots: Vec::new(),
     };
     let gateway = Gateway::new(settings).expect("gateway");
     let public = format!("http://{}", serve(router(gateway.clone())).await);

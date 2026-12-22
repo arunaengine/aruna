@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::extra_roots::ExtraRoots;
 use aruna_core::structs::identity::auth::NodeCapabilities;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -12,9 +13,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The client the assistant proxy and the ChatGPT login flow share. A server
 /// node resolves through [`PublicDns`], so a stored base URL cannot reach a
 /// private address; a user node deliberately may build local providers.
-pub fn outbound_client(node_capabilities: &NodeCapabilities) -> Option<reqwest::Client> {
+pub fn outbound_client(
+    node_capabilities: &NodeCapabilities,
+    roots: &ExtraRoots,
+) -> Option<reqwest::Client> {
     let client = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
+        .tls_certs_merge(roots.parsed(reqwest::Certificate::from_der).ok()?)
         .redirect(reqwest::redirect::Policy::none());
     let client = if matches!(node_capabilities, NodeCapabilities::User { .. }) {
         client

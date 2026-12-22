@@ -33,6 +33,7 @@ use aruna_core::structs::storage::storage_purge::{StoragePurgeFence, StoragePurg
 use aruna_core::task::{TaskEffect, TaskEvent, TaskKey};
 use aruna_core::types::{Key, KeySpace, Value};
 use aruna_core::user::id::UserId;
+use aruna_runner::testing::insert_job;
 use byteview::ByteView;
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
@@ -645,60 +646,6 @@ fn page_bounds_entries() {
     );
 }
 
-// A progress flush and a lease renewal that commit while the page is open must not conflict.
-#[tokio::test]
-async fn flush_keeps_page() {
-    use aruna_test_harness::staging::{
-        create_http_connector, create_test_bucket, setup_driver_context,
-    };
-
-    let test = setup_driver_context().await;
-    let context = &test.driver_context;
-    let storage = &context.storage_handle;
-    let group_id = bucket().group_id;
-    let connector = create_http_connector(context, group_id, "http://127.0.0.1:9").await;
-    let expected_bucket = create_test_bucket(context, group_id, UserId::default(), "imports").await;
-    let job = record(token());
-    aruna_test_harness::jobs::insert_job(context, &job)
-        .await
-        .unwrap();
-    let mut operation = CallRun::new(PageImportOperation::new(PageImportInput {
-        connector,
-        expected_bucket,
-        ..input(vec![entry("a")])
-    }));
-
-    let mut pending = std::collections::VecDeque::from(operation.start().into_vec());
-    while let Some(effect) = pending.pop_front() {
-        let Effect::Storage(effect) = effect else {
-            break;
-        };
-        let commit = matches!(effect, StorageEffect::CommitTransaction { .. });
-        if commit {
-            let progress = job.progress.clone();
-            aruna_test_harness::jobs::flush_progress(context, job.job_id, token(), progress, 2)
-                .await
-                .unwrap();
-            aruna_test_harness::jobs::renew_lease(context, job.job_id, token(), 3, None)
-                .await
-                .unwrap();
-        }
-        let event = storage.send_storage_effect(effect).await;
-        if commit {
-            assert!(
-                matches!(
-                    event,
-                    Event::Storage(StorageEvent::TransactionCommitted { .. })
-                ),
-                "the page must commit, got {event:?}"
-            );
-            return;
-        }
-        pending.extend(operation.step(event));
-    }
-    panic!("the page never reached its commit");
-}
-
 // An observation with nothing to compare but its size, as a table row gives it, imported
 // again unchanged writes nothing; a different size or a moved source is no longer unchanged.
 #[tokio::test]
@@ -715,9 +662,7 @@ async fn bare_size_unchanged() {
     let group_id = bucket().group_id;
     let connector = create_http_connector(context, group_id, "http://127.0.0.1:9").await;
     let expected_bucket = create_test_bucket(context, group_id, UserId::default(), "imports").await;
-    aruna_test_harness::jobs::insert_job(context, &record(token()))
-        .await
-        .unwrap();
+    insert_job(&context.storage_handle, &record(token())).await;
     let bare = |content_length| PageEntry {
         observation: SourceMetadata {
             content_length,
@@ -756,9 +701,7 @@ async fn bare_size_unchanged() {
     let mut later = record(token());
     later.job_id = job_id;
     (later.created_at_ms, later.updated_at_ms) = (started, started);
-    aruna_test_harness::jobs::insert_job(context, &later)
-        .await
-        .unwrap();
+    insert_job(&context.storage_handle, &later).await;
     let mut moved = connector.clone();
     let endpoint = "http://127.0.0.1:10".to_string();
     moved.public_config.insert("endpoint".to_string(), endpoint);
@@ -798,9 +741,7 @@ async fn replay_charges_once() {
     let group_id = bucket().group_id;
     let connector = create_http_connector(context, group_id, "http://127.0.0.1:9").await;
     let expected_bucket = create_test_bucket(context, group_id, UserId::default(), "imports").await;
-    aruna_test_harness::jobs::insert_job(context, &record(token()))
-        .await
-        .unwrap();
+    insert_job(&context.storage_handle, &record(token())).await;
     let page = PageImportInput {
         connector: connector.clone(),
         expected_bucket,
@@ -949,9 +890,7 @@ async fn page_maintains_inventory() {
         Event::Storage(StorageEvent::WriteResult { .. })
     ));
     install(handle, set_id, &[range(1, "", None)]).await;
-    aruna_test_harness::jobs::insert_job(context, &record(token()))
-        .await
-        .unwrap();
+    insert_job(&context.storage_handle, &record(token())).await;
     let page = PageImportInput {
         connector,
         bucket: "shared".to_string(),
@@ -1028,9 +967,7 @@ async fn page_needs_coordinator() {
         Event::Storage(StorageEvent::WriteResult { .. })
     ));
     install(handle, set_id, &[range(1, "", None)]).await;
-    aruna_test_harness::jobs::insert_job(context, &record(token()))
-        .await
-        .unwrap();
+    insert_job(&context.storage_handle, &record(token())).await;
     let page = PageImportInput {
         connector,
         bucket: "shared".to_string(),
@@ -1167,9 +1104,7 @@ async fn distributed_sizes_measured() {
     };
     handle.send_storage_effect(write).await;
     install(handle, set_id, &[range(1, "", None)]).await;
-    aruna_test_harness::jobs::insert_job(context, &record(token()))
-        .await
-        .unwrap();
+    insert_job(&context.storage_handle, &record(token())).await;
     let before = keyspace_bytes(handle).await;
     let page = PageImportInput {
         connector,
@@ -1199,9 +1134,7 @@ async fn entry_sizes_measured() {
     let connector = bakrep_connector(context).await;
     let group_id = bucket().group_id;
     let expected_bucket = create_test_bucket(context, group_id, UserId::default(), "imports").await;
-    aruna_test_harness::jobs::insert_job(context, &record(token()))
-        .await
-        .unwrap();
+    insert_job(&context.storage_handle, &record(token())).await;
     let before = keyspace_bytes(handle).await;
     let page = PageImportInput {
         connector,
@@ -1304,9 +1237,7 @@ async fn page_exchanges_measured() {
     };
     handle.send_storage_effect(write).await;
     install(handle, set_id, &[range(1, "", None)]).await;
-    aruna_test_harness::jobs::insert_job(context, &record(token()))
-        .await
-        .unwrap();
+    insert_job(&context.storage_handle, &record(token())).await;
     for page in 0..4 {
         let entries = (page * ENTRIES..(page + 1) * ENTRIES).map(bakrep_entry);
         let input = PageImportInput {

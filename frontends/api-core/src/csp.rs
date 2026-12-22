@@ -108,10 +108,13 @@ pub struct PortalSecurity {
 
 impl PortalSecurity {
     pub fn new(state: Arc<ServerState>, config: PortalCspConfig) -> Self {
+        let client = (state.extra_roots().parsed(reqwest::Certificate::from_der))
+            .and_then(|roots| reqwest::Client::builder().tls_certs_merge(roots).build())
+            .unwrap_or_default();
         Self {
             state,
             config: Arc::new(config),
-            client: reqwest::Client::new(),
+            client,
             s3_cache: Arc::new(RwLock::new(S3OriginCache::default())),
             oidc_cache: Arc::new(RwLock::new(OidcOriginCache::default())),
         }

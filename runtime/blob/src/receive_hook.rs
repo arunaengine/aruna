@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::git::command;
+use aruna_core::extra_roots::ExtraRoots;
 use aruna_core::git::{LfsObject, PushRequest, RefUpdate, ZERO_OID, encode_push, refs_clash};
 use aruna_core::repo_layout::Layout;
 use serde_json::{Value, json};
@@ -15,7 +16,8 @@ fn invalid() -> std::io::Error {
     std::io::Error::other("invalid ARC or missing LFS content")
 }
 
-pub async fn validate() -> std::io::Result<()> {
+/// Runs the hook; its calls to the node's own API trust `roots` beside the system list.
+pub async fn validate(roots: &ExtraRoots) -> std::io::Result<()> {
     let mut input = String::new();
     tokio::io::stdin()
         .take(65537)
@@ -181,7 +183,7 @@ pub async fn validate() -> std::io::Result<()> {
     for chunk in objects.chunks(100) {
         let body = serde_json::to_vec(&json!({"operation": "upload", "objects": chunk}))
             .map_err(std::io::Error::other)?;
-        let bytes = crate::git::lfs_exchange(&url, &token, body).await?;
+        let bytes = crate::git::lfs_exchange(&url, &token, body, roots).await?;
         let response: Value = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
         let returned = response["objects"].as_array().ok_or_else(invalid)?;
         if returned.len() != chunk.len()
@@ -197,13 +199,13 @@ pub async fn validate() -> std::io::Result<()> {
     }
     current(directory, &updates).await?;
     let paths = changed(directory, &updates).await?;
-    unlocked(&url, &paths, &token).await?;
+    unlocked(&url, &paths, &token, roots).await?;
     // The node applies pushed metadata after it recorded the push; checking here keeps a
     // push whose metadata cannot merge from being accepted at all.
     if let Some((old, new)) = main {
-        mergeable(directory, &old, &new, &token).await?;
+        mergeable(directory, &old, &new, &token, roots).await?;
     }
-    publish(directory, updates, objects, paths, &token).await
+    publish(directory, updates, objects, paths, &token, roots).await
 }
 
 /// Refuses every update Git would refuse after this hook, before anything is published: an
@@ -260,15 +262,19 @@ async fn current(directory: &Path, updates: &[RefUpdate]) -> std::io::Result<()>
 }
 
 /// Refuses early when another user locks a changed file, before metadata is merged.
-async fn unlocked(lfs_url: &str, paths: &[String], token: &str) -> std::io::Result<()> {
+async fn unlocked(
+    lfs_url: &str,
+    paths: &[String],
+    token: &str,
+    roots: &ExtraRoots,
+) -> std::io::Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
     let url = lfs_url.replace("/objects/batch", "/locks/verify");
     let body = serde_json::to_vec(&json!({})).map_err(std::io::Error::other)?;
-    let reply =
-        crate::git::metadata_request(&url, token, Some(("application/vnd.git-lfs+json", body)))
-            .await?;
+    let body = Some(("application/vnd.git-lfs+json", body));
+    let reply = crate::git::metadata_request(&url, token, body, roots).await?;
     let reply: Value = serde_json::from_slice(&reply)?;
     let paths: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
     for lock in reply["theirs"].as_array().into_iter().flatten() {
@@ -339,6 +345,7 @@ async fn publish(
     objects: Vec<LfsObject>,
     paths: Vec<String>,
     token: &str,
+    roots: &ExtraRoots,
 ) -> std::io::Result<()> {
     let url = std::env::var("ARUNA_GIT_METADATA_URL").map_err(|_| invalid())?;
     let include: Vec<String> = updates
@@ -362,6 +369,7 @@ async fn publish(
         &format!("{url}/git/push"),
         token,
         Some(("application/x-aruna-git-push", body)),
+        roots,
     )
     .await
     .map(|_| ())
@@ -369,10 +377,17 @@ async fn publish(
 
 /// Checks that the metadata edits on main, ISA and `aruna-metadata.json` for an ARC or
 /// `ro-crate-metadata.json` for a plain RO-Crate, merge into the document.
-async fn mergeable(directory: &Path, old: &str, new: &str, token: &str) -> std::io::Result<()> {
+async fn mergeable(
+    directory: &Path,
+    old: &str,
+    new: &str,
+    token: &str,
+    roots: &ExtraRoots,
+) -> std::io::Result<()> {
     let url = std::env::var("ARUNA_GIT_METADATA_URL").map_err(|_| invalid())?;
     let fetch = async |path: &str| -> std::io::Result<Value> {
-        let bytes = crate::git::metadata_request(&format!("{url}{path}"), token, None).await?;
+        let bytes =
+            crate::git::metadata_request(&format!("{url}{path}"), token, None, roots).await?;
         Ok(serde_json::from_slice::<Value>(&bytes)?)
     };
     // The full view still answers when the raw view cannot, such as past its event replay budget.
