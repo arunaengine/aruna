@@ -406,6 +406,11 @@ jobs:
           cargo-nextest nextest run --archive-file nextest-crates.tar.zst --workspace-remap . --extract-to . --extract-overwrite
           --profile ci --partition hash:${{ matrix.shard }}/2
 
+      # The follow-up runs below write their report to the same file.
+      - name: Keep the shard report
+        if: ${{ !cancelled() }}
+        run: cp target/nextest/ci/junit.xml junit-shard.xml || true
+
       # Every blob S3 backend case runs in one shard, so a filter that matches nothing fails.
       - name: Run the S3 backend cases
         if: matrix.shard == 1
@@ -514,12 +519,15 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+      # Uploaded for every run, so test times can be compared between runs.
       - name: Upload JUnit report
-        if: failure()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-crates-${{ matrix.shard }}
-          path: target/nextest/ci/junit.xml
+          path: |
+            junit-shard.xml
+            target/nextest/ci/junit.xml
           if-no-files-found: warn
           retention-days: 7
 
@@ -569,6 +577,11 @@ jobs:
         run: >-
           cargo-nextest nextest run --archive-file nextest-api.tar.zst --workspace-remap . --extract-to . --extract-overwrite
           --profile ci --partition count:${{ matrix.shard }}/2
+
+      # The follow-up runs below write their report to the same file.
+      - name: Keep the shard report
+        if: ${{ !cancelled() }}
+        run: cp target/nextest/ci/junit.xml junit-shard.xml || true
 
       - name: Download the coordinator binary
         if: matrix.shard == 1
@@ -637,12 +650,15 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+      # Uploaded for every run, so test times can be compared between runs.
       - name: Upload JUnit report
-        if: failure()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-api-${{ matrix.shard }}
-          path: target/nextest/ci/junit.xml
+          path: |
+            junit-shard.xml
+            target/nextest/ci/junit.xml
           if-no-files-found: warn
           retention-days: 7
 
@@ -701,6 +717,11 @@ jobs:
         run: >-
           cargo-nextest nextest run --archive-file nextest-node.tar.zst --workspace-remap . --extract-to . --extract-overwrite
           --profile ci --partition count:${{ matrix.shard }}/6
+
+      # The follow-up runs below write their report to the same file.
+      - name: Keep the shard report
+        if: ${{ !cancelled() }}
+        run: cp target/nextest/ci/junit.xml junit-shard.xml || true
 
       # Every node S3 backend case runs in one shard, so a filter that matches nothing fails.
       - name: Run the S3 backend cases
@@ -783,12 +804,15 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+      # Uploaded for every run, so test times can be compared between runs.
       - name: Upload JUnit report
-        if: failure()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-node-${{ matrix.shard }}
-          path: target/nextest/ci/junit.xml
+          path: |
+            junit-shard.xml
+            target/nextest/ci/junit.xml
           if-no-files-found: warn
           retention-days: 7
 
@@ -983,12 +1007,15 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+      # Uploaded for every run, so test times can be compared between runs.
       - name: Upload JUnit report
-        if: failure()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-git
-          path: target/nextest/ci/junit.xml
+          path: |
+            junit-shard.xml
+            target/nextest/ci/junit.xml
           if-no-files-found: warn
           retention-days: 7
 
