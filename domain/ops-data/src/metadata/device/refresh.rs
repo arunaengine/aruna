@@ -16,6 +16,7 @@ use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::synced_folder::SyncRefusal;
+use aruna_core::types::{Key, KeySpace, Value};
 use aruna_core::user::id::UserId;
 use tracing::debug;
 use ulid::Ulid;
@@ -195,6 +196,10 @@ impl RefreshReplicasOperation {
     }
 }
 
+fn encoded(replica: &ReplicaRecord) -> Result<(KeySpace, Key, Value), IoError> {
+    replica_entry(replica).map_err(|error| IoError::Codec(error.to_string()))
+}
+
 /// What the owner is told about a refusal. The variant alone is the message;
 /// an invalid one carries the holder's own words.
 pub fn refusal_reason(refusal: &SyncRefusal) -> String {
@@ -314,20 +319,17 @@ impl PlannedRefreshOperation {
     }
 
     fn refused(&mut self, refusal: SyncRefusal) -> Refreshing {
-        let encoded =
-            |replica| replica_entry(replica).map_err(|error| IoError::Codec(error.to_string()));
         let (space, key, seen) = encoded(&self.replica)?;
         self.replica.state = ReplicaState::Failed;
         self.replica.last_error = Some(refusal_reason(&refusal));
         self.refusal = Some(refusal);
         self.step = PlannedStep::Failed;
         // An edit queued or dropped since the replica was read keeps its count.
-        let write = Some(encoded(&self.replica)?);
         let row = SettledRow {
             space,
             key,
             seen,
-            write,
+            write: Some(encoded(&self.replica)?),
         };
         Ok(Next::Call(IoCall::child(SettleRowsOperation::new(vec![
             row,
