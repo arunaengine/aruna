@@ -5,11 +5,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
-    UPLOAD_KEYSPACE, USAGE_STATS_KEYSPACE,
+    BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE,
+    BLOB_VERSIONS_KEYSPACE, UPLOAD_KEYSPACE, USAGE_STATS_KEYSPACE,
 };
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::identity::realm::RealmId;
@@ -34,6 +35,7 @@ use ulid::Ulid;
 use super::delete::{DeleteObjectInput, DeleteObjectOperation};
 use super::put::{PutObjectConfig, PutObjectInput, PutObjectOperation};
 use crate::blob::cleanup::{CleanupNode, ProcessCleanupOperation, SweepUploadsOperation};
+use crate::blob::reclaim_sweep::ReclaimSweepOperation;
 use crate::s3::multipart::complete::{
     CompleteMultipartPart, CompleteUploadInput, CompleteUploadOperation,
 };
@@ -46,7 +48,7 @@ const BUCKET: &str = "faults";
 const KEY: &str = "data.bin";
 const OLD: &[u8] = b"the old content";
 const NEW: &[u8] = b"the new and longer content";
-/// Long after every grace of an upload that nobody continues.
+/// Long after every grace of an upload that nobody continues and of a copy that nobody names.
 const LATER_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// What happens to the object, and what a reader then finds.
@@ -292,6 +294,9 @@ impl Scenario for Change {
         let later_ms = aruna_core::time::unix_timestamp_millis() + LATER_MS;
         let sweep = drive(SweepUploadsOperation::new(later_ms), context).await;
         assert_eq!(sweep.unwrap().failed, 0);
+        let later = UNIX_EPOCH + Duration::from_millis(later_ms);
+        let reclaim = ReclaimSweepOperation::new(node_routing(context).catalog, later, None);
+        assert_eq!(drive(reclaim, context).await.unwrap().failed, 0);
         loop {
             let node = CleanupNode {
                 routing: node_routing(context),
@@ -336,6 +341,13 @@ impl Scenario for Change {
         }
 
         let copies = scan_prefix(storage, BLOB_LOCATIONS_KEYSPACE, &[]).await;
+        if copies.len() != found.iter().flatten().count() {
+            problems.push(format!("{} copies are kept for {found:?}", copies.len()));
+        }
+        let queued = scan_prefix(storage, BLOB_RECLAIM_KEYSPACE, &[]).await;
+        if !queued.is_empty() {
+            problems.push("a copy waits to be reclaimed".to_string());
+        }
         let named: BTreeSet<PathBuf> = (copies.iter())
             .map(|(_, value)| BackendLocation::from_bytes(value).unwrap())
             .map(|location| location.get_full_path().unwrap().into())
