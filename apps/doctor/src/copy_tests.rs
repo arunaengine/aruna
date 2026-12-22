@@ -297,6 +297,45 @@ fn damaged_copy_unpublished() {
     copy_node(&request(&from, to, DatabaseKind::default())).unwrap();
 }
 
+const CHILD_ENV: &str = "ARUNA_DOCTOR_COPY_CHILD";
+const CHILD_TEST: &str = "copy::tests::child_dies_copying";
+/// The exit code that tells that the child got as far as it should.
+const CHILD_CODE: i32 = 77;
+
+/// Ends its process between the write and the check of the first store, as a kill would.
+#[test]
+#[ignore = "spawned by killed_copy_unpublished"]
+fn child_dies_copying() {
+    let Some(dir) = std::env::var_os(CHILD_ENV) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    BEFORE_CHECK.set(Some(Box::new(|_| std::process::exit(CHILD_CODE))));
+    let to = dir.join("copy");
+    let _ = copy_node(&request(&dir.join("data"), to, DatabaseKind::default()));
+}
+
+// A copy that dies leaves its source as it was and nothing under the name of the target. Its
+// unfinished folder stays and does not stop the next copy.
+#[test]
+fn killed_copy_unpublished() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = stopped_node(dir.path()).database_dir;
+    let before = node_rows(&from);
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", CHILD_TEST])
+        .env(CHILD_ENV, dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(CHILD_CODE), "{child:?}");
+    let to = dir.path().join("copy");
+    assert!(!to.exists());
+    assert!(leftovers(dir.path()), "the unfinished folder is left");
+    assert_eq!(node_rows(&from), before);
+    copy_node(&request(&from, to.clone(), DatabaseKind::default())).unwrap();
+    assert_eq!(node_rows(&to), before);
+}
+
 // A node started on a copy, and on a copy of that copy, keeps its identity, opens its stored
 // credentials and serves its object, while the source is gone.
 #[tokio::test]
