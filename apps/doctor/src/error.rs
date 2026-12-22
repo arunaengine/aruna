@@ -9,7 +9,7 @@ use aruna_core::onboarding::OnboardingSecretError;
 use aruna_ops_identity::auth::create_token::CreateTokenError;
 use aruna_ops_identity::node_layout::LayoutError;
 use aruna_storage::errors::StorageLibError;
-use aruna_storage::snapshot::SnapshotError;
+use commonstorage::backup::BackupError;
 use thiserror::Error;
 use tokio::task::JoinError;
 
@@ -58,7 +58,7 @@ pub enum CliError {
     #[error(transparent)]
     IoError(#[from] std::io::Error),
     #[error(transparent)]
-    SnapshotError(#[from] SnapshotError),
+    BackupError(#[from] BackupError),
     #[error(transparent)]
     TokioJoinError(#[from] JoinError),
     #[error(transparent)]
@@ -90,7 +90,7 @@ pub enum CliError {
 
 /// Backups, bundles and copies report one error type, so a store that does not open for them
 /// keeps its reason as an I/O error kind.
-impl From<ExplorerError> for SnapshotError {
+impl From<ExplorerError> for BackupError {
     fn from(error: ExplorerError) -> Self {
         let kind = match error {
             ExplorerError::Io(error) => return error.into(),

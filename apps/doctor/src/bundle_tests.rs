@@ -15,7 +15,7 @@ use aruna_core::testing::EnvGuard;
 use aruna_ops_data::s3::access::get::GetAccessOperation;
 use aruna_ops_data::s3::object::get::{GetObjectInput, GetObjectOperation};
 use aruna_runner::driver::drive;
-use aruna_storage::snapshot::{SnapshotError, SnapshotReader, SnapshotRecord, SnapshotWriter};
+use commonstorage::backup::{BackupError, BackupReader, BackupRecord, BackupWriter};
 use commonstorage::{Database, DatabaseKind, Durability, KeyspaceOptions, Readable};
 use craqle::CraqleNode;
 use futures_util::StreamExt;
@@ -147,7 +147,7 @@ fn refuses_running_node() {
     let file = dir.path().join("node.bundle");
     let refused = write_bundle(&sources, &file);
     assert!(
-        matches!(&refused, Err(SnapshotError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock),
+        matches!(&refused, Err(BackupError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock),
         "{refused:?}"
     );
     assert!(!file.exists() && !leftovers(dir.path()));
@@ -171,7 +171,7 @@ fn refuses_retained_checkpoint() {
     let file = dir.path().join("node.bundle");
     let refused = write_bundle(&sources, &file);
     assert!(
-        matches!(&refused, Err(SnapshotError::Io(error)) if error.to_string().contains("(count 1)")),
+        matches!(&refused, Err(BackupError::Io(error)) if error.to_string().contains("(count 1)")),
         "{refused:?}"
     );
     assert!(!file.exists() && !leftovers(dir.path()));
@@ -179,23 +179,23 @@ fn refuses_retained_checkpoint() {
 
 /// `bytes` written again without the section `skip`, with the manifest naming `node` if given.
 fn rewrite(bytes: &[u8], skip: &str, node: Option<&[u8]>) -> Vec<u8> {
-    let mut reader = SnapshotReader::new(bytes).unwrap();
-    let mut writer = SnapshotWriter::new(Vec::new(), 1).unwrap();
+    let mut reader = BackupReader::new(bytes).unwrap();
+    let mut writer = BackupWriter::new(Vec::new(), 1).unwrap();
     let mut section = String::new();
     while let Some(record) = reader.next_record().unwrap() {
         match record {
-            SnapshotRecord::Keyspace(name) => {
+            BackupRecord::Keyspace(name) => {
                 section = name;
                 if section != skip {
                     writer.begin_keyspace(&section).unwrap();
                 }
             }
             _ if section == skip => {}
-            SnapshotRecord::Entry { key, value } if section == MANIFEST_KEYSPACE => {
+            BackupRecord::Entry { key, value } if section == MANIFEST_KEYSPACE => {
                 writer.entry(&key, node.unwrap_or(&value)).unwrap();
             }
-            SnapshotRecord::Entry { key, value } => writer.entry(&key, &value).unwrap(),
-            SnapshotRecord::EndKeyspace => writer.end_keyspace().unwrap(),
+            BackupRecord::Entry { key, value } => writer.entry(&key, &value).unwrap(),
+            BackupRecord::EndKeyspace => writer.end_keyspace().unwrap(),
         }
     }
     writer.finish().unwrap().0
@@ -385,7 +385,7 @@ fn rejects_nested_target() {
 
     let error = write_bundle(&sources, &file).expect_err("nested target must be rejected");
     assert!(
-        matches!(error, SnapshotError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
+        matches!(error, BackupError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
         "unexpected error: {error}"
     );
     assert!(!leftovers(&sources.content_dir));
@@ -453,7 +453,7 @@ fn rejects_dangling_git() {
     let file = dir.path().join("node.bundle");
     let error = write_bundle(&sources, &file).expect_err("dangling git symlink must fail");
     assert!(
-        matches!(error, SnapshotError::Io(ref io) if io.kind() == std::io::ErrorKind::Unsupported),
+        matches!(error, BackupError::Io(ref io) if io.kind() == std::io::ErrorKind::Unsupported),
         "unexpected error: {error}"
     );
     assert!(!file.exists());

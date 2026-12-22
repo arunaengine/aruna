@@ -10,29 +10,17 @@ use aruna_config::{Config, SetupError, resolve_config};
 use aruna_core::structs::identity::node_layout::LAYOUT_NUMBER;
 use aruna_ops_identity::node_layout::CheckLayoutOperation;
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_storage::snapshot::{SnapshotError, SnapshotStats};
-use aruna_storage::snapshot::{SnapshotReader, SnapshotRecord, SnapshotWriter};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::worker::FjallStorage;
-use commonstorage::{ByteView, Database, DatabaseKind, Durability, Keyspace, KeyspaceOptions};
-use commonstorage::{OpenOptions as DatabaseOptions, WriteBatch};
-use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter};
+use commonstorage::backup::{BackupError, BackupStats, backup_database, restore_database};
+use commonstorage::{DatabaseKind, OpenOptions};
+use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const BATCH_ENTRY_LIMIT: usize = 1_000;
-/// Bytes of keys and values one import batch holds before it commits, so large values commit in
-/// smaller batches than the entry limit alone gives.
-const BATCH_BYTE_LIMIT: usize = 16 * 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportStats {
-    pub snapshot_created_unix: u64,
-    pub keyspace_count: u64,
-    pub entry_count: u64,
-    pub target_path: PathBuf,
-}
+/// Start of the names of unfinished folders, which the operations guide names too.
+pub(crate) const STAGING_PREFIX: &str = ".restore-";
 
 /// Parses the operator settings, opens whichever database their node folder holds, checks its
 /// storage layout and resolves the configuration. A store without a node identity is refused before
@@ -100,6 +88,7 @@ pub async fn import(
     let snapshot_path = PathBuf::from(snapshot_path);
     let target_path = PathBuf::from(target_path);
 
+    let target = target_path.display().to_string();
     let stats = tokio::task::spawn_blocking(move || {
         import_new_database(&snapshot_path, &target_path, kind)
     })
@@ -107,10 +96,8 @@ pub async fn import(
     .map_err(std::io::Error::other)??;
 
     println!(
-        "Snapshot imported: keyspaces={}, entries={}, target={}",
-        stats.keyspace_count,
-        stats.entry_count,
-        stats.target_path.display(),
+        "Snapshot imported: keyspaces={}, entries={}, target={target}",
+        stats.keyspace_count, stats.entry_count,
     );
     Ok(())
 }
@@ -118,223 +105,63 @@ pub async fn import(
 pub fn snapshot_database(
     db_path: impl AsRef<Path>,
     snapshot_path: impl AsRef<Path>,
-) -> Result<SnapshotStats, SnapshotError> {
+) -> Result<BackupStats, BackupError> {
     let snapshot_path = snapshot_path.as_ref();
     if snapshot_path.exists() {
-        return Err(SnapshotError::SnapshotPathExists(
-            snapshot_path.to_path_buf(),
-        ));
+        return Err(path_taken(snapshot_path).into());
     }
 
-    let db = open_stopped(db_path, DatabaseOptions::new().read_only(true))?;
-    let file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(snapshot_path)?;
-    let mut writer = SnapshotWriter::new(BufWriter::new(file), unix_now()?)?;
-    writer.database(&db, "")?;
-    let (writer, stats) = writer.finish()?;
-    writer.get_ref().sync_all()?;
+    let db = open_stopped(db_path, OpenOptions::new().read_only(true))?;
+    let file = File::create_new(snapshot_path)?;
+    let stats = backup_database(&db, &file, unix_now()?)?;
+    file.sync_all()?;
     Ok(stats)
 }
 
-/// Imports a snapshot into a new database of `kind` at `target_db_path`. It is built in an
-/// owner-only staging folder and published only after the footer checked, so a failed import can
-/// retry.
+/// Imports a snapshot into a new database of `kind` at `target_db_path`, which appears only after
+/// the footer checked, so a failed import can retry.
 pub fn import_new_database(
     snapshot_path: impl AsRef<Path>,
     target_db_path: impl AsRef<Path>,
     kind: DatabaseKind,
-) -> Result<ImportStats, SnapshotError> {
-    let snapshot_path = snapshot_path.as_ref();
+) -> Result<BackupStats, BackupError> {
     let target_db_path = target_db_path.as_ref();
     ensure_target_path(target_db_path)?;
-
-    let file = File::open(snapshot_path)?;
-    let mut reader = SnapshotReader::new(BufReader::new(file))?;
-    // Every error drops the staging directory, which removes it.
-    let staging = staging_dir(target_db_path)?;
-    import_into(&mut reader, staging.path(), kind)?;
-    publish_dir(staging.path(), target_db_path)?;
-    let _published = staging.keep();
-    let stats = reader.stats();
-    Ok(ImportStats {
-        snapshot_created_unix: stats.created_unix_seconds,
-        keyspace_count: stats.keyspace_count,
-        entry_count: stats.entry_count,
-        target_path: target_db_path.to_path_buf(),
-    })
+    restore_database(File::open(snapshot_path)?, target_db_path, kind)
 }
 
-/// Writes every record into a new database at `target` and closes it again.
-fn import_into(
-    reader: &mut SnapshotReader<impl std::io::Read>,
-    target: &Path,
-    kind: DatabaseKind,
-) -> Result<(), SnapshotError> {
-    let db = Database::open(kind, target, DatabaseOptions::new())?;
-    let mut keyspace_state: Option<ImportKeyspaceState> = None;
-
-    while let Some(record) = reader.next_record()? {
-        match record {
-            SnapshotRecord::Keyspace(name) => {
-                let keyspace = db.keyspace(&name, KeyspaceOptions::default())?;
-                keyspace_state = Some(ImportKeyspaceState::new(keyspace));
-            }
-            SnapshotRecord::Entry { key, value } => {
-                if let Some(state) = keyspace_state.as_mut() {
-                    state.insert(&db, key, value)?;
-                }
-            }
-            SnapshotRecord::EndKeyspace => {
-                if let Some(mut state) = keyspace_state.take() {
-                    state.finish()?;
-                }
-            }
-        }
-    }
-
-    db.sync(Durability::Buffer)?;
-    Ok(())
-}
-
-pub(crate) fn unix_now() -> Result<u64, SnapshotError> {
+pub(crate) fn unix_now() -> std::io::Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(std::io::Error::other)?
         .as_secs())
 }
 
-/// Commits one keyspace's rows in batches of bounded entries and bytes.
-pub(crate) struct ImportKeyspaceState {
-    keyspace: Keyspace,
-    pending_batch: Option<WriteBatch>,
-    pending_bytes: usize,
-}
-
-impl ImportKeyspaceState {
-    pub(crate) fn new(keyspace: Keyspace) -> Self {
-        Self {
-            keyspace,
-            pending_batch: None,
-            pending_bytes: 0,
-        }
+/// Refuses a target that exists or has no folder to stand in, before anything is read.
+pub(crate) fn ensure_target_path(target: &Path) -> std::io::Result<()> {
+    if target.exists() {
+        return Err(path_taken(target));
     }
-
-    pub(crate) fn insert(
-        &mut self,
-        db: &Database,
-        key: impl Into<ByteView>,
-        value: impl Into<ByteView>,
-    ) -> Result<(), SnapshotError> {
-        let (key, value) = (key.into(), value.into());
-        let batch = self.pending_batch.get_or_insert_with(|| db.batch());
-        self.pending_bytes += key.len() + value.len();
-        batch.insert(&self.keyspace, key, value);
-        if batch.len() >= BATCH_ENTRY_LIMIT || self.pending_bytes >= BATCH_BYTE_LIMIT {
-            self.finish()?;
-        }
-        Ok(())
-    }
-
-    /// Commits what the last batch still holds.
-    pub(crate) fn finish(&mut self) -> Result<(), SnapshotError> {
-        if let Some(batch) = self.pending_batch.take() {
-            batch.commit()?;
-        }
-        self.pending_bytes = 0;
-        Ok(())
-    }
-}
-
-/// An empty directory beside `target` that only its owner may enter, uniquely named so a crashed
-/// run leaves nothing that blocks the next one.
-pub(crate) fn staging_dir(target: &Path) -> std::io::Result<tempfile::TempDir> {
-    let parent = parent_dir(target);
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".restore-");
-    #[cfg(unix)]
-    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    builder.tempdir_in(parent)
-}
-
-/// Moves the finished `staging` directory to `target`, refusing even an empty directory that
-/// appeared there meanwhile; Windows refuses to rename over a directory by itself.
-pub(crate) fn publish_dir(staging: &Path, target: &Path) -> Result<(), SnapshotError> {
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-    let moved = {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        renameat_with(CWD, staging, CWD, target, RenameFlags::NOREPLACE)
-            .map_err(std::io::Error::from)
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-    let moved = std::fs::rename(staging, target);
-    match moved {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(SnapshotError::TargetPathExists(target.to_path_buf()));
-        }
-        Err(error) => return Err(error.into()),
-    }
-    // The rename is durable only once the directory that now names the target is synced.
-    sync_dir(parent_dir(target))?;
-    Ok(())
-}
-
-/// The directory that holds `target`, the working directory for a bare name.
-fn parent_dir(target: &Path) -> &Path {
-    match target.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    }
-}
-
-/// Syncs every directory below and including `root`, so the entries naming restored files are
-/// durable before publication; files sync through their own writable handles. Answers the count.
-pub(crate) fn sync_dirs(root: &Path) -> std::io::Result<usize> {
-    let mut synced = 0;
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            synced += sync_dirs(&entry.path())?;
-        }
-    }
-    sync_dir(root)?;
-    Ok(synced + 1)
-}
-
-/// Syncs a directory's entries; Windows cannot open a directory to sync it, and needs no sync.
-pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    File::open(dir)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
-}
-
-pub(crate) fn ensure_target_path(target_db_path: &Path) -> Result<(), SnapshotError> {
-    if target_db_path.exists() {
-        return Err(SnapshotError::TargetPathExists(
-            target_db_path.to_path_buf(),
-        ));
-    }
-
-    if let Some(parent) = target_db_path.parent()
+    if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
     {
-        return Err(SnapshotError::TargetParentMissing(parent.to_path_buf()));
+        let message = format!("the parent folder {} does not exist", parent.display());
+        return Err(std::io::Error::new(ErrorKind::NotFound, message));
     }
-
     Ok(())
+}
+
+pub(crate) fn path_taken(path: &Path) -> std::io::Error {
+    let message = format!("{} exists already", path.display());
+    std::io::Error::new(ErrorKind::AlreadyExists, message)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        BATCH_BYTE_LIMIT, CheckLayoutOperation, DatabaseKind, DriverContext, FjallStorage,
-        IdentityStore, ImportKeyspaceState, KeyspaceOptions, LAYOUT_NUMBER, drive,
-        import_new_database, load, snapshot_database,
+        CheckLayoutOperation, DatabaseKind, DriverContext, FjallStorage, IdentityStore,
+        LAYOUT_NUMBER, drive, import_new_database, load, snapshot_database,
     };
     use crate::error::CliError;
     use crate::tests::fixtures::{
@@ -345,8 +172,8 @@ mod tests {
         REALM_CONFIG_KEYSPACE, S3_BUCKET_KEYSPACE, USER_ACCESS_KEYSPACE,
     };
     use aruna_core::testing::EnvGuard;
-    use aruna_storage::snapshot::SnapshotError;
-    use commonstorage::Readable;
+    use commonstorage::backup::BackupError;
+    use commonstorage::{KeyspaceOptions, Readable};
     use std::collections::BTreeMap;
     use tempfile::tempdir;
 
@@ -357,7 +184,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("imported");
         for name in [String::new(), "k".repeat(256)] {
-            let mut writer = aruna_storage::snapshot::SnapshotWriter::new(Vec::new(), 1).unwrap();
+            let mut writer = commonstorage::backup::BackupWriter::new(Vec::new(), 1).unwrap();
             writer.begin_keyspace(&name).unwrap();
             writer.end_keyspace().unwrap();
             let file = dir.path().join("bad.snapshot");
@@ -367,42 +194,6 @@ mod tests {
         }
         let staged = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(staged, 1, "only the snapshot file is left");
-    }
-
-    // Every restored directory is synced once, and no file is reopened for it: a file opened
-    // only for reading cannot be synced on Windows, and here it cannot even be opened.
-    #[cfg(unix)]
-    #[test]
-    fn dirs_synced() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("one.git/objects")).unwrap();
-        std::fs::write(dir.path().join("one.git/HEAD"), b"ref").unwrap();
-        let pack = dir.path().join("one.git/objects/pack");
-        std::fs::write(&pack, b"data").unwrap();
-        std::fs::set_permissions(&pack, std::fs::Permissions::from_mode(0o000)).unwrap();
-        assert_eq!(super::sync_dirs(dir.path()).unwrap(), 3);
-    }
-
-    // Large values commit once their bytes reach the limit, long before the entry limit.
-    #[test]
-    fn large_values_commit() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = open_database(dir.path());
-        let keyspace = db.keyspace("large", KeyspaceOptions::default()).unwrap();
-        let mut state = ImportKeyspaceState::new(keyspace);
-        state.insert(&db, b"a".to_vec(), vec![0; 16]).unwrap();
-        assert!(
-            state.pending_batch.is_some(),
-            "a small value waits for its batch"
-        );
-        state
-            .insert(&db, b"b".to_vec(), vec![0; BATCH_BYTE_LIMIT])
-            .unwrap();
-        assert!(
-            state.pending_batch.is_none(),
-            "the batch committed on its bytes"
-        );
     }
 
     // A store the node marked but left without an identity is refused too, and stays without one.
@@ -475,7 +266,7 @@ mod tests {
         }
     }
 
-    type DatabaseContents = Result<BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>, SnapshotError>;
+    type DatabaseContents = Result<BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>, BackupError>;
 
     fn read_database_contents(path: &std::path::Path) -> DatabaseContents {
         let db = open_database(path);
