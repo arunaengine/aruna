@@ -167,6 +167,30 @@ async fn pooled_read_precedes() {
     }
 }
 
+// The end of a read transaction joins no group, so it causes no sync and fails with none.
+#[tokio::test]
+async fn reads_skip_group() {
+    let dir = tempdir().unwrap();
+    let (handle, receivers) = StorageHandle::new();
+    let mut storage = worker(&dir, &handle);
+    storage.persist_policy = FjallPersistPolicy::SyncAll;
+    let mut ends = Vec::new();
+    for _ in 0..2 {
+        let start = StorageEffect::StartTransaction { read: true };
+        let started = run(&mut storage, (&handle, &receivers), start).await;
+        let StorageEvent::TransactionStarted { txn_id } = started else {
+            panic!("the transaction starts: {started:?}");
+        };
+        ends.push(commit(&handle, txn_id).await);
+    }
+    let rest = storage.commit_waiting(waiting(&receivers), &mut SlowQueueAggregator::default());
+    assert_eq!(rest.len(), 2);
+    serve(&mut storage, rest);
+    for end in ends {
+        committed(end.await);
+    }
+}
+
 // Nobody hears of a commit whose shared sync failed.
 #[tokio::test]
 async fn failed_sync_refuses() {
