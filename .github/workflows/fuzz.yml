@@ -33,6 +33,13 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Free disk space
+        uses: ./.github/actions/free-disk
+
+      # The instrumented build of every area ran out of memory and stopped the runner without it.
+      - name: Add swap space
+        uses: ./.github/actions/add-swap
+
       - name: Install nightly Rust
         uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master
         with:
