@@ -72,7 +72,7 @@ pub(super) fn persist_policy_env(env: &dyn SettingsEnv) -> Result<FjallPersistPo
 
     value
         .parse::<FjallPersistPolicy>()
-        .map_err(|message| invalid_config_value(KEY, value, message))
+        .map_err(|_| invalid_config_value(KEY, value, "expected one of: buffer, sync_all"))
 }
 
 /// An integer setting whose error names the key; unset keeps the caller's default.

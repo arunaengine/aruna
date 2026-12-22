@@ -151,7 +151,7 @@ fn legal_document(entry: LegalEntry) -> Result<LegalDocument, String> {
         // The parser repairs input such as `https:/host`; serve its canonical form, not the input.
         (Some(url), None) => match reqwest::Url::parse(&url) {
             Ok(parsed) if parsed.scheme() == "https" => LegalSource::Url(parsed.into()),
-            _ => return Err(format!("url {url} must be an HTTPS URL")),
+            _ => return Err(format!("the url of {} must be an HTTPS URL", entry.label)),
         },
         (None, Some(file)) => match std::fs::read_to_string(&file) {
             Ok(text) => LegalSource::Markdown(text),

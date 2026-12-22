@@ -195,7 +195,8 @@ pub enum SetupError {
     MissingProviderValue(String),
     #[error("unexpected storage event while loading node state: {0}")]
     UnexpectedStorageEvent(String),
-    #[error("invalid {key} value {value:?}: {message}")]
+    /// The message leaves the value out, since it may be a misplaced credential.
+    #[error("invalid {key} value: {message}")]
     InvalidConfigValue {
         key: &'static str,
         value: String,
