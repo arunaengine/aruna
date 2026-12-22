@@ -1519,7 +1519,9 @@ jobs:
           set -euo pipefail
           gh cache list --ref refs/heads/main --key kache- --limit 1000 --json id,key,createdAt --jq '
             group_by(.key | sub("-[0-9]+-[0-9]+$"; "")) | .[] | sort_by(.createdAt) | .[:-1][].id' |
-            while read -r id; do gh cache delete "$id"; done
+            while read -r id; do
+              gh cache delete "$id" || echo "::warning::could not delete the build cache $id"
+            done
 
   # Pull requests start the instrumented node test binaries; main starts the release binaries.
   cluster-start:

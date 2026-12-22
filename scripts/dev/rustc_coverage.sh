@@ -3,7 +3,7 @@
 # Copyright (c) 2026 The Aruna Contributors
 # SPDX-License-Identifier: MIT or Apache-2.0
 
-# Cargo calls this as RUSTC_WRAPPER for every crate. It hands on to kache where that is installed,
+# Cargo calls this as RUSTC_WRAPPER for every crate. It hands on to kache where rust-setup found it,
 # which caches no crate that Cargo builds through RUSTC_WORKSPACE_WRAPPER.
 set -eu
 
@@ -23,7 +23,7 @@ done
 if [ "$instrument" -eq 1 ]; then
   set -- "$@" -C instrument-coverage
 fi
-if command -v kache > /dev/null; then
+if [ -n "${USE_KACHE:-}" ]; then
   exec kache "$rustc" "$@"
 fi
 exec "$rustc" "$@"
