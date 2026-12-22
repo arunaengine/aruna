@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 /// Operational CLI for inspecting, recovering and maintaining an Aruna node.
@@ -41,6 +41,28 @@ pub enum Commands {
     Explore {
         #[command(subcommand)]
         command: ExploreCommands,
+    },
+    /// Answer SQL queries over the database of a stopped node or a restored backup. It only
+    /// reads, and shows no secret. Without QUERY it reads one query per line and lists the tables.
+    Sql {
+        database_path: String,
+        /// SQLite query, for example "SELECT * FROM queues".
+        query: Option<String>,
+        /// The text table cuts long cells; JSON and CSV keep them whole.
+        #[arg(long, value_enum, default_value_t = SqlFormat::Table)]
+        format: SqlFormat,
+    },
+    /// Write the tables of `sql` to a new file: a `.sql` script that SQLite and PostgreSQL read,
+    /// or an SQLite database (`.db`, `.sqlite`, `.sqlite3`). It holds no secret.
+    SqlExport {
+        database_path: String,
+        target_path: String,
+        /// Table or view to write; repeat it for more. Without it all tables are written.
+        #[arg(long = "table")]
+        tables: Vec<String>,
+        /// Replace an existing target file.
+        #[arg(long)]
+        overwrite: bool,
     },
     Topics {
         #[command(subcommand)]
@@ -135,6 +157,13 @@ pub enum Commands {
         #[arg(long)]
         database_path: String,
     },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum SqlFormat {
+    Table,
+    Json,
+    Csv,
 }
 
 #[derive(Subcommand, Debug)]
