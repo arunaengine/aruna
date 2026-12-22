@@ -3496,8 +3496,8 @@ async fn s3_native_multipart() {
     let env = s3_env();
     let bucket = unique_name("native-");
     let config = s3_config(&env, None);
-    make_bucket(&bucket, &config).await.unwrap();
     let guard = crate::egress::EgressGuard::new(EgressPolicy::loopback()).unwrap();
+    make_bucket(&bucket, &config, &guard).await.unwrap();
     let transport = Transport::Direct(&guard);
     let timeout = Duration::from_secs(30);
     let native = NativeMultipart::from_config(&config, &bucket, "/", transport, timeout);
@@ -3539,6 +3539,7 @@ async fn s3_native_multipart() {
         &env.access_key,
         &env.secret_key,
         true,
+        guard.direct_sdk_client(),
     )
     .await
     .unwrap();
@@ -3560,8 +3561,8 @@ async fn s3_abort_path() {
     let env = s3_env();
     let bucket = unique_name("abort-");
     let config = s3_config(&env, None);
-    make_bucket(&bucket, &config).await.unwrap();
     let guard = crate::egress::EgressGuard::new(EgressPolicy::loopback()).unwrap();
+    make_bucket(&bucket, &config, &guard).await.unwrap();
     let transport = Transport::Direct(&guard);
     let timeout = Duration::from_secs(30);
     let native = NativeMultipart::from_config(&config, &bucket, "/root", transport, timeout);
@@ -4455,7 +4456,10 @@ async fn s3_group_backend() {
     let env = s3_env();
     let context = setup_s3_mixed(&env).await;
     let bucket = unique_name("tenant-");
-    make_bucket(&bucket, &s3_config(&env, None)).await.unwrap();
+    let guard = context.blob_handle.egress();
+    make_bucket(&bucket, &s3_config(&env, None), guard)
+        .await
+        .unwrap();
 
     let backend_id = Ulid::generate();
     let entry = NodeBackend::new(
@@ -4506,7 +4510,10 @@ async fn s3_plain_upload() {
     let env = s3_env();
     let context = setup_s3_mixed(&env).await;
     let bucket = unique_name("plain-");
-    make_bucket(&bucket, &s3_config(&env, None)).await.unwrap();
+    let guard = context.blob_handle.egress();
+    make_bucket(&bucket, &s3_config(&env, None), guard)
+        .await
+        .unwrap();
     let backend_id = Ulid::generate();
     let entry = NodeBackend::new(
         BackendConfig {
@@ -4699,13 +4706,17 @@ async fn s3_copies_plain() {
     let env = s3_env();
     let context = setup_s3_mixed(&env).await;
     let bucket = unique_name("copy-");
-    make_bucket(&bucket, &s3_config(&env, None)).await.unwrap();
+    let guard = context.blob_handle.egress();
+    make_bucket(&bucket, &s3_config(&env, None), guard)
+        .await
+        .unwrap();
     let client = crate::s3::create_s3_client(
         &env.endpoint,
         Some(env.region.clone()),
         &env.access_key,
         &env.secret_key,
         true,
+        guard.direct_sdk_client(),
     )
     .await
     .unwrap();

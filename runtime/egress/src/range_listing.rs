@@ -16,7 +16,7 @@ use reqwest::{Response, Url};
 use serde::Deserialize;
 use tracing::warn;
 
-use crate::member_read::MEMBERS;
+use crate::member_read::MemberClients;
 
 /// How long a member may take to start its answer.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -31,9 +31,13 @@ const COPY_PARAM: &str = "aruna-copy";
 const ACCEPT_ANY: &str = "*/*";
 
 /// Lists one range at its member.
-pub async fn list_range(listing: RangeListing, signer: &dyn ListingSigner) -> RangeAnswer {
+pub async fn list_range(
+    clients: &MemberClients,
+    listing: RangeListing,
+    signer: &dyn ListingSigner,
+) -> RangeAnswer {
     {
-        let client = &*MEMBERS;
+        let client = &clients.follow;
         let request = match &listing.access {
             RangeAccess::Bearer(token) => {
                 let Some(url) = rest_url(&listing) else {

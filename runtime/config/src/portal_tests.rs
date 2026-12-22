@@ -10,6 +10,7 @@ use super::{
     verify_sha256,
 };
 use crate::PortalArtifactConfig;
+use aruna_core::extra_roots::ExtraRoots;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use sha2::Digest;
@@ -203,7 +204,7 @@ async fn startup_restores_previous() {
     let mut config = config(&target);
     config.artifact_url = None;
 
-    let status = prepare_artifact_status(config).await;
+    let status = prepare_artifact_status(config, &ExtraRoots::default()).await;
 
     assert!(status.installed, "{:?}", status.last_error);
     assert_eq!(
@@ -223,7 +224,7 @@ async fn startup_ignores_sibling() {
     let mut config = config(&target);
     config.artifact_url = None;
 
-    let status = prepare_artifact_status(config).await;
+    let status = prepare_artifact_status(config, &ExtraRoots::default()).await;
 
     assert!(!status.installed);
     assert!(!target.exists());

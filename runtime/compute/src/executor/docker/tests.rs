@@ -20,6 +20,15 @@ fn fence() -> FenceContext {
     }
 }
 
+/// A socket of this host without a daemon behind it, and its address; the client only needs the
+/// file to exist.
+#[cfg(unix)]
+fn local_socket(dir: &std::path::Path) -> (std::os::unix::net::UnixListener, String) {
+    let path = dir.join("docker.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    (listener, format!("unix://{}", path.display()))
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn remote_daemon_unproven() {
@@ -37,7 +46,8 @@ async fn remote_daemon_unproven() {
 
     let remote = backend("tcp://10.0.0.5:2376", "remote");
     assert!(!remote.local_site && !remote.session);
-    let local = backend("unix:///var/run/docker.sock", "local");
+    let (_listener, socket) = local_socket(dir.path());
+    let local = backend(&socket, "local");
     assert!(local.local_site && local.session);
 }
 
@@ -61,7 +71,8 @@ async fn digests_follow_config() {
         let home = registry.home_digest("lab").unwrap();
         (home, registry.config_digest("lab").unwrap())
     };
-    let local = "unix:///var/run/docker.sock";
+    let (_listener, socket) = local_socket(dir.path());
+    let local = socket.as_str();
 
     let base = digests(local, Some(4));
     assert_eq!(

@@ -4,6 +4,8 @@
 
 pub mod attributes;
 pub mod delete;
+#[cfg(test)]
+mod fault_tests;
 pub mod get;
 pub mod head;
 pub mod head_source;

@@ -12,6 +12,7 @@ use aruna_core::events::{
 };
 use aruna_core::keyspaces::{FAMILY_OUTBOX_KEYSPACE, FAMILY_RECORD_KEYSPACE, NODE_STATE_KEYSPACE};
 use aruna_core::operation::Operation;
+use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use aruna_core::structs::execution::job::family::{
     ExpiryReason, JobFamilyRecord, JobRecordEnvelope, JobRecordKind,
 };
@@ -21,7 +22,7 @@ use aruna_core::structs::execution::job::record_rows::{OutboxEntry, PendingNeed,
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::types::{Key, Value};
 
-use super::{DrainOutboxOperation, bound_spec, scan};
+use super::{DrainOutboxOperation, FRESH_SCAN_PAGE, FRESH_SCAN_READS, bound_spec, scan};
 use crate::jobs::lifecycle::LifecycleError;
 use crate::jobs::lifecycle::cancel::{CancelRunsOperation, PublishCancelOperation};
 use crate::jobs::lifecycle::fetch::PullFamilyOperation;
@@ -102,11 +103,13 @@ fn queued(family: &Family) -> (Key, IoResult) {
     )
 }
 
-/// Runs a drain up to its first scan, which starts after `cursor`.
+/// Runs a drain up to its first scan, which starts after `cursor`, with no record that was
+/// never offered.
 fn scanning(family: &Family, cursor: Option<Key>) -> DrainOutboxOperation {
     let mut drain = DrainOutboxOperation::new(REALM, node(1));
     assert_eq!(drain.first(), config_read());
-    assert_eq!(drain.next(config_row(family)), cursor_read());
+    assert_eq!(drain.next(config_row(family)), scan(None, FRESH_SCAN_PAGE));
+    assert_eq!(drain.next(page(Vec::new(), None)), cursor_read());
     let read = IoResult::Values(vec![cursor.clone()]);
     assert_eq!(drain.next(read), scan(cursor, OUTBOX_DRAIN_BATCH));
     drain
@@ -191,6 +194,142 @@ fn clears_without_holders() {
         )])))
     );
     assert_eq!(drain.next(IoResult::Done), cursor_write(None));
+}
+
+#[test]
+fn keeps_unresolved_record() {
+    // Holders that do not resolve are not "no other holder": the entry stays queued.
+    let mut family = Family::new([18u8; 32]);
+    family.config.snapshot_candidate_map();
+    family.config.placement_activations.clear();
+    let (key, row) = queued(&family);
+    let mut drain = scanning(&family, None);
+    drain.next(page(vec![key], None)).expect("record read");
+    assert_eq!(drain.next(row), cursor_write(None));
+}
+
+fn entry_row(next_holder: u32) -> Value {
+    let entry = OutboxEntry {
+        queued_at_ms: 1,
+        delivered: Vec::new(),
+        next_holder,
+        rejections: 0,
+    };
+    Value::from(to_bytes(&entry).expect("entry encodes").as_slice())
+}
+
+#[test]
+fn fresh_records_first() {
+    // A record never offered goes before the page of the ones that failed, wherever its key
+    // sorts, and only once. One that cannot be offered is marked, so it does not stay in front.
+    let family = Family::new([19u8; 32]);
+    let (fresh, _) = queued(&family);
+    let (failed, _) = queued(&Family::new([20u8; 32]));
+    let mut drain = DrainOutboxOperation::new(REALM, node(1));
+    drain.first().expect("config read");
+    drain.next(config_row(&family)).expect("fresh scan");
+    let after = Key::from(b"after".to_vec());
+    let first = IoResult::Page {
+        rows: vec![(failed.clone(), entry_row(1))],
+        next: Some(after.clone()),
+    };
+    assert_eq!(drain.next(first), scan(Some(after), FRESH_SCAN_PAGE));
+    let second = IoResult::Page {
+        rows: vec![(fresh.clone(), entry_row(0))],
+        next: None,
+    };
+    assert_eq!(drain.next(second), cursor_read());
+    drain.next(IoResult::Values(vec![None])).expect("scan");
+    let others = page(vec![failed.clone(), fresh.clone()], None);
+    assert_eq!(drain.next(others), record_read(&fresh));
+
+    let marked = SettleRowsOperation::new(vec![SettledRow {
+        space: FAMILY_OUTBOX_KEYSPACE,
+        key: fresh.clone(),
+        seen: entry_row(0),
+        write: Some((FAMILY_OUTBOX_KEYSPACE, fresh, entry_row(1))),
+    }]);
+    let unreadable = drain.next(IoResult::Values(vec![None]));
+    assert_eq!(unreadable, Ok(Next::Call(marked.into_call())));
+    let settled = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
+    assert_eq!(drain.next(settled), record_read(&failed));
+    assert_eq!(drain.next(IoResult::Values(vec![None])), cursor_write(None));
+}
+
+#[test]
+fn first_record_changes() {
+    // The first record may cost the others a holder when it exceeds the deadline there, so
+    // another one goes first in a later pass, also when all fit into one page.
+    let family = Family::new([23u8; 32]);
+    let keys = [24u8, 25].map(|seed| queued(&Family::new([seed; 32])).0);
+    let firsts: Vec<Step> = (0..16u128)
+        .map(|entropy| {
+            let mut drain = scanning(&family, None);
+            drain.seed(entropy);
+            drain.next(page(keys.to_vec(), None))
+        })
+        .collect();
+    assert!(keys.iter().all(|key| firsts.contains(&record_read(key))));
+}
+
+#[test]
+fn long_backlog_bounded() {
+    // A backlog without new records ends the search after a few reads, however long it is.
+    let family = Family::new([22u8; 32]);
+    let (failed, _) = queued(&family);
+    let mut drain = DrainOutboxOperation::new(REALM, node(1));
+    drain.first().expect("config read");
+    drain.next(config_row(&family)).expect("fresh scan");
+    let after = Key::from(b"after".to_vec());
+    let full = || IoResult::Page {
+        rows: vec![(failed.clone(), entry_row(1))],
+        next: Some(after.clone()),
+    };
+    for _ in 1..FRESH_SCAN_READS {
+        assert_eq!(
+            drain.next(full()),
+            scan(Some(after.clone()), FRESH_SCAN_PAGE)
+        );
+    }
+    assert_eq!(drain.next(full()), cursor_read());
+}
+
+#[test]
+fn dead_holder_once() {
+    // A holder that gives no answer is asked once in a pass; the next record goes to the others
+    // without waiting for it.
+    let family = Family::new([21u8; 32]);
+    let run = family.run(
+        1,
+        0,
+        aruna_core::structs::execution::job::family::PhysicalExecutionState::Failed,
+    );
+    let records = [&run[2], &run[3]];
+    let keys = records.map(|record| record_key(&record.key()));
+    let mut drain = scanning(&family, None);
+    drain.next(page(keys.to_vec(), None)).expect("record read");
+    let peers = |step: Step| {
+        let Ok(Next::Call(IoCall::Group(group))) = step else {
+            panic!("expected an offer, got {step:?}");
+        };
+        (group.members.iter())
+            .map(|member| match member {
+                Effect::Net(NetEffect::MetadataRequest(request)) => request.peer,
+                other => panic!("unexpected member {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    drain.next(row_of(records[0])).expect("outbox read");
+    let asked = peers(drain.next(stored_entry()));
+    assert!(asked.len() > 1);
+    let accepted = MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) };
+    let mut results: Vec<GroupResult> = asked.iter().map(|_| replied(&accepted)).collect();
+    results[0] = GroupResult::Unfinished;
+    let kept = drain.next(IoResult::Group(GroupEvent::Finished { results }));
+    assert!(matches!(kept, Ok(Next::Call(IoCall::Write(_)))));
+    assert_eq!(drain.next(IoResult::Done), record_read(&keys[1]));
+    drain.next(row_of(records[1])).expect("outbox read");
+    assert_eq!(peers(drain.next(stored_entry())), asked[1..].to_vec());
 }
 
 #[test]

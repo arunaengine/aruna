@@ -5,6 +5,7 @@
 use crate::error::CliError;
 use aruna_config::PortalArtifactConfig;
 use aruna_config::portal::update_artifact;
+use aruna_config::settings::{ProcessEnv, extra_ca_env};
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -29,12 +30,13 @@ pub async fn update_portal(
     };
     let artifact_sha256 = artifact_sha256.or_else(|| nonempty_env("PORTAL_ARTIFACT_SHA256"));
 
-    let status = update_artifact(PortalArtifactConfig {
+    let roots = extra_ca_env(&ProcessEnv).map_err(Box::new)?;
+    let config = PortalArtifactConfig {
         artifact_url: Some(artifact_url),
         artifact_sha256,
         portal_dir: portal_dir.clone(),
-    })
-    .await?;
+    };
+    let status = update_artifact(config, &roots).await?;
 
     println!(
         "Updated portal in {}{}",

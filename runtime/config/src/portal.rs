@@ -6,6 +6,7 @@
 #![cfg_attr(windows, allow(unsafe_code))]
 
 use crate::PortalArtifactConfig;
+use aruna_core::extra_roots::ExtraRoots;
 use aruna_wire::info::PortalStatus;
 use chrono::{SecondsFormat, Utc};
 use flate2::read::GzDecoder;
@@ -36,12 +37,16 @@ const MAX_ARCHIVE_ENTRIES: usize = 16_384;
 
 pub async fn update_artifact(
     config: PortalArtifactConfig,
+    roots: &ExtraRoots,
 ) -> Result<PortalStatus, PortalArtifactError> {
-    download_and_install(config).await
+    download_and_install(config, roots).await
 }
 
 /// The installed artifact, or a fresh install of it; a failure is reported in the status.
-pub async fn prepare_artifact_status(config: PortalArtifactConfig) -> PortalStatus {
+pub async fn prepare_artifact_status(
+    config: PortalArtifactConfig,
+    roots: &ExtraRoots,
+) -> PortalStatus {
     let mut cache_error = None;
     let cached = config.clone();
     let existing = tokio::task::spawn_blocking(move || load_existing_status(&cached))
@@ -53,7 +58,7 @@ pub async fn prepare_artifact_status(config: PortalArtifactConfig) -> PortalStat
         Err(error) => cache_error = Some(error.to_string()),
     }
 
-    match download_and_install(config.clone()).await {
+    match download_and_install(config.clone(), roots).await {
         Ok(status) => status,
         Err(error) => {
             let mut status = artifact_status_base(&config, false);
@@ -72,6 +77,7 @@ pub async fn prepare_artifact_status(config: PortalArtifactConfig) -> PortalStat
 
 async fn download_and_install(
     config: PortalArtifactConfig,
+    roots: &ExtraRoots,
 ) -> Result<PortalStatus, PortalArtifactError> {
     let artifact_url = config
         .artifact_url
@@ -80,6 +86,7 @@ async fn download_and_install(
     let client = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(DOWNLOAD_TIMEOUT)
+        .tls_certs_merge(roots.parsed(reqwest::Certificate::from_der)?)
         .build()?;
     let checksum_file =
         download_checksum_file(&client, &artifact_url, config.artifact_sha256.as_deref()).await?;
