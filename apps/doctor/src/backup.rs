@@ -3,15 +3,13 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use crate::bundle::{CONFIG_KEYSPACE, CONTENT_KEYSPACE, MANIFEST_KEYSPACE, NODE_KEY};
+use crate::bundle::{CONFIG_FILES, CONFIG_KEYSPACE, CONTENT_KEYSPACE, MANIFEST_KEYSPACE, NODE_KEY};
 use crate::bundle::{check_bundle, config_root, content_root};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
 use crate::repair::floor_repair::clock_floor;
 use crate::repair::node_layout::{refuse_newer, stored_layout};
-use crate::storage::{
-    ImportKeyspaceState, ensure_target_path, publish_dir, staging_dir, sync_dir, sync_dirs,
-};
+use crate::storage::{STAGING_PREFIX, ensure_target_path, path_taken};
 use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
 use aruna_core::keyspaces::NFS_STATE_KEYSPACE;
 use aruna_core::keyspaces::{CHECK_QUEUE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE};
@@ -19,13 +17,14 @@ use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, decode_floor, encode_floor, r
 use aruna_core::structs::storage::broken::StorageCheck;
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, PendingCloseRecord, STAGE_TAG, VfsRecord};
 use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, PREFIXES};
-use aruna_storage::snapshot::{SnapshotError, SnapshotReader, SnapshotRecord, SnapshotStats};
+use commonstorage::backup::{BackupError, BackupReader, BackupRecord, BackupStats, RowWriter};
+use commonstorage::staging::Staging;
 use commonstorage::{Database, DatabaseKind, Durability, KeyspaceOptions, OpenOptions, Readable};
 use craqle::{CraqleNode, CraqleOptions, SearchStorage};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufReader, ErrorKind};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use {
     aruna_storage::snapshot::BACKUP_SOCKET,
@@ -35,7 +34,7 @@ use {
 
 /// What a restore built: the stream totals, and whether it was a whole node bundle.
 pub struct Restored {
-    pub stats: SnapshotStats,
+    pub stats: BackupStats,
     pub bundle: bool,
 }
 
@@ -91,7 +90,7 @@ pub async fn restore(
 
 /// Copies the node's backup stream to a new file `target` through [`publish_file`].
 #[cfg(unix)]
-pub fn backup_file(socket: &Path, target: &Path) -> Result<(u64, SnapshotStats), SnapshotError> {
+pub fn backup_file(socket: &Path, target: &Path) -> Result<(u64, BackupStats), BackupError> {
     publish_file(target, |file| {
         let mut stream = UnixStream::connect(socket)?;
         let mut writer = BufWriter::new(file);
@@ -106,10 +105,10 @@ pub fn backup_file(socket: &Path, target: &Path) -> Result<(u64, SnapshotStats),
 /// store references file server checkpoints is refused: it cannot carry the stage folder.
 pub(crate) fn publish_file(
     target: &Path,
-    write: impl FnOnce(File) -> Result<(), SnapshotError>,
-) -> Result<(u64, SnapshotStats), SnapshotError> {
+    write: impl FnOnce(File) -> Result<(), BackupError>,
+) -> Result<(u64, BackupStats), BackupError> {
     if target.exists() {
-        return Err(SnapshotError::SnapshotPathExists(target.to_path_buf()));
+        return Err(path_taken(target).into());
     }
     let dir = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -123,7 +122,7 @@ pub(crate) fn publish_file(
     write(partial.as_file().try_clone()?)?;
     partial.as_file().sync_all()?;
     let bytes = partial.as_file().metadata()?.len();
-    let mut reader = SnapshotReader::new(BufReader::new(File::open(partial.path())?))?;
+    let mut reader = BackupReader::new(BufReader::new(File::open(partial.path())?))?;
     let (mut in_state, mut checkpoints) = (false, 0_u64);
     let state = format!("{MAIN_PREFIX}{NFS_STATE_KEYSPACE}");
     // Only pending SMB close values are read whole, as only they need decoding.
@@ -132,11 +131,11 @@ pub(crate) fn publish_file(
         Ok((!decoded).then(std::io::sink))
     })? {
         match record {
-            SnapshotRecord::Keyspace(name) => in_state = name == state,
-            SnapshotRecord::Entry { key, value } if in_state => {
+            BackupRecord::Keyspace(name) => in_state = name == state,
+            BackupRecord::Entry { key, value } if in_state => {
                 checkpoints += u64::from(holds_checkpoint(&key, &value));
             }
-            SnapshotRecord::Entry { .. } | SnapshotRecord::EndKeyspace => {}
+            BackupRecord::Entry { .. } | BackupRecord::EndKeyspace => {}
         }
     }
     if checkpoints > 0 {
@@ -151,11 +150,13 @@ pub(crate) fn publish_file(
     match partial.persist_noclobber(target) {
         Ok(_) => {}
         Err(failed) if failed.error.kind() == ErrorKind::AlreadyExists => {
-            return Err(SnapshotError::SnapshotPathExists(target.to_path_buf()));
+            return Err(path_taken(target).into());
         }
         Err(failed) => return Err(failed.error.into()),
     }
-    sync_dir(dir)?;
+    // Windows cannot open a folder to sync it, and needs no sync.
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
     Ok((bytes, reader.stats()))
 }
 
@@ -166,14 +167,13 @@ pub fn restore_backup(
     backup: &Path,
     target: &Path,
     kind: DatabaseKind,
-) -> Result<Restored, SnapshotError> {
+) -> Result<Restored, BackupError> {
     ensure_target_path(target)?;
-    let mut reader = SnapshotReader::new(BufReader::new(File::open(backup)?))?;
-    // Every error drops the staging directory, which removes it.
-    let staging = staging_dir(target)?;
-    let bundle = restore_into(&mut reader, staging.path(), kind)?;
-    publish_dir(staging.path(), target)?;
-    let _published = staging.keep();
+    let mut reader = BackupReader::new(BufReader::new(File::open(backup)?))?;
+    // Every error drops the staging folder, which removes it.
+    let staging = Staging::begin(target, STAGING_PREFIX)?;
+    let bundle = restore_into(&mut reader, staging.folder(), kind)?;
+    staging.publish()?;
     let stats = reader.stats();
     Ok(Restored { stats, bundle })
 }
@@ -181,69 +181,46 @@ pub fn restore_backup(
 /// Writes all records into the new directory `target`, checks a bundle whole and closes the
 /// databases again. Answers whether the stream was a bundle.
 fn restore_into(
-    reader: &mut SnapshotReader<impl std::io::Read>,
+    reader: &mut BackupReader<impl std::io::Read>,
     target: &Path,
     kind: DatabaseKind,
-) -> Result<bool, SnapshotError> {
+) -> Result<bool, BackupError> {
     let databases = open_targets(target, kind)?;
     let mut section = None;
     let mut kinds = BTreeSet::new();
     let mut node = None;
 
-    loop {
-        // Files stream to disk; store entries are held, as a database takes whole values.
-        let mut written = None;
-        let record = reader.next_with(|key| {
-            let root = match &section {
-                Some(Section::Files(root)) => root,
-                Some(Section::Config(root)) if crate::bundle::CONFIG_FILES.contains(&key) => root,
-                Some(Section::Config(_)) => {
-                    return Err(SnapshotError::InvalidStructure(
-                        "unknown configuration file in bundle",
-                    ));
-                }
-                Some(Section::Store(..) | Section::Manifest) | None => return Ok(None),
-            };
-            let value = git_file(root, key)?;
-            if let Some(GitValue::File(file)) = &value {
-                written = Some(file.try_clone()?);
-            }
-            Ok(value)
-        })?;
-        // A Git file is synced through its own writable handle once its value is in; Windows
-        // cannot sync a file reopened only for reading.
-        if let Some(file) = written {
-            file.sync_all()?;
-        }
-        let Some(record) = record else {
-            break;
-        };
+    while let Some(record) = reader.next_record()? {
         match record {
-            SnapshotRecord::Keyspace(name) => {
+            BackupRecord::Keyspace(name) => {
                 let (opened, kind) = open_section(&databases, target, &name)?;
                 if kind == MANIFEST_KEYSPACE && !kinds.is_empty() {
-                    return Err(SnapshotError::InvalidStructure(
+                    return Err(BackupError::InvalidStructure(
                         "the bundle manifest is not the first section",
                     ));
                 }
                 kinds.insert(kind);
-                section = Some(opened);
-            }
-            SnapshotRecord::Entry { key, value } => match section.as_mut() {
-                Some(Section::Store(index, state)) => {
-                    state.insert(&databases[*index], key, value)?
+                match opened {
+                    Section::Files(root) => reader.tree(&root, |_| true)?,
+                    Section::Config(root) => {
+                        reader.tree(&root, |name| CONFIG_FILES.contains(&name.as_bytes()))?;
+                    }
+                    Section::Store(_) | Section::Manifest => section = Some(opened),
                 }
+            }
+            BackupRecord::Entry { key, value } => match section.as_mut() {
+                Some(Section::Store(rows)) => rows.insert(key, value)?,
                 Some(Section::Manifest) if key == NODE_KEY && node.is_none() => node = Some(value),
-                Some(Section::Manifest) => {
-                    return Err(SnapshotError::InvalidStructure(
+                Some(_) => {
+                    return Err(BackupError::InvalidStructure(
                         "unknown bundle manifest entry",
                     ));
                 }
-                Some(Section::Files(_) | Section::Config(_)) | None => {}
+                None => {}
             },
-            SnapshotRecord::EndKeyspace => {
-                if let Some(Section::Store(_, mut state)) = section.take() {
-                    state.finish()?;
+            BackupRecord::EndKeyspace => {
+                if let Some(Section::Store(rows)) = section.take() {
+                    rows.finish()?;
                 }
             }
         }
@@ -252,7 +229,7 @@ fn restore_into(
     if bundle {
         check_bundle(&kinds, node.as_deref(), target, &databases[0])?;
     } else if kinds.contains(CONTENT_KEYSPACE) || kinds.contains(CONFIG_KEYSPACE) {
-        return Err(SnapshotError::InvalidStructure(
+        return Err(BackupError::InvalidStructure(
             "bundle sections without a bundle manifest",
         ));
     }
@@ -263,31 +240,12 @@ fn restore_into(
     for database in &databases {
         database.sync(Durability::SyncAll)?;
     }
-    // The file folders name the synced files; they must be durable before the restore is published.
-    for root in [
-        target.join("git"),
-        content_root(target),
-        config_root(target),
-    ] {
-        if root.exists() {
-            sync_dirs(&root)?;
-        }
-    }
-    for dir in store_dirs(target) {
-        sync_dir(&dir)?;
-    }
     Ok(bundle)
-}
-
-/// The folders whose entries name the restored stores, innermost first: `craqle`, which names
-/// the metadata store, then the staging root, which names every store and the Git tree.
-fn store_dirs(target: &Path) -> [PathBuf; 2] {
-    [target.join("craqle"), target.to_path_buf()]
 }
 
 /// Refuses a backup that a newer release wrote, before this release adds its own records to it.
 /// A backup from before layout numbers restores as it is.
-fn refuse_newer_backup(main: &Database) -> Result<(), SnapshotError> {
+fn refuse_newer_backup(main: &Database) -> Result<(), BackupError> {
     let error = match stored_layout(main).and_then(refuse_newer) {
         Ok(()) => return Ok(()),
         Err(ExplorerError::Database(error)) => return Err(error.into()),
@@ -299,7 +257,7 @@ fn refuse_newer_backup(main: &Database) -> Result<(), SnapshotError> {
 
 /// Queues a storage check of every bucket, as a backup holds no blob contents: the node then
 /// records each current version whose blob is missing as broken.
-fn queue_checks(main: &Database) -> Result<(), SnapshotError> {
+fn queue_checks(main: &Database) -> Result<(), BackupError> {
     let open = |name| main.keyspace(name, KeyspaceOptions::default());
     let (buckets, checks, queue) = (
         open(S3_BUCKET_KEYSPACE)?,
@@ -319,7 +277,7 @@ fn queue_checks(main: &Database) -> Result<(), SnapshotError> {
 
 /// Records when this restore ran. A backup holds no executor state, so the node keeps its compute
 /// start fence until an operator undrains compute.
-fn mark_restored(main: &Database) -> Result<(), SnapshotError> {
+fn mark_restored(main: &Database) -> Result<(), BackupError> {
     let (space, key) = restored_row();
     let rows = main.keyspace(space, KeyspaceOptions::default())?;
     rows.insert(&*key, aruna_clock::unix_timestamp_millis().to_be_bytes())?;
@@ -328,7 +286,7 @@ fn mark_restored(main: &Database) -> Result<(), SnapshotError> {
 
 /// Raises the heartbeat floor to the wall-clock floor, as peers hold heartbeats sent after the
 /// backup above the restored floor; a larger readable floor stays.
-fn raise_floor(main: &Database) -> Result<(), SnapshotError> {
+fn raise_floor(main: &Database) -> Result<(), BackupError> {
     let rows = main.keyspace(COMPUTE_DEPARTURE_KEYSPACE, KeyspaceOptions::default())?;
     let stored = rows.get(HEARTBEAT_FLOOR_KEY)?;
     let stored = stored.and_then(|row| decode_floor(&row).ok());
@@ -339,7 +297,7 @@ fn raise_floor(main: &Database) -> Result<(), SnapshotError> {
 }
 
 enum Section {
-    Store(usize, ImportKeyspaceState),
+    Store(RowWriter),
     /// Files below the root: Git repositories or local blobs.
     Files(PathBuf),
     /// The bundle's configuration files below the root.
@@ -352,7 +310,7 @@ enum Section {
 pub(crate) fn open_targets(
     target: &Path,
     kind: DatabaseKind,
-) -> Result<[Database; 3], SnapshotError> {
+) -> Result<[Database; 3], BackupError> {
     let open = |path: &Path| Database::open(kind, path, OpenOptions::new());
     let main = open(target)?;
     let sync = open(&target.join("document-sync"))?;
@@ -371,7 +329,7 @@ fn open_section(
     databases: &[Database; 3],
     target: &Path,
     name: &str,
-) -> Result<(Section, &'static str), SnapshotError> {
+) -> Result<(Section, &'static str), BackupError> {
     match name {
         MANIFEST_KEYSPACE => return Ok((Section::Manifest, MANIFEST_KEYSPACE)),
         GIT_KEYSPACE => return Ok((Section::Files(target.join("git")), GIT_KEYSPACE)),
@@ -381,64 +339,12 @@ fn open_section(
     }
     for (index, prefix) in PREFIXES.iter().enumerate() {
         if let Some(keyspace) = name.strip_prefix(prefix) {
-            let keyspace = databases[index].keyspace(keyspace, KeyspaceOptions::default())?;
-            return Ok((
-                Section::Store(index, ImportKeyspaceState::new(keyspace)),
-                prefix,
-            ));
+            let database = &databases[index];
+            let keyspace = database.keyspace(keyspace, KeyspaceOptions::default())?;
+            return Ok((Section::Store(RowWriter::new(database, keyspace)), prefix));
         }
     }
-    Err(SnapshotError::InvalidStructure(
-        "unknown keyspace in backup",
-    ))
-}
-
-/// Where a Git entry's value goes: a file, or nowhere for a directory, whose value is empty.
-enum GitValue {
-    File(File),
-    Directory,
-}
-
-impl std::io::Write for GitValue {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::File(file) => std::io::Write::write(file, bytes),
-            Self::Directory if bytes.is_empty() => Ok(0),
-            Self::Directory => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "a directory entry in the backup has a value",
-            )),
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::File(file) => std::io::Write::flush(file),
-            Self::Directory => Ok(()),
-        }
-    }
-}
-
-/// Makes one file entry below `root` and opens where its value goes; a key ending in `/` is a
-/// directory.
-fn git_file(root: &Path, key: &[u8]) -> Result<Option<GitValue>, SnapshotError> {
-    let relative = std::str::from_utf8(key)
-        .map_err(|_| SnapshotError::InvalidStructure("non UTF-8 file path in backup"))?;
-    let path = Path::new(relative);
-    if relative.is_empty() || !path.components().all(|c| matches!(c, Component::Normal(_))) {
-        return Err(SnapshotError::InvalidStructure(
-            "unsafe file path in backup",
-        ));
-    }
-    let path = root.join(path);
-    if relative.ends_with('/') {
-        std::fs::create_dir_all(path)?;
-        return Ok(Some(GitValue::Directory));
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    Ok(Some(GitValue::File(File::create(path)?)))
+    Err(BackupError::InvalidStructure("unknown keyspace in backup"))
 }
 
 /// Whether an `nfs_state` row references a stage file, as node startup recovery reads it: every
@@ -461,11 +367,15 @@ mod tests {
     use crate::tests::fixtures::{built_kinds, open_database};
     use aruna::backup::{BackupSources, write_backup};
     use aruna_core::keyspaces::{CHECK_QUEUE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE};
-    use aruna_storage::snapshot::GIT_KEYSPACE;
-    use aruna_storage::snapshot::SnapshotWriter;
+    use aruna_storage::snapshot::{GIT_KEYSPACE, PREFIXES};
+    use commonstorage::backup::{BackupReader, BackupRecord, BackupWriter};
     use commonstorage::{Database, KeyspaceOptions, Readable};
-    use craqle::CraqleNode;
+    use craqle::{CraqleNode, CraqleOptions};
     use std::path::Path;
+
+    /// A backup of the node in [`open_source`] at second 11, written by the last release that had
+    /// a stream format and databases of its own.
+    const OLD_BACKUP: &[u8] = include_bytes!("../tests/fixtures/old_node.backup");
 
     struct Source {
         main: Database,
@@ -593,6 +503,55 @@ mod tests {
                 assert_eq!(DatabaseKind::detect(&store).unwrap(), Some(kind));
                 assert_eq!(read_test_value(&open_database(&store)), value.as_bytes());
             }
+        }
+    }
+
+    // Every row of a backup from before the change is in the restored stores of either database,
+    // and Irokle, Craqle and Git find what they need in them.
+    #[test]
+    fn old_backup_restores() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("old.backup");
+        std::fs::write(&file, OLD_BACKUP).unwrap();
+        for kind in built_kinds() {
+            let target = dir.path().join(kind.label());
+            let restored = restore_backup(&file, &target, kind).unwrap();
+            assert_eq!(restored.stats.created_unix_seconds, 11);
+            let stores = [
+                open_database(&target),
+                open_database(target.join("document-sync")),
+                open_database(target.join("craqle/store")),
+            ];
+            let (mut reader, mut rows) = (BackupReader::new(OLD_BACKUP).unwrap(), None);
+            let mut found = 0;
+            while let Some(record) = reader.next_record().unwrap() {
+                match record {
+                    BackupRecord::Keyspace(name) => {
+                        let mut stores = PREFIXES.iter().zip(&stores);
+                        rows = stores.find_map(|(prefix, store)| {
+                            let name = name.strip_prefix(prefix)?;
+                            Some(store.existing_keyspace(name).unwrap().expect("a keyspace"))
+                        });
+                    }
+                    BackupRecord::Entry { key, value } => {
+                        if let Some(rows) = &rows {
+                            let stored = rows.get(&key).unwrap();
+                            assert_eq!(stored.as_deref(), Some(&value[..]), "{}", rows.name());
+                            found += 1;
+                        }
+                    }
+                    BackupRecord::EndKeyspace => {}
+                }
+            }
+            assert!(found > 5, "{kind}: {found} rows");
+            let [_, sync, metadata] = stores;
+            irokle::DatabaseStorage::from_database(sync).unwrap();
+            drop(metadata);
+            let options = CraqleOptions::new().with_database(kind);
+            let metadata = CraqleNode::open_with_options(target.join("craqle"), options).unwrap();
+            assert_eq!(read_test_value(&metadata.store_database()), b"metadata");
+            let head = std::fs::read(target.join("git/one.git/HEAD")).unwrap();
+            assert_eq!(head, b"ref: refs/heads/main\n");
         }
     }
 
@@ -820,7 +779,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn keeps_raced_target() {
-        use super::{SnapshotError, backup_file};
+        use super::{BackupError, backup_file};
         use std::io::Write;
         use std::os::unix::net::UnixListener;
 
@@ -841,7 +800,9 @@ mod tests {
             server.join().unwrap();
             result
         });
-        assert!(matches!(result, Err(SnapshotError::SnapshotPathExists(_))));
+        let taken = matches!(&result, Err(BackupError::Io(error))
+            if error.kind() == std::io::ErrorKind::AlreadyExists);
+        assert!(taken, "{result:?}");
         assert_eq!(std::fs::read(&target).unwrap(), b"kept");
         let names: Vec<_> = (std::fs::read_dir(dir.path()).unwrap())
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -867,16 +828,11 @@ mod tests {
     fn restore_never_replaces() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let staging = dir.path().join("staging");
-        std::fs::create_dir(&staging).unwrap();
         let raced = dir.path().join("raced");
+        let staging = super::Staging::begin(&raced, super::STAGING_PREFIX).unwrap();
         std::fs::create_dir(&raced).unwrap();
-        let refused = crate::storage::publish_dir(&staging, &raced);
-        assert!(matches!(
-            refused,
-            Err(super::SnapshotError::TargetPathExists(_))
-        ));
-        assert!(staging.is_dir() && raced.is_dir());
+        assert!(staging.publish().is_err());
+        assert!(raced.is_dir() && !staging_left(dir.path()));
 
         let source_root = dir.path().join("source");
         let bytes = backup_bytes(&source_root, &open_source(&source_root));
@@ -893,7 +849,7 @@ mod tests {
     #[test]
     fn git_directory_empty() {
         let dir = tempfile::tempdir().unwrap();
-        let mut writer = SnapshotWriter::new(Vec::new(), 11).unwrap();
+        let mut writer = BackupWriter::new(Vec::new(), 11).unwrap();
         writer.begin_keyspace(GIT_KEYSPACE).unwrap();
         writer.entry(b"one.git/", b"unexpected").unwrap();
         writer.end_keyspace().unwrap();
@@ -904,18 +860,10 @@ mod tests {
         assert!(!staging_left(dir.path()));
     }
 
-    // The metadata store's parent is synced before the root that names it.
-    #[test]
-    fn craqle_synced_first() {
-        let target = Path::new("restored");
-        let dirs = super::store_dirs(target);
-        assert_eq!(dirs, [target.join("craqle"), target.to_path_buf()]);
-    }
-
     #[test]
     fn rejects_unsafe_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let mut writer = SnapshotWriter::new(Vec::new(), 1).unwrap();
+        let mut writer = BackupWriter::new(Vec::new(), 1).unwrap();
         writer.begin_keyspace(GIT_KEYSPACE).unwrap();
         writer.entry(b"../escaped", b"data").unwrap();
         writer.end_keyspace().unwrap();
