@@ -121,8 +121,7 @@ impl FjallStorage {
         let result = self.buffered_write_tx().and_then(|mut tx| {
             self.keep_preimages(&mut tx, [(key_space, &key)])?;
             tx.insert(keyspace, key.clone(), value);
-            self.commit_buffered(tx)?;
-            self.persist_journal()
+            self.commit_buffered(tx)
         });
         match result {
             Ok(()) => StorageEvent::WriteResult { key },
@@ -173,7 +172,6 @@ impl FjallStorage {
             if let Err(error) = self
                 .keep_preimages(&mut tx, rows)
                 .and_then(|()| self.commit_buffered(tx))
-                .and_then(|()| self.persist_journal())
             {
                 return StorageEvent::Error { error };
             }
@@ -216,7 +214,6 @@ impl FjallStorage {
         if let Err(error) = self
             .keep_preimages(&mut tx, [(key_space, &key)])
             .and_then(|()| self.commit_buffered(tx))
-            .and_then(|()| self.persist_journal())
         {
             return StorageEvent::Error { error };
         }
@@ -270,7 +267,6 @@ impl FjallStorage {
             if let Err(error) = self
                 .keep_preimages(&mut tx, rows)
                 .and_then(|()| self.commit_buffered(tx))
-                .and_then(|()| self.persist_journal())
             {
                 return StorageEvent::Error { error };
             }

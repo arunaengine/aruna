@@ -22,6 +22,7 @@ use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, R
 use tracing::warn;
 use ulid::Ulid;
 
+use super::commit_group::Unsynced;
 use super::handle::{
     CleanupEntry, CleanupKind, EffectHandle, MAX_CLEANUP_ATTEMPTS, ResponseSender,
     StorageReceivers, cleanup_effect, effect_txn_id, finish_cleanup, observe_cleanup,
@@ -192,18 +193,20 @@ pub struct FjallStorage {
     pub(super) txn_rows: HashMap<Ulid, Vec<(&'static str, ByteView)>>,
     /// The handle's hot cache, whose changed rows are dropped before a write replies.
     pub(super) cache: CacheWriter,
+    /// Set while a group of commits runs that shares one disk sync.
+    pub(super) unsynced: Option<Unsynced>,
 }
 
 impl FjallStorage {
     /// True when the drain fence is up and this effect would start a mutation
     /// that has not begun executing yet.
-    fn fenced_mutation(&self, effect: &StorageEffect) -> bool {
+    pub(super) fn fenced_mutation(&self, effect: &StorageEffect) -> bool {
         storage_effect_mutates(effect) && self.metrics.mutations_fenced.load(Ordering::SeqCst)
     }
 
     /// Rejects a mutation the fence caught before it started, leaving no open
     /// transaction and no cleanup entry behind it.
-    fn reject_fenced(&mut self, effect: &StorageEffect) -> StorageEvent {
+    pub(super) fn reject_fenced(&mut self, effect: &StorageEffect) -> StorageEvent {
         if let Some(txn_id) = effect_txn_id(effect) {
             self.retire_fenced_txn(txn_id);
         }
@@ -392,6 +395,9 @@ impl FjallStorage {
                     let served = self.serve_foreground_batch(&receivers, first, &mut slow_queue);
                     lanes.record_foreground(served);
                 }
+                StoragePriority::Bulk if self.opens_group(&first.0) => {
+                    self.serve_bulk_commit(&receivers, first, &mut slow_queue);
+                }
                 StoragePriority::Bulk => match self.pooled_txn(&first.0) {
                     Some(txn) => {
                         self.forward_read((first, txn), StoragePriority::Bulk, &mut slow_queue)
@@ -420,6 +426,7 @@ impl FjallStorage {
             }
         }
         let served = pending.len();
+        let pending = self.commit_waiting(pending, slow_queue);
 
         let mut group: Vec<EffectHandle> = Vec::new();
         let mut group_index: Option<PendingWriteIndex> = None;
@@ -456,7 +463,7 @@ impl FjallStorage {
 
     /// The transaction a read runs in on a read pool: `Some(None)` outside one, `None` for an
     /// effect this thread runs, such as a range read outside one, which pending writes may change.
-    fn pooled_txn(&self, effect: &StorageEffect) -> Option<Option<Txn>> {
+    pub(super) fn pooled_txn(&self, effect: &StorageEffect) -> Option<Option<Txn>> {
         let txn_id = match effect {
             StorageEffect::Read { txn_id, .. }
             | StorageEffect::BatchRead { txn_id, .. }
@@ -655,7 +662,7 @@ impl FjallStorage {
             .collect();
         self.cache.begin(&rows);
         let group_error = match self.commit_buffered(tx) {
-            Ok(()) => self.persist_journal().err(),
+            Ok(()) => None,
             Err(StorageError::TransactionConflict) => {
                 self.cache.finish(&rows);
                 for (item, _) in prepared {
@@ -1303,7 +1310,7 @@ pub(super) struct SlowQueueAggregator {
 }
 
 impl SlowQueueAggregator {
-    fn observe(
+    pub(super) fn observe(
         &mut self,
         operation: &'static str,
         key_space: Option<&str>,

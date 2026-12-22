@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+mod commit_group;
 pub mod handle;
 mod hot_cache;
 #[cfg(debug_assertions)]
@@ -23,6 +24,8 @@ mod telemetry;
 mod tests;
 #[cfg(test)]
 mod tests_cache;
+#[cfg(test)]
+mod tests_commits;
 #[cfg(test)]
 mod tests_config;
 #[cfg(test)]

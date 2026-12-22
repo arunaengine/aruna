@@ -15,7 +15,7 @@ use aruna_core::structs::storage::usage::{
     BucketCounters, BucketDelta, CounterShortfall, USAGE_SHADOW_PREFIX, UsageCounters, UsageDelta,
 };
 use byteview::ByteView;
-use fjall::Readable;
+use fjall::{PersistMode, Readable};
 use tracing::warn;
 use ulid::Ulid;
 
@@ -218,13 +218,22 @@ impl FjallStorage {
                     let error = StorageError::RolledBack(Box::new(error));
                     return StorageEvent::Error { error };
                 }
+                if self.unsynced.is_some() {
+                    txn = txn.durability(Some(PersistMode::Buffer));
+                }
                 self.cache.begin(&cached);
                 let committed = txn.commit();
-                self.cache.finish(&cached);
+                match &mut self.unsynced {
+                    Some(unsynced) => unsynced.rows.push(cached),
+                    None => self.cache.finish(&cached),
+                }
                 self.take_txn_deletes(txn_id, matches!(committed, Ok(Ok(()))));
                 // An unknown outcome may still have committed.
                 if config_txn && !matches!(committed, Ok(Err(_))) {
-                    self.note_config_change();
+                    match &mut self.unsynced {
+                        Some(unsynced) => unsynced.config = true,
+                        None => self.note_config_change(),
+                    }
                 }
                 match committed {
                     Ok(Ok(())) => {
