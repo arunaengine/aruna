@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::git_cache::GitCaches;
+use aruna_core::extra_roots::ExtraRoots;
 use aruna_core::git::{GitEffect, GitEvent, MAX_GIT_BYTES};
 use aruna_core::repo_layout::Layout;
 use aruna_core::telemetry::record_stage;
@@ -446,12 +447,13 @@ pub async fn command(directory: &Path, args: &[&str]) -> std::io::Result<Bytes> 
     exchange(command, Bytes::new(), false).await
 }
 
-pub async fn lfs_exchange(url: &str, token: &str, body: Vec<u8>) -> std::io::Result<Bytes> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(std::io::Error::other)?
+pub async fn lfs_exchange(
+    url: &str,
+    token: &str,
+    body: Vec<u8>,
+    roots: &ExtraRoots,
+) -> std::io::Result<Bytes> {
+    api_client(Duration::from_secs(120), roots)?
         .post(url)
         .bearer_auth(token)
         .header("Content-Type", "application/vnd.git-lfs+json")
@@ -472,12 +474,9 @@ pub async fn metadata_request(
     url: &str,
     token: &str,
     body: Option<(&str, Vec<u8>)>,
+    roots: &ExtraRoots,
 ) -> std::io::Result<Bytes> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(std::io::Error::other)?;
+    let client = api_client(Duration::from_secs(300), roots)?;
     let request = match body {
         Some(("application/json", body)) => client
             .put(url)
@@ -508,6 +507,19 @@ pub async fn metadata_request(
         )));
     }
     Ok(bytes)
+}
+
+/// A client for the node's own API, which may serve a certificate of an extra CA.
+fn api_client(timeout: Duration, roots: &ExtraRoots) -> std::io::Result<reqwest::Client> {
+    (roots.parsed(reqwest::Certificate::from_der))
+        .and_then(|roots| {
+            reqwest::Client::builder()
+                .timeout(timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .tls_certs_merge(roots)
+                .build()
+        })
+        .map_err(std::io::Error::other)
 }
 
 #[cfg(unix)]
