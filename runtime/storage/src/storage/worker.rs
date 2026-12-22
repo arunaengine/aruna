@@ -491,10 +491,15 @@ impl FjallStorage {
 
     pub(super) fn forward_read(
         &mut self,
-        item: PoolItem,
+        mut item: PoolItem,
         priority: StoragePriority,
         slow_queue: &mut SlowQueueAggregator,
     ) {
+        if self.syncs_commits() {
+            // Taken between commit groups, so the read sees no commit that waits for its disk sync.
+            item.1
+                .get_or_insert_with(|| Txn::Read(self.store.db.read_tx()));
+        }
         // A large batch reads on the bulk pool, so small foreground reads never wait behind it.
         let priority = match &item.0.0 {
             StorageEffect::BatchRead { reads, .. } if reads.len() > READ_CHUNK => {

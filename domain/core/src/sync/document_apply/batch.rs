@@ -276,22 +276,34 @@ impl ApplyBatchOperation {
         self.handle_current()
     }
 
+    /// Handles the current event and those after it, until one needs a call or the batch ends.
     fn handle_current(&mut self) -> BatchNext {
+        loop {
+            if let Some(next) = self.handle_event() {
+                return next;
+            }
+            self.current = self.events.pop_front();
+        }
+    }
+
+    /// The call the current event needs, or the end of the batch; `None` when the event is done.
+    fn handle_event(&mut self) -> Option<BatchNext> {
         let Some(batch_event) = self.current.as_ref() else {
             self.outcome.late_events = std::mem::take(&mut self.late);
-            return match self.flush(Wait::FlushedLast) {
+            return Some(match self.flush(Wait::FlushedLast) {
                 Some(next) => next,
                 None => self.start_retry(),
-            };
+            });
         };
         if !self.late.is_empty() && !registry_upsert(&batch_event.event) {
-            return self.apply_late();
+            self.apply_late();
+            return None;
         }
         // Any event outside the run must observe the run's state.
         if !is_config_candidate(&batch_event.event)
             && let Some(next) = self.flush(Wait::Flushed)
         {
-            return next;
+            return Some(next);
         }
         let Some(BatchEvent {
             event,
@@ -300,7 +312,7 @@ impl ApplyBatchOperation {
             publisher_allowed,
         }) = self.current.take()
         else {
-            return self.advance();
+            return None;
         };
         let identity = SyncQuarantineIdentity {
             topic: self.topic_id,
@@ -317,13 +329,13 @@ impl ApplyBatchOperation {
             publisher_allowed,
         ) {
             EventScreen::Apply => {}
-            EventScreen::Drop => return self.advance(),
+            EventScreen::Drop => return None,
             EventScreen::Reject(reason) => {
                 warn!(topic_id = %self.topic_id, actor_id = %actor, %target_topic, reason, "Rejecting a document sync event");
                 self.outcome
                     .rejections
                     .push(SyncRejection::new(identity, event, reason));
-                return self.advance();
+                return None;
             }
         }
         match event {
@@ -341,7 +353,7 @@ impl ApplyBatchOperation {
                     signature: origin_signature,
                 };
                 let check = self.check_call(&item);
-                self.call(Wait::Checked(Box::new(item)), check)
+                Some(self.call(Wait::Checked(Box::new(item)), check))
             }
             event => {
                 let direct = self.direct > 0;
@@ -368,7 +380,7 @@ impl ApplyBatchOperation {
                 };
                 if registry_upsert(&plan.event) && !direct {
                     self.late.push(plan);
-                    return self.advance();
+                    return None;
                 }
                 // A create only waits for the end of the pass, which takes no transaction.
                 if creates_document(&plan.event)
@@ -376,17 +388,17 @@ impl ApplyBatchOperation {
                     && matches!(planned.output, ApplyOutcome::Pending(_))
                 {
                     self.on_event(planned.output);
-                    return self.advance();
+                    return None;
                 }
                 let call = self.apply_call(plan, identity);
-                self.call(Wait::Applied(cleanup), call)
+                Some(self.call(Wait::Applied(cleanup), call))
             }
         }
     }
 
     /// Puts the kept registry events back in front, so they apply one by one before the current
     /// event, which must observe them.
-    fn apply_late(&mut self) -> BatchNext {
+    fn apply_late(&mut self) {
         let current = self.current.take();
         self.direct = self.late.len();
         let late = std::mem::take(&mut self.late).into_iter().map(|plan| {
@@ -403,7 +415,6 @@ impl ApplyBatchOperation {
         for event in late.chain(current).rev() {
             self.events.push_front(event);
         }
-        self.advance()
     }
 
     fn check_call(&self, item: &AdminItem) -> IoCall {
