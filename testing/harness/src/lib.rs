@@ -5,8 +5,10 @@
 pub mod documents;
 pub mod export;
 pub mod groups;
+#[cfg(feature = "work")]
 pub mod jobs;
 pub mod metadata;
+#[cfg(feature = "work")]
 pub mod plugins;
 pub mod projection;
 pub mod s3;
