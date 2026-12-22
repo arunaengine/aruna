@@ -20,7 +20,6 @@ use aruna_core::structs::execution::job::input::{
     JobPayload, StagingJobCheckpoint, StagingJobPhase,
 };
 use aruna_core::structs::execution::job::local::{JobClaim, JobRecord};
-use aruna_core::structs::execution::job::rows::index_deltas;
 use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::execution::source_connector::{
     SourceConnector, SourceConnectorKind, SourceConnectorSecret,
@@ -34,7 +33,7 @@ use aruna_core::structs::storage::storage_purge::{StoragePurgeFence, StoragePurg
 use aruna_core::task::{TaskEffect, TaskEvent, TaskKey};
 use aruna_core::types::{Key, KeySpace, Value};
 use aruna_core::user::id::UserId;
-use aruna_runner::testing::{insert_job, write_entries};
+use aruna_runner::testing::insert_job;
 use byteview::ByteView;
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
@@ -645,57 +644,6 @@ fn page_bounds_entries() {
         operation.first(),
         Err(PageImportError::TooManyEntries(MAX_PAGE_ENTRIES + 1))
     );
-}
-
-// A progress flush and a lease renewal that commit while the page is open must not conflict.
-#[tokio::test]
-async fn flush_keeps_page() {
-    use aruna_test_harness::staging::{
-        create_http_connector, create_test_bucket, setup_driver_context,
-    };
-
-    let test = setup_driver_context().await;
-    let context = &test.driver_context;
-    let storage = &context.storage_handle;
-    let group_id = bucket().group_id;
-    let connector = create_http_connector(context, group_id, "http://127.0.0.1:9").await;
-    let expected_bucket = create_test_bucket(context, group_id, UserId::default(), "imports").await;
-    let job = record(token());
-    insert_job(&context.storage_handle, &job).await;
-    let mut operation = CallRun::new(PageImportOperation::new(PageImportInput {
-        connector,
-        expected_bucket,
-        ..input(vec![entry("a")])
-    }));
-
-    let mut pending = std::collections::VecDeque::from(operation.start().into_vec());
-    while let Some(effect) = pending.pop_front() {
-        let Effect::Storage(effect) = effect else {
-            break;
-        };
-        let commit = matches!(effect, StorageEffect::CommitTransaction { .. });
-        if commit {
-            let mut renewed = job.clone();
-            renewed.updated_at_ms += 1;
-            renewed.claim.as_mut().unwrap().lease_expires_ms = renewed.updated_at_ms;
-            let (writes, deletes) = index_deltas(&job, &renewed).unwrap();
-            assert!(deletes.is_empty());
-            write_entries(storage, writes).await;
-        }
-        let event = storage.send_storage_effect(effect).await;
-        if commit {
-            assert!(
-                matches!(
-                    event,
-                    Event::Storage(StorageEvent::TransactionCommitted { .. })
-                ),
-                "the page must commit, got {event:?}"
-            );
-            return;
-        }
-        pending.extend(operation.step(event));
-    }
-    panic!("the page never reached its commit");
 }
 
 // An observation with nothing to compare but its size, as a table row gives it, imported

@@ -6,10 +6,23 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::jobs::staging::pure_tests::{child_answer, test_bucket, test_connector, test_run};
+use crate::jobs::store::job_calls::{flush_progress, renew_lease};
 use crate::jobs::store::mutation_error::JobMutationError;
 use aruna_core::bucket_read::GetBucketError;
+use aruna_core::calls::CallRun;
+use aruna_core::effects::StorageEffect;
 use aruna_core::errors::AuthorizationError;
+use aruna_core::events::StorageEvent;
 use aruna_core::staging_checkpoint::initial_checkpoint;
+use aruna_core::structs::execution::job::identity::JobState;
+use aruna_core::structs::execution::job::input::JobPayload;
+use aruna_core::structs::execution::job::local::{JobClaim, JobRecord};
+
+use aruna_runner::driver::drive;
+use aruna_runner::testing::insert_job;
+use aruna_test_harness::staging::{
+    create_http_connector, create_test_bucket, setup_driver_context,
+};
 
 fn file(observed: bool) -> StagedFile {
     StagedFile {
@@ -213,6 +226,58 @@ fn page_takes_turns() {
     };
     assert_eq!(turns, Turns::from([(set, range), lane]));
     assert_eq!(page.input.ranges, Some(BTreeSet::from([range])));
+}
+
+// A progress flush and a lease renewal that commit while the page is open must not conflict.
+#[tokio::test]
+async fn flush_keeps_page() {
+    let test = setup_driver_context().await;
+    let context = &test.driver_context;
+    let mut input = input();
+    let (group_id, user_id) = (input.group_id, input.user_id);
+    input.connector = create_http_connector(context, group_id, "http://127.0.0.1:9").await;
+    input.expected_bucket = create_test_bucket(context, group_id, user_id, &input.bucket).await;
+    input.entries.push(PageEntry {
+        source_path: "data/a".to_string(),
+        target_key: "a".to_string(),
+        observation: file(true).observation.unwrap(),
+        metadata: Default::default(),
+        mirrors: Vec::new(),
+    });
+    let (job_id, token) = (input.job_id, input.claim_token);
+    let payload = JobPayload::Staging(test_run().spec.as_ref().clone());
+    let mut job = JobRecord::new(job_id, payload, user_id, input.node_id, 1, 1, None);
+    job.state = JobState::Running;
+    job.claim = Some(JobClaim {
+        holder_node_id: input.node_id,
+        claim_token: token,
+        lease_expires_ms: u64::MAX,
+    });
+    insert_job(&context.storage_handle, &job).await;
+
+    let mut page = CallRun::new(PageImportOperation::new(input));
+    let mut pending = VecDeque::from(page.start().into_vec());
+    while let Some(Effect::Storage(effect)) = pending.pop_front() {
+        let commit = matches!(effect, StorageEffect::CommitTransaction { .. });
+        if commit {
+            let flush = flush_progress(job_id, token, job.progress.clone(), 2);
+            drive(flush, context).await.unwrap();
+            drive(renew_lease(job_id, token, 3, None), context)
+                .await
+                .unwrap();
+        }
+        let event = context.storage_handle.send_storage_effect(effect).await;
+        if commit {
+            let committed = matches!(
+                event,
+                Event::Storage(StorageEvent::TransactionCommitted { .. })
+            );
+            assert!(committed, "the page must commit, got {event:?}");
+            return;
+        }
+        pending.extend(page.step(event));
+    }
+    panic!("the page never reached its commit");
 }
 
 // Ranges that moved send the page into the turns of the new ones, counting the attempt.
