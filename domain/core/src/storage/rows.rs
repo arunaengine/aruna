@@ -9,17 +9,35 @@ use crate::calls::{IoCall, IoError, IoResult, Next};
 use crate::operation::{Operation, TransactionMode};
 use crate::types::{Key, KeySpace, Value};
 
-/// Deletes a set's marker row only while it still holds `seen`: a record installed since the
-/// pass read it wrote a newer revision, and its work is looked at again.
-#[derive(Debug, PartialEq)]
-pub struct SettleMarkerOperation {
-    key_space: KeySpace,
-    key: Vec<u8>,
-    seen: Vec<u8>,
-    deleting: bool,
+/// Settles rows a worker read, in one write transaction: each goes, or its replacement is
+/// written, only while the stored row still holds the bytes read. A row written again since then
+/// is a newer request and stays as it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettleRowsOperation {
+    rows: Vec<SettledRow>,
+    step: SettleStep,
 }
 
-impl Operation for SettleMarkerOperation {
+/// One row a worker read and what it leaves in its place.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettledRow {
+    pub space: KeySpace,
+    pub key: Key,
+    /// The stored bytes the worker acted on.
+    pub seen: Value,
+    /// The row written instead, under the same or another key; none only deletes.
+    pub write: Option<(KeySpace, Key, Value)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum SettleStep {
+    Read,
+    /// The deletes ran; these writes come next.
+    Delete(Vec<(KeySpace, Key, Value)>),
+    Write,
+}
+
+impl Operation for SettleRowsOperation {
     type Output = ();
     type Error = IoError;
 
@@ -28,34 +46,66 @@ impl Operation for SettleMarkerOperation {
     }
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
-        Ok(Next::Call(IoCall::Read(vec![self.row()])))
+        let rows = (self.rows.iter()).map(|row| (row.space, row.key.clone()));
+        Ok(Next::Call(IoCall::Read(rows.collect())))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        if self.deleting {
-            result.done()?;
-            return Ok(Next::Done(()));
+        match std::mem::replace(&mut self.step, SettleStep::Write) {
+            SettleStep::Read => Ok(self.settle(result.values()?)),
+            SettleStep::Delete(writes) => {
+                result.done()?;
+                Ok(Next::Call(IoCall::Write(writes)))
+            }
+            SettleStep::Write => {
+                result.done()?;
+                Ok(Next::Done(()))
+            }
         }
-        if result.value()?.as_deref() != Some(self.seen.as_slice()) {
-            return Ok(Next::Done(()));
-        }
-        self.deleting = true;
-        Ok(Next::Call(IoCall::Delete(vec![self.row()])))
     }
 }
 
-impl SettleMarkerOperation {
-    pub fn new(key_space: KeySpace, key: Vec<u8>, seen: Vec<u8>) -> Self {
+impl SettleRowsOperation {
+    pub fn new(rows: Vec<SettledRow>) -> Self {
         Self {
-            key_space,
-            key,
-            seen,
-            deleting: false,
+            rows,
+            step: SettleStep::Read,
         }
     }
 
-    fn row(&self) -> (&'static str, Key) {
-        (self.key_space, self.key.clone().into())
+    /// Deletes one row while it still holds `seen`.
+    pub fn delete(space: KeySpace, key: impl Into<Key>, seen: impl Into<Value>) -> Self {
+        Self::new(vec![SettledRow {
+            space,
+            key: key.into(),
+            seen: seen.into(),
+            write: None,
+        }])
+    }
+
+    /// Runs as a child that reruns after a lost conflict, such as with a write that replaces a
+    /// row right now; answered by `child::<(), IoError>`.
+    pub fn into_call(self) -> IoCall {
+        let seed = self.rows.first().map(|row| row.key.to_vec());
+        IoCall::retry(self, &seed.unwrap_or_default())
+    }
+
+    fn settle(&mut self, stored: Vec<Option<Value>>) -> Next<()> {
+        let mut deletes = Vec::new();
+        let mut writes = Vec::new();
+        for (row, stored) in std::mem::take(&mut self.rows).into_iter().zip(stored) {
+            if stored.as_ref() != Some(&row.seen) {
+                continue;
+            }
+            let rewritten = (row.write.as_ref())
+                .is_some_and(|(space, key, _)| (*space, key) == (row.space, &row.key));
+            if !rewritten {
+                deletes.push((row.space, row.key));
+            }
+            writes.extend(row.write);
+        }
+        self.step = SettleStep::Delete(writes);
+        Next::Call(IoCall::Delete(deletes))
     }
 }
 
@@ -253,5 +303,49 @@ mod tests {
         };
         assert_eq!(pages.take(last), Ok(Vec::new()));
         assert!(pages.done());
+    }
+
+    fn settled(name: &str, seen: &str, write: Option<(&str, &str)>) -> SettledRow {
+        SettledRow {
+            space: "rows",
+            key: key(name),
+            seen: key(seen),
+            write: write.map(|(name, value)| ("rows", key(name), key(value))),
+        }
+    }
+
+    // Each row settles on its own: a replaced or missing one keeps what is stored, whether the
+    // worker finished it or moves it to its next attempt.
+    #[test]
+    fn replaced_rows_stay() {
+        let mut settle = SettleRowsOperation::new(vec![
+            settled("done", "1", None),
+            settled("done-replaced", "1", None),
+            settled("retry", "1", Some(("retry", "2"))),
+            settled("retry-replaced", "1", Some(("retry-replaced", "2"))),
+            settled("moved", "1", Some(("moved-later", "2"))),
+            settled("gone", "1", Some(("gone-later", "2"))),
+        ]);
+        assert_eq!(settle.transaction(), TransactionMode::Write);
+        let Ok(Next::Call(IoCall::Read(rows))) = settle.first() else {
+            panic!("the stored rows are read first");
+        };
+        assert_eq!(rows.len(), 6);
+        let (same, newer) = (Some(key("1")), Some(key("newer")));
+        let stored = vec![same.clone(), newer.clone(), same.clone(), newer, same, None];
+        let deletes = vec![("rows", key("done")), ("rows", key("moved"))];
+        assert_eq!(
+            settle.next(IoResult::Values(stored)),
+            Ok(Next::Call(IoCall::Delete(deletes)))
+        );
+        let writes = vec![
+            ("rows", key("retry"), key("2")),
+            ("rows", key("moved-later"), key("2")),
+        ];
+        assert_eq!(
+            settle.next(IoResult::Done),
+            Ok(Next::Call(IoCall::Write(writes)))
+        );
+        assert_eq!(settle.next(IoResult::Done), Ok(Next::Done(())));
     }
 }

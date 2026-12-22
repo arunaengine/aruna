@@ -31,23 +31,26 @@ fn asked<T: std::fmt::Debug, E: std::fmt::Debug>(turn: &Result<Next<T>, E>) -> &
 }
 
 use super::fingerprint::reference_fingerprint;
+use super::left_versions::MovePlaceOperation;
 use super::scope::{MAX_SCOPE_VERSIONS, ReplicateScopeState, SavedPlace, ScopeResume};
 use super::sync::{SyncTransferContext, target_key};
 use super::{
     NATIVE_RELATIONSHIP_ID, NATIVE_SET_ID, ObjectTurn, ReplicateObjectError,
     ReplicateObjectOperation, ReplicateObjectState, ReplicateScopeError, ReplicateScopeOperation,
-    ReplicationFailure, ReplicationVersion, SourceAuthorization,
+    ReplicateScopeResult, ReplicationFailure, ReplicationVersion, SourceAuthorization,
 };
 use crate::replication::error::ReplicationError;
-use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+use crate::replication::plaintext::{consent_row, job_consent};
+use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect, StagingSourceEffect, StorageEffect};
 use aruna_core::errors::{BlobError, SourceResolutionError, StagingSourceError};
 use aruna_core::events::{BlobEvent, Event, StagingSourceEvent, StorageEvent, SubOperationEvent};
+use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, BLOB_HEAD_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE,
-    OBJECT_METADATA_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    OBJECT_METADATA_KEYSPACE, PLAINTEXT_COPY_KEYSPACE, REALM_CONFIG_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::replication_protocol::{VersionReplicationMessage, VersionReplicationRequest};
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::execution::source_access::{ResolvedSourceAccess, SourceMetadata};
@@ -76,7 +79,8 @@ use aruna_core::structs::storage::replication::{
     ReplicationSuboperationResult,
 };
 use aruna_core::structs::storage::replication_queue::{
-    ReferenceAdvance, ReplicateScopeInput, ReplicateScopeTarget, ReplicationMode, SyncOrigin,
+    BlobJobRecord, ReferenceAdvance, ReplicateScopeInput, ReplicateScopeTarget, ReplicationMode,
+    SyncOrigin, blob_job_entry,
 };
 use aruna_core::structs::storage::routing::GroupRoutingInputs;
 use aruna_core::structs::sync_relationship::ReferenceHandling;
@@ -468,6 +472,14 @@ fn scope_dedups_versions() {
     assert_eq!(op.pending_keys.len(), 1);
 }
 
+fn scope_resume() -> ScopeResume {
+    let input = scope_input(ReplicateScopeTarget::Bucket);
+    ScopeResume {
+        row: b"resume".to_vec().into(),
+        job: BlobJobRecord::new(input, None, 0, Ulid::from_parts(5, 5)),
+    }
+}
+
 /// Filtered delete markers: a page runs no item, so only the budget ends a run.
 fn marker_page(range: std::ops::Range<u128>, next: Option<u8>) -> IoResult {
     let rows = range
@@ -497,10 +509,7 @@ fn saved_place(job_id: Ulid, after: u8) -> IoResult {
 #[test]
 fn budget_saves_place() {
     // A run that reaches the budget saves the page cursor and reports that it goes on.
-    let resume = ScopeResume {
-        row: b"resume".to_vec().into(),
-        job_id: Ulid::from_parts(5, 5),
-    };
+    let resume = scope_resume();
     let mut op = resumed_scope(ReplicateScopeTarget::Bucket, &resume);
     assert_eq!(op.state, ReplicateScopeState::ReadResume);
     let turn = op.next(row(None));
@@ -519,7 +528,7 @@ fn budget_saves_place() {
     };
     assert_eq!((*space, key), (NODE_STATE_KEYSPACE, &resume.row));
     let saved: SavedPlace = postcard::from_bytes(value.as_ref()).unwrap();
-    assert_eq!((saved.job_id, saved.after), (resume.job_id, vec![2]));
+    assert_eq!((saved.job_id, saved.after), (resume.job.job_id, vec![2]));
 
     let Ok(Next::Done(result)) = op.next(IoResult::Done) else {
         panic!("the run ends after saving");
@@ -531,12 +540,9 @@ fn budget_saves_place() {
 #[test]
 fn restart_uses_place() {
     // The next run starts after the saved cursor; retiring the job deletes the place.
-    let resume = ScopeResume {
-        row: b"resume".to_vec().into(),
-        job_id: Ulid::from_parts(5, 5),
-    };
+    let resume = scope_resume();
     let mut op = resumed_scope(ReplicateScopeTarget::Bucket, &resume);
-    let turn = op.next(saved_place(resume.job_id, 2));
+    let turn = op.next(saved_place(resume.job.job_id, 2));
     let Ok(Next::Call(IoCall::Page { after, .. })) = turn else {
         panic!("the run goes on from the saved place");
     };
@@ -556,61 +562,301 @@ fn restart_uses_place() {
     ));
 }
 
+/// A bucket scope whose window holds two versions and ends at the budget, once both ran and the
+/// second ended with `last`.
+fn ended_window(
+    resume: &ScopeResume,
+    last: Result<ReplicationSuboperationResult, ReplicateObjectError>,
+) -> (
+    ReplicateScopeOperation,
+    Result<Next<ReplicateScopeResult>, ReplicateScopeError>,
+) {
+    ended_with(resume, Ok(ReplicationSuboperationResult::Replicated), last)
+}
+
+fn ended_with(
+    resume: &ScopeResume,
+    first: Result<ReplicationSuboperationResult, ReplicateObjectError>,
+    last: Result<ReplicationSuboperationResult, ReplicateObjectError>,
+) -> (
+    ReplicateScopeOperation,
+    Result<Next<ReplicateScopeResult>, ReplicateScopeError>,
+) {
+    let mut op = ReplicateScopeOperation::new(scope_input(ReplicateScopeTarget::Bucket))
+        .with_resume(resume.clone());
+    op.stamp(1_000);
+    op.first().unwrap();
+    op.next(row(Some(bucket_info().to_bytes().unwrap().into())))
+        .unwrap();
+    op.next(row(None)).unwrap();
+    op.examined_versions = MAX_SCOPE_VERSIONS - 2;
+    let selected = (0..2)
+        .map(|index| version_entry(&format!("key-{index}"), Ulid::from_parts(2, index)))
+        .collect();
+    let turn = op.next(page(selected, Some(vec![3u8].into())));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    let turn = op.next(IoResult::Child(ChildOutcome::new(first)));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    let turn = op.next(IoResult::Child(ChildOutcome::new(last)));
+    (op, turn)
+}
+
 #[test]
-fn delivery_before_save() {
-    // Selected items run before the place is saved; a failed or waiting item keeps the old place.
-    let resume = ScopeResume {
-        row: b"resume".to_vec().into(),
-        job_id: Ulid::from_parts(5, 5),
+fn failed_versions_move() {
+    // Selected items run before the place moves. A failed or waiting version goes on as a job of
+    // its own, committed with the place, so it holds up nothing and is never lost.
+    let resume = scope_resume();
+    let delivered = Ok(ReplicationSuboperationResult::Replicated);
+    let (mut op, turn) = ended_window(&resume, delivered);
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Write(_)))));
+    let Ok(Next::Done(result)) = op.next(IoResult::Done) else {
+        panic!("the run ends after saving");
     };
+    assert!(result.resumes);
+    assert_eq!(result.replicated, 2);
+
     let waiting = BucketKeyRef::new(Ulid::from_parts(70, 70), 2);
+    let failed = ReplicateObjectError::SourceChanged;
+    let message = failed.to_string();
     let outcomes = [
-        Ok(ReplicationSuboperationResult::Replicated),
-        Err(ReplicateObjectError::PlaintextRefused),
-        Ok(ReplicationSuboperationResult::AwaitingKey(waiting)),
+        (Err(failed), 1, 1_500, Some(message)),
+        (
+            Ok(ReplicationSuboperationResult::AwaitingKey(waiting)),
+            0,
+            1_000,
+            None,
+        ),
     ];
-    for last in outcomes {
-        let mut op = ReplicateScopeOperation::new(scope_input(ReplicateScopeTarget::Bucket))
-            .with_resume(resume.clone());
-        op.first().unwrap();
-        op.next(row(Some(bucket_info().to_bytes().unwrap().into())))
-            .unwrap();
-        op.next(row(None)).unwrap();
-        op.examined_versions = MAX_SCOPE_VERSIONS - 2;
-        let selected = (0..2)
-            .map(|index| version_entry(&format!("key-{index}"), Ulid::from_parts(2, index)))
-            .collect();
-        let turn = op.next(page(selected, Some(vec![3u8].into())));
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-        let delivered = Ok::<_, ReplicateObjectError>(ReplicationSuboperationResult::Replicated);
-        let turn = op.next(IoResult::Child(ChildOutcome::new(delivered)));
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-        let clean = matches!(last, Ok(ReplicationSuboperationResult::Replicated));
-        let turn = op.next(IoResult::Child(ChildOutcome::new(last)));
-        if clean {
-            assert!(matches!(turn, Ok(Next::Call(IoCall::Write(_)))));
-            let Ok(Next::Done(result)) = op.next(IoResult::Done) else {
-                panic!("the run ends after saving");
-            };
-            assert!(result.resumes);
-            assert_eq!(result.replicated, 2);
-        } else {
-            let Ok(Next::Done(result)) = turn else {
-                panic!("the run ends without saving");
-            };
-            assert!(!result.resumes);
-            assert_eq!(result.replicated, 1);
-        }
+    for (last, attempts, due_at_ms, last_error) in outcomes {
+        let (mut op, turn) = ended_window(&resume, last);
+        let place = SavedPlace {
+            job_id: resume.job.job_id,
+            after: vec![3],
+        };
+        let place = postcard::to_allocvec(&place).unwrap().into();
+        // The versions of a page run last to first, so the second one is `key-0`.
+        let own = BlobJobRecord {
+            input: ReplicateScopeInput {
+                target: ReplicateScopeTarget::Version {
+                    key: "key-0".to_string(),
+                    version_id: Ulid::from_parts(2, 0),
+                },
+                ..resume.job.input.clone()
+            },
+            due_at_ms,
+            attempts,
+            last_error,
+            job_id: IdMint::default().mint(1_000),
+            ..resume.job.clone()
+        };
+        let moved = MovePlaceOperation::new(
+            (NODE_STATE_KEYSPACE, resume.row.clone(), place),
+            [&resume.job, &own]
+                .map(|job| blob_job_entry(job).unwrap())
+                .to_vec(),
+        );
+        assert_eq!(turn, Ok(Next::Call(IoCall::retry(moved, &resume.row))));
+        let stored = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
+        let Ok(Next::Done(result)) = op.next(stored) else {
+            panic!("the run ends after its place moved");
+        };
+        assert!(result.resumes);
+        assert_eq!(result.replicated, 1);
     }
+}
+
+/// Runs one call as the runner does.
+#[derive(Debug, PartialEq)]
+struct OneCall(Option<IoCall>);
+
+impl Operation for OneCall {
+    type Output = IoResult;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<IoResult>, IoError> {
+        self.0.take().map(Next::Call).ok_or(IoError::Unfinished)
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<IoResult>, IoError> {
+        Ok(Next::Done(result))
+    }
+}
+
+/// Ends a window that leaves `key-0` behind while storage holds `rows`. Answers whether the run
+/// went on, and whether that version now has a job, a plaintext request, and the copy a place.
+async fn leaves_version(
+    resume: &ScopeResume,
+    rows: Vec<(&'static str, Key, Value)>,
+) -> (bool, [bool; 3]) {
+    let context = aruna_runner::testing::memory_context();
+    assert!(crate::tests::device::write_rows(&context, rows, None).await);
+    let (mut op, turn) = ended_window(resume, Err(ReplicateObjectError::PlaintextRefused));
+    let Ok(Next::Call(call)) = turn else {
+        panic!("the version left behind is queued");
+    };
+    let answer = drive(OneCall(Some(call)), &context).await.unwrap();
+    let goes_on = op.next(answer).is_ok();
+    let (space, key, _) = blob_job_entry(&left_job(resume)).unwrap();
+    let consent = job_consent(&key).into();
+    let mut found = [false; 3];
+    let reads = [
+        (space, key),
+        (PLAINTEXT_COPY_KEYSPACE, consent),
+        (NODE_STATE_KEYSPACE, resume.row.clone()),
+    ];
+    for (found, (space, key)) in found.iter_mut().zip(reads) {
+        let value = crate::tests::device::read_value(&context, space, key, None).await;
+        *found = value.is_some();
+    }
+    (goes_on, found)
+}
+
+/// The job `key-0` gets under the request of `resume`.
+fn left_job(resume: &ScopeResume) -> BlobJobRecord {
+    let mut job = resume.job.clone();
+    job.input.target = ReplicateScopeTarget::Version {
+        key: "key-0".to_string(),
+        version_id: Ulid::from_parts(2, 0),
+    };
+    job
+}
+
+fn plaintext_row(job: &BlobJobRecord) -> (&'static str, Key, Value) {
+    let (_, key, _) = blob_job_entry(job).unwrap();
+    consent_row(job_consent(&key), test_user_id()).unwrap()
+}
+
+// A version left behind is sent as plaintext only while its copy asks for that. A request an
+// earlier copy left under the same key goes, and a copy asked for again leaves no job.
+#[tokio::test]
+async fn left_jobs_consent() {
+    let resume = scope_resume();
+    let queued = blob_job_entry(&resume.job).unwrap();
+    let mut newer = resume.job.clone();
+    newer.job_id = Ulid::from_parts(8, 8);
+    let newer = blob_job_entry(&newer).unwrap();
+    let cases = [
+        (
+            vec![queued.clone(), plaintext_row(&left_job(&resume))],
+            [true, false, true],
+        ),
+        (vec![queued, plaintext_row(&resume.job)], [true, true, true]),
+        (vec![newer], [false; 3]),
+    ];
+    for (rows, expected) in cases {
+        assert_eq!(leaves_version(&resume, rows).await.1, expected);
+    }
+}
+
+// The job of another requester or login may fail for good, and one that asks for plaintext differs
+// from this copy, so the copy keeps its place and tries again. The same request goes on.
+#[tokio::test]
+async fn foreign_job_holds() {
+    let resume = scope_resume();
+    let mut foreign = left_job(&resume);
+    foreign.input.auth_context.user_id = UserId::local(Ulid::from_bytes([9; 16]), test_realm_id());
+    let mut login = left_job(&resume);
+    login.input.auth_context.session = Some(aruna_core::structs::identity::auth::SessionRef {
+        sid: "earlier".to_string(),
+        kind: aruna_core::structs::identity::auth::SessionKind::Portal,
+        name: None,
+        via: None,
+    });
+    let same = left_job(&resume);
+    let cases = [
+        (foreign, false, false),
+        (login, false, false),
+        (same.clone(), true, false),
+        (same, false, true),
+    ];
+    for (job, plaintext, goes_on) in cases {
+        let mut rows = [&resume.job, &job]
+            .map(|job| blob_job_entry(job).unwrap())
+            .to_vec();
+        rows.extend(plaintext.then(|| plaintext_row(&job)));
+        let expected = (goes_on, [true, plaintext, goes_on]);
+        assert_eq!(leaves_version(&resume, rows).await, expected);
+    }
+    // A consent another user gave for the version is not the one of this copy.
+    let rows = [&resume.job, &left_job(&resume)].map(|job| blob_job_entry(job).unwrap());
+    let other = UserId::local(Ulid::from_bytes([9; 16]), test_realm_id());
+    let consent = consent_row(job_consent(&rows[1].1), other).unwrap();
+    let rows = [rows.to_vec(), vec![plaintext_row(&resume.job), consent]].concat();
+    assert_eq!(
+        leaves_version(&resume, rows).await,
+        (false, [true, true, false])
+    );
+}
+
+// Behind a job of another request, a copy that only waits for a key parks for it.
+#[test]
+fn blocked_wait_parks() {
+    let key = BucketKeyRef::new(Ulid::from_parts(70, 70), 2);
+    let waiting = Ok(ReplicationSuboperationResult::AwaitingKey(key));
+    let (mut op, _) = ended_window(&scope_resume(), waiting);
+    let blocked = IoResult::Child(ChildOutcome::new(Err::<(), _>(IoError::Unfinished)));
+    let Ok(Next::Done(result)) = op.next(blocked) else {
+        panic!("the copy ends");
+    };
+    assert!(!result.resumes);
+    assert_eq!(result.awaiting, vec![key]);
+}
+
+#[test]
+fn unreachable_target_waits() {
+    // A target that is out of reach fails every version, so the run keeps its place and its job
+    // backs off whole; one job for each version of the bucket would only fill the queue.
+    // A target that refuses every version, as with a full quota, is the same.
+    let full = || {
+        let refusal =
+            crate::replication::error::ReplicationError::ReplicationRejected("quota".into());
+        Err(ReplicateObjectError::ReplicationError(refusal))
+    };
+    let lost = ReplicateObjectError::Blob(BlobError::ConnectionFailed("down".to_string()));
+    let windows = [
+        (ended_window(&scope_resume(), Err(lost)), 1),
+        (ended_with(&scope_resume(), full(), full()), 2),
+    ];
+    for ((op, turn), failed) in windows {
+        assert_eq!(op.result.failed, failed);
+        assert!(!op.result.resumes);
+        assert_eq!(turn, Ok(Next::Done(op.result.clone())));
+    }
+    // One version it took means that only the refused one goes on as a job.
+    let (op, _) = ended_window(&scope_resume(), full());
+    assert!(op.result.resumes);
+}
+
+#[test]
+fn queued_version_stays() {
+    // The place and the jobs of the versions left before it are one write. A version that has a
+    // job in the queue keeps it.
+    let place = (
+        NODE_STATE_KEYSPACE,
+        Key::from(vec![1]),
+        Value::from(vec![2]),
+    );
+    let job = |id: u8| ("jobs", Key::from(vec![id]), Value::from(vec![id]));
+    let mut moved = MovePlaceOperation::new(place.clone(), vec![job(9), job(1), job(2)]);
+    assert_eq!(moved.transaction(), TransactionMode::Write);
+    let turn = moved.first();
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Read(rows))) if rows.len() == 6));
+    let (scope, queued) = (Some(job(9).2), Some(Value::from(vec![7])));
+    let turn = moved.next(IoResult::Values(vec![
+        scope, None, queued, None, None, None,
+    ]));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Delete(rows))) if rows.len() == 1));
+    assert_eq!(
+        moved.next(IoResult::Done),
+        Ok(Next::Call(IoCall::Write(vec![place, job(2)])))
+    );
+    assert_eq!(moved.next(IoResult::Done), Ok(Next::Done(())));
 }
 
 #[test]
 fn long_history_resumes() {
     // One key with more versions than the budget also goes on across runs.
-    let resume = ScopeResume {
-        row: b"resume".to_vec().into(),
-        job_id: Ulid::from_parts(5, 5),
-    };
+    let resume = scope_resume();
     let key = "dir/file.txt".to_string();
     let mut op = resumed_scope(ReplicateScopeTarget::Object { key: key.clone() }, &resume);
     op.next(row(Some(vec![2u8].into()))).unwrap();
@@ -750,10 +996,7 @@ async fn scope_caps_denied() {
     // Authorization-denied pages consume the same budget, and the run keeps the earlier place.
     let input = scope_input(ReplicateScopeTarget::Bucket);
     let (_directory, authorization) = source_auth(&input, false).await;
-    let resume = ScopeResume {
-        row: b"resume".to_vec().into(),
-        job_id: Ulid::from_parts(5, 5),
-    };
+    let resume = scope_resume();
     let mut op = ReplicateScopeOperation::new(input)
         .with_source_authorization(authorization)
         .with_resume(resume);
