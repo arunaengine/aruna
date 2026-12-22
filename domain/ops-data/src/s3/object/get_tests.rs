@@ -6,7 +6,7 @@
 use crate::connectors::repository::source_connector_key;
 use crate::s3::object::get::{
     AdvanceEnd, AdvanceReference, AdvanceStep, GetObjectError, GetObjectInput, GetObjectOperation,
-    GetObjectResult, GetObjectState, MAX_DRIFT_ATTEMPTS, MIN_ADVANCE_INTERVAL, Turn,
+    GetObjectResult, GetObjectState, HeldElsewhere, MAX_DRIFT_ATTEMPTS, MIN_ADVANCE_INTERVAL, Turn,
 };
 use crate::s3::usage::{RowChange, UsageCounterUpdate};
 use crate::transfer::read::GetRoutedOperation;
