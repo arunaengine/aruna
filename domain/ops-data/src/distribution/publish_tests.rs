@@ -202,15 +202,11 @@ fn head_outbox_atomic() {
     // The record and the publisher's replica share marker commit together.
     let share = aruna_core::structs::storage::usage::dirty_share_key(root().owner_group);
     assert_eq!(writes.last().unwrap().1.as_ref(), share);
-    // Nothing is published before the commit; the drain follows it.
-    let Ok(Next::Then { output, calls }) = operation.next(IoResult::Done) else {
-        panic!("expected the revision and the drain wake");
+    // The commit wakes no drain: its caller syncs the revision first.
+    let Ok(Next::Done(output)) = operation.next(IoResult::Done) else {
+        panic!("expected the revision alone");
     };
     assert_eq!(output.number, 1);
-    let [IoCall::Effect(wake)] = calls.as_slice() else {
-        panic!("expected one wake, got {calls:?}");
-    };
-    assert!(matches!(**wake, Effect::Task(_)));
 }
 
 /// The outbox record a publication of the create request writes.

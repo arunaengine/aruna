@@ -108,6 +108,9 @@ impl Watermark {
 pub(super) struct LifecycleCursors {
     marker: Option<Vec<u8>>,
     sweeps: BTreeMap<Ulid, BTreeMap<Ulid, Sweep>>,
+    /// Whether every fence committed before this pass is on disk. Not known after a start or a
+    /// failed pass, where the sync that belongs to a fence may be missing.
+    synced: bool,
 }
 
 /// One finished pass: when to look again, if work waits, and the cursors for the next.
@@ -144,6 +147,7 @@ pub(super) struct TendLifecycleOperation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PassStep {
     Scan,
+    Sync,
     DropMarker,
     Set,
     Settle,
@@ -168,6 +172,16 @@ impl Operation for TendLifecycleOperation {
     fn next(&mut self, result: IoResult) -> Passing {
         match self.step {
             PassStep::Scan => self.scanned(result),
+            PassStep::Sync => match outside_answer(result).and_then(IoResult::done) {
+                Ok(()) => {
+                    self.cursors.synced = true;
+                    self.next_set()
+                }
+                Err(error) => {
+                    warn!(%error, "Lifecycle work waits until its fences are on disk");
+                    self.finish(true)
+                }
+            },
             PassStep::DropMarker => {
                 result.child::<(), PurgeError>()?.ok();
                 self.next_set()
@@ -217,6 +231,11 @@ impl TendLifecycleOperation {
         self.cursors.marker = (self.rows.len() == SET_BATCH)
             .then(|| self.rows.back().map(|(key, _)| key.clone()))
             .flatten();
+        // An unchanged fence is stated without a sync of its own.
+        if !self.rows.is_empty() && !self.cursors.synced {
+            self.step = PassStep::Sync;
+            return Ok(Next::Call(outside_call(IoCall::Sync)));
+        }
         self.next_set()
     }
 
@@ -249,6 +268,7 @@ impl TendLifecycleOperation {
             Err(error) => {
                 warn!(%set_id, %error, "Distributed bucket lifecycle work failed; retrying");
                 self.waiting = true;
+                self.cursors.synced = false;
                 return self.next_set();
             }
         };
@@ -1512,11 +1532,9 @@ impl SetScope {
         }
     }
 
-    /// Changes the set's fence row; a lost conflict runs it again.
+    /// Changes the set's fence row and syncs a change others act on.
     fn fence(&self, change: FenceChange) -> IoCall {
-        let set_id = self.set_id;
-        let build = move || UpdateFenceOperation::new(set_id, change.clone());
-        IoCall::retry_with(build, &set_id.to_bytes())
+        IoCall::child(UpdateFenceOperation::new(self.set_id, change))
     }
 
     /// Clears what this node keeps of the set besides its bucket, within `pages`.
@@ -2738,7 +2756,9 @@ mod tests {
         let mut pass = TendLifecycleOperation::new(realm(), local, LifecycleCursors::default());
         assert!(matches!(pass.first(), Ok(Next::Call(_))));
         let rows = vec![(Key::from(key.clone()), Value::from(seen.clone()))];
-        let work = pass.next(IoResult::Page { rows, next: None });
+        let sync = pass.next(IoResult::Page { rows, next: None });
+        assert_eq!(sync, Ok(Next::Call(outside_call(IoCall::Sync))));
+        let work = pass.next(IoResult::Done);
         assert!(matches!(work, Ok(Next::Call(IoCall::Child(_)))));
         let settled = Worked {
             left: Left::Settled,
@@ -2898,8 +2918,8 @@ mod tests {
         let set_id = Ulid::from_bytes([1; 16]);
         let sweeps = BTreeMap::from([(set_id, Sweep::default())]);
         let cursors = LifecycleCursors {
-            marker: None,
             sweeps: BTreeMap::from([(set_id, sweeps)]),
+            ..LifecycleCursors::default()
         };
         let mut pass = TendLifecycleOperation::new(realm(), secret(1).public(), cursors);
         pass.current = Some((Vec::new(), Vec::new(), set_id));
@@ -2912,6 +2932,53 @@ mod tests {
             panic!("the last set ends the pass");
         };
         assert_eq!(done.cursors, LifecycleCursors::default());
+    }
+
+    // A fence whose sync failed or was cut off reads as unchanged later, so the first pass after a
+    // start or a failure syncs before it states anything, and the passes after it do not.
+    #[test]
+    fn unsynced_fence_unstated() {
+        let set_id = Ulid::from_bytes([1; 16]);
+        let ids = (realm(), secret(1).public());
+        let begin = |cursors| {
+            let mut pass = TendLifecycleOperation::new(ids.0, ids.1, cursors);
+            pass.first().unwrap();
+            let rows = vec![(Key::from(set_id.to_bytes().to_vec()), Value::from(vec![1]))];
+            let turn = pass.next(IoResult::Page { rows, next: None });
+            (pass, turn)
+        };
+        let sync = || Ok(Next::Call(outside_call(IoCall::Sync)));
+        let answer = |result: Result<IoResult, IoError>| {
+            IoResult::Child(aruna_core::calls::ChildOutcome::new(result))
+        };
+
+        let (mut refused, turn) = begin(LifecycleCursors::default());
+        assert_eq!(turn, sync());
+        let Ok(Next::Done(pass)) = refused.next(answer(Err(IoError::Unfinished))) else {
+            panic!("a failed sync ends the pass before any set");
+        };
+        assert_eq!(pass.poll, Some(LIFECYCLE_POLL));
+        assert_eq!(pass.cursors, LifecycleCursors::default());
+
+        let (mut first, turn) = begin(pass.cursors);
+        assert_eq!(turn, sync());
+        first.next(answer(Ok(IoResult::Done))).unwrap();
+        let waiting = Worked {
+            left: Left::Waiting,
+            budget: PURGE_PAGES,
+            sweeps: BTreeMap::new(),
+        };
+        let Ok(Next::Done(pass)) = first.set_worked(Ok(waiting)) else {
+            panic!("the last set ends the pass");
+        };
+
+        let (mut second, turn) = begin(pass.cursors);
+        assert_ne!(turn, sync(), "nothing is unsynced after a good pass");
+        assert_eq!(second.step, PassStep::Set);
+        let Ok(Next::Done(pass)) = second.set_worked(Err(failed("sync failed"))) else {
+            panic!("the last set ends the pass");
+        };
+        assert_eq!(begin(pass.cursors).1, sync());
     }
 
     #[test]

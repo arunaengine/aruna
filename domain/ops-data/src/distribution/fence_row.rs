@@ -1,5 +1,5 @@
-//! Changes a set's local fence row in one transaction. A write that read the row before
-//! conflicts with this commit, and a conflicted change is driven again.
+//! Changes a set's local fence row in one transaction and syncs a fence other nodes act on. A
+//! write that read the row before conflicts with this commit, and a conflicted change runs again.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -57,18 +57,62 @@ pub enum FenceError {
     Failed(String),
 }
 
-/// Applies one change to the fence row of `set_id` in one transaction and outputs the row as
-/// it is afterwards. A conflict with a write that read the row is driven again.
+/// Applies one change to the fence row of `set_id` and outputs the row as it is afterwards. A
+/// changed fence is on disk before the answer, since this node states it to others; an unchanged
+/// one, and a closed set nobody is told of, costs no sync.
 #[derive(Debug, PartialEq)]
 pub struct UpdateFenceOperation {
+    set_id: Ulid,
+    change: FenceChange,
+    /// The changed row, while it is synced.
+    syncing: Option<LocalFence>,
+}
+
+impl Operation for UpdateFenceOperation {
+    type Output = LocalFence;
+    type Error = FenceError;
+
+    fn first(&mut self) -> Result<Next<LocalFence>, FenceError> {
+        let (set_id, change) = (self.set_id, self.change.clone());
+        let build = move || WriteFenceOperation::new(set_id, change.clone());
+        Ok(Next::Call(IoCall::retry_with(build, &set_id.to_bytes())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<LocalFence>, FenceError> {
+        if let Some(fence) = self.syncing.take() {
+            result.done()?;
+            return Ok(Next::Done(fence));
+        }
+        let (fence, changed) = result.child::<(LocalFence, bool), FenceError>()??;
+        if !changed || self.change == FenceChange::Close {
+            return Ok(Next::Done(fence));
+        }
+        self.syncing = Some(fence);
+        Ok(Next::Call(IoCall::Sync))
+    }
+}
+
+impl UpdateFenceOperation {
+    pub fn new(set_id: Ulid, change: FenceChange) -> Self {
+        Self {
+            set_id,
+            change,
+            syncing: None,
+        }
+    }
+}
+
+/// Writes one change in one transaction and outputs the row and whether it changed.
+#[derive(Debug, PartialEq)]
+struct WriteFenceOperation {
     set_id: Ulid,
     change: FenceChange,
     /// The changed row, once it is being written.
     written: Option<LocalFence>,
 }
 
-impl UpdateFenceOperation {
-    pub fn new(set_id: Ulid, change: FenceChange) -> Self {
+impl WriteFenceOperation {
+    fn new(set_id: Ulid, change: FenceChange) -> Self {
         Self {
             set_id,
             change,
@@ -81,26 +125,26 @@ impl UpdateFenceOperation {
     }
 }
 
-impl Operation for UpdateFenceOperation {
-    type Output = LocalFence;
+impl Operation for WriteFenceOperation {
+    type Output = (LocalFence, bool);
     type Error = FenceError;
 
-    fn first(&mut self) -> Result<Next<LocalFence>, FenceError> {
+    fn first(&mut self) -> Result<Next<Self::Output>, FenceError> {
         let row = (DISTRIBUTION_FENCE_KEYSPACE, self.key());
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<LocalFence>, FenceError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, FenceError> {
         if let Some(fence) = self.written.take() {
             result.done()?;
-            return Ok(Next::Done(fence));
+            return Ok(Next::Done((fence, true)));
         }
         let value = result.values()?.into_iter().next().flatten();
         let failed =
             |error: aruna_core::errors::ConversionError| FenceError::Failed(error.to_string());
         let mut fence = LocalFence::decode(value.as_deref()).map_err(failed)?;
         if !self.change.apply(&mut fence) {
-            return Ok(Next::Done(fence));
+            return Ok(Next::Done((fence, false)));
         }
         let value = fence.to_bytes().map_err(failed)?;
         let mut writes = vec![(DISTRIBUTION_FENCE_KEYSPACE, self.key(), value.into())];
@@ -128,6 +172,7 @@ impl Operation for UpdateFenceOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aruna_core::calls::ChildOutcome;
     use aruna_core::types::Value;
 
     fn read(value: Option<&LocalFence>) -> IoResult {
@@ -138,6 +183,46 @@ mod tests {
         Ulid::from_bytes([1; 16])
     }
 
+    fn wrote(changed: bool) -> IoResult {
+        let answer = Ok::<_, FenceError>((LocalFence::default(), changed));
+        IoResult::Child(ChildOutcome::new(answer))
+    }
+
+    // Others act on a stated fence, so its change is on disk before this node can state it. An
+    // unchanged fence, and a closed set nobody is told of, pays for no sync.
+    #[test]
+    fn changed_fence_synced() {
+        let range = RangeFence {
+            range_id: Ulid::from_bytes([2; 16]),
+            transfer_id: Ulid::from_bytes([3; 16]),
+            epoch: 4,
+            since_ms: 0,
+            uploads_open: true,
+        };
+        let stated = [
+            FenceChange::Range {
+                fence: range.clone(),
+                copies: 2,
+            },
+            FenceChange::Uploads(range.range_id),
+            FenceChange::Delete([4; 32], vec![range.range_id]),
+        ];
+        let done = || Ok(Next::Done(LocalFence::default()));
+        for change in stated {
+            let mut update = UpdateFenceOperation::new(set(), change.clone());
+            assert!(matches!(update.first(), Ok(Next::Call(IoCall::Child(_)))));
+            assert_eq!(update.next(wrote(true)), Ok(Next::Call(IoCall::Sync)));
+            assert_eq!(update.next(IoResult::Done), done());
+
+            let mut unchanged = UpdateFenceOperation::new(set(), change);
+            unchanged.first().unwrap();
+            assert_eq!(unchanged.next(wrote(false)), done());
+        }
+        let mut closed = UpdateFenceOperation::new(set(), FenceChange::Close);
+        closed.first().unwrap();
+        assert_eq!(closed.next(wrote(true)), done());
+    }
+
     // A change is written in the transaction; the row is answered as it is afterwards.
     #[test]
     fn closes_open_set() {
@@ -145,7 +230,7 @@ mod tests {
             closed: true,
             ..LocalFence::default()
         };
-        let mut update = UpdateFenceOperation::new(set(), FenceChange::Close);
+        let mut update = WriteFenceOperation::new(set(), FenceChange::Close);
         assert_eq!(
             update.transaction(),
             aruna_core::operation::TransactionMode::Write
@@ -159,7 +244,7 @@ mod tests {
             update.next(read(None)),
             Ok(Next::Call(IoCall::Write(vec![write])))
         );
-        assert_eq!(update.next(IoResult::Done), Ok(Next::Done(closed)));
+        assert_eq!(update.next(IoResult::Done), Ok(Next::Done((closed, true))));
     }
 
     // An unchanged row is answered without a write.
@@ -172,9 +257,12 @@ mod tests {
             ..LocalFence::default()
         };
         let change = FenceChange::Delete(identity, vec![set()]);
-        let mut update = UpdateFenceOperation::new(set(), change);
+        let mut update = WriteFenceOperation::new(set(), change);
         update.first().unwrap();
-        assert_eq!(update.next(read(Some(&deleted))), Ok(Next::Done(deleted)));
+        assert_eq!(
+            update.next(read(Some(&deleted))),
+            Ok(Next::Done((deleted, false)))
+        );
     }
 
     // A range fenced anew resets its purge cursor in the fence's write; fencing it again for the
@@ -193,7 +281,7 @@ mod tests {
             fence: range.clone(),
             copies: 2,
         };
-        let mut update = UpdateFenceOperation::new(set(), change.clone());
+        let mut update = WriteFenceOperation::new(set(), change.clone());
         update.first().unwrap();
         let Ok(Next::Call(IoCall::Write(writes))) = update.next(read(None)) else {
             panic!("expected the fence write");
@@ -201,13 +289,16 @@ mod tests {
         let cursor: Key = PurgeCursor::key(set(), range_id).into();
         let reset = PurgeCursor::default().to_bytes().unwrap().into();
         assert_eq!(writes[1], (DISTRIBUTION_PURGE_KEYSPACE, cursor, reset));
-        let Ok(Next::Done(fenced)) = update.next(IoResult::Done) else {
+        let Ok(Next::Done((fenced, true))) = update.next(IoResult::Done) else {
             panic!("expected the fenced row");
         };
         assert_eq!(fenced.range(range_id), Some(&range));
-        let mut again = UpdateFenceOperation::new(set(), change);
+        let mut again = WriteFenceOperation::new(set(), change);
         again.first().unwrap();
-        assert_eq!(again.next(read(Some(&fenced))), Ok(Next::Done(fenced)));
+        assert_eq!(
+            again.next(read(Some(&fenced))),
+            Ok(Next::Done((fenced, false)))
+        );
     }
 
     // Fencing the set for its deletion restarts the purge of every named range once.
@@ -215,7 +306,7 @@ mod tests {
     fn delete_resets_purge() {
         let ranges = vec![Ulid::from_bytes([2; 16]), Ulid::from_bytes([3; 16])];
         let change = FenceChange::Delete([4; 32], ranges.clone());
-        let mut update = UpdateFenceOperation::new(set(), change);
+        let mut update = WriteFenceOperation::new(set(), change);
         update.first().unwrap();
         let Ok(Next::Call(IoCall::Write(writes))) = update.next(read(None)) else {
             panic!("expected the fence write");
@@ -231,10 +322,10 @@ mod tests {
     // The runner's conflict is a conflict to drive again; a failed decode is not.
     #[test]
     fn conflict_retried() {
-        assert!(UpdateFenceOperation::is_conflict(&IoError::Conflict.into()));
+        assert!(WriteFenceOperation::is_conflict(&IoError::Conflict.into()));
         let failed = FenceError::Failed("the fence row does not decode".to_string());
-        assert!(!UpdateFenceOperation::is_conflict(&failed));
-        let mut update = UpdateFenceOperation::new(set(), FenceChange::Uploads(set()));
+        assert!(!WriteFenceOperation::is_conflict(&failed));
+        let mut update = WriteFenceOperation::new(set(), FenceChange::Uploads(set()));
         update.first().unwrap();
         let garbage = IoResult::Values(vec![Some(vec![0xFF].into())]);
         assert!(matches!(update.next(garbage), Err(FenceError::Failed(_))));
