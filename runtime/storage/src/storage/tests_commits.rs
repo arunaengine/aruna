@@ -8,12 +8,13 @@ use std::pin::Pin;
 use aruna_core::effects::StorageEffect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
+use commonstorage::DatabaseKind;
 use tempfile::tempdir;
 use ulid::Ulid;
 
 use super::handle::{EffectHandle, StorageHandle, StorageReceivers};
 use super::persistence::{FjallPersistPolicy, probe};
-use super::tests::{poll_queued, worker};
+use super::tests::{every_kind, poll_queued, worker_on};
 use super::worker::{FjallStorage, SlowQueueAggregator};
 
 const SPACE: &str = "grouped";
@@ -91,9 +92,13 @@ fn committed(event: Event) -> u64 {
 // own answer, and a commit that lost a conflict to an earlier one of the group says so.
 #[tokio::test]
 async fn waiting_commits_group() {
+    every_kind(group_commits).await;
+}
+
+async fn group_commits(kind: DatabaseKind) {
     let dir = tempdir().unwrap();
     let (handle, receivers) = StorageHandle::new();
-    let mut storage = worker(&dir, &handle);
+    let mut storage = worker_on(kind, &dir, &handle);
     storage.persist_policy = FjallPersistPolicy::SyncAll;
     let node = (&handle, &receivers);
     let mut txns = Vec::new();
@@ -132,9 +137,13 @@ async fn waiting_commits_group() {
 // Nobody hears of a commit whose shared sync failed.
 #[tokio::test]
 async fn failed_sync_refuses() {
+    every_kind(fail_sync).await;
+}
+
+async fn fail_sync(kind: DatabaseKind) {
     let dir = tempdir().unwrap();
     let (handle, receivers) = StorageHandle::new();
-    let mut storage = worker(&dir, &handle);
+    let mut storage = worker_on(kind, &dir, &handle);
     storage.persist_policy = FjallPersistPolicy::SyncAll;
     let node = (&handle, &receivers);
     let txns = [
@@ -159,9 +168,13 @@ async fn failed_sync_refuses() {
 // A commit never overtakes an effect of its own transaction that waits before it.
 #[tokio::test]
 async fn commit_follows_writes() {
+    every_kind(commit_after_write).await;
+}
+
+async fn commit_after_write(kind: DatabaseKind) {
     let dir = tempdir().unwrap();
     let (handle, receivers) = StorageHandle::new();
-    let mut storage = worker(&dir, &handle);
+    let mut storage = worker_on(kind, &dir, &handle);
     storage.persist_policy = FjallPersistPolicy::SyncAll;
     let node = (&handle, &receivers);
     let own = begin(&mut storage, node).await;
@@ -187,9 +200,20 @@ async fn commit_follows_writes() {
 // Buffered commits do not wait for the disk, so nothing is reordered for them.
 #[tokio::test]
 async fn buffered_keeps_order() {
+    every_kind(async |kind| keep_order(kind, FjallPersistPolicy::Buffer).await).await;
+}
+
+// Sharing cheap syncs gains nothing, so nothing is reordered for them either.
+#[tokio::test]
+async fn cheap_keeps_order() {
+    keep_order(DatabaseKind::Memory, FjallPersistPolicy::SyncAll).await;
+}
+
+async fn keep_order(kind: DatabaseKind, policy: FjallPersistPolicy) {
     let dir = tempdir().unwrap();
     let (handle, receivers) = StorageHandle::new();
-    let mut storage = worker(&dir, &handle);
+    let mut storage = worker_on(kind, &dir, &handle);
+    storage.persist_policy = policy;
     let node = (&handle, &receivers);
     let txns = [
         begin(&mut storage, node).await,

@@ -3,12 +3,12 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::handle::StorageHandle;
-use super::tests::{commit_transaction, start_write_transaction};
-use super::worker::FjallStorage;
+use super::tests::{commit_transaction, every_kind, open_kind, start_write_transaction};
 use aruna_core::effects::{IterEnd, IterStart, StorageEffect};
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
 use byteview::ByteView;
+use commonstorage::DatabaseKind;
 use tempfile::tempdir;
 use ulid::Ulid;
 
@@ -63,8 +63,12 @@ async fn read(
 
 #[tokio::test]
 async fn honours_both_bounds() {
+    every_kind(read_bounds).await;
+}
+
+async fn read_bounds(kind: DatabaseKind) {
     let dir = tempdir().unwrap();
-    let handle = FjallStorage::open(dir.path().to_str().unwrap()).unwrap();
+    let handle = open_kind(kind, dir.path());
     put(&handle, &["a", "b", "c", "d", "e"], None).await;
     let all = (100, usize::MAX);
 
@@ -111,8 +115,12 @@ async fn honours_both_bounds() {
 
 #[tokio::test]
 async fn stops_at_budgets() {
+    every_kind(read_budgets).await;
+}
+
+async fn read_budgets(kind: DatabaseKind) {
     let dir = tempdir().unwrap();
-    let handle = FjallStorage::open(dir.path().to_str().unwrap()).unwrap();
+    let handle = open_kind(kind, dir.path());
     put(&handle, &["a", "b", "c", "d"], None).await;
     let end = IterEnd::Before(key("z"));
 
@@ -169,8 +177,12 @@ async fn stops_at_budgets() {
 /// aborted by unrelated writes behind its page end.
 #[tokio::test]
 async fn tracks_only_interval() {
+    every_kind(track_interval).await;
+}
+
+async fn track_interval(kind: DatabaseKind) {
     let dir = tempdir().unwrap();
-    let handle = FjallStorage::open(dir.path().to_str().unwrap()).unwrap();
+    let handle = open_kind(kind, dir.path());
     put(&handle, &["a", "b", "c"], None).await;
 
     let page = start_write_transaction(&handle).await;

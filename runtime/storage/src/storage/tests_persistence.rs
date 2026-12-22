@@ -2,26 +2,28 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::persistence::FjallPersistPolicy;
 use super::tests::{
-    assert_read_result, assert_write_result, commit_transaction, start_write_transaction,
+    assert_read_result, assert_write_result, commit_transaction, every_kind, open_kind,
+    start_write_transaction,
 };
-use super::worker::FjallStorage;
 use aruna_core::effects::StorageEffect;
-use std::{env, process::Command};
+use commonstorage::DatabaseKind;
+use std::{env, path::Path, process::Command};
 use tempfile::tempdir;
 
 const RESTART_PATH_ENV: &str = "ARUNA_STORAGE_RESTART_CHILD_PATH";
 const RESTART_MODE_ENV: &str = "ARUNA_STORAGE_RESTART_CHILD_MODE";
+const RESTART_KIND_ENV: &str = "ARUNA_STORAGE_RESTART_CHILD_KIND";
 const RESTART_CHILD_TEST: &str = "storage::tests_persistence::persistence_restart_child";
 
-fn run_restart_child(mode: &str, path: &str) {
+fn run_restart_child(mode: &str, kind: DatabaseKind, path: &Path) {
     let status = Command::new(env::current_exe().expect("test binary path"))
         .arg(RESTART_CHILD_TEST)
         .arg("--exact")
         .arg("--nocapture")
         .env(RESTART_PATH_ENV, path)
         .env(RESTART_MODE_ENV, mode)
+        .env(RESTART_KIND_ENV, kind.label())
         .status()
         .expect("restart child process should run");
 
@@ -34,11 +36,12 @@ fn persistence_restart_child() {
         return;
     };
     let path = env::var(RESTART_PATH_ENV).expect("restart child path");
+    let kind = env::var(RESTART_KIND_ENV).expect("restart child database");
+    let kind: DatabaseKind = kind.parse().expect("restart child database is known");
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
 
     runtime.block_on(async {
-        let handle = FjallStorage::open_with_policy(&path, FjallPersistPolicy::Buffer)
-            .expect("storage opens in restart child");
+        let handle = open_kind(kind, Path::new(&path));
 
         match mode.as_str() {
             "write" => {
@@ -79,12 +82,14 @@ fn persistence_restart_child() {
 
 #[tokio::test]
 async fn buffered_write_survives() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().to_str().unwrap();
+    every_kind(restart_after_write).await;
+}
 
-    run_restart_child("write", path);
-    let handle = FjallStorage::open_with_policy(path, FjallPersistPolicy::Buffer)
-        .expect("storage reopens after restart");
+async fn restart_after_write(kind: DatabaseKind) {
+    let dir = tempdir().unwrap();
+
+    run_restart_child("write", kind, dir.path());
+    let handle = open_kind(kind, dir.path());
 
     assert_read_result(
         handle
@@ -101,12 +106,14 @@ async fn buffered_write_survives() {
 
 #[tokio::test]
 async fn buffered_commit_survives() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().to_str().unwrap();
+    every_kind(restart_after_commit).await;
+}
 
-    run_restart_child("transaction", path);
-    let handle = FjallStorage::open_with_policy(path, FjallPersistPolicy::Buffer)
-        .expect("storage reopens after restart");
+async fn restart_after_commit(kind: DatabaseKind) {
+    let dir = tempdir().unwrap();
+
+    run_restart_child("transaction", kind, dir.path());
+    let handle = open_kind(kind, dir.path());
 
     assert_read_result(
         handle

@@ -8,12 +8,14 @@ use std::thread;
 use aruna_core::effects::StorageEffect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
+use commonstorage::DatabaseKind;
 use tempfile::tempdir;
 use ulid::Ulid;
 
 use super::handle::StorageHandle;
 use super::lifecycle::SLOW_CALL;
 use super::persistence::FjallPersistPolicy;
+use super::tests::database;
 use super::worker::{FjallStorage, PoolItem, Store, Txn};
 
 const SPACE: &str = "pooled_reads";
@@ -43,11 +45,7 @@ type Held = crossfire::MRx<crossfire::mpmc::Array<PoolItem>>;
 
 /// A worker whose foreground and bulk read pools are queues the test takes reads from.
 fn held_pools(path: &Path) -> (Store, StorageHandle, [Held; 2], thread::JoinHandle<()>) {
-    let db = fjall::OptimisticTxDatabase::builder(path)
-        .manual_journal_persist(true)
-        .open()
-        .unwrap();
-    let store = Store::new(db);
+    let store = Store::new(database(DatabaseKind::Fjall, path));
     let (handle, receivers) = StorageHandle::new();
     let policy = FjallPersistPolicy::default();
     let mut storage = FjallStorage::new(store.clone(), policy, &handle, SLOW_CALL, (0, 0));
