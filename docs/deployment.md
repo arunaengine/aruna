@@ -620,10 +620,10 @@ docker exec -e ARUNA_TOKEN aruna /run/aruna-doctor iroh check
 unset ARUNA_TOKEN
 ```
 
-The image also ships `/run/iroh-doctor`. Its `relay-urls` command currently fails for every relay
-with `No rustls crypto provider configured`
-([#758](https://github.com/arunaengine/aruna/issues/758)); use `aruna-doctor iroh check` until that
-is fixed.
+The image also ships `/run/iroh-doctor` for diagnostics without a node:
+`docker exec aruna /run/iroh-doctor relay-urls` measures the public relays. It is built from an
+upstream revision after release `0.101.0`, whose `relay-urls` command fails for every relay with
+`No rustls crypto provider configured`.
 
 ## Persistent directories, backups, and upgrades
 
@@ -901,13 +901,13 @@ Startup enforces a few rules on `backends.toml`:
 - `[compute.<name>]` sections are rejected at startup; configure compute via `ARUNA_COMPUTE_*`
   variables instead.
 
+A node starts without an S3 backend it cannot reach. It reports the backend as unavailable, checks it
+every 30 seconds and creates its multipart bucket once it answers.
+
 ```toml
 [backend.default]
 type = "filesystem"
 default = true
-A node starts without an S3 backend it cannot reach. It reports the backend as unavailable, checks it
-every 30 seconds and creates its multipart bucket once it answers.
-
 class = "standard"
 root = "/blobs"
 multipart_bucket = "uploaded-parts"
@@ -1146,13 +1146,6 @@ Port `3002` (loopback only, unauthenticated) exposes three HTTP endpoints:
 - `GET /readyz` (`/ready`), returning `200` once storage, network, and listeners are ready
 - `GET /metrics` for Prometheus scraping
 
-The SMB and NFS servers and the peer transport add these metric families. Every label value comes
-from a fixed set, never from a user, share, path, host or peer id. The status `retry_later` marks an
-answer that asks the client to try again, such as a principal over its work limit, so
-`server_error` holds real faults only.
-
-| Family | Type | Labels | Counts |
-| --- | --- | --- | --- |
 ### Failing health check
 
 `/healthz` answers `503` only for a storage fault that lasts until the node restarts. The body names
@@ -1176,6 +1169,13 @@ on `/healthz` and restart the node yourself.
 
 ### Metrics
 
+The SMB and NFS servers and the peer transport add these metric families. Every label value comes
+from a fixed set, never from a user, share, path, host or peer id. The status `retry_later` marks an
+answer that asks the client to try again, such as a principal over its work limit, so
+`server_error` holds real faults only.
+
+| Family | Type | Labels | Counts |
+| --- | --- | --- | --- |
 | `aruna_smb_requests_total` | counter | `command`, `status` | SMB requests that reached dispatch; `status` is `success`, `client_error`, `access_denied`, `server_error`, `retry_later` or `cancelled` |
 | `aruna_smb_request_duration_seconds` | histogram | `command` | Time from an SMB request to its answer |
 | `aruna_smb_sessions_total` | counter | `outcome` | Session setups: `opened`, or refused as `bad_credentials`, `invalid_request`, `unsupported`, `unknown_session`, `retry_later`, `server_error` or `closed` (mostly the handshake rate limit) |
