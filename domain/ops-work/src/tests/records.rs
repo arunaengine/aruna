@@ -105,46 +105,60 @@ impl Family {
     }
 
     /// The realm after a cutover moved the family's bucket from the `old` nodes to the `new` ones.
+    /// A second call adds the cutover after it.
     pub fn moved(mut self, old: &[u8], new: &[u8]) -> Self {
         let nodes = |seeds: &[u8]| seeds.iter().map(|seed| node(*seed)).collect::<Vec<_>>();
         let (strategy_id, shard) = (self.placement.strategy_id, self.placement.shard);
-        let mut map = self.config.freeze_map(2);
+        let turn = self.config.placement_transitions.len() as u64;
+        let epoch = turn + 2;
+        let mut map = self.config.freeze_map(epoch);
         (map.nodes).retain(|entry| nodes(new).contains(&entry.node_id));
         self.config.candidate_maps.push(map);
         let activation = (self.config.placement_activations.iter_mut())
             .find(|entry| entry.strategy_id == strategy_id && entry.shard == shard)
             .expect("the bucket is activated");
-        activation.activation_epoch = 2;
-        activation.candidate_map_epoch = 2;
+        activation.activation_epoch = epoch;
+        activation.candidate_map_epoch = epoch;
         let mut transition = PlacementTransition::new(TransitionPlan {
-            transition_id: CUTOVER,
+            transition_id: Ulid(CUTOVER.0 + u128::from(turn)),
             strategy_id,
             buckets: vec![BucketPlan {
                 bucket: shard,
                 old_holders: nodes(old),
                 target_holders: nodes(new),
-                predecessor_epoch: 1,
+                predecessor_epoch: epoch - 1,
             }],
-            target_map_epoch: 2,
+            target_map_epoch: epoch,
             limits: Default::default(),
             created_by: node(1),
             created_at_ms: 1,
         });
         transition.completed.push(BucketCompletion {
             bucket: shard,
-            completed_at_ms: CUTOVER_MS,
+            completed_at_ms: CUTOVER_MS + turn,
         });
         self.config.placement_transitions.push(transition);
         self
     }
 
-    /// The realm after node `seed` reported the moved bucket drained.
+    /// The realm after node `seed` reported the bucket drained in every cutover that took it away.
     pub fn drained(mut self, seed: u8) -> Self {
-        let report = BucketDrain {
-            bucket: self.placement.shard,
-            reported_by: node(seed),
-        };
-        self.config.placement_transitions[0].drained.push(report);
+        let shard = self.placement.shard;
+        for transition in &mut self.config.placement_transitions {
+            if transition.departing_holders(shard).contains(&node(seed)) {
+                transition.drained.push(BucketDrain {
+                    bucket: shard,
+                    reported_by: node(seed),
+                });
+            }
+        }
+        self
+    }
+
+    /// The realm after node `seed` left it.
+    pub fn without(mut self, seed: u8) -> Self {
+        let left = node(seed).to_string();
+        self.config.nodes.retain(|entry| entry.node_id != left);
         self
     }
 

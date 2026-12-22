@@ -1251,3 +1251,21 @@ fn cutover_seen_first() {
     config.placement_transitions[0].completed.clear();
     assert!(!left(&config, cutover, 1));
 }
+
+#[test]
+fn late_holder_unowed() {
+    // A former holder stays a member until it reports drained, but past its grace no write waits
+    // for it. One that holds the bucket again is owed every write.
+    use crate::structs::placement::transition::TRANSITION_GRACE_MS;
+    let (config, placement) = cut_over(&[9], &[3]);
+    let graced = bucket_membership(&config, &placement, 9);
+    assert!(graced.receivers.contains(&node(9)));
+    let late = bucket_membership(&config, &placement, 9 + TRANSITION_GRACE_MS);
+    assert!(late.members.contains(&node(9)) && late.publishers.contains(&node(9)));
+    assert!(!late.receivers.contains(&node(9)));
+    assert_eq!(late.receivers, resolve_shard_holders(&config, &placement));
+
+    let (returned, placement) = cut_over(&[1], &[3]);
+    let late = bucket_membership(&returned, &placement, 9 + TRANSITION_GRACE_MS);
+    assert!(late.receivers.contains(&node(1)));
+}

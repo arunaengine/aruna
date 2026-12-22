@@ -419,3 +419,31 @@ fn inherited_family_asked() {
     assert!(!ask.may_add(&view, &[spec_by(3, later)]));
     assert!(!ask.may_add(&view, &[]));
 }
+
+/// The question of node 5, the only holder after two complete cutovers, about the family.
+fn asking_last(family: &Family) -> Option<AskFormerOperation> {
+    let ids = (family.submission_id, None);
+    AskFormerOperation::new(&family.config, node(5), ids, &BTreeMap::new(), 5)
+}
+
+// The holder after two cutovers asks the former holders of both. One that died in the first
+// leaves every answer open until it leaves the realm; one that handed over is not asked again.
+#[test]
+fn dead_holder_blocks() {
+    let realm = || {
+        let family = Family::with_local([68; 32], Some(node(5)));
+        family.moved(&[1, 2], &[3]).drained(1).moved(&[3], &[5])
+    };
+    let later = ulid::Ulid(CUTOVER.0 + 1);
+    let nothing = || peer_answer(node(3), &page_of(&[], false));
+    let mut ask = asking_last(&realm()).expect("a question");
+    assert_eq!(question(ask.first()), (node(3), Some(later)));
+    assert_eq!(question(ask.next(nothing())), (node(2), Some(CUTOVER)));
+    let lost = failed_answer(node(2), PeerRequestError::TimedOut);
+    assert_eq!(ask.next(lost), Ok(Next::Done(false)));
+
+    let mut ask = asking_last(&realm().without(2)).expect("a question");
+    assert_eq!(question(ask.first()), (node(3), Some(later)));
+    assert_eq!(ask.next(nothing()), Ok(Next::Done(true)));
+    assert!(asking_last(&realm().without(2).drained(3)).is_none());
+}

@@ -301,9 +301,6 @@ fn overlay_placement_transitions(
             initialized.push((strategy_id, strategy.shard_count, *epoch));
         }
     }
-    // Transition order is the id order: a successor is admitted only once its
-    // predecessor is terminal, so the chain replays the same way everywhere.
-    transitions.sort_by_key(|transition| transition.plan.transition_id);
     for (strategy_id, shard_count, epoch) in initialized {
         for shard in 0..shard_count {
             let mut activation = PlacementActivation {
@@ -313,13 +310,16 @@ fn overlay_placement_transitions(
                 candidate_map_epoch: epoch,
                 transition_id: None,
             };
-            for transition in transitions
-                .iter()
+            // The chain follows the epoch each plan moves the bucket from. Issuers' clocks differ,
+            // so a successor may carry the smaller id; ids only rank the rivals of one epoch.
+            let mut chain: Vec<_> = (transitions.iter())
                 .filter(|transition| transition.plan.strategy_id == strategy_id)
-            {
-                let Some(bucket_plan) = transition.plan.bucket_plan(shard) else {
-                    continue;
-                };
+                .filter_map(|transition| Some((transition.plan.bucket_plan(shard)?, transition)))
+                .collect();
+            chain.sort_by_key(|(bucket, transition)| {
+                (bucket.predecessor_epoch, transition.plan.transition_id)
+            });
+            for (bucket_plan, transition) in chain {
                 // Predecessor gate: a plan derived from another activation epoch never applies to this bucket, in any
                 // replay order, so concurrent same-base plans cannot chain (see BucketPlan).
                 if bucket_plan.predecessor_epoch != activation.activation_epoch {
