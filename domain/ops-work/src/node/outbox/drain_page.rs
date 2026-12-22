@@ -480,10 +480,10 @@ impl DrainPageOperation {
                     continue;
                 }
                 let bucket = bucket_membership(&config, &record.placement, self.now_ms);
-                if !bucket.receivers.is_empty() {
+                if !resolve_shard_holders(&config, &record.placement).is_empty() {
                     record.peers = bucket.receivers;
                 } else if !bucket.members.is_empty() {
-                    // Only former holders past their grace are known: the write waits for a holder.
+                    // Only nodes of a move are known, maybe just this one: the write waits.
                     unknown.push(*topic);
                 }
             }
@@ -722,7 +722,9 @@ mod tests {
         let mut unknown = family.config.clone();
         unknown.snapshot_candidate_map();
         unknown.placement_activations.clear();
-        assert_eq!(peers(&unknown, late), (all, true));
+        for now_ms in [CUTOVER_MS, late] {
+            assert_eq!(peers(&unknown, now_ms), (all.clone(), true));
+        }
     }
 
     // An empty page at the tail ends the rotation.
