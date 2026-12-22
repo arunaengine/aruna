@@ -266,10 +266,10 @@ pub enum GetObjectError {
     /// The linked file at the version's path no longer holds the bytes the version recorded.
     #[error("The stored file changed outside Aruna and no longer holds this version's bytes.")]
     FileChanged,
-    /// Policy-covered content the holders will not serve to a device, which is
     /// The bytes are on a backend this node does not have configured.
     #[error("The object bytes are on the storage backend {0}, which this node does not provide.")]
     BackendMissing(BackendRef),
+    /// Policy-covered content the holders will not serve to a device, which is
     /// never a legal destination for governed data. Terminal: the S3 answer is
     /// an honest 403, not a fault a retry could clear.
     #[error("Governed content is not available on a user node.")]
@@ -557,7 +557,6 @@ impl GetObjectOperation {
         }
     }
 
-    fn lookup_error(error: LookupError) -> GetObjectError {
     fn backend_missing(&self) -> GetObjectError {
         match self.location.as_ref() {
             Some(location) => GetObjectError::BackendMissing(location.backend.clone()),
@@ -565,6 +564,7 @@ impl GetObjectOperation {
         }
     }
 
+    fn lookup_error(error: LookupError) -> GetObjectError {
         match error {
             LookupError::Conversion(err) => GetObjectError::ConversionError(err),
             LookupError::Managed(err) => GetObjectError::ManagedCopyError(err),
@@ -1166,6 +1166,7 @@ impl GetObjectOperation {
                 self.effect(GetObjectState::GetBlob, Effect::blob(read_effect))
             }
             Ok(BlobEvent::Error(BlobError::BucketKey(error))) => Err(locked(error)),
+            Ok(BlobEvent::Error(BlobError::UnknownBackend(_))) => Err(self.backend_missing()),
             Ok(BlobEvent::Error(_)) => Err(GetObjectError::GetObjectFailed),
             Ok(other) => {
                 let other = Event::blob(other);
@@ -1184,7 +1185,6 @@ impl GetObjectOperation {
                 if Some(lease.key) == location.format.bucket_key()
                     && lease.archive == ArchiveKey::of(&location) =>
             {
-            Ok(BlobEvent::Error(BlobError::UnknownBackend(_))) => Err(self.backend_missing()),
                 lease
             }
             // A locked key stays typed: `BucketKeyError::Locked` names the bucket.
@@ -1193,6 +1193,9 @@ impl GetObjectOperation {
             }
             Ok(BlobEvent::Error(BlobError::BucketKey(error))) => {
                 return Err(locked(error));
+            }
+            Ok(BlobEvent::Error(BlobError::UnknownBackend(_))) => {
+                return Err(self.backend_missing());
             }
             Ok(BlobEvent::Error(_)) => return Err(GetObjectError::GetObjectFailed),
             Ok(other) => {
@@ -1212,9 +1215,6 @@ impl GetObjectOperation {
         self.effect(GetObjectState::GetBlob, Effect::blob(read))
     }
 
-            Ok(BlobEvent::Error(BlobError::UnknownBackend(_))) => {
-                return Err(self.backend_missing());
-            }
     /// An encrypting bucket gates plaintext of every version, not only of sealed copies.
     fn read_reference(&mut self) -> Turn {
         if self.reference_access.is_none() {
@@ -1594,6 +1594,9 @@ impl GetObjectOperation {
             Ok(BlobEvent::Error(BlobError::FileChanged)) => {
                 return Err(GetObjectError::FileChanged);
             }
+            Ok(BlobEvent::Error(BlobError::UnknownBackend(_))) => {
+                return Err(self.backend_missing());
+            }
             Ok(blob) => {
                 return Err(
                     self.unexpected("Event::Blob(BlobEvent::ReadFinished)", Event::blob(blob))
@@ -1618,9 +1621,6 @@ impl GetObjectOperation {
             source_metadata: None,
             source_binding: self.source_binding.clone(),
             last_refresh: None,
-            Ok(BlobEvent::Error(BlobError::UnknownBackend(_))) => {
-                return Err(self.backend_missing());
-            }
             version_id: self.resolved_version_id.or(self.input.version_id),
             resolved_version_id: self.resolved_version_id,
             resolved_range: self.resolved_range.clone(),
