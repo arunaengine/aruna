@@ -426,6 +426,23 @@ pub fn actor(node_id: NodeId) -> Actor {
     }
 }
 
+/// Stores this realm config in place of the one a context holds.
+pub async fn store_config(storage: &StorageHandle, config: &RealmConfigDocument) {
+    let target = DocumentTarget::RealmConfig { realm_id: REALM };
+    let value = config.to_bytes(&actor(node(1))).expect("config encodes");
+    let write = StorageEffect::Write {
+        key_space: target.storage_keyspace(),
+        key: target.storage_key(),
+        value: value.into(),
+        txn_id: None,
+    };
+    let event = storage.send_effect(Effect::Storage(write)).await;
+    assert!(matches!(
+        event,
+        Event::Storage(StorageEvent::WriteResult { .. })
+    ));
+}
+
 /// One storage-backed context holding this realm config, so operations that
 /// resolve the family view run against real rows.
 pub async fn context(config: &RealmConfigDocument, publisher: NodeId) -> (TempDir, DriverContext) {
