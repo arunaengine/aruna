@@ -426,12 +426,13 @@ impl IncomingVersionOperation {
         }
     }
 
-    /// The generation the version was written as, kept inside a distributed bucket whether
-    /// or not it is the current version; an ordinary bucket keeps 0.
+    /// The generation the version was written as, kept whether or not it is the current version.
+    /// An ordinary bucket orders a current version by the generation its head compares with.
     pub(super) fn version_generation(&self) -> u64 {
+        let current = self.manifest.current_version_generation;
         match (self.destination_bound, self.manifest.version_generation) {
-            (false, _) => 0,
-            (true, 0) => self.manifest.current_version_generation.unwrap_or_default(),
+            (false, generation) => current.unwrap_or(generation),
+            (true, 0) => current.unwrap_or_default(),
             (true, generation) => generation,
         }
     }

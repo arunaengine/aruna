@@ -357,6 +357,7 @@ fn sized_delete_op() -> DeleteObjectOperation {
     op.incarnation = Some(INCARNATION);
     op.target_version = Some(VersionSummary {
         version_id,
+        commit_order: (OriginalEpoch::default(), 0, version_id),
         materialized_hash: Some([4u8; 32]),
         logical_size: None,
         referenced: false,
@@ -575,6 +576,36 @@ fn rewrites_current_pointer() {
     );
     // The surviving version is a marker, so the head carries no live object identity.
     assert_eq!(head.life_id, None);
+}
+
+// Removing a delete marker brings back the version committed last, also when its id was minted
+// before an older commit's; versions without a recorded commit order count as the oldest.
+#[test]
+fn undelete_follows_commits() {
+    let user_id = test_user_id();
+    let marker = Ulid::from_bytes([1u8; 16]);
+    let (early, late) = (Ulid::from_bytes([2u8; 16]), Ulid::from_bytes([3u8; 16]));
+    let unrecorded = Ulid::from_bytes([9u8; 16]);
+    let row = |version_id: Ulid, generation: u64| {
+        let version = BlobVersion::deleted(SystemTime::UNIX_EPOCH, user_id);
+        let version = version.with_generation(generation);
+        let key = VersionKey::new("bucket", "key", version_id);
+        let value = version.to_bytes().unwrap().into();
+        (key.to_bytes().unwrap().into(), value)
+    };
+    let mut op = delete_until_lookup(marker, user_id);
+    op.next(head_answer(marker)).unwrap();
+    let rows = vec![row(marker, 20), row(early, 19), row(late, 18)];
+    let next = VersionKey::new("bucket", "key", late).to_bytes().unwrap();
+    let next = Some(next.into());
+    op.next(IoResult::Page { rows, next }).unwrap();
+    let rows = vec![row(unrecorded, 0)];
+    let written = call(op.next(IoResult::Page { rows, next: None }));
+    let IoCall::Write(rows) = &written else {
+        panic!("expected blob head write, got {written:?}");
+    };
+    let head = CurrentVersionPointer::from_bytes(rows[0].2.as_ref()).unwrap();
+    assert_eq!(head, CurrentVersionPointer::new_with_generation(early, 21));
 }
 
 #[test]

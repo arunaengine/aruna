@@ -583,8 +583,8 @@ pub fn route(
         .collect())
 }
 
-/// Stamps the head generation and the coordinator's epoch a version is written as, inside a
-/// distributed bucket only.
+/// Stamps the head generation a version is written as and, inside a distributed bucket only,
+/// the coordinator's epoch and the identity.
 pub fn stamp_version(
     version: BlobVersion,
     binding: Option<&DistributionBinding>,
@@ -599,7 +599,7 @@ pub fn stamp_version(
                 .with_epoch(epoch)
                 .with_identity(identity)
         }
-        None => version,
+        None => version.with_generation(generation),
     }
 }
 

@@ -1147,12 +1147,13 @@ fn epoch_needs_binding() {
 
 #[test]
 fn history_keeps_generation() {
-    // A historical version keeps the generation it was written as inside a distributed bucket.
-    let stored = |bound: bool| {
+    // A historical version keeps the generation it was written as, so it sorts below the head
+    // wherever it arrives; an ordinary bucket orders a current one as its head compares.
+    let stored = |bound: bool, current: Option<u64>| {
         let mut manifest = make_reference_manifest();
         manifest.writer_auth_context = None;
-        manifest.current_version = false;
-        manifest.current_version_generation = None;
+        manifest.current_version = current.is_some();
+        manifest.current_version_generation = current;
         manifest.version_generation = 5;
         let mut op = IncomingVersionOperation::new(
             Ulid::from_parts(12, 12),
@@ -1166,7 +1167,24 @@ fn history_keeps_generation() {
         let (_, _, value) = &written(&effects)[0];
         BlobVersion::from_bytes(value.as_ref()).unwrap().generation
     };
-    assert_eq!((stored(false), stored(true)), (0, 5));
+    assert_eq!((stored(false, None), stored(true, None)), (5, 5));
+    assert_eq!((stored(false, Some(8)), stored(true, Some(8))), (8, 5));
+}
+
+// Two nodes may order the same ordinary version differently; it still is the same version.
+#[test]
+fn ordinary_generation_ignored() {
+    let (manifest, _, publisher) = advance_fixture();
+    let op = advance_operation(manifest, publisher);
+    let incoming = op.reference_version().unwrap();
+    let unstamped = incoming.clone().with_generation(0);
+    assert_ne!(incoming.generation, 0);
+    assert!(super::same_reference(&unstamped, &incoming));
+    let member = |generation| {
+        let version = incoming.clone().with_epoch(OriginalEpoch(3));
+        version.with_generation(generation)
+    };
+    assert!(!super::same_reference(&member(1), &member(2)));
 }
 
 #[test]

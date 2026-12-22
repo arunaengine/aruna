@@ -699,8 +699,8 @@ impl DeleteObjectOperation {
         self.call(DeleteObjectState::ReadAllVersions, page)
     }
 
-    /// Keeps the newest version other than the target, page by page; the last page replaces
-    /// the head with it.
+    /// Keeps the version committed last other than the target, page by page; the last page
+    /// replaces the head with it.
     fn versions_read(&mut self, (values, next): (Vec<(Key, Value)>, Option<Key>)) -> Turn {
         let target_version_id = self.target_id()?;
         // An unreadable surviving version stops the delete, so no older head replaces it.
@@ -720,7 +720,9 @@ impl DeleteObjectOperation {
             .collect::<Result<Vec<_>, ConversionError>>()?;
         let newest = remaining.into_iter().flatten();
         let kept = self.latest_remaining.take();
-        self.latest_remaining = newest.chain(kept).max_by_key(|summary| summary.version_id);
+        self.latest_remaining = newest
+            .chain(kept)
+            .max_by_key(|summary| summary.commit_order);
         if next.is_some() {
             return self.scan_versions(next);
         }
@@ -1347,6 +1349,7 @@ impl DeleteObjectOperation {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct VersionSummary {
     version_id: Ulid,
+    commit_order: (OriginalEpoch, u64, Ulid),
     materialized_hash: Option<[u8; 32]>,
     logical_size: Option<u64>,
     referenced: bool,
@@ -1369,6 +1372,7 @@ impl VersionSummary {
         };
         Self {
             version_id,
+            commit_order: version.commit_order(version_id),
             materialized_hash,
             logical_size,
             referenced,

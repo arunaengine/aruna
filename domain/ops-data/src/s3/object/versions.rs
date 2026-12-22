@@ -20,6 +20,7 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::listing::{ListVersionsItem, ListVersionsResult};
 use aruna_core::types::{Key, Value};
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::time::SystemTime;
 use thiserror::Error;
@@ -394,15 +395,17 @@ impl ListVersionsOperation {
             return self.issue_version_iter(&key);
         }
 
-        // Versions arrive oldest -> newest; sort by stored timestamp so
-        // same-millisecond ULIDs cannot hide the current head.
+        // The current version is first, the others follow newest commit first. An id may be
+        // minted long before its version commits; rows of one generation order by timestamp.
         let mut versions: Vec<(Ulid, BlobVersion)> = self.version_window.drain(..).collect();
-        versions.sort_by(|(left_id, left), (right_id, right)| {
-            right
-                .created_at
-                .cmp(&left.created_at)
-                .then_with(|| (*right_id == head_version_id).cmp(&(*left_id == head_version_id)))
-                .then_with(|| right_id.cmp(left_id))
+        versions.sort_by_cached_key(|(version_id, version)| {
+            let (epoch, generation, _) = version.commit_order(*version_id);
+            Reverse((
+                *version_id == head_version_id,
+                (epoch, generation),
+                version.created_at,
+                *version_id,
+            ))
         });
 
         let marker = match self.input.key_marker.as_deref() == Some(key.as_str()) {

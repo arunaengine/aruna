@@ -2079,6 +2079,8 @@ fn history_keeps_head() {
     let turn = child.history_read(None);
     let spaces: Vec<_> = written(&turn).iter().map(|(space, ..)| *space).collect();
     assert_eq!(spaces, [BLOB_LOCATIONS_KEYSPACE, PATHS_INDEX_KEYSPACE]);
+    // It joins the history of the head it lies below, where its older id sorts it.
+    assert_eq!(written_generation(&child.write_version()), 4);
 
     // No replication obligation, no new live object and the head keeps its charge.
     child.config.quota_ceiling = None;
@@ -2101,6 +2103,32 @@ fn history_keeps_head() {
     // A version that appeared meanwhile is never overwritten.
     let turn = child.history_read(Some(live.to_bytes().unwrap().into()));
     assert_eq!(turn.err(), Some(PutObjectError::VersionExists));
+}
+
+/// The generation of the version row a turn writes.
+fn written_generation(turn: &Turn) -> u64 {
+    let rows = written(turn);
+    let row = rows
+        .iter()
+        .find(|(space, ..)| *space == BLOB_VERSIONS_KEYSPACE);
+    let (_, _, value) = row.expect("version row");
+    BlobVersion::from_bytes(value.as_ref()).unwrap().generation
+}
+
+// A version of an ordinary bucket records the generation its head commits with.
+#[test]
+fn records_commit_order() {
+    let config = config();
+    let mut output = hashed(test_location(config.user_id));
+    output.blob_size = 7;
+    let mut parent = PutObjectOperation::new(config);
+    parent.written_location = Some(output.clone());
+    let mut child = parent.publish_child();
+    child.output = Some(output);
+    let head = CurrentVersionPointer::new_with_generation(Ulid::generate(), 4);
+    let version_id = child.version_id.unwrap();
+    child.write_head(Some(&head), version_id).unwrap();
+    assert_eq!(written_generation(&child.write_version()), 5);
 }
 
 #[test]

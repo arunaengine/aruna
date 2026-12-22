@@ -163,7 +163,8 @@ impl ObserveFileOperation {
             now,
             scope.user_id,
             now,
-        );
+        )
+        .with_generation(next_generation(pointer));
         let key = VersionKey::new(&scope.bucket, &self.path, version_id);
         let write = journaled(write_version_effect(&key, &version)?, &uploaded)?;
         // Charge the current observation and release the observation it replaces.
@@ -284,7 +285,9 @@ impl TombstoneOperation {
         let scope = &self.scope;
         let version_id = self.mint.mint(self.now_ms);
         let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms);
-        let marker = BlobVersion::deleted(now, scope.user_id);
+        let pointer = self.rows.pointer.as_ref();
+        let marker =
+            BlobVersion::deleted(now, scope.user_id).with_generation(next_generation(pointer));
         let key = VersionKey::new(&scope.bucket, &self.key, version_id);
         let write = write_version_effect(&key, &marker)?;
         let size = live.offered_size(&scope.bucket, &self.key).unwrap_or(0);
@@ -295,7 +298,6 @@ impl TombstoneOperation {
         };
         let usage = UsageCounterUpdate::for_group(scope.group_id, delta)
             .in_bucket(&scope.bucket, RowChange::AddedMarker);
-        let pointer = self.rows.pointer.as_ref();
         let usage = (usage, self.mint.mint(self.now_ms));
         let head = (pointer, version_id, None);
         let watch = self.rows.watch_present;
@@ -312,6 +314,11 @@ pub(in crate::staging) fn entry_fingerprint(entry: &SourceEntry) -> String {
     let size = entry.size.unwrap_or_default();
     let stat = (entry.stat).unwrap_or_else(|| FileStat::partial(size, entry.modified));
     weak_fingerprint(&stat)
+}
+
+/// The generation of the head that replaces `pointer`, which its version records too.
+fn next_generation(pointer: Option<&CurrentVersionPointer>) -> u64 {
+    pointer.map_or(1, |head| head.generation.saturating_add(1))
 }
 
 /// The row writes of one version change, then its usage update.
