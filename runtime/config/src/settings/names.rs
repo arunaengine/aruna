@@ -99,10 +99,15 @@ const NODE_NAMES: &[&str] = &[
 /// with the node, so these names are no mistake.
 const SHARED_NAMES: &[&str] = &[
     "ARUNA_API",
+    "ARUNA_API_A",
+    "ARUNA_API_B",
     "ARUNA_API_URL",
     "ARUNA_ARCITECT",
     "ARUNA_ARC_PYTHON",
+    "ARUNA_ARN_PREFIX",
     "ARUNA_BIN",
+    "ARUNA_BUCKET",
+    "ARUNA_COMPUTE_HELPER_IMAGE",
     "ARUNA_CONFIG_DIR",
     "ARUNA_DB_SNAPSHOT",
     "ARUNA_DOCTOR_BIN",
@@ -116,17 +121,22 @@ const SHARED_NAMES: &[&str] = &[
     "ARUNA_MOUNT_SECRET_KEY",
     "ARUNA_NODE_BIN",
     "ARUNA_OIDC_PASSWORD",
+    "ARUNA_OPENAPI_ARTIFACT",
+    "ARUNA_OTHER_TOKEN",
     "ARUNA_OUTPUT_DIR",
     "ARUNA_PORTAL_REPO",
     "ARUNA_PORTAL_TAG",
     "ARUNA_PREVIEW_SOURCE_MAP",
     "ARUNA_QUERY_INPUTS",
     "ARUNA_QUERY_OUTPUT",
+    "ARUNA_READ_TOKEN",
     "ARUNA_S3_ENDPOINT",
     "ARUNA_S3_URL",
     "ARUNA_SOURCE_DIR",
+    "ARUNA_STARTER_DIR",
     "ARUNA_TOKEN",
     "ARUNA_WORKSPACE_BUCKET",
+    "ARUNA_WRITE_LAYOUT",
     "ARUNA_XVFB",
 ];
 
@@ -243,7 +253,7 @@ mod tests {
         assert_eq!(unknown(&typo).len(), 1, "a typo beside a service is found");
     }
 
-    // An operator who follows the guides never sees a warning.
+    // An operator who follows the guides or runs the scripts never sees a warning.
     #[test]
     fn documented_names_pass() {
         let guides = [
@@ -252,6 +262,12 @@ mod tests {
             include_str!("../../../../scripts/arc-native/README.md"),
             include_str!("../../../../scripts/testbed/README.md"),
             include_str!("../../../../scripts/compose.aruna.env"),
+            include_str!("../../../../scripts/arc-native/test_holders.py"),
+            include_str!("../../../../scripts/arc-native/test_native.py"),
+            include_str!("../../../../apps/applet-builder/build.sh"),
+            include_str!("../../../../apps/compute-helper/build.sh"),
+            include_str!("../../../../.github/workflows/ci.yml"),
+            include_str!("../../../../REPO_STRUCTURE.md"),
         ];
         let words = guides
             .iter()
