@@ -804,7 +804,7 @@ Every table also has these columns. `SELECT *` leaves out most of them; name the
 
 Keys, tokens, passwords and sealed secrets never appear. A hidden field reads `[hidden]`, and
 `value_hex` stays empty in every table that may hold a secret; `SELECT * FROM tables` gives the
-reason for each. Names, email addresses and object keys do appear.
+reason for each. Names, email addresses, object keys and the text of metadata documents do appear.
 
 Filters on the plain columns that name a row, such as `bucket`, `object_key`, `user_id` or `job_id`,
 and on `key` and `key_hex` read only the matching part of a large table. Other filters read the

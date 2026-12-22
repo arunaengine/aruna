@@ -8,8 +8,8 @@ use serde_json::Value as Json;
 /// What stands in the place of a hidden value.
 pub(super) const HIDDEN: &str = "[hidden]";
 
-/// Keyspaces checked to hold no secret: ids, counters, times, digests, names and rules. Any other
-/// keyspace keeps its bytes hidden, so a new one starts hidden.
+/// Keyspaces checked to hold no secret: ids, counters, times, digests, names, rules and the text of
+/// metadata documents. Any other keyspace keeps its bytes hidden, so a new one starts hidden.
 const SHOWN: &[&str] = &[
     names::AUTH_KEYSPACE,
     names::GROUP_KEYSPACE,
@@ -67,6 +67,7 @@ const SHOWN: &[&str] = &[
     names::WITNESS_DEADLINE_KEYSPACE,
     names::DEADLINE_INDEX_KEYSPACE,
     names::DEVICE_GRAPH_KEYSPACE,
+    names::CRAQLE_TERMS_KEYSPACE,
     names::CRAQLE_QUADS_KEYSPACE,
 ];
 
