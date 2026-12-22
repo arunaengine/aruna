@@ -4,7 +4,7 @@
 
 use crate::document_sync::storage::batch_write_to;
 use crate::document_sync::tests::runner::apply_admin_operation;
-use crate::document_sync::{DocumentSyncService, node_to_peer};
+use crate::document_sync::{DocumentSyncService, SyncOptions, node_to_peer};
 use crate::test_support::sync_options;
 use crate::test_support::test_endpoint;
 use ::irokle::Storage as _;
@@ -51,6 +51,7 @@ use aruna_core::types::Value;
 use aruna_core::user::id::UserId;
 use aruna_storage::storage::handle::StorageHandle;
 use byteview::ByteView;
+use commonstorage::DatabaseKind;
 use irokle::PeerId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
@@ -60,6 +61,8 @@ use tempfile::TempDir;
 use ulid::Ulid;
 
 pub(crate) const CHILD_PATH_ENV: &str = "ARUNA_NET_DOCUMENT_SYNC_RESTART_CHILD_PATH";
+/// The database the restart child writes on.
+pub(crate) const CHILD_DATABASE_ENV: &str = "ARUNA_NET_DOCUMENT_SYNC_RESTART_CHILD_DATABASE";
 pub(crate) const SYNC_CHILD_TEST: &str = "document_sync::tests::restart::buffered_publish_child";
 
 pub(crate) fn topic(seed: u8) -> ::irokle::TopicId {
@@ -143,23 +146,36 @@ pub(crate) async fn restart_endpoint() -> iroh::Endpoint {
 }
 
 pub(crate) async fn open_restart_service(root: &Path, storage_name: &str) -> DocumentSyncService {
+    open_restart_on(DatabaseKind::default(), root, storage_name).await
+}
+
+pub(crate) async fn open_restart_on(
+    database: DatabaseKind,
+    root: &Path,
+    storage_name: &str,
+) -> DocumentSyncService {
+    let options = SyncOptions {
+        database,
+        ..sync_options()
+    };
     DocumentSyncService::open_with_policy(
         restart_endpoint().await,
         storage_at(&root.join(storage_name)),
         root.join("document-sync"),
         &[],
-        sync_options(),
+        options,
         restart_realm(),
     )
     .expect("document sync service opens")
 }
 
-pub(crate) fn run_restart_child(root: &Path) {
+pub(crate) fn run_restart_child(database: DatabaseKind, root: &Path) {
     let status = Command::new(env::current_exe().expect("test binary path"))
         .arg(SYNC_CHILD_TEST)
         .arg("--exact")
         .arg("--nocapture")
         .env(CHILD_PATH_ENV, root)
+        .env(CHILD_DATABASE_ENV, database.label())
         .status()
         .expect("restart child process should run");
 

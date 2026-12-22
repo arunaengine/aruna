@@ -499,7 +499,7 @@ async fn lost_eviction_replays() {
 
     let node_a_handle = service_a.node();
     let node_b_handle = service_b.node();
-    let genesis = |handle: &::irokle::Irokle<::irokle::FjallStorage>| {
+    let genesis = |handle: &::irokle::Irokle<::irokle::DatabaseStorage>| {
         handle
             .storage()
             .topic_state(&topic_id)

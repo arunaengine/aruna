@@ -460,7 +460,7 @@ impl DocumentSyncService {
     /// lineage it appends only while the topic keeps it, else it fails with `LineageMoved`.
     pub(in crate::document_sync) fn publish_event_op(
         &self,
-        oplog: &Oplog<::irokle::FjallStorage>,
+        oplog: &Oplog<::irokle::DatabaseStorage>,
         (topic_id, actor_id, envelope): (::irokle::TopicId, ::irokle::ActorId, EventEnvelope),
         sync_peers: &BTreeSet<PeerId>,
         (allow_genesis, may_create_topic, bound): (bool, bool, Option<[u8; 32]>),
@@ -652,7 +652,7 @@ impl DocumentSyncService {
 
     pub(in crate::document_sync) fn flush_database(&self) -> Result<()> {
         self.db
-            .persist(persist_mode(self.persist_policy))
+            .sync(persist_mode(self.persist_policy))
             .map_err(|error| NetError::Bootstrap(error.to_string()))
     }
 

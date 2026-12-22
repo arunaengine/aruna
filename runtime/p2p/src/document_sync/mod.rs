@@ -16,6 +16,7 @@ use aruna_core::persistence::FjallPersistPolicy;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::sync_quarantine::SyncRejection;
+use commonstorage::{Database, DatabaseKind, Durability, Keyspace, KeyspaceOptions, OpenOptions};
 use parking_lot::{Mutex, RwLock};
 use tracing::warn;
 
@@ -62,12 +63,12 @@ const SHARD_PROBE_CONCURRENCY: usize = 8;
 
 #[derive(Clone)]
 pub struct DocumentSyncService {
-    node: ::irokle::Irokle<::irokle::FjallStorage>,
-    net: Arc<::irokle::net::IrohNet<::irokle::FjallStorage>>,
-    db: fjall::OptimisticTxDatabase,
-    fanout_cursors: fjall::OptimisticTxKeyspace,
+    node: ::irokle::Irokle<::irokle::DatabaseStorage>,
+    net: Arc<::irokle::net::IrohNet<::irokle::DatabaseStorage>>,
+    db: Database,
+    fanout_cursors: Keyspace,
     /// The oplog op each local publish became, so a repeated publish appends nothing.
-    published: fjall::OptimisticTxKeyspace,
+    published: Keyspace,
     publish_locks: Arc<Vec<Mutex<()>>>,
     persist_policy: FjallPersistPolicy,
     pub(crate) storage: Arc<dyn StoragePort>,
@@ -112,6 +113,7 @@ impl DocumentSyncService {
         let options = SyncOptions {
             alpns,
             runtime,
+            database: DatabaseKind::default(),
             persist_policy: FjallPersistPolicy::default(),
         };
         Self::open_with_policy(
@@ -135,26 +137,25 @@ impl DocumentSyncService {
         let SyncOptions {
             alpns,
             runtime,
+            database,
             persist_policy,
         } = options;
         let storage: Arc<dyn StoragePort> = storage.into();
         let storage_path = storage_path.as_ref().to_path_buf();
         let default_peers: BTreeSet<PeerId> = peer_nodes.iter().map(node_to_peer).collect();
-        let db = fjall::OptimisticTxDatabase::builder(&storage_path)
-            .manual_journal_persist(true)
-            .cache_size(SYNC_CACHE_BYTES)
-            .open()
+        let cache = OpenOptions::new().cache_bytes(SYNC_CACHE_BYTES);
+        let db = Database::open(database, &storage_path, cache)
             .map_err(|error| NetError::Bootstrap(error.to_string()))?;
         let fanout_cursors = db
-            .keyspace(SYNC_FANOUT_KEYSPACE, fjall::KeyspaceCreateOptions::default)
+            .keyspace(SYNC_FANOUT_KEYSPACE, KeyspaceOptions::default())
             .map_err(|error| NetError::Bootstrap(error.to_string()))?;
         let published = db
-            .keyspace(PUBLISHED_KEYSPACE, fjall::KeyspaceCreateOptions::default)
+            .keyspace(PUBLISHED_KEYSPACE, KeyspaceOptions::default())
             .map_err(|error| NetError::Bootstrap(error.to_string()))?;
         let node = ::irokle::Irokle::builder()
             .with_iroh_secret_key(endpoint.secret_key())
             .with_peer_whitelist(default_peers.clone())
-            .with_fjall_database_and_persist_mode(db.clone(), persist_mode(persist_policy))
+            .with_database_durability(db.clone(), persist_mode(persist_policy))
             .map_err(|error| NetError::Bootstrap(error.to_string()))?
             .build()
             .map_err(|error| NetError::Bootstrap(error.to_string()))?;
@@ -205,11 +206,11 @@ impl DocumentSyncService {
         })
     }
 
-    pub fn node(&self) -> ::irokle::Irokle<::irokle::FjallStorage> {
+    pub fn node(&self) -> ::irokle::Irokle<::irokle::DatabaseStorage> {
         self.node.clone()
     }
 
-    pub fn database(&self) -> fjall::OptimisticTxDatabase {
+    pub fn database(&self) -> Database {
         self.db.clone()
     }
 
@@ -225,7 +226,7 @@ impl DocumentSyncService {
 
     pub async fn shutdown(&self) {
         self.net.shutdown().await;
-        if let Err(error) = self.db.persist(fjall::PersistMode::SyncAll) {
+        if let Err(error) = self.db.sync(Durability::SyncAll) {
             warn!(error = %error, "Failed to persist document sync database on shutdown");
         }
     }
@@ -247,12 +248,13 @@ impl std::fmt::Debug for DocumentSyncService {
     }
 }
 
-/// The protocols a document sync service accepts, its network runtime and how it persists its
-/// journal.
+/// The protocols a document sync service accepts, its network runtime, its database and how it
+/// persists writes.
 #[derive(Debug)]
 pub struct SyncOptions {
     pub alpns: Vec<Vec<u8>>,
     pub runtime: ::irokle::net::IrohRuntimeConfig,
+    pub database: DatabaseKind,
     pub persist_policy: FjallPersistPolicy,
 }
 
@@ -491,11 +493,11 @@ impl Drop for InboundByteReservation {
     }
 }
 
-/// Maps the persist policy to the fjall persist mode of the sync store.
-fn persist_mode(policy: FjallPersistPolicy) -> fjall::PersistMode {
+/// Maps the persist policy to the durability of the sync store.
+fn persist_mode(policy: FjallPersistPolicy) -> Durability {
     match policy {
-        FjallPersistPolicy::Buffer => fjall::PersistMode::Buffer,
-        FjallPersistPolicy::SyncAll => fjall::PersistMode::SyncAll,
+        FjallPersistPolicy::Buffer => Durability::Buffer,
+        FjallPersistPolicy::SyncAll => Durability::SyncAll,
     }
 }
 

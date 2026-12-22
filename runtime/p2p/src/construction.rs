@@ -384,6 +384,7 @@ impl NetworkServices {
                 let options = SyncOptions {
                     alpns: runtime.app_alpns.clone(),
                     runtime: config.document_sync_runtime.unwrap_or_default(),
+                    database: config.database,
                     persist_policy: config.fjall_persist_policy,
                 };
                 let service = DocumentSyncService::open_with_policy(

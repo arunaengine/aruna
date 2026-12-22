@@ -16,6 +16,7 @@ use aruna_core::document_apply::cursor::AppliedCursor;
 use aruna_core::document_apply::topic_cursor_key;
 use aruna_core::types::Value;
 use byteview::ByteView;
+use commonstorage::Keyspace;
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
@@ -88,7 +89,7 @@ pub(in crate::document_sync) fn fanout_cursor_round(
 }
 
 pub(in crate::document_sync) fn current_cursor(
-    cursors: &fjall::OptimisticTxKeyspace,
+    cursors: &Keyspace,
     topic_id: ::irokle::TopicId,
     genesis: ::irokle::OpId,
 ) -> Result<u64> {
@@ -100,7 +101,7 @@ pub(in crate::document_sync) fn current_cursor(
 }
 
 pub(in crate::document_sync) fn advance_cursor(
-    cursors: &fjall::OptimisticTxKeyspace,
+    cursors: &Keyspace,
     topic_id: ::irokle::TopicId,
     genesis: ::irokle::OpId,
     round: u64,
@@ -111,7 +112,7 @@ pub(in crate::document_sync) fn advance_cursor(
             // first advance after a tie-break rebinds it to the new lineage.
             match value.and_then(|value| fanout_cursor_round(value.as_ref(), genesis)) {
                 Some(stored) if stored != round => value.cloned(),
-                _ => Some(fjall::Slice::from(
+                _ => Some(ByteView::from(
                     fanout_cursor_value(genesis, round.wrapping_add(1)).as_slice(),
                 )),
             }
@@ -122,7 +123,7 @@ pub(in crate::document_sync) fn advance_cursor(
 }
 
 pub(in crate::document_sync) fn remove_cursor(
-    cursors: &fjall::OptimisticTxKeyspace,
+    cursors: &Keyspace,
     topic_id: ::irokle::TopicId,
 ) -> Result<()> {
     cursors

@@ -7,6 +7,7 @@ use super::DocumentSyncService;
 use crate::error::{NetError, Result};
 use ::irokle::{Storage as _, TopicPayload};
 use aruna_core::document::DocumentEvent;
+use commonstorage::WriteBatch;
 use std::collections::BTreeSet;
 
 /// Event keys (topic, then a hash of event id and target) to the op id they became; a topic id
@@ -89,35 +90,33 @@ impl DocumentSyncService {
         self.node.storage().get_op(&op_id).map_err(failed)
     }
 
-    /// Records the event of `op` under `key` and moves the mark of its topic to it.
+    /// Records the event of `op` under `key` and moves the mark of its topic to it, in one commit.
     pub(in crate::document_sync) fn keep_published(
         &self,
         key: &[u8],
         op: &::irokle::Op,
     ) -> Result<()> {
         let body = &op.signed.body;
-        self.store_row(key, op.id.as_bytes())?;
-        self.move_mark(body.topic_id, body.actor_seq, op.id)
+        let mut rows = self.db.batch();
+        rows.insert(&self.published, key, op.id.as_bytes());
+        self.move_mark(&mut rows, body.topic_id, (body.actor_seq, op.id));
+        rows.commit().map_err(failed)
     }
 
     fn move_mark(
         &self,
+        rows: &mut WriteBatch,
         topic_id: ::irokle::TopicId,
-        seq: u64,
-        op_id: ::irokle::OpId,
-    ) -> Result<()> {
+        (seq, op_id): (u64, ::irokle::OpId),
+    ) {
         let mut mark = seq.to_be_bytes().to_vec();
         mark.extend_from_slice(op_id.as_bytes());
-        self.store_row(topic_id.as_bytes(), &mark)
+        rows.insert(&self.published, topic_id.as_bytes(), mark);
     }
 
     /// Forgets the op the event under `key` became, so its next publish appends it again.
     pub(in crate::document_sync) fn forget_published(&self, key: &[u8]) -> Result<()> {
         self.published.remove(key).map_err(failed)
-    }
-
-    pub(in crate::document_sync) fn store_row(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.published.insert(key, value).map_err(failed)
     }
 
     /// Records the own ops after the mark, appended but not recorded when the process stopped in
@@ -135,6 +134,10 @@ impl DocumentSyncService {
         loop {
             let page = storage.actor_range(&topic_id, &actor_id, after, TAIL_PAGE);
             let page = page.map_err(failed)?;
+            let Some(&last) = page.last() else {
+                return Ok(());
+            };
+            let mut rows = self.db.batch();
             for (_, op_id) in &page {
                 let Some(op) = storage.get_op(op_id).map_err(failed)? else {
                     continue;
@@ -142,14 +145,13 @@ impl DocumentSyncService {
                 if let TopicPayload::Event(envelope) = &op.signed.body.payload
                     && let Ok(event) = envelope.decode_event::<DocumentEvent>()
                 {
-                    self.store_row(&event_key(topic_id, &event)?, op.id.as_bytes())?;
+                    let key = event_key(topic_id, &event)?;
+                    rows.insert(&self.published, key, op.id.as_bytes());
                 }
             }
-            let Some(&(seq, op_id)) = page.last() else {
-                return Ok(());
-            };
-            self.move_mark(topic_id, seq, op_id)?;
-            after = seq;
+            self.move_mark(&mut rows, topic_id, last);
+            rows.commit().map_err(failed)?;
+            after = last.0;
             if page.len() < TAIL_PAGE {
                 return Ok(());
             }

@@ -239,7 +239,7 @@ impl NetHandle {
         local_endpoint_addr(&self.inner.endpoint, &self.inner.relay_method.relay_urls())
     }
 
-    pub fn document_sync_node(&self) -> ::irokle::Irokle<::irokle::FjallStorage> {
+    pub fn document_sync_node(&self) -> ::irokle::Irokle<::irokle::DatabaseStorage> {
         self.inner.document_sync.node()
     }
 
@@ -270,7 +270,7 @@ impl NetHandle {
         self.inner.document_sync.consume_eviction(eviction).await
     }
 
-    pub fn document_sync_database(&self) -> fjall::OptimisticTxDatabase {
+    pub fn document_sync_database(&self) -> commonstorage::Database {
         self.inner.document_sync.database()
     }
 
