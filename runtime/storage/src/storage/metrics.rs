@@ -52,6 +52,8 @@ pub(super) struct StorageMetrics {
     /// Latched by the first failed commit or persist: fjall then refuses writes until it reopens.
     pub(super) writes_refused: AtomicBool,
     pub(super) call_clock: CallClock,
+    /// The clocks of the read pool threads.
+    pub(super) read_clocks: Mutex<Vec<Arc<CallClock>>>,
     pub(super) closed: AtomicBool,
     /// Latched when the shutdown drain timed out. The worker reads it before it
     /// starts any mutation, so nothing already queued can commit behind the
@@ -88,7 +90,9 @@ impl StorageMetrics {
         if self.writes_refused.load(Ordering::Relaxed) {
             return Some(StorageFault::WritesRefused);
         }
-        let running = self.call_clock.running(now)?;
+        let read_clocks = self.read_clocks.lock();
+        let reads = read_clocks.iter().filter_map(|clock| clock.running(now));
+        let running = reads.chain(self.call_clock.running(now)).max()?;
         (running >= STUCK_AFTER).then_some(StorageFault::WorkerStuck(running))
     }
 }
