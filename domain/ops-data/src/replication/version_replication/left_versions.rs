@@ -50,8 +50,8 @@ impl LeftVersion {
 }
 
 /// Saves a scope job's place together with the jobs of the versions left before it. A job already
-/// queued for one of them stays: it owes the same copy. Both ask for plaintext only as the scope
-/// job does now, and nothing is written once that job was replaced.
+/// queued for one of them stays: it owes the same copy. A new one asks for plaintext only as the
+/// scope job does now, and nothing is written once that job was replaced.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct MovePlaceOperation {
     /// The scope job as its run read it, then the version jobs.
@@ -90,18 +90,19 @@ impl Operation for MovePlaceOperation {
         };
         let mut withdrawn = Vec::new();
         for (job, stored) in jobs {
-            // Another requester may fail for good, so the copy keeps its place and tries again.
-            if (stored[0].as_deref()).is_some_and(|queued| foreign(queued, &job.2)) {
-                return Err(IoError::Unfinished);
+            if let Some(queued) = &stored[0] {
+                // Another request may fail for good, so the copy keeps its place and tries again.
+                if foreign(queued, &job.2) || stored[1].is_some() != consent.is_some() {
+                    return Err(IoError::Unfinished);
+                }
+                continue;
             }
             let (space, key) = consent_key(&job.1);
             match consent {
                 Some(consent) => self.writes.push((space, key, consent.clone())),
                 None => withdrawn.push((space, key)),
             }
-            if stored[0].is_none() {
-                self.writes.push(job);
-            }
+            self.writes.push(job);
         }
         Ok(Next::Call(IoCall::Delete(withdrawn)))
     }
@@ -114,14 +115,13 @@ impl MovePlaceOperation {
     }
 }
 
-/// Whether a queued job acts for another requester or writer than `job`; another login of a user
-/// is the same.
+/// Whether a queued job acts for another requester or writer than `job`, or for another login of
+/// one, which may be allowed less.
 fn foreign(queued: &[u8], job: &[u8]) -> bool {
-    let callers = |job: BlobJobRecord| {
-        let auths = [Some(job.input.auth_context), job.writer_auth_context];
-        auths.map(|auth| auth.map(|auth| (auth.user_id, auth.path_restrictions)))
-    };
-    let [queued, job] = [queued, job].map(|job| BlobJobRecord::from_bytes(job).ok().map(callers));
+    let [queued, job] = [queued, job].map(|job| {
+        let job = BlobJobRecord::from_bytes(job).ok()?;
+        Some((job.input.auth_context, job.writer_auth_context))
+    });
     queued.is_some() && queued != job
 }
 
