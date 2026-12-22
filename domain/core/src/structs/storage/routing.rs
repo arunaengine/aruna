@@ -218,6 +218,7 @@ impl BackendCatalog {
                 cleanup: CleanupStrategy::node_default(),
                 quota_bytes: None,
                 full: false,
+                retired: false,
             },
         );
         self
@@ -238,8 +239,18 @@ impl BackendCatalog {
         self
     }
 
+    /// A backend the operator's file no longer names while stored files still do: its bytes
+    /// stay readable and reclaimable, but no write resolves to it and it adds no capacity.
+    pub fn with_retired(self, name: &str) -> Self {
+        let mut catalog = self.with_reserved(name, None);
+        if let Some(entry) = catalog.backends.get_mut(name) {
+            entry.retired = true;
+        }
+        catalog
+    }
+
     /// The strategy a node backend's unreferenced bytes follow. An unknown name
-    /// answers `None`, which the sweep treats as retain.
+    /// answers `None`, and the sweep keeps its queue rows.
     pub fn cleanup_of(&self, name: &str) -> Option<CleanupStrategy> {
         self.backends.get(name).map(|entry| entry.cleanup)
     }
@@ -247,7 +258,9 @@ impl BackendCatalog {
     /// The bytes the node's backends may store together: the sum of their quotas, `None` while
     /// a backend has no quota.
     pub fn capacity(&self) -> Option<u64> {
-        let quotas = self.backends.values().map(|entry| entry.quota_bytes);
+        let quotas = (self.backends.values())
+            .filter(|entry| !entry.retired)
+            .map(|entry| entry.quota_bytes);
         quotas.sum::<Option<u64>>().filter(|capacity| *capacity > 0)
     }
 
@@ -280,6 +293,7 @@ impl BackendCatalog {
                 cleanup: CleanupStrategy::node_default(),
                 quota_bytes: None,
                 full: false,
+                retired: false,
             },
         );
         self
@@ -330,6 +344,7 @@ impl BackendCatalog {
         let entry = self
             .backends
             .get(name)
+            .filter(|entry| !entry.retired)
             .ok_or_else(|| RoutingError::UnknownBackend(BackendRef::Node(name.to_string())))?;
         if entry.full {
             return Err(RoutingError::BackendFull(BackendRef::Node(
@@ -691,6 +706,7 @@ struct CatalogEntry {
     cleanup: CleanupStrategy,
     quota_bytes: Option<u64>,
     full: bool,
+    retired: bool,
 }
 
 /// One rule that could decide a write, with the provenance class lookup needs.

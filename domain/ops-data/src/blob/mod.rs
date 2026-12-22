@@ -15,6 +15,7 @@ pub mod promote;
 pub mod purge;
 pub mod reclaim;
 pub mod reclaim_sweep;
+pub mod referenced;
 pub mod release;
 pub mod request;
 pub mod sweep_timer;

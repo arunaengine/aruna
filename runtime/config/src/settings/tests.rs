@@ -591,6 +591,22 @@ fn with_backends(text: &str) -> Result<Settings, SetupError> {
     parse(&[("BLOB_BACKENDS_PATH", file.to_str().unwrap())])
 }
 
+// A backends file without `default` keeps the zero-config backend aside, with its root.
+#[test]
+fn implicit_backend_kept() {
+    let named = |name: &str| {
+        format!(
+            "[backend.{name}]\ntype = \"filesystem\"\nroot = \"/data\"\n\
+             multipart_bucket = \"parts\"\ndefault = true\n"
+        )
+    };
+    let settings = with_backends(&named("local")).unwrap();
+    let implicit = settings.blob_backends.implicit.expect("kept aside");
+    assert_eq!(implicit.root, settings.blob_root);
+    let settings = with_backends(&named("default")).unwrap();
+    assert!(settings.blob_backends.implicit.is_none());
+}
+
 #[test]
 fn compute_entries_dormant() {
     let storage = "[backend.a]\ntype = \"filesystem\"\nroot = \"/data\"\n\

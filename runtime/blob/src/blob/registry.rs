@@ -35,6 +35,8 @@ pub struct NodeBackend {
     pub allow_tenants: bool,
     pub quota_bytes: Option<u64>,
     pub cleanup: CleanupStrategy,
+    /// The file no longer names it: stored files stay readable, no write resolves to it.
+    pub retired: bool,
     pub status: Arc<RwLock<Status>>,
 }
 
@@ -46,6 +48,7 @@ impl NodeBackend {
             allow_tenants: true,
             quota_bytes: None,
             cleanup: CleanupStrategy::node_default(),
+            retired: false,
             status: Arc::new(RwLock::new(Status::Unavailable)),
         }
     }
@@ -127,6 +130,19 @@ impl BackendRegistry {
             serve_group_backends: true,
             import_roots: Arc::default(),
         })
+    }
+
+    /// Keeps a backend the file no longer names readable for the files stored on it.
+    pub fn with_retired(mut self, name: &str, config: BackendConfig) -> Self {
+        let backend = NodeBackend {
+            allow_tenants: false,
+            retired: true,
+            ..NodeBackend::new(config, None)
+        };
+        Arc::make_mut(&mut self.node)
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(backend));
+        self
     }
 
     /// Pins tenant backends synthesized from their stored records, so the sync
@@ -236,6 +252,9 @@ impl BackendRegistry {
         let catalog = self.node.iter().fold(
             BackendCatalog::new(self.default_name.clone()),
             |catalog, (name, backend)| {
+                if backend.retired {
+                    return catalog.with_retired(name);
+                }
                 let catalog = if backend.allow_tenants {
                     catalog.with_backend(name.clone(), backend.class.clone())
                 } else {

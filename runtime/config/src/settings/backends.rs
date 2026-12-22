@@ -81,5 +81,6 @@ pub(super) fn load_backends_config(
             "configured compute backends are not enabled yet; remove the [compute] tables",
         ));
     }
-    Ok(file.resolve(&|name| backend_credentials(env, name), timeouts)?)
+    let resolved = file.resolve(&|name| backend_credentials(env, name), timeouts)?;
+    Ok(resolved.with_implicit(implicit))
 }

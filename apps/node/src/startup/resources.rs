@@ -9,7 +9,6 @@ use crate::inbound::initialize_net_holder;
 use crate::tasks::incoming::TaskQueues;
 use crate::tasks::incoming::restore::install_with_retention;
 use aruna_api::monitoring::{MonitoringState, Readiness, serve_ops};
-use aruna_blob::blob::registry::BackendRegistry;
 use aruna_blob::blob::{BlobHandle, BlobHandler};
 use aruna_core::calls::IoError;
 use aruna_core::egress::EgressPolicy;
@@ -44,6 +43,7 @@ use tracing::{error, info, warn};
 
 use crate::compute_setup::build_registry;
 use crate::shutdown::{NodeShutdown, ShutdownOutcome, shutdown_grace_env};
+use crate::startup::backends::open_registry;
 use aruna_config::settings::{DocumentSyncSettings, Settings, VfsSettings};
 use aruna_config::{Config, SetupError, resolve_config};
 
@@ -524,7 +524,7 @@ async fn fill(
     stopped(stop)?;
 
     let blob_handle = BlobHandler::with_registry(
-        BackendRegistry::from_config(&config.blob_backends).map_err(std::io::Error::other)?,
+        open_registry(&config.blob_backends, &acquired.storage_handle).await?,
         acquired.storage_handle.clone(),
         net_handle.clone(),
         EgressPolicy::strict().with_deny(config.blob_backends.extra_deny.clone()),
