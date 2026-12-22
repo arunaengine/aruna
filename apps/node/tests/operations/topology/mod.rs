@@ -63,6 +63,7 @@ use aruna_ops_identity::groups::add_member::{AddUserInput, AddUserOperation};
 use aruna_ops_identity::groups::create_group::{CreateGroupConfig, CreateGroupOperation};
 use aruna_ops_identity::placement::expand_placement::ExpandPlacementOperation;
 use aruna_ops_identity::placement::mutation::PlacementMutationOperation;
+use aruna_ops_identity::placement::process_placements::ReconcilePlacementsOperation;
 use aruna_ops_identity::realm::announce_presence::{
     AnnouncePresenceConfig, AnnouncePresenceOperation,
 };
@@ -1499,9 +1500,17 @@ pub async fn replicate_config(nodes: &[TestNode], realm_id: RealmId) {
     // Pull from the running fixture nodes only: a stopped realm node would hold every poll
     // for the full peer sync timeout, while the reconciler under test still dials it.
     let eligible = nodes.iter().filter(|node| node.is_sync_eligible());
-    let peers: Vec<NodeId> = eligible.clone().map(TestNode::node_id).collect();
-    join_all(eligible.map(|node| sync_topics(node.context.as_ref(), vec![topic], peers.clone())))
-        .await;
+    let peers: &Vec<NodeId> = &eligible.clone().map(TestNode::node_id).collect();
+    join_all(eligible.map(|node| async move {
+        let context = node.context.as_ref();
+        let synced = sync_topics(context, vec![topic], peers.clone()).await;
+        // A node wakes its placement pass after each config it applies, and nothing else will.
+        if !synced.is_ok_and(|done| done.applied() == 0) {
+            let wake = ReconcilePlacementsOperation::new(realm_id, node.node_id(), false);
+            let _ = drive(wake, context).await;
+        }
+    }))
+    .await;
 }
 
 pub async fn write(
