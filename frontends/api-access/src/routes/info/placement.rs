@@ -580,9 +580,9 @@ management node serves the call and every other node relays it to one.
 - Provisioning is idempotent: an existing binding for the same scope and strategy is returned
   unchanged instead of allocating a second one.
 - `restart_transition` is for a transition that no longer makes progress; `stalled_buckets` and
-  `overdue` are hints, since a slow transition raises them too. It aborts the running transition of
-  the strategy and starts it again towards the same holders for the buckets that have not moved yet,
-  without the write fences taken before. It cannot replace a holder that is gone.
+  `overdue` are hints, since a slow transition raises them too. It starts the running transition of
+  the strategy once more, towards the same holders for the buckets that have not moved yet, with new
+  write fences. The stuck one is aborted once they have moved. It cannot replace a holder that is gone.
 - The whole strategy set after the change is returned, so a client never has to re-read to learn
   the new state.
 - The change is written to the replicated realm configuration: it is durable here when the response
@@ -633,7 +633,7 @@ management node serves the call and every other node relays it to one.
                 })
             )),
             ("Restart a stuck transition" = (
-                summary = "Abort the running transition of a strategy and start its unfinished buckets again",
+                summary = "Start the running transition of a strategy once more for the buckets that have not moved",
                 value = json!({
                     "mutation": "restart_transition",
                     "strategy_id": "01JABCDEF0123456789ABCDEFG"
