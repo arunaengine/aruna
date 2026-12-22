@@ -8,16 +8,16 @@ use std::fmt;
 use std::future::Future;
 use std::path::Path;
 
-use aruna_core::effects::StorageEffect;
 use aruna_storage::storage::faults::{Fault, WatchedCall};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
+use tokio::runtime::Builder;
 
 use crate::driver::DriverContext;
 
 /// An action and what must hold after any single fault inside it. The explorer runs each fault
 /// on a store of its own, so a scenario keeps nothing between the methods but fixed ids.
-pub trait Scenario {
+pub trait Scenario: Sync {
     /// The context of a node on `storage` with its files below `files`; it is built again after a
     /// crash, over the same files.
     fn context(&self, storage: StorageHandle, files: &Path) -> impl Future<Output = DriverContext>;
@@ -65,7 +65,9 @@ impl fmt::Display for Finding {
     }
 }
 
-/// Runs the action without a fault, then once for each fault at each of its storage calls.
+/// Runs the action without a fault, then once per fault and storage call. It tries no lost answer
+/// or crash at a read or inside a transaction, no fault at an abort, only a refusal at the calls
+/// of a usage rebuild, and the recovery gets a new context behind every fault.
 pub async fn explore(scenario: &impl Scenario) -> Vec<Finding> {
     let (calls, clean) = run_case(scenario, None).await;
     let mut findings: Vec<_> = clean.into_iter().collect();
@@ -100,14 +102,24 @@ async fn run_case(
 ) -> (Vec<WatchedCall>, Option<Finding>) {
     let files = tempfile::tempdir().expect("a folder for the files of the case");
     let storage = MemoryStorage::open();
-    let context = scenario.context(storage.clone(), files.path()).await;
-    scenario.seed(&context).await;
-    MemoryStorage::watch(&storage, armed);
-    let answer = scenario.act(&context).await;
-    let acknowledged = answer.is_ok();
-    let calls = MemoryStorage::watched(&storage);
-    settle(&storage).await;
-    drop(context);
+    let (calls, answer) = run_alone(async || {
+        let context = scenario.context(storage.clone(), files.path()).await;
+        let idle = MemoryStorage::holders(&storage);
+        scenario.seed(&context).await;
+        settle(&storage, idle).await;
+        MemoryStorage::watch(&storage, armed);
+        let mut answer = None;
+        let action = async {
+            answer = Some(scenario.act(&context).await);
+            settle(&storage, idle).await;
+        };
+        tokio::select! {
+            () = action => {}
+            () = MemoryStorage::crashed(&storage) => {}
+        }
+        (MemoryStorage::watched(&storage), answer)
+    });
+    let acknowledged = matches!(answer, Some(Ok(())));
 
     // Only a crash ends the node; after another fault the same node goes on.
     let storage = match armed {
@@ -116,15 +128,25 @@ async fn run_case(
     };
     MemoryStorage::watch(&storage, None);
     let context = scenario.context(storage.clone(), files.path()).await;
+    let idle = MemoryStorage::holders(&storage);
     scenario.recover(&context).await;
+    settle(&storage, idle).await;
     let recovered = MemoryStorage::rows(&storage);
     scenario.recover(&context).await;
+    settle(&storage, idle).await;
     let again = MemoryStorage::rows(&storage);
 
     let mut problems = Vec::new();
     // A scenario whose action always fails would check nothing.
-    if let (None, Err(refusal)) = (armed, answer) {
+    if let (None, Some(Err(refusal))) = (armed, answer) {
         problems.push(format!("the action fails without a fault: {refusal}"));
+    }
+    match armed {
+        None if calls.is_empty() => problems.push("the action makes no storage call".to_string()),
+        Some((call, _)) if call >= calls.len() => {
+            problems.push("the fault never fired".to_string());
+        }
+        _ => {}
     }
     if recovered != again {
         let spaces: BTreeSet<_> = (again.iter())
@@ -147,16 +169,20 @@ async fn run_case(
     (calls, finding)
 }
 
-/// The store repeats a commit nobody heard of behind the calls that follow, so any call lets it
-/// settle; a crash leaves nothing to repeat.
-async fn settle(storage: &StorageHandle) {
-    for _ in 0..storage.pending_transactions() {
-        let read = StorageEffect::Read {
-            key_space: "node_state",
-            key: Vec::new().into(),
-            txn_id: None,
-        };
-        storage.send_storage_effect(read).await;
+/// Runs `work` on a thread and a runtime of its own, whose end stops every task it left running.
+fn run_alone<T: Send>(work: impl AsyncFnOnce() -> T + Send) -> T {
+    let run = || {
+        let runtime = Builder::new_current_thread().enable_all().build();
+        runtime.expect("a runtime for the case").block_on(work())
+    };
+    let done = std::thread::scope(|scope| scope.spawn(run).join());
+    done.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// Waits for the work a call left in the background; each such task holds the store.
+async fn settle(storage: &StorageHandle, idle: usize) {
+    while MemoryStorage::holders(storage) > idle {
+        tokio::task::yield_now().await;
     }
 }
 
@@ -214,6 +240,8 @@ mod tests {
         atomic: bool,
         /// Whether a recovery completes half a pair.
         repairs: bool,
+        /// Whether the action makes no storage call.
+        idle: bool,
     }
 
     async fn stored(context: &DriverContext, name: &str) -> bool {
@@ -231,6 +259,9 @@ mod tests {
         async fn seed(&self, _context: &DriverContext) {}
 
         async fn act(&self, context: &DriverContext) -> Result<(), String> {
+            if self.idle {
+                return Ok(());
+            }
             let store = StorePair {
                 atomic: self.atomic,
                 written: 0,
@@ -267,11 +298,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn rejects_untested_actions() {
+        let idle = Pair {
+            atomic: true,
+            repairs: false,
+            idle: true,
+        };
+        assert_eq!(
+            explore(&idle).await[0].problems,
+            ["the action makes no storage call"]
+        );
+        let missed = replay(&idle, 0, Fault::Refuse).await.unwrap();
+        assert_eq!(missed.problems, ["the fault never fired"]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn finds_torn_writes() {
         let torn = Pair {
             atomic: false,
             repairs: false,
+            idle: false,
         };
         let findings = explore(&torn).await;
         assert!(!findings.is_empty());
@@ -287,6 +334,7 @@ mod tests {
         assert_sound(&Pair {
             atomic: true,
             repairs: false,
+            idle: false,
         })
         .await;
     }
@@ -296,6 +344,7 @@ mod tests {
         assert_sound(&Pair {
             atomic: false,
             repairs: true,
+            idle: false,
         })
         .await;
     }
