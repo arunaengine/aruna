@@ -8,7 +8,6 @@ use super::left_versions::{LeftVersion, MovePlaceOperation};
 use super::sync::{SyncTransferContext, map_sync_key, target_key};
 use super::{ITER_PAGE_SIZE, ReplicateObjectError, ReplicateObjectOperation};
 use crate::replication::error::ReplicationError;
-use crate::replication::plaintext::{consent_row, job_consent};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::{BlobError, ConversionError, StorageError};
 use aruna_core::id::NodeId;
@@ -861,15 +860,10 @@ impl ReplicateScopeOperation {
             return Ok(Next::Call(IoCall::Write(vec![row])));
         }
         self.state = ReplicateScopeState::MovePlace;
-        let mut jobs = Vec::with_capacity(self.left.len());
+        let mut jobs = vec![blob_job_entry(&resume.job)?];
         for left in std::mem::take(&mut self.left) {
             let job = left.job(&resume.job, self.now_ms, self.ids.mint(self.now_ms));
-            let entry = blob_job_entry(&job)?;
-            // A plaintext request is kept under its job's key; a relationship has its own.
-            let consent = (job.writer_auth_context.as_ref())
-                .filter(|_| self.plaintext && job.relationship_id.is_none())
-                .and_then(|writer| consent_row(job_consent(&entry.1), writer.user_id).ok());
-            jobs.push((entry, consent));
+            jobs.push(blob_job_entry(&job)?);
         }
         let place = MovePlaceOperation::new(row, jobs);
         Ok(Next::Call(IoCall::retry(place, &resume.row)))
