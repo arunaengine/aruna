@@ -1,4 +1,5 @@
-//! Counts storage requests, errors and in-flight work, and latches the close and drain flags.
+//! Counts storage requests, errors and in-flight work, latches the close and drain flags, and
+//! keeps what a liveness probe reads: refused writes and how long the current call runs.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -7,8 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use aruna_core::telemetry::LatencyAggregator;
+use aruna_core::telemetry::{LatencyAggregator, duration_ms};
 use tokio::sync::Notify;
+use tracing::error;
+
+/// A commit may honestly wait while Fjall compacts 30 tables of 64 MiB: 2 GiB read and written
+/// again take over 7 minutes at 10 MB/s. One fsync takes seconds, so no slow disk needs longer.
+pub(super) const STUCK_AFTER: Duration = Duration::from_secs(10 * 60);
 
 // Unbiased queue-wait vs service histograms for every storage effect, keyed
 // by operation kind and keyspace, flushed as `latency.summary` INFO lines.
@@ -43,6 +49,9 @@ pub(super) struct StorageMetrics {
     pub(super) failed_total: AtomicU64,
     pub(super) in_flight: AtomicU64,
     pub(super) channel_closed: Arc<AtomicBool>,
+    /// Latched by the first failed commit or persist: fjall then refuses writes until it reopens.
+    pub(super) writes_refused: AtomicBool,
+    pub(super) call_clock: CallClock,
     pub(super) closed: AtomicBool,
     /// Latched when the shutdown drain timed out. The worker reads it before it
     /// starts any mutation, so nothing already queued can commit behind the
@@ -58,6 +67,79 @@ pub(super) struct StorageMetrics {
     pub(super) last_error: Mutex<Option<String>>,
     /// Woken when `in_flight` falls to zero, so the shutdown barrier does not poll.
     pub(super) drained: Notify,
+}
+
+impl StorageMetrics {
+    pub(super) fn refuse_writes(&self, error: &fjall::Error) {
+        if !self.writes_refused.swap(true, Ordering::Relaxed) {
+            error!(
+                event = "storage.writes.refused",
+                error = %error,
+                "Storage refuses writes until the node restarts; reads go on"
+            );
+        }
+    }
+
+    /// Reads flags only, so a probe never waits for the storage thread or the disk.
+    pub(super) fn fault_at(&self, now: Instant) -> Option<StorageFault> {
+        if self.channel_closed.load(Ordering::Relaxed) {
+            return Some(StorageFault::WorkerDead);
+        }
+        if self.writes_refused.load(Ordering::Relaxed) {
+            return Some(StorageFault::WritesRefused);
+        }
+        let running = self.call_clock.running(now)?;
+        (running >= STUCK_AFTER).then_some(StorageFault::WorkerStuck(running))
+    }
+}
+
+/// Why storage does not work; a restart of the node clears it once its cause is repaired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StorageFault {
+    #[error("storage worker dead")]
+    WorkerDead,
+    #[error("storage refuses writes after a failed flush or sync; restart the node")]
+    WritesRefused,
+    #[error("storage worker stuck in one call for {} s; restart the node", .0.as_secs())]
+    WorkerStuck(Duration),
+}
+
+/// When the storage thread began its current call, in milliseconds after `epoch` counted from
+/// one; zero while it waits for work.
+#[derive(Debug)]
+pub(super) struct CallClock {
+    epoch: Instant,
+    begun: AtomicU64,
+}
+
+impl Default for CallClock {
+    fn default() -> Self {
+        Self {
+            epoch: Instant::now(),
+            begun: AtomicU64::new(0),
+        }
+    }
+}
+
+impl CallClock {
+    pub(super) fn begin(&self, now: Instant) {
+        self.begun.store(self.tick(now), Ordering::Relaxed);
+    }
+
+    pub(super) fn idle(&self) {
+        self.begun.store(0, Ordering::Relaxed);
+    }
+
+    pub(super) fn running(&self, now: Instant) -> Option<Duration> {
+        match self.begun.load(Ordering::Relaxed) {
+            0 => None,
+            begun => Some(Duration::from_millis(self.tick(now).saturating_sub(begun))),
+        }
+    }
+
+    fn tick(&self, now: Instant) -> u64 {
+        duration_ms(now.saturating_duration_since(self.epoch)).saturating_add(1)
+    }
 }
 
 /// Decrements `in_flight` when an accepted effect completes or is discarded.

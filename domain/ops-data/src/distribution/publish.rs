@@ -42,9 +42,7 @@ use ulid::Ulid;
 
 use aruna_core::placement::target_placement_ref;
 use aruna_ops_identity::auth::check_permissions::CheckPermissionsConfig;
-use aruna_ops_identity::sync::outbox::record::{
-    new_identified_record, outbox_write_entry, schedule_drain_effect,
-};
+use aruna_ops_identity::sync::outbox::record::{new_identified_record, outbox_write_entry};
 
 const EVENT_DOMAIN: &[u8] = b"aruna-distribution-event-v1";
 
@@ -177,14 +175,11 @@ impl Operation for PublishOperation {
                 }
                 other => Err(PublishError::UnexpectedEvent(other.label())),
             },
-            // A missed drain timer leaves the durable outbox row for the next drain.
+            // The caller syncs the commit and only then wakes the drain of its outbox row.
             PublishState::Write => {
                 result.done()?;
                 let output = self.revision.take().ok_or(PublishError::NotFinished)?;
-                Ok(Next::Then {
-                    output,
-                    calls: vec![IoCall::Effect(Box::new(schedule_drain_effect()))],
-                })
+                Ok(Next::Done(output))
             }
         }
     }

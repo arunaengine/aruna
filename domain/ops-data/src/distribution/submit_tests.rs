@@ -87,40 +87,48 @@ fn page(rows: usize) -> IoResult {
     child(Ok::<_, IoError>(IoResult::Page { rows, next: None }))
 }
 
-// A committed publish wakes the drain only while a set waits for its bootstrap.
+/// A publication whose revision is committed and synced, before its look for waiting sets.
+fn synced() -> PublishLocalOperation {
+    let mut publish = publish();
+    assert!(matches!(publish.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let done = child(Ok::<_, PublishError>(revision()));
+    assert_eq!(publish.next(done), Ok(Next::Call(IoCall::Sync)));
+    let look = publish.next(IoResult::Done);
+    assert!(matches!(look, Ok(Next::Call(IoCall::Child(_)))));
+    publish
+}
+
+fn woken(calls: Vec<IoCall>) -> Result<Next<DistributionRevision>, PublishRefusal> {
+    let output = revision();
+    Ok(Next::Then { output, calls })
+}
+
+// A synced publish wakes the outbox drain, and the blob drain only while a set waits for its
+// bootstrap.
 #[test]
 fn wakes_waiting_bootstrap() {
-    let mut waiting = publish();
-    assert!(matches!(waiting.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let outbox = || IoCall::from(schedule_drain_effect());
+    let blobs = IoCall::from(schedule_blob_drain());
+    assert_eq!(synced().next(page(1)), woken(vec![outbox(), blobs]));
+    assert_eq!(synced().next(page(0)), woken(vec![outbox()]));
+}
+
+// A revision a crash could still lose is neither delivered nor answered.
+#[test]
+fn unsynced_revision_kept() {
+    let mut publish = publish();
+    publish.first().unwrap();
     let done = child(Ok::<_, PublishError>(revision()));
-    assert!(matches!(
-        waiting.next(done),
-        Ok(Next::Call(IoCall::Child(_)))
-    ));
-    let woken = waiting.next(page(1));
-    assert_eq!(
-        woken,
-        Ok(Next::Then {
-            output: revision(),
-            calls: vec![IoCall::from(schedule_blob_drain())],
-        })
-    );
-    let mut idle = publish();
-    idle.first().unwrap();
-    idle.next(child(Ok::<_, PublishError>(revision()))).unwrap();
-    assert_eq!(idle.next(page(0)), Ok(Next::Done(revision())));
+    publish.next(done).unwrap();
+    assert!(publish.next(IoResult::Values(Vec::new())).is_err());
 }
 
 // A failed look for waiting sets never undoes the committed change.
 #[test]
 fn failed_look_keeps() {
-    let mut publish = publish();
-    publish.first().unwrap();
-    publish
-        .next(child(Ok::<_, PublishError>(revision())))
-        .unwrap();
     let failed = child(Err::<IoResult, _>(IoError::Unfinished));
-    assert_eq!(publish.next(failed), Ok(Next::Done(revision())));
+    let outbox = IoCall::from(schedule_drain_effect());
+    assert_eq!(synced().next(failed), woken(vec![outbox]));
 }
 
 // A publisher error becomes the refusal callers act on, and no transport refuses at once.

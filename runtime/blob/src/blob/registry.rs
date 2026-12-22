@@ -17,6 +17,7 @@ use aruna_core::structs::storage::routing::{BackendCatalog, NodeRouting, NodeRou
 use opendal::Operator;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use tokio::sync::RwLock;
 use ulid::Ulid;
 
@@ -38,6 +39,15 @@ pub struct NodeBackend {
     /// The file no longer names it: stored files stay readable, no write resolves to it.
     pub retired: bool,
     pub status: Arc<RwLock<Status>>,
+    pub(super) parts: Arc<PartsBucket>,
+}
+
+/// What this process knows about the provider bucket that keeps an S3 backend's multipart parts.
+#[derive(Debug, Default)]
+pub(super) struct PartsBucket {
+    pub(super) ready: AtomicBool,
+    /// Set by the first failure, so an outage is logged once and not on every check.
+    pub(super) failed: AtomicBool,
 }
 
 impl NodeBackend {
@@ -50,6 +60,7 @@ impl NodeBackend {
             cleanup: CleanupStrategy::node_default(),
             retired: false,
             status: Arc::new(RwLock::new(Status::Unavailable)),
+            parts: Arc::default(),
         }
     }
 

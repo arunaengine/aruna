@@ -1,0 +1,174 @@
+//! Tests which storage faults a liveness probe sees: refused writes and a stuck worker.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use std::time::{Duration, Instant};
+
+use aruna_core::effects::StorageEffect;
+use tempfile::tempdir;
+
+use super::handle::StorageHandle;
+use super::metrics::{STUCK_AFTER, StorageFault};
+use super::tests::{poll_queued, worker};
+use super::worker::SlowQueueAggregator;
+
+const SPACE: &str = "health";
+
+fn write(key: &[u8]) -> StorageEffect {
+    StorageEffect::Write {
+        key_space: SPACE,
+        key: key.to_vec().into(),
+        value: b"value".to_vec().into(),
+        txn_id: None,
+    }
+}
+
+// The age counts from the start of the current call, so many slow calls in a row are no fault.
+#[test]
+fn long_call_reported() {
+    let (handle, _receivers) = StorageHandle::new();
+    let metrics = &handle.metrics;
+    let start = Instant::now();
+    let second = Duration::from_secs(1);
+    assert_eq!(metrics.fault_at(start + STUCK_AFTER * 2), None, "idle");
+
+    metrics.call_clock.begin(start);
+    assert_eq!(metrics.fault_at(start + STUCK_AFTER - second), None);
+    let stuck = metrics.fault_at(start + STUCK_AFTER);
+    assert_eq!(stuck, Some(StorageFault::WorkerStuck(STUCK_AFTER)));
+    assert_eq!(
+        stuck.unwrap().to_string(),
+        "storage worker stuck in one call for 600 s; restart the node"
+    );
+
+    metrics.call_clock.begin(start + STUCK_AFTER);
+    assert_eq!(metrics.fault_at(start + STUCK_AFTER + second), None);
+    metrics.call_clock.idle();
+    assert_eq!(metrics.fault_at(start + STUCK_AFTER * 3), None);
+}
+
+// The worker starts the clock with each call and stops it before it waits for the next one.
+#[tokio::test]
+async fn worker_keeps_clock() {
+    let dir = tempdir().unwrap();
+    let (handle, receivers) = StorageHandle::new();
+    let metrics = handle.metrics.clone();
+    let mut storage = worker(&dir, &handle);
+    let mut slow = SlowQueueAggregator::default();
+    let running = || metrics.call_clock.running(Instant::now()).is_some();
+
+    let mut single = Box::pin(handle.send_storage_effect(write(b"single")));
+    poll_queued(&mut single).await;
+    assert!(!running());
+    storage.process_single(receivers.foreground.recv().unwrap(), &mut slow);
+    assert!(running());
+    single.await;
+
+    metrics.call_clock.idle();
+    let mut first = Box::pin(handle.send_storage_effect(write(b"first")));
+    poll_queued(&mut first).await;
+    let mut second = Box::pin(handle.send_storage_effect(write(b"second")));
+    poll_queued(&mut second).await;
+    let mut group = vec![
+        receivers.foreground.recv().unwrap(),
+        receivers.foreground.recv().unwrap(),
+    ];
+    storage.flush_write_group(&mut group, &mut slow);
+    assert!(running());
+    tokio::join!(first, second);
+
+    drop(handle);
+    storage.receive_loop(receivers);
+    assert!(!running(), "an idle worker runs no call");
+}
+
+/// Real flush failures; removing the table folder of an open database needs a Unix file system.
+#[cfg(unix)]
+mod refused {
+    use aruna_clock::testing::poll_until;
+    use aruna_core::errors::StorageError;
+    use aruna_core::events::{Event, StorageEvent};
+    use fjall::{KeyspaceCreateOptions, PersistMode};
+
+    use super::super::worker::FjallStorage;
+    use super::*;
+
+    /// A hang cap for the wait on the flush thread, never a speed bound.
+    const WAIT_CAP: Duration = Duration::from_secs(60);
+
+    /// Storage whose flush failed, so fjall refuses writes while nothing has written since.
+    async fn poisoned() -> (tempfile::TempDir, StorageHandle) {
+        let dir = tempdir().unwrap();
+        let handle = FjallStorage::open_test(dir.path().to_str().unwrap()).unwrap();
+        handle.send_storage_effect(write(b"kept")).await;
+        let database = handle.database().unwrap();
+        let keyspace = database
+            .keyspace(SPACE, KeyspaceCreateOptions::default)
+            .unwrap();
+        std::fs::remove_dir_all(dir.path().join("keyspaces")).unwrap();
+        keyspace.rotate_memtable().unwrap();
+        poll_until(WAIT_CAP, async || {
+            database.persist(PersistMode::Buffer).err()
+        })
+        .await
+        .expect("a failed flush poisons the database");
+        assert_eq!(handle.fault(), None, "nothing has touched the disk yet");
+        (dir, handle)
+    }
+
+    async fn read_kept(handle: &StorageHandle) {
+        let read = StorageEffect::Read {
+            key_space: SPACE,
+            key: b"kept".to_vec().into(),
+            txn_id: None,
+        };
+        let event = handle.send_storage_effect(read).await;
+        assert!(
+            matches!(
+                &event,
+                Event::Storage(StorageEvent::ReadResult { value: Some(_), .. })
+            ),
+            "reads go on: {event:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_write_latches() {
+        let (_dir, handle) = poisoned().await;
+        let event = handle.send_storage_effect(write(b"lost")).await;
+        assert!(matches!(
+            event,
+            Event::Storage(StorageEvent::Error {
+                error: StorageError::WriteError(_)
+            })
+        ));
+        assert_eq!(handle.fault(), Some(StorageFault::WritesRefused));
+        read_kept(&handle).await;
+    }
+
+    #[tokio::test]
+    async fn failed_commit_latches() {
+        let (_dir, handle) = poisoned().await;
+        let txn_id = handle.begin_write().await;
+        let mut staged = write(b"lost");
+        if let StorageEffect::Write { txn_id: txn, .. } = &mut staged {
+            *txn = Some(txn_id);
+        }
+        handle.send_storage_effect(staged).await;
+        let commit = StorageEffect::CommitTransaction { txn_id };
+        assert!(matches!(
+            handle.send_storage_effect(commit).await,
+            Event::Storage(StorageEvent::Error { .. })
+        ));
+        assert_eq!(handle.fault(), Some(StorageFault::WritesRefused));
+    }
+
+    // An idle node writes nothing, so the write check of `/readyz` finds the fault.
+    #[tokio::test]
+    async fn write_check_latches() {
+        let (_dir, handle) = poisoned().await;
+        assert!(!handle.accepts_writes().await);
+        assert_eq!(handle.fault(), Some(StorageFault::WritesRefused));
+        read_kept(&handle).await;
+    }
+}

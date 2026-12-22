@@ -245,6 +245,16 @@ fn cache_size_validation() {
     assert_eq!(invalid_key(error), "ARUNA_FJALL_CACHE_MIB");
 }
 
+// Milliseconds from which a database call is reported as slow; zero would report every call.
+#[test]
+fn slow_call_validation() {
+    assert_eq!(parse(&[]).unwrap().fjall_slow_call, SLOW_CALL);
+    let raised = parse(&[("ARUNA_FJALL_SLOW_CALL_MS", "400")]).unwrap();
+    assert_eq!(raised.fjall_slow_call, Duration::from_millis(400));
+    let error = parse(&[("ARUNA_FJALL_SLOW_CALL_MS", "0")]).unwrap_err();
+    assert_eq!(invalid_key(error), "ARUNA_FJALL_SLOW_CALL_MS");
+}
+
 #[test]
 fn hang_limit_conventions() {
     assert_eq!(parse(&[]).unwrap().hang_limits, HangLimits::DEFAULT);
@@ -347,14 +357,76 @@ fn oidc_providers_parse() {
     assert_eq!(settings.oidc_providers.len(), 1);
     assert_eq!(settings.oidc_providers[0].id, "keycloak");
 
-    assert!(matches!(
-        parse(&[
-            ("OIDC_PROVIDER_IDS", "keycloak"),
-            ("OIDC_KEYCLOAK_ISSUER", "https://issuer.example"),
+    let incomplete = parse(&[
+        ("OIDC_PROVIDER_IDS", "keycloak"),
+        ("OIDC_KEYCLOAK_ISSUER", "https://issuer.example"),
+    ]);
+    assert_eq!(
+        incomplete.unwrap_err().to_string(),
+        "missing required config value OIDC_KEYCLOAK_AUDIENCE"
+    );
+}
+
+// Every bad integer names its key, so the operator finds it without reading the source.
+#[test]
+fn bad_integers_named() {
+    let hosting = ("APPLETS_DOMAIN", "apps.example.org");
+    let edge_key = ("APPLETS_EDGE_KEY_SHA256", "ab".repeat(32));
+    let image = format!("registry.example.org/builder@sha256:{}", "ab".repeat(32));
+    for key in [
+        "MAX_CONCURRENT_UNI_STREAMS",
+        "MAX_CONCURRENT_BIDI_STREAMS",
+        "BLOB_MAX_BUCKET_SIZE",
+        "BLOB_CONTROL_PLANE_CONNECT_TIMEOUT_SECS",
+        "BLOB_CONTROL_PLANE_IO_TIMEOUT_SECS",
+        "BLOB_TRANSFER_IDLE_TIMEOUT_SECS",
+        "MAX_HTTP_BODY_SIZE",
+        "METADATA_REPLICATION_FACTOR",
+        "ARUNA_NODE_WEIGHT",
+        "APPLETS_MAX_ORIGINS",
+        "APPLETS_MAX_DRAFTS",
+        "APPLETS_DRAFT_TTL_HOURS",
+    ] {
+        let error = parse(&[
+            hosting,
+            (edge_key.0, &edge_key.1),
+            ("APPLETS_BUILD_BACKEND", "docker"),
+            ("APPLETS_BUILD_IMAGE", &image),
+            (key, "12x"),
         ])
-        .unwrap_err(),
-        SetupError::ValueNotFound(_)
-    ));
+        .unwrap_err();
+        assert_eq!(invalid_key(error), key);
+    }
+    let weight = parse(&[("ARUNA_NODE_WEIGHT", " 7 ")]).unwrap();
+    assert_eq!(weight.node_weight, Some(7));
+}
+
+/// Keeps the name of every setting the parser asks for.
+struct Asked {
+    env: BTreeMap<String, String>,
+    names: std::cell::RefCell<BTreeSet<String>>,
+}
+
+impl SettingsEnv for Asked {
+    fn var(&self, key: &str) -> Option<String> {
+        self.names.borrow_mut().insert(key.to_string());
+        self.env.var(key)
+    }
+}
+
+// A setting the parser reads and the list of known names lacks would be reported as a typo.
+#[test]
+fn read_names_known() {
+    let asked = Asked {
+        env: env(&[("ARUNA_VFS_NFS_LISTEN_ADDR", "127.0.0.1:2049")]),
+        names: Default::default(),
+    };
+    let _ = read_settings_from(&asked);
+    let names = asked.names.into_inner();
+    let aruna = names.iter().filter(|name| name.starts_with("ARUNA_"));
+    assert!(aruna.clone().count() > 10, "the parser reads the settings");
+    let unknown: Vec<_> = aruna.filter(|name| !is_known(name)).collect();
+    assert!(unknown.is_empty(), "missing in names.rs: {unknown:?}");
 }
 
 #[test]

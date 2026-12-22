@@ -763,6 +763,11 @@ impl AuthProvider {
             }
             Err(error) => return Err(denied(&error.to_string())),
         };
+        // A peer signs the seconds, which may lie beyond what this platform's clock can hold.
+        let expiry = Duration::from_secs(delegation.credential_expiry);
+        let Some(expiry) = SystemTime::UNIX_EPOCH.checked_add(expiry) else {
+            return Err(denied("the credential expiry is out of range"));
+        };
         let listing = delegated_listing(operation);
         let addressed =
             match listing {
@@ -848,7 +853,7 @@ impl AuthProvider {
             user_identity: delegation.user_id,
             group_id: delegation.group_id,
             secret: EncryptedS3Secret::empty(),
-            expiry: SystemTime::UNIX_EPOCH + Duration::from_secs(delegation.credential_expiry),
+            expiry,
             path_restrictions: delegation.restrictions.clone(),
             issued_by: *delegation.issuer.as_bytes(),
             revoked_at: None,

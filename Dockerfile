@@ -9,8 +9,12 @@ ARG NODE_BINARIES=compiled
 FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS iroh
 # CI passes a cached build in .prebuilt/; the wildcards let the copy match nothing.
 COPY .prebuil[t]/iroh-docto[r] /iroh/bin/
+# The last release, 0.101.0, fails for every relay; this upstream revision holds the fix. Go back
+# to a released version once one includes it.
 RUN [ -x /iroh/bin/iroh-doctor ] \
-    || cargo install --locked --force --version 0.101.0 --root /iroh iroh-doctor
+    || cargo install --locked --force --root /iroh \
+        --git https://github.com/n0-computer/iroh-doctor \
+        --rev c2a70d97b0d84d587be89dc36e2c86ab1cdc9269 iroh-doctor
 
 # glibc, not musl: musl's `cmsghdr` is 4-byte aligned, so noq-udp's receive
 # timestamp decode trips its alignment assertion and aborts the process.

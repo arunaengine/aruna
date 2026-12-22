@@ -26,6 +26,7 @@ use aruna_core::structs::identity::realm::NodeRealm;
 use aruna_core::structs::storage::distribution::request::PublishRefusal;
 use aruna_core::structs::storage::replication_queue::schedule_blob_drain;
 use aruna_ops_identity::forward::transport::{peer_answer, peer_call};
+use aruna_ops_identity::sync::outbox::record::schedule_drain_effect;
 
 /// Hands a member's statement to the publisher; one it already embedded counts as done.
 #[derive(Debug, PartialEq)]
@@ -218,8 +219,9 @@ impl StateOperation {
     }
 }
 
-/// Accepts one request on this node, the set's publisher, retrying storage conflicts, and
-/// wakes the replication drain when a set waits for its bootstrap.
+/// Accepts one request on this node, the set's publisher, retrying storage conflicts. It syncs the
+/// revision before it wakes the outbox drain: after a crash that lost a delivered revision, the
+/// publisher would sign another one of the same number.
 #[derive(Debug, PartialEq)]
 pub struct PublishLocalOperation {
     ids: NodeRealm,
@@ -227,7 +229,16 @@ pub struct PublishLocalOperation {
     request_id: Ulid,
     request: Option<DistributionRequest>,
     auth_context: Option<AuthContext>,
+    step: LocalStep,
     revision: Option<DistributionRevision>,
+}
+
+/// What the pending call of a local publication answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LocalStep {
+    Publish,
+    Sync,
+    Look,
 }
 
 impl Operation for PublishLocalOperation {
@@ -251,23 +262,31 @@ impl Operation for PublishLocalOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<DistributionRevision>, PublishRefusal> {
-        let Some(output) = self.revision.take() else {
-            let revision = result.child::<DistributionRevision, PublishError>()??;
-            self.revision = Some(revision);
-            return Ok(Next::Call(waiting_read()));
-        };
-        // The change is committed, so a failed look only skips the wake-up.
-        let waiting = matches!(
-            outside_answer(result),
-            Ok(IoResult::Page { rows, .. }) if !rows.is_empty()
-        );
-        Ok(match waiting {
-            true => Next::Then {
-                output,
-                calls: vec![IoCall::from(schedule_blob_drain())],
-            },
-            false => Next::Done(output),
-        })
+        match self.step {
+            LocalStep::Publish => {
+                let revision = result.child::<DistributionRevision, PublishError>()??;
+                self.revision = Some(revision);
+                self.step = LocalStep::Sync;
+                Ok(Next::Call(IoCall::Sync))
+            }
+            LocalStep::Sync => {
+                result.done()?;
+                self.step = LocalStep::Look;
+                Ok(Next::Call(waiting_read()))
+            }
+            LocalStep::Look => {
+                let output = self.revision.take().ok_or(IoError::Unfinished)?;
+                // A missed drain timer leaves the durable outbox row for the next drain.
+                let mut calls = vec![IoCall::from(schedule_drain_effect())];
+                // The change is committed, so a failed look only skips this wake-up.
+                if let Ok(IoResult::Page { rows, .. }) = outside_answer(result)
+                    && !rows.is_empty()
+                {
+                    calls.push(IoCall::from(schedule_blob_drain()));
+                }
+                Ok(Next::Then { output, calls })
+            }
+        }
     }
 }
 
@@ -284,6 +303,7 @@ impl PublishLocalOperation {
             request_id,
             request: Some(request),
             auth_context,
+            step: LocalStep::Publish,
             revision: None,
         }
     }

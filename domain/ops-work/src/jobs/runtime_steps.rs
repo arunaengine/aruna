@@ -34,6 +34,7 @@ use aruna_ops_data::blob::unlocked::KeyUnlockedOperation;
 const WRITE_MAX_ATTEMPTS: u32 = 5;
 /// How long a deferred job waits before it may run again.
 pub const RETRY_AFTER_MS: u64 = 1_000;
+const PROCESS_ENDED: &str = "the node process ended while the job was running";
 
 /// The terminal state one write gives a job.
 #[derive(Debug, PartialEq)]
@@ -450,12 +451,12 @@ pub enum Recovery {
 #[derive(Debug, PartialEq)]
 enum RecoverStep {
     Read,
-    Release,
     Requeue,
 }
 
-/// At startup every holder of a lease is dead. An in-process job goes back to the queue; a
-/// blind requeue of an external attempt would run it twice, so it goes to the reconciler.
+/// At startup every holder of a lease is dead, and a clean stop hands leases back, so the process
+/// ended hard. The attempt counts, or a job that ends the process would do so on every start. An
+/// external attempt goes to the reconciler, since a blind requeue would run it twice.
 #[derive(Debug, PartialEq)]
 pub struct RecoverJobOperation {
     job_id: JobId,
@@ -488,34 +489,36 @@ impl Operation for RecoverJobOperation {
                 let Some(record) = result.child::<Option<JobRecord>, JobMutationError>()?? else {
                     return Ok(Next::Done(Recovery::Untouched));
                 };
-                if record.execution_class != JobExecutionClass::InProcess {
-                    self.step = RecoverStep::Requeue;
-                    let error = JobError::retryable("node restarted while job was in flight");
-                    let requeue = requeue_job(job_id, None, now_ms, None, Some(error));
-                    return Ok(Next::Call(IoCall::child(requeue)));
-                }
-                let Some(token) = record.claim.as_ref().map(|claim| claim.claim_token) else {
-                    return Ok(Next::Done(Recovery::Untouched));
+                let (token, reason) = match record.execution_class {
+                    JobExecutionClass::InProcess => {
+                        let Some(claim) = record.claim.as_ref() else {
+                            return Ok(Next::Done(Recovery::Untouched));
+                        };
+                        (Some(claim.claim_token), PROCESS_ENDED)
+                    }
+                    JobExecutionClass::ExternalAttempt => {
+                        (None, "node restarted while job was in flight")
+                    }
                 };
-                self.step = RecoverStep::Release;
-                Ok(Next::Call(IoCall::child(release_job(
-                    job_id, token, now_ms,
-                ))))
+                self.step = RecoverStep::Requeue;
+                let error = Some(JobError::retryable(reason));
+                let requeue = requeue_job(job_id, token, now_ms, None, error);
+                Ok(Next::Call(IoCall::child(requeue)))
             }
-            RecoverStep::Release => match result.child::<ReleaseOutcome, JobMutationError>()? {
-                Ok(ReleaseOutcome::Released(_)) => Ok(Next::Done(Recovery::Recovered)),
-                Ok(ReleaseOutcome::Skipped)
-                | Err(JobMutationError::NotFound | JobMutationError::TokenMismatch) => {
-                    Ok(Next::Done(Recovery::Untouched))
-                }
-                Err(error) => Err(error),
-            },
             RecoverStep::Requeue => match result.child::<RequeueOutcome, JobMutationError>()? {
                 Ok(RequeueOutcome::NeedsReconcile(record)) => {
                     Ok(Next::Done(Recovery::Reconcile(Box::new(record))))
                 }
-                Ok(_) => Ok(Next::Done(Recovery::Recovered)),
-                Err(JobMutationError::NotFound) => Ok(Next::Done(Recovery::Untouched)),
+                Ok(RequeueOutcome::Exhausted(record)) => {
+                    let attempts = record.attempts;
+                    warn!(job_id = %job_id, attempts, "Gave up on a job the process ended with");
+                    Ok(Next::Done(Recovery::Recovered))
+                }
+                Ok(RequeueOutcome::Requeued(_)) => Ok(Next::Done(Recovery::Recovered)),
+                Ok(RequeueOutcome::Skipped)
+                | Err(JobMutationError::NotFound | JobMutationError::TokenMismatch) => {
+                    Ok(Next::Done(Recovery::Untouched))
+                }
                 Err(error) => Err(error),
             },
         }

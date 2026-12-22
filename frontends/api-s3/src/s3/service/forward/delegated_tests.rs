@@ -301,6 +301,19 @@ async fn writes_need_coordinator() {
     assert!(body.contains("names another request"), "{body}");
 }
 
+// An expiry no clock can hold is refused; it would otherwise end the node with a panic.
+#[tokio::test]
+async fn huge_expiry_refused() {
+    let members = members(3, &["h", "p"], 0).await;
+    stored(&members, "k/held").await;
+    let mut delegation = delegation(&members, (0, 1), &get("k/held"), &accept());
+    delegation.credential_expiry = u64::MAX;
+    let value = delegation.sign(&members.nodes[0].secret).encode().unwrap();
+    let (status, body) = send(&members, 1, (Method::GET, "k/held"), &[value], None).await;
+    assert_eq!(status, http::StatusCode::FORBIDDEN);
+    assert!(body.contains("expiry is out of range"), "{body}");
+}
+
 // A forwarded body must end with the issuer's signed trailer over exactly its bytes: the
 // framed body is stored, a body with a forged trailer never is.
 #[tokio::test]

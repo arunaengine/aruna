@@ -274,17 +274,22 @@ fn recovery_skips_unclaimed() {
     );
 }
 
-// An in-process job is released without spending an attempt.
+// A lease found at startup is requeued as a spent attempt, also when it was the last one.
 #[test]
-fn recovery_releases_local() {
-    let claimed = record(JobExecutionClass::InProcess, true);
-    let (mut run, next) = recover(Some(claimed.clone()));
-    assert!(is_child(&next));
-    let reply = child(Ok::<_, JobMutationError>(ReleaseOutcome::Released(claimed)));
-    assert_eq!(run.next(reply), Ok(Next::Done(Recovery::Recovered)));
+fn recovery_requeues_local() {
+    let claimed = || record(JobExecutionClass::InProcess, true);
+    for outcome in [
+        RequeueOutcome::Requeued(claimed()),
+        RequeueOutcome::Exhausted(claimed()),
+    ] {
+        let (mut run, next) = recover(Some(claimed()));
+        assert!(is_child(&next));
+        let reply = child(Ok::<_, JobMutationError>(outcome));
+        assert_eq!(run.next(reply), Ok(Next::Done(Recovery::Recovered)));
+    }
 
-    let (mut lost, _) = recover(Some(record(JobExecutionClass::InProcess, true)));
-    let reply = child(Err::<ReleaseOutcome, _>(JobMutationError::TokenMismatch));
+    let (mut lost, _) = recover(Some(claimed()));
+    let reply = child(Err::<RequeueOutcome, _>(JobMutationError::TokenMismatch));
     assert_eq!(lost.next(reply), Ok(Next::Done(Recovery::Untouched)));
 }
 

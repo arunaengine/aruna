@@ -116,7 +116,10 @@ fn collect_docker(
     env: &dyn aruna_config::settings::SettingsEnv,
 ) -> Result<super::DockerSettings, ComputeBuildError> {
     Ok(super::DockerSettings {
-        disk_bytes: parse_disk_limit(env.var("ARUNA_COMPUTE_DOCKER_DISK_BYTES").as_deref())?,
+        disk_bytes: parse_disk_limit(
+            "ARUNA_COMPUTE_DOCKER_DISK_BYTES",
+            env.var("ARUNA_COMPUTE_DOCKER_DISK_BYTES").as_deref(),
+        )?,
         session_subnet: session_subnet(env),
         pull_deadline: parse_duration(
             "ARUNA_COMPUTE_DOCKER_PULL_DEADLINE",
@@ -565,15 +568,15 @@ pub(super) fn parse_s3_cidrs(value: &str) -> Result<Vec<String>, String> {
         .collect()
 }
 
-pub(super) fn parse_disk_limit(value: Option<&str>) -> Result<Option<u64>, &'static str> {
+pub(super) fn parse_disk_limit(name: &str, value: Option<&str>) -> Result<Option<u64>, String> {
     let Some(value) = value else {
         return Ok(None);
     };
     let bytes = value
         .parse::<u64>()
-        .map_err(|_| "disk ceiling must be an integer byte count")?;
+        .map_err(|_| format!("{name} must be an integer byte count"))?;
     if bytes == 0 {
-        return Err("disk ceiling must be greater than zero");
+        return Err(format!("{name} must be greater than zero"));
     }
     Ok(Some(bytes))
 }

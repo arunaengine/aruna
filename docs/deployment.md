@@ -111,11 +111,15 @@ which can drop the last few writes on a sudden power loss. On machines with 16 t
 consider raising `ARUNA_FJALL_CACHE_MIB` from its `256` MiB default to `2048` or `4096` to reduce
 disk reads on busy nodes.
 
-SSD storage for the database is recommended, not required. The node logs a `Slow storage effect` or
-`Slow storage read` warning whenever one database call takes 50 ms or longer. With `sync_all`, every
-write waits for the disk, so on a disk that is not an SSD these warnings also appear on an idle
-node. They report latency and do not mean that data is at risk. Issue
-[#759](https://github.com/arunaengine/aruna/issues/759) tracks quieter, configurable warnings.
+SSD storage for the database is recommended, not required. A database call that takes 50 ms or
+longer counts as slow, and the node sums slow calls up in one warning at most once a minute:
+`Slow storage calls since the last report` with their number (`slow_calls`), the time of the slowest
+(`slowest_ms`) and its operation and keyspace. With `sync_all`, every write waits for the disk, so on
+a disk that is not an SSD the warning also appears on an idle node. It reports latency and does not
+mean that data is at risk. If requests are fast enough for your users, raise the limit above the
+usual time of your disk with `ARUNA_FJALL_SLOW_CALL_MS` (default `50`). Act when requests are slow,
+when `slowest_ms` reaches seconds, or when `Storage effects waited longer than threshold in queue`
+appears often: look for other load on the disk, then move `DATABASE_DIR` to an SSD.
 
 If you are setting up an internal test or pre-production realm with public URLs and do not want it
 listed in `https://registry.aruna-engine.org`, set `FEDERATION_REGISTRY_URL=` (empty) before the
@@ -620,10 +624,10 @@ docker exec -e ARUNA_TOKEN aruna /run/aruna-doctor iroh check
 unset ARUNA_TOKEN
 ```
 
-The image also ships `/run/iroh-doctor`. Its `relay-urls` command currently fails for every relay
-with `No rustls crypto provider configured`
-([#758](https://github.com/arunaengine/aruna/issues/758)); use `aruna-doctor iroh check` until that
-is fixed.
+The image also ships `/run/iroh-doctor` for diagnostics without a node:
+`docker exec aruna /run/iroh-doctor relay-urls` measures the public relays. It is built from an
+upstream revision after release `0.101.0`, whose `relay-urls` command fails for every relay with
+`No rustls crypto provider configured`.
 
 ## Persistent directories, backups, and upgrades
 
@@ -904,6 +908,9 @@ Startup enforces a few rules on `backends.toml`:
 - `[compute.<name>]` sections are rejected at startup; configure compute via `ARUNA_COMPUTE_*`
   variables instead.
 
+A node starts without an S3 backend it cannot reach. It reports the backend as unavailable, checks it
+every 30 seconds and creates its multipart bucket once it answers.
+
 ```toml
 [backend.default]
 type = "filesystem"
@@ -1142,9 +1149,32 @@ For Kubernetes CSI compute mounts (`ARUNA_COMPUTE_EXECUTOR=kubernetes`), set
 
 Port `3002` (loopback only, unauthenticated) exposes three HTTP endpoints:
 
-- `GET /healthz` (`/health`) for container liveness
+- `GET /healthz` (`/health`) for container liveness, see [Failing health check](#failing-health-check)
 - `GET /readyz` (`/ready`), returning `200` once storage, network, and listeners are ready
 - `GET /metrics` for Prometheus scraping
+
+### Failing health check
+
+`/healthz` answers `503` only for a storage fault that lasts until the node restarts. The body names
+the fault:
+
+| Body | Meaning |
+| --- | --- |
+| `storage refuses writes after a failed flush or sync; restart the node` | The database could not write, for example on a full disk, and refuses every later write. |
+| `storage worker stuck in one call for <n> s; restart the node` | One database call has not returned for 10 minutes, for example because the disk hangs or because a failed flush blocks every write behind it. |
+| `storage worker dead` | The storage thread ended; the node can neither read nor write. |
+
+A node that refuses writes keeps running and keeps serving reads, and it never ends itself for one of
+these faults. A slow disk alone does not fail the check, and `/readyz` fails earlier than `/healthz`.
+
+To recover, repair the cause first: free or add disk space, or replace the failing disk. Freeing
+space alone is not enough, because the database accepts writes again only after a restart. Then
+restart the node. An orchestrator that uses `/healthz` as its liveness check, such as a Kubernetes
+`livenessProbe`, restarts the node by itself. While the disk is still full, the restarted node fails
+again or does not start. To keep reads available until the disk is repaired, use no liveness check
+on `/healthz` and restart the node yourself.
+
+### Metrics
 
 The SMB and NFS servers and the peer transport add these metric families. Every label value comes
 from a fixed set, never from a user, share, path, host or peer id. The status `retry_later` marks an
@@ -1190,10 +1220,10 @@ dashboard in
 | `ArunaNodeDown` | Prometheus has not scraped the node for 5 minutes. | Container state, node log, port `3002` |
 | `ArunaStartupStalled` | The node has not finished startup after 15 minutes. | Startup lines in the log, `GET /readyz` |
 | `ArunaNodeRestarting` | The node restarted more than 3 times in 30 minutes. | Node log before each start, exit reason of the container |
-| `ArunaNodeNotReady` | The node finished startup, but one `/readyz` check (label `check`) failed for 5 minutes. | `GET /readyz`, storage errors in the log |
+| `ArunaNodeNotReady` | The node finished startup, but one `/readyz` check (label `check`) failed for 5 minutes. | `GET /readyz` and `GET /healthz`, storage errors in the log; if `/healthz` fails, repair the disk and restart the node |
 | `ArunaStorageWorkerDown` | The storage worker stopped: no reads, no writes, `/healthz` fails. | Storage error in the log, then restart the node |
-| `ArunaStorageErrors` | More than 1% of storage requests failed for 10 minutes, conflicts not counted, at more than 2 requests per second. | Free disk space, disk health, storage errors in the log |
-| `ArunaFreeSpaceLow` | The volume that holds the database or the blob content (label `volume`) had less than 10% free space for 15 minutes. | Free space or grow the volume |
+| `ArunaStorageErrors` | More than 1% of storage requests failed for 10 minutes, conflicts not counted, at more than 2 requests per second. | Free disk space, disk health, storage errors in the log; after `Storage refuses writes`, restart the node once the disk works |
+| `ArunaFreeSpaceLow` | The volume that holds the database or the blob content (label `volume`) had less than 10% free space for 15 minutes. | Free space or grow the volume; a node that already ran out of space also needs a restart |
 | `ArunaRecoveryStalled` | Remote recovery is not converged and made no progress for 10 minutes. | Peer reachability, `startup.recovery.degraded` events; do not restart only because peers are down |
 | `ArunaRecoveryStopped` | The recovery driver stopped on an error or panic and runs again only after a restart. | The `startup.recovery.degraded` event; restart once its cause is fixed |
 | `ArunaOutboxCapped` | A durable queue reached its depth scan ceiling, so its depth is a lower bound. | Peer reachability, `pipeline.drain.summary` events; panel "Document Sync Outbox Depth Capped". Never delete the outbox |

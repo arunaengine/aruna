@@ -12,7 +12,6 @@ use aruna_core::telemetry::duration_ms;
 
 use super::handle::{EffectHandle, StorageReceivers, cleanup_effect, effect_txn_id};
 use super::hot_cache::Row;
-use super::metrics::record_storage_call;
 use super::persistence::FjallPersistPolicy;
 use super::telemetry::storage_event_kind;
 use super::worker::{FjallStorage, SlowQueueAggregator};
@@ -141,7 +140,7 @@ impl FjallStorage {
             // One sync served the whole group, so a slow one is reported once.
             match std::mem::replace(&mut observed, true) {
                 false => slow_queue.observe(COMMIT, None, queue_wait, service_elapsed, result),
-                true => record_storage_call(COMMIT, None, queue_wait, service_elapsed),
+                true => slow_queue.observe_member(COMMIT, None, queue_wait, service_elapsed),
             }
             drop(in_flight);
             Self::deliver_response(response_tx, event, COMMIT, result);

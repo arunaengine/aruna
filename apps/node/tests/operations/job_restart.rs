@@ -9,18 +9,19 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::job_calls::drain_job_batch;
 use crate::job_calls::insert_job;
 use crate::job_calls::set_cancel_requested;
 use crate::job_calls::{claim_job, read_job_record};
+use aruna_clock::unix_timestamp_millis;
 use aruna_core::id::NodeId;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::local::JobRecord;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::user::id::UserId;
-use aruna_ops_work::jobs::drain::JobClassBudget;
-use aruna_runner::driver::DriverContext;
+use aruna_ops_identity::queue_backoff::RETRY_MAX_MS;
+use aruna_ops_work::jobs::drain::{DrainJobsOperation, JobClassBudget};
+use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_runner::testing::test_context;
 use aruna_scheduler::TaskHandle;
@@ -122,6 +123,7 @@ async fn restart_recovers_jobs() -> Result<(), Box<dyn std::error::Error>> {
         JobState::Succeeded,
         "normal job re-drives to success"
     );
+    assert_eq!(a.attempts, 1, "the killed process counts as one attempt");
     assert_eq!(
         b.state,
         JobState::Cancelled,
@@ -135,16 +137,13 @@ async fn drive_until_terminal(
     context: &Arc<DriverContext>,
     runtime: &Arc<JobsRuntime>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let batch = drain_job_batch(
-        context,
-        node_id(1),
-        JobClassBudget {
-            in_process: 8,
-            external: 8,
-        },
-        None,
-    )
-    .await?;
+    // The killed process cost each job an attempt, so both wait for their backoff.
+    let budget = JobClassBudget {
+        in_process: 8,
+        external: 8,
+    };
+    let due_ms = unix_timestamp_millis() + RETRY_MAX_MS;
+    let batch = drive(DrainJobsOperation::new(node_id(1), budget, due_ms), context).await?;
     for record in batch.claimed {
         spawn_job(runtime, context.clone(), record);
     }
