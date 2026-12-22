@@ -1147,9 +1147,9 @@ fn epoch_needs_binding() {
 
 #[test]
 fn history_keeps_generation() {
-    // A historical version keeps the generation it was written as, so it sorts below the head
-    // wherever it arrives; an ordinary bucket orders a current one as its head compares.
-    let stored = |bound: bool, current: Option<u64>| {
+    // A member keeps the generation a version was written as. An ordinary bucket records only
+    // that of a head it installed, so no replica sorts above its own current version.
+    let stored = |bound: bool, current: Option<u64>, installed: Option<u64>| {
         let mut manifest = make_reference_manifest();
         manifest.writer_auth_context = None;
         manifest.current_version = current.is_some();
@@ -1163,12 +1163,18 @@ fn history_keeps_generation() {
         )
         .with_publisher_node(iroh::SecretKey::from_bytes(&[42u8; 32]).public());
         op.destination_bound = bound;
+        op.installed_head = installed.map(|generation| {
+            CurrentVersionPointer::new_with_generation(Ulid::from_parts(12, 12), generation)
+        });
         let effects = op.write_blob_version();
         let (_, _, value) = &written(&effects)[0];
         BlobVersion::from_bytes(value.as_ref()).unwrap().generation
     };
-    assert_eq!((stored(false, None), stored(true, None)), (5, 5));
-    assert_eq!((stored(false, Some(8)), stored(true, Some(8))), (8, 5));
+    assert_eq!(stored(false, None, None), 0);
+    assert_eq!(stored(false, Some(8), None), 0);
+    assert_eq!(stored(false, Some(8), Some(8)), 8);
+    assert_eq!(stored(true, None, None), 5);
+    assert_eq!(stored(true, Some(8), Some(8)), 5);
 }
 
 // Two nodes may order the same ordinary version differently; it still is the same version.
@@ -1177,9 +1183,9 @@ fn ordinary_generation_ignored() {
     let (manifest, _, publisher) = advance_fixture();
     let op = advance_operation(manifest, publisher);
     let incoming = op.reference_version().unwrap();
-    let unstamped = incoming.clone().with_generation(0);
-    assert_ne!(incoming.generation, 0);
-    assert!(super::same_reference(&unstamped, &incoming));
+    let stored = incoming.clone().with_generation(8);
+    assert_ne!(incoming.generation, stored.generation);
+    assert!(super::same_reference(&stored, &incoming));
     let member = |generation| {
         let version = incoming.clone().with_epoch(OriginalEpoch(3));
         version.with_generation(generation)

@@ -427,11 +427,12 @@ impl IncomingVersionOperation {
     }
 
     /// The generation the version was written as, kept whether or not it is the current version.
-    /// An ordinary bucket orders a current version by the generation its head compares with.
+    /// An ordinary bucket records only that of a head installed here: another node's count would
+    /// sort a version above the local head.
     pub(super) fn version_generation(&self) -> u64 {
         let current = self.manifest.current_version_generation;
         match (self.destination_bound, self.manifest.version_generation) {
-            (false, generation) => current.unwrap_or(generation),
+            (false, _) => (self.installed_head.as_ref()).map_or(0, |head| head.generation),
             (true, 0) => current.unwrap_or_default(),
             (true, generation) => generation,
         }
