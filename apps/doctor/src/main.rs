@@ -10,6 +10,7 @@ use crate::cli::{
     Cli, Commands, ExploreCommands, HeartbeatCommands, IrohCommands, MetadataCommands,
     PortalCommands, ReclaimCommands, TopicCommands, TopicsCommands,
 };
+use crate::copy::{CopyRequest, copy_database};
 use crate::error::{CliError, error_text};
 use crate::explorer::commands::{
     explore_entries, explore_keyspaces, print_node_state, print_topic_placements,
@@ -32,6 +33,7 @@ use std::process::ExitCode;
 mod backup;
 mod bundle;
 mod cli;
+mod copy;
 mod error;
 mod explorer;
 mod export;
@@ -182,6 +184,22 @@ async fn run_command() -> Result<(), CliError> {
             target_path,
             database,
         } => restore(backup_path, target_path, database).await?,
+        Commands::CopyDatabase {
+            from,
+            to,
+            database,
+            sync_path,
+            craqle_path,
+        } => {
+            copy_database(CopyRequest {
+                from,
+                to,
+                kind: database,
+                sync_path,
+                craqle_path,
+            })
+            .await?
+        }
         Commands::Iroh { command } => match command {
             IrohCommands::Check {
                 info_url,

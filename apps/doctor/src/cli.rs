@@ -109,6 +109,26 @@ pub enum Commands {
         #[arg(long, default_value_t)]
         database: DatabaseKind,
     },
+    /// Copy a stopped node into a new folder on another database: its three stores, Git
+    /// repositories, open file server writes and full text index. Compares every row and file
+    /// before the new folder appears. Refuses while the node runs.
+    CopyDatabase {
+        /// Folder of the stopped node (`DATABASE_DIR`).
+        #[arg(long)]
+        from: PathBuf,
+        /// New folder for the copy; it must not exist, but its parent must.
+        #[arg(long)]
+        to: PathBuf,
+        /// Database of the copy: `fjall` or `sqlite`.
+        #[arg(long)]
+        database: DatabaseKind,
+        /// Document sync store (`DOCUMENT_SYNC_STORAGE_PATH`); defaults to `<from>/document-sync`.
+        #[arg(long)]
+        sync_path: Option<PathBuf>,
+        /// Craqle metadata store root (`CRAQLE_STORAGE_PATH`); defaults to `<from>/craqle`.
+        #[arg(long)]
+        craqle_path: Option<PathBuf>,
+    },
     Iroh {
         #[command(subcommand)]
         command: IrohCommands,
