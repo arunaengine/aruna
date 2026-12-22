@@ -1282,6 +1282,9 @@ pub(super) fn map_get_error(error: GetObjectError) -> CallToolResult {
         error @ (GetObjectError::HoldersUnavailable | GetObjectError::HolderIntegrityFailure) => {
             internal_error(error)
         }
+        error @ GetObjectError::BackendMissing(_) => server_error(
+            crate::error::ServerError::ServiceUnavailableReason(error.to_string()),
+        ),
         GetObjectError::NotFinished => internal_error("object read did not finish"),
         GetObjectError::GetObjectFailed => internal_error("object read failed"),
         error @ (GetObjectError::PendingContent(_) | GetObjectError::Abe(_)) => {

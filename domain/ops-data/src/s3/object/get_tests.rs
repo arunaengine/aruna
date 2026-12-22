@@ -320,6 +320,48 @@ fn changed_file_refused() {
     }
 }
 
+// A copy on a backend the node no longer configures ends the read with that backend's name.
+#[test]
+fn missing_backend_named() {
+    let mut operation = GetObjectOperation::new(GetObjectInput {
+        bucket: "s3test".to_string(),
+        key: "old.txt".to_string(),
+        version_id: None,
+        range: None,
+        group_id: Ulid::generate(),
+        user_identity: UserId::local(Ulid::generate(), RealmId([0u8; 32])),
+        realm_id: RealmId([0u8; 32]),
+        node_id: test_node_id(),
+    });
+    operation.location = Some(BackendLocation {
+        backend: BackendRef::node_default(),
+        storage_class: None,
+        root: "/blobs".to_string(),
+        storage_bucket: "aruna-1".to_string(),
+        backend_path: "s3test/old.txt".to_string(),
+        ulid: Ulid::generate(),
+        format: StoredFormat::default(),
+        created_by: Default::default(),
+        created_at: SystemTime::UNIX_EPOCH,
+        staging: false,
+        partial: false,
+        blob_size: 10,
+        hashes: HashMap::new(),
+    });
+    operation.read_blob().unwrap();
+    let unencrypted = Event::Storage(StorageEvent::ReadResult {
+        key: b"s3test".to_vec().into(),
+        value: None,
+    });
+    step(&mut operation, unencrypted).unwrap();
+    let unknown = BlobError::UnknownBackend("node:default".to_string());
+    let turn = step(&mut operation, Event::blob(BlobEvent::Error(unknown)));
+    let error = turn.unwrap_err();
+    let missing = GetObjectError::BackendMissing(BackendRef::node_default());
+    assert_eq!(error, missing);
+    assert!(error.to_string().contains("node:default"));
+}
+
 #[test]
 fn reference_range_reads() {
     let mut operation = GetObjectOperation::new(GetObjectInput {
