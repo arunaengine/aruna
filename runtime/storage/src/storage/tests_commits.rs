@@ -174,13 +174,17 @@ async fn reads_skip_group() {
     let (handle, receivers) = StorageHandle::new();
     let mut storage = worker(&dir, &handle);
     storage.persist_policy = FjallPersistPolicy::SyncAll;
-    let mut ends = Vec::new();
+    let mut txns = Vec::new();
     for _ in 0..2 {
         let start = StorageEffect::StartTransaction { read: true };
         let started = run(&mut storage, (&handle, &receivers), start).await;
         let StorageEvent::TransactionStarted { txn_id } = started else {
             panic!("the transaction starts: {started:?}");
         };
+        txns.push(txn_id);
+    }
+    let mut ends = Vec::new();
+    for txn_id in txns {
         ends.push(commit(&handle, txn_id).await);
     }
     let rest = storage.commit_waiting(waiting(&receivers), &mut SlowQueueAggregator::default());
