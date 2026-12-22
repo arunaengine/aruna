@@ -1,4 +1,4 @@
-//! Declares the storage crate: the fjall storage module, its errors, key indexes, compaction and
+//! Declares the storage crate: the storage module, its errors, key indexes, compaction and
 //! snapshots.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0

@@ -7,12 +7,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use aruna_core::effects::StorageEffect;
+use commonstorage::DatabaseKind;
 use tempfile::tempdir;
 
 use super::handle::StorageHandle;
 use super::lifecycle::SLOW_CALL;
 use super::persistence::FjallPersistPolicy;
-use super::tests::poll_queued;
+use super::tests::{database, poll_queued};
 use super::worker::{
     FjallStorage, SLOW_LOG_INTERVAL, SlowCalls, SlowQueueAggregator, SlowSummary, Store,
 };
@@ -23,10 +24,7 @@ const FIRST: (&str, Option<&str>, &str) = ("sync_all", None, "sync_all_finished"
 
 /// Storage that counts every call as slow and has just written a line.
 fn storage(dir: &tempfile::TempDir, handle: &StorageHandle) -> FjallStorage {
-    let db = fjall::OptimisticTxDatabase::builder(dir.path())
-        .manual_journal_persist(true)
-        .open()
-        .unwrap();
+    let db = database(DatabaseKind::Fjall, dir.path());
     let policy = FjallPersistPolicy::default();
     let storage = FjallStorage::new(Store::new(db), policy, handle, Duration::ZERO, (1, 1));
     let first = (storage.slow_calls).note(FIRST, Duration::ZERO, Instant::now());

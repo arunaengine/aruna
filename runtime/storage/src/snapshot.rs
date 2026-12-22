@@ -1,9 +1,9 @@
-//! Streams Fjall keyspaces in the database snapshot format and reads such a stream back with checks.
+//! Streams keyspaces in the database snapshot format and reads such a stream back with checks.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use blake3::Hasher;
-use fjall::{Database, KeyspaceCreateOptions, Readable, Snapshot};
+use commonstorage::{Database, KeyspaceOptions, Readable, Snapshot};
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -27,8 +27,8 @@ const RECORD_BEGIN_KEYSPACE: u8 = 1;
 const RECORD_ENTRY: u8 = 2;
 const RECORD_END_KEYSPACE: u8 = 3;
 const RECORD_FOOTER: u8 = 4;
-/// The longest field of each kind a stream may hold: a store prefix with a Fjall keyspace name
-/// of at most 255 bytes, a Fjall key, and a value read into memory, which Fjall bounds too.
+/// The longest field of each kind a stream may hold: a store prefix with a keyspace name of
+/// at most 255 bytes, a key, and a value read into memory.
 const MAX_NAME_BYTES: u64 = SYNC_PREFIX.len() as u64 + 255;
 const MAX_KEY_BYTES: u64 = u16::MAX as u64;
 const MAX_VALUE_BYTES: u64 = u32::MAX as u64;
@@ -48,7 +48,7 @@ pub enum SnapshotError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
-    Fjall(#[from] fjall::Error),
+    Database(#[from] commonstorage::Error),
     #[error("snapshot path already exists: {0}")]
     SnapshotPathExists(PathBuf),
     #[error("target database path already exists: {0}")]
@@ -202,11 +202,9 @@ impl<W: Write> SnapshotWriter<W> {
         snapshot: &Snapshot,
         prefix: &str,
     ) -> Result<(), SnapshotError> {
-        let mut names = db.list_keyspace_names();
-        names.sort();
-        for name in names {
-            let keyspace = db.keyspace(&name, KeyspaceCreateOptions::default)?;
-            self.begin_keyspace(&format!("{prefix}{}", &*name))?;
+        for name in db.keyspace_names()? {
+            let keyspace = db.keyspace(&name, KeyspaceOptions::default())?;
+            self.begin_keyspace(&format!("{prefix}{name}"))?;
             for entry in snapshot.iter(&keyspace) {
                 let (key, value) = entry.into_inner()?;
                 self.entry(&key, &value)?;
@@ -348,12 +346,12 @@ impl<W: Write> Write for Hashed<'_, W> {
     }
 }
 
-/// Opens one read snapshot per database, all showing the same instant. Fjall cannot pause
-/// writers, so a try that a write crossed is dropped and repeated.
+/// Opens one read snapshot per database, all showing the same instant. Writers go on
+/// meanwhile, so a try that a commit crossed is dropped and repeated.
 pub fn consistent_snapshots(databases: &[&Database]) -> Result<Vec<Snapshot>, SnapshotError> {
     for _ in 0..CUT_ATTEMPTS {
         let snapshots: Vec<Snapshot> = databases.iter().map(|db| db.snapshot()).collect();
-        if same_instant(databases, &snapshots) {
+        if same_instant(databases, &snapshots)? {
             return Ok(snapshots);
         }
         std::thread::sleep(CUT_PAUSE);
@@ -361,13 +359,15 @@ pub fn consistent_snapshots(databases: &[&Database]) -> Result<Vec<Snapshot>, Sn
     Err(SnapshotError::BusyDatabases)
 }
 
-/// Fjall takes a write's sequence number and publishes it under one journal lock, so a
-/// database whose next number is still its snapshot's has not started a write since.
-fn same_instant(databases: &[&Database], snapshots: &[Snapshot]) -> bool {
-    databases
-        .iter()
-        .zip(snapshots)
-        .all(|(db, snapshot)| db.seqno() == snapshot.seqno())
+/// Each commit raises the sequence, so a database that still has its snapshot's sequence has
+/// shown no commit since the snapshot was opened.
+fn same_instant(databases: &[&Database], snapshots: &[Snapshot]) -> Result<bool, SnapshotError> {
+    for (db, snapshot) in databases.iter().zip(snapshots) {
+        if db.sequence()? != snapshot.sequence() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Reads a snapshot stream record by record and rejects bad structure, mismatched counts, a
@@ -588,7 +588,8 @@ mod tests {
         SnapshotError, SnapshotReader, SnapshotRecord, SnapshotWriter, consistent_snapshots,
         same_instant,
     };
-    use fjall::{Database, KeyspaceCreateOptions};
+    use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions, Readable};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn sample_stream() -> Vec<u8> {
         let mut writer = SnapshotWriter::new(Vec::new(), 7).unwrap();
@@ -624,7 +625,7 @@ mod tests {
         assert_eq!(early.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
-    // A keyspace name longer than any store prefix and Fjall name is refused at its length.
+    // A keyspace name longer than any store prefix and keyspace name is refused at its length.
     #[test]
     fn long_name_refused() {
         let mut writer = SnapshotWriter::new(Vec::new(), 7).unwrap();
@@ -691,11 +692,15 @@ mod tests {
 
     #[test]
     fn prefixes_database_keyspaces() {
+        for kind in DatabaseKind::DURABLE {
+            stream_database(*kind);
+        }
+    }
+
+    fn stream_database(kind: DatabaseKind) {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::builder(dir.path()).open().unwrap();
-        let keyspace = db
-            .keyspace("items", KeyspaceCreateOptions::default)
-            .unwrap();
+        let db = Database::open(kind, dir.path(), OpenOptions::new()).unwrap();
+        let keyspace = db.keyspace("items", KeyspaceOptions::default()).unwrap();
         keyspace.insert("key", "value").unwrap();
 
         let mut writer = SnapshotWriter::new(Vec::new(), 1).unwrap();
@@ -718,23 +723,87 @@ mod tests {
 
     #[test]
     fn rejects_crossed_cut() {
+        for kind in DatabaseKind::DURABLE {
+            cross_cut(*kind);
+        }
+    }
+
+    fn cross_cut(kind: DatabaseKind) {
         let dir = tempfile::tempdir().unwrap();
-        let first = Database::builder(dir.path().join("first")).open().unwrap();
-        let second = Database::builder(dir.path().join("second")).open().unwrap();
-        let keyspace = second
-            .keyspace("items", KeyspaceCreateOptions::default)
-            .unwrap();
+        let open = |name| Database::open(kind, dir.path().join(name), OpenOptions::new()).unwrap();
+        let (first, second) = (open("first"), open("second"));
+        let options = KeyspaceOptions::default();
+        let keyspace = second.keyspace("items", options).unwrap();
         keyspace.insert("old", "value").unwrap();
         let databases = [&first, &second];
 
         let snapshots = consistent_snapshots(&databases).unwrap();
-        assert!(same_instant(&databases, &snapshots));
+        assert!(same_instant(&databases, &snapshots).unwrap());
         keyspace.insert("new", "value").unwrap();
-        assert!(!same_instant(&databases, &snapshots));
+        assert!(!same_instant(&databases, &snapshots).unwrap());
 
         let mut writer = SnapshotWriter::new(Vec::new(), 1).unwrap();
         writer.database_at(&second, &snapshots[1], "").unwrap();
         assert_eq!(writer.finish().unwrap().1.entry_count, 1);
+    }
+
+    // A cut holds whole commits, also when a compaction beside them ends within a long commit.
+    #[test]
+    fn cut_keeps_commits() {
+        for kind in DatabaseKind::DURABLE {
+            cut_beside_upkeep(*kind);
+        }
+    }
+
+    fn cut_beside_upkeep(kind: DatabaseKind) {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |name| Database::open(kind, dir.path().join(name), OpenOptions::new()).unwrap();
+        let (first, second) = (open("first"), open("second"));
+        let space = |name| second.keyspace(name, KeyspaceOptions::default()).unwrap();
+        let (left, right) = (space("left"), space("right"));
+        // The compared row comes first in both keyspaces, so half a commit shows for long.
+        let long_commit = |number: u32| {
+            let mut batch = second.batch();
+            for table in [&left, &right] {
+                batch.insert(table, "a", number.to_be_bytes());
+                for row in 0..10_000_u32 {
+                    batch.insert(table, format!("b{row}"), "row");
+                }
+            }
+            batch
+        };
+        let commits: Vec<_> = (0..40).map(long_commit).collect();
+        let (done, torn) = (AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            // Compactions of different length, so that some end while a commit is written.
+            for (name, rows) in [("short", 2_000_u32), ("medium", 10_000), ("long", 50_000)] {
+                let (other, done) = (space(name), &done);
+                let mut batch = second.batch();
+                for row in 0..rows {
+                    batch.insert(&other, row.to_be_bytes(), "row");
+                }
+                batch.commit().unwrap();
+                scope.spawn(move || {
+                    while !done.load(Ordering::Acquire) {
+                        other.compact().unwrap();
+                    }
+                });
+                scope.spawn(|| {
+                    while !done.load(Ordering::Acquire) {
+                        let cut = consistent_snapshots(&[&first, &second]).unwrap();
+                        let read = |table| cut[1].get(table, "a").unwrap();
+                        let seen = [&right, &left, &right, &left].map(read);
+                        if seen.iter().any(|value| *value != seen[0]) {
+                            torn.store(true, Ordering::Release);
+                        }
+                    }
+                });
+            }
+            let committed = commits.into_iter().try_for_each(|commit| commit.commit());
+            done.store(true, Ordering::Release);
+            committed.unwrap();
+        });
+        assert!(!torn.load(Ordering::Acquire), "a cut holds half a commit");
     }
 
     #[cfg(unix)]

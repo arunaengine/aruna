@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::handle::StorageHandle;
+use super::lifecycle::CACHE_BYTES;
 use super::persistence::FjallPersistPolicy;
 use super::tests_rebuild::{first_dropped, seal_journal};
 use super::worker::FjallStorage;
@@ -14,13 +15,34 @@ use aruna_core::keyspaces::{BLOB_CLEANUP_KEYSPACE, USAGE_STATS_KEYSPACE};
 use aruna_core::persistence::SLOW_CALL;
 use aruna_core::structs::storage::usage::{BucketCounters, BucketDelta, UsageCounters, UsageDelta};
 use byteview::ByteView;
+use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
 use std::future::{Future, poll_fn};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 use ulid::Ulid;
+
+/// Runs `test` on every durable database this build has.
+pub(super) async fn every_kind(test: impl AsyncFn(DatabaseKind)) {
+    for kind in DatabaseKind::DURABLE {
+        println!("database: {kind}");
+        test(*kind).await;
+    }
+}
+
+/// Storage with buffered commits in `dir` over a database of `kind`.
+pub(super) fn open_kind(kind: DatabaseKind, dir: &Path) -> StorageHandle {
+    let (path, policy) = (dir.to_str().unwrap(), FjallPersistPolicy::Buffer);
+    FjallStorage::open_database(kind, path, policy, CACHE_BYTES, SLOW_CALL).unwrap()
+}
+
+/// The database in `dir` for a worker the test drives itself.
+pub(super) fn database(kind: DatabaseKind, dir: &Path) -> Database {
+    Database::open(kind, dir, OpenOptions::new()).expect("database opens")
+}
 
 fn small_handle(capacity: usize) -> (StorageHandle, super::handle::StorageReceivers) {
     let (sender, foreground) = crossfire::mpsc::bounded_blocking(capacity);
@@ -324,10 +346,7 @@ fn bulk_full_rejects() {
     // A saturated bulk read pool rejects with QueueFull instead of running
     // the read inline on the write actor thread.
     let dir = tempdir().unwrap();
-    let db = fjall::OptimisticTxDatabase::builder(dir.path())
-        .manual_journal_persist(true)
-        .open()
-        .unwrap();
+    let db = database(DatabaseKind::Fjall, dir.path());
     let (bulk_sender, _bulk_receiver) = crossfire::mpmc::bounded_blocking(1);
     let mut storage = super::worker::FjallStorage {
         store: super::worker::Store::new(db),
@@ -708,12 +727,17 @@ async fn write_txn_rejected() {
 /// Worker sharing the handle's channels, cleanup map and fence, driven by
 /// the test thread so effect order is exact.
 pub(super) fn worker(dir: &tempfile::TempDir, handle: &StorageHandle) -> FjallStorage {
-    let db = fjall::OptimisticTxDatabase::builder(dir.path().to_str().expect("utf-8 path"))
-        .manual_journal_persist(true)
-        .open()
-        .expect("database opens");
+    worker_on(DatabaseKind::Fjall, dir, handle)
+}
+
+/// Like [`worker`] over a database of `kind`.
+pub(super) fn worker_on(
+    kind: DatabaseKind,
+    dir: &tempfile::TempDir,
+    handle: &StorageHandle,
+) -> FjallStorage {
     FjallStorage::new(
-        super::worker::Store::new(db),
+        super::worker::Store::new(database(kind, dir.path())),
         FjallPersistPolicy::default(),
         handle,
         super::lifecycle::SLOW_CALL,
@@ -1319,12 +1343,9 @@ fn cleanup_cap_distinct() {
 #[test]
 fn unknown_commit_runs() {
     let dir = tempdir().unwrap();
-    let db = fjall::OptimisticTxDatabase::builder(dir.path())
-        .manual_journal_persist(true)
-        .open()
-        .unwrap();
+    let db = database(DatabaseKind::Fjall, dir.path());
     let txn_id = Ulid::from_parts(3, 3);
-    let txn = db.write_tx().unwrap();
+    let txn = db.transaction().unwrap();
     let transaction_cleanup =
         std::sync::Arc::new(parking_lot::Mutex::new(std::collections::BTreeMap::new()));
     transaction_cleanup.lock().insert(
@@ -1384,10 +1405,7 @@ fn unknown_commit_retires() {
     // A re-commit whose transaction is gone can never progress, so it must
     // count toward the bound instead of holding a cleanup slot forever.
     let dir = tempdir().unwrap();
-    let db = fjall::OptimisticTxDatabase::builder(dir.path())
-        .manual_journal_persist(true)
-        .open()
-        .unwrap();
+    let db = database(DatabaseKind::Fjall, dir.path());
     let txn_id = Ulid::from_parts(3, 5);
     let transaction_cleanup =
         std::sync::Arc::new(parking_lot::Mutex::new(std::collections::BTreeMap::new()));
@@ -1435,12 +1453,9 @@ fn retry_skips_queued() {
     // A queued abort is owned by the in-flight effect; a retry racing it
     // would surface a spurious TransactionNotFound to the caller.
     let dir = tempdir().unwrap();
-    let db = fjall::OptimisticTxDatabase::builder(dir.path())
-        .manual_journal_persist(true)
-        .open()
-        .unwrap();
+    let db = database(DatabaseKind::Fjall, dir.path());
     let txn_id = Ulid::from_parts(3, 4);
-    let txn = db.write_tx().unwrap();
+    let txn = db.transaction().unwrap();
     let transaction_cleanup =
         std::sync::Arc::new(parking_lot::Mutex::new(std::collections::BTreeMap::new()));
     transaction_cleanup.lock().insert(
@@ -2383,8 +2398,8 @@ fn slow_scan_compacts() {
             .insert(format!("k-{index:04}"), payload.as_slice())
             .unwrap();
     }
-    keyspace.inner().rotate_memtable_and_wait().unwrap();
-    assert!(keyspace.inner().disk_space() >= crate::compaction::MIN_SCAN_BYTES);
+    keyspace.flush().unwrap();
+    assert!(keyspace.disk_bytes() >= crate::compaction::MIN_SCAN_BYTES);
 
     // Without observed deletes, even a slow empty scan must not schedule major compaction.
     super::worker::compact_slow_scan(
@@ -2804,8 +2819,8 @@ async fn aborted_usage_discarded() {
     assert_eq!(read_usage(&handle, None).await, None);
 }
 
-/// Compaction that empties a keyspace, or keeps only older rows, still lets Fjall delete a
-/// journal that another keyspace held meanwhile.
+/// Compaction that empties a keyspace, or keeps only older rows, still lets the database delete
+/// a log file that another keyspace held meanwhile.
 #[tokio::test]
 async fn compaction_drops_journals() {
     for keep in [false, true] {
@@ -2814,30 +2829,27 @@ async fn compaction_drops_journals() {
         let mut storage = worker(&dir, &handle);
         let jobs = stub_compactor(&mut storage);
         let db = storage.store.db.clone();
-        let open = |name| {
-            db.keyspace(name, fjall::KeyspaceCreateOptions::default)
-                .unwrap()
-        };
+        let open = |name| db.keyspace(name, KeyspaceOptions::default()).unwrap();
         let drained = open("dht_meta_v2");
         if keep {
-            drained.inner().insert("older", "row").unwrap();
+            drained.insert("older", "row").unwrap();
         }
         for index in 0..crate::compaction::DELETE_THRESHOLD {
-            drained.inner().insert(index.to_string(), "row").unwrap();
+            drained.insert(index.to_string(), "row").unwrap();
         }
         storage.process_effect(delete_batch(crate::compaction::DELETE_THRESHOLD));
         // An unflushed row holds the first journal while the compaction runs.
         let pending = open("pending");
-        pending.inner().insert("pending", "row").unwrap();
+        pending.insert("pending", "row").unwrap();
         seal_journal(&db);
         (jobs.try_recv().expect("compaction is queued").run)().unwrap();
-        pending.inner().rotate_memtable_and_wait().unwrap();
-        first_dropped(dir.path()).await;
+        pending.flush().unwrap();
+        first_dropped(&db).await;
     }
 }
 
-/// Fjall's own compaction can drop every tombstone of a keyspace, which then holds a journal
-/// another keyspace kept meanwhile; a sweep lets that journal go.
+/// The database's own compaction can drop every tombstone of a keyspace, which then holds a log
+/// file another keyspace kept meanwhile; a sweep lets that file go.
 #[tokio::test]
 async fn sweep_drops_journals() {
     let dir = tempdir().unwrap();
@@ -2845,30 +2857,39 @@ async fn sweep_drops_journals() {
     let mut storage = worker(&dir, &handle);
     let jobs = stub_compactor(&mut storage);
     let db = storage.store.db.clone();
-    let open = |name| {
-        db.keyspace(name, fjall::KeyspaceCreateOptions::default)
-            .unwrap()
-    };
+    let open = |name| db.keyspace(name, KeyspaceOptions::default()).unwrap();
     let drained = open("drained");
-    let drained = drained.inner();
     drained.insert("owed", "row").unwrap();
-    drained.rotate_memtable_and_wait().unwrap();
+    drained.flush().unwrap();
     drained.remove("owed").unwrap();
     let pending = open("pending");
-    pending.inner().insert("pending", "row").unwrap();
+    pending.insert("pending", "row").unwrap();
     seal_journal(&db);
-    // Four level 0 runs make Fjall merge them into the last level, which drops tombstones.
+    // Four level 0 runs are merged into the last level, which drops tombstones.
     for key in ["owed", "a", "b", "c"] {
         drained.remove(key).unwrap();
-        drained.rotate_memtable_and_wait().unwrap();
+        drained.flush().unwrap();
     }
-    let empty = async || (drained.table_count() == 0).then_some(());
+    let empty = async || (drained.disk_bytes() == 0).then_some(());
     let compacted = aruna_clock::testing::poll_until(Duration::from_secs(120), empty).await;
     assert!(compacted.is_some(), "the keyspace never compacts away");
-    pending.inner().rotate_memtable_and_wait().unwrap();
+    pending.flush().unwrap();
     storage.compactor.sweep(db.clone());
     (jobs.try_recv().expect("sweep is queued").run)().unwrap();
-    first_dropped(dir.path()).await;
+    first_dropped(&db).await;
+}
+
+/// Only a database whose deleted rows cost later scans gets a compactor.
+#[test]
+fn compactor_follows_strengths() {
+    let dir = tempdir().unwrap();
+    let (handle, _receivers) = StorageHandle::new();
+    for kind in [DatabaseKind::Memory, DatabaseKind::Fjall] {
+        let storage = worker_on(kind, &dir, &handle);
+        let in_place = storage.store.db.strengths().deletes_in_place;
+        assert_eq!(in_place, kind == DatabaseKind::Memory);
+        assert_eq!(storage.compactor.sender.is_none(), in_place);
+    }
 }
 
 #[test]

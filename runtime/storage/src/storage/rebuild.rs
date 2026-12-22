@@ -13,7 +13,7 @@ use aruna_core::structs::storage::usage::{
     USAGE_SHADOW_PREFIX, UsageDelta, dirty_share_key, global_shard_keys, usage_shadow_key,
 };
 use byteview::ByteView;
-use fjall::Readable;
+use commonstorage::Readable;
 use tracing::warn;
 use ulid::Ulid;
 
@@ -29,7 +29,7 @@ pub(super) fn running_rebuild(store: &Store) -> HashSet<&'static str> {
         .existing_keyspace(USAGE_STATS_KEYSPACE)
         .ok()
         .flatten()
-        .and_then(|keyspace| store.db.read_tx().get(&keyspace, USAGE_PROGRESS_KEY).ok())
+        .and_then(|keyspace| store.db.snapshot().get(&keyspace, USAGE_PROGRESS_KEY).ok())
         .flatten();
     marker
         .filter(|value| RebuildProgress::from_bytes(value.as_ref()).is_ok())
@@ -180,7 +180,7 @@ impl FjallStorage {
     /// progress of a new generation in one commit.
     fn clear_rebuild_rows(&mut self, key_space: &str) -> Result<(), StorageError> {
         let keyspace = self.store.resolve_keyspace(key_space)?;
-        let snapshot = self.store.db.read_tx();
+        let snapshot = self.store.db.snapshot();
         let mut tx = self.buffered_write_tx()?;
         let prefix = ByteView::from(USAGE_SHADOW_PREFIX);
         let mut start = None;
@@ -232,7 +232,7 @@ impl FjallStorage {
         key_space: &'static str,
     ) -> Result<Vec<(&'static str, ByteView)>, StorageError> {
         let keyspace = self.store.resolve_keyspace(key_space)?;
-        let snapshot = self.store.db.read_tx();
+        let snapshot = self.store.db.snapshot();
         let mut tx = self.buffered_write_tx()?;
         let mut entries = Vec::new();
         let mut groups = BTreeSet::new();

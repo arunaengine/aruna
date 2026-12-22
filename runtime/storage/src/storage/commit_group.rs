@@ -33,9 +33,9 @@ fn is_commit(effect: &StorageEffect) -> bool {
 }
 
 impl FjallStorage {
-    /// Whether every commit waits for the disk, so commits gain from sharing one sync.
+    /// Whether every commit waits for a slow disk sync, so commits gain from sharing one.
     pub(super) fn syncs_commits(&self) -> bool {
-        self.persist_policy == FjallPersistPolicy::SyncAll
+        self.persist_policy == FjallPersistPolicy::SyncAll && !self.store.db.strengths().cheap_syncs
     }
 
     /// Runs the commits among `pending` as one group and returns the other effects in their
