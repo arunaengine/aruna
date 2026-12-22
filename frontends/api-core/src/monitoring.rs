@@ -361,7 +361,7 @@ async fn check_storage(ctx: &DriverContext) -> CheckOutcome {
     }
 }
 
-/// A poisoned fjall database still serves reads, so readiness also needs writes accepted.
+/// A database that refuses writes still serves reads, so readiness also needs writes accepted.
 /// `None` means the write check timed out.
 fn write_outcome(accepts: Option<bool>) -> CheckOutcome {
     match accepts {
