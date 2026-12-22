@@ -1161,13 +1161,12 @@ async fn unknown_report_quarantined() {
             .is_some_and(|cursor| cursor.dominates(&topic_clock)),
         "the cursor must advance past a quarantined report, not park on it"
     );
+    // A registry that never held a topic has no row.
     let deferred: BTreeMap<DocumentSyncDependency, BTreeSet<::irokle::TopicId>> =
-        postcard::from_bytes(
-            &read_storage_value(&storage, APPLIED_OPS_KEYSPACE, deferred_topics_key())
-                .await
-                .expect("deferred registry persists"),
-        )
-        .expect("deferred registry decodes");
+        read_storage_value(&storage, APPLIED_OPS_KEYSPACE, deferred_topics_key())
+            .await
+            .map(|stored| postcard::from_bytes(&stored).expect("deferred registry decodes"))
+            .unwrap_or_default();
     assert!(
         !deferred
             .get(&DocumentSyncDependency::RealmConfig(realm_id))

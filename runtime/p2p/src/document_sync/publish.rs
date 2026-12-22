@@ -553,9 +553,9 @@ impl DocumentSyncService {
         Err(NetError::LineageMoved(topic_id.to_string()))
     }
 
-    /// Marks locally published ops as applied by advancing the per-topic
-    /// cursor, so the origin's own reconcile does not re-emit them. Their
-    /// effects are always applied locally before the outbox publish runs.
+    /// Marks locally published ops, which always applied before their publish, as applied in the
+    /// topic cursors, so the origin's own reconcile does not emit them again. A publish never
+    /// waits for a running reconcile; the next one advances first.
     pub(in crate::document_sync) async fn advance_topic_cursors(
         &self,
         published: BTreeMap<::irokle::TopicId, PublishedOps>,
@@ -563,14 +563,44 @@ impl DocumentSyncService {
         if published.is_empty() {
             return Ok(());
         }
-        // The cursor read and write must not interleave with a reconcile or an eviction.
-        let _reconcile_guard = self.reconcile_lock.lock().await;
+        self.leave_ops(published);
+        match self.reconcile_lock.try_lock() {
+            Ok(_reconcile_guard) => self.advance_waiting().await,
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn leave_ops(&self, published: BTreeMap<::irokle::TopicId, PublishedOps>) {
+        let mut waiting = self.waiting_ops.lock();
+        for (topic_id, ops) in published {
+            waiting.entry(topic_id).or_default().join(ops);
+        }
+    }
+
+    /// Advances the cursors of all ops that wait. The caller holds the reconcile lock, since the
+    /// cursor read and write must not interleave with a reconcile or an eviction.
+    pub(in crate::document_sync) async fn advance_waiting(&self) -> Result<()> {
+        let published = std::mem::take(&mut *self.waiting_ops.lock());
+        if published.is_empty() {
+            return Ok(());
+        }
+        let advanced = self.advance_cursors(&published).await;
+        if advanced.is_err() {
+            self.leave_ops(published);
+        }
+        advanced
+    }
+
+    async fn advance_cursors(
+        &self,
+        published: &BTreeMap<::irokle::TopicId, PublishedOps>,
+    ) -> Result<()> {
         let mut writes = Vec::with_capacity(published.len());
         for (topic_id, ops) in published {
-            let cursor_key = topic_cursor_key(topic_id);
+            let cursor_key = topic_cursor_key(*topic_id);
             let key_space = APPLIED_OPS_KEYSPACE;
             let stored = self.storage_read(key_space, cursor_key.clone()).await?;
-            if let Some(cursor) = self.advanced_cursor(topic_id, &ops, stored)? {
+            if let Some(cursor) = self.advanced_cursor(*topic_id, ops, stored)? {
                 writes.push((key_space, cursor_key, cursor_bytes(&cursor)?));
             }
         }

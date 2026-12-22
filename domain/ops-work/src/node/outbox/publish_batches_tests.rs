@@ -177,6 +177,7 @@ fn moved_append_republishes() {
         targets: Vec::new(),
         metadata_create_events: Vec::new(),
         metadata_graph_tombstones: Vec::new(),
+        failed: None,
     };
     let synced = Event::Net(NetEvent::DocumentSync(reconciled));
     let (keys, outcome) = (

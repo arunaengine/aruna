@@ -532,6 +532,34 @@ async fn advance_holds_reconcile() {
         .expect("cursor stored");
     assert_eq!(cursor.get(&local_actor), local_op.signed.body.actor_seq);
     assert_eq!(cursor.get(&remote_actor), remote_op.signed.body.actor_seq);
+
+    // A publish during a reconcile returns at once, and the next holder of the lock advances the
+    // cursor before it reads one.
+    let running = service.hold_reconcile().await;
+    let mut position = local_op.signed.body.actor_seq;
+    for seed in 3..5 {
+        let op = oplog
+            .create_event_op(
+                topic_id,
+                local_actor,
+                event(local_node, seed),
+                service.node().signer(),
+            )
+            .expect("local event appends");
+        let mut published = PublishedOps::default();
+        published.observe(&op, lineage);
+        service
+            .advance_topic_cursors(BTreeMap::from([(topic_id, published)]))
+            .await
+            .expect("a publish never waits for a reconcile");
+        let cursor = read_test_cursor(&real, topic_id).await;
+        assert_eq!(cursor.unwrap().get(&local_actor), position);
+    }
+    position += 2;
+    drop(running);
+    drop(service.hold_reconcile().await);
+    let cursor = read_test_cursor(&real, topic_id).await;
+    assert_eq!(cursor.unwrap().get(&local_actor), position);
     service.shutdown().await;
 }
 

@@ -203,8 +203,7 @@ impl FjallStorage {
         for (row, value) in rebuild_seed()? {
             tx.insert(keyspace.clone(), row, value);
         }
-        self.commit_buffered(tx)?;
-        self.persist_journal()
+        self.commit_buffered(tx)
     }
 
     #[tracing::instrument(name = "storage.finish_usage_rebuild", level = "debug", skip(self))]
@@ -277,7 +276,6 @@ impl FjallStorage {
         let complete = ByteView::from(USAGE_COMPLETE_KEY);
         tx.insert(keyspace, complete, ByteView::from(&[][..]));
         self.commit_buffered(tx)?;
-        self.persist_journal()?;
         Ok(entries)
     }
 }

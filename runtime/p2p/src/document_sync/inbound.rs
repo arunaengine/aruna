@@ -93,8 +93,7 @@ impl DocumentSyncService {
         let write_started = Instant::now();
         write_sync_messages(&mut send, responses.messages()).await?;
         let write_elapsed = write_started.elapsed();
-        let flush_started = Instant::now();
-        self.flush_database()?;
+        // Irokle persisted each commit before its answer, so nothing is left to flush here.
         info!(
             event = "pipeline.inbound_sync.summary",
             peer = %node_to_peer(&peer),
@@ -104,7 +103,6 @@ impl DocumentSyncService {
             read_ms = duration_ms(read_elapsed),
             handle_ms = duration_ms(handle_elapsed),
             write_ms = duration_ms(write_elapsed),
-            flush_ms = duration_ms(flush_started.elapsed()),
             total_ms = duration_ms(stream_started.elapsed()),
             "Inbound document sync stream summary"
         );
