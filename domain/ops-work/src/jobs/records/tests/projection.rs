@@ -320,6 +320,27 @@ fn late_success_corrects() {
 }
 
 #[test]
+fn late_result_corrects() {
+    // The list row follows the reducer's order when a result arrives late: a failure replaces a
+    // cancel, a success replaces a failure, and nothing replaces a success.
+    let family = Family::new([10u8; 32]);
+    let failed = family.run(1, 0, PhysicalExecutionState::Failed);
+    let mut succeeded = failed.clone();
+    succeeded.extend(family.run(2, 1, PhysicalExecutionState::Succeeded));
+    let cases = [
+        (&failed, JobState::Cancelled, Some(JobState::Failed)),
+        (&succeeded, JobState::Failed, Some(JobState::Succeeded)),
+        (&failed, JobState::Succeeded, None),
+    ];
+    for (records, before, after) in cases {
+        let local = job_row(&family, before);
+        let run = run(&family, &rows(records, records.len()), None, Some(local));
+        let written = run.written_job().map(|record| record.state);
+        assert_eq!(written, after, "over {before:?}");
+    }
+}
+
+#[test]
 fn attempt_keeps_cancel() {
     // A row that ran or recorded its own physical attempt keeps that attempt's cancelled outcome.
     let family = Family::new([9u8; 32]);
