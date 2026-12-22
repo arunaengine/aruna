@@ -24,6 +24,7 @@ use byteview::ByteView;
 use tempfile::tempdir;
 use ulid::Ulid;
 
+use super::faults::Fault;
 use super::handle::StorageHandle;
 use super::hot_cache::cached_slot;
 use super::memory::MemoryStorage;
@@ -1020,4 +1021,20 @@ async fn memory_close_returns() {
     assert!(handle.accepts_writes().await);
     assert!(handle.database().is_none());
     handle.close().await;
+}
+
+#[tokio::test]
+async fn lost_commit_dropped() {
+    let handle = MemoryStorage::open();
+    let txn_id = handle.begin_write().await;
+    handle
+        .send_storage_effect(put("a", "1", Some(txn_id)))
+        .await;
+    MemoryStorage::watch(&handle, Some((0, Fault::Lost { applied: false })));
+    let mut session = Session::new(&handle);
+    let lost = session.send(commit(txn_id)).await;
+    assert!(is_error(&lost, StorageError::CommitFailed));
+    // A later call must not commit it after all.
+    session.send(get("a", None)).await;
+    assert!(MemoryStorage::rows(&handle).is_empty());
 }

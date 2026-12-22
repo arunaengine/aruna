@@ -141,11 +141,10 @@ impl MemoryStore {
         let mut state = self.0.lock();
         let verdict = state.faults.meet(&effect);
         if let Verdict::Fail { applied, error } = verdict {
-            // A refused commit is over, so its transaction goes; a lost one stays for the cleanup.
+            // A commit that was not applied is over, so its transaction goes before the cleanup of
+            // a later call could commit it after all.
             match effect {
-                StorageEffect::CommitTransaction { txn_id } if !applied && refuses(&error) => {
-                    state.retire(txn_id);
-                }
+                StorageEffect::CommitTransaction { txn_id } if !applied => state.retire(txn_id),
                 effect if applied => {
                     state.process(effect);
                 }
@@ -205,10 +204,6 @@ struct State {
     cleanup: Arc<Mutex<BTreeMap<Ulid, CleanupEntry>>>,
     metrics: Arc<StorageMetrics>,
     faults: FaultPlan,
-}
-
-fn refuses(error: &StorageError) -> bool {
-    matches!(error, StorageError::TransactionConflict)
 }
 
 impl State {
