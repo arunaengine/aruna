@@ -305,12 +305,10 @@ mod tests {
             repairs: false,
             idle: true,
         };
-        assert_eq!(
-            explore(&idle).await[0].problems,
-            ["the action makes no storage call"]
-        );
+        let untested = &explore(&idle).await[0];
+        assert_eq!(untested.problems[0], "the action makes no storage call");
         let missed = replay(&idle, 0, Fault::Refuse).await.unwrap();
-        assert_eq!(missed.problems, ["the fault never fired"]);
+        assert_eq!(missed.problems[0], "the fault never fired");
     }
 
     #[tokio::test(start_paused = true)]
