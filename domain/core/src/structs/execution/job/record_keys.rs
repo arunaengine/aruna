@@ -258,7 +258,7 @@ mod pure_tests {
     fn handover_keys_parse() {
         // The queue step reads the families from the slot rows and the cutover from its own rows.
         let slot = prune_slot_key(&family());
-        assert!(slot.starts_with(prune_slot_prefix().as_ref()));
+        assert!(slot.starts_with(prune_slot_prefix()));
         assert_eq!(parse_prune_slot(&slot), Some(family()));
         assert_eq!(parse_prune_slot(&prune_due_key(1, &family())), None);
 
