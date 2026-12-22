@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use commonstorage::DatabaseKind;
 use std::path::PathBuf;
 
@@ -155,6 +155,20 @@ pub enum Commands {
         bucket: String,
         target_path: String,
     },
+    /// Write the stored rows of one database of a stopped node to a new file for other programs.
+    /// The file holds every secret of the node, such as its private key: keep it as safe as the
+    /// node. On Unix only its owner can read it. Refuses while the node runs.
+    ExportRaw {
+        /// Folder of the database: `DATABASE_DIR`, or in it `document-sync` or `craqle/store`.
+        database_path: PathBuf,
+        /// New file, for example `node.sqlite`.
+        target_path: PathBuf,
+        #[arg(long, value_enum, default_value_t = RawFormat::Sqlite)]
+        format: RawFormat,
+        /// Keyspace to write; repeat it for more. Without it all are written.
+        #[arg(long = "keyspace")]
+        keyspaces: Vec<String>,
+    },
     /// Print the node report, one section per subject; its first section counts job records.
     /// Writes no records and creates no keyspace; it opens the database like `explore` and
     /// `export`, so stop the node first.
@@ -162,6 +176,14 @@ pub enum Commands {
         #[arg(long)]
         database_path: String,
     },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum RawFormat {
+    /// One SQLite file with a table for each keyspace.
+    Sqlite,
+    /// One JSON object for each row, with keys and values in hex.
+    JsonLines,
 }
 
 #[derive(Subcommand, Debug)]

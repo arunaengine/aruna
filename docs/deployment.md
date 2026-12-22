@@ -733,6 +733,28 @@ JSON. `explore locations /data --backends-path /etc/aruna/backends.toml` lists s
 backend is no longer configured. `report --database-path /data` prints a node report, and
 `reclaim status /data` shows the pending deletes of each backend.
 
+### Exporting the stored rows
+
+`aruna-doctor export-raw` writes one database of a stopped node to a new file that other programs
+read. It is the raw content: keys and values are the binary records of the node, not columns.
+
+> [!CAUTION]
+> The file holds every secret of the node, such as its private key and stored credentials. On Unix
+> only its owner can read it. Keep it as safe as `DATABASE_DIR`, and delete it when you are done.
+
+```bash
+docker compose run --rm --no-deps -v /srv/aruna/backups:/backups aruna \
+  /run/aruna-doctor export-raw /data /backups/node.sqlite
+docker compose run --rm --no-deps -v /srv/aruna/backups:/backups aruna \
+  /run/aruna-doctor export-raw /data/document-sync /backups/sync.jsonl --format json-lines
+```
+
+The default format is one SQLite file with a table for each keyspace. Its table `keyspaces` tells
+which table belongs to which keyspace. `--format json-lines` writes one JSON object for each row
+with the key and value in hex, and as text where they are text. `--keyspace <name>` limits the
+export and can be repeated. The metadata graph is in `/data/craqle/store`. The command never
+replaces a file, and it refuses a database that a running node uses.
+
 ### Quiesced node bundles (offline)
 
 Before a hardware move or a planned rebuild, stop the node and write one bundle file that holds

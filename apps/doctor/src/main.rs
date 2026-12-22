@@ -20,6 +20,7 @@ use crate::export::export_bucket;
 use crate::info::print_info;
 use crate::iroh_check::print_iroh_check;
 use crate::portal::update_portal;
+use crate::raw_export::{RawExport, export_raw};
 use crate::reclaim::{print_status as reclaim_status, seed_backend};
 use crate::repair::cursor_repair::{CursorRepair, repair_cursor};
 use crate::repair::floor_repair::repair_floor;
@@ -40,6 +41,7 @@ mod export;
 mod info;
 mod iroh_check;
 mod portal;
+mod raw_export;
 mod reclaim;
 mod repair;
 mod report;
@@ -236,6 +238,20 @@ async fn run_command() -> Result<(), CliError> {
             bucket,
             target_path,
         } => export_bucket(database_path, bucket, target_path).await?,
+        Commands::ExportRaw {
+            database_path,
+            target_path,
+            format,
+            keyspaces,
+        } => {
+            export_raw(RawExport {
+                database_path,
+                target_path,
+                format,
+                keyspaces,
+            })
+            .await?
+        }
         Commands::Report { database_path } => print_report(database_path).await?,
     };
 
