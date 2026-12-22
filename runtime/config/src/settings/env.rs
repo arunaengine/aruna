@@ -72,9 +72,14 @@ pub(super) fn database_env(env: &dyn SettingsEnv) -> Result<DatabaseKind, SetupE
     let Some(value) = env.var(KEY) else {
         return Ok(DatabaseKind::default());
     };
-    value
-        .parse::<DatabaseKind>()
-        .map_err(|error| invalid_config_value(KEY, value, error))
+    value.parse::<DatabaseKind>().map_err(|_| {
+        let known: Vec<_> = DatabaseKind::DURABLE
+            .iter()
+            .map(|kind| kind.label())
+            .collect();
+        let message = format!("expected one of: {}", known.join(", "));
+        invalid_config_value(KEY, value, message)
+    })
 }
 
 pub(super) fn persist_policy_env(env: &dyn SettingsEnv) -> Result<FjallPersistPolicy, SetupError> {
@@ -85,7 +90,7 @@ pub(super) fn persist_policy_env(env: &dyn SettingsEnv) -> Result<FjallPersistPo
 
     value
         .parse::<FjallPersistPolicy>()
-        .map_err(|message| invalid_config_value(KEY, value, message))
+        .map_err(|_| invalid_config_value(KEY, value, "expected one of: buffer, sync_all"))
 }
 
 /// An integer setting whose error names the key; unset keeps the caller's default.

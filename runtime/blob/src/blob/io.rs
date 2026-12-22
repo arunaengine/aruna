@@ -1402,6 +1402,17 @@ impl BlobHandler {
         if let Some(event) = self.linked_read(file, &location, whole).await {
             return event;
         }
+        // As for a range below: a kept copy that is gone must fail before the stream starts.
+        if kept_copy(&location) {
+            match self.stat_copy(location.clone()).await {
+                BlobEvent::CopyStat { exists: true } => {}
+                BlobEvent::CopyStat { exists: false } => {
+                    let message = "the kept copy is gone".to_string();
+                    return BlobEvent::Error(BlobError::ReadError(message));
+                }
+                failed => return failed,
+            }
+        }
         let opened = reader_at(&operator, &storage_path, version.as_deref());
         let reader = match timeout(self.io_timeout(), opened).await {
             Ok(Ok(reader)) => {
@@ -1886,6 +1897,7 @@ impl BlobHandler {
         let mut backends = self
             .registry
             .entries()
+            .filter(|(_, backend)| !backend.retired)
             .map(|(name, _)| BackendRef::Node(name.clone()))
             .collect::<Vec<_>>();
         if backends.len() > HIDDEN_BACKEND_LIMIT {

@@ -249,11 +249,24 @@ fn database_name_validation() {
     for name in ["memory", "postgres", ""] {
         let error = parse(&[("ARUNA_DATABASE", name)]).unwrap_err();
         let shown = error.to_string();
-        assert!(
-            shown.contains("fjall") && shown.contains("sqlite"),
-            "{shown}"
-        );
+        assert!(shown.ends_with("expected one of: fjall, sqlite"), "{shown}");
         assert_eq!(invalid_key(error), "ARUNA_DATABASE");
+    }
+}
+
+// A credential in the wrong variable stays out of the error.
+#[test]
+fn bad_value_hidden() {
+    for key in [
+        "ARUNA_DATABASE",
+        "ARUNA_FJALL_PERSIST_MODE",
+        "ARUNA_FJALL_CACHE_MIB",
+        "ARUNA_NODE_LABELS",
+        "API_PUBLIC_URL",
+        "MCP",
+    ] {
+        let error = parse(&[(key, "s3cr3t")]).unwrap_err().to_string();
+        assert!(error.contains(key) && !error.contains("s3cr3t"), "{error}");
     }
 }
 

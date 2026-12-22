@@ -10,14 +10,16 @@ use crate::job_calls::insert_job;
 use crate::job_calls::prune_job_batch;
 use crate::job_calls::read_job_record;
 use crate::job_calls::{put_crate_status, read_crate_status, read_run_link};
+use aruna::tasks::runner::recover_stale_jobs;
 use aruna_core::document::DocumentTarget;
 use aruna_core::effects::StorageEffect;
+use aruna_core::events::{Event, StorageEvent};
 use aruna_core::jobs::{JobRunOutcome, ProgressReporter};
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::{ExecutionSpec, JobPayload};
 use aruna_core::structs::execution::job::local::{
-    JobRecord, JobResultPayload, OutputObject, RunCrateStatus,
+    JobClaim, JobRecord, JobResultPayload, OutputObject, RunCrateStatus,
 };
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::format::Compression;
@@ -28,12 +30,14 @@ use aruna_ops_data::s3::bucket::create::CreateBucketOperation;
 use aruna_ops_data::s3::object::get::{GetObjectInput, GetObjectOperation};
 use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectInput, PutObjectOperation};
 use aruna_ops_identity::device_node::realm_documents::fetch_realm_documents;
+use aruna_ops_work::jobs::JOB_MAX_ATTEMPTS;
 use aruna_ops_work::jobs::workflow::publish_run::{
     PublishRunError, PublishRunInput, local_run_crate, publish_run,
 };
 use aruna_ops_work::jobs::workflow::run_crate::{WriteCrateOperation, crate_outcome};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::jobs::context::JobContext;
+use aruna_runner::jobs::runtime::JobsRuntime;
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 use topology::{TestNode, TestResult, Topology, read_group_auth, wait_until};
@@ -519,7 +523,7 @@ async fn crate_redrive_links() -> TestResult<()> {
 async fn publishes_local_workflow() -> TestResult<()> {
     use aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE;
     use aruna_core::structs::execution::workflow_run::{
-        CacheScope, RunFile, RunOutput, RunState, WorkflowRunRecord, run_key,
+        CacheScope, RunFile, RunOutput, RunState, WorkflowRunRecord, WorkflowRunSpec, run_key,
     };
     use aruna_ops_work::workflows::runs::provenance::{WriteProvenanceOperation, status};
     use aruna_ops_work::workflows::runs::publish::{
@@ -546,7 +550,7 @@ async fn publishes_local_workflow() -> TestResult<()> {
 
     let run_id = Ulid::generate();
     let now_ms = aruna_clock::unix_timestamp_millis();
-    let record = WorkflowRunRecord {
+    let mut record = WorkflowRunRecord {
         run_id,
         realm_id: realm.realm_id,
         group_id,
@@ -676,5 +680,49 @@ async fn publishes_local_workflow() -> TestResult<()> {
         .await,
         Err(PublishRunError::TargetChanged)
     ));
+
+    // A restart that gives up the job of a run also ends the run.
+    record.state = RunState::Running;
+    let spec = WorkflowRunSpec {
+        run_id,
+        group_id,
+        created_by: realm.user_id,
+        realm_id: realm.realm_id,
+    };
+    let payload = JobPayload::WorkflowRun(Box::new(spec));
+    let (job_id, local) = (JobId::from_bytes([7; 16]), device.node_id());
+    let mut job = JobRecord::new(job_id, payload, realm.user_id, local, now_ms, now_ms, None);
+    job.state = JobState::Running;
+    job.attempts = JOB_MAX_ATTEMPTS - 1;
+    job.claim = Some(JobClaim {
+        holder_node_id: local,
+        claim_token: Ulid::generate(),
+        lease_expires_ms: now_ms + 600_000,
+    });
+    insert_job(&device.context, &job).await?;
+    let storage = &device.context.storage_handle;
+    storage
+        .send_storage_effect(StorageEffect::Write {
+            key_space: WORKFLOW_RUN_KEYSPACE,
+            key: run_key(run_id),
+            value: record.to_bytes()?.into(),
+            txn_id: None,
+        })
+        .await;
+    recover_stale_jobs(&JobsRuntime::new(), &device.context).await?;
+    let read = StorageEffect::Read {
+        key_space: WORKFLOW_RUN_KEYSPACE,
+        key: run_key(run_id),
+        txn_id: None,
+    };
+    let event = storage.send_storage_effect(read).await;
+    let Event::Storage(StorageEvent::ReadResult {
+        value: Some(row), ..
+    }) = event
+    else {
+        return Err(format!("the run is stored: {event:?}").into());
+    };
+    let ended = WorkflowRunRecord::from_bytes(&row)?;
+    assert_eq!(ended.state, RunState::Unknown);
     Ok(())
 }

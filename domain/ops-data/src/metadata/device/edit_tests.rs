@@ -272,6 +272,34 @@ async fn counts_current_replica() {
     assert_eq!(current.pending_edits, 1);
 }
 
+// A refresh that read the replica before an edit was queued keeps the count of that edit.
+#[tokio::test]
+async fn refresh_keeps_count() {
+    use crate::device::replica_store::{read_replica, store_replica};
+    let (_dir, context, record) = device().await;
+    let owner = UserId::local(Ulid::generate(), record.realm_id);
+    let read = replica(&record);
+    drive(store_replica(&read), &context).await.unwrap();
+    let edit = apply_local_edit(owner, node(1), &read, contact("ada"), 0);
+    drive(edit, &context).await.expect("edit applies");
+    let graph = aruna_core::metadata::protocol::GraphState {
+        snapshot: craqle::GraphReplicaSnapshot {
+            graph: craqle::GraphId::new(&record.graph_iri),
+            clock: VectorClock::default(),
+            quads: Vec::new(),
+        },
+        record: record.clone(),
+        displayed_jsonld: "{}".to_string(),
+        dataset_digest: None,
+        findings: 0,
+    };
+    let install = super::super::install_graph::InstallGraphOperation::new(read, graph, 9);
+    assert_eq!(drive(install, &context).await, Ok(true));
+    let stored = drive(read_replica(record.document_id), &context).await;
+    let stored = stored.unwrap().expect("the replica is kept");
+    assert_eq!((stored.last_synced_ms, stored.pending_edits), (Some(9), 1));
+}
+
 #[tokio::test]
 async fn queue_preserves_graph() {
     // Planning must not expose an edit that cannot enter the durable queue.

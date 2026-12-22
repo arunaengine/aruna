@@ -2019,6 +2019,68 @@ async fn sweeps_demoted_backend() {
     assert_eq!(entries[0].key, HiddenBlobKey::try_from(&location).unwrap());
 }
 
+// A backend the file no longer names serves the files in its folder and changes nothing: cleanup
+// is refused as on a missing backend, and none of its buckets joins the free index.
+#[tokio::test]
+async fn retired_only_reads() {
+    let context = setup_blob_handle(5).await;
+    let write = BlobEffect::Write {
+        resolved: ResolvedBackend::node_default(),
+        bucket: "bucket".to_string(),
+        key: "key".to_string(),
+        created_by: test_user_id(),
+        blob: stream_from_bytes(b"stored"),
+        size: None,
+    };
+    let event = context.blob_handle.send_blob_effect(write).await;
+    let Ok(BlobEvent::WriteFinished { location }) = event.into_blob() else {
+        panic!("write failed")
+    };
+    let (storage, mut key) = (&context.storage_handle, location.backend.key_bytes());
+    key.extend(b"\0aruna-test-old");
+    let old_bucket = StorageEffect::Write {
+        key_space: BUCKET_STATS_DB,
+        key: key.into(),
+        value: 1u64.to_le_bytes().to_vec().into(),
+        txn_id: None,
+    };
+    storage.send_storage_effect(old_bucket).await;
+    let indexed = keyspace_count(storage, BUCKET_FREE_INDEX).await;
+
+    let root = context._temp_dir.path().to_str().unwrap();
+    let former = &single_backend(root, 5, BlobTimeoutConfig::default())["default"];
+    let local = filesystem_backend(&format!("{root}/local"), "local-", "local-parts");
+    let local = ("local".to_string(), Arc::new(NodeBackend::new(local, None)));
+    let registry = BackendRegistry::new([local].into(), "local".to_string()).unwrap();
+    let registry = registry.with_retired("default", former.config.clone());
+    let net = NetHandle::new(local_net(), storage.clone()).await.unwrap();
+    let policy = EgressPolicy::strict();
+    let retired = BlobHandler::with_registry(registry, storage.clone(), net, policy, None);
+    let retired = retired.await.unwrap();
+    let rows = keyspace_count(storage, BUCKET_FREE_INDEX).await;
+    assert_eq!(rows, indexed);
+    let elsewhere = BackendLocation {
+        root: format!("{root}/other"),
+        ..location.clone()
+    };
+    for refused in [
+        BlobEffect::Delete {
+            location: location.clone(),
+        },
+        BlobEffect::Read {
+            location: elsewhere,
+        },
+    ] {
+        let event = retired.send_blob_effect(refused).await.into_blob().unwrap();
+        assert!(
+            matches!(event, BlobEvent::Error(BlobError::UnknownBackend(name)) if name == "node:default")
+        );
+    }
+    let event = retired.send_blob_effect(BlobEffect::Read { location });
+    let event = event.await.into_blob().unwrap();
+    assert!(matches!(event, BlobEvent::ReadFinished { .. }));
+}
+
 #[tokio::test]
 async fn range_passes_writes() {
     // Import readers fetch hidden ranges while a write consumes their payload.
@@ -3045,7 +3107,7 @@ async fn running_spool_unlisted() {
     assert_eq!(listed().await, 1);
 }
 
-// A range of a kept copy that is gone fails before any byte, so the read can go elsewhere.
+// A read of a kept copy that is gone fails before any byte, so the read can go elsewhere.
 #[tokio::test]
 async fn missing_kept_refused() {
     use aruna_core::structs::storage::distribution::on_use::CACHE_NAMESPACE;
@@ -3062,7 +3124,9 @@ async fn missing_kept_refused() {
     let key = HiddenBlobKey::try_from(&location).unwrap();
     let deleted = handler.delete_hidden_blob(key).await;
     assert!(matches!(deleted, BlobEvent::HiddenDeleted));
-    let read = handler.read_blob_range(location, 1..4).await;
+    let read = handler.read_blob_range(location.clone(), 1..4).await;
+    assert!(matches!(read, BlobEvent::Error(BlobError::ReadError(_))));
+    let read = handler.read_blob(location).await;
     assert!(matches!(read, BlobEvent::Error(BlobError::ReadError(_))));
 }
 
