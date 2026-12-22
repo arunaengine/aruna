@@ -30,7 +30,7 @@ use aruna_core::structs::placement::record::{
     StrategyBinding, normalize_placement_input,
 };
 use aruna_core::structs::placement::transition::{
-    BucketPlan, CandidatePlacementMap, CompletionProof, TransitionPlan,
+    BucketPlan, CandidatePlacementMap, CompletionProof, PlacementTransition, TransitionPlan,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structs::storage::node_info::reserved_label;
@@ -269,7 +269,7 @@ pub enum RealmPlacementMutation {
         proof: CompletionProof,
     },
     AbortTransition(Ulid),
-    /// Aborts the running moves of this strategy and starts the open expansion again.
+    /// Starts the running move of this strategy once more, with fences of its own.
     RestartTransition(Ulid),
     ForceFinalizeBucket {
         transition_id: Ulid,
@@ -915,16 +915,15 @@ impl PlacementWrite {
                 let transition_id = self.ids.mint(self.now_ms);
                 let issuer = self.actor.node_id;
                 let now_ms = self.now_ms;
-                let steps = restart_steps(&document, *strategy_id, transition_id, issuer, now_ms)?;
-                (steps, true)
+                let plan = restart_plan(&document, *strategy_id, transition_id, issuer, now_ms)?;
+                (vec![RealmPlacementMutation::StartTransition(plan)], true)
             }
             mutations => (mutations.to_vec(), false),
         };
         let mut admin_events = Vec::with_capacity(mutations.len());
         for mutation in &mutations {
             mutation.authorize(&document, &self.actor)?;
-            // The steps of a restart come from this document, and its start goes in while the old move
-            // still runs.
+            // The plan of a restart comes from this document, and a second running move is its purpose.
             if !restart {
                 mutation.validate(&document)?;
             }
@@ -1143,50 +1142,45 @@ impl PlacementWrite {
     }
 }
 
-/// Starts what the first running move of a strategy left open, with new fences and the same target,
-/// since a late proof can still finish the old move. Then aborts every running one: other nodes get
-/// the steps one by one and would start their own move if they saw none running.
-fn restart_steps(
+/// The first running move of a strategy once more: the buckets still open, the same target, so a late
+/// proof of the old move leads to the same holders, and no fences yet. Once its buckets have moved,
+/// the old move is void and `process_transitions` aborts it.
+fn restart_plan(
     document: &RealmConfigDocument,
     strategy_id: Ulid,
     transition_id: Ulid,
     issuer: NodeId,
     now_ms: u64,
-) -> Result<Vec<RealmPlacementMutation>, MutatePlacementError> {
+) -> Result<TransitionPlan, MutatePlacementError> {
     let invalid = |reason: String| MutatePlacementError::InvalidInput(reason);
-    let mut idle = document.clone();
-    // Two management nodes can start the same expansion at once, so several moves may run.
-    let (running, others) = std::mem::take(&mut idle.placement_transitions)
-        .into_iter()
-        .partition::<Vec<_>, _>(|transition| {
-            transition.plan.strategy_id == strategy_id && !transition.is_terminal()
-        });
-    idle.placement_transitions = others;
-    let first = (running.iter().map(|transition| &transition.plan))
+    let is_running = |transition: &PlacementTransition| {
+        transition.plan.strategy_id == strategy_id && !transition.is_terminal()
+    };
+    let transitions = document.placement_transitions.iter();
+    let old = (transitions.filter(|transition| is_running(transition)))
+        .map(|transition| &transition.plan)
         .min_by_key(|plan| plan.transition_id)
         .ok_or_else(|| invalid(format!("strategy {strategy_id} has no running transition")))?;
-    let (target_map_epoch, limits) = (first.target_map_epoch, first.limits);
-    let mut steps = Vec::new();
-    let buckets = expansion_buckets(&idle, strategy_id, target_map_epoch)
+    let mut idle = document.clone();
+    idle.placement_transitions
+        .retain(|transition| !is_running(transition));
+    let buckets = expansion_buckets(&idle, strategy_id, old.target_map_epoch)
         .map_err(|error| invalid(error.to_string()))?;
-    if !buckets.is_empty() {
-        let request = TransitionRequest {
-            transition_id,
-            strategy_id,
-            buckets,
-            target_map_epoch,
-            limits,
-            created_by: issuer,
-            created_at_ms: now_ms,
-        };
-        let plan = plan_transition(&idle, request).map_err(|error| invalid(error.to_string()))?;
-        steps.push(RealmPlacementMutation::StartTransition(plan));
+    if buckets.is_empty() {
+        return Err(invalid(format!(
+            "strategy {strategy_id} has no bucket left to move"
+        )));
     }
-    let aborts = running
-        .iter()
-        .map(|transition| transition.plan.transition_id);
-    steps.extend(aborts.map(RealmPlacementMutation::AbortTransition));
-    Ok(steps)
+    let request = TransitionRequest {
+        transition_id,
+        strategy_id,
+        buckets,
+        target_map_epoch: old.target_map_epoch,
+        limits: old.limits,
+        created_by: issuer,
+        created_at_ms: now_ms,
+    };
+    plan_transition(&idle, request).map_err(|error| invalid(error.to_string()))
 }
 
 /// The configured kind of `node_id`, or `None` when the realm does not know it.
