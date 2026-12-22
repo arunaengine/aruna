@@ -11,7 +11,8 @@ inputs:
 runs:
   using: composite
   steps:
-    # Entries of earlier runs that this one did not use are older than the shortest age kache takes.
+    # An hour is the shortest age kache takes. rust-setup made the entries of earlier runs older, so
+    # this drops all of them that the job did not use.
     # A cache that cannot be packed costs only time, so it never fails the job.
     - name: Pack the build cache
       id: pack
