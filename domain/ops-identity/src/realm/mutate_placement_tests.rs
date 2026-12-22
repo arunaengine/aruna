@@ -1172,7 +1172,7 @@ async fn restart_renews_fences() {
         reported_by: node(1),
         frontier: vec![1],
     };
-    // Another node joins while the move is stuck, so the abort drops the map of the move.
+    // Another node joins while the move is stuck, so only the move keeps its map.
     for mutation in [start, fence, joined(3)] {
         config = mutate(&context, &actor, mutation).await.unwrap();
     }
@@ -1216,12 +1216,13 @@ fn restart_replaces_twins() {
 
     let next = Ulid::from_bytes([48; 16]);
     let steps = restart_steps(&document, strategy_id, next, node(2), 9).unwrap();
+    // Nodes get the steps one by one, so the start has to come before any abort.
     let [
-        aborts @ ..,
         RealmPlacementMutation::StartTransition(restarted),
+        aborts @ ..,
     ] = steps.as_slice()
     else {
-        panic!("a restart ends with a start: {steps:?}");
+        panic!("a restart begins with its start: {steps:?}");
     };
     let ids = [plan.transition_id, twin.transition_id];
     assert_eq!(aborts, ids.map(RealmPlacementMutation::AbortTransition));

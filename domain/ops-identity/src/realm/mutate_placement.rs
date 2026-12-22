@@ -923,8 +923,8 @@ impl PlacementWrite {
         let mut admin_events = Vec::with_capacity(mutations.len());
         for mutation in &mutations {
             mutation.authorize(&document, &self.actor)?;
-            // The steps of a restart come from this document. Its abort can drop the target map, which
-            // the start brings back.
+            // The steps of a restart come from this document, and its start goes in while the old move
+            // still runs.
             if !restart {
                 mutation.validate(&document)?;
             }
@@ -1143,9 +1143,9 @@ impl PlacementWrite {
     }
 }
 
-/// Aborts every running move of a strategy and starts what the first one left open, with new fences.
-/// One transaction, since no pass starts a move whose record is gone. The target stays the same,
-/// since a late proof can still finish the aborted move.
+/// Starts what the first running move of a strategy left open, with new fences and the same target,
+/// since a late proof can still finish the old move. Then aborts every running one: other nodes get
+/// the steps one by one and would start their own move if they saw none running.
 fn restart_steps(
     document: &RealmConfigDocument,
     strategy_id: Ulid,
@@ -1166,9 +1166,7 @@ fn restart_steps(
         .min_by_key(|plan| plan.transition_id)
         .ok_or_else(|| invalid(format!("strategy {strategy_id} has no running transition")))?;
     let (target_map_epoch, limits) = (first.target_map_epoch, first.limits);
-    let mut steps: Vec<_> = (running.iter())
-        .map(|transition| RealmPlacementMutation::AbortTransition(transition.plan.transition_id))
-        .collect();
+    let mut steps = Vec::new();
     let buckets = expansion_buckets(&idle, strategy_id, target_map_epoch)
         .map_err(|error| invalid(error.to_string()))?;
     if !buckets.is_empty() {
@@ -1184,6 +1182,10 @@ fn restart_steps(
         let plan = plan_transition(&idle, request).map_err(|error| invalid(error.to_string()))?;
         steps.push(RealmPlacementMutation::StartTransition(plan));
     }
+    let aborts = running
+        .iter()
+        .map(|transition| transition.plan.transition_id);
+    steps.extend(aborts.map(RealmPlacementMutation::AbortTransition));
     Ok(steps)
 }
 
