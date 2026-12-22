@@ -447,7 +447,8 @@ impl ExportWithinOperation {
 }
 
 /// Exports one document from this device's replica. The displayed render is what the device
-/// holds, and the graph views come from the local graph the replica installed.
+/// holds, and the graph views come from the local graph the replica installed. While edits wait
+/// for the realm the graph is read for the full view too: a stop may have kept the render behind.
 #[derive(Debug, PartialEq)]
 pub struct DeviceExportOperation {
     replica: ReplicaRecord,
@@ -475,7 +476,10 @@ impl Operation for DeviceExportOperation {
         let record = self.record()?;
         match result.event()? {
             Event::Metadata(MetadataEvent::RoCrateExportResult { jsonld, .. }) => {
-                Ok(Next::Done(self.raw(record, Some(jsonld))))
+                Ok(Next::Done(match self.request.view {
+                    RoCrateExportView::Full => ExportMetadataResult::Full { jsonld, record },
+                    _ => self.raw(record, Some(jsonld)),
+                }))
             }
             Event::Metadata(MetadataEvent::RoCrateSummaryResult { jsonld, .. }) => {
                 Ok(Next::Done(ExportMetadataResult::Summary { jsonld, record }))
@@ -513,7 +517,7 @@ impl DeviceExportOperation {
         let record = self.record()?;
         let graph_iri = record.graph_iri.clone();
         let effect = match self.request.view {
-            RoCrateExportView::Full => {
+            RoCrateExportView::Full if self.replica.pending_edits == 0 => {
                 return Ok(Next::Done(ExportMetadataResult::Full {
                     jsonld: self.replica.displayed_jsonld.clone(),
                     record,
@@ -522,7 +526,9 @@ impl DeviceExportOperation {
             RoCrateExportView::Raw if self.replica.findings == 0 => {
                 return Ok(Next::Done(self.raw(record, None)));
             }
-            RoCrateExportView::Raw => MetadataEffect::ExportRoCrate { graph_iri },
+            RoCrateExportView::Full | RoCrateExportView::Raw => {
+                MetadataEffect::ExportRoCrate { graph_iri }
+            }
             RoCrateExportView::Summary => MetadataEffect::ExportRoCrateSummary { graph_iri },
             RoCrateExportView::Page => MetadataEffect::ExportRoCratePage {
                 graph_iri,
