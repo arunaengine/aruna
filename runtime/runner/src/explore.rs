@@ -65,7 +65,9 @@ impl fmt::Display for Finding {
     }
 }
 
-/// Runs the action without a fault, then once for each fault at each of its storage calls.
+/// Runs the action without a fault, then once per fault and storage call. It tries no lost answer
+/// or crash at a read or inside a transaction, no fault at an abort, only a refusal at the calls
+/// of a usage rebuild, and the recovery gets a new context behind every fault.
 pub async fn explore(scenario: &impl Scenario) -> Vec<Finding> {
     let (calls, clean) = run_case(scenario, None).await;
     let mut findings: Vec<_> = clean.into_iter().collect();
