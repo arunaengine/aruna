@@ -26,7 +26,7 @@ use super::*;
 use crate::document_repository::GetConfigOperation;
 use aruna_core::placement::transition::{TransitionRequest, plan_transition};
 use aruna_core::structs::placement::transition::{
-    BucketCompletion, PlacementTransition, ProofClaim, TransitionLimits,
+    PlacementTransition, ProofClaim, TransitionLimits,
 };
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::memory_context;
@@ -1071,13 +1071,17 @@ fn rejects_divergent_rebind() {
 fn transition_document() -> (RealmConfigDocument, Ulid) {
     // Four nodes, one replica: every bucket moves to a disjoint holder when
     // the newest map adds a node, which is what a transition is for.
+    moving_document(Some(1))
+}
+
+fn moving_document(replica_count: Option<u32>) -> (RealmConfigDocument, Ulid) {
     let realm_id = RealmId::from_bytes([41; 32]);
     let mut document = RealmConfigDocument::new(realm_id, Vec::new(), 1);
     let strategy_id = Ulid::from_bytes([42; 16]);
     document.strategies.push(PlacementStrategy {
         strategy_id,
         name: "moved".to_string(),
-        replica_count: Some(1),
+        replica_count,
         distinct_locations: false,
         affinity: Vec::new(),
         shard_count: 4,
@@ -1142,38 +1146,36 @@ fn rejects_plan_mismatch() {
 async fn restart_renews_fences() {
     let context = memory_context();
     let actor = actor(RealmId::from_bytes([47; 32]));
-    let seeded = seed_placement_config(&context, &actor, &[node(2)], Some(1)).await;
+    let nodes = [node(2), node(3)];
+    let seeded = seed_placement_config(&context, &actor, &nodes, None).await;
     let strategy_id = seeded.default_strategy_id.unwrap();
-    let full = NodePlacementEntry {
-        full: true,
-        draining: false,
-        ..draining_entry(node(1))
+    // The map of a realm that only the first `count` nodes have joined.
+    let joined = |count: u8| {
+        let mut document = seeded.clone();
+        let ids: Vec<_> = (1..=count).map(|seed| node(seed).to_string()).collect();
+        document.nodes.retain(|entry| ids.contains(&entry.node_id));
+        RealmPlacementMutation::PublishCandidateMap(document.freeze_map(count.into()))
+    };
+    let first = RealmPlacementMutation::InitializeActivations {
+        strategy_id,
+        candidate_map_epoch: 1,
     };
     let mut config = seeded.clone();
-    for mutation in [
-        RealmPlacementMutation::PublishCandidateMap(seeded.freeze_map(1)),
-        RealmPlacementMutation::InitializeActivations {
-            strategy_id,
-            candidate_map_epoch: 1,
-        },
-        RealmPlacementMutation::UpsertNode(full),
-    ] {
+    for mutation in [joined(1), first, joined(2)] {
         config = mutate(&context, &actor, mutation).await.unwrap();
     }
-    let publish = RealmPlacementMutation::PublishCandidateMap(config.freeze_map(2));
-    config = mutate(&context, &actor, publish).await.unwrap();
     let plan = plan_transition(&config, transition_request(strategy_id)).unwrap();
     let start = RealmPlacementMutation::StartTransition(plan.clone());
-    mutate(&context, &actor, start).await.unwrap();
-    let mut buckets = plan.buckets.iter();
-    let fenced = buckets.find(|bucket| bucket.old_holders.contains(&node(1)));
     let fence = RealmPlacementMutation::ReportBarrier {
         transition_id: plan.transition_id,
-        bucket: fenced.expect("node 1 holds a bucket").bucket,
+        bucket: 0,
         reported_by: node(1),
         frontier: vec![1],
     };
-    config = mutate(&context, &actor, fence).await.unwrap();
+    // Another node joins while the move is stuck, so its map is no longer the newest.
+    for mutation in [start, fence, joined(3)] {
+        config = mutate(&context, &actor, mutation).await.unwrap();
+    }
     assert_eq!(config.placement_transitions[0].barriers.len(), 1);
 
     let restart = RealmPlacementMutation::RestartTransition(strategy_id);
@@ -1184,10 +1186,12 @@ async fn restart_renews_fences() {
         panic!("only the restarted move is left");
     };
     assert!(!running.is_terminal());
-    assert_ne!(running.plan.transition_id, plan.transition_id);
-    assert_eq!(running.plan.buckets, plan.buckets);
-    assert_eq!(running.plan.target_map_epoch, plan.target_map_epoch);
     assert!(running.barriers.is_empty());
+    assert_ne!(running.plan.transition_id, plan.transition_id);
+    assert_eq!(running.plan.target_map_epoch, 3);
+    assert_eq!(running.plan.buckets.len(), plan.buckets.len());
+    let mut buckets = running.plan.buckets.iter();
+    assert!(buckets.all(|bucket| bucket.target_holders.contains(&node(3))));
 
     let idle = RealmPlacementMutation::RestartTransition(config.family_strategy_id);
     assert!(matches!(
@@ -1197,25 +1201,31 @@ async fn restart_renews_fences() {
 }
 
 #[test]
-fn restart_skips_finished() {
-    let (mut document, strategy_id) = transition_document();
+fn restart_replaces_twins() {
+    let (mut document, strategy_id) = moving_document(None);
     let plan = plan_transition(&document, transition_request(strategy_id)).unwrap();
-    let mut transition = PlacementTransition::new(plan.clone());
-    transition.completed.push(BucketCompletion {
-        bucket: plan.buckets[0].bucket,
-        completed_at_ms: 1,
-    });
-    document.placement_transitions.push(transition);
+    let mut twin = plan.clone();
+    twin.transition_id = Ulid::from_bytes([44; 16]);
+    document.placement_transitions = [&plan, &twin]
+        .map(|plan| PlacementTransition::new(plan.clone()))
+        .into();
+    // A proof that arrived after an earlier abort moved the first bucket already.
+    let mut activations = document.placement_activations.iter_mut();
+    let moved = activations.find(|entry| entry.strategy_id == strategy_id && entry.shard == 0);
+    let moved = moved.unwrap();
+    (moved.candidate_map_epoch, moved.activation_epoch) = (2, moved.activation_epoch + 1);
+
     let next = Ulid::from_bytes([48; 16]);
     let steps = restart_steps(&document, strategy_id, next, node(2), 9).unwrap();
     let [
-        RealmPlacementMutation::AbortTransition(aborted),
+        aborts @ ..,
         RealmPlacementMutation::StartTransition(restarted),
     ] = steps.as_slice()
     else {
-        panic!("a restart aborts, then starts: {steps:?}");
+        panic!("a restart ends with a start: {steps:?}");
     };
-    assert_eq!(*aborted, plan.transition_id);
+    let ids = [plan.transition_id, twin.transition_id];
+    assert_eq!(aborts, ids.map(RealmPlacementMutation::AbortTransition));
     assert_eq!(restarted.transition_id, next);
     assert_eq!(restarted.buckets, plan.buckets[1..]);
     assert_eq!(
