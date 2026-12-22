@@ -246,9 +246,7 @@ async fn plans_until_ended() {
         1,
         None,
     );
-    aruna_test_harness::jobs::insert_job(&context, &record)
-        .await
-        .unwrap();
+    aruna_runner::testing::insert_job(&context.storage_handle, &record).await;
     aruna_runner::driver::drive(
         crate::blob::cleanup::ProcessCleanupOperation::new(crate::blob::cleanup::CleanupNode {
             routing: aruna_runner::driver::node_routing(&context),

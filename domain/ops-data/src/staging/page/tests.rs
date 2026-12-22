@@ -20,6 +20,7 @@ use aruna_core::structs::execution::job::input::{
     JobPayload, StagingJobCheckpoint, StagingJobPhase,
 };
 use aruna_core::structs::execution::job::local::{JobClaim, JobRecord};
+use aruna_core::structs::execution::job::rows::index_deltas;
 use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::execution::source_connector::{
     SourceConnector, SourceConnectorKind, SourceConnectorSecret,
@@ -33,6 +34,7 @@ use aruna_core::structs::storage::storage_purge::{StoragePurgeFence, StoragePurg
 use aruna_core::task::{TaskEffect, TaskEvent, TaskKey};
 use aruna_core::types::{Key, KeySpace, Value};
 use aruna_core::user::id::UserId;
+use aruna_runner::testing::{insert_job, write_entries};
 use byteview::ByteView;
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
@@ -659,9 +661,7 @@ async fn flush_keeps_page() {
     let connector = create_http_connector(context, group_id, "http://127.0.0.1:9").await;
     let expected_bucket = create_test_bucket(context, group_id, UserId::default(), "imports").await;
     let job = record(token());
-    aruna_test_harness::jobs::insert_job(context, &job)
-        .await
-        .unwrap();
+    insert_job(&context.storage_handle, &job).await;
     let mut operation = CallRun::new(PageImportOperation::new(PageImportInput {
         connector,
         expected_bucket,
@@ -675,13 +675,12 @@ async fn flush_keeps_page() {
         };
         let commit = matches!(effect, StorageEffect::CommitTransaction { .. });
         if commit {
-            let progress = job.progress.clone();
-            aruna_test_harness::jobs::flush_progress(context, job.job_id, token(), progress, 2)
-                .await
-                .unwrap();
-            aruna_test_harness::jobs::renew_lease(context, job.job_id, token(), 3, None)
-                .await
-                .unwrap();
+            let mut renewed = job.clone();
+            renewed.updated_at_ms += 1;
+            renewed.claim.as_mut().unwrap().lease_expires_ms = renewed.updated_at_ms;
+            let (writes, deletes) = index_deltas(&job, &renewed).unwrap();
+            assert!(deletes.is_empty());
+            write_entries(storage, writes).await;
         }
         let event = storage.send_storage_effect(effect).await;
         if commit {
@@ -715,9 +714,7 @@ async fn bare_size_unchanged() {
     let group_id = bucket().group_id;
     let connector = create_http_connector(context, group_id, "http://127.0.0.1:9").await;
     let expected_bucket = create_test_bucket(context, group_id, UserId::default(), "imports").await;
-    aruna_test_harness::jobs::insert_job(context, &record(token()))
-        .await
-        .unwrap();
+    insert_job(&context.storage_handle, &record(token())).await;
     let bare = |content_length| PageEntry {
         observation: SourceMetadata {
             content_length,
@@ -756,9 +753,7 @@ async fn bare_size_unchanged() {
     let mut later = record(token());
     later.job_id = job_id;
     (later.created_at_ms, later.updated_at_ms) = (started, started);
-    aruna_test_harness::jobs::insert_job(context, &later)
-        .await
-        .unwrap();
+    insert_job(&context.storage_handle, &later).await;
     let mut moved = connector.clone();
     let endpoint = "http://127.0.0.1:10".to_string();
     moved.public_config.insert("endpoint".to_string(), endpoint);
@@ -798,9 +793,7 @@ async fn replay_charges_once() {
     let group_id = bucket().group_id;
     let connector = create_http_connector(context, group_id, "http://127.0.0.1:9").await;
     let expected_bucket = create_test_bucket(context, group_id, UserId::default(), "imports").await;
-    aruna_test_harness::jobs::insert_job(context, &record(token()))
-        .await
-        .unwrap();
+    insert_job(&context.storage_handle, &record(token())).await;
     let page = PageImportInput {
         connector: connector.clone(),
         expected_bucket,
@@ -949,9 +942,7 @@ async fn page_maintains_inventory() {
         Event::Storage(StorageEvent::WriteResult { .. })
     ));
     install(handle, set_id, &[range(1, "", None)]).await;
-    aruna_test_harness::jobs::insert_job(context, &record(token()))
-        .await
-        .unwrap();
+    insert_job(&context.storage_handle, &record(token())).await;
     let page = PageImportInput {
         connector,
         bucket: "shared".to_string(),
@@ -1028,9 +1019,7 @@ async fn page_needs_coordinator() {
         Event::Storage(StorageEvent::WriteResult { .. })
     ));
     install(handle, set_id, &[range(1, "", None)]).await;
-    aruna_test_harness::jobs::insert_job(context, &record(token()))
-        .await
-        .unwrap();
+    insert_job(&context.storage_handle, &record(token())).await;
     let page = PageImportInput {
         connector,
         bucket: "shared".to_string(),
@@ -1167,9 +1156,7 @@ async fn distributed_sizes_measured() {
     };
     handle.send_storage_effect(write).await;
     install(handle, set_id, &[range(1, "", None)]).await;
-    aruna_test_harness::jobs::insert_job(context, &record(token()))
-        .await
-        .unwrap();
+    insert_job(&context.storage_handle, &record(token())).await;
     let before = keyspace_bytes(handle).await;
     let page = PageImportInput {
         connector,
@@ -1199,9 +1186,7 @@ async fn entry_sizes_measured() {
     let connector = bakrep_connector(context).await;
     let group_id = bucket().group_id;
     let expected_bucket = create_test_bucket(context, group_id, UserId::default(), "imports").await;
-    aruna_test_harness::jobs::insert_job(context, &record(token()))
-        .await
-        .unwrap();
+    insert_job(&context.storage_handle, &record(token())).await;
     let before = keyspace_bytes(handle).await;
     let page = PageImportInput {
         connector,
@@ -1304,9 +1289,7 @@ async fn page_exchanges_measured() {
     };
     handle.send_storage_effect(write).await;
     install(handle, set_id, &[range(1, "", None)]).await;
-    aruna_test_harness::jobs::insert_job(context, &record(token()))
-        .await
-        .unwrap();
+    insert_job(&context.storage_handle, &record(token())).await;
     for page in 0..4 {
         let entries = (page * ENTRIES..(page + 1) * ENTRIES).map(bakrep_entry);
         let input = PageImportInput {

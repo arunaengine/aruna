@@ -57,7 +57,7 @@ aruna-api = { workspace = true }
 aruna-api-core = { workspace = true, features = ["test-hooks"] }
 aruna-core = { workspace = true, features = ["test-hooks"] }
 iroh = { workspace = true }
-aruna-test-harness = { workspace = true }
+aruna-test-harness = { workspace = true, features = ["work"] }
 aruna-rdf-graph = { workspace = true }
 aruna-ops-data = { workspace = true, features = ["test-hooks"] }
 aruna-runner = { workspace = true, features = ["test-hooks"] }
