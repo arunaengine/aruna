@@ -586,3 +586,114 @@ fn refuses_broken_bundle() {
         );
     }
 }
+
+/// What a new holder does with `record` when `sender` publishes it, or hands it over.
+fn judged(
+    family: &Family,
+    held: &Stored,
+    record: &JobRecordEnvelope,
+    (sender, handover): (u8, bool),
+) -> Admission {
+    let view = family.view().handed_by(handover.then(|| node(sender)));
+    let state = state(Some(&view), held);
+    plan_append(&state, &[], record.clone(), Some(node(sender))).0
+}
+
+// After a full holder change a former holder's record is accepted only as a hand over, and only
+// from a holder or from a former one the cutover still names. Anyone else gets today's answer.
+#[test]
+fn vouched_record_admitted() {
+    let family = Family::new([70u8; 32]).moved(&[1, 2], &[3]);
+    let run = family.run(1, 0, PhysicalExecutionState::Running);
+    let waits = Admission::Pending(PendingNeed::HolderView);
+    let empty = Stored::new();
+    let spec = &run[0];
+    assert_eq!(
+        judged(&family, &empty, spec, (1, true)),
+        Admission::Authentic
+    );
+    assert_eq!(
+        judged(&family, &empty, spec, (3, true)),
+        Admission::Authentic
+    );
+    assert_eq!(judged(&family, &empty, spec, (1, false)), waits);
+    assert_eq!(judged(&family, &empty, spec, (3, false)), waits);
+    assert_eq!(
+        judged(&family, &empty, spec, (4, true)),
+        waits,
+        "an outsider"
+    );
+    // Every later record of the run follows, the launch without a receipt here included.
+    for index in 1..7 {
+        let held = stored(&run[..index]);
+        let outcome = judged(&family, &held, &run[index], (2, true));
+        assert_eq!(outcome, Admission::Authentic, "record {index}");
+    }
+    let family = family.drained(1);
+    assert_eq!(judged(&family, &empty, spec, (1, true)), waits);
+    assert_eq!(
+        judged(&family, &empty, spec, (2, true)),
+        Admission::Authentic
+    );
+}
+
+// A record another node sent before stays waiting while a hand over admits others: the former
+// holder did not vouch for it.
+#[test]
+fn retained_record_unvouched() {
+    let family = Family::new([71u8; 32]).moved(&[1], &[3]);
+    let spec = family.spec();
+    let cancel = family.sign(
+        &family.target,
+        JobFamilyRecord::Cancel(family.cancel(&spec)),
+    );
+    let retained = vec![(
+        cancel.key(),
+        PendingRecord {
+            envelope: cancel,
+            need: PendingNeed::HolderView,
+            first_seen_ms: 1,
+            attempts: 1,
+        },
+    )];
+    let view = family.view().handed_by(Some(node(1)));
+    let spec = family.sign(&family.holder, JobFamilyRecord::Spec(Box::new(spec)));
+    let empty = Stored::new();
+    let state = state(Some(&view), &empty);
+    let (admission, plan) = plan_append(&state, &retained, spec, Some(node(1)));
+    assert_eq!(admission, Admission::Authentic);
+    assert_eq!(plan.admitted.len(), 1);
+    assert_eq!(plan.pending.len(), 1);
+    assert_eq!(plan.pending[0].1.need, PendingNeed::HolderView);
+}
+
+// A former holder still hands over a family older than the horizon, whose job may run; from a
+// current holder such a spec stays refused, and a pruned family never comes back.
+#[test]
+fn old_family_moves() {
+    let family = Family::new([72u8; 32]).moved(&[1], &[3]);
+    let spec = family.sign(
+        &family.holder,
+        JobFamilyRecord::Spec(Box::new(family.spec())),
+    );
+    let empty = Stored::new();
+    let judge = |sender, tombstone: Option<&FamilyTombstone>| {
+        let view = family.view().handed_by(Some(node(sender)));
+        let state = FamilyState {
+            now_ms: 2_000 + TOMBSTONE_RETENTION_MS,
+            tombstone,
+            ..state(Some(&view), &empty)
+        };
+        plan_append(&state, &[], spec.clone(), Some(node(sender))).0
+    };
+    assert_eq!(judge(1, None), Admission::Authentic);
+    assert_eq!(judge(3, None), Admission::Stale);
+    let pruned = FamilyTombstone {
+        pruned_at_ms: 1_500,
+        last_record_ms: 1_400,
+        finished: true,
+        created_by: None,
+        aliases: Vec::new(),
+    };
+    assert_eq!(judge(1, Some(&pruned)), Admission::Pruned);
+}

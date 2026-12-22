@@ -17,6 +17,7 @@ use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::PlacementRef;
 use ulid::Ulid;
 
+use aruna_core::placement::retained_departing_holder;
 use aruna_core::placement::transition::activation_holders;
 
 /// The authenticated local view records of one family are judged against.
@@ -27,6 +28,10 @@ pub struct FamilyView {
     pub placement: PlacementRef,
     members: Vec<NodeId>,
     holders: Vec<NodeId>,
+    /// Members a cutover took the bucket from that have not reported it drained yet.
+    former: Vec<NodeId>,
+    /// The holder or former holder that hands over the record judged now.
+    voucher: Option<NodeId>,
 }
 
 impl FamilyView {
@@ -45,13 +50,36 @@ impl FamilyView {
         if holders.is_empty() || members.is_empty() {
             return None;
         }
+        let former = (members.iter().copied())
+            .filter(|node_id| !holders.contains(node_id))
+            .filter(|node_id| retained_departing_holder(config, &placement, *node_id))
+            .collect();
         Some(Self {
             realm_id,
             family,
             placement,
             members,
             holders,
+            former,
+            voucher: None,
         })
+    }
+
+    /// This view for a record `sender` hands over. The word of a node that neither holds the
+    /// bucket nor is named by a cutover changes nothing.
+    pub fn handed_by(self, sender: Option<NodeId>) -> Self {
+        let voucher = sender.filter(|sender| self.holds(*sender) || self.departed(*sender));
+        Self { voucher, ..self }
+    }
+
+    /// Whether a former holder hands over the record judged now.
+    pub fn former_sender(&self) -> bool {
+        self.voucher.is_some_and(|voucher| self.departed(voucher))
+    }
+
+    /// Whether a cutover took the bucket from this member, which still hands its records over.
+    pub fn departed(&self, node_id: NodeId) -> bool {
+        self.former.contains(&node_id)
     }
 
     pub fn holders(&self) -> &[NodeId] {
@@ -78,6 +106,7 @@ impl FamilyView {
             view: HolderView {
                 members: &self.members,
                 holders: &self.holders,
+                vouched: self.voucher.is_some(),
             },
             spec: evidence.spec,
             budget: evidence.budget,
