@@ -9,8 +9,7 @@ use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
-    EVENT_LOG_KEYSPACE, FAMILY_OUTBOX_KEYSPACE, METADATA_INDEX_KEYSPACE,
-    PENDING_PROJECTION_KEYSPACE,
+    EVENT_LOG_KEYSPACE, METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
 };
 use aruna_core::metadata::MetadataEventRecord;
 use aruna_core::operation::{Operation, TransactionMode};
@@ -20,7 +19,6 @@ use aruna_core::rows::{PrefixPages, values};
 use aruna_core::storage_entries::{
     conflict_write_entries, pending_projection_target, reducer_state_entry, stale_conflict_deletes,
 };
-use aruna_core::structs::execution::job::family::JobRecordKey;
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::placement::binding_directory::BindingError;
@@ -29,7 +27,7 @@ use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_core::structs::placement::record::{
     BindingScope, DEFAULT_LOCATION, DEFAULT_NODE_WEIGHT, DocumentClass, NodePlacementEntry,
     PlacementBinding, PlacementOverride, PlacementRef, PlacementScope, PlacementStrategy,
-    StrategyBinding, normalize_placement_input, shard_for_subject,
+    StrategyBinding, normalize_placement_input,
 };
 use aruna_core::structs::placement::transition::{
     BucketPlan, CandidatePlacementMap, CompletionProof, TransitionPlan,
@@ -37,7 +35,7 @@ use aruna_core::structs::placement::transition::{
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structs::storage::node_info::reserved_label;
 use aruna_core::types::{Key, KeySpace, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use thiserror::Error;
 use tracing::warn;
 use ulid::Ulid;
@@ -217,7 +215,6 @@ impl MutatePlacementOperation {
             mutations: self.mutations.clone(),
             stage: Stage::Read,
             check: None,
-            drained: None,
             pages: None,
             pending: None,
             document: None,
@@ -779,8 +776,6 @@ struct PlacementWrite {
     mutations: Vec<RealmPlacementMutation>,
     stage: Stage,
     check: Option<StrategyRemovalCheck>,
-    /// The job family buckets reported drained, after the shard count of their strategy.
-    drained: Option<(u32, BTreeSet<u32>)>,
     pages: Option<PrefixPages>,
     pending: Option<Vec<Key>>,
     document: Option<RealmConfigDocument>,
@@ -805,9 +800,6 @@ enum Stage {
     /// Scans the pending projections, then reads their create events.
     Pending,
     PendingEvents,
-    /// Looks for job records that still wait for the new holders of a bucket reported drained.
-    /// In this transaction, so a record queued meanwhile conflicts with the report.
-    Outbox,
     Write,
     Delete,
 }
@@ -848,10 +840,6 @@ impl Operation for PlacementWrite {
                 self.pending_page(rows)
             }
             Stage::PendingEvents => self.pending_events(result.values()?),
-            Stage::Outbox => {
-                let rows = self.pages()?.take(result)?;
-                self.outbox_page(rows)
-            }
             Stage::Write if !self.deletes.is_empty() => {
                 result.done()?;
                 self.stage = Stage::Delete;
@@ -1011,17 +999,7 @@ impl PlacementWrite {
                         "strategy removal cannot be batched".to_string(),
                     ));
                 }
-                let drained = drained_families(&document_value, mutations)?;
-                let Some((strategy_id, shard_count, buckets)) = drained else {
-                    return self.emit_document_write(Some(document_value), reducer_state_value);
-                };
-                self.drained = Some((shard_count, buckets));
-                self.check = Some(StrategyRemovalCheck {
-                    document_value,
-                    reducer_state_value,
-                    strategy_id,
-                });
-                return Ok(self.scan(Stage::Outbox, FAMILY_OUTBOX_KEYSPACE));
+                return self.emit_document_write(Some(document_value), reducer_state_value);
             }
         };
         self.check = Some(StrategyRemovalCheck {
@@ -1063,23 +1041,6 @@ impl PlacementWrite {
     fn write_after_check(&mut self) -> PlacementTurn {
         let check = self.check.take().ok_or(MutatePlacementError::NotFinished)?;
         self.emit_document_write(Some(check.document_value), check.reducer_state_value)
-    }
-
-    fn outbox_page(&mut self, rows: Vec<(Key, Value)>) -> PlacementTurn {
-        let drained = self.drained.as_ref();
-        let (shard_count, buckets) = drained.ok_or(MutatePlacementError::NotFinished)?;
-        let mut queued = rows
-            .iter()
-            .filter_map(|(key, _)| record_shard(key, *shard_count));
-        if queued.any(|bucket| buckets.contains(&bucket)) {
-            return Err(MutatePlacementError::InvalidInput(
-                "a job record still waits for the new holders of a drained bucket".to_string(),
-            ));
-        }
-        match self.pages()?.done() {
-            true => self.write_after_check(),
-            false => Ok(Next::Call(self.pages()?.call())),
-        }
     }
 
     fn registry_page(&mut self, rows: Vec<(Key, Value)>) -> PlacementTurn {
@@ -1181,42 +1142,6 @@ fn bucket_plan<'a>(
     bucket: u32,
 ) -> Option<&'a BucketPlan> {
     document.transition(transition_id)?.plan.bucket_plan(bucket)
-}
-
-/// The family strategy with its shard count, and the buckets of it `mutations` report drained.
-fn drained_families(
-    document: &[u8],
-    mutations: &[RealmPlacementMutation],
-) -> Result<Option<(Ulid, u32, BTreeSet<u32>)>, MutatePlacementError> {
-    let mut reports = (mutations.iter())
-        .filter_map(|mutation| match mutation {
-            RealmPlacementMutation::ReportDrained {
-                transition_id,
-                bucket,
-                ..
-            } => Some((transition_id, *bucket)),
-            _ => None,
-        })
-        .peekable();
-    if reports.peek().is_none() {
-        return Ok(None);
-    }
-    let document = RealmConfigDocument::from_bytes(document)?;
-    let Some(strategy) = document.strategy(&document.family_strategy_id) else {
-        return Ok(None);
-    };
-    let strategy_id = strategy.strategy_id;
-    let placed = |id| (document.transition(id)).is_some_and(|t| t.plan.strategy_id == strategy_id);
-    let buckets: BTreeSet<u32> = reports
-        .filter_map(|(id, bucket)| placed(id).then_some(bucket))
-        .collect();
-    Ok((!buckets.is_empty()).then_some((strategy_id, strategy.shard_count, buckets)))
-}
-
-/// The bucket of the job family a queued record belongs to.
-pub(crate) fn record_shard(key: &[u8], shard_count: u32) -> Option<u32> {
-    let key = JobRecordKey::from_bytes(key).ok()?;
-    Some(shard_for_subject(&key.family.submission_id.0, shard_count))
 }
 
 /// The placement entry of a node the realm already places. A node without one

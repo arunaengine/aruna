@@ -965,10 +965,7 @@ fn family_blocker() -> FamilyBlockerOperation {
 
 /// The outbox key of a job family record in `shard` of two.
 fn family_row(shard: u32) -> Key {
-    use aruna_core::structs::execution::job::family::{
-        JobFamilyId, JobRecordKey, JobRecordKind, SubmissionId,
-    };
-    use aruna_core::structs::placement::record::shard_for_subject;
+    use aruna_core::structs::execution::job::family::{JobFamilyId, JobRecordKind, SubmissionId};
     let submission = (0..=u8::MAX)
         .map(|seed| [seed; 32])
         .find(|seed| shard_for_subject(seed, 2) == shard)

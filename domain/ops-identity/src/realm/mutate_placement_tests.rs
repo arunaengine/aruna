@@ -1313,61 +1313,6 @@ fn reports_require_roles() {
     );
 }
 
-// The report of a drained bucket looks at the job outbox in its own transaction, once for the
-// batch: a record queued after the drain step looked holds it back, one of another bucket not.
-#[test]
-fn report_checks_outbox() {
-    use aruna_core::structs::execution::job::family::{JobFamilyId, JobRecordKind, SubmissionId};
-    let (mut document, strategy_id) = transition_document();
-    document.family_strategy_id = strategy_id;
-    let plan = plan_transition(&document, transition_request(strategy_id)).unwrap();
-    let mut moved = (plan.buckets.iter()).filter(|plan| plan.old_holders != plan.target_holders);
-    let bucket = moved.next().expect("the fixture moves a bucket").clone();
-    let report = RealmPlacementMutation::ReportDrained {
-        transition_id: plan.transition_id,
-        bucket: bucket.bucket,
-        reported_by: bucket.old_holders[0],
-    };
-    let transition = PlacementTransition::new(plan);
-    document.placement_transitions.push(transition);
-    let actor = issuer(document.realm_id, bucket.old_holders[0]);
-    let queued = |other: bool| {
-        let submission = (0..=u8::MAX)
-            .map(|seed| [seed; 32])
-            .find(|seed| (shard_for_subject(seed, 4) != bucket.bucket) == other);
-        let key = JobRecordKey {
-            family: JobFamilyId {
-                submission_id: SubmissionId(submission.expect("a submission of the bucket")),
-                request_digest: [1; 32],
-            },
-            kind: JobRecordKind::Spec,
-            subject: [2; 32],
-            sequence: 0,
-        };
-        let row = (Key::from(key.to_bytes().as_slice()), Value::from(vec![]));
-        let batch = MutatePlacementOperation::batch(actor.clone(), vec![report.clone()]);
-        let mut write = batch.write();
-        write.first().unwrap();
-        let stored = document.to_bytes(&actor).unwrap().into();
-        let look = write.next(IoResult::Values(vec![Some(stored), None]));
-        let Ok(Next::Call(IoCall::Page { space, .. })) = look else {
-            panic!("expected the job outbox, got {look:?}");
-        };
-        assert_eq!(space, FAMILY_OUTBOX_KEYSPACE);
-        let rows = vec![row];
-        write.next(IoResult::Page { rows, next: None })
-    };
-    assert!(matches!(
-        queued(false),
-        Err(MutatePlacementError::InvalidInput(_))
-    ));
-    let reported = queued(true);
-    assert!(
-        matches!(reported, Ok(Next::Call(IoCall::Write(_)))),
-        "{reported:?}"
-    );
-}
-
 #[tokio::test]
 async fn unauthorized_writes_nothing() {
     let context = memory_context();
