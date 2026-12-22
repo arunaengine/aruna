@@ -625,3 +625,61 @@ fn expires_stale_spec() {
     let published = IoResult::Child(ChildOutcome::new(Ok::<_, JobRouteError>(())));
     assert_eq!(drain.next(published), cursor_write(None));
 }
+
+/// The message a drain at node 1 offers for the spec of `family` it reads after `config`.
+fn offered(drain: &mut DrainOutboxOperation, family: &Family) -> MetadataTransportMessage {
+    let (key, row) = queued(family);
+    drain.next(page(Vec::new(), None)).expect("cursor read");
+    drain.next(IoResult::Values(vec![None])).expect("scan");
+    drain.next(page(vec![key], None)).expect("record read");
+    drain.next(row).expect("outbox read");
+    let Ok(Next::Call(IoCall::Group(group))) = drain.next(stored_entry()) else {
+        panic!("the spec is offered");
+    };
+    let Effect::Net(NetEffect::MetadataRequest(request)) = &group.members[0] else {
+        panic!("a record publish");
+    };
+    decode_message(&request.frame).expect("publish decodes")
+}
+
+// A holder a cutover replaced queues its families before it reads the outbox, and hands the
+// records over. A queue step that failed keeps the pass running.
+#[test]
+fn departed_hands_over() {
+    use crate::jobs::lifecycle::handover::QueueFamiliesOperation;
+    let family = Family::new([30u8; 32]).moved(&[1, 2], &[3]);
+    let handing = |queued: Result<(), IoError>| {
+        let mut drain = DrainOutboxOperation::new(REALM, node(1));
+        drain.stamp(5);
+        drain.first().expect("config read");
+        let queue = QueueFamiliesOperation::new(&family.config, node(1), 5).expect("a hand over");
+        assert_eq!(
+            drain.next(config_row(&family)),
+            Ok(Next::Call(IoCall::child(queue)))
+        );
+        let answer = IoResult::Child(ChildOutcome::new(queued));
+        assert_eq!(drain.next(answer), scan(None, FRESH_SCAN_PAGE));
+        drain
+    };
+    assert!(matches!(
+        offered(&mut handing(Ok(())), &family),
+        MetadataTransportMessage::HandoverJobRecord { .. }
+    ));
+
+    let mut failed = handing(Err(IoError::Conflict));
+    failed.next(page(Vec::new(), None)).expect("cursor read");
+    failed.next(IoResult::Values(vec![None])).expect("scan");
+    failed.next(page(Vec::new(), None)).expect("cursor write");
+    failed.next(IoResult::Done).expect("rescan");
+    assert_eq!(failed.next(page(Vec::new(), None)), Ok(Next::Done(true)));
+
+    // Without a cutover the same record is an ordinary publish.
+    let family = Family::new([30u8; 32]);
+    let mut plain = DrainOutboxOperation::new(REALM, node(1));
+    plain.first().expect("config read");
+    plain.next(config_row(&family)).expect("fresh scan");
+    assert!(matches!(
+        offered(&mut plain, &family),
+        MetadataTransportMessage::ForwardJobRecord { .. }
+    ));
+}
