@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::DocumentTarget;
 use aruna_core::effects::JobRecordFrame;
+use aruna_core::entropy::shuffle;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{FAMILY_OUTBOX_KEYSPACE, FAMILY_RECORD_KEYSPACE, NODE_STATE_KEYSPACE};
 use aruna_core::operation::Operation;
@@ -46,6 +47,7 @@ pub struct DrainOutboxOperation {
     realm_id: RealmId,
     local: NodeId,
     now_ms: u64,
+    entropy: u128,
     realm: Option<Box<RealmConfigDocument>>,
     /// Entries never offered before this pass, with the rows as read.
     fresh: BTreeMap<Key, Value>,
@@ -95,6 +97,10 @@ impl Operation for DrainOutboxOperation {
         self.now_ms = now_ms;
     }
 
+    fn seed(&mut self, entropy: u128) {
+        self.entropy = entropy;
+    }
+
     fn first(&mut self) -> Step {
         let config = DocumentTarget::RealmConfig {
             realm_id: self.realm_id,
@@ -138,9 +144,12 @@ impl Operation for DrainOutboxOperation {
                 let IoResult::Page { rows, next } = result else {
                     return Err(unfit("outbox page"));
                 };
-                let others = (rows.into_iter())
+                let mut others: Vec<Key> = (rows.into_iter())
                     .map(|(key, _)| key)
-                    .filter(|key| !self.fresh.contains_key(key));
+                    .filter(|key| !self.fresh.contains_key(key))
+                    .collect();
+                // The first one may cost the others a holder, so each pass draws a new order.
+                shuffle(&mut others, self.entropy);
                 self.entries = self.fresh.keys().cloned().chain(others).collect();
                 self.next_cursor = next;
                 self.next_entry()
@@ -258,6 +267,7 @@ impl DrainOutboxOperation {
             realm_id,
             local,
             now_ms: 0,
+            entropy: 0,
             realm: None,
             fresh: BTreeMap::new(),
             searched: 0,

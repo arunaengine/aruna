@@ -257,6 +257,22 @@ fn fresh_records_first() {
 }
 
 #[test]
+fn first_record_changes() {
+    // The first record may cost the others a holder when it exceeds the deadline there, so
+    // another one goes first in a later pass, also when all fit into one page.
+    let family = Family::new([23u8; 32]);
+    let keys = [24u8, 25].map(|seed| queued(&Family::new([seed; 32])).0);
+    let firsts: Vec<Step> = (0..16u128)
+        .map(|entropy| {
+            let mut drain = scanning(&family, None);
+            drain.seed(entropy);
+            drain.next(page(keys.to_vec(), None))
+        })
+        .collect();
+    assert!(keys.iter().all(|key| firsts.contains(&record_read(key))));
+}
+
+#[test]
 fn long_backlog_bounded() {
     // A backlog without new records ends the search after a few reads, however long it is.
     let family = Family::new([22u8; 32]);
