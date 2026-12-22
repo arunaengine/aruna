@@ -1,8 +1,9 @@
-//! Sets up tracing: the log filter, text or JSON output and the OpenTelemetry tracer.
+//! Sets up tracing: the log filter, text or JSON output, the OpenTelemetry tracer and panic logs.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::io::IsTerminal;
+use std::panic::PanicHookInfo;
 use std::sync::OnceLock;
 
 use opentelemetry::KeyValue;
@@ -87,6 +88,28 @@ pub fn shutdown_tracing() {
     }
 }
 
+/// Also writes each panic to the node log, after the output of the hook installed before. A
+/// release build aborts right after its hooks ran, so this is the last line a log shipper gets.
+pub fn log_panics() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        previous(panic);
+        report_panic(panic);
+    }));
+}
+
+fn report_panic(panic: &PanicHookInfo<'_>) {
+    let thread = std::thread::current();
+    let location = panic.location().map(ToString::to_string);
+    tracing::error!(
+        event = "process.panic",
+        thread = thread.name().unwrap_or("unnamed"),
+        location = location.as_deref().unwrap_or("unknown"),
+        reason = panic.payload_as_str().unwrap_or("no message"),
+        "A thread panicked"
+    );
+}
+
 fn build_tracer_provider() -> SdkTracerProvider {
     let otlp_configured = [
         "OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -119,7 +142,61 @@ fn build_tracer_provider() -> SdkTracerProvider {
 
 #[cfg(test)]
 mod tests {
-    use super::{LogFormat, parse_log_format};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use super::{LogFormat, log_panics, parse_log_format};
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // A panic reaches the node log as one JSON line, and the hook set before it still runs.
+    #[test]
+    fn panic_reaches_log() {
+        let previous_ran = Arc::new(AtomicBool::new(false));
+        let ran = previous_ran.clone();
+        std::panic::set_hook(Box::new(move |_| ran.store(true, Ordering::SeqCst)));
+        log_panics();
+
+        let log = Captured::default();
+        let sink = log.clone();
+        let layer = tracing_subscriber::fmt::layer().json();
+        let subscriber =
+            tracing_subscriber::registry().with(layer.with_writer(move || sink.clone()));
+        let panicked = std::thread::Builder::new()
+            .name("parser".to_string())
+            .spawn(move || {
+                tracing::subscriber::with_default(subscriber, || {
+                    panic!("bad row {}", 7);
+                })
+            })
+            .unwrap()
+            .join();
+        let _ = std::panic::take_hook();
+
+        assert!(panicked.is_err());
+        assert!(previous_ran.load(Ordering::SeqCst));
+        let written = log.0.lock().unwrap().clone();
+        let line: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        assert_eq!(line["level"], "ERROR");
+        assert_eq!(line["fields"]["reason"], "bad row 7");
+        assert_eq!(line["fields"]["thread"], "parser");
+        let location = line["fields"]["location"].as_str().unwrap();
+        assert!(location.contains("telemetry.rs:"), "{location}");
+    }
 
     #[test]
     fn log_defaults_text() {

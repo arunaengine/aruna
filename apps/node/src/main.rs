@@ -11,7 +11,7 @@ use aruna::application::ProcessOutcome;
 use aruna::application::run_node;
 use aruna::default_env;
 use aruna::startup::layout::LayoutRefused;
-use aruna::telemetry::{init_tracing, shutdown_tracing};
+use aruna::telemetry::{init_tracing, log_panics, shutdown_tracing};
 use tracing::warn;
 
 /// Process entry. Prerequisites and helper dispatch happen before the node
@@ -78,6 +78,7 @@ fn run_gateway() -> i32 {
             return 1;
         }
         init_tracing();
+        log_panics();
         let settings = aruna_gateway::settings::Settings::from_env();
         let result = match settings {
             Ok(settings) => aruna_gateway::run(settings).await,
@@ -119,6 +120,7 @@ fn start_runtime() {
 async fn run_runtime() {
     dotenv_optional(dotenvy::dotenv()).expect("Failed to load .env file");
     init_tracing();
+    log_panics();
     aruna_storage::limits::raise_open_files();
 
     if let Err(error) = report_default_env() {
