@@ -658,6 +658,7 @@ impl BlobHandler {
             frame_indexes: Arc::new(std::sync::Mutex::new(super::frames::IndexCache::new())),
             source_stats: Default::default(),
             read_pins: Default::default(),
+            hidden_writes: Default::default(),
             reservation_active: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             stats_locks: Arc::default(),
             part_chains: Arc::default(),

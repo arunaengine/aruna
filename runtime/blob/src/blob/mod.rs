@@ -23,6 +23,7 @@ mod external;
 mod framed_parts;
 mod frames;
 pub mod group;
+mod hidden_writes;
 mod in_place;
 pub mod inbound;
 mod io;
@@ -98,6 +99,8 @@ pub struct BlobHandler {
     frame_indexes: Arc<StdMutex<frames::IndexCache>>,
     /// Reads that hold kept copies; eviction leaves those copies to the hidden sweep.
     read_pins: read_pins::ReadPins,
+    /// Hidden files their writer still needs; the hidden sweep does not see them.
+    hidden_writes: hidden_writes::HiddenWrites,
     /// This node's measurements of each external source. Memory only.
     source_stats: Arc<StdMutex<source::SourceTable>>,
     writes_in_flight: Arc<AtomicUsize>,

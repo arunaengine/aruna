@@ -2749,6 +2749,59 @@ fn kept_reference_served() {
     assert_eq!(operation.state, GetObjectState::ReadMultipartSummary);
 }
 
+// A kept copy that cannot be read counts as absent: a native version is read through its
+// holders, an external reference from its source.
+#[test]
+fn unreadable_kept_skipped() {
+    use aruna_core::structs::storage::distribution::on_use::ATTACHMENT_NAMESPACE;
+    let kept = BackendLocation {
+        backend: BackendRef::node_default(),
+        storage_class: None,
+        root: "/tmp".to_string(),
+        storage_bucket: "aruna_test".to_string(),
+        backend_path: format!("_jobs/{ATTACHMENT_NAMESPACE}/copy"),
+        ulid: Ulid::nil(),
+        format: StoredFormat::default(),
+        created_by: Default::default(),
+        created_at: SystemTime::UNIX_EPOCH,
+        staging: false,
+        partial: false,
+        blob_size: 4,
+        hashes: HashMap::from([("blake3".to_string(), vec![3; 32])]),
+    };
+    let failed = |mut operation: GetObjectOperation| {
+        operation.location = Some(kept.clone());
+        operation.state = GetObjectState::GetBlob;
+        let gone = BlobError::ReadError("not found".to_string());
+        let turn = step(&mut operation, Event::blob(BlobEvent::Error(gone)));
+        (operation.state.clone(), turn)
+    };
+
+    let mut native = distributed_operation();
+    native.held = Some(HeldElsewhere {
+        set_id: Ulid::from_parts(7, 7),
+        version_id: Ulid::from_parts(4, 4),
+        identity: [3; 32],
+        blake3: Some([3; 32]),
+        size: 4,
+        metadata: HashMap::new(),
+        version_created_at: None,
+        source_policies: Vec::new(),
+    });
+    let (_, turn) = failed(native);
+    let Err(GetObjectError::HeldElsewhere(held)) = turn else {
+        panic!("expected a read through holders, got {turn:?}")
+    };
+    assert_eq!(held.version_id, Ulid::from_parts(4, 4));
+
+    let mut external = distributed_operation();
+    external.source_binding = Some(reference_source());
+    external.source_identity = Some([6; 32]);
+    let (state, turn) = failed(external);
+    assert!(matches!(turn, Ok(Next::Call(_))), "{turn:?}");
+    assert_eq!(state, GetObjectState::ResolveReferenceAccess);
+}
+
 // An external reference whose source fails reads through holders by its identity, without
 // claiming that the identity digest is the BLAKE3 of its bytes.
 #[test]
