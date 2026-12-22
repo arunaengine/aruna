@@ -811,11 +811,11 @@ jobs:
       - name: Choose platforms
         id: choose
         run: |
-          set -euo pipefail
-          changed=$(git diff --name-only HEAD^1 HEAD)
-          os='["windows-latest"]'
-          if grep -E '^(apps/cli/|runtime/(blob|clock|config|storage)/|\.cargo/|\.github/|Cargo\.|rust-toolchain)' <<< "$changed"; then
-            os='["macos-latest", "windows-latest"]'
+          os='["macos-latest", "windows-latest"]'
+          # A comparison that fails counts as a change.
+          if git diff --exit-code --name-only HEAD^1 HEAD -- apps/cli runtime/{blob,clock,config,storage} \
+            .cargo .github 'Cargo.*' rust-toolchain.toml; then
+            os='["windows-latest"]'
           fi
           echo "os=$os" | tee -a "$GITHUB_OUTPUT"
 
