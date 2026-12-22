@@ -83,7 +83,7 @@ impl Operation for MovePlaceOperation {
             });
         }
         let stored = result.values()?;
-        let mut jobs = self.jobs.drain(..).zip(stored.chunks_exact(2));
+        let mut jobs = self.jobs.drain(..).zip(stored.as_chunks::<2>().0);
         let consent = match jobs.next() {
             Some((scope, [stored, consent])) if stored.as_ref() == Some(&scope.2) => consent,
             _ => return Ok(Next::Done(())),
