@@ -29,6 +29,7 @@ pub(crate) mod fixtures {
     use aruna_scheduler::TaskHandle;
     use aruna_storage::storage::handle::StorageHandle;
     use aruna_storage::storage::worker::FjallStorage;
+    use commonstorage::{Database, DatabaseKind, OpenOptions};
     use std::path::Path;
     use std::sync::{Arc, OnceLock};
     use std::time::SystemTime;
@@ -44,6 +45,12 @@ pub(crate) mod fixtures {
     pub(crate) fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    /// Opens the database `folder` holds, or creates the default one.
+    pub(crate) fn open_database(folder: impl AsRef<Path>) -> Database {
+        let kind = DatabaseKind::detect(&folder).unwrap().unwrap_or_default();
+        Database::open(kind, folder, OpenOptions::new()).unwrap()
     }
 
     /// The node settings of a test node on the store `database` and the blob folder `blobs`.

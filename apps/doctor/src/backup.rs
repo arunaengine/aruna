@@ -10,8 +10,7 @@ use crate::explorer::ExplorerError;
 use crate::repair::floor_repair::clock_floor;
 use crate::repair::node_layout::{refuse_newer, stored_layout};
 use crate::storage::{
-    ImportKeyspaceState, ensure_target_path, keyspace_name, publish_dir, staging_dir, sync_dir,
-    sync_dirs,
+    ImportKeyspaceState, ensure_target_path, publish_dir, staging_dir, sync_dir, sync_dirs,
 };
 use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
 use aruna_core::keyspaces::NFS_STATE_KEYSPACE;
@@ -21,8 +20,8 @@ use aruna_core::structs::storage::broken::StorageCheck;
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, PendingCloseRecord, STAGE_TAG, VfsRecord};
 use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, PREFIXES};
 use aruna_storage::snapshot::{SnapshotError, SnapshotReader, SnapshotRecord, SnapshotStats};
+use commonstorage::{Database, DatabaseKind, Durability, KeyspaceOptions, OpenOptions, Readable};
 use craqle::{CraqleNode, CraqleOptions, SearchStorage};
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, PersistMode, Readable};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufReader, ErrorKind};
@@ -182,7 +181,7 @@ fn restore_into(
     let mut node = None;
 
     loop {
-        // Files stream to disk; store entries are held, as Fjall takes whole values.
+        // Files stream to disk; store entries are held, as a database takes whole values.
         let mut written = None;
         let record = reader.next_with(|key| {
             let root = match &section {
@@ -252,7 +251,7 @@ fn restore_into(
     mark_restored(&databases[0])?;
     raise_floor(&databases[0])?;
     for database in &databases {
-        database.persist(PersistMode::SyncAll)?;
+        database.sync(Durability::SyncAll)?;
     }
     // The file folders name the synced files; they must be durable before the restore is published.
     for root in [
@@ -278,10 +277,10 @@ fn store_dirs(target: &Path) -> [PathBuf; 2] {
 
 /// Refuses a backup that a newer release wrote, before this release adds its own records to it.
 /// A backup from before layout numbers restores as it is.
-fn refuse_newer_backup(main: &OptimisticTxDatabase) -> Result<(), SnapshotError> {
+fn refuse_newer_backup(main: &Database) -> Result<(), SnapshotError> {
     let error = match stored_layout(main).and_then(refuse_newer) {
         Ok(()) => return Ok(()),
-        Err(ExplorerError::Fjall(error)) => return Err(error.into()),
+        Err(ExplorerError::Database(error)) => return Err(error.into()),
         Err(error) => error,
     };
     let message = format!("cannot restore this backup: {error}");
@@ -290,9 +289,8 @@ fn refuse_newer_backup(main: &OptimisticTxDatabase) -> Result<(), SnapshotError>
 
 /// Queues a storage check of every bucket, as a backup holds no blob contents: the node then
 /// records each current version whose blob is missing as broken.
-fn queue_checks(main: &OptimisticTxDatabase) -> Result<(), SnapshotError> {
-    let db = main.inner();
-    let open = |name| db.keyspace(name, KeyspaceCreateOptions::default);
+fn queue_checks(main: &Database) -> Result<(), SnapshotError> {
+    let open = |name| main.keyspace(name, KeyspaceOptions::default());
     let (buckets, checks, queue) = (
         open(S3_BUCKET_KEYSPACE)?,
         open(STORAGE_CHECK_KEYSPACE)?,
@@ -301,9 +299,9 @@ fn queue_checks(main: &OptimisticTxDatabase) -> Result<(), SnapshotError> {
     let record = StorageCheck::new(aruna_clock::unix_timestamp_millis())
         .to_bytes()
         .map_err(std::io::Error::other)?;
-    for entry in db.snapshot().iter(&buckets) {
+    for entry in main.snapshot().iter(&buckets) {
         let bucket = entry.key()?;
-        checks.insert(bucket.clone(), &record)?;
+        checks.insert(bucket.clone(), record.as_slice())?;
         queue.insert(bucket, b"")?;
     }
     Ok(())
@@ -311,21 +309,17 @@ fn queue_checks(main: &OptimisticTxDatabase) -> Result<(), SnapshotError> {
 
 /// Records when this restore ran. A backup holds no executor state, so the node keeps its compute
 /// start fence until an operator undrains compute.
-fn mark_restored(main: &OptimisticTxDatabase) -> Result<(), SnapshotError> {
+fn mark_restored(main: &Database) -> Result<(), SnapshotError> {
     let (space, key) = restored_row();
-    let rows = main
-        .inner()
-        .keyspace(space, KeyspaceCreateOptions::default)?;
+    let rows = main.keyspace(space, KeyspaceOptions::default())?;
     rows.insert(&*key, aruna_clock::unix_timestamp_millis().to_be_bytes())?;
     Ok(())
 }
 
 /// Raises the heartbeat floor to the wall-clock floor, as peers hold heartbeats sent after the
 /// backup above the restored floor; a larger readable floor stays.
-fn raise_floor(main: &OptimisticTxDatabase) -> Result<(), SnapshotError> {
-    let rows = main
-        .inner()
-        .keyspace(COMPUTE_DEPARTURE_KEYSPACE, KeyspaceCreateOptions::default)?;
+fn raise_floor(main: &Database) -> Result<(), SnapshotError> {
+    let rows = main.keyspace(COMPUTE_DEPARTURE_KEYSPACE, KeyspaceOptions::default())?;
     let stored = rows.get(HEARTBEAT_FLOOR_KEY)?;
     let stored = stored.and_then(|row| decode_floor(&row).ok());
     let floor = clock_floor(aruna_clock::unix_timestamp_secs());
@@ -344,16 +338,12 @@ enum Section {
 }
 
 /// Opens the three target databases in `PREFIXES` order. Irokle and Craqle first create their
-/// keyspaces, since Fjall keeps the options a keyspace was created with.
-fn open_targets(target: &Path) -> Result<[OptimisticTxDatabase; 3], SnapshotError> {
-    let open = |path: &Path| {
-        OptimisticTxDatabase::builder(path)
-            .manual_journal_persist(true)
-            .open()
-    };
+/// keyspaces, since a keyspace keeps the options it was created with.
+fn open_targets(target: &Path) -> Result<[Database; 3], SnapshotError> {
+    let open = |path: &Path| Database::open(DatabaseKind::default(), path, OpenOptions::new());
     let main = open(target)?;
     let sync = open(&target.join("document-sync"))?;
-    irokle::storage::FjallStorage::from_database(sync.clone()).map_err(std::io::Error::other)?;
+    irokle::DatabaseStorage::from_database(sync.clone()).map_err(std::io::Error::other)?;
     let craqle_root = target.join("craqle");
     let options = CraqleOptions::new().with_search_storage(SearchStorage::Memory);
     drop(CraqleNode::open_with_options(&craqle_root, options).map_err(std::io::Error::other)?);
@@ -363,7 +353,7 @@ fn open_targets(target: &Path) -> Result<[OptimisticTxDatabase; 3], SnapshotErro
 
 /// Opens the section `name` starts, with its kind: a store prefix or a file section name.
 fn open_section(
-    databases: &[OptimisticTxDatabase; 3],
+    databases: &[Database; 3],
     target: &Path,
     name: &str,
 ) -> Result<(Section, &'static str), SnapshotError> {
@@ -376,8 +366,7 @@ fn open_section(
     }
     for (index, prefix) in PREFIXES.iter().enumerate() {
         if let Some(keyspace) = name.strip_prefix(prefix) {
-            let keyspace = keyspace_name(keyspace)?;
-            let keyspace = databases[index].keyspace(keyspace, KeyspaceCreateOptions::default)?;
+            let keyspace = databases[index].keyspace(keyspace, KeyspaceOptions::default())?;
             return Ok((
                 Section::Store(index, ImportKeyspaceState::new(keyspace)),
                 prefix,
@@ -454,39 +443,37 @@ mod tests {
     use super::{
         COMPUTE_DEPARTURE_KEYSPACE, HEARTBEAT_FLOOR_KEY, clock_floor, decode_floor, encode_floor,
     };
+    use crate::tests::fixtures::open_database;
     use aruna::backup::{BackupSources, write_backup};
     use aruna_core::keyspaces::{CHECK_QUEUE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE};
     use aruna_storage::snapshot::GIT_KEYSPACE;
     use aruna_storage::snapshot::SnapshotWriter;
+    use commonstorage::{Database, KeyspaceOptions, Readable};
     use craqle::CraqleNode;
-    use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, Readable};
     use std::path::Path;
 
     struct Source {
-        main: OptimisticTxDatabase,
-        sync: OptimisticTxDatabase,
+        main: Database,
+        sync: Database,
         metadata: CraqleNode,
     }
 
     fn open_source(root: &Path) -> Source {
-        let main = OptimisticTxDatabase::builder(root).open().unwrap();
-        let sync = OptimisticTxDatabase::builder(root.join("document-sync"))
-            .open()
-            .unwrap();
-        irokle::FjallStorage::from_database(sync.clone()).unwrap();
+        let main = open_database(root);
+        let sync = open_database(root.join("document-sync"));
+        irokle::DatabaseStorage::from_database(sync.clone()).unwrap();
         let metadata = CraqleNode::open(root.join("craqle")).unwrap();
         for (db, value) in [
-            (main.inner().clone(), "main"),
-            (sync.inner().clone(), "sync"),
+            (main.clone(), "main"),
+            (sync.clone(), "sync"),
             (metadata.store_database(), "metadata"),
         ] {
             let keyspace = db
-                .keyspace("backup-test", KeyspaceCreateOptions::default)
+                .keyspace("backup-test", KeyspaceOptions::default())
                 .unwrap();
             keyspace.insert("key", value).unwrap();
         }
-        main.inner()
-            .keyspace(S3_BUCKET_KEYSPACE, KeyspaceCreateOptions::default)
+        main.keyspace(S3_BUCKET_KEYSPACE, KeyspaceOptions::default())
             .unwrap()
             .insert("photos", "info")
             .unwrap();
@@ -505,8 +492,8 @@ mod tests {
 
     fn backup_bytes(root: &Path, source: &Source) -> Vec<u8> {
         let sources = BackupSources {
-            main: source.main.inner().clone(),
-            sync: source.sync.inner().clone(),
+            main: source.main.clone(),
+            sync: source.sync.clone(),
             metadata: source.metadata.store_database(),
             git_root: root.join("git"),
             git: None,
@@ -516,15 +503,13 @@ mod tests {
         bytes
     }
 
-    fn read_value(db: &fjall::Database, keyspace: &str, key: &str) -> Option<Vec<u8>> {
-        let keyspace = db
-            .keyspace(keyspace, KeyspaceCreateOptions::default)
-            .unwrap();
+    fn read_value(db: &Database, keyspace: &str, key: &str) -> Option<Vec<u8>> {
+        let keyspace = db.keyspace(keyspace, KeyspaceOptions::default()).unwrap();
         let value = db.snapshot().get(&keyspace, key).unwrap();
         value.map(|value| value.to_vec())
     }
 
-    fn read_test_value(db: &fjall::Database) -> Vec<u8> {
+    fn read_test_value(db: &Database) -> Vec<u8> {
         read_value(db, "backup-test", "key").unwrap()
     }
 
@@ -542,24 +527,22 @@ mod tests {
         assert!(!restored.bundle);
 
         assert!(!staging_left(dir.path()), "no staging directory is left");
-        let main = OptimisticTxDatabase::builder(&target).open().unwrap();
-        assert_eq!(read_test_value(main.inner()), b"main");
-        let queued = read_value(main.inner(), CHECK_QUEUE_KEYSPACE, "photos");
+        let main = open_database(&target);
+        assert_eq!(read_test_value(&main), b"main");
+        let queued = read_value(&main, CHECK_QUEUE_KEYSPACE, "photos");
         assert_eq!(queued.as_deref(), Some(&b""[..]));
-        assert!(read_value(main.inner(), STORAGE_CHECK_KEYSPACE, "photos").is_some());
+        assert!(read_value(&main, STORAGE_CHECK_KEYSPACE, "photos").is_some());
         // The node keeps its start fence while this mark exists.
         let (space, key) = aruna_core::node::state::restored_row();
-        let mark = read_value(main.inner(), space, std::str::from_utf8(&key).unwrap());
+        let mark = read_value(&main, space, std::str::from_utf8(&key).unwrap());
         assert_eq!(
             mark.map(|bytes| bytes.len()),
             Some(8),
             "the restore time is marked"
         );
-        let sync = OptimisticTxDatabase::builder(target.join("document-sync"))
-            .open()
-            .unwrap();
-        irokle::FjallStorage::from_database(sync.clone()).unwrap();
-        assert_eq!(read_test_value(sync.inner()), b"sync");
+        let sync = open_database(target.join("document-sync"));
+        irokle::DatabaseStorage::from_database(sync.clone()).unwrap();
+        assert_eq!(read_test_value(&sync), b"sync");
         let metadata = CraqleNode::open(target.join("craqle")).unwrap();
         assert_eq!(read_test_value(&metadata.store_database()), b"metadata");
 
@@ -588,17 +571,18 @@ mod tests {
             std::fs::write(&file, backup_bytes(&root, &source)).unwrap();
             let target = dir.path().join(name);
             restore_backup(&file, &target).unwrap();
-            let main = OptimisticTxDatabase::builder(&target).open().unwrap();
+            let main = open_database(&target);
             let key = std::str::from_utf8(HEARTBEAT_FLOOR_KEY).unwrap();
-            let row = read_value(main.inner(), COMPUTE_DEPARTURE_KEYSPACE, key);
+            let row = read_value(&main, COMPUTE_DEPARTURE_KEYSPACE, key);
             decode_floor(&row.unwrap()).unwrap()
         };
         let clock = clock_floor(aruna_clock::unix_timestamp_secs());
         assert!(restored_floor("raised") >= clock);
 
         let high = encode_floor(u64::MAX - 1);
-        let rows = (source.main.inner())
-            .keyspace(COMPUTE_DEPARTURE_KEYSPACE, KeyspaceCreateOptions::default)
+        let rows = source
+            .main
+            .keyspace(COMPUTE_DEPARTURE_KEYSPACE, KeyspaceOptions::default())
             .unwrap();
         rows.insert(HEARTBEAT_FLOOR_KEY, high).unwrap();
         assert_eq!(restored_floor("kept"), u64::MAX - 1);
@@ -618,8 +602,7 @@ mod tests {
         let newer = encode_layout(LAYOUT_NUMBER + 1).to_vec();
         source
             .main
-            .inner()
-            .keyspace(NODE_STATE_KEYSPACE, KeyspaceCreateOptions::default)
+            .keyspace(NODE_STATE_KEYSPACE, KeyspaceOptions::default())
             .unwrap()
             .insert(LAYOUT_ROW, newer)
             .unwrap();
@@ -748,8 +731,7 @@ mod tests {
         let source = open_source(&source_root);
         let state = source
             .main
-            .inner()
-            .keyspace(NFS_STATE_KEYSPACE, KeyspaceCreateOptions::default)
+            .keyspace(NFS_STATE_KEYSPACE, KeyspaceOptions::default())
             .unwrap();
         let bucket = BucketScope::new("photos", 1);
         let close = VfsKey::PendingClose(bucket.clone(), ulid::Ulid::from(2_u128));

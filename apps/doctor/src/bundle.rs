@@ -5,11 +5,12 @@
 
 use crate::backup::publish_file;
 use crate::error::CliError;
+use crate::repair::node_layout::open_stopped;
 use crate::repair::node_state;
 use crate::storage::unix_now;
 use aruna_storage::snapshot::{GIT_KEYSPACE, PREFIXES};
 use aruna_storage::snapshot::{SnapshotError, SnapshotStats, SnapshotWriter};
-use fjall::OptimisticTxDatabase;
+use commonstorage::{Database, OpenOptions};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::BufWriter;
@@ -74,7 +75,7 @@ pub fn write_bundle(
         writer.entry(NODE_KEY, &node)?;
         writer.end_keyspace()?;
         for (store, prefix) in stores.iter().zip(PREFIXES) {
-            writer.database(store.inner(), prefix)?;
+            writer.database(store, prefix)?;
         }
         writer.begin_keyspace(GIT_KEYSPACE)?;
         let git = sources.database_dir.join("git");
@@ -143,27 +144,12 @@ fn check_target_path(sources: &BundleSources, target: &Path) -> Result<(), Snaps
     Ok(())
 }
 
-/// Opens the node, document sync and metadata stores in `PREFIXES` order. Fjall locks a store
-/// while it is open, so this fails on a running node and keeps the node from starting.
-fn open_stores(sources: &BundleSources) -> Result<[OptimisticTxDatabase; 3], SnapshotError> {
+/// Opens the node, document sync and metadata stores in `PREFIXES` order, only for reads. Each is
+/// locked while it is open, so this fails on a running node and keeps the node from starting.
+fn open_stores(sources: &BundleSources) -> Result<[Database; 3], SnapshotError> {
     let open = |path: &Path| {
-        if !path.join("version").is_file() {
-            let missing = format!("node store {} is missing or uninitialized", path.display());
-            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, missing).into());
-        }
-        let store = match OptimisticTxDatabase::builder(path).open() {
-            Err(fjall::Error::Locked) => {
-                return Err(SnapshotError::Io(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    format!(
-                        "node store {} is in use; stop the node first",
-                        path.display()
-                    ),
-                )));
-            }
-            opened => opened?,
-        };
-        if store.inner().list_keyspace_names().is_empty() {
+        let store = open_stopped(path, OpenOptions::new().read_only(true))?;
+        if store.keyspace_names()?.is_empty() {
             return Err(SnapshotError::InvalidStructure(
                 "node store has no keyspaces",
             ));
@@ -179,7 +165,7 @@ fn open_stores(sources: &BundleSources) -> Result<[OptimisticTxDatabase; 3], Sna
 }
 
 /// The node id of the identity record in the node store `main`.
-fn node_id(main: &OptimisticTxDatabase) -> Result<[u8; 32], SnapshotError> {
+fn node_id(main: &Database) -> Result<[u8; 32], SnapshotError> {
     let state = node_state(main).map_err(std::io::Error::other)?;
     let state = state.ok_or(SnapshotError::InvalidStructure(
         "the node store holds no node identity",
@@ -205,7 +191,7 @@ pub(crate) fn check_bundle(
     kinds: &BTreeSet<&str>,
     node: Option<&[u8]>,
     target: &Path,
-    main: &OptimisticTxDatabase,
+    main: &Database,
 ) -> Result<(), SnapshotError> {
     let required = PREFIXES
         .into_iter()

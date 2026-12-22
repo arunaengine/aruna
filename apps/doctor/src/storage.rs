@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::error::CliError;
-use crate::repair::node_layout::FJALL_MARKER;
+use crate::repair::node_layout::open_stopped;
 use aruna_config::identity::IdentityStore;
 use aruna_config::settings::read_settings;
 use aruna_config::{Config, SetupError, resolve_config};
@@ -14,16 +14,17 @@ use aruna_storage::snapshot::{SnapshotError, SnapshotStats};
 use aruna_storage::snapshot::{SnapshotReader, SnapshotRecord, SnapshotWriter};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::worker::FjallStorage;
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, PersistMode};
+use commonstorage::{ByteView, Database, DatabaseKind, Durability, Keyspace, KeyspaceOptions};
+use commonstorage::{OpenOptions as DatabaseOptions, WriteBatch};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const TXN_ENTRY_LIMIT: usize = 1_000;
-/// Bytes of keys and values one import transaction holds before it commits, so large values
-/// commit in smaller batches than the entry limit alone gives.
-const TXN_BYTE_LIMIT: usize = 16 * 1024 * 1024;
+const BATCH_ENTRY_LIMIT: usize = 1_000;
+/// Bytes of keys and values one import batch holds before it commits, so large values commit in
+/// smaller batches than the entry limit alone gives.
+const BATCH_BYTE_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportStats {
@@ -33,21 +34,20 @@ pub struct ImportStats {
     pub target_path: PathBuf,
 }
 
-/// Parses the operator settings, opens the node store they name, checks its storage layout and
-/// resolves the configuration. A store without a node identity is refused before anything is
+/// Parses the operator settings, opens whichever database their node folder holds, checks its
+/// storage layout and resolves the configuration. A store without a node identity is refused before anything is
 /// written, because resolving the configuration would create a new node there.
 pub async fn load() -> Result<(Config, StorageHandle), CliError> {
     let settings = read_settings().map_err(Box::new)?;
-    if !Path::new(&settings.storage_path)
-        .join(FJALL_MARKER)
-        .is_file()
-    {
+    let Some(kind) = DatabaseKind::detect(&settings.storage_path)? else {
         return Err(CliError::MissingDatabase(settings.storage_path));
-    }
-    let storage = FjallStorage::open_with_cache(
+    };
+    let storage = FjallStorage::open_database(
+        kind,
         &settings.storage_path,
         settings.fjall_persist_policy,
         settings.fjall_cache_bytes,
+        settings.fjall_slow_call,
     )?;
     check_layout(&storage).await?;
     if !has_identity(&storage).await? {
@@ -121,13 +121,13 @@ pub fn snapshot_database(
         ));
     }
 
-    let db = OptimisticTxDatabase::builder(db_path.as_ref()).open()?;
+    let db = open_stopped(db_path, DatabaseOptions::new().read_only(true))?;
     let file = OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(snapshot_path)?;
     let mut writer = SnapshotWriter::new(BufWriter::new(file), unix_now()?)?;
-    writer.database(db.inner(), "")?;
+    writer.database(&db, "")?;
     let (writer, stats) = writer.finish()?;
     writer.get_ref().sync_all()?;
     Ok(stats)
@@ -164,16 +164,13 @@ fn import_into(
     reader: &mut SnapshotReader<impl std::io::Read>,
     target: &Path,
 ) -> Result<(), SnapshotError> {
-    let db = OptimisticTxDatabase::builder(target)
-        .manual_journal_persist(true)
-        .open()?;
+    let db = Database::open(DatabaseKind::default(), target, DatabaseOptions::new())?;
     let mut keyspace_state: Option<ImportKeyspaceState> = None;
 
     while let Some(record) = reader.next_record()? {
         match record {
             SnapshotRecord::Keyspace(name) => {
-                let keyspace =
-                    db.keyspace(keyspace_name(&name)?, KeyspaceCreateOptions::default)?;
+                let keyspace = db.keyspace(&name, KeyspaceOptions::default())?;
                 keyspace_state = Some(ImportKeyspaceState::new(keyspace));
             }
             SnapshotRecord::Entry { key, value } => {
@@ -189,19 +186,8 @@ fn import_into(
         }
     }
 
-    db.persist(PersistMode::Buffer)?;
+    db.sync(Durability::Buffer)?;
     Ok(())
-}
-
-/// A bare Fjall keyspace name from a snapshot: Fjall asserts a name is nonempty and at most 255
-/// bytes, so a damaged one must fail the import instead.
-pub(crate) fn keyspace_name(name: &str) -> Result<&str, SnapshotError> {
-    if name.is_empty() || name.len() > usize::from(u8::MAX) {
-        return Err(SnapshotError::InvalidStructure(
-            "invalid keyspace name in snapshot",
-        ));
-    }
-    Ok(name)
 }
 
 pub(crate) fn unix_now() -> Result<u64, SnapshotError> {
@@ -211,57 +197,44 @@ pub(crate) fn unix_now() -> Result<u64, SnapshotError> {
         .as_secs())
 }
 
-/// Commits one keyspace's imported entries in transactions of bounded entries and bytes.
+/// Commits one keyspace's rows in batches of bounded entries and bytes.
 pub(crate) struct ImportKeyspaceState {
-    keyspace: OptimisticTxKeyspace,
-    pending_txn: Option<fjall::OptimisticWriteTx>,
-    pending_txn_entries: usize,
-    pending_txn_bytes: usize,
+    keyspace: Keyspace,
+    pending_batch: Option<WriteBatch>,
+    pending_bytes: usize,
 }
 
 impl ImportKeyspaceState {
-    pub(crate) fn new(keyspace: OptimisticTxKeyspace) -> Self {
+    pub(crate) fn new(keyspace: Keyspace) -> Self {
         Self {
             keyspace,
-            pending_txn: None,
-            pending_txn_entries: 0,
-            pending_txn_bytes: 0,
+            pending_batch: None,
+            pending_bytes: 0,
         }
     }
 
     pub(crate) fn insert(
         &mut self,
-        db: &OptimisticTxDatabase,
-        key: Vec<u8>,
-        value: Vec<u8>,
+        db: &Database,
+        key: impl Into<ByteView>,
+        value: impl Into<ByteView>,
     ) -> Result<(), SnapshotError> {
-        if self.pending_txn.is_none() {
-            self.pending_txn = Some(db.write_tx()?.durability(Some(PersistMode::Buffer)));
+        let (key, value) = (key.into(), value.into());
+        let batch = self.pending_batch.get_or_insert_with(|| db.batch());
+        self.pending_bytes += key.len() + value.len();
+        batch.insert(&self.keyspace, key, value);
+        if batch.len() >= BATCH_ENTRY_LIMIT || self.pending_bytes >= BATCH_BYTE_LIMIT {
+            self.finish()?;
         }
-
-        if let Some(txn) = self.pending_txn.as_mut() {
-            self.pending_txn_bytes += key.len() + value.len();
-            txn.insert(self.keyspace.clone(), key, value);
-            self.pending_txn_entries += 1;
-        }
-
-        if self.pending_txn_entries >= TXN_ENTRY_LIMIT || self.pending_txn_bytes >= TXN_BYTE_LIMIT {
-            self.commit_pending_txn()?;
-        }
-
         Ok(())
     }
 
+    /// Commits what the last batch still holds.
     pub(crate) fn finish(&mut self) -> Result<(), SnapshotError> {
-        self.commit_pending_txn()
-    }
-
-    fn commit_pending_txn(&mut self) -> Result<(), SnapshotError> {
-        if let Some(txn) = self.pending_txn.take() {
-            let _ = txn.commit()?;
+        if let Some(batch) = self.pending_batch.take() {
+            batch.commit()?;
         }
-        self.pending_txn_entries = 0;
-        self.pending_txn_bytes = 0;
+        self.pending_bytes = 0;
         Ok(())
     }
 }
@@ -351,23 +324,23 @@ pub(crate) fn ensure_target_path(target_db_path: &Path) -> Result<(), SnapshotEr
 #[cfg(test)]
 mod tests {
     use super::{
-        CheckLayoutOperation, DriverContext, FjallStorage, IdentityStore, ImportKeyspaceState,
-        KeyspaceCreateOptions, LAYOUT_NUMBER, OptimisticTxDatabase, TXN_BYTE_LIMIT, drive,
-        import_new_database, load, snapshot_database,
+        BATCH_BYTE_LIMIT, CheckLayoutOperation, DriverContext, FjallStorage, IdentityStore,
+        ImportKeyspaceState, KeyspaceOptions, LAYOUT_NUMBER, drive, import_new_database, load,
+        snapshot_database,
     };
     use crate::error::CliError;
-    use crate::tests::fixtures::{env_lock, node_env, seed_node, start_node};
+    use crate::tests::fixtures::{env_lock, node_env, open_database, seed_node, start_node};
     use aruna_core::keyspaces::{
         API_STATE_KEYSPACE, AUTH_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE,
         REALM_CONFIG_KEYSPACE, S3_BUCKET_KEYSPACE, USER_ACCESS_KEYSPACE,
     };
     use aruna_core::testing::EnvGuard;
     use aruna_storage::snapshot::SnapshotError;
-    use fjall::Readable;
+    use commonstorage::Readable;
     use std::collections::BTreeMap;
     use tempfile::tempdir;
 
-    // A bare keyspace name Fjall would refuse fails the import instead of panicking, and the
+    // A keyspace name no database takes fails the import instead of panicking, and the
     // failed import leaves nothing at its destination, so it can be retried there.
     #[test]
     fn bad_name_retryable() {
@@ -405,21 +378,19 @@ mod tests {
     #[test]
     fn large_values_commit() {
         let dir = tempfile::tempdir().unwrap();
-        let db = OptimisticTxDatabase::builder(dir.path()).open().unwrap();
-        let keyspace = db
-            .keyspace("large", KeyspaceCreateOptions::default)
-            .unwrap();
+        let db = open_database(dir.path());
+        let keyspace = db.keyspace("large", KeyspaceOptions::default()).unwrap();
         let mut state = ImportKeyspaceState::new(keyspace);
         state.insert(&db, b"a".to_vec(), vec![0; 16]).unwrap();
         assert!(
-            state.pending_txn.is_some(),
+            state.pending_batch.is_some(),
             "a small value waits for its batch"
         );
         state
-            .insert(&db, b"b".to_vec(), vec![0; TXN_BYTE_LIMIT])
+            .insert(&db, b"b".to_vec(), vec![0; BATCH_BYTE_LIMIT])
             .unwrap();
         assert!(
-            state.pending_txn.is_none(),
+            state.pending_batch.is_none(),
             "the batch committed on its bytes"
         );
     }
@@ -495,20 +466,18 @@ mod tests {
     type DatabaseContents = Result<BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>, SnapshotError>;
 
     fn read_database_contents(path: &std::path::Path) -> DatabaseContents {
-        let db = OptimisticTxDatabase::builder(path).open()?;
-        let snapshot = db.read_tx();
-        let mut keyspace_names = db.list_keyspace_names();
-        keyspace_names.sort();
+        let db = open_database(path);
+        let snapshot = db.snapshot();
 
         let mut contents = BTreeMap::new();
-        for keyspace_name in keyspace_names {
-            let keyspace = db.keyspace(&keyspace_name, KeyspaceCreateOptions::default)?;
+        for keyspace_name in db.keyspace_names()? {
+            let keyspace = db.keyspace(&keyspace_name, KeyspaceOptions::default())?;
             let mut entries = Vec::new();
             for entry in snapshot.iter(&keyspace) {
                 let (key, value) = entry.into_inner()?;
                 entries.push((key.to_vec(), value.to_vec()));
             }
-            contents.insert(keyspace_name.to_string(), entries);
+            contents.insert(keyspace_name, entries);
         }
 
         Ok(contents)

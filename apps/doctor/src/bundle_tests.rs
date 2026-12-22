@@ -5,7 +5,7 @@
 use super::{BundleSources, CONFIG_KEYSPACE, CONTENT_KEYSPACE, MANIFEST_KEYSPACE, write_bundle};
 use crate::backup::restore_backup;
 use crate::tests::fixtures::{BUCKET, OBJECT_DATA, OBJECT_KEY};
-use crate::tests::fixtures::{env_lock, node_env, seed_node, start_node};
+use crate::tests::fixtures::{env_lock, node_env, open_database, seed_node, start_node};
 use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
 use aruna_core::structs::identity::node_state::{
     BootOrigin, PersistedNodeIdentity, PersistedNodeState, PersistedNodeStatus,
@@ -16,25 +16,21 @@ use aruna_ops_data::s3::access::get::GetAccessOperation;
 use aruna_ops_data::s3::object::get::{GetObjectInput, GetObjectOperation};
 use aruna_runner::driver::drive;
 use aruna_storage::snapshot::{SnapshotError, SnapshotReader, SnapshotRecord, SnapshotWriter};
+use commonstorage::{Database, DatabaseKind, Durability, KeyspaceOptions, Readable};
 use craqle::CraqleNode;
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, Readable};
 use futures_util::StreamExt;
 use std::path::Path;
 
 const NODE_SECRET: [u8; 32] = [7; 32];
 const BLOB: &[u8] = b"stored object bytes";
 
-fn insert(db: &fjall::Database, keyspace: &str, key: &[u8], value: &[u8]) {
-    let keyspace = db
-        .keyspace(keyspace, KeyspaceCreateOptions::default)
-        .unwrap();
+fn insert(db: &Database, keyspace: &str, key: &[u8], value: &[u8]) {
+    let keyspace = db.keyspace(keyspace, KeyspaceOptions::default()).unwrap();
     keyspace.insert(key, value).unwrap();
 }
 
-fn read_value(db: &fjall::Database, keyspace: &str, key: &[u8]) -> Option<Vec<u8>> {
-    let keyspace = db
-        .keyspace(keyspace, KeyspaceCreateOptions::default)
-        .unwrap();
+fn read_value(db: &Database, keyspace: &str, key: &[u8]) -> Option<Vec<u8>> {
+    let keyspace = db.keyspace(keyspace, KeyspaceOptions::default()).unwrap();
     let value = db.snapshot().get(&keyspace, key).unwrap();
     value.map(|value| value.to_vec())
 }
@@ -59,19 +55,12 @@ fn identity() -> Vec<u8> {
 /// local blobs, `.env` and `backends.toml`.
 fn stopped_node(root: &Path) -> BundleSources {
     let data = root.join("data");
-    let main = OptimisticTxDatabase::builder(&data).open().unwrap();
-    insert(
-        main.inner(),
-        NODE_STATE_KEYSPACE,
-        NODE_STATE_KEY,
-        &identity(),
-    );
-    insert(main.inner(), "bundle-test", b"key", b"main");
-    let sync = OptimisticTxDatabase::builder(data.join("document-sync"))
-        .open()
-        .unwrap();
-    irokle::FjallStorage::from_database(sync.clone()).unwrap();
-    insert(sync.inner(), "bundle-test", b"key", b"sync");
+    let main = open_database(&data);
+    insert(&main, NODE_STATE_KEYSPACE, NODE_STATE_KEY, &identity());
+    insert(&main, "bundle-test", b"key", b"main");
+    let sync = open_database(data.join("document-sync"));
+    irokle::DatabaseStorage::from_database(sync.clone()).unwrap();
+    insert(&sync, "bundle-test", b"key", b"sync");
     let metadata = CraqleNode::open(data.join("craqle")).unwrap();
     insert(
         &metadata.store_database(),
@@ -120,20 +109,12 @@ fn restores_whole_node() {
     assert_eq!(restored.stats, stats);
     assert!(!leftovers(dir.path()));
 
-    let main = OptimisticTxDatabase::builder(&target).open().unwrap();
-    let state = read_value(main.inner(), NODE_STATE_KEYSPACE, NODE_STATE_KEY);
+    let main = open_database(&target);
+    let state = read_value(&main, NODE_STATE_KEYSPACE, NODE_STATE_KEY);
     assert_eq!(state, Some(identity()), "the identity record and its keys");
-    assert_eq!(
-        read_value(main.inner(), "bundle-test", b"key").unwrap(),
-        b"main"
-    );
-    let sync = OptimisticTxDatabase::builder(target.join("document-sync"))
-        .open()
-        .unwrap();
-    assert_eq!(
-        read_value(sync.inner(), "bundle-test", b"key").unwrap(),
-        b"sync"
-    );
+    assert_eq!(read_value(&main, "bundle-test", b"key").unwrap(), b"main");
+    let sync = open_database(target.join("document-sync"));
+    assert_eq!(read_value(&sync, "bundle-test", b"key").unwrap(), b"sync");
     let metadata = CraqleNode::open(target.join("craqle")).unwrap();
     let value = read_value(&metadata.store_database(), "bundle-test", b"key");
     assert_eq!(value.unwrap(), b"metadata");
@@ -162,9 +143,7 @@ fn restores_whole_node() {
 fn refuses_running_node() {
     let dir = tempfile::tempdir().unwrap();
     let sources = stopped_node(dir.path());
-    let running = OptimisticTxDatabase::builder(&sources.database_dir)
-        .open()
-        .unwrap();
+    let running = open_database(&sources.database_dir);
     let file = dir.path().join("node.bundle");
     let refused = write_bundle(&sources, &file);
     assert!(
@@ -184,12 +163,10 @@ fn refuses_retained_checkpoint() {
 
     let dir = tempfile::tempdir().unwrap();
     let sources = stopped_node(dir.path());
-    let main = OptimisticTxDatabase::builder(&sources.database_dir)
-        .open()
-        .unwrap();
+    let main = open_database(&sources.database_dir);
     let stage = VfsKey::RetainedStage(BucketScope::new("photos", 1), ulid::Ulid::from(9_u128));
     let stage = stage.to_bytes().unwrap();
-    insert(main.inner(), NFS_STATE_KEYSPACE, &stage, b"stage");
+    insert(&main, NFS_STATE_KEYSPACE, &stage, b"stage");
     drop(main);
     let file = dir.path().join("node.bundle");
     let refused = write_bundle(&sources, &file);
@@ -283,7 +260,7 @@ async fn child_seeds_node() {
     let metadata = CraqleNode::open(craqle).unwrap();
     let store = metadata.store_database();
     insert(&store, "bundle-test", b"key", b"metadata");
-    store.persist(fjall::PersistMode::SyncAll).unwrap();
+    store.sync(Durability::SyncAll).unwrap();
     std::fs::write(Path::new(&dir).join("seeded"), facts).unwrap();
 }
 
@@ -377,7 +354,7 @@ fn rejects_empty_mount() {
 
     let file = dir.path().join("node.bundle");
     assert!(write_bundle(&sources, &file).is_err());
-    assert!(!empty_sync.join("version").exists());
+    assert_eq!(DatabaseKind::detect(&empty_sync).unwrap(), None);
     assert!(!file.exists());
 }
 
@@ -400,17 +377,14 @@ fn bundles_moved_stores() {
     let dir = tempfile::tempdir().unwrap();
     let mut sources = stopped_node(dir.path());
     insert(
-        OptimisticTxDatabase::builder(&sources.sync_path)
-            .open()
-            .unwrap()
-            .inner(),
+        &open_database(&sources.sync_path),
         "bundle-test",
         b"state",
         b"stale",
     );
     let moved_sync = dir.path().join("moved-sync");
-    let sync = OptimisticTxDatabase::builder(&moved_sync).open().unwrap();
-    insert(sync.inner(), "bundle-test", b"state", b"fresh-sync");
+    let sync = open_database(&moved_sync);
+    insert(&sync, "bundle-test", b"state", b"fresh-sync");
     drop(sync);
     let moved_craqle = dir.path().join("moved-craqle");
     let metadata = CraqleNode::open(&moved_craqle).unwrap();
@@ -429,11 +403,9 @@ fn bundles_moved_stores() {
 
     let target = dir.path().join("restored");
     assert!(restore_backup(&file, &target).unwrap().bundle);
-    let sync = OptimisticTxDatabase::builder(target.join("document-sync"))
-        .open()
-        .unwrap();
+    let sync = open_database(target.join("document-sync"));
     assert_eq!(
-        read_value(sync.inner(), "bundle-test", b"state").unwrap(),
+        read_value(&sync, "bundle-test", b"state").unwrap(),
         b"fresh-sync"
     );
     let metadata = CraqleNode::open(target.join("craqle")).unwrap();
