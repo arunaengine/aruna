@@ -458,8 +458,11 @@ fn reports_net_failure() {
     });
     // The other topics still move their cursors before the pass reports the failure.
     assert_eq!(pass.next(failed), creates_plan(Vec::new(), Vec::new()));
+    let Ok(Next::Done(result)) = finish_pass(&mut pass) else {
+        panic!("a topic that is out of reach does not end the pass");
+    };
     let failure = ApplyError::Failed("offline".to_string());
-    assert_eq!(finish_pass(&mut pass), Err(failure));
+    assert_eq!(result.complete(), Err(failure));
     let mut pass = applying();
     let storage = ApplyError::Storage(crate::errors::StorageError::Timeout);
     let answer = ChildOutcome::new(Err::<BatchOutcome, _>(storage.clone()));
