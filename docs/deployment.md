@@ -734,9 +734,11 @@ backend is no longer configured. `report --database-path /data` prints a node re
 ### Querying the database with SQL
 
 `aruna-doctor sql` runs [SQLite](https://www.sqlite.org/lang_select.html) queries over the database
-of a stopped node or of a restored backup. It only reads: it refuses every statement that writes,
-and it refuses a database that a running node uses. A database of another
-[storage layout](#storage-layout-number) needs the `aruna-doctor` of the release that wrote it.
+of a stopped node or of a restored backup. It refuses every statement that writes, and it refuses a
+database that a running node uses. Opening a database after a crash finishes the recovery, as a start
+of the node does; to keep the files exactly as they are, copy the folder first and query the copy. A
+database of another [storage layout](#storage-layout-number) needs the `aruna-doctor` of the release
+that wrote it.
 
 ```bash
 docker compose run --rm --no-deps aruna /run/aruna-doctor sql /data "<query>"
@@ -806,9 +808,13 @@ Keys, tokens, passwords and sealed secrets never appear. A hidden field reads `[
 `value_hex` stays empty in every table that may hold a secret; `SELECT * FROM tables` gives the
 reason for each. Names, email addresses, object keys and the text of metadata documents do appear.
 
-Filters on the plain columns that name a row, such as `bucket`, `object_key`, `user_id` or `job_id`,
-and on `key` and `key_hex` read only the matching part of a large table. Other filters read the
-whole table, row by row, without holding it in memory.
+A filter on `bucket`, on `bucket` together with `object_key`, or on an id such as `user_id` or
+`job_id` reads only the matching part of a large table, and so does a filter on `key_hex`. A filter on
+`key` does so for most tables. Other filters, also `object_key` alone, read the whole table, row by
+row, without holding it in memory.
+
+The text of metadata documents is in a second database in the folder `craqle/store`. Query it with
+`sql /data/craqle/store`; its tables are `terms`, `quads` and `graphs`.
 
 `aruna-doctor sql-export` writes the same tables to a file:
 
