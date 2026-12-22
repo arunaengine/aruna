@@ -408,7 +408,7 @@ pub struct BucketMembership {
     /// Sync membership and pull peers.
     pub members: Vec<NodeId>,
     /// Members a queued write waits for: all but the former holders past their grace, which stay
-    /// members only until they report drained.
+    /// members only until they report drained. They count when no other holder is known.
     pub receivers: Vec<NodeId>,
     /// Accepted authors: activated holders plus retained departing holders.
     pub publishers: Vec<NodeId>,
@@ -470,6 +470,10 @@ pub fn bucket_membership(
                 }
             }
         }
+    }
+    // With no other holder known, a write still waits for the former ones instead of for nobody.
+    if receivers.is_empty() {
+        receivers.clone_from(&members);
     }
     BucketMembership {
         members,
