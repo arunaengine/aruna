@@ -448,7 +448,7 @@ impl ExportWithinOperation {
 
 /// Exports one document from this device's replica. The displayed render is what the device
 /// holds, and the graph views come from the local graph the replica installed. While edits wait
-/// for the realm the graph is read for the full view too: a stop may have kept the render behind.
+/// for the realm the graph is read for every view: a stop may have kept the render behind.
 #[derive(Debug, PartialEq)]
 pub struct DeviceExportOperation {
     replica: ReplicaRecord,
@@ -478,7 +478,13 @@ impl Operation for DeviceExportOperation {
             Event::Metadata(MetadataEvent::RoCrateExportResult { jsonld, .. }) => {
                 Ok(Next::Done(match self.request.view {
                     RoCrateExportView::Full => ExportMetadataResult::Full { jsonld, record },
-                    _ => self.raw(record, Some(jsonld)),
+                    _ if self.replica.findings > 0 => self.raw(record, Some(jsonld)),
+                    _ => {
+                        let canonical = craqle::canonicalize_jsonld(&jsonld).ok();
+                        self.replica.dataset_digest = canonical.map(|canonical| canonical.digest);
+                        self.replica.displayed_jsonld = jsonld;
+                        self.raw(record, None)
+                    }
                 }))
             }
             Event::Metadata(MetadataEvent::RoCrateSummaryResult { jsonld, .. }) => {
@@ -523,7 +529,7 @@ impl DeviceExportOperation {
                     record,
                 }));
             }
-            RoCrateExportView::Raw if self.replica.findings == 0 => {
+            RoCrateExportView::Raw if self.replica.findings + self.replica.pending_edits == 0 => {
                 return Ok(Next::Done(self.raw(record, None)));
             }
             RoCrateExportView::Full | RoCrateExportView::Raw => {

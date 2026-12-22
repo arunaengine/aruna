@@ -141,12 +141,12 @@ async fn current(context: &DriverContext) -> ReplicaRecord {
     read.unwrap().expect("the replica is stored")
 }
 
-/// The document as the owner reads it on the device.
-async fn read_document(context: &DriverContext) -> String {
+/// The document as the owner reads it on the device, or opens it in the editor.
+async fn read_document(context: &DriverContext, view: RoCrateExportView) -> String {
     let request = ExportMetadataRequest {
         auth: None,
         document_id: record().document_id,
-        view: RoCrateExportView::Full,
+        view,
         limit: None,
         offset: None,
         after: None,
@@ -154,6 +154,7 @@ async fn read_document(context: &DriverContext) -> String {
     let export = DeviceExportOperation::new(current(context).await, request);
     match drive(export, context).await {
         Ok(ExportMetadataResult::Full { jsonld, .. }) => jsonld,
+        Ok(ExportMetadataResult::Raw { raw, .. }) => raw.revision.jsonld,
         other => panic!("the device exports the document, not {other:?}"),
     }
 }
@@ -227,6 +228,8 @@ impl Scenario for DeviceEdit {
         edited.map(|_| ()).map_err(|error| error.to_string())
     }
 
+    /// Every case ends with a start of the node: only the replay there merges an edit that was
+    /// queued before its answer got lost.
     async fn recover(&self, context: &DriverContext) {
         drive(replay_queued_edits(), context).await.unwrap();
         if !self.holder.answers {
@@ -279,7 +282,12 @@ impl Scenario for DeviceEdit {
         // A waiting edit is only here. A published one that broke off before it was merged or
         // shown comes back with the next refresh from the holder, which this node does not run.
         let merged = shown(context).await.contains("Ada");
-        let displayed = read_document(context).await.contains("Ada");
+        let displayed = read_document(context, RoCrateExportView::Full).await;
+        let edited = read_document(context, RoCrateExportView::Raw).await;
+        if displayed.contains("Ada") != edited.contains("Ada") {
+            problems.push("the editor opens another document than the owner sees".to_string());
+        }
+        let displayed = displayed.contains("Ada");
         let (may, must) = (!entries.is_empty(), waiting > 0);
         if (merged || displayed) && !may || !(merged && displayed) && must {
             problems.push(format!(
