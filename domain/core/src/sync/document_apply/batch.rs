@@ -305,15 +305,12 @@ impl ApplyBatchOperation {
         {
             return Some(next);
         }
-        let Some(BatchEvent {
+        let BatchEvent {
             event,
             actor,
             actor_seq,
             publisher_allowed,
-        }) = self.current.take()
-        else {
-            return None;
-        };
+        } = self.current.take()?;
         let identity = SyncQuarantineIdentity {
             topic: self.topic_id,
             actor,
