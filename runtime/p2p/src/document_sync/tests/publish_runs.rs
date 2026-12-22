@@ -396,8 +396,56 @@ async fn long_publish_splits() {
 }
 
 // Two publishes that lock the same topics in opposite order both finish, each event once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn crossing_publishes_finish() {
+#[test]
+fn crossing_publishes_finish() {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let finished = runtime.block_on(async {
+        let service = open_runs(
+            DatabaseKind::default(),
+            FjallPersistPolicy::Buffer,
+            dir.path(),
+        )
+        .await;
+        create_shards(&service, 40);
+        let publish = |reversed: bool| {
+            let service = service.clone();
+            tokio::spawn(async move {
+                for round in 0..5 {
+                    let number = 1 + 2 * round + u64::from(reversed);
+                    let mut documents: Vec<_> =
+                        (0..40).map(|shard| upsert(shard, number)).collect();
+                    if reversed {
+                        documents.reverse();
+                    }
+                    published(&service, &documents).await;
+                }
+            })
+        };
+        let (forward, backward) = (publish(false), publish(true));
+        let both = async { tokio::join!(forward, backward) };
+        let Ok((forward, backward)) = tokio::time::timeout(Duration::from_secs(60), both).await
+        else {
+            return false;
+        };
+        forward.expect("the first publish finishes");
+        backward.expect("the second publish finishes");
+        for shard in 0..40 {
+            let mut held = numbers(&service, shard);
+            held.sort_unstable();
+            assert_eq!(held, (1..=10).collect::<Vec<u64>>());
+        }
+        service.shutdown().await;
+        true
+    });
+    // Threads that wait for each other never end, so the runtime does not wait for them.
+    runtime.shutdown_background();
+    assert!(finished, "two publishes wait for each other");
+}
+
+// Locks of the same topics asked for in opposite order never wait for each other.
+#[tokio::test]
+async fn crossing_locks_finish() {
     let dir = tempfile::tempdir().expect("temp dir");
     let service = open_runs(
         DatabaseKind::default(),
@@ -405,31 +453,22 @@ async fn crossing_publishes_finish() {
         dir.path(),
     )
     .await;
-    create_shards(&service, 40);
-    let publish = |reversed: bool| {
-        let service = service.clone();
-        tokio::spawn(async move {
-            for round in 0..5 {
-                let number = 1 + 2 * round + u64::from(reversed);
-                let mut documents: Vec<_> = (0..40).map(|shard| upsert(shard, number)).collect();
-                if reversed {
-                    documents.reverse();
-                }
-                published(&service, &documents).await;
+    let (finished, both) = std::sync::mpsc::channel();
+    for reversed in [false, true] {
+        let (service, finished) = (service.clone(), finished.clone());
+        std::thread::spawn(move || {
+            let mut topics: Vec<_> = (0..40).map(shard_topic).collect();
+            if reversed {
+                topics.reverse();
             }
-        })
-    };
-    let (forward, backward) = (publish(false), publish(true));
-    let both = async { tokio::join!(forward, backward) };
-    let (forward, backward) = tokio::time::timeout(Duration::from_secs(120), both)
-        .await
-        .expect("the publishes never wait for each other");
-    forward.expect("the first publish finishes");
-    backward.expect("the second publish finishes");
-    for shard in 0..40 {
-        let mut held = numbers(&service, shard);
-        held.sort_unstable();
-        assert_eq!(held, (1..=10).collect::<Vec<u64>>());
+            for _ in 0..20_000 {
+                drop(service.lock_topics(topics.iter().copied()));
+            }
+            finished.send(()).expect("the test waits");
+        });
     }
-    service.shutdown().await;
+    for _ in 0..2 {
+        let ended = both.recv_timeout(Duration::from_secs(60));
+        ended.expect("two callers wait for each other");
+    }
 }
