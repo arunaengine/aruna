@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use aruna_core::calls::{IoResult, Next};
-use aruna_core::document::DocumentTarget;
+use aruna_core::document::{DocumentOutboxRecord, DocumentTarget};
 use aruna_core::git::GitNode;
 use aruna_core::handle::Handle;
 use aruna_core::keyspaces::{
@@ -202,8 +202,15 @@ impl Scenario for CreateDocument {
                 problems.push(format!("{space} is not worked off"));
             }
         }
-        if rows(context, SYNC_OUTBOX_KEYSPACE).await.is_empty() {
-            problems.push("nothing announces the document to the other nodes".to_string());
+        let announced: Vec<_> = (rows(context, SYNC_OUTBOX_KEYSPACE).await.iter())
+            .map(|value| postcard::from_bytes(value).unwrap())
+            .map(|record: DocumentOutboxRecord| record.target)
+            .collect();
+        let announces = |kind: fn(&DocumentTarget) -> bool| announced.iter().any(kind);
+        if !announces(|kind| matches!(kind, DocumentTarget::MetadataDocumentLifecycle { .. }))
+            || !announces(|kind| matches!(kind, DocumentTarget::MetadataRegistry { .. }))
+        {
+            problems.push(format!("only {announced:?} is announced"));
         }
         let done = (rows(context, MATERIALIZATION_STATUS_KEYSPACE).await.iter())
             .filter_map(|value| postcard::from_bytes::<MaterializationStatusRecord>(value).ok())
