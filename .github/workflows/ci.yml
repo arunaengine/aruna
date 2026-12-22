@@ -12,8 +12,9 @@ on:
 permissions:
   contents: read
 
+# A restarted job belongs to its old run only, so it never cancels a newer one.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.run_attempt > 1 && github.run_id || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -1565,7 +1566,7 @@ jobs:
     permissions:
       actions: write
 
-    steps:
+    steps: &remove-old-caches
       - name: Remove old build caches while the other jobs run
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1586,10 +1587,22 @@ jobs:
             sleep 30
             remove_old || echo "::warning::could not list the build caches"
             open=$(gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '
-              .jobs[] | select(.status != "completed" and .name != "Remove old build caches") | .id' |
+              .jobs[] | select(.status != "completed" and (.name | startswith("Remove old") | not)) | .id' |
               wc -l) || open=1
             if [ "$open" -eq 0 ]; then quiet=$((quiet + 1)); else quiet=0; fi
           done
+
+  # A restarted macOS job saves its cache after the job above has ended.
+  late-caches:
+    name: Remove old build caches after a restart
+    needs: platform-tests
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.run_attempt > 1 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      actions: write
+
+    steps: *remove-old-caches
 
   # Pull requests start the instrumented node test binaries; main starts the release binaries.
   cluster-start:
