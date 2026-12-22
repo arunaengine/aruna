@@ -93,8 +93,8 @@ pub fn spawn_job(runtime: &Arc<JobsRuntime>, context: Arc<DriverContext>, record
     let shutdown = runtime.shutdown_signal();
     let turns = runtime.turns();
     tokio::spawn(async move {
-        // A panicking payload is turned into a failure inside `supervise`; this guard
-        // still runs `finish` on other unwinds, so a panic cannot leak the slot.
+        // Only builds that unwind get past a panic: `supervise` fails the attempt and this guard
+        // frees the slot. A release build aborts, and the next start counts the attempt.
         let _ = AssertUnwindSafe(run_job(
             context.clone(),
             record,
@@ -140,8 +140,8 @@ where
 }
 
 /// Stop claiming, signal the jobs in flight, and give them `grace` to wind down.
-/// Whatever is still running then has its lease handed back, so a restart costs a
-/// job no attempt. Storage must outlive this call: releasing a lease writes.
+/// Whatever is still running then has its lease handed back, so a clean restart costs
+/// a job no attempt. Storage must outlive this call: releasing a lease writes.
 pub async fn shutdown_jobs(
     runtime: &JobsRuntime,
     context: &DriverContext,
@@ -251,9 +251,9 @@ pub async fn wait_for_terminal(
     }
 }
 
-/// At startup every claimed/running holder is definitionally dead. Re-queue
-/// the in-process ones and reconcile external attempts at the node boundary,
-/// since a blind requeue would double-run; a restart costs them no attempt.
+/// At startup every claimed/running holder is dead, because the process ended hard. Re-queue the
+/// in-process ones as a spent attempt and reconcile submitted external attempts at the node
+/// boundary, since a blind requeue would double-run; that costs them no attempt.
 pub async fn recover_stale_jobs(
     runtime: &Arc<JobsRuntime>,
     context: &DriverContext,
@@ -397,6 +397,7 @@ pub(crate) async fn run_job(
     }
 }
 
+/// Fails the attempt of a panicked payload, only in builds that unwind; a release build aborts.
 pub(crate) fn handle_panic(ctx: &JobContext) -> JobRunOutcome {
     warn!(job_id = %ctx.job_id, "Job payload panicked; failing the attempt");
     JobRunOutcome::Failed(JobError::retryable("job payload panicked"))
