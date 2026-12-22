@@ -1135,7 +1135,7 @@ For Kubernetes CSI compute mounts (`ARUNA_COMPUTE_EXECUTOR=kubernetes`), set
 
 Port `3002` (loopback only, unauthenticated) exposes three HTTP endpoints:
 
-- `GET /healthz` (`/health`) for container liveness
+- `GET /healthz` (`/health`) for container liveness, see [Failing health check](#failing-health-check)
 - `GET /readyz` (`/ready`), returning `200` once storage, network, and listeners are ready
 - `GET /metrics` for Prometheus scraping
 
@@ -1146,6 +1146,29 @@ answer that asks the client to try again, such as a principal over its work limi
 
 | Family | Type | Labels | Counts |
 | --- | --- | --- | --- |
+### Failing health check
+
+`/healthz` answers `503` only for a storage fault that lasts until the node restarts. The body names
+the fault:
+
+| Body | Meaning |
+| --- | --- |
+| `storage refuses writes after a failed flush or sync; restart the node` | The database could not write, for example on a full disk, and refuses every later write. |
+| `storage worker stuck in one call for <n> s; restart the node` | One database call has not returned for 10 minutes, for example because the disk hangs or because a failed flush blocks every write behind it. |
+| `storage worker dead` | The storage thread ended; the node can neither read nor write. |
+
+A node that refuses writes keeps running and keeps serving reads, and it never ends itself for one of
+these faults. A slow disk alone does not fail the check, and `/readyz` fails earlier than `/healthz`.
+
+To recover, repair the cause first: free or add disk space, or replace the failing disk. Freeing
+space alone is not enough, because the database accepts writes again only after a restart. Then
+restart the node. An orchestrator that uses `/healthz` as its liveness check, such as a Kubernetes
+`livenessProbe`, restarts the node by itself. While the disk is still full, the restarted node fails
+again or does not start. To keep reads available until the disk is repaired, use no liveness check
+on `/healthz` and restart the node yourself.
+
+### Metrics
+
 | `aruna_smb_requests_total` | counter | `command`, `status` | SMB requests that reached dispatch; `status` is `success`, `client_error`, `access_denied`, `server_error`, `retry_later` or `cancelled` |
 | `aruna_smb_request_duration_seconds` | histogram | `command` | Time from an SMB request to its answer |
 | `aruna_smb_sessions_total` | counter | `outcome` | Session setups: `opened`, or refused as `bad_credentials`, `invalid_request`, `unsupported`, `unknown_session`, `retry_later`, `server_error` or `closed` (mostly the handshake rate limit) |
@@ -1183,10 +1206,10 @@ dashboard in
 | `ArunaNodeDown` | Prometheus has not scraped the node for 5 minutes. | Container state, node log, port `3002` |
 | `ArunaStartupStalled` | The node has not finished startup after 15 minutes. | Startup lines in the log, `GET /readyz` |
 | `ArunaNodeRestarting` | The node restarted more than 3 times in 30 minutes. | Node log before each start, exit reason of the container |
-| `ArunaNodeNotReady` | The node finished startup, but one `/readyz` check (label `check`) failed for 5 minutes. | `GET /readyz`, storage errors in the log |
+| `ArunaNodeNotReady` | The node finished startup, but one `/readyz` check (label `check`) failed for 5 minutes. | `GET /readyz` and `GET /healthz`, storage errors in the log; if `/healthz` fails, repair the disk and restart the node |
 | `ArunaStorageWorkerDown` | The storage worker stopped: no reads, no writes, `/healthz` fails. | Storage error in the log, then restart the node |
-| `ArunaStorageErrors` | More than 1% of storage requests failed for 10 minutes, conflicts not counted, at more than 2 requests per second. | Free disk space, disk health, storage errors in the log |
-| `ArunaFreeSpaceLow` | The volume that holds the database or the blob content (label `volume`) had less than 10% free space for 15 minutes. | Free space or grow the volume |
+| `ArunaStorageErrors` | More than 1% of storage requests failed for 10 minutes, conflicts not counted, at more than 2 requests per second. | Free disk space, disk health, storage errors in the log; after `Storage refuses writes`, restart the node once the disk works |
+| `ArunaFreeSpaceLow` | The volume that holds the database or the blob content (label `volume`) had less than 10% free space for 15 minutes. | Free space or grow the volume; a node that already ran out of space also needs a restart |
 | `ArunaRecoveryStalled` | Remote recovery is not converged and made no progress for 10 minutes. | Peer reachability, `startup.recovery.degraded` events; do not restart only because peers are down |
 | `ArunaRecoveryStopped` | The recovery driver stopped on an error or panic and runs again only after a restart. | The `startup.recovery.degraded` event; restart once its cause is fixed |
 | `ArunaOutboxCapped` | A durable queue reached its depth scan ceiling, so its depth is a lower bound. | Peer reachability, `pipeline.drain.summary` events; panel "Document Sync Outbox Depth Capped". Never delete the outbox |

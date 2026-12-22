@@ -218,9 +218,21 @@ impl StorageHandle {
         let Some(database) = self.database() else {
             return true;
         };
-        tokio::task::spawn_blocking(move || database.persist(fjall::PersistMode::Buffer).is_ok())
-            .await
-            .unwrap_or(false)
+        let metrics = self.metrics.clone();
+        tokio::task::spawn_blocking(move || {
+            let persisted = database.persist(fjall::PersistMode::Buffer);
+            persisted
+                .inspect_err(|error| metrics.refuse_writes(error))
+                .is_ok()
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Latches the state of a database that refuses writes after a failed flush.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn poison(&self) {
+        self.metrics.refuse_writes(&fjall::Error::Poisoned);
     }
 
     /// New channels sharing this handle's metrics, for test proxies that forward effects to

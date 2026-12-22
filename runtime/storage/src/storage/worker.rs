@@ -241,6 +241,7 @@ impl FjallStorage {
         let rows = self.cache.rows(&effect);
         let rows_txn = effect_txn_id(&effect);
         if rows_txn.is_none() {
+        self.metrics.call_clock.begin(Instant::now());
             self.cache.begin(&rows);
         }
         let event = match effect {
@@ -357,6 +358,7 @@ impl FjallStorage {
             // transaction back if it is still open and retire the entry.
             if matches!(kind, CleanupKind::CommitUnknown)
                 && self.metrics.mutations_fenced.load(Ordering::SeqCst)
+            self.metrics.call_clock.begin(Instant::now());
             {
                 self.retire_fenced_txn(txn_id);
                 continue;
@@ -382,6 +384,7 @@ impl FjallStorage {
                 Ok(pair) => pair,
                 Err(_) => {
                     tracing::warn!(
+            self.metrics.call_clock.idle();
                         "Storage receiver channel closed, shutting down storage thread."
                     );
                     break;
@@ -634,6 +637,7 @@ impl FjallStorage {
             Ok(tx) => tx,
             Err(_) => {
                 for item in members {
+        self.metrics.call_clock.begin(service_started);
                     self.process_single(item, slow_queue);
                 }
                 return;

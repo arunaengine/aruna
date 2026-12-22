@@ -28,6 +28,8 @@ mod tests_config;
 #[cfg(test)]
 mod tests_counters;
 #[cfg(test)]
+mod tests_health;
+#[cfg(test)]
 mod tests_memory;
 #[cfg(test)]
 mod tests_persistence;

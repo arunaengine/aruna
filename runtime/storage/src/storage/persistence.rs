@@ -36,10 +36,11 @@ impl FjallStorage {
 
     fn persist_with_mode(&self, mode: PersistMode) -> Result<(), StorageError> {
         let persist_started = Instant::now();
-        self.store
-            .db
-            .persist(mode)
-            .map_err(|error| StorageError::PersistError(error.to_string()))?;
+        self.metrics.call_clock.begin(persist_started);
+        self.store.db.persist(mode).map_err(|error| {
+            self.metrics.refuse_writes(&error);
+            StorageError::PersistError(error.to_string())
+        })?;
         Span::current().record("persist_ms", duration_ms(persist_started.elapsed()));
         Ok(())
     }
@@ -65,6 +66,7 @@ impl FjallStorage {
             }
             Err(error) => {
                 Span::current().record("commit_ms", duration_ms(commit_started.elapsed()));
+                self.metrics.refuse_writes(&error);
                 Err(StorageError::WriteError(error.to_string()))
             }
         }
