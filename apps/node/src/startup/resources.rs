@@ -11,12 +11,14 @@ use crate::tasks::incoming::restore::install_with_retention;
 use aruna_api::monitoring::{MonitoringState, Readiness, serve_ops};
 use aruna_blob::blob::registry::BackendRegistry;
 use aruna_blob::blob::{BlobHandle, BlobHandler};
+use aruna_blob::egress::EgressGuard;
 use aruna_core::calls::IoError;
 use aruna_core::egress::EgressPolicy;
 use aruna_core::errors::StorageError;
 use aruna_core::id::NodeId;
 use aruna_core::metrics::NodeMetrics;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_egress::OutboundHandle;
 use aruna_ops_data::metadata::projection::{DEFAULT_SKEW_MS, store_clock_skew};
 use aruna_ops_data::metadata::provenance::export::ForgetSpoolOperation;
 use aruna_ops_data::s3::usage_rebuild::RebuildStatsOperation;
@@ -495,6 +497,7 @@ async fn fill(
             sync_storage_path: Some(config.sync_storage_path.clone()),
             document_sync_runtime: Some(sync_runtime(config.document_sync_runtime)),
             fjall_persist_policy: config.fjall_persist_policy,
+            extra_roots: config.extra_roots.clone(),
         },
         acquired.storage_handle.clone(),
     )
@@ -524,11 +527,12 @@ async fn fill(
     checkpoint(StartupStage::Metadata)?;
     stopped(stop)?;
 
-    let blob_handle = BlobHandler::with_registry(
+    let egress = EgressPolicy::strict().with_deny(config.blob_backends.extra_deny.clone());
+    let blob_handle = BlobHandler::with_guard(
         BackendRegistry::from_config(&config.blob_backends).map_err(std::io::Error::other)?,
         acquired.storage_handle.clone(),
         net_handle.clone(),
-        EgressPolicy::strict().with_deny(config.blob_backends.extra_deny.clone()),
+        EgressGuard::with_roots(egress, &config.extra_roots)?,
         Some(config.spool_path.clone()),
     )
     .await?;
@@ -559,6 +563,7 @@ async fn fill(
     #[cfg(not(feature = "query"))]
     let query_handle = None;
     let (http, policy) = blob_handle.repository_client();
+    let roots = config.extra_roots.clone();
     let driver_ctx = Arc::new(DriverContext {
         storage_handle: acquired.storage_handle.clone(),
         net_handle: Some(net_handle),
@@ -566,7 +571,7 @@ async fn fill(
         graph_handle: Some(graph_handle),
         task_handle: Some(acquired.task_handle.clone()),
         compute_handle: compute_handle.clone(),
-        outbound_handle: Some(aruna_egress::OutboundHandle::new(http, policy)),
+        outbound_handle: Some(OutboundHandle::with_roots(http, policy, roots)),
         vfs_handle,
         jobs_runtime: Some(acquired.jobs_runtime.clone()),
         query_handle,

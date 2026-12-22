@@ -21,6 +21,7 @@ use aruna_core::keyspaces::{
     BUCKET_KEY_KEYSPACE, COPY_WAIT_KEYSPACE, PENDING_LOCATION_KEYSPACE, REPLICATION_JOB_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::rows::read_row;
 use aruna_core::structs::storage::blob::{BackendLocation, BlobVersion, VersionKey};
 use aruna_core::structs::storage::encryption::{
     BucketEncryption, BucketKeyRecord, BucketKeyRef, KeyState,
@@ -245,9 +246,9 @@ impl Operation for ParkJobOperation {
             keys: self.keys.clone(),
             now_ms: self.now_ms,
             check: WaitCheck::new(&self.job, &self.keys),
-            parked: None,
+            step: RowsStep::Check,
         };
-        Ok(Next::Call(IoCall::child(rows)))
+        Ok(Next::Call(IoCall::retry(rows, &self.job_key)))
     }
 
     fn next(&mut self, result: IoResult) -> ParkStep {
@@ -428,16 +429,25 @@ impl WakeJobOperation {
 }
 
 /// Writes the parked job, and its wait rows while it still waits, in one transaction after a
-/// wait check in the same view. Answers whether it waits and its new due time.
-#[derive(Debug, PartialEq)]
+/// wait check in the same view. Answers whether it waits and its new due time. A job written
+/// again or removed since it ran stays as it is.
+#[derive(Clone, Debug, PartialEq)]
 struct ParkRowsOperation {
     job_key: Vec<u8>,
+    /// The job as it was read before its run.
     job: BlobJobRecord,
     keys: Vec<BucketKeyRef>,
     now_ms: u64,
     check: WaitCheck,
-    /// Whether the job still waits and its due time, once the rows were asked to be written.
-    parked: Option<(bool, u64)>,
+    step: RowsStep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RowsStep {
+    Check,
+    /// Reads the stored job, once it is known whether the job still waits.
+    Stored(bool),
+    Written(bool, u64),
 }
 
 impl Operation for ParkRowsOperation {
@@ -449,13 +459,26 @@ impl Operation for ParkRowsOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<(bool, u64)>, BlobQueueError> {
-        if let Some(parked) = self.parked {
-            result.done()?;
-            return Ok(Next::Done(parked));
-        }
-        match self.check.step(result)? {
-            CheckStep::Read(call) => Ok(Next::Call(call)),
-            CheckStep::Done(current) => self.write_job(current),
+        match self.step {
+            RowsStep::Check => match self.check.step(result)? {
+                CheckStep::Read(call) => Ok(Next::Call(call)),
+                CheckStep::Done(current) => {
+                    self.step = RowsStep::Stored(current);
+                    let read = read_row(REPLICATION_JOB_KEYSPACE, self.job_key.clone());
+                    Ok(Next::Call(read))
+                }
+            },
+            RowsStep::Stored(current) => {
+                let seen = self.job.to_bytes()?;
+                match result.value()? {
+                    Some(stored) if stored[..] == seen[..] => self.write_job(current),
+                    _ => Ok(Next::Done((false, self.now_ms))),
+                }
+            }
+            RowsStep::Written(current, due) => {
+                result.done()?;
+                Ok(Next::Done((current, due)))
+            }
         }
     }
 
@@ -486,14 +509,14 @@ impl ParkRowsOperation {
                 relationship.clone().into(),
             ));
         }
-        self.parked = Some((current, parked.due_at_ms));
+        self.step = RowsStep::Written(current, parked.due_at_ms);
         Ok(Next::Call(IoCall::Write(writes)))
     }
 }
 
 /// Checks that a job still waits for `keys`: each key is the bucket's active or retiring key,
 /// and every one of them seals a version the job copies. Inside a transaction it reads one view.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct WaitCheck {
     keys: Vec<BucketKeyRef>,
     bucket: String,

@@ -66,7 +66,7 @@ aruna-ops-identity = { workspace = true, features = ["test-hooks"] }
 aruna-egress = { workspace = true }
 aruna-storage = { workspace = true, features = ["test-hooks"] }
 aruna-scheduler = { workspace = true }
-aruna-test-harness = { workspace = true }
+aruna-test-harness = { workspace = true, features = ["work"] }
 async-trait = { workspace = true }
 async_zip = { workspace = true }
 axum = { workspace = true }

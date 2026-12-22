@@ -172,7 +172,7 @@ async fn drives_workflow_lifecycle() -> TestResult<()> {
     let other_user = UserId::local(Ulid::generate(), realm.realm_id);
     realm.grant_group_user(group_id, other_user).await?;
 
-    let node = realm.node(0);
+    let node = realm.family_nodes()[0];
     let ctx = with_workflow(node);
     let owner = realm.auth_context();
     let other = realm.auth_for(other_user);
@@ -462,7 +462,7 @@ async fn drives_workflow_lifecycle() -> TestResult<()> {
 async fn protects_encrypted_workflow() -> TestResult<()> {
     let realm = Topology::spawn(2, 0, 1).await?;
     let group_id = realm.seed_group().await?;
-    let node = realm.node(0);
+    let node = realm.family_nodes()[0];
     let ctx = with_workflow(node);
     let owner = realm.auth_context();
     let stranger = realm.auth_for(UserId::local(Ulid::generate(), realm.realm_id));

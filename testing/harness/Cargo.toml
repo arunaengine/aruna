@@ -14,6 +14,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# The job and plugin helpers. Without it a test of the lower crates does not build aruna-ops-work.
+work = ["dep:aruna-ops-work", "dep:aruna-plugin-contract"]
+
 [dependencies]
 aruna-blob = { workspace = true }
 aruna-core = { workspace = true }
@@ -22,9 +26,9 @@ aruna-rdf-graph = { workspace = true }
 aruna-p2p = { workspace = true }
 aruna-ops-data = { workspace = true, features = ["test-hooks"] }
 aruna-ops-identity = { workspace = true, features = ["test-hooks"] }
-aruna-ops-work = { workspace = true, features = ["test-hooks"] }
+aruna-ops-work = { workspace = true, features = ["test-hooks"], optional = true }
 aruna-egress = { workspace = true }
-aruna-plugin-contract = { workspace = true }
+aruna-plugin-contract = { workspace = true, optional = true }
 aruna-storage = { workspace = true, features = ["test-hooks"] }
 aruna-scheduler = { workspace = true }
 axum = { workspace = true }

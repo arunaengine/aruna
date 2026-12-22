@@ -33,13 +33,9 @@ jobs:
       - name: Add swap space
         uses: ./.github/actions/add-swap
 
-      # A weekly cache expires after seven days without use, so this job saves none and
-      # leaves the cache space to CI.
+      # A weekly cache would take space from the caches of CI, so this job has none.
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
-        with:
-          shared-key: measure-u24
-          save: "false"
 
       - name: Build the measurement example
         run: cargo build --release -p aruna --example measure --locked
@@ -58,6 +54,10 @@ jobs:
             echo "# cores $(nproc)"
           } > "$name.txt"
           cargo run --release -p aruna --example measure --locked | tee -a "$name.txt"
+          # A probe fails when its document is not visible on every node within a minute.
+          if grep -E 'failures=[1-9]' "$name.txt"; then
+            echo "::warning::some documents did not reach every node within a minute"
+          fi
           echo "name=$name" >> "$GITHUB_OUTPUT"
 
       - name: Write the rates to the job summary

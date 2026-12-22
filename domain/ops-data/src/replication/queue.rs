@@ -8,7 +8,7 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::REPLICATION_JOB_KEYSPACE;
 use aruna_core::live_version::drain_scheduled;
 use aruna_core::operation::Operation;
-use aruna_core::rows::read_row;
+use aruna_core::rows::{SettledRow, read_row};
 use aruna_core::structs::storage::replication_queue::{
     BlobJobRecord, ReplicateScopeInput, blob_job_entry, blob_job_key, blob_job_preferred,
     key_relationship, schedule_blob_drain,
@@ -262,6 +262,23 @@ impl Operation for JobStatsOperation {
             None => Next::Done((self.pending, self.oldest)),
         })
     }
+}
+
+/// How a job a worker read under `key` settles: `next` takes its place, or its row goes. The
+/// stored job id names the request, so an enqueue that wrote the row again keeps its own.
+pub(super) fn settled_job(
+    key: Vec<u8>,
+    job: &BlobJobRecord,
+    next: Option<&BlobJobRecord>,
+) -> Result<SettledRow, ConversionError> {
+    let key = Key::from(key);
+    let next = next.map(BlobJobRecord::to_bytes).transpose()?;
+    Ok(SettledRow {
+        space: REPLICATION_JOB_KEYSPACE,
+        seen: job.to_bytes()?.into(),
+        write: next.map(|next| (REPLICATION_JOB_KEYSPACE, key.clone(), next.into())),
+        key,
+    })
 }
 
 #[cfg(test)]

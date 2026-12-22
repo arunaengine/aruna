@@ -521,11 +521,13 @@ pub async fn create_s3_client(
     access_key_id: &str,
     secret_key: &str,
     force_path_style: bool,
+    http: SharedHttpClient,
 ) -> Result<Client, BlobError> {
     let creds = Credentials::new(access_key_id, secret_key, None, None, "Aruna_v3");
     // An unpinned region makes the SDK resolve one through the EC2 metadata service.
     let region = Region::new(region.unwrap_or_else(|| DEFAULT_REGION.to_string()));
     let client_config = aws_config::defaults(BehaviorVersion::latest())
+        .http_client(http)
         .region(region.clone())
         .credentials_provider(creds)
         .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
@@ -541,7 +543,11 @@ pub async fn create_s3_client(
     Ok(Client::from_conf(s3_config))
 }
 
-pub async fn make_bucket(bucket: &str, config: &HashMap<String, String>) -> Result<(), BlobError> {
+pub async fn make_bucket(
+    bucket: &str,
+    config: &HashMap<String, String>,
+    guard: &EgressGuard,
+) -> Result<(), BlobError> {
     let region = config
         .get("region")
         .cloned()
@@ -555,6 +561,7 @@ pub async fn make_bucket(bucket: &str, config: &HashMap<String, String>) -> Resu
             .get("force_path_style")
             .map(|val| val.parse::<bool>().unwrap_or(true))
             .unwrap_or(true),
+        guard.direct_sdk_client(),
     )
     .await?;
 
@@ -876,8 +883,7 @@ mod tests {
     /// Fails a test whose call no deadline ends; on paused time it passes at once.
     const HANG_CAP: Duration = Duration::from_secs(3600);
 
-    // The AWS SDK only ships an HTTPS connector with `default-https-client`;
-    // a ConstructionFailure here means it was dropped from the build.
+    // A ConstructionFailure here means the client has no HTTPS connector.
     #[tokio::test]
     async fn https_connector_present() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -888,7 +894,9 @@ mod tests {
             }
         });
 
-        let client = create_s3_client(&format!("https://{addr}"), None, "key", "secret", true)
+        let guard = EgressGuard::new(aruna_core::egress::EgressPolicy::loopback()).unwrap();
+        let (endpoint, http) = (format!("https://{addr}"), guard.direct_sdk_client());
+        let client = create_s3_client(&endpoint, None, "key", "secret", true, http)
             .await
             .unwrap();
 

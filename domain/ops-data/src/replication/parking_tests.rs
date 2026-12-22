@@ -419,6 +419,35 @@ async fn parked_job_wakes() {
 }
 
 #[tokio::test]
+async fn newer_job_stays() {
+    // The job was asked for again, or removed, while it ran: parking must not undo either.
+    let storage = aruna_storage::storage::memory::MemoryStorage::open();
+    let context = test_context(storage.clone());
+    let ran = job(Ulid::from_parts(5, 5));
+    let key = store(&storage, &ran).await;
+    let locked = BucketKeyRef::new(Ulid::from_parts(6, 6), 1);
+    source(&context, locked).await;
+    let mut newer = ran.clone();
+    newer.due_at_ms += 7;
+    store(&storage, &newer).await;
+
+    let due = park_job(&context, key.clone(), &ran, &[locked]).await;
+    assert!(due.unwrap().is_some());
+    let kept = read_job(&storage, &key, None).await.unwrap();
+    assert_eq!(kept, Some(newer));
+
+    let remove = StorageEffect::Delete {
+        key_space: REPLICATION_JOB_KEYSPACE,
+        key: key.clone().into(),
+        txn_id: None,
+    };
+    run(&storage, remove).await.unwrap();
+    let due = park_job(&context, key.clone(), &ran, &[locked]).await;
+    assert!(due.unwrap().is_some());
+    assert_eq!(read_job(&storage, &key, None).await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn plain_archive_waits() {
     let (_dir, storage) = aruna_test_harness::s3::test_storage();
     let context = test_context(storage.clone());
@@ -1280,7 +1309,7 @@ mod transitions {
             job,
             keys,
             now_ms: 100,
-            parked: None,
+            step: RowsStep::Check,
         }
     }
 
@@ -1294,7 +1323,10 @@ mod transitions {
         let mut operation = rows(vec![key()]);
         assert_eq!(operation.transaction(), TransactionMode::Write);
         assert!(matches!(operation.first(), Ok(Next::Call(IoCall::Read(_)))));
-        let written = operation.next(records_read(&BucketEncryption::default(), None));
+        let checked = operation.next(records_read(&BucketEncryption::default(), None));
+        assert!(matches!(checked, Ok(Next::Call(IoCall::Read(_)))));
+        let stored = job_value(Some(&operation.job));
+        let written = operation.next(stored);
         let Ok(Next::Call(IoCall::Write(writes))) = &written else {
             panic!("expected the job write, got {written:?}");
         };

@@ -18,7 +18,7 @@ use aruna_core::keyspaces::{
     RANGE_COUNTER_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
 use aruna_core::operation::{HoldScope, Operation, TransactionMode};
-use aruna_core::rows::{SettleMarkerOperation, read_row};
+use aruna_core::rows::{SettleRowsOperation, read_row};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
@@ -283,7 +283,7 @@ impl TendLifecycleOperation {
             return self.next_set();
         }
         let space = DISTRIBUTION_LIFECYCLE_KEYSPACE;
-        let settle = SettleMarkerOperation::new(space, key, seen);
+        let settle = SettleRowsOperation::delete(space, key, seen);
         self.current = Some((Vec::new(), Vec::new(), set_id));
         self.step = PassStep::Settle;
         Ok(Next::Call(IoCall::child(settle)))
@@ -2767,14 +2767,14 @@ mod tests {
         };
         let answer = IoResult::Child(ChildOutcome::new(Ok::<_, PurgeError>(settled)));
         let space = DISTRIBUTION_LIFECYCLE_KEYSPACE;
-        let settle = SettleMarkerOperation::new(space, key.clone(), seen.clone());
+        let settle = SettleRowsOperation::delete(space, key.clone(), seen.clone());
         assert_eq!(pass.next(answer), Ok(Next::Call(IoCall::child(settle))));
         // Sync installs the next revision, which still has lifecycle work, before the settle.
         head.number += 1;
         let (_, newer) = lifecycle(&head);
         let (_dir, handle) = open();
         aruna_runner::testing::write_value(&handle, space, key.clone(), newer.clone()).await;
-        let settle = SettleMarkerOperation::new(space, key.clone(), seen);
+        let settle = SettleRowsOperation::delete(space, key.clone(), seen);
         drive(settle, &context(&handle)).await.unwrap();
         let stored = get(&handle, space, key).await;
         assert_eq!(stored, Some(newer), "the newer marker stays");
@@ -2806,7 +2806,7 @@ mod tests {
         };
         context.storage_handle.send_storage_effect(put(8)).await;
         let settle = |seen: u64| {
-            SettleMarkerOperation::new(space, key.to_vec(), seen.to_be_bytes().to_vec())
+            SettleRowsOperation::delete(space, key.to_vec(), seen.to_be_bytes().to_vec())
         };
         let read = || ReadRowOperation {
             key_space: space,

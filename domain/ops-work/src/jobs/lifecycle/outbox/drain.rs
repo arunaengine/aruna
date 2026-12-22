@@ -3,25 +3,29 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::DocumentTarget;
 use aruna_core::effects::JobRecordFrame;
+use aruna_core::entropy::shuffle;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{FAMILY_OUTBOX_KEYSPACE, FAMILY_RECORD_KEYSPACE, NODE_STATE_KEYSPACE};
 use aruna_core::operation::Operation;
-use aruna_core::placement::resolve_shard_holders;
+use aruna_core::placement::try_resolve_holders;
+use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use aruna_core::structs::execution::job::family::{
     ExpiryReason, JobFamilyRecord, JobRecordEnvelope, JobRecordKey, JobRecordKind, LogicalJobSpec,
 };
 use aruna_core::structs::execution::job::record_keys::{budget_key, id_key, record_key};
-use aruna_core::structs::execution::job::record_rows::from_bytes;
+use aruna_core::structs::execution::job::record_rows::{OutboxEntry, from_bytes, to_bytes};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
-use aruna_core::types::Key;
+use aruna_core::types::{Key, Value};
 use tracing::warn;
 
-use super::{OUTBOX_DRAIN_BATCH, PublishOutcome, PublishRecordConfig, PublishRecordOperation};
+use super::{
+    OUTBOX_DRAIN_BATCH, PublishOutcome, PublishRecordConfig, PublishRecordOperation, never_offered,
+};
 use crate::jobs::lifecycle::LifecycleError;
 use crate::jobs::lifecycle::cancel::PublishCancelOperation;
 use crate::jobs::lifecycle::fetch::PullFamilyOperation;
@@ -29,15 +33,28 @@ use crate::jobs::records::family::{FamilyReadError, LoadFamilyOperation};
 use crate::jobs::route::JobRouteError;
 
 const OUTBOX_CURSOR_KEY: &[u8] = b"job_family_outbox_cursor";
+/// Entries one read of the search for never offered records takes.
+const FRESH_SCAN_PAGE: usize = 512;
+/// Reads one pass spends on that search, so a long backlog is not read whole every time; the
+/// rotation still offers the records it did not reach.
+const FRESH_SCAN_READS: usize = 8;
 
-/// One drain pass. A missing realm config ends the pass with "entries remain", so the timer
-/// retries later; a failed storage call fails the pass, which the timer also retries.
+/// One drain pass: records never offered go first, then the next page of the others. A holder
+/// that gives no answer is left out for the rest of the pass, so it costs one timeout.
+/// A missing realm config or a failed storage call ends the pass, and the timer retries.
 #[derive(Debug, PartialEq)]
 pub struct DrainOutboxOperation {
     realm_id: RealmId,
     local: NodeId,
     now_ms: u64,
+    entropy: u128,
     realm: Option<Box<RealmConfigDocument>>,
+    /// Entries never offered before this pass, with the rows as read.
+    fresh: BTreeMap<Key, Value>,
+    /// Reads the search for them has spent.
+    searched: usize,
+    /// Holders that gave no answer in this pass.
+    away: BTreeSet<NodeId>,
     entries: VecDeque<Key>,
     next_cursor: Option<Key>,
     phase: Phase,
@@ -47,10 +64,13 @@ pub struct DrainOutboxOperation {
 #[derive(Debug, PartialEq)]
 enum Phase {
     Config,
+    Fresh,
     Cursor,
     Scan,
     Record(Key),
     Clear,
+    /// An entry that could not be offered is marked, so it no longer goes first.
+    Marked,
     Publish(Box<PublishRecordOperation>),
     /// The launch a queued receipt binds, then its scheduler's budget, are read to go with it.
     Launch(Box<PublishRecordConfig>),
@@ -77,6 +97,10 @@ impl Operation for DrainOutboxOperation {
         self.now_ms = now_ms;
     }
 
+    fn seed(&mut self, entropy: u128) {
+        self.entropy = entropy;
+    }
+
     fn first(&mut self) -> Step {
         let config = DocumentTarget::RealmConfig {
             realm_id: self.realm_id,
@@ -92,11 +116,8 @@ impl Operation for DrainOutboxOperation {
                 match realm {
                     Some(Ok(realm)) => {
                         self.realm = Some(Box::new(realm));
-                        self.phase = Phase::Cursor;
-                        Ok(Next::Call(IoCall::Read(vec![(
-                            NODE_STATE_KEYSPACE,
-                            Self::cursor_key(),
-                        )])))
+                        self.phase = Phase::Fresh;
+                        scan(None, FRESH_SCAN_PAGE)
                     }
                     Some(Err(error)) => {
                         warn!(error = %error, "Job family outbox realm config read failed");
@@ -108,6 +129,12 @@ impl Operation for DrainOutboxOperation {
                     }
                 }
             }
+            Phase::Fresh => {
+                let IoResult::Page { rows, next } = result else {
+                    return Err(unfit("outbox page"));
+                };
+                self.pick_fresh(rows, next)
+            }
             Phase::Cursor => {
                 let cursor = single(result)?;
                 self.phase = Phase::Scan;
@@ -117,20 +144,31 @@ impl Operation for DrainOutboxOperation {
                 let IoResult::Page { rows, next } = result else {
                     return Err(unfit("outbox page"));
                 };
-                self.entries = rows.into_iter().map(|(key, _)| key).collect();
+                let mut others: Vec<Key> = (rows.into_iter())
+                    .map(|(key, _)| key)
+                    .filter(|key| !self.fresh.contains_key(key))
+                    .collect();
+                // The first one may cost the others a holder, so each pass draws a new order.
+                shuffle(&mut others, self.entropy);
+                self.entries = self.fresh.keys().cloned().chain(others).collect();
                 self.next_cursor = next;
                 self.next_entry()
             }
             Phase::Record(key) => match stored_frame(single(result)?.as_deref()) {
                 Some(frame) => self.offer(key, frame),
-                None => self.next_entry(),
+                None => self.keep_entry(key),
             },
             Phase::Clear => match result {
                 IoResult::Done => self.next_entry(),
                 _ => Err(unfit("outbox delete")),
             },
+            Phase::Marked => {
+                result.child::<(), IoError>()??;
+                self.next_entry()
+            }
             Phase::Publish(mut publish) => {
                 let step = publish.next(result);
+                self.away.extend(publish.unreached.drain(..));
                 match step {
                     Ok(Next::Done(PublishOutcome::SpecNeeded)) => {
                         return self.load_spec(publish.config);
@@ -229,7 +267,11 @@ impl DrainOutboxOperation {
             realm_id,
             local,
             now_ms: 0,
+            entropy: 0,
             realm: None,
+            fresh: BTreeMap::new(),
+            searched: 0,
+            away: BTreeSet::new(),
             entries: VecDeque::new(),
             next_cursor: None,
             phase: Phase::Config,
@@ -238,6 +280,48 @@ impl DrainOutboxOperation {
 
     fn cursor_key() -> Key {
         Key::from(OUTBOX_CURSOR_KEY.to_vec())
+    }
+
+    /// Takes the records never offered from one page of the outbox, until a batch is full.
+    fn pick_fresh(&mut self, rows: Vec<(Key, Value)>, next: Option<Key>) -> Step {
+        let fresh = |(key, value): &(Key, Value)| {
+            JobRecordKey::from_bytes(key).is_ok()
+                && from_bytes(value).is_ok_and(|entry| never_offered(&entry))
+        };
+        let room = OUTBOX_DRAIN_BATCH - self.fresh.len();
+        self.fresh.extend(rows.into_iter().filter(fresh).take(room));
+        self.searched += 1;
+        let searching = self.searched < FRESH_SCAN_READS;
+        if next.is_some() && searching && self.fresh.len() < OUTBOX_DRAIN_BATCH {
+            self.phase = Phase::Fresh;
+            return scan(next, FRESH_SCAN_PAGE);
+        }
+        self.phase = Phase::Cursor;
+        let cursor = (NODE_STATE_KEYSPACE, Self::cursor_key());
+        Ok(Next::Call(IoCall::Read(vec![cursor])))
+    }
+
+    /// Leaves an entry queued that cannot be offered now. One never offered is marked, so a batch
+    /// of such entries does not go first in every pass.
+    fn keep_entry(&mut self, key: Key) -> Step {
+        let Some(seen) = self.fresh.remove(&key) else {
+            return self.next_entry();
+        };
+        let mut entry = from_bytes::<OutboxEntry>(&seen)?;
+        entry.next_holder = 1;
+        let write = (
+            FAMILY_OUTBOX_KEYSPACE,
+            key.clone(),
+            to_bytes(&entry)?.into(),
+        );
+        let settle = SettleRowsOperation::new(vec![SettledRow {
+            space: FAMILY_OUTBOX_KEYSPACE,
+            key,
+            seen,
+            write: Some(write),
+        }]);
+        self.phase = Phase::Marked;
+        Ok(Next::Call(settle.into_call()))
     }
 
     /// Reads the record of the next entry with a valid key, or writes the cursor at the end.
@@ -271,11 +355,19 @@ impl DrainOutboxOperation {
             Ok(placement) => placement,
             Err(error) => {
                 warn!(error = %error, "Queued record has no derivable family placement");
-                return self.next_entry();
+                return self.keep_entry(key);
+            }
+        };
+        // Holders that do not resolve now are unknown, so the entry waits for a readable placement.
+        let resolved = match try_resolve_holders(realm, &placement) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                warn!(error = %error, "Queued record's holders do not resolve; keeping it");
+                return self.keep_entry(key);
             }
         };
         let local = self.local;
-        let holders: Vec<NodeId> = resolve_shard_holders(realm, &placement)
+        let holders: Vec<NodeId> = resolved
             .into_iter()
             .filter(|holder| *holder != local)
             .collect();
@@ -310,7 +402,7 @@ impl DrainOutboxOperation {
     }
 
     fn publish(&mut self, config: PublishRecordConfig) -> Step {
-        let mut publish = PublishRecordOperation::new(config);
+        let mut publish = PublishRecordOperation::new(config).without(self.away.clone());
         let step = publish.first();
         self.phase = Phase::Publish(Box::new(publish));
         self.after_publish(step)
@@ -423,7 +515,7 @@ fn stored_frame(value: Option<&[u8]>) -> Option<JobRecordFrame> {
 }
 
 /// The single value a one-row read answered.
-fn single(result: IoResult) -> Result<Option<aruna_core::types::Value>, LifecycleError> {
+fn single(result: IoResult) -> Result<Option<Value>, LifecycleError> {
     match result {
         IoResult::Values(values) => Ok(values.into_iter().next().flatten()),
         _ => Err(LifecycleError::UnexpectedEvent {

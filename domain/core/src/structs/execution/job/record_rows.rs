@@ -96,7 +96,8 @@ pub struct OutboxEntry {
     /// Holders that durably accepted this record. A row remains until every
     /// current holder is accounted for, so one acknowledgement is not quorum.
     pub delivered: Vec<NodeId>,
-    /// Index at which the next bounded holder fan-out starts.
+    /// Index, modulo the holder count, at which the next bounded holder fan-out starts. Zero until
+    /// the record was offered once.
     pub next_holder: u32,
     /// Definitive refusals this record collected. A record every holder refuses
     /// is dropped instead of being offered forever.

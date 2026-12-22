@@ -13,7 +13,7 @@ use aruna_core::events::{Event, NetEvent, StatementSignEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{BOOTSTRAP_KEYSPACE, CATCH_UP_KEYSPACE};
 use aruna_core::operation::Operation;
-use aruna_core::rows::SettleMarkerOperation;
+use aruna_core::rows::SettleRowsOperation;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::distribution::bootstrap::{BootstrapCursor, bootstrap_key};
@@ -166,11 +166,8 @@ impl Operation for ProcessBootstrapOperation {
                         self.cursors.turns.extend(turns);
                         match outcome {
                             Outcome::Settled => {
-                                let settle = SettleMarkerOperation::new(
-                                    CATCH_UP_KEYSPACE,
-                                    key.to_vec(),
-                                    seen.to_vec(),
-                                );
+                                let settle =
+                                    SettleRowsOperation::delete(CATCH_UP_KEYSPACE, key, seen);
                                 self.step = DrainStep::Settled;
                                 return Ok(Next::Call(IoCall::child(settle)));
                             }

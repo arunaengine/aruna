@@ -406,7 +406,10 @@ async fn s3_bucketless_framed() {
     let env = s3_env();
     let context = setup_s3_mixed(&env).await;
     let bucket = unique_name("tenant-");
-    make_bucket(&bucket, &s3_config(&env, None)).await.unwrap();
+    let guard = context.blob_handle.egress();
+    make_bucket(&bucket, &s3_config(&env, None), guard)
+        .await
+        .unwrap();
     let mut service_config = s3_config(&env, None);
     service_config.insert(DEFAULT_BUCKET.to_string(), bucket.clone());
     let backend_id = Ulid::generate();

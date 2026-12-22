@@ -640,12 +640,23 @@ impl BlobHandler {
         policy: EgressPolicy,
         spool_dir: Option<std::path::PathBuf>,
     ) -> Result<BlobHandle, BlobLibError> {
+        Self::with_guard(registry, storage, net, EgressGuard::new(policy)?, spool_dir).await
+    }
+
+    /// Like [`BlobHandler::with_registry`], with a guard whose clients the caller built.
+    pub async fn with_guard(
+        registry: BackendRegistry,
+        storage: impl Into<Arc<dyn StoragePort>>,
+        net: NetHandle,
+        egress: EgressGuard,
+        spool_dir: Option<std::path::PathBuf>,
+    ) -> Result<BlobHandle, BlobLibError> {
         if let Some(dir) = spool_dir.as_deref() {
             super::local_spool::prepare_dir(dir)?;
         }
         let blob_handler = BlobHandler {
             registry,
-            egress: EgressGuard::new(policy)?,
+            egress,
             storage: storage.into(),
             net,
             connections: Arc::new(Mutex::new(HashMap::new())),

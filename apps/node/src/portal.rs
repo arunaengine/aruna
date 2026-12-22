@@ -5,11 +5,12 @@
 use aruna_api::server::state::ServerState;
 use aruna_config::PortalConfig;
 use aruna_config::portal::{artifact_status_base, portal_dir, prepare_artifact_status};
+use aruna_core::extra_roots::ExtraRoots;
 use aruna_wire::info::PortalStatus;
 use std::sync::Arc;
 use tracing::{info, warn};
 
-pub async fn initialize(config: PortalConfig, state: Arc<ServerState>) {
+pub async fn initialize(config: PortalConfig, roots: ExtraRoots, state: Arc<ServerState>) {
     match config {
         PortalConfig::Disabled => {
             state.set_portal_status(PortalStatus::default()).await;
@@ -22,7 +23,7 @@ pub async fn initialize(config: PortalConfig, state: Arc<ServerState>) {
                 .await;
             tokio::spawn(async move {
                 let portal_dir = portal_dir(&config);
-                let status = prepare_artifact_status(config).await;
+                let status = prepare_artifact_status(config, &roots).await;
                 if status.installed {
                     info!("Portal artifact cache prepared");
                     state.set_portal_dir(status, portal_dir).await;

@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use ::irokle::net::IrohRuntimeConfig;
+use aruna_core::extra_roots::ExtraRoots;
 use aruna_core::id::NodeId;
 pub use aruna_core::network_config::{
     DiscoveryMethod, RelayMethod, format_endpoint_config, parse_endpoint_config,
@@ -30,6 +31,8 @@ pub struct NetConfig {
     pub sync_storage_path: Option<PathBuf>,
     pub document_sync_runtime: Option<IrohRuntimeConfig>,
     pub fjall_persist_policy: FjallPersistPolicy,
+    /// Trusted for relays, pkarr and DNS over HTTPS beside the compiled-in list.
+    pub extra_roots: ExtraRoots,
 }
 
 impl Default for NetConfig {
@@ -48,6 +51,7 @@ impl Default for NetConfig {
             sync_storage_path: None,
             document_sync_runtime: None,
             fjall_persist_policy: FjallPersistPolicy::default(),
+            extra_roots: ExtraRoots::default(),
         }
     }
 }
