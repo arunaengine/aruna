@@ -209,7 +209,13 @@ impl Operation for ReplicateScopeOperation {
                 Ok(Next::Done(self.result.clone()))
             }
             ReplicateScopeState::MovePlace => {
-                result.child::<(), IoError>()??;
+                let moved = result.child::<(), IoError>()?;
+                let waits = self.result.failed == 0 && !self.result.awaiting.is_empty();
+                // Behind another request, a copy that only waits for keys parks until they unlock.
+                match moved {
+                    Err(IoError::Unfinished) if waits => self.result.resumes = false,
+                    moved => moved?,
+                }
                 Ok(Next::Done(self.result.clone()))
             }
         }
