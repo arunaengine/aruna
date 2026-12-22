@@ -131,6 +131,94 @@ fn applies_document_event() {
     assert_eq!(outcome.applied_targets, vec![config_target()]);
 }
 
+/// An upsert that rides the shard topic of `placed`, and its batch position.
+fn shard_event(target: DocumentTarget, actor_seq: u64) -> BatchEvent {
+    let mut event = upsert(target);
+    if let DocumentEvent::Upsert { change, .. } = &mut event {
+        change.placement = placed();
+    }
+    let mut event = batch_event(event);
+    event.actor_seq = actor_seq;
+    event
+}
+
+fn placed() -> PlacementRef {
+    PlacementRef {
+        strategy_id: Ulid::from_parts(4, 4),
+        shard: 0,
+    }
+}
+
+fn registry_target(document: u64) -> DocumentTarget {
+    DocumentTarget::MetadataRegistry {
+        group_id: Ulid::from_parts(5, 5),
+        document_id: Ulid::from_parts(document, 6),
+    }
+}
+
+fn shard_batch(events: Vec<BatchEvent>) -> ApplyBatchOperation {
+    let topic = registry_target(1).sync_topic_id(realm(), &placed());
+    ApplyBatchOperation::new(topic, realm(), events, Vec::new())
+}
+
+/// The single apply `next` asks for, compared by the event it carries.
+fn applies(next: Answer, event: &BatchEvent) -> bool {
+    let topic_id = registry_target(1).sync_topic_id(realm(), &placed());
+    let plan = ApplyEventPlan {
+        topic_id,
+        actor_id: event.actor,
+        realm_id: realm(),
+        identity: SyncQuarantineIdentity {
+            topic: topic_id,
+            actor: event.actor,
+            actor_seq: event.actor_seq,
+        },
+        event: event.event.clone(),
+    };
+    next == Ok(Next::Call(plan_call(plan)))
+}
+
+// Registry events that end a batch take no commit of their own.
+#[test]
+fn keeps_trailing_registry() {
+    let events = [1, 2].map(|seq| shard_event(registry_target(seq), seq));
+    let outcome = done(shard_batch(events.to_vec()).first());
+    let kept: Vec<_> = (outcome.late_events.iter())
+        .map(|plan| (plan.identity.actor_seq, plan.event.clone()))
+        .collect();
+    let expected = events.map(|event| (event.actor_seq, event.event));
+    assert_eq!(kept, expected);
+    assert!(outcome.applied_targets.is_empty());
+}
+
+// An event of another kind observes the registry events before it, so they apply first and in
+// order; the ones after it are kept again.
+#[test]
+fn registry_precedes_others() {
+    let graph = DocumentTarget::MetadataGraphLifecycle {
+        graph_iri: "urn:graph:one".to_string(),
+    };
+    let events = [
+        shard_event(registry_target(1), 1),
+        shard_event(registry_target(2), 2),
+        shard_event(graph, 3),
+        shard_event(registry_target(3), 4),
+    ];
+    let mut batch = shard_batch(events.to_vec());
+    assert!(applies(batch.first(), &events[0]));
+    assert!(applies(
+        batch.next(child(ApplyOutcome::Skipped)),
+        &events[1]
+    ));
+    assert!(applies(
+        batch.next(child(ApplyOutcome::Skipped)),
+        &events[2]
+    ));
+    let outcome = done(batch.next(child(ApplyOutcome::Skipped)));
+    assert_eq!(outcome.late_events.len(), 1);
+    assert_eq!(outcome.late_events[0].event, events[3].event);
+}
+
 fn git_applied(document_id: Ulid) -> IoResult {
     child(ApplyOutcome::Applied {
         target: config_target(),

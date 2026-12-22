@@ -7,12 +7,13 @@ use std::collections::BTreeMap;
 use ulid::Ulid;
 
 use super::admin::{AdminOperationPlan, ConfigRunPlan};
+use super::batch::ApplyBatchOperation;
 use super::create::{CreateBatchOutcome, CreateBatchPlan, CreateEventPlan, PendingCreateApply};
 use super::distribution::{DistributionPlan, ReplayForkPlan, RetryParkedPlan};
 use super::events::{ApplyEventPlan, ApplyOutcome, PolicyChangePlan, WatchChangePlan};
 use super::fixtures::{
-    actor, check_plan, config_target, config_topic, info_target, info_upsert, info_upsert_epoch,
-    node, realm, signature, single_event, snapshot_event,
+    actor, batch_event, check_plan, config_target, config_topic, info_target, info_upsert,
+    info_upsert_epoch, node, realm, signature, single_event, snapshot_event,
 };
 use super::followups::{FollowUpNode, QueuedApply, followup_id, followup_row};
 use super::links::LinkPlan;
@@ -34,8 +35,8 @@ use crate::document::{
 use crate::effects::{Effect, StorageEffect};
 use crate::events::{Event, StorageEvent};
 use crate::keyspaces::{
-    APPLIED_ORDER_KEYSPACE, APPLIED_SYNC_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE,
-    SYNC_REVISION_KEYSPACE,
+    APPLIED_OPS_KEYSPACE, APPLIED_ORDER_KEYSPACE, APPLIED_SYNC_KEYSPACE,
+    DOCUMENT_LIFECYCLE_KEYSPACE, GROUP_DELETE_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use crate::metadata::{
     GraphLifecycleRecord, MetadataBatchSource, MetadataDeleteRecord, MetadataEventPayload,
@@ -770,6 +771,94 @@ fn batch_keeps_order() {
 }
 
 /// An update of the document `create` makes, sent under the actor's `actor_seq`.
+/// A registry event for the document of `create`, stamped `updated_at_ms`.
+fn registry_event(create: &PendingCreateApply, updated_at_ms: u64) -> ApplyEventPlan {
+    let mut record = create.record.record.clone();
+    record.updated_at_ms = updated_at_ms;
+    let event = DocumentEvent::Upsert {
+        event_id: create.record.event_id,
+        target: DocumentTarget::MetadataRegistry {
+            group_id: record.group_id,
+            document_id: record.document_id,
+        },
+        bytes: postcard::to_allocvec(&record).unwrap(),
+        change: change(DocumentChangeKind::Upsert, record.placement),
+    };
+    ApplyEventPlan {
+        topic_id: config_topic(),
+        actor_id: identity().actor,
+        realm_id: realm(),
+        identity: identity(),
+        event,
+    }
+}
+
+// Registry events of one document see each other inside the commit, so the newest stays.
+#[test]
+fn registry_events_join() {
+    let (create, stored) = accepted_create();
+    let events = [20, 30, 10].map(|at| registry_event(&create, at));
+    let cursor = vec![(config_topic(), cursor_row())];
+    let plan = CreateBatchPlan::new(vec![create.clone()], cursor, Vec::new()).unwrap();
+    let ran = run(plan.applying(events.to_vec()), &stored);
+    let target = events[0].event.target().clone();
+    let rows: Vec<_> = (ran.writes.iter())
+        .filter(|(space, key, _)| {
+            (*space, key.clone()) == (target.storage_keyspace(), target.storage_key())
+        })
+        .collect();
+    let [(_, _, value)] = rows[..] else {
+        panic!("one registry row is written: {rows:?}");
+    };
+    let written: MetadataRegistryRecord = postcard::from_bytes(value).unwrap();
+    assert_eq!(written.updated_at_ms, 30);
+    assert!(ran.writes.contains(&cursor_row()));
+    let outcome = ran.output();
+    assert_eq!(outcome.applied.len(), 3);
+    assert_eq!(outcome.accepted.len(), 1);
+    assert_eq!(outcome.failed, None);
+}
+
+// A failing event keeps only the cursor of its own topic back.
+#[test]
+fn failure_holds_topic() {
+    let (create, mut stored) = accepted_create();
+    let fence = (
+        GROUP_DELETE_KEYSPACE,
+        Key::from(group_id().to_bytes().to_vec()),
+    );
+    stored.insert(fence, Value::from(vec![0xff; 3]));
+    let other = irokle::TopicId::from_bytes([8; 32]);
+    let row = (
+        APPLIED_OPS_KEYSPACE,
+        Key::from(vec![8]),
+        Value::from(vec![9]),
+    );
+    let cursors = vec![(config_topic(), cursor_row()), (other, row.clone())];
+    let plan = CreateBatchPlan::new(Vec::new(), cursors, Vec::new()).unwrap();
+    let ran = run(plan.applying(vec![registry_event(&create, 20)]), &stored);
+    assert_eq!(ran.writes, vec![row]);
+    assert!(ran.output().failed.is_some());
+}
+
+// A replicated create waits for the end of the pass without a storage call.
+#[test]
+fn create_takes_none() {
+    let (create, _) = accepted_create();
+    let mut event = create.event.clone();
+    if let DocumentEvent::Upsert { bytes, .. } = &mut event {
+        *bytes = postcard::to_allocvec(&create.record).unwrap();
+    }
+    let topic = event.target().sync_topic_id(realm(), &event.placement());
+    let events = vec![batch_event(event)];
+    let mut batch = ApplyBatchOperation::new(topic, realm(), events, Vec::new());
+    let Ok(Next::Done(outcome)) = batch.first() else {
+        panic!("a create asks for no storage call");
+    };
+    assert_eq!(outcome.pending_creates.len(), 1);
+    assert!(outcome.deferred_creates);
+}
+
 fn accepted_update(create: &PendingCreateApply, actor_seq: u64) -> PendingCreateApply {
     let mut update = create.clone();
     update.identity.actor_seq = actor_seq;

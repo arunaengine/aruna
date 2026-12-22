@@ -29,7 +29,7 @@ use crate::document::{
 use crate::effects::{Effect, NetEffect};
 use crate::metadata::GraphLifecycleRecord;
 use crate::operation::Operation;
-use crate::row_plan::RowPlan;
+use crate::row_plan::{PlanRows, RowPlan};
 use crate::structs::identity::realm::RealmId;
 use crate::structs::placement::record::PlacementRef;
 use crate::structs::sync_quarantine::{
@@ -47,6 +47,8 @@ pub struct BatchOutcome {
     pub cross_topic: BTreeSet<DocumentSyncDependency>,
     pub satisfied: BTreeSet<DocumentSyncDependency>,
     pub deferred_creates: bool,
+    /// Registry events nothing later in the batch depends on; the pass applies them in one commit.
+    pub late_events: Vec<ApplyEventPlan>,
     /// A distribution snapshot could not be parked because the bound was reached.
     pub overflowed: bool,
 }
@@ -65,6 +67,10 @@ pub struct ApplyBatchOperation {
     /// The node whose drain runs the follow-ups, stored with each apply when set.
     followups: Option<FollowUpNode>,
     snapshot: Option<Arc<ConfigSnapshot>>,
+    /// Registry events since the last event of another kind, kept for the end of the pass.
+    late: Vec<ApplyEventPlan>,
+    /// How many of the next events apply at once, because a later event must observe them.
+    direct: usize,
     deferred: Vec<DeferredAdmin>,
     retrying: VecDeque<DeferredAdmin>,
     still_waiting: Vec<DeferredAdmin>,
@@ -219,6 +225,8 @@ impl ApplyBatchOperation {
             run_identity: None,
             followups: None,
             snapshot: None,
+            late: Vec::new(),
+            direct: 0,
             deferred: Vec::new(),
             retrying: VecDeque::new(),
             still_waiting: Vec::new(),
@@ -270,11 +278,15 @@ impl ApplyBatchOperation {
 
     fn handle_current(&mut self) -> BatchNext {
         let Some(batch_event) = self.current.as_ref() else {
+            self.outcome.late_events = std::mem::take(&mut self.late);
             return match self.flush(Wait::FlushedLast) {
                 Some(next) => next,
                 None => self.start_retry(),
             };
         };
+        if !self.late.is_empty() && !registry_upsert(&batch_event.event) {
+            return self.apply_late();
+        }
         // Any event outside the run must observe the run's state.
         if !is_config_candidate(&batch_event.event)
             && let Some(next) = self.flush(Wait::Flushed)
@@ -332,6 +344,8 @@ impl ApplyBatchOperation {
                 self.call(Wait::Checked(Box::new(item)), check)
             }
             event => {
+                let direct = self.direct > 0;
+                self.direct = self.direct.saturating_sub(1);
                 let cleanup = match &event {
                     DocumentEvent::Upsert {
                         target: target @ DocumentTarget::NodeInfo { .. },
@@ -352,10 +366,44 @@ impl ApplyBatchOperation {
                     identity,
                     event,
                 };
+                if registry_upsert(&plan.event) && !direct {
+                    self.late.push(plan);
+                    return self.advance();
+                }
+                // A create only waits for the end of the pass, which takes no transaction.
+                if creates_document(&plan.event)
+                    && let Ok(planned) = plan.plan(&mut PlanRows::default())
+                    && matches!(planned.output, ApplyOutcome::Pending(_))
+                {
+                    self.on_event(planned.output);
+                    return self.advance();
+                }
                 let call = self.apply_call(plan, identity);
                 self.call(Wait::Applied(cleanup), call)
             }
         }
+    }
+
+    /// Puts the kept registry events back in front, so they apply one by one before the current
+    /// event, which must observe them.
+    fn apply_late(&mut self) -> BatchNext {
+        let current = self.current.take();
+        self.direct = self.late.len();
+        let late = std::mem::take(&mut self.late).into_iter().map(|plan| {
+            let ApplyEventPlan {
+                event, identity, ..
+            } = plan;
+            BatchEvent {
+                event,
+                actor: identity.actor,
+                actor_seq: identity.actor_seq,
+                publisher_allowed: true,
+            }
+        });
+        for event in late.chain(current).rev() {
+            self.events.push_front(event);
+        }
+        self.advance()
     }
 
     fn check_call(&self, item: &AdminItem) -> IoCall {
@@ -625,13 +673,35 @@ struct DeferredAdmin {
     reason: String,
 }
 
-/// Whether an event may join a buffered run of realm config events.
+fn registry_upsert(event: &DocumentEvent) -> bool {
+    matches!(
+        event,
+        DocumentEvent::Upsert {
+            target: DocumentTarget::MetadataRegistry { .. },
+            ..
+        }
+    )
+}
+
+/// Whether an event may hold a metadata create or update, which waits for the end of the pass.
+fn creates_document(event: &DocumentEvent) -> bool {
+    matches!(
+        event,
+        DocumentEvent::Upsert {
+            target: DocumentTarget::MetadataCreateEvent { .. }
+                | DocumentTarget::MetadataDocumentLifecycle { .. },
+            ..
+        }
+    )
+}
+
 /// A rejection of this batch as the quarantine row it would become.
 fn pending_record(rejection: &SyncRejection) -> SyncQuarantineRecord {
     let evidence = rejection.evidence.clone();
     SyncQuarantineRecord::new(rejection.identity, evidence, &rejection.reason, 0)
 }
 
+/// Whether an event may join a buffered run of realm config events.
 fn is_config_candidate(event: &DocumentEvent) -> bool {
     matches!(
         event,

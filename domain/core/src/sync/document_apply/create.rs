@@ -1,4 +1,4 @@
-//! Admits replicated metadata create and update events, one by one or as one reconcile batch.
+//! Admits replicated metadata create, update and registry events of a reconcile pass as one batch.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use byteview::ByteView;
 use ulid::Ulid;
 
+use super::events::{ApplyEventPlan, ApplyOutcome};
 use super::followups::{FollowUpNode, followup_id, followup_row, order_rows};
 use super::quarantine::quarantine_entries;
 use super::registry::{
@@ -15,7 +16,9 @@ use super::registry::{
 };
 use super::{ApplyError, PlacementOutcome, Step, invalid};
 use crate::deferred_topics::DocumentSyncDependency;
-use crate::document::{DocumentChange, DocumentEvent, DocumentReconcileResult, DocumentTarget};
+use crate::document::{
+    AppliedStep, DocumentChange, DocumentEvent, DocumentReconcileResult, DocumentTarget,
+};
 use crate::metadata::MetadataEventRecord;
 use crate::row_plan::{NeedsRows, PlanRows, PlanStop, Planned, RowPlan};
 use crate::storage_entries::{
@@ -74,15 +77,20 @@ pub struct CreateNote {
 #[derive(Debug, Default, PartialEq)]
 pub struct CreateBatchOutcome {
     pub accepted: Vec<(DocumentTarget, MetadataEventRecord)>,
+    /// Targets of the registry events that applied.
+    pub applied: Vec<DocumentTarget>,
     /// Topics whose events wait for a dependency to replicate.
     pub deferred: Vec<(DocumentSyncDependency, irokle::TopicId)>,
     pub notes: Vec<CreateNote>,
+    /// The first event that failed. Its topic keeps its cursor; the other topics moved on.
+    pub failed: Option<ApplyError>,
 }
 
-/// Admits the pending creates of a reconcile pass and writes the cursors that waited for them,
-/// with the evidence of everything rejected, in one transaction.
+/// Applies the registry events a reconcile pass kept for its end, admits its pending creates and
+/// writes the cursors that waited, with the evidence of everything rejected, in one transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateBatchPlan {
+    events: Vec<ApplyEventPlan>,
     candidates: Vec<Candidate>,
     cursor_writes: Vec<(irokle::TopicId, Row)>,
     rejections: Vec<SyncRejection>,
@@ -115,12 +123,19 @@ impl CreateBatchPlan {
             candidates.push(candidate(apply)?);
         }
         Ok(Self {
+            events: Vec::new(),
             candidates,
             cursor_writes,
             rejections,
             notes,
             followups: None,
         })
+    }
+
+    /// Also applies `events` in their order, before the creates.
+    pub fn applying(mut self, events: Vec<ApplyEventPlan>) -> Self {
+        self.events = events;
+        self
     }
 
     /// Also writes one follow-up row for `node`'s drain in the same transaction, with the events
@@ -131,7 +146,10 @@ impl CreateBatchPlan {
     }
 
     fn is_empty(&self) -> bool {
-        self.candidates.is_empty() && self.cursor_writes.is_empty() && self.rejections.is_empty()
+        self.events.is_empty()
+            && self.candidates.is_empty()
+            && self.cursor_writes.is_empty()
+            && self.rejections.is_empty()
     }
 }
 
@@ -156,6 +174,46 @@ impl RowPlan for CreateBatchPlan {
         // without follow-ups nothing is gathered.
         let mut queued = (self.followups).map(|node| (node, DocumentReconcileResult::default()));
         let mut identities = Vec::new();
+        rows.start_run();
+        for event in &self.events {
+            // As below, an event that needs rows does not stop the others.
+            let planned = match event.plan(rows) {
+                Ok(planned) => planned,
+                Err(PlanStop::NeedsRows) => {
+                    waiting = true;
+                    continue;
+                }
+                Err(PlanStop::Failed(error)) => {
+                    held.insert(event.topic_id);
+                    outcome.failed.get_or_insert(error);
+                    continue;
+                }
+            };
+            rows.stage(planned.deletes, planned.writes);
+            match planned.output {
+                ApplyOutcome::Applied { target, .. } => {
+                    if let Some((node, queued)) = &mut queued
+                        && node.from != AppliedStep::Metadata
+                    {
+                        queued.targets.push(target.clone());
+                        identities.push(event.identity);
+                    }
+                    outcome.applied.push(target);
+                }
+                ApplyOutcome::Deferred(dependency) => {
+                    held.insert(event.topic_id);
+                    outcome.deferred.push((dependency, event.topic_id));
+                }
+                ApplyOutcome::Rejected(rejection) => rejections.push(*rejection),
+                ApplyOutcome::Skipped => {}
+                ApplyOutcome::Pending(_) => {
+                    let reason = "a create cannot join the registry events of a pass".to_string();
+                    return Err(ApplyError::Invalid(reason).into());
+                }
+            }
+        }
+        let (deletes, staged) = rows.end_run();
+        writes.extend(staged);
         for candidate in &self.candidates {
             let apply = &candidate.apply;
             // A candidate that needs rows does not stop the others, so one read serves them all.
@@ -165,7 +223,11 @@ impl RowPlan for CreateBatchPlan {
                     waiting = true;
                     continue;
                 }
-                Err(stop) => return Err(stop),
+                Err(PlanStop::Failed(error)) => {
+                    held.insert(apply.identity.topic);
+                    outcome.failed.get_or_insert(error);
+                    continue;
+                }
             };
             match verdict {
                 Verdict::Accept { with_revision } => {
@@ -227,7 +289,12 @@ impl RowPlan for CreateBatchPlan {
                 .filter(|(topic, _)| !held.contains(topic))
                 .map(|(_, write)| write.clone()),
         );
-        Ok(Planned::changes(outcome, Vec::new(), writes))
+        Ok(Planned::changes(outcome, deletes, writes))
+    }
+
+    /// The batch reads many rows, so a writer of any one of them can void its commit.
+    fn conflict_retries() -> u32 {
+        3
     }
 }
 
