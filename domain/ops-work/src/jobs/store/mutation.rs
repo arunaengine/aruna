@@ -438,7 +438,8 @@ where
     /// A failed or cancelled run-crate job reads the crate status it may mark failed.
     fn crate_read(&mut self) -> Mutated {
         let record = self.record.as_ref().ok_or_else(missing)?;
-        let failed = matches!(record.state, JobState::Failed | JobState::Cancelled);
+        let failed = record.locally_exhausted
+            || matches!(record.state, JobState::Failed | JobState::Cancelled);
         match &record.payload {
             JobPayload::WriteRunCrate { for_job } if self.settled() && failed => {
                 self.step = Step::CrateRead;
