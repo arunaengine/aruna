@@ -777,6 +777,29 @@ async fn foreign_job_holds() {
         let expected = (goes_on, [true, plaintext, goes_on]);
         assert_eq!(leaves_version(&resume, rows).await, expected);
     }
+    // A consent another user gave for the version is not the one of this copy.
+    let rows = [&resume.job, &left_job(&resume)].map(|job| blob_job_entry(job).unwrap());
+    let other = UserId::local(Ulid::from_bytes([9; 16]), test_realm_id());
+    let consent = consent_row(job_consent(&rows[1].1), other).unwrap();
+    let rows = [rows.to_vec(), vec![plaintext_row(&resume.job), consent]].concat();
+    assert_eq!(
+        leaves_version(&resume, rows).await,
+        (false, [true, true, false])
+    );
+}
+
+// Behind a job of another request, a copy that only waits for a key parks for it.
+#[test]
+fn blocked_wait_parks() {
+    let key = BucketKeyRef::new(Ulid::from_parts(70, 70), 2);
+    let waiting = Ok(ReplicationSuboperationResult::AwaitingKey(key));
+    let (mut op, _) = ended_window(&scope_resume(), waiting);
+    let blocked = IoResult::Child(ChildOutcome::new(Err::<(), _>(IoError::Unfinished)));
+    let Ok(Next::Done(result)) = op.next(blocked) else {
+        panic!("the copy ends");
+    };
+    assert!(!result.resumes);
+    assert_eq!(result.awaiting, vec![key]);
 }
 
 #[test]

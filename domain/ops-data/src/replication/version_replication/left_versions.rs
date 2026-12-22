@@ -92,7 +92,7 @@ impl Operation for MovePlaceOperation {
         for (job, stored) in jobs {
             if let Some(queued) = &stored[0] {
                 // Another request may fail for good, so the copy keeps its place and tries again.
-                if foreign(queued, &job.2) || stored[1].is_some() != consent.is_some() {
+                if foreign(queued, &job.2) || stored[1] != *consent {
                     return Err(IoError::Unfinished);
                 }
                 continue;
