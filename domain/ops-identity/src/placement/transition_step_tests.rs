@@ -1179,6 +1179,236 @@ fn handing_config(
     (document, placement)
 }
 
+/// A hand over of the bucket whose two old holders each wrote the first operation of its topic.
+struct Fork {
+    config: RealmConfigDocument,
+    placement: PlacementRef,
+    topic: irokle::TopicId,
+    winner: Arc<Holder>,
+    loser: Arc<Holder>,
+    target: Arc<Holder>,
+    _root: tempfile::TempDir,
+}
+
+impl Fork {
+    /// Old holders that never met, with one document each: events 51 and 52.
+    async fn open(realm_seed: u8) -> Self {
+        let root = tempdir().unwrap();
+        let realm_id = RealmId::from_bytes([realm_seed; 32]);
+        let mut old = [
+            Holder::spawn(root.path(), realm_id, 1).await,
+            Holder::spawn(root.path(), realm_id, 2).await,
+        ];
+        let target = Holder::spawn(root.path(), realm_id, 3).await;
+        let ids = old.each_ref().map(|holder| holder.id());
+        let (config, placement) = handing_config(realm_id, ids, target.id());
+        let topic = shard_topic_id(realm_id, &placement);
+        target.learn(&config).await;
+        for (index, holder) in old.iter().enumerate() {
+            holder.learn(&config).await;
+            let other = vec![ids[1 - index]];
+            (holder.net.ensure_sync_topics(&[topic], other).await).unwrap();
+            let event = authored(holder.id(), placement, 51 + index as u8);
+            holder.publish(vec![event]).await;
+        }
+        old.sort_by_key(|holder| holder.genesis(topic));
+        let [winner, loser] = old;
+        assert_ne!(winner.genesis(topic), loser.genesis(topic));
+        Self {
+            config,
+            placement,
+            topic,
+            winner,
+            loser,
+            target,
+            _root: root,
+        }
+    }
+
+    fn transition(&self) -> &PlacementTransition {
+        &self.config.placement_transitions[0]
+    }
+
+    fn nodes(&self) -> [&Holder; 3] {
+        [&self.winner, &self.loser, &self.target]
+    }
+
+    async fn learn(&self) {
+        for holder in self.nodes() {
+            holder.learn(&self.config).await;
+        }
+    }
+
+    /// Reports the fence of `holder` on the chain it has now, after the members as a pass does.
+    async fn fence(&mut self, holder: Arc<Holder>) {
+        holder.reconcile().await;
+        let (realm_id, placement) = (holder.realm_id, self.placement);
+        let step = BarrierStepOperation::new(realm_id, holder.id(), self.transition(), &placement);
+        let reported = drive(step, &holder.context).await.unwrap();
+        let StepPlan::Ready(RealmPlacementMutation::ReportBarrier { frontier, .. }) = reported
+        else {
+            panic!("the holder fences, got {reported:?}");
+        };
+        let barrier = aruna_core::structs::placement::transition::BucketBarrier {
+            bucket: 0,
+            reported_by: holder.id(),
+            frontier,
+        };
+        self.config.placement_transitions[0].barriers.push(barrier);
+    }
+
+    /// The old holders meet: the loser takes over the winning chain and keeps what it lost.
+    async fn heal(&self) {
+        let (winner, loser) = (&self.winner, &self.loser);
+        winner.net.add_peer_addr(loser.net.endpoint_addr()).await;
+        loser.net.add_peer_addr(winner.net.endpoint_addr()).await;
+        let healed = loser.net.sync_topic_peers(self.topic, vec![winner.id()]);
+        healed.await.expect("the old holders sync");
+        assert_eq!(loser.genesis(self.topic), winner.genesis(self.topic));
+        loser.evicted.notified().await;
+        assert!(loser.net.eviction_pending(&self.placement));
+    }
+
+    /// The new holder meets the old ones, joins the topic and pulls it.
+    async fn join(&self) {
+        let target = &self.target;
+        for holder in [&self.winner, &self.loser] {
+            holder.net.add_peer_addr(target.net.endpoint_addr()).await;
+            target.net.add_peer_addr(holder.net.endpoint_addr()).await;
+        }
+        self.learn().await;
+        for holder in self.nodes() {
+            holder.reconcile().await;
+        }
+    }
+
+    async fn prove(&self) -> StepPlan {
+        let (target, placement) = (&self.target, self.placement);
+        let (realm_id, id) = (target.realm_id, target.id());
+        let step = CompletionStepOperation::new(realm_id, id, self.transition(), &placement);
+        drive(step, &target.context).await.unwrap()
+    }
+
+    /// Lets the loser write its lost documents again, as rows of its outbox.
+    async fn replay(&self) {
+        self.loser.evictions.add_permits(1);
+        while self.loser.net.eviction_pending(&self.placement) {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn drain(&self) -> StepPlan {
+        let (loser, placement) = (&self.loser, self.placement);
+        let (realm_id, id) = (loser.realm_id, loser.id());
+        let step = DrainStepOperation::new(realm_id, self.transition(), &placement, id);
+        drive(step, &loser.context).await.unwrap()
+    }
+
+    /// The new holder ends up with the documents of both chains on the one topic.
+    async fn sync_target(&self) {
+        let synced = self
+            .target
+            .net
+            .sync_topic_peers(self.topic, vec![self.loser.id()]);
+        synced.await.expect("the new holder syncs");
+        let both = [51, 52].map(|seed| Ulid::from_bytes([seed; 16]));
+        assert_eq!(self.target.events(self.topic), both.into_iter().collect());
+        assert_eq!(
+            self.target.genesis(self.topic),
+            self.winner.genesis(self.topic)
+        );
+    }
+
+    async fn shutdown(&self) {
+        for holder in self.nodes() {
+            holder.net.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn fork_recovers_proof() {
+    // One chain wins during the hand over. The new holder proves that chain up to both fences,
+    // and the loser reports its drain only after what it lost is on the topic again.
+    let mut fork = Fork::open(69).await;
+    fork.fence(fork.winner.clone()).await;
+    assert_eq!(fork.prove().await, StepPlan::Pending, "one fence is open");
+    fork.heal().await;
+    fork.fence(fork.loser.clone()).await;
+    fork.join().await;
+
+    let proved = fork.prove().await;
+    let StepPlan::Ready(RealmPlacementMutation::SubmitCompletion { proof, .. }) = proved else {
+        panic!("the new holder proves the bucket, got {proved:?}");
+    };
+    let mut required = irokle::ActorClock::default();
+    for barrier in &fork.transition().barriers {
+        required.merge(&postcard::from_bytes(&barrier.frontier).unwrap());
+    }
+    let chain = (fork.winner.net).shard_frontier_root(fork.topic, &required);
+    assert_eq!(proof.checkpoint_root, chain.unwrap());
+    let record = &mut fork.config.placement_transitions[0];
+    record.proofs.push(proof);
+    assert!(record.bucket_ready(0));
+    record.completed.push(BucketCompletion {
+        bucket: 0,
+        completed_at_ms: 1,
+    });
+    fork.config.placement_activations[0].activation_epoch = 2;
+    fork.config.placement_activations[0].candidate_map_epoch = 2;
+    fork.learn().await;
+
+    // The loser closes the fence first, then waits for the journal and for each replaced row.
+    assert_eq!(fork.drain().await, StepPlan::Pending, "the journal blocks");
+    let loser = &fork.loser;
+    let closed = closed_generation(&loser.context, loser.realm_id, &fork.placement).await;
+    assert_eq!(closed, 1);
+    fork.replay().await;
+    assert_eq!(fork.drain().await, StepPlan::Pending, "a new row blocks");
+    loser.deliver().await;
+    let reported = fork.drain().await;
+    assert!(
+        matches!(
+            reported,
+            StepPlan::Ready(RealmPlacementMutation::ReportDrained { bucket: 0, reported_by, .. })
+                if reported_by == loser.id()
+        ),
+        "got {reported:?}"
+    );
+    fork.sync_target().await;
+    fork.shutdown().await;
+}
+
+#[tokio::test]
+async fn lost_fence_holds() {
+    // The loser fenced before its chain lost, so its fence counts operations the winning chain
+    // does not have. No proof passes it, also with every document of both chains in place.
+    let mut fork = Fork::open(71).await;
+    fork.fence(fork.winner.clone()).await;
+    fork.fence(fork.loser.clone()).await;
+    fork.heal().await;
+    fork.replay().await;
+    fork.loser.deliver().await;
+    fork.join().await;
+    fork.sync_target().await;
+
+    let unproved = fork.prove().await;
+    assert!(
+        matches!(
+            unproved,
+            StepPlan::Stalled(RealmPlacementMutation::ReportStall { bucket: 0, .. })
+        ),
+        "got {unproved:?}"
+    );
+    let node = fork.target.net.document_sync_node();
+    let clock = node.storage().actor_clock(&fork.topic).unwrap();
+    let lost = &fork.transition().barriers[1];
+    let fenced = postcard::from_bytes::<irokle::ActorClock>(&lost.frontier).unwrap();
+    assert!(!clock.dominates(&fenced));
+    assert!(!fork.transition().bucket_ready(0));
+    fork.shutdown().await;
+}
+
 #[tokio::test]
 async fn returned_holder_heals() {
     // A cutover took the bucket from a holder and a later one gave it back before its drain was
