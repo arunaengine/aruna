@@ -403,10 +403,8 @@ impl SweepUploadsOperation {
             upload_id,
             now_ms: self.now_ms,
         });
-        // The scan only sees when an upload began; its transaction judges the newest part.
-        if record.status == MultipartUploadStatus::Open {
-            abort = abort.only_idle(OPEN_TTL_MS);
-        }
+        // The scan may be stale; the transaction judges the newest part of an open upload.
+        abort = abort.only_idle(OPEN_TTL_MS);
         // An abort is transactional, so finishing one that stopped midway is safe to repeat.
         // The status is checked again in that transaction: this scan may be stale.
         if record.status == MultipartUploadStatus::Aborting {

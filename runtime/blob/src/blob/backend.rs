@@ -794,7 +794,7 @@ impl BlobHandler {
     /// before the index or from under a lower limit. Runs at startup before any write, so it
     /// needs no transaction; rewriting an existing row changes nothing.
     pub(super) async fn backfill_free_index(&self) -> Result<(), BlobError> {
-        for (name, entry) in self.registry.entries() {
+        for (name, entry) in self.registry.entries().filter(|(_, entry)| !entry.retired) {
             if entry.config.max_bucket_size.is_none() || fixed_bucket(&entry.config)?.is_some() {
                 continue;
             }

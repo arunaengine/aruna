@@ -29,8 +29,9 @@ pub(super) async fn open_registry(
                     backend = %name,
                     root = %implicit.root,
                     "Stored files use the backend `{name}`, which backends.toml does not name. \
-                     They stay readable, but no new file is stored there. Add \
-                     [backend.{name}] with type \"filesystem\" and this root to backends.toml"
+                     Those in this root stay readable, but none is added or deleted there. Add \
+                     [backend.{name}] with its former settings to backends.toml. Without an \
+                     earlier backends.toml that is type \"filesystem\" and this root"
                 );
                 registry = registry.with_retired(&name, implicit.clone());
             }

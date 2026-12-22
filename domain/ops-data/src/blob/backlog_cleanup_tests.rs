@@ -821,6 +821,8 @@ fn sweep_reaches_later() {
             matches!(turn, Ok(Next::Call(IoCall::Child(_)))),
             "every stale upload is tried"
         );
+        // One reopened since this scan is judged by its newest part, so each abort asks for it.
+        assert!(format!("{turn:?}").contains("idle_ms: Some"));
         turn = sweep.next(failed());
     }
     let Ok(Next::Call(IoCall::Page { space, after, .. })) = turn else {

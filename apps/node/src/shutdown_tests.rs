@@ -6,6 +6,12 @@ use super::*;
 use aruna_core::effects::StorageEffect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
+use aruna_core::structs::execution::job::identity::{JobId, JobState};
+use aruna_core::structs::execution::job::input::JobPayload;
+use aruna_core::structs::execution::job::local::JobRecord;
+use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::user::id::UserId;
+use aruna_test_harness::jobs::{claim_job, insert_job, read_job_record};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::tempdir;
 
@@ -117,6 +123,29 @@ fn task_reserves_abort() {
         Duration::from_secs(3)
     );
     assert_eq!(task_drain_budget(Duration::from_secs(1)), Duration::ZERO);
+}
+
+// A stop with no time left to wait for a job still hands its lease back.
+#[tokio::test]
+async fn stop_returns_leases() {
+    let dir = tempdir().expect("temp dir");
+    let mut sequence = node_shutdown(Shutdown::new(), open_storage(&dir));
+    sequence.grace = TAIL_RESERVE;
+    let context = sequence.driver_ctx.clone();
+    let node_id = iroh::SecretKey::from_bytes(&[3; 32]).public();
+    let (job_id, realm) = (JobId::from_bytes([1; 16]), RealmId::from_bytes([1; 32]));
+    let payload = JobPayload::WriteRunCrate { for_job: job_id };
+    let record = JobRecord::new(job_id, payload, UserId::nil(realm), node_id, 1, 1, None);
+    insert_job(&context, &record).await.unwrap();
+    claim_job(&context, job_id, node_id, 1).await.unwrap();
+    let claimed = read_job_record(&context, job_id, None).await.unwrap();
+    // The slot is never given back, like that of a job that ignores the stop.
+    (sequence.jobs_runtime).admit(&claimed.unwrap(), 1, |_| unreachable!("still admitting"));
+
+    sequence.run().await;
+
+    let stored = read_job_record(&context, job_id, None).await.unwrap();
+    assert_eq!(stored.unwrap().state, JobState::Queued);
 }
 
 // At the smallest configured grace every protected phase still gets its

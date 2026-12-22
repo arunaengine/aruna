@@ -42,17 +42,15 @@ use crate::types::{Key, KeySpace, Value};
 /// A row to write: key space, key and value.
 pub type Row = (KeySpace, Key, Value);
 
-/// Refuses a change to a group whose deletion is pending or done.
-pub fn group_fence(rows: &mut PlanRows, group_id: Ulid) -> Step<()> {
+/// Whether the group is deleted for good; a change to one whose deletion is pending waits.
+pub fn group_fence(rows: &mut PlanRows, group_id: Ulid) -> Step<bool> {
     let value = rows.read(GROUP_DELETE_KEYSPACE, group_id.to_bytes().to_vec())?;
     match check_group_write(value.as_deref()) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(false),
         Err(GroupWriteError::Frozen) => {
             Err(ApplyError::Deferred("group deletion is pending".to_string()).into())
         }
-        Err(GroupWriteError::Deleted) => {
-            Err(ApplyError::Invalid("group has been deleted".to_string()).into())
-        }
+        Err(GroupWriteError::Deleted) => Ok(true),
         Err(error) => Err(ApplyError::Storage(crate::errors::StorageError::ReadError(
             error.to_string(),
         ))
@@ -94,6 +92,9 @@ impl RowPlan for RegistryUpsertPlan {
                 .and_then(|value| postcard::from_bytes::<MetadataRegistryRecord>(&value).ok());
             let deletes = registry_delete_entries(stale.as_ref().unwrap_or(record));
             return Ok(Planned::changes(accepted, deletes, Vec::new()));
+        }
+        if group_fence(rows, record.group_id)? {
+            return Ok(Planned::output(accepted));
         }
         match placement_fence(rows, record)? {
             PlacementOutcome::Accepted(()) => {}
@@ -350,8 +351,10 @@ fn policy_merge(
     rows: &mut PlanRows,
     incoming: &PlacementPolicyDocument,
 ) -> Step<Result<Option<PlacementPolicyDocument>, ()>> {
-    if let Some(group_id) = incoming.policy.owner_group_id {
-        group_fence(rows, group_id)?;
+    if let Some(group_id) = incoming.policy.owner_group_id
+        && group_fence(rows, group_id)?
+    {
+        return Ok(Ok(None));
     }
     let target = placement_policy_target(incoming.policy_id());
     let Some(local) = rows.read(target.storage_keyspace(), target.storage_key())? else {
@@ -533,7 +536,7 @@ fn delete_record(rows: &mut PlanRows, document_id: Ulid) -> Step<Option<Metadata
     })
 }
 
-/// Whether a stored delete or graph tombstone fences this event out.
+/// Whether a stored delete, a graph tombstone or the deletion of its group fences this event out.
 pub fn create_fence(rows: &mut PlanRows, event: &MetadataEventRecord) -> Step<bool> {
     let fenced = match delete_record(rows, event.record.document_id)? {
         Some(delete) => event.event_id <= delete.deleted_after_id,
@@ -542,7 +545,7 @@ pub fn create_fence(rows: &mut PlanRows, event: &MetadataEventRecord) -> Step<bo
         }
     };
     if !fenced {
-        group_fence(rows, event.record.group_id)?;
+        return group_fence(rows, event.record.group_id);
     }
     Ok(fenced)
 }
@@ -581,12 +584,11 @@ fn registry_cleanup(
     Ok(registry_delete_entries(&record))
 }
 
-/// Fences a registry record by its group and the placement of its document.
+/// Fences a registry record by the placement of its document.
 pub fn placement_fence(
     rows: &mut PlanRows,
     record: &MetadataRegistryRecord,
 ) -> Step<PlacementOutcome<()>> {
-    group_fence(rows, record.group_id)?;
     Ok(
         match derive_placement(
             rows,

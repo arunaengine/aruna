@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::job_calls::insert_job;
 use crate::job_calls::set_cancel_requested;
-use crate::job_calls::{claim_job, read_job_record};
+use crate::job_calls::{claim_job, read_job_record, transition_to_running};
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::id::NodeId;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
@@ -21,6 +21,7 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::user::id::UserId;
 use aruna_ops_identity::queue_backoff::RETRY_MAX_MS;
 use aruna_ops_work::jobs::drain::{DrainJobsOperation, JobClassBudget};
+use aruna_ops_work::jobs::store::job_calls::ClaimOutcome;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_runner::testing::test_context;
@@ -158,7 +159,7 @@ async fn drive_until_terminal(
     Ok(())
 }
 
-/// Simulates a crash mid-flight: claims two jobs, flags one for cancellation, leaves
+/// Simulates a crash mid-flight: starts two jobs, flags one for cancellation, leaves
 /// partial-state markers, flushes, and exits without running destructors.
 #[tokio::test]
 #[ignore = "spawned by restart_recovers_jobs"]
@@ -176,10 +177,10 @@ async fn restart_recovery_child() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let context = test_context(storage.clone());
 
-    seed_claimed(&context, probe(job_a(), 3, 0, marker_a.to_str().unwrap())).await;
+    seed_running(&context, probe(job_a(), 3, 0, marker_a.to_str().unwrap())).await;
     std::fs::write(&marker_a, b"partial")?;
 
-    seed_claimed(
+    seed_running(
         &context,
         probe(job_b(), 100, 10, marker_b.to_str().unwrap()),
     )
@@ -191,10 +192,14 @@ async fn restart_recovery_child() -> Result<(), Box<dyn std::error::Error>> {
     std::process::exit(0);
 }
 
-async fn seed_claimed(storage: &DriverContext, mut record: JobRecord) {
-    record.has_run = true;
+async fn seed_running(storage: &DriverContext, record: JobRecord) {
     insert_job(storage, &record).await.unwrap();
-    claim_job(storage, record.job_id, node_id(1), 1)
+    let claimed = claim_job(storage, record.job_id, node_id(1), 1).await;
+    let Ok(ClaimOutcome::Claimed(claimed)) = claimed else {
+        panic!("the job is claimed: {claimed:?}");
+    };
+    let token = claimed.claim.unwrap().claim_token;
+    transition_to_running(storage, record.job_id, token, 1)
         .await
         .unwrap();
 }

@@ -375,7 +375,7 @@ fn retired_takes_nothing() {
         .with_quota("local", Some(5))
         .with_retired("default");
     assert_eq!(catalog.capacity(), Some(5));
-    assert!(catalog.cleanup_of("default").is_some());
+    assert_eq!(catalog.cleanup_of("default"), None);
     let named = RoutingSnapshot::new(Ulid::from_bytes([1u8; 16]), catalog)
         .with_bucket_rules(vec![rule("a/", false, "default")]);
     let default = BackendRef::node_default();

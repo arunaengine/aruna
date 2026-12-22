@@ -14,7 +14,7 @@ use super::handle::{EffectHandle, StorageReceivers, cleanup_effect, effect_txn_i
 use super::hot_cache::Row;
 use super::persistence::FjallPersistPolicy;
 use super::telemetry::storage_event_kind;
-use super::worker::{FjallStorage, SlowQueueAggregator};
+use super::worker::{FjallStorage, SlowQueueAggregator, Txn};
 
 /// Bulk effects one turn takes when the first of them is a commit that waits for the disk.
 const BULK_GROUP: usize = 32;
@@ -26,10 +26,6 @@ const COMMIT: &str = "commit_transaction";
 pub(super) struct Unsynced {
     pub(super) rows: Vec<Vec<Row>>,
     pub(super) config: bool,
-}
-
-fn is_commit(effect: &StorageEffect) -> bool {
-    matches!(effect, StorageEffect::CommitTransaction { .. })
 }
 
 impl FjallStorage {
@@ -46,15 +42,18 @@ impl FjallStorage {
         pending: Vec<EffectHandle>,
         slow_queue: &mut SlowQueueAggregator,
     ) -> Vec<EffectHandle> {
-        let commits = pending.iter().filter(|item| is_commit(&item.0)).count();
-        if !self.syncs_commits() || commits < 2 {
+        let commits = pending.iter().filter(|item| self.opens_group(&item.0));
+        let commits = commits.count();
+        if commits < 2 {
             return pending;
         }
         let mut seen = HashSet::new();
         let (mut group, mut rest) = (Vec::with_capacity(commits), Vec::new());
         for item in pending {
             match effect_txn_id(&item.0) {
-                Some(txn_id) if is_commit(&item.0) && !seen.contains(&txn_id) => group.push(item),
+                Some(txn_id) if self.opens_group(&item.0) && !seen.contains(&txn_id) => {
+                    group.push(item)
+                }
                 txn_id => {
                     seen.extend(txn_id);
                     rest.push(item);
@@ -88,7 +87,10 @@ impl FjallStorage {
     }
 
     pub(super) fn opens_group(&self, effect: &StorageEffect) -> bool {
-        self.syncs_commits() && is_commit(effect)
+        // The end of a read transaction needs no sync.
+        self.syncs_commits()
+            && matches!(effect, StorageEffect::CommitTransaction { txn_id }
+                if matches!(self.txns.get(txn_id), Some(Txn::Write(_))))
     }
 
     /// Commits each transaction in turn without a sync, syncs the journal once and then answers.

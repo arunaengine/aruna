@@ -153,7 +153,8 @@ impl OutboundHandle {
                 result: self.inner.connections.send(*call).await,
             },
             OutboundEffect::Dns(query) => {
-                let resolver = (self.inner.resolver).get_or_init(iroh::dns::DnsResolver::new);
+                let resolver =
+                    (self.inner.resolver).get_or_init(|| dns::resolver(&self.inner.roots));
                 OutboundEvent::DnsAnswered {
                     result: Ok(dns::lookup(resolver, *query).await),
                 }

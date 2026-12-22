@@ -492,20 +492,16 @@ impl Topology {
             .expect("some Management node leads a bucket")
     }
 
-    /// A node that holds a job family shard, as each workflow run needs. Node keys are random, so
-    /// with one replica a given node may hold none.
-    pub fn family_node(&self) -> &TestNode {
+    /// The nodes that hold the first job family shard. A node that starts a workflow run holds
+    /// one; node keys are random, so another node may hold none.
+    pub fn family_nodes(&self) -> Vec<&TestNode> {
         let strategy = (self.config.strategy(&self.config.family_strategy_id))
             .expect("the realm places job families");
         let holders = self.holders(&PlacementRef {
             strategy_id: strategy.strategy_id,
             shard: 0,
         });
-        (self
-            .nodes
-            .iter()
-            .find(|node| holders.contains(&node.node_id())))
-        .expect("some node holds the first shard")
+        holders.into_iter().map(|node| self.find(node)).collect()
     }
 
     /// Rank-ordered holders of `placement`, exactly as every node derives them.

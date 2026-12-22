@@ -302,10 +302,15 @@ async fn replicates_workflow_run() -> TestResult<()> {
     let other_user = UserId::local(Ulid::generate(), realm.realm_id);
     realm.grant_group_user(group_id, other_user).await?;
 
-    let coord = realm.node(0);
+    // Both nodes start a run. Two of the three nodes keep the group's records, so one of these two
+    // does; the other one coordinates.
+    let mut pair = realm.family_nodes();
+    if !record_holders(&realm.config, group_id, pair[0].node_id()).contains(&pair[1].node_id()) {
+        pair.reverse();
+    }
+    let (coord, surviving) = (pair[0], pair[1]);
     let holders = record_holders(&realm.config, group_id, coord.node_id());
-    assert!(!holders.is_empty(), "group has remote record holders");
-    let surviving = realm.find(holders[0]);
+    assert!(holders.contains(&surviving.node_id()), "{holders:?}");
 
     let (coord_ctx, _) = attach_host(coord, Value::Null);
     let (surviving_ctx, surviving_sent) = attach_host(surviving, Value::Null);
