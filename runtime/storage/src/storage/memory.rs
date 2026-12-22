@@ -89,6 +89,11 @@ impl MemoryStorage {
         }
     }
 
+    /// How many handles share the store of `handle`; work that still runs holds one.
+    pub fn holders(handle: &StorageHandle) -> usize {
+        handle.memory.as_ref().map_or(0, Arc::strong_count)
+    }
+
     /// Every committed row of `handle`.
     pub fn rows(handle: &StorageHandle) -> BTreeMap<(&'static str, ByteView), ByteView> {
         (handle.memory.as_ref())

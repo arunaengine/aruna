@@ -8,7 +8,6 @@ use std::fmt;
 use std::future::Future;
 use std::path::Path;
 
-use aruna_core::effects::StorageEffect;
 use aruna_storage::storage::faults::{Fault, WatchedCall};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
@@ -103,12 +102,14 @@ async fn run_case(
     let storage = MemoryStorage::open();
     let (calls, answer) = run_alone(async || {
         let context = scenario.context(storage.clone(), files.path()).await;
+        let idle = MemoryStorage::holders(&storage);
         scenario.seed(&context).await;
+        settle(&storage, idle).await;
         MemoryStorage::watch(&storage, armed);
         let mut answer = None;
         let action = async {
             answer = Some(scenario.act(&context).await);
-            settle(&storage).await;
+            settle(&storage, idle).await;
         };
         tokio::select! {
             () = action => {}
@@ -125,9 +126,12 @@ async fn run_case(
     };
     MemoryStorage::watch(&storage, None);
     let context = scenario.context(storage.clone(), files.path()).await;
+    let idle = MemoryStorage::holders(&storage);
     scenario.recover(&context).await;
+    settle(&storage, idle).await;
     let recovered = MemoryStorage::rows(&storage);
     scenario.recover(&context).await;
+    settle(&storage, idle).await;
     let again = MemoryStorage::rows(&storage);
 
     let mut problems = Vec::new();
@@ -166,16 +170,10 @@ fn run_alone<T: Send>(work: impl AsyncFnOnce() -> T + Send) -> T {
     done.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-/// The store repeats a commit nobody heard of behind the calls that follow, so any call lets it
-/// settle; a crash leaves nothing to repeat.
-async fn settle(storage: &StorageHandle) {
-    for _ in 0..storage.pending_transactions() {
-        let read = StorageEffect::Read {
-            key_space: "node_state",
-            key: Vec::new().into(),
-            txn_id: None,
-        };
-        storage.send_storage_effect(read).await;
+/// Waits for the work a call left in the background; each such task holds the store.
+async fn settle(storage: &StorageHandle, idle: usize) {
+    while MemoryStorage::holders(storage) > idle {
+        tokio::task::yield_now().await;
     }
 }
 
