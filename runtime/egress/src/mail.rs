@@ -85,7 +85,7 @@ impl MailSender for SmtpMailer {
     }
 }
 
-/// TLS to `host` that trusts the system list and `roots`.
+/// TLS to `host` that trusts the CA list built into the node and `roots`.
 fn smtp_trust(host: &str, roots: &ExtraRoots) -> Result<TlsParameters, String> {
     (roots.parsed(|der| Certificate::from_der(der.to_vec())))
         .and_then(|roots| {

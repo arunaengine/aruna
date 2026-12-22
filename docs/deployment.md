@@ -234,10 +234,10 @@ trust with that reach.
 
 The node checks the certificate of every TLS server it connects to, such as the OIDC provider,
 external S3 storage, Zenodo or InvenioRDM, other nodes of the realm and the SMTP server of the realm
-email profile. It trusts the system CA list, which is the Debian list in the image. Iroh relays use a
-list built into the node instead. `HTTPS_CA_PATH` changes neither list; it only completes the chain of
-the node's own certificate. When one of these servers has a certificate from a private CA, the
-connection fails. For the OIDC provider, every sign-in is rejected with `401` and the node logs
+email profile. It trusts the system CA list, which is the Debian list in the image. Mail and the iroh
+relays use a list built into the node instead. `HTTPS_CA_PATH` changes neither list; it only completes
+the chain of the node's own certificate. When one of these servers has a certificate from a private
+CA, the connection fails. For the OIDC provider, every sign-in is rejected with `401` and the node logs
 `invalid peer certificate: UnknownIssuer`.
 
 To trust your own root as well, create `/srv/aruna/ca`, put the root certificate in it as a PEM

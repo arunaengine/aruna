@@ -236,8 +236,8 @@ lettre = { version = "0.11.26", default-features = false, features = [
     "builder",
     "ring",
     "smtp-transport",
-    "rustls-platform-verifier",
     "tokio1-rustls",
+    "webpki-roots",
 ] }
 lru = "0.19.2"
 md-5 = "0.11.0"
