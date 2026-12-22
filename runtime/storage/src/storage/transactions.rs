@@ -15,7 +15,7 @@ use aruna_core::structs::storage::usage::{
     BucketCounters, BucketDelta, CounterShortfall, USAGE_SHADOW_PREFIX, UsageCounters, UsageDelta,
 };
 use byteview::ByteView;
-use fjall::{PersistMode, Readable};
+use commonstorage::{Durability, Error, Readable, WriteTransaction};
 use tracing::warn;
 use ulid::Ulid;
 
@@ -112,13 +112,13 @@ impl FjallStorage {
     fn stage_usage(
         &mut self,
         txn_id: Ulid,
-        txn: &mut fjall::OptimisticWriteTx,
+        txn: &mut WriteTransaction,
     ) -> Result<(), StorageError> {
         let Some(mut pending) = self.txn_usage.remove(&txn_id) else {
             return Ok(());
         };
         shadow_copies(&self.usage_shadow, &mut pending)?;
-        let snapshot = self.store.db.read_tx();
+        let snapshot = self.store.db.snapshot();
         for ((key_space, key), change) in pending {
             let keyspace = self.store.resolve_keyspace(key_space)?;
             let stored = snapshot
@@ -143,13 +143,12 @@ impl FjallStorage {
         };
 
         let txn = if read {
-            Txn::Read(self.store.db.read_tx())
+            Txn::Read(self.store.db.snapshot())
         } else {
-            match self.store.db.write_tx() {
-                Ok(txn) => Txn::Write(Arc::new(
-                    txn.durability(Some(persist_mode(self.persist_policy))),
-                )),
-                Err(_) => {
+            match self.store.db.transaction() {
+                Ok(txn) => Txn::Write(Arc::new(txn.durability(persist_mode(self.persist_policy)))),
+                Err(error) => {
+                    self.metrics.refuse_writes(&self.store.db, &error);
                     self.transaction_cleanup.lock().remove(&txn_id);
                     return StorageEvent::Error {
                         error: StorageError::TransactionConflict,
@@ -219,7 +218,7 @@ impl FjallStorage {
                     return StorageEvent::Error { error };
                 }
                 if self.unsynced.is_some() {
-                    txn = txn.durability(Some(PersistMode::Buffer));
+                    txn = txn.durability(Durability::Buffer);
                 }
                 self.cache.begin(&cached);
                 let committed = txn.commit();
@@ -227,27 +226,33 @@ impl FjallStorage {
                     Some(unsynced) => unsynced.rows.push(cached),
                     None => self.cache.finish(&cached),
                 }
-                self.take_txn_deletes(txn_id, matches!(committed, Ok(Ok(()))));
+                self.take_txn_deletes(txn_id, committed.is_ok());
                 // An unknown outcome may still have committed.
-                if config_txn && !matches!(committed, Ok(Err(_))) {
+                if config_txn && !committed.as_ref().is_err_and(Error::is_unapplied) {
                     match &mut self.unsynced {
                         Some(unsynced) => unsynced.config = true,
                         None => self.note_config_change(),
                     }
                 }
                 match committed {
-                    Ok(Ok(())) => {
+                    Ok(()) => {
                         self.commits += 1;
                         StorageEvent::TransactionCommitted {
                             txn_id,
                             sequence: self.commits,
                         }
                     }
-                    Ok(Err(_)) => StorageEvent::Error {
+                    Err(error) if error.is_conflict() => StorageEvent::Error {
                         error: StorageError::TransactionConflict,
                     },
+                    Err(error) if error.is_unapplied() => {
+                        self.metrics.refuse_writes(&self.store.db, &error);
+                        let error = StorageError::WriteError(error.to_string());
+                        let error = StorageError::RolledBack(Box::new(error));
+                        StorageEvent::Error { error }
+                    }
                     Err(error) => {
-                        self.metrics.refuse_writes(&error);
+                        self.metrics.refuse_writes(&self.store.db, &error);
                         warn!(
                             event = "storage.transaction.commit_failed",
                             txn_id = %txn_id,
@@ -266,9 +271,9 @@ impl FjallStorage {
         }
     }
 
-    /// Sweeps the keyspaces once journals pile up, as Fjall waits on any that compacted away.
+    /// Asks for a sweep once write log files pile up.
     pub(super) fn check_journals(&mut self) {
-        let (due, swept) = sweep_due(self.store.db.journal_count(), self.swept);
+        let (due, swept) = sweep_due(self.store.db.journal_files(), self.swept);
         self.swept = swept;
         if due {
             self.compactor.sweep(self.store.db.clone());
@@ -288,7 +293,7 @@ impl FjallStorage {
         let deletes = std::mem::take(total);
         match self.store.resolve_keyspace(key_space) {
             Ok(keyspace) => {
-                let disk_space = AsRef::<fjall::Keyspace>::as_ref(&keyspace).disk_space();
+                let disk_space = keyspace.disk_bytes();
                 if !compactable(disk_space) {
                     tracing::debug!(
                         event = "storage.keyspace.compact_skipped",
@@ -299,8 +304,7 @@ impl FjallStorage {
                     );
                     return;
                 }
-                self.compactor
-                    .submit(key_space, deletes, self.store.db.clone(), keyspace);
+                self.compactor.submit(key_space, deletes, keyspace);
             }
             Err(error) => warn!(
                 event = "storage.keyspace.compact_failed",

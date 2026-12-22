@@ -990,7 +990,7 @@ impl Committed {
         }
     }
 
-    /// Drops every live row of a keyspace outside optimistic conflict tracking; like Fjall, a
+    /// Drops every live row of a keyspace outside optimistic conflict tracking; as on disk, a
     /// snapshot from `floor` on still reads the old rows, and closed delete histories are pruned.
     fn clear(&mut self, key_space: &str, floor: u64) {
         let Some(space) = self.spaces.get_mut(key_space) else {

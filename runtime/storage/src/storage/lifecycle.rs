@@ -1,4 +1,4 @@
-//! Opens the fjall database, spawns the read and bulk pools, and builds the storage handle.
+//! Opens the node database, spawns the read and bulk pools, and builds the storage handle.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use fjall::OptimisticTxDatabase;
+use commonstorage::{Database, DatabaseKind, OpenOptions};
 
 use crate::compaction::Compactor;
 use crate::errors::StorageLibError;
@@ -32,8 +32,8 @@ impl FjallStorage {
 
     #[doc(hidden)]
     pub fn open_test(path: &str) -> Result<StorageHandle, StorageLibError> {
-        let policy = FjallPersistPolicy::default();
-        Self::open_pools(path, policy, CACHE_BYTES, SLOW_CALL, (1, 1))
+        let (kind, policy) = (DatabaseKind::Fjall, FjallPersistPolicy::default());
+        Self::open_pools(kind, path, policy, CACHE_BYTES, SLOW_CALL, (1, 1))
     }
 
     #[tracing::instrument(
@@ -64,25 +64,34 @@ impl FjallStorage {
         cache_bytes: u64,
         slow_after: Duration,
     ) -> Result<StorageHandle, StorageLibError> {
+        Self::open_database(DatabaseKind::Fjall, path, policy, cache_bytes, slow_after)
+    }
+
+    /// Opens the database of `kind` in `path`, which must not hold a database of another kind.
+    pub fn open_database(
+        kind: DatabaseKind,
+        path: &str,
+        policy: FjallPersistPolicy,
+        cache_bytes: u64,
+        slow_after: Duration,
+    ) -> Result<StorageHandle, StorageLibError> {
         let pools = (read_pool_threads(), BULK_POOL_THREADS);
-        Self::open_pools(path, policy, cache_bytes, slow_after, pools)
+        Self::open_pools(kind, path, policy, cache_bytes, slow_after, pools)
     }
 
     fn open_pools(
+        kind: DatabaseKind,
         path: &str,
         policy: FjallPersistPolicy,
         cache_bytes: u64,
         slow_after: Duration,
         pools: (usize, usize),
     ) -> Result<StorageHandle, StorageLibError> {
-        let db = OptimisticTxDatabase::builder(path)
-            .manual_journal_persist(true)
-            .cache_size(cache_bytes)
-            .open()?;
+        let db = Database::open(kind, path, OpenOptions::new().cache_bytes(cache_bytes))?;
 
         let (mut sender, receivers) = StorageHandle::new();
         sender.cache = Some(Arc::new(HotCache::default()));
-        let database = db.inner().clone();
+        let database = db.clone();
         let _ = sender
             .database
             .set(OpenDatabase(Arc::new(move || database.clone())));
@@ -124,7 +133,10 @@ impl FjallStorage {
         slow_after: Duration,
         (read_threads, bulk_threads): (usize, usize),
     ) -> Self {
-        let compactor = Compactor::spawn();
+        let compactor = match store.db.strengths().deletes_in_place {
+            true => Compactor::idle(),
+            false => Compactor::spawn(),
+        };
         let slow_calls = Arc::new(SlowCalls::new(slow_after));
         let (read_pool, mut pool_threads) = spawn_read_pool(
             store.clone(),

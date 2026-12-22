@@ -9,11 +9,13 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use aruna_core::telemetry::{LatencyAggregator, duration_ms};
+use commonstorage::{Database, Error};
 use tokio::sync::Notify;
 use tracing::error;
 
-/// A commit may honestly wait while Fjall compacts 30 tables of 64 MiB: 2 GiB read and written
-/// again take over 7 minutes at 10 MB/s. One fsync takes seconds, so no slow disk needs longer.
+/// A commit may honestly wait while the database compacts 30 tables of 64 MiB: 2 GiB read and
+/// written again take over 7 minutes at 10 MB/s. One fsync takes seconds, so no slow disk needs
+/// longer.
 pub(super) const STUCK_AFTER: Duration = Duration::from_secs(10 * 60);
 
 // Unbiased queue-wait vs service histograms for every storage effect, keyed
@@ -49,7 +51,7 @@ pub(super) struct StorageMetrics {
     pub(super) failed_total: AtomicU64,
     pub(super) in_flight: AtomicU64,
     pub(super) channel_closed: Arc<AtomicBool>,
-    /// Latched by the first failed commit or persist: fjall then refuses writes until it reopens.
+    /// Latched once the database refuses writes until it reopens, as after a failed commit.
     pub(super) writes_refused: AtomicBool,
     pub(super) call_clock: CallClock,
     pub(super) closed: AtomicBool,
@@ -70,8 +72,9 @@ pub(super) struct StorageMetrics {
 }
 
 impl StorageMetrics {
-    pub(super) fn refuse_writes(&self, error: &fjall::Error) {
-        if !self.writes_refused.swap(true, Ordering::Relaxed) {
+    /// Latches the refusal once `database` takes no writes after `error`; others change nothing.
+    pub(super) fn refuse_writes(&self, database: &Database, error: &Error) {
+        if database.is_refused() && !self.writes_refused.swap(true, Ordering::Relaxed) {
             error!(
                 event = "storage.writes.refused",
                 error = %error,

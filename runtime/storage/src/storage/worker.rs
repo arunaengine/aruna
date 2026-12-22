@@ -17,9 +17,11 @@ use aruna_core::keyspaces::{NODE_VAULT_KEYSPACE, REALM_CONFIG_KEYSPACE, prefix_u
 use aruna_core::persistence::SLOW_CALL;
 use aruna_core::telemetry::duration_ms;
 use byteview::ByteView;
+use commonstorage::{
+    Database, Keyspace, KeyspaceOptions, Readable, Row, Snapshot, WriteTransaction,
+};
 use crossfire::select::Select;
 use crossfire::{RecvError, TryRecvError, TrySendError, mpmc};
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
 use tracing::warn;
 use ulid::Ulid;
 
@@ -40,8 +42,8 @@ use crate::compaction::{Compactor, CompactorHandle};
 /// An open transaction; a read pool thread holds a clone while it reads in it.
 #[derive(Clone)]
 pub(super) enum Txn {
-    Read(fjall::Snapshot),
-    Write(Arc<fjall::OptimisticWriteTx>),
+    Read(Snapshot),
+    Write(Arc<WriteTransaction>),
 }
 type PageResult = (Vec<(ByteView, ByteView)>, Option<ByteView>);
 /// The lower and upper key bound of a scan.
@@ -120,27 +122,24 @@ pub(super) fn read_pool_threads() -> usize {
 
 #[derive(Clone)]
 pub(super) struct Store {
-    pub(super) db: OptimisticTxDatabase,
-    pub(super) keyspaces: Arc<RwLock<HashMap<String, OptimisticTxKeyspace>>>,
+    pub(super) db: Database,
+    pub(super) keyspaces: Arc<RwLock<HashMap<String, Keyspace>>>,
 }
 
 impl Store {
-    pub(super) fn new(db: OptimisticTxDatabase) -> Self {
+    pub(super) fn new(db: Database) -> Self {
         Self {
             db,
             keyspaces: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    pub(super) fn resolve_keyspace(
-        &self,
-        name: &str,
-    ) -> Result<OptimisticTxKeyspace, StorageError> {
+    pub(super) fn resolve_keyspace(&self, name: &str) -> Result<Keyspace, StorageError> {
         if let Some(ks) = self.keyspaces.read().get(name) {
             return Ok(ks.clone());
         }
 
-        match self.db.keyspace(name, KeyspaceCreateOptions::default) {
+        match self.db.keyspace(name, KeyspaceOptions::default()) {
             Ok(ks) => {
                 let mut keyspaces = self.keyspaces.write();
                 Ok(keyspaces
@@ -153,16 +152,14 @@ impl Store {
     }
 
     /// Finds a keyspace without creating it; a read outside a write transaction sees none as empty.
-    pub(super) fn existing_keyspace(
-        &self,
-        name: &str,
-    ) -> Result<Option<OptimisticTxKeyspace>, StorageError> {
+    pub(super) fn existing_keyspace(&self, name: &str) -> Result<Option<Keyspace>, StorageError> {
         if let Some(ks) = self.keyspaces.read().get(name) {
             return Ok(Some(ks.clone()));
         }
         match self.db.keyspace_exists(name) {
-            true => self.resolve_keyspace(name).map(Some),
-            false => Ok(None),
+            Ok(true) => self.resolve_keyspace(name).map(Some),
+            Ok(false) => Ok(None),
+            Err(error) => Err(StorageError::KeyspaceError(error.to_string())),
         }
     }
 }
@@ -733,7 +730,7 @@ impl FjallStorage {
     /// Stages one member in the group's `tx`.
     fn apply_group_member(
         &self,
-        tx: &mut fjall::OptimisticWriteTx,
+        tx: &mut WriteTransaction,
         effect: &StorageEffect,
     ) -> Result<StorageEvent, StorageError> {
         match effect {
@@ -798,17 +795,10 @@ impl FjallStorage {
         }
     }
 }
-pub(super) fn store_read(
-    store: &Store,
-    keyspace: OptimisticTxKeyspace,
-    key: ByteView,
-) -> StorageEvent {
-    let snapshot = store.db.read_tx();
+pub(super) fn store_read(store: &Store, keyspace: Keyspace, key: ByteView) -> StorageEvent {
+    let snapshot = store.db.snapshot();
     match snapshot.get(&keyspace, &key) {
-        Ok(value_opt) => StorageEvent::ReadResult {
-            key,
-            value: value_opt.map(|v| v.into()),
-        },
+        Ok(value) => StorageEvent::ReadResult { key, value },
         Err(error) => StorageEvent::Error {
             error: StorageError::ReadError(error.to_string()),
         },
@@ -833,7 +823,7 @@ fn read_keys<R: Readable>(
     reads: &[(&'static str, ByteView)],
     create: bool,
 ) -> Result<Vec<(ByteView, Option<ByteView>)>, StorageError> {
-    let mut resolved: HashMap<&str, Option<OptimisticTxKeyspace>> = HashMap::new();
+    let mut resolved: HashMap<&str, Option<Keyspace>> = HashMap::new();
     for (key_space, _) in reads {
         if let std::collections::hash_map::Entry::Vacant(slot) = resolved.entry(*key_space) {
             let keyspace = match create {
@@ -852,7 +842,7 @@ fn read_keys<R: Readable>(
                 None => Ok(None),
             }
             .map_err(|error| StorageError::ReadError(error.to_string()))?;
-            values.push((key.clone(), value.map(Into::into)));
+            values.push((key.clone(), value));
         }
         return Ok(values);
     }
@@ -862,7 +852,7 @@ fn read_keys<R: Readable>(
             None => Ok(None),
         }
         .map_err(|error| StorageError::ReadError(error.to_string()))?;
-        values.push((key.clone(), value.map(Into::into)));
+        values.push((key.clone(), value));
     }
     Ok(values)
 }
@@ -871,13 +861,13 @@ pub(super) fn store_batch_read(
     store: &Store,
     reads: Vec<(&'static str, ByteView)>,
 ) -> StorageEvent {
-    let snapshot = store.db.read_tx();
+    let snapshot = store.db.snapshot();
     batch_read_with(store, &snapshot, reads, false)
 }
 
 pub(super) fn read_last_with<R: Readable>(
     reader: &R,
-    keyspace: &OptimisticTxKeyspace,
+    keyspace: &Keyspace,
     prefix: Option<&ByteView>,
 ) -> StorageEvent {
     let guard = match prefix {
@@ -898,8 +888,8 @@ pub(super) fn read_last_with<R: Readable>(
         };
     };
     match guard.into_inner() {
-        Ok((key, value)) => StorageEvent::IterResult {
-            values: vec![(ByteView::from(key.as_ref()), ByteView::from(value.as_ref()))],
+        Ok(row) => StorageEvent::IterResult {
+            values: vec![row],
             next_start_after: None,
         },
         Err(error) => StorageEvent::Error {
@@ -910,20 +900,20 @@ pub(super) fn read_last_with<R: Readable>(
 
 pub(super) fn store_last(
     store: &Store,
-    keyspace: OptimisticTxKeyspace,
+    keyspace: Keyspace,
     prefix: Option<ByteView>,
 ) -> StorageEvent {
-    read_last_with(&store.db.read_tx(), &keyspace, prefix.as_ref())
+    read_last_with(&store.db.snapshot(), &keyspace, prefix.as_ref())
 }
 
 pub(super) fn store_iterate(
     store: &Store,
-    keyspace: OptimisticTxKeyspace,
+    keyspace: Keyspace,
     prefix: Option<ByteView>,
     start: Option<IterStart>,
     limit: usize,
 ) -> StorageEvent {
-    let snapshot = store.db.read_tx();
+    let snapshot = store.db.snapshot();
     match iterate_page(&snapshot, &keyspace, prefix.as_ref(), start.as_ref(), limit) {
         Ok((values, next_start_after)) => StorageEvent::IterResult {
             values,
@@ -1248,11 +1238,10 @@ pub(super) fn compact_slow_scan(
     if !compactor.has_deletes(name) {
         return;
     }
-    if let Ok(Some(keyspace)) = store.existing_keyspace(name) {
-        let inner = keyspace.inner();
-        if crate::compaction::scan_compactable(inner.disk_space(), inner.table_count()) {
-            compactor.submit_scan(name, store.db.clone(), keyspace);
-        }
+    if let Ok(Some(keyspace)) = store.existing_keyspace(name)
+        && crate::compaction::scan_compactable(keyspace.disk_bytes())
+    {
+        compactor.submit_scan(name, keyspace);
     }
 }
 
@@ -1469,7 +1458,7 @@ impl SlowQueueAggregator {
 }
 pub(super) fn iterate_page<R: Readable>(
     reader: &R,
-    keyspace: &OptimisticTxKeyspace,
+    keyspace: &Keyspace,
     prefix: Option<&ByteView>,
     start: Option<&IterStart>,
     limit: usize,
@@ -1528,7 +1517,7 @@ pub(super) fn range_bounds(start: &IterStart, end: &IterEnd) -> Option<KeyBounds
 /// Reads one bounded page of `[start, end]`; only this interval joins a transaction's read set.
 pub(super) fn range_page<R: Readable>(
     reader: &R,
-    keyspace: &OptimisticTxKeyspace,
+    keyspace: &Keyspace,
     start: &IterStart,
     end: &IterEnd,
     budget: (usize, usize),
@@ -1591,9 +1580,7 @@ pub(super) fn collect_page<T>(
     Ok((values, None))
 }
 
-fn guard_row(guard: fjall::Guard) -> Result<(ByteView, ByteView), StorageError> {
-    let (key, value) = guard
-        .into_inner()
-        .map_err(|error| StorageError::ReadError(error.to_string()))?;
-    Ok((key.into(), value.into()))
+fn guard_row(row: Row) -> Result<(ByteView, ByteView), StorageError> {
+    row.into_inner()
+        .map_err(|error| StorageError::ReadError(error.to_string()))
 }

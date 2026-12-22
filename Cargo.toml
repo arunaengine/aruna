@@ -167,6 +167,7 @@ chacha20poly1305 = "0.11.0"
 chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 cmac = "0.8.0"
+commonstorage = { version = "0.1.0", features = ["fjall", "sqlite"] }
 # Pinned to craqle 0.3.2 main (dependency updates) and Irokle 0.3.2; resolves the irokle below.
 craqle = { git = "https://github.com/arunaengine/craqle", rev = "1654f4979f4e92becca6e900f5eba567df458cd0", features = [
     "iroh",
@@ -425,6 +426,8 @@ opt-level = 2
 [profile.dev.package.bls12_381_plus]
 opt-level = 2
 [profile.dev.package.chacha20poly1305]
+opt-level = 2
+[profile.dev.package.commonstorage]
 opt-level = 2
 [profile.dev.package.curve25519-dalek]
 opt-level = 2

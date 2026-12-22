@@ -21,6 +21,7 @@ use aruna_core::realm_vault::{RealmKeys, RealmVaultError};
 use aruna_core::telemetry::record_stage;
 use async_trait::async_trait;
 use byteview::ByteView;
+use commonstorage::{Database, Durability};
 use crossfire::{TrySendError, mpsc};
 use tokio::sync::oneshot;
 use tracing::{Span, warn};
@@ -113,9 +114,9 @@ pub struct StorageHandle {
 }
 
 /// The opened node database behind a `Send + Sync` object, so the auto trait proofs of handle
-/// futures stop here instead of walking Fjall's internals; Fjall's handle has no `Debug`.
+/// futures stop here instead of walking the internals of the database.
 #[derive(Clone)]
-pub(super) struct OpenDatabase(pub(super) Arc<dyn Fn() -> fjall::Database + Send + Sync>);
+pub(super) struct OpenDatabase(pub(super) Arc<dyn Fn() -> Database + Send + Sync>);
 
 impl std::fmt::Debug for OpenDatabase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -208,21 +209,21 @@ impl StorageHandle {
 
     /// The opened node database, for consistent read snapshots such as live backups. `None`
     /// on a handle without opened storage behind it.
-    pub fn database(&self) -> Option<fjall::Database> {
+    pub fn database(&self) -> Option<Database> {
         self.database.get().map(|database| (database.0)())
     }
 
-    /// False once fjall refuses writes after a failed flush or commit. The buffered journal
-    /// persist is the call the worker already makes after every commit.
+    /// False once the database refuses writes, as after a failed flush or commit. A buffered
+    /// sync always asks the database itself, also while nothing writes.
     pub async fn accepts_writes(&self) -> bool {
         let Some(database) = self.database() else {
             return true;
         };
         let metrics = self.metrics.clone();
         tokio::task::spawn_blocking(move || {
-            let persisted = database.persist(fjall::PersistMode::Buffer);
+            let persisted = database.sync(Durability::Buffer);
             persisted
-                .inspect_err(|error| metrics.refuse_writes(error))
+                .inspect_err(|error| metrics.refuse_writes(&database, error))
                 .is_ok()
         })
         .await
@@ -232,7 +233,7 @@ impl StorageHandle {
     /// Latches the state of a database that refuses writes after a failed flush.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn poison(&self) {
-        self.metrics.refuse_writes(&fjall::Error::Poisoned);
+        self.metrics.writes_refused.store(true, Ordering::Relaxed);
     }
 
     /// New channels sharing this handle's metrics, for test proxies that forward effects to
