@@ -414,8 +414,7 @@ async fn advance_holds_reconcile() {
             {
                 let gated = matches!(
                     &effect,
-                    StorageEffect::BatchRead { reads, txn_id: Some(_) }
-                        if reads.iter().any(|(space, _)| *space == APPLIED_OPS_KEYSPACE)
+                    StorageEffect::Read { key_space, .. } if *key_space == APPLIED_OPS_KEYSPACE
                 ) && armed.swap(false, Ordering::AcqRel);
                 let Event::Storage(event) = runtime.block_on(real.send_storage_effect(effect))
                 else {
@@ -510,23 +509,57 @@ async fn advance_holds_reconcile() {
         }
     });
     admission.await.expect("the advance reads its cursor");
-    // The reconcile runs to its end while the advance still waits for its read, so the advance
-    // commits over a moved cursor and has to run again.
-    service
-        .reconcile_document_topics([topic_id])
-        .await
-        .expect("a reconcile never waits for an advance");
+    assert!(
+        service.reconcile_lock.try_lock().is_err(),
+        "the advance reads its cursor under the reconcile lock"
+    );
+    let reconcile = tokio::spawn({
+        let service = service.clone();
+        async move { service.reconcile_document_topics([topic_id]).await }
+    });
     release.send(()).expect("the proxy holds the read");
     advance
         .await
         .expect("advance task ends")
         .expect("cursor advance succeeds");
+    reconcile
+        .await
+        .expect("reconcile task ends")
+        .expect("reconcile succeeds");
 
     let cursor = read_test_cursor(&real, topic_id)
         .await
         .expect("cursor stored");
     assert_eq!(cursor.get(&local_actor), local_op.signed.body.actor_seq);
     assert_eq!(cursor.get(&remote_actor), remote_op.signed.body.actor_seq);
+
+    // A publish during a reconcile returns at once, and the next holder of the lock advances the
+    // cursor before it reads one.
+    let running = service.hold_reconcile().await;
+    let mut position = local_op.signed.body.actor_seq;
+    for seed in 3..5 {
+        let op = oplog
+            .create_event_op(
+                topic_id,
+                local_actor,
+                event(local_node, seed),
+                service.node().signer(),
+            )
+            .expect("local event appends");
+        let mut published = PublishedOps::default();
+        published.observe(&op, lineage);
+        service
+            .advance_topic_cursors(BTreeMap::from([(topic_id, published)]))
+            .await
+            .expect("a publish never waits for a reconcile");
+        let cursor = read_test_cursor(&real, topic_id).await;
+        assert_eq!(cursor.unwrap().get(&local_actor), position);
+    }
+    position += 2;
+    drop(running);
+    drop(service.hold_reconcile().await);
+    let cursor = read_test_cursor(&real, topic_id).await;
+    assert_eq!(cursor.unwrap().get(&local_actor), position);
     service.shutdown().await;
 }
 

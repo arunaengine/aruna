@@ -98,8 +98,12 @@ impl Operation for ApplyPulledOperation {
 
     fn first(&mut self) -> ApplyTurn {
         let applied = match self.sync.take().ok_or(IoError::Unfinished)? {
-            DocumentNetEvent::DocumentsReconciled { .. } => true,
-            DocumentNetEvent::Error { error, .. } => {
+            DocumentNetEvent::DocumentsReconciled { failed: None, .. } => true,
+            DocumentNetEvent::DocumentsReconciled {
+                failed: Some(error),
+                ..
+            }
+            | DocumentNetEvent::Error { error, .. } => {
                 warn!(error = %error, "Failed to sync held shard topics on restart");
                 false
             }
@@ -146,6 +150,7 @@ mod tests {
             targets: vec![DocumentTarget::RealmConfig { realm_id: realm() }],
             metadata_create_events: Vec::new(),
             metadata_graph_tombstones: Vec::new(),
+            failed: None,
         }
     }
 

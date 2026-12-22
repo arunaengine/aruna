@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 use crate::admin_documents::AdminDocumentEvent;
+use crate::document_apply::ApplyError;
 use crate::effects::Effect;
 use crate::errors::ConversionError;
 use crate::id::{NodeId, TopicId};
@@ -710,11 +711,23 @@ pub struct DocumentReconcileResult {
     pub targets: Vec<DocumentTarget>,
     pub metadata_create_events: Vec<MetadataEventRecord>,
     pub metadata_graph_tombstones: Vec<GraphLifecycleRecord>,
+    /// The first event that failed, while the other topics were applied; its topic waits for the
+    /// next pass. A stored follow-up never carries it.
+    #[serde(skip)]
+    pub failed: Option<ApplyError>,
 }
 
 impl DocumentReconcileResult {
     pub fn applied(&self) -> usize {
         self.targets.len()
+    }
+
+    /// The result of a pass without a failed event, for a caller that runs no follow-ups.
+    pub fn complete(self) -> Result<Self, ApplyError> {
+        match self.failed {
+            Some(error) => Err(error),
+            None => Ok(self),
+        }
     }
 }
 
@@ -867,6 +880,8 @@ pub enum DocumentNetEvent {
         targets: Vec<DocumentTarget>,
         metadata_create_events: Vec<MetadataEventRecord>,
         metadata_graph_tombstones: Vec<GraphLifecycleRecord>,
+        /// Why one topic failed while the others were applied.
+        failed: Option<String>,
     },
     /// These topics were synced with their peers and flushed; a reconcile applies them next.
     DocumentsSynced {
@@ -892,6 +907,7 @@ impl DocumentNetEvent {
                 targets: result.targets,
                 metadata_create_events: result.metadata_create_events,
                 metadata_graph_tombstones: result.metadata_graph_tombstones,
+                failed: result.failed.map(|error| error.to_string()),
             },
             Err(error) => Self::Error {
                 target: None,

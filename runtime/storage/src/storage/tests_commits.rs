@@ -12,7 +12,7 @@ use tempfile::tempdir;
 use ulid::Ulid;
 
 use super::handle::{EffectHandle, StorageHandle, StorageReceivers};
-use super::persistence::FjallPersistPolicy;
+use super::persistence::{FjallPersistPolicy, probe};
 use super::tests::{poll_queued, worker};
 use super::worker::{FjallStorage, SlowQueueAggregator};
 
@@ -109,7 +109,9 @@ async fn waiting_commits_group() {
     let seen = queue(&handle, read("first", None)).await;
     let second = commit(&handle, txns[1]).await;
     let lost = commit(&handle, txns[2]).await;
+    let syncs = probe::CALLS.get();
     let rest = storage.commit_waiting(waiting(&receivers), &mut SlowQueueAggregator::default());
+    assert_eq!(probe::CALLS.get() - syncs, 1, "the group shares one sync");
     assert_eq!(rest.len(), 1);
     assert!(storage.unsynced.is_none());
     assert_eq!(committed(first.await), 1);
@@ -125,6 +127,33 @@ async fn waiting_commits_group() {
         seen.await,
         Event::Storage(StorageEvent::ReadResult { value: Some(_), .. })
     ));
+}
+
+// Nobody hears of a commit whose shared sync failed.
+#[tokio::test]
+async fn failed_sync_refuses() {
+    let dir = tempdir().unwrap();
+    let (handle, receivers) = StorageHandle::new();
+    let mut storage = worker(&dir, &handle);
+    storage.persist_policy = FjallPersistPolicy::SyncAll;
+    let node = (&handle, &receivers);
+    let txns = [
+        begin(&mut storage, node).await,
+        begin(&mut storage, node).await,
+    ];
+    run(&mut storage, node, write("first", txns[0])).await;
+    run(&mut storage, node, write("second", txns[1])).await;
+    let answers = [
+        commit(&handle, txns[0]).await,
+        commit(&handle, txns[1]).await,
+    ];
+    probe::REFUSED.set(true);
+    let rest = storage.commit_waiting(waiting(&receivers), &mut SlowQueueAggregator::default());
+    assert!(rest.is_empty() && !probe::REFUSED.get());
+    for answer in answers {
+        let error = StorageError::CommitFailed;
+        assert_eq!(answer.await, Event::Storage(StorageEvent::Error { error }));
+    }
 }
 
 // A commit never overtakes an effect of its own transaction that waits before it.

@@ -243,11 +243,16 @@ fn full_pass_commits() {
     assert!(pass.late_events.is_empty() && pass.cursor_writes.is_empty());
 }
 
-// The pass stores what the other topics brought before it reports a failed event.
+// The pass ends with what the other topics brought and with the event that failed, so its caller
+// still follows up the applied targets.
 #[test]
 fn reports_failed_event() {
     let mut pass = applying();
-    pass.next(child(BatchOutcome::default())).unwrap();
+    let applied = BatchOutcome {
+        applied_targets: vec![config_target()],
+        ..BatchOutcome::default()
+    };
+    pass.next(child(applied)).unwrap();
     let failed = ApplyError::Invalid("group has been deleted".to_string());
     let outcome = CreateBatchOutcome {
         failed: Some(failed.clone()),
@@ -255,7 +260,11 @@ fn reports_failed_event() {
     };
     assert!(matches!(pass.next(child(outcome)), Ok(Next::Call(_))));
     pass.next(child(())).unwrap();
-    assert_eq!(pass.next(child(())), Err(failed));
+    let Ok(Next::Done(result)) = pass.next(child(())) else {
+        panic!("a failed event does not end the pass");
+    };
+    assert_eq!(result.targets, vec![config_target()]);
+    assert_eq!(result.complete(), Err(failed));
 }
 
 #[test]

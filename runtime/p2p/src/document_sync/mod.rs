@@ -75,6 +75,8 @@ pub struct DocumentSyncService {
     shard_publishers: Arc<RwLock<BTreeMap<::irokle::TopicId, ShardPublisherPolicy>>>,
     storage_path: PathBuf,
     reconcile_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Published ops whose cursors wait for the reconcile lock; its next holder advances them.
+    waiting_ops: Arc<Mutex<BTreeMap<::irokle::TopicId, PublishedOps>>>,
     eviction_rx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<TopicEviction>>>>,
     // Buckets each unreleased journal entry may re-emit onto, so a bucket's
     // drain need not rescan the journal; `None` marks an undecoded recovery.
@@ -191,6 +193,7 @@ impl DocumentSyncService {
             shard_publishers: Arc::new(RwLock::new(BTreeMap::new())),
             storage_path,
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
+            waiting_ops: Arc::default(),
             eviction_rx: Arc::new(Mutex::new(Some(eviction_rx))),
             eviction_buckets: Arc::new(RwLock::new(eviction_buckets)),
             realm_id,
@@ -210,9 +213,14 @@ impl DocumentSyncService {
         self.db.clone()
     }
 
-    /// Waits for the reconcile lock and keeps it while the guard lives.
+    /// Waits for the reconcile lock and keeps it while the guard lives. The holder reads cursors
+    /// that cover every op published before.
     pub(crate) async fn hold_reconcile(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        Arc::clone(&self.reconcile_lock).lock_owned().await
+        let guard = Arc::clone(&self.reconcile_lock).lock_owned().await;
+        if let Err(error) = self.advance_waiting().await {
+            warn!(%error, "Published ops may be applied again");
+        }
+        guard
     }
 
     pub async fn shutdown(&self) {
@@ -324,6 +332,18 @@ impl PublishedOps {
             .or_insert((body.actor_seq, op.id));
         if body.actor_seq > tip.0 {
             *tip = (body.actor_seq, op.id);
+        }
+    }
+
+    /// Takes in what a later batch left on the same topic.
+    fn join(&mut self, later: Self) {
+        if self.lineage != later.lineage {
+            *self = later;
+            return;
+        }
+        for (actor_id, op) in later.tips {
+            let tip = self.tips.entry(actor_id).or_insert(op);
+            *tip = op.max(*tip);
         }
     }
 }

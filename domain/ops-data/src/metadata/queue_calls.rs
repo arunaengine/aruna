@@ -12,7 +12,7 @@ use super::job_apply::{
     graph_materialization_effect, materialization_failure_status, materialization_success_status,
 };
 use super::parked_requeue::{RequeueJobOperation, RequeueParkedOperation};
-use super::tests::{create_event, node};
+use super::tests::create_event;
 use super::{
     CommitFinishOperation, CompletedMaterializationJob, FinishedMaterializationJob, GroupJobs,
     GroupJobsOperation, JobGroupOperation, MATERIALIZATION_PAGE_SIZE,

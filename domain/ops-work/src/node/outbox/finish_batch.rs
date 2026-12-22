@@ -87,8 +87,17 @@ impl Operation for FinishBatchOperation {
         let targets = match self.synced.take() {
             Some(Event::Net(NetEvent::DocumentSync(DocumentNetEvent::DocumentsReconciled {
                 targets,
+                failed,
                 ..
-            }))) => targets,
+            }))) => {
+                // The other topics applied, so their follow-ups run before the records retry.
+                if let Some(error) = failed {
+                    warn!(task_id = ?task_id, %error, "A topic of a document sync batch failed");
+                    self.finished.outcome.retry_needed = true;
+                    self.retrying = true;
+                }
+                targets
+            }
             Some(Event::Net(NetEvent::DocumentSync(DocumentNetEvent::Error { error, .. }))) => {
                 warn!(task_id = ?task_id, error = %error, "Failed to sync document batch");
                 return self.retry_lineages();
@@ -347,6 +356,7 @@ mod tests {
             targets,
             metadata_create_events: Vec::new(),
             metadata_graph_tombstones: Vec::new(),
+            failed: None,
         };
         Event::Net(NetEvent::DocumentSync(reconciled))
     }
@@ -376,6 +386,26 @@ mod tests {
         let mut run = finish(Event::Net(NetEvent::DocumentSync(error)));
         let Ok(Next::Done(finished)) = run.first() else {
             panic!("a failed sync finishes at once");
+        };
+        assert!(finished.outcome.retry_needed && finished.deleted.is_empty());
+    }
+
+    // One failed topic keeps the records, but only after the follow-ups of the applied ones.
+    #[test]
+    fn partial_sync_retries() {
+        let mut synced = reconciled(Vec::new());
+        if let Event::Net(NetEvent::DocumentSync(DocumentNetEvent::DocumentsReconciled {
+            failed,
+            ..
+        })) = &mut synced
+        {
+            *failed = Some("broken".to_string());
+        }
+        let mut run = finish(synced);
+        assert!(matches!(run.first(), Ok(Next::Call(IoCall::Child(_)))));
+        run.next(child::<(), IoError>(Ok(()))).unwrap();
+        let Ok(Next::Done(finished)) = run.next(child::<bool, IoError>(Ok(true))) else {
+            panic!("a failed topic ends the batch without a delete");
         };
         assert!(finished.outcome.retry_needed && finished.deleted.is_empty());
     }

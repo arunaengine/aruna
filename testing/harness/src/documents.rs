@@ -72,7 +72,7 @@ pub async fn sync_topics(
     peers: Vec<NodeId>,
 ) -> Result<DocumentReconcileResult, ApplyError> {
     let sync = SyncTopicsOperation::new(context_realm(context), topics, peers);
-    drive(sync, context).await
+    drive(sync, context).await?.complete()
 }
 
 /// Pulls one topic from `peers` and reconciles it; a topic that cannot be fetched fails.
@@ -82,7 +82,7 @@ pub async fn sync_topic(
     peers: Vec<NodeId>,
 ) -> Result<DocumentReconcileResult, ApplyError> {
     let sync = SyncTopicsOperation::single(context_realm(context), topic, peers);
-    drive(sync, context).await
+    drive(sync, context).await?.complete()
 }
 
 /// Reconciles what `topics` already hold.
@@ -91,5 +91,5 @@ pub async fn reconcile_topics(
     topics: Vec<irokle::TopicId>,
 ) -> Result<DocumentReconcileResult, ApplyError> {
     let reconcile = ReconcileTopicsOperation::new(context_realm(context), topics);
-    drive(reconcile, context).await
+    drive(reconcile, context).await?.complete()
 }
