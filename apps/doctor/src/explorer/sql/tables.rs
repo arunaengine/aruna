@@ -40,31 +40,40 @@ const KEY_HEX: usize = 7;
 pub(super) const VIEWS: &[View] = &[
     View {
         name: "objects",
-        sources: &["blob_heads", "blob_versions", "blob_locations"],
+        sources: &[
+            "blob_heads",
+            "blob_versions",
+            "blob_locations",
+            "pending_locations",
+        ],
         columns: "bucket, object_key, version_id, state, size, blake3, backend, created_at, \
                   created_by",
         sql: "SELECT h.bucket, h.object_key, h.version_id, \
               COALESCE(v.state, 'version missing') AS state, \
-              COALESCE(v.source_size, l.size) AS size, \
+              COALESCE(v.source_size, l.size, p.size) AS size, \
               v.blake3, v.backend, v.created_at, v.created_by \
               FROM blob_heads h \
               LEFT JOIN blob_versions v ON v.bucket = h.bucket \
               AND v.object_key = h.object_key AND v.version_id = h.version_id \
               LEFT JOIN blob_locations l ON l.blake3 = v.blake3 \
               AND l.encoding = v.encoding AND l.backend = v.backend \
+              LEFT JOIN pending_locations p ON p.archive_id = v.archive_id \
+              AND p.backend = v.backend \
               WHERE COALESCE(v.state, 'version missing') <> 'deleted'",
     },
     View {
         name: "object_versions",
-        sources: &["blob_versions", "blob_locations"],
+        sources: &["blob_versions", "blob_locations", "pending_locations"],
         columns: "bucket, object_key, version_id, state, size, blake3, backend, path, \
                   created_at, created_by",
         sql: "SELECT v.bucket, v.object_key, v.version_id, v.state, \
-              COALESCE(v.source_size, l.size) AS size, \
-              v.blake3, v.backend, l.path, v.created_at, v.created_by \
+              COALESCE(v.source_size, l.size, p.size) AS size, v.blake3, v.backend, \
+              COALESCE(l.path, p.path) AS path, v.created_at, v.created_by \
               FROM blob_versions v \
               LEFT JOIN blob_locations l ON l.blake3 = v.blake3 \
-              AND l.encoding = v.encoding AND l.backend = v.backend",
+              AND l.encoding = v.encoding AND l.backend = v.backend \
+              LEFT JOIN pending_locations p ON p.archive_id = v.archive_id \
+              AND p.backend = v.backend",
     },
     View {
         name: "queues",

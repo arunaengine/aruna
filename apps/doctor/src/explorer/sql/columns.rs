@@ -10,9 +10,9 @@ use aruna_core::keyspaces::{
     BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE,
     BLOB_VERSIONS_KEYSPACE, DEAD_LETTER_KEYSPACE, FAMILY_OUTBOX_KEYSPACE, GROUP_KEYSPACE,
     JOB_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, METADATA_INDEX_KEYSPACE, NODE_INFO_KEYSPACE,
-    NOTIFICATION_OUTBOX_KEYSPACE, REALM_CONFIG_KEYSPACE, REPLICATION_JOB_KEYSPACE,
-    S3_BUCKET_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_QUARANTINE_KEYSPACE, TASK_TIMER_KEYSPACE,
-    UPLOAD_KEYSPACE, USER_KEYSPACE,
+    NOTIFICATION_OUTBOX_KEYSPACE, PENDING_LOCATION_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    REPLICATION_JOB_KEYSPACE, S3_BUCKET_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_QUARANTINE_KEYSPACE,
+    TASK_TIMER_KEYSPACE, UPLOAD_KEYSPACE, USER_KEYSPACE,
 };
 use aruna_core::metadata::{DeadLetterRecord, MetadataMaterializationRecord};
 use aruna_core::structs::execution::job::identity::{JobId, RECORD_KEY_PREFIX};
@@ -23,8 +23,8 @@ use aruna_core::structs::identity::group::Group;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::blob::{
-    BackendLocation, BlobCleanupWork, BlobHeadKey, BlobLocationKey, BlobVersion, BlobVersionState,
-    BucketInfo, CurrentVersionPointer, VersionKey,
+    ArchiveKey, BackendLocation, BlobCleanupWork, BlobHeadKey, BlobLocationKey, BlobVersion,
+    BlobVersionState, BucketInfo, CurrentVersionPointer, VersionKey,
 };
 use aruna_core::structs::storage::cleanup::{ReclaimCandidate, ReclaimCandidateKey};
 use aruna_core::structs::storage::format::{Compression, EncodingClass};
@@ -156,6 +156,7 @@ pub(super) const PLAIN_TABLES: &[PlainTable] = &[
             text("blake3"),
             text("backend"),
             text("encoding"),
+            text("archive_id"),
             text("created_at"),
             text("created_by"),
         ],
@@ -197,6 +198,22 @@ pub(super) const PLAIN_TABLES: &[PlainTable] = &[
         seeks: &[few(&["blake3"], |names| {
             let hash = hex::decode(names[0]).ok()?;
             (hash.len() == 32).then(|| KeyRange::prefix(hash))
+        })],
+    },
+    PlainTable {
+        keyspace: PENDING_LOCATION_KEYSPACE,
+        columns: &[
+            text("archive_id"),
+            text("backend"),
+            number("size"),
+            text("storage_bucket"),
+            text("path"),
+            text("created_at"),
+        ],
+        read: archive_row,
+        seeks: &[few(&["archive_id"], |names| {
+            let id: Ulid = names[0].parse().ok()?;
+            Some(KeyRange::prefix(id.to_bytes().to_vec()))
         })],
     },
     PlainTable {
@@ -546,7 +563,7 @@ fn version_row(key: &[u8], value: &[u8]) -> PlainRow {
     let name = VersionKey::from_bytes(key).ok();
     let name = name.as_ref();
     let version = decoded.as_ref().ok();
-    let (mut size, mut copy) = (None, None);
+    let (mut size, mut copy, mut pending) = (None, None, None);
     let state = version.map(|version| match &version.state {
         BlobVersionState::Materialized {
             blob_hash,
@@ -564,7 +581,10 @@ fn version_row(key: &[u8], value: &[u8]) -> PlainRow {
             "reference"
         }
         BlobVersionState::Deleted => "deleted",
-        BlobVersionState::PendingContent { .. } => "pending",
+        BlobVersionState::PendingContent { archive, .. } => {
+            pending = Some(archive);
+            "pending"
+        }
     });
     let cells = vec![
         shown(name.map(|name| &name.bucket)),
@@ -573,8 +593,9 @@ fn version_row(key: &[u8], value: &[u8]) -> PlainRow {
         shown(state),
         count(size),
         shown(copy.as_ref().map(|(hash, ..)| hash)),
-        shown(copy.as_ref().map(|(_, backend, _)| backend)),
+        shown((copy.as_ref().map(|(_, backend, _)| *backend)).or(pending.map(|key| &key.backend))),
         shown(copy.as_ref().map(|(.., encoding)| encoding)),
+        shown(pending.map(|key| key.archive_id)),
         time(version.map(|version| version.created_at)),
         shown(version.map(|version| version.created_by)),
     ];
@@ -600,6 +621,21 @@ fn location_row(key: &[u8], value: &[u8]) -> PlainRow {
         shown(copy.map(|copy| copy.created_by)),
         flag(copy.map(|copy| copy.staging)),
         flag(copy.map(|copy| copy.partial)),
+    ];
+    row(&decoded, cells)
+}
+
+/// The copy of an encrypted archive whose content hash is not known yet.
+fn archive_row(key: &[u8], value: &[u8]) -> PlainRow {
+    let decoded = BackendLocation::from_bytes(value);
+    let (name, copy) = (ArchiveKey::from_bytes(key).ok(), decoded.as_ref().ok());
+    let cells = vec![
+        shown(name.as_ref().map(|name| name.archive_id)),
+        shown(name.as_ref().map(|name| &name.backend)),
+        count(copy.map(|copy| copy.blob_size)),
+        shown(copy.map(|copy| &copy.storage_bucket)),
+        shown(copy.map(|copy| &copy.backend_path)),
+        time(copy.map(|copy| copy.created_at)),
     ];
     row(&decoded, cells)
 }
