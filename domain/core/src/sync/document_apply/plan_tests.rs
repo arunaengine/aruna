@@ -48,6 +48,9 @@ use crate::storage_entries::{
     document_lifecycle_key, registry_delete_entries, registry_write_entries, sync_revision_key,
 };
 use crate::structs::execution::job::identity::JobId;
+use crate::structs::identity::group_delete::{
+    GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord,
+};
 use crate::structs::identity::realm::RealmConfigDocument;
 use crate::structs::persistent_id::{PersistentIdMapping, PersistentIdRevision};
 use crate::structs::placement::policy::document::{
@@ -839,6 +842,39 @@ fn failure_holds_topic() {
     let ran = run(plan.applying(vec![registry_event(&create, 20)]), &stored);
     assert_eq!(ran.writes, vec![row]);
     assert!(ran.output().failed.is_some());
+}
+
+// Old events of a group that is deleted for good are fenced out, so their topic moves on; those
+// of a group whose deletion is pending wait.
+#[test]
+fn deleted_group_passes() {
+    let (create, stored) = accepted_create();
+    let written = |phase| {
+        let owner = UserId::nil(realm());
+        let plan = GroupDeletePlan {
+            request_id: Ulid::from_parts(2, 2),
+            group_id: group_id(),
+            realm_id: realm(),
+            owner,
+            requested_by: owner,
+            coordinator: node(),
+            nodes: [node()].into(),
+        };
+        let record = GroupDeleteRecord {
+            plan,
+            phase,
+            deleted_by: None,
+            event: None,
+        };
+        let key = Key::from(group_id().to_bytes().to_vec());
+        let value = Value::from(record.to_bytes().unwrap());
+        let stored = with_row(stored.clone(), (GROUP_DELETE_KEYSPACE, key, value));
+        let cursor = vec![(config_topic(), cursor_row())];
+        let batch = CreateBatchPlan::new(vec![create.clone()], cursor, Vec::new()).unwrap();
+        run(batch.applying(vec![registry_event(&create, 20)]), &stored).writes
+    };
+    assert_eq!(written(GroupDeletePhase::Deleted), vec![cursor_row()]);
+    assert!(written(GroupDeletePhase::Preparing).is_empty());
 }
 
 // A replicated create waits for the end of the pass without a storage call.
