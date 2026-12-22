@@ -4,6 +4,7 @@
 
 use crate::error::CliError;
 use crate::storage::load;
+use aruna_config::settings::{ProcessEnv, extra_ca_env};
 use aruna_core::auth::{REALMS_LIST_KEY, bearer_token_hash};
 use aruna_core::onboarding::{
     OnboardingMode, OnboardingPurpose, OnboardingSecret, OnboardingSecretRecord,
@@ -29,7 +30,7 @@ use aruna_runner::driver::{DriverContext, drive};
 use aruna_wire::users::{GetTokenResponse, RegisterUserRequest, RegisterUserResponse};
 use jsonwebtoken::dangerous::insecure_decode;
 use rand::Rng;
-use reqwest::Client;
+use reqwest::{Certificate, Client};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -104,7 +105,10 @@ pub async fn create_oidc_token(
         .next()
         .ok_or_else(|| CliError::OidcNotFound("No OIDC configured".to_string()))?;
 
-    let client = Client::builder().build()?;
+    let roots = extra_ca_env(&ProcessEnv).map_err(Box::new)?;
+    let client = Client::builder()
+        .tls_certs_merge(roots.parsed(Certificate::from_der)?)
+        .build()?;
     let oidc_token = request_oidc_token(&client, &provider, &username, &password, &scope).await?;
     if !oidc_only {
         let aruna_base_url = format!("http://{}", load_http_addr()?);
