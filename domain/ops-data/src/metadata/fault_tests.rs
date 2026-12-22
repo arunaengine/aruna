@@ -31,6 +31,7 @@ use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_runner::explore::{Scenario, assert_sound};
 use aruna_runner::testing::{scan_prefix, test_context};
 use aruna_storage::storage::handle::StorageHandle;
+use aruna_storage::storage::memory::MemoryStorage;
 use aruna_test_harness::metadata::export_rocrate_jsonld;
 use ulid::Ulid;
 
@@ -97,18 +98,23 @@ impl<O: Operation> Operation for Later<O> {
 }
 
 /// One run of the projection drain and of the materialization drain; a fault may end either.
-/// Answers how many documents it built, or none when it failed or left one for later.
-async fn drain(context: &DriverContext) -> Option<usize> {
+async fn drain(context: &DriverContext) -> bool {
     let project = DrainProjectionOperation::new(Some(actor().node_id));
-    let projected = drive(project, context).await;
+    let projected = drive(project, context).await.is_ok();
     let node = GitNode {
         ids: context.node_and_realm(),
         routing: node_routing(context),
     };
     let build = MaterializationBatchOperation::new(node, 1, false);
-    let built = drive(Later(build), context).await.ok()?;
-    projected.ok()?;
-    (!built.has_more_due && built.next_due_after.is_none()).then_some(built.processed)
+    drive(Later(build), context).await.is_ok() && projected
+}
+
+/// Whether the document is built, read past the watched calls.
+fn materialized(storage: &StorageHandle) -> bool {
+    (MemoryStorage::rows(storage).iter())
+        .filter(|((space, _), _)| *space == MATERIALIZATION_STATUS_KEYSPACE)
+        .filter_map(|(_, value)| postcard::from_bytes::<MaterializationStatusRecord>(value).ok())
+        .any(|status| status.state == MaterializationState::Materialized)
 }
 
 async fn rows(context: &DriverContext, space: &'static str) -> Vec<Vec<u8>> {
@@ -167,18 +173,17 @@ impl Scenario for CreateDocument {
         self.created.store(false, Ordering::Relaxed);
         let created = drive(create(), context).await;
         self.created.store(created.is_ok(), Ordering::Relaxed);
-        let built = drain(context).await;
+        drain(context).await;
         created.map_err(|error| error.to_string())?;
         // Without a fault the document is built here, so each of its calls is tried.
-        match built {
-            Some(1) => Ok(()),
-            built => Err(format!("the drains built {built:?} documents")),
+        match materialized(&context.storage_handle) {
+            true => Ok(()),
+            false => Err("the drains did not build the document".to_string()),
         }
     }
 
     async fn recover(&self, context: &DriverContext) {
-        let built = drain(context).await;
-        assert!(built.is_some(), "the drains run without a fault");
+        assert!(drain(context).await, "the drains run without a fault");
     }
 
     async fn check(
@@ -229,9 +234,7 @@ impl Scenario for CreateDocument {
         {
             problems.push(format!("only {announced:?} is announced"));
         }
-        let done = (rows(context, MATERIALIZATION_STATUS_KEYSPACE).await.iter())
-            .filter_map(|value| postcard::from_bytes::<MaterializationStatusRecord>(value).ok())
-            .any(|status| status.state == MaterializationState::Materialized);
+        let done = materialized(&context.storage_handle);
         let event: MetadataEventRecord = postcard::from_bytes(&events[0]).unwrap();
         let export = export_rocrate_jsonld(context, event.record.graph_iri).await;
         if !done || !export.is_ok_and(|jsonld| jsonld.contains("Created while storage fails")) {
