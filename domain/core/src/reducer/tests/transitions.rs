@@ -903,6 +903,50 @@ fn nodes_of(seeds: &[u8]) -> BTreeSet<NodeId> {
 }
 
 #[test]
+fn turnovers_stay_bounded() {
+    // Node 2 fences the first turnover and never answers again. However many follow, the members
+    // are the holders, the ones still inside their grace, and that one node.
+    let sets: [&[u8]; 7] = [
+        &[1, 2],
+        &[3, 4],
+        &[5, 6],
+        &[1, 3],
+        &[4, 5],
+        &[6, 1],
+        &[3, 4],
+    ];
+    let mut turnovers = Turnovers::new(sets[0]);
+    for (index, pair) in sets.windows(2).enumerate() {
+        let (old, new) = (pair[0], pair[1]);
+        let id = Ulid::from_parts(turnovers.now_ms, 0);
+        turnovers.turn_over(id, old, new);
+
+        let config = turnovers.config();
+        let holders = resolve_shard_holders(&config, &moved_bucket());
+        assert_eq!(holders.into_iter().collect::<BTreeSet<_>>(), nodes_of(new));
+        let graced: BTreeSet<NodeId> = [old, new, &[2][..]]
+            .into_iter()
+            .flat_map(nodes_of)
+            .collect();
+        assert_eq!(turnovers.members(), graced, "turnover {index}");
+
+        for seed in old.iter().filter(|seed| **seed != 2) {
+            turnovers.drain(id, *seed);
+        }
+        assert_eq!(turnovers.members(), graced, "the grace still runs");
+        turnovers.now_ms += Turnovers::GRACE_MS;
+        let left: BTreeSet<NodeId> = [new, &[2][..]].into_iter().flat_map(nodes_of).collect();
+        assert_eq!(turnovers.members(), left, "turnover {index}");
+        // Only the record that waits for node 2 is kept. The maps are its target, the current one
+        // and the first, which the bucket that never moved still selects from.
+        let config = turnovers.config();
+        assert_eq!(config.placement_transitions.len(), 1);
+        let maps: BTreeSet<u64> = config.candidate_maps.iter().map(|map| map.epoch).collect();
+        assert_eq!(maps, BTreeSet::from([1, 2, turnovers.epoch]));
+    }
+}
+
+#[test]
 fn earlier_id_succeeds() {
     // The issuers' clocks differ, so a second turnover may carry the smaller id. It follows the
     // first one all the same: its holders get the bucket the first ones report drained.
