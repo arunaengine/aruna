@@ -808,10 +808,10 @@ Keys, tokens, passwords and sealed secrets never appear. A hidden field reads `[
 `value_hex` stays empty in every table that may hold a secret; `SELECT * FROM tables` gives the
 reason for each. Names, email addresses, object keys and the text of metadata documents do appear.
 
-A filter on `bucket`, on `bucket` together with `object_key`, or on an id such as `user_id` or
-`job_id` reads only the matching part of a large table, and so does a filter on `key_hex`. A filter on
-`key` does so for most tables. Other filters, also `object_key` alone, read the whole table, row by
-row, without holding it in memory.
+These filters with `=` read only the matching part of a large table: `bucket`, also together with
+`object_key`, in `s3_buckets`, `blob_heads`, `blob_versions` and the two object views; the id in
+`users`, `groups` and `jobs`; `key_hex` in every table, and `key` in most. Other filters can read the
+whole table, row by row, without holding it in memory.
 
 The text of metadata documents is in a second database in the folder `craqle/store`. Query it with
 `sql /data/craqle/store`; its tables are `terms`, `quads` and `graphs`.
