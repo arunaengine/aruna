@@ -4,16 +4,19 @@
 
 use std::path::Path;
 
+use aruna_core::calls::{IoResult, Next};
 use aruna_core::document::DocumentTarget;
+use aruna_core::git::GitNode;
 use aruna_core::handle::Handle;
 use aruna_core::keyspaces::{
-    EVENT_LOG_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
-    PENDING_PROJECTION_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, PENDING_PROJECTION_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
 use aruna_core::metadata::api::CreateDocumentPayload;
 use aruna_core::metadata::{
     MaterializationState, MaterializationStatusRecord, MetadataEventRecord,
 };
+use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::{
@@ -23,16 +26,20 @@ use aruna_core::structs::placement::record::{
 use aruna_core::structured_id::PlacementHandle;
 use aruna_core::user::id::UserId;
 use aruna_rdf_graph::{GraphHandle, GraphOptions};
-use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_runner::explore::{Scenario, assert_sound};
 use aruna_runner::testing::{scan_prefix, test_context};
 use aruna_storage::storage::handle::StorageHandle;
-use aruna_test_harness::metadata::{export_rocrate_jsonld, process_materialization_batch};
+use aruna_test_harness::metadata::export_rocrate_jsonld;
 use ulid::Ulid;
 
 use super::create_document::{CreateDocumentConfig, CreateDocumentOperation};
 use super::create_entry::CreateEntryOperation;
+use super::materialization_queue::MaterializationBatchOperation;
 use super::projection::DrainProjectionOperation;
+
+/// Long after the last retry of a failed projection.
+const LATER_MS: u64 = 60 * 60 * 1000;
 
 /// Creates one document on the only node of a realm and works off what the create queued.
 struct CreateDocument;
@@ -63,11 +70,37 @@ fn create() -> CreateEntryOperation {
     CreateEntryOperation::new(create, Some(actor().node_id))
 }
 
+/// Runs an operation as if the clock were past every retry.
+#[derive(Debug, PartialEq)]
+struct Later<O>(O);
+
+impl<O: Operation> Operation for Later<O> {
+    type Output = O::Output;
+    type Error = O::Error;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.0.stamp(now_ms + LATER_MS);
+    }
+
+    fn first(&mut self) -> Result<Next<O::Output>, O::Error> {
+        self.0.first()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<O::Output>, O::Error> {
+        self.0.next(result)
+    }
+}
+
 /// One run of the projection drain and of the materialization drain; a fault may end either.
 async fn drain(context: &DriverContext) -> bool {
     let project = DrainProjectionOperation::new(Some(actor().node_id));
     let projected = drive(project, context).await.is_ok();
-    process_materialization_batch(context).await.is_ok() && projected
+    let node = GitNode {
+        ids: context.node_and_realm(),
+        routing: node_routing(context),
+    };
+    let build = MaterializationBatchOperation::new(node, 1, false);
+    drive(Later(build), context).await.is_ok() && projected
 }
 
 async fn rows(context: &DriverContext, space: &'static str) -> Vec<Vec<u8>> {
@@ -144,6 +177,7 @@ impl Scenario for CreateDocument {
             for space in [
                 PENDING_PROJECTION_KEYSPACE,
                 MATERIALIZATION_JOB_KEYSPACE,
+                DOCUMENT_JOB_KEYSPACE,
                 MATERIALIZATION_STATUS_KEYSPACE,
                 SYNC_OUTBOX_KEYSPACE,
             ] {
@@ -159,24 +193,25 @@ impl Scenario for CreateDocument {
         if events.len() != 1 {
             problems.push(format!("{} events for one create", events.len()));
         }
-        if !rows(context, PENDING_PROJECTION_KEYSPACE).await.is_empty() {
-            problems.push("the projection stays pending".to_string());
+        for space in [
+            PENDING_PROJECTION_KEYSPACE,
+            MATERIALIZATION_JOB_KEYSPACE,
+            DOCUMENT_JOB_KEYSPACE,
+        ] {
+            if !rows(context, space).await.is_empty() {
+                problems.push(format!("{space} is not worked off"));
+            }
         }
         if rows(context, SYNC_OUTBOX_KEYSPACE).await.is_empty() {
             problems.push("nothing announces the document to the other nodes".to_string());
         }
-        // A failed run waits for its retry time; the job must then still be there.
-        let waits = !rows(context, MATERIALIZATION_JOB_KEYSPACE).await.is_empty();
         let done = (rows(context, MATERIALIZATION_STATUS_KEYSPACE).await.iter())
             .filter_map(|value| postcard::from_bytes::<MaterializationStatusRecord>(value).ok())
             .any(|status| status.state == MaterializationState::Materialized);
-        if waits == done {
-            problems.push(format!("a job waits: {waits}, the graph is built: {done}"));
-        }
         let event: MetadataEventRecord = postcard::from_bytes(&events[0]).unwrap();
         let export = export_rocrate_jsonld(context, event.record.graph_iri).await;
-        if done && !export.is_ok_and(|jsonld| jsonld.contains("Created while storage fails")) {
-            problems.push("the graph lacks the document".to_string());
+        if !done || !export.is_ok_and(|jsonld| jsonld.contains("Created while storage fails")) {
+            problems.push(format!("the graph lacks the document, job done: {done}"));
         }
         problems
     }
