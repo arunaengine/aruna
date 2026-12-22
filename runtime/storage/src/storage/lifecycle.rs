@@ -129,14 +129,14 @@ impl FjallStorage {
         let (read_pool, mut pool_threads) = spawn_read_pool(
             store.clone(),
             compactor.handle(),
-            &slow_calls,
+            (&slow_calls, &handle.metrics),
             read_threads,
             QUEUE_CAPACITY,
         );
         let (bulk_read_pool, bulk_threads) = spawn_read_pool(
             store.clone(),
             compactor.handle(),
-            &slow_calls,
+            (&slow_calls, &handle.metrics),
             bulk_threads,
             EFFECT_QUEUE_CAPACITY,
         );

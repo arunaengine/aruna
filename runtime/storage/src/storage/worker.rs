@@ -29,7 +29,7 @@ use super::handle::{
     storage_effect_mutates,
 };
 use super::hot_cache::CacheWriter;
-use super::metrics::{StorageMetrics, record_storage_call};
+use super::metrics::{CallClock, StorageMetrics, record_storage_call};
 use super::persistence::FjallPersistPolicy;
 use super::records::run_read;
 use super::telemetry::{storage_effect_kind, storage_event_kind};
@@ -1252,7 +1252,7 @@ pub(super) fn compact_slow_scan(
 pub(super) fn spawn_read_pool(
     store: Store,
     compactor: CompactorHandle,
-    slow_calls: &Arc<SlowCalls>,
+    (slow_calls, metrics): (&Arc<SlowCalls>, &StorageMetrics),
     threads: usize,
     capacity: usize,
 ) -> (PoolSender, Vec<thread::JoinHandle<()>>) {
@@ -1260,8 +1260,9 @@ pub(super) fn spawn_read_pool(
     let handles = (0..threads)
         .map(|_| {
             let (store, compactor, receiver) = (store.clone(), compactor.clone(), receiver.clone());
-            let slow_calls = slow_calls.clone();
-            thread::spawn(move || read_pool_loop(store, compactor, slow_calls, receiver))
+            let calls = (slow_calls.clone(), Arc::<CallClock>::default());
+            metrics.read_clocks.lock().push(calls.1.clone());
+            thread::spawn(move || read_pool_loop(store, compactor, calls, receiver))
         })
         .collect();
     (sender, handles)
@@ -1270,7 +1271,7 @@ pub(super) fn spawn_read_pool(
 fn read_pool_loop(
     store: Store,
     compactor: CompactorHandle,
-    slow_calls: Arc<SlowCalls>,
+    (slow_calls, clock): (Arc<SlowCalls>, Arc<CallClock>),
     receiver: PoolReceiver,
 ) {
     while let Ok(((effect, response_tx, span, enqueued_at, in_flight), txn)) = receiver.recv() {
@@ -1283,6 +1284,7 @@ fn read_pool_loop(
         let key_space = effect_keyspace(&effect).map(str::to_string);
         let queue_wait = enqueued_at.elapsed();
         let service_started = Instant::now();
+        clock.begin(service_started);
         let event = run_read(&store, txn.as_ref(), effect);
         // Released before the answer, so the caller's next write finds the transaction free.
         drop(txn);
@@ -1304,6 +1306,7 @@ fn read_pool_loop(
         );
         drop(in_flight);
         let _ = response_tx.send(event);
+        clock.idle();
     }
 }
 

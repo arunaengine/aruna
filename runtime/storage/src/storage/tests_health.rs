@@ -2,13 +2,17 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::task::{Context, Wake, Waker};
 use std::time::{Duration, Instant};
 
-use aruna_core::effects::StorageEffect;
+use aruna_core::effects::{StorageEffect, StoragePriority};
 use tempfile::tempdir;
 
 use super::handle::StorageHandle;
-use super::metrics::{STUCK_AFTER, StorageFault};
+use super::metrics::{STUCK_AFTER, StorageFault, StorageMetrics};
 use super::tests::{poll_queued, worker};
 use super::worker::SlowQueueAggregator;
 
@@ -80,6 +84,38 @@ async fn worker_keeps_clock() {
     drop(handle);
     storage.receive_loop(receivers);
     assert!(!running(), "an idle worker runs no call");
+}
+
+/// Tells which fault a probe sees while the answer wakes its reader, had the call run that long.
+struct Answered(Arc<StorageMetrics>, SyncSender<Option<StorageFault>>);
+
+impl Wake for Answered {
+    fn wake(self: Arc<Self>) {
+        let _ = self.1.send(self.0.fault_at(Instant::now() + STUCK_AFTER));
+    }
+}
+
+// A read hangs on a pool thread, whose clock counts like that of the worker.
+#[tokio::test]
+async fn stuck_read_reported() {
+    let dir = tempdir().unwrap();
+    let (handle, receivers) = StorageHandle::new();
+    let mut storage = worker(&dir, &handle);
+    let (seen, fault) = sync_channel(1);
+    let waker = Waker::from(Arc::new(Answered(handle.metrics.clone(), seen)));
+    let read = StorageEffect::Read {
+        key_space: SPACE,
+        key: b"missing".to_vec().into(),
+        txn_id: None,
+    };
+    let mut read = Box::pin(handle.send_storage_effect(read));
+    let polled = read.as_mut().poll(&mut Context::from_waker(&waker));
+    assert!(polled.is_pending());
+    let item = (receivers.foreground.recv().unwrap(), None);
+    let mut slow = SlowQueueAggregator::default();
+    storage.forward_read(item, StoragePriority::Foreground, &mut slow);
+    let fault = fault.recv().unwrap();
+    assert!(matches!(fault, Some(StorageFault::WorkerStuck(_))));
 }
 
 /// Real flush failures; removing the table folder of an open database needs a Unix file system.

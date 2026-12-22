@@ -53,7 +53,7 @@ impl StorageHandle {
         self.metrics.channel_closed.load(Ordering::Relaxed)
     }
 
-    /// What keeps storage from working until the node restarts; a cheap, lock-free read. A slow
+    /// What keeps storage from working until the node restarts; a cheap read. A slow
     /// disk alone is no fault.
     pub fn fault(&self) -> Option<StorageFault> {
         self.metrics.fault_at(Instant::now())
