@@ -579,9 +579,10 @@ management node serves the call and every other node relays it to one.
   walk finishes. Submitting the values already stored changes nothing.
 - Provisioning is idempotent: an existing binding for the same scope and strategy is returned
   unchanged instead of allocating a second one.
-- `restart_transition` frees a transition that no longer makes progress, as `stalled_buckets` or
-  `overdue` report it. It aborts the running transition of the strategy and starts it again for the
-  buckets that have not moved yet, towards the same holders. Finished buckets stay as they are.
+- `restart_transition` is for a transition that no longer makes progress; `stalled_buckets` and
+  `overdue` are hints, since a slow transition raises them too. It aborts the running transition of
+  the strategy and starts the open expansion again towards the newest holders, without the write
+  fences taken before. Finished buckets stay as they are. It cannot replace a holder that is gone.
 - The whole strategy set after the change is returned, so a client never has to re-read to learn
   the new state.
 - The change is written to the replicated realm configuration: it is durable here when the response
