@@ -42,9 +42,10 @@ const HANG_CAP: Duration = Duration::from_secs(60);
 #[tokio::test]
 async fn http_clients_trust() {
     let ca = PrivateCa::new();
-    let refused = tokio::time::timeout(HANG_CAP, reached(&ca, &ExtraRoots::default()));
+    let (none, own) = (ExtraRoots::default(), ca.roots());
+    let refused = tokio::time::timeout(HANG_CAP, reached(&ca, &none));
     assert!(refused.await.expect("the clients end").is_empty());
-    let accepted = tokio::time::timeout(HANG_CAP, reached(&ca, &ca.roots()));
+    let accepted = tokio::time::timeout(HANG_CAP, reached(&ca, &own));
     assert_eq!(
         accepted.await.expect("the clients end"),
         [
