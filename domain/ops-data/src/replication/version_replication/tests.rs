@@ -748,6 +748,29 @@ async fn left_jobs_consent() {
     }
 }
 
+// The job another requester queued for the version may fail for good, so the copy keeps its
+// place and tries again. Another login of the same user is the same requester, whose job now
+// follows the copy and asks for no plaintext.
+#[tokio::test]
+async fn foreign_job_holds() {
+    let resume = scope_resume();
+    let mut foreign = left_job(&resume);
+    foreign.input.auth_context.user_id = UserId::local(Ulid::from_bytes([9; 16]), test_realm_id());
+    let mut login = left_job(&resume);
+    login.input.auth_context.session = Some(aruna_core::structs::identity::auth::SessionRef {
+        sid: "earlier".to_string(),
+        kind: aruna_core::structs::identity::auth::SessionKind::Portal,
+        name: None,
+        via: None,
+    });
+    for (job, goes_on) in [(foreign, false), (login, true)] {
+        let [scope, queued] = [&resume.job, &job].map(|job| blob_job_entry(job).unwrap());
+        let rows = vec![scope, queued, plaintext_row(&job)];
+        let expected = (goes_on, [true, !goes_on, goes_on]);
+        assert_eq!(leaves_version(&resume, rows).await, expected);
+    }
+}
+
 #[test]
 fn unreachable_target_waits() {
     // A target that is out of reach fails every version, so the run keeps its place and its job
@@ -791,7 +814,7 @@ fn queued_version_stays() {
     let turn = moved.next(IoResult::Values(vec![
         scope, None, queued, None, None, None,
     ]));
-    assert!(matches!(turn, Ok(Next::Call(IoCall::Delete(rows))) if rows.len() == 1));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Delete(rows))) if rows.len() == 2));
     assert_eq!(
         moved.next(IoResult::Done),
         Ok(Next::Call(IoCall::Write(vec![place, job(2)])))
