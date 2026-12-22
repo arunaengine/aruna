@@ -1159,7 +1159,7 @@ impl ProcessJobOperation {
         let routing = self.node_routing.take().ok_or(IoError::Unfinished)?;
         let resume = ScopeResume {
             row: resume_row(&self.job)?,
-            job_id: self.job.job_id,
+            job: self.job.clone(),
         };
         let mut operation = ReplicateScopeOperation::new(self.job.input.clone())
             .with_routing(routing)
@@ -1434,7 +1434,7 @@ impl ProcessJobOperation {
             Ok(result) => result,
             Err(error) => return self.failure(Some(scope_failure(&error)), error.to_string()),
         };
-        if result.failed == 0 && (result.resumes || !result.awaiting.is_empty()) {
+        if result.resumes || (result.failed == 0 && !result.awaiting.is_empty()) {
             let outcome = Ok(match result.resumes {
                 true => BlobJobOutcome::Continues,
                 false => BlobJobOutcome::AwaitingKey(result.awaiting),

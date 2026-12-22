@@ -3207,6 +3207,31 @@ async fn long_scope_resumes() {
 }
 
 #[tokio::test]
+async fn failed_version_requeues() {
+    // A version whose stored bytes are missing cannot be copied. It goes on as a job of its own,
+    // and the scope job passes it and finishes the versions behind the budget.
+    let (storage, context) = marker_context(1100).await;
+    let version_id = Ulid::from_parts(3, 3);
+    write_materialized_version(&storage, "bucket", "broken", version_id).await;
+    queue_markers(&context, ReplicateScopeTarget::Bucket).await;
+
+    process_blob_batch(&context).await.expect("drain runs");
+    assert_eq!(read_jobs(&storage).await.len(), 2);
+    assert_eq!(saved_places(&storage).await, 1);
+
+    process_blob_batch(&context).await.expect("drain runs");
+    let jobs = read_jobs(&storage).await;
+    assert_eq!(jobs.len(), 1, "the scope job is done");
+    let target = ReplicateScopeTarget::Version {
+        key: "broken".to_string(),
+        version_id,
+    };
+    assert_eq!(jobs[0].1.input.target, target);
+    assert!(jobs[0].1.attempts >= 1 && jobs[0].1.last_error.is_some());
+    assert_eq!(saved_places(&storage).await, 0);
+}
+
+#[tokio::test]
 async fn object_ignores_others() {
     // Unrelated keys past the budget do not slow an exact object job.
     let (storage, context) = marker_context(1100).await;
