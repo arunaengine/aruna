@@ -75,16 +75,18 @@ impl Operation for GuardRootOperation {
             }
             GuardStep::Remembered => self.remembered(result.value()?),
             GuardStep::Bases => {
+                let strict = self.known || !self.steady;
                 for (key, base) in self.bases.take(result)? {
                     let Some((path, fingerprint)) = synced_file(&key, &base) else {
                         continue;
                     };
                     match self.walked.get(&path) {
-                        Some(walked) => self.found |= fingerprint.as_ref() == Some(walked),
+                        Some(walked) if fingerprint.as_ref() == Some(walked) => self.found = true,
+                        // Without a remembered directory a changed file may be another one.
+                        Some(_) => self.missed |= !strict,
                         None => self.missed = true,
                     }
                 }
-                let strict = self.known || !self.steady;
                 match self.bases.done() {
                     _ if self.missed && strict => Err(OfferError::RootReplaced),
                     true if self.missed && !self.found => Err(OfferError::RootReplaced),
@@ -269,8 +271,13 @@ mod tests {
     fn first_look_adopts() {
         let turn = judged((VOLUME, VOLUME), None, (&["a"], &["a", "b"]));
         assert_eq!(stored(turn), VOLUME);
-        for stray in ["stray", "a*"] {
-            let refused = judged((MOUNT_POINT, MOUNT_POINT), None, (&[stray], &["a", "b"]));
+        let strays: [(&[&str], &[&str]); 3] = [
+            (&["stray"], &["a", "b"]),
+            (&["a*"], &["a", "b"]),
+            (&["a*"], &["a"]),
+        ];
+        for files in strays {
+            let refused = judged((MOUNT_POINT, MOUNT_POINT), None, files);
             assert_eq!(refused, Err(OfferError::RootReplaced));
         }
     }
