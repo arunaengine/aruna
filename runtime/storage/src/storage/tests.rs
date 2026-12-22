@@ -11,6 +11,7 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::keyspaces::{BLOB_CLEANUP_KEYSPACE, USAGE_STATS_KEYSPACE};
+use aruna_core::persistence::SLOW_CALL;
 use aruna_core::structs::storage::usage::{BucketCounters, BucketDelta, UsageCounters, UsageDelta};
 use byteview::ByteView;
 use std::future::{Future, poll_fn};
@@ -337,6 +338,7 @@ fn bulk_full_rejects() {
         )),
         metrics: std::sync::Arc::new(super::metrics::StorageMetrics::default()),
         read_pool: crossfire::mpmc::bounded_blocking(1).0,
+        slow_calls: std::sync::Arc::new(super::worker::SlowCalls::new(SLOW_CALL)),
         bulk_read_pool: bulk_sender,
         pool_threads: Vec::new(),
         compactor: crate::compaction::Compactor::idle(),
@@ -1342,6 +1344,7 @@ fn unknown_commit_runs() {
         transaction_cleanup,
         metrics: std::sync::Arc::new(super::metrics::StorageMetrics::default()),
         read_pool: crossfire::mpmc::bounded_blocking(1).0,
+        slow_calls: std::sync::Arc::new(super::worker::SlowCalls::new(SLOW_CALL)),
         bulk_read_pool: crossfire::mpmc::bounded_blocking(1).0,
         pool_threads: Vec::new(),
         compactor: crate::compaction::Compactor::idle(),
@@ -1401,6 +1404,7 @@ fn unknown_commit_retires() {
         transaction_cleanup,
         metrics: std::sync::Arc::new(super::metrics::StorageMetrics::default()),
         read_pool: crossfire::mpmc::bounded_blocking(1).0,
+        slow_calls: std::sync::Arc::new(super::worker::SlowCalls::new(SLOW_CALL)),
         bulk_read_pool: crossfire::mpmc::bounded_blocking(1).0,
         pool_threads: Vec::new(),
         compactor: crate::compaction::Compactor::idle(),
@@ -1454,6 +1458,7 @@ fn retry_skips_queued() {
         transaction_cleanup,
         metrics: std::sync::Arc::new(super::metrics::StorageMetrics::default()),
         read_pool: crossfire::mpmc::bounded_blocking(1).0,
+        slow_calls: std::sync::Arc::new(super::worker::SlowCalls::new(SLOW_CALL)),
         bulk_read_pool: crossfire::mpmc::bounded_blocking(1).0,
         pool_threads: Vec::new(),
         compactor: crate::compaction::Compactor::idle(),
