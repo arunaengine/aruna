@@ -405,8 +405,11 @@ pub fn first_empty_shard(config: &RealmConfigDocument) -> Option<PlacementRef> {
 /// holder a live transition still names. Targets need membership to pull history,
 /// old holders to serve it until release; `grace_ms` bounds the window (#399).
 pub struct BucketMembership {
-    /// Sync membership and pull/delivery peers.
+    /// Sync membership and pull peers.
     pub members: Vec<NodeId>,
+    /// Members a queued write waits for: all but the former holders past their grace, which stay
+    /// members only until they report drained.
+    pub receivers: Vec<NodeId>,
     /// Accepted authors: activated holders plus retained departing holders.
     pub publishers: Vec<NodeId>,
 }
@@ -421,6 +424,7 @@ pub fn bucket_membership(
 ) -> BucketMembership {
     let base = resolve_shard_holders(config, placement);
     let mut members = base.clone();
+    let mut receivers = base.clone();
     let mut publishers = base;
     for transition in &config.placement_transitions {
         if transition.plan.strategy_id != placement.strategy_id {
@@ -443,6 +447,7 @@ pub fn bucket_membership(
                 {
                     for node_id in &bucket.target_holders {
                         push_unique(&mut members, *node_id);
+                        push_unique(&mut receivers, *node_id);
                     }
                 }
             }
@@ -458,6 +463,9 @@ pub fn bucket_membership(
                     {
                         push_unique(&mut members, *node_id);
                         push_unique(&mut publishers, *node_id);
+                        if now_ms < retained_until {
+                            push_unique(&mut receivers, *node_id);
+                        }
                     }
                 }
             }
@@ -465,6 +473,7 @@ pub fn bucket_membership(
     }
     BucketMembership {
         members,
+        receivers,
         publishers,
     }
 }

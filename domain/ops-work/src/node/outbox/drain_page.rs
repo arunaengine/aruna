@@ -470,17 +470,17 @@ impl DrainPageOperation {
         self.ask(PageStep::Missing, sync)
     }
 
-    /// Publishes shard records to their bucket's sync members, keeping the stamped peers as
-    /// genesis sources above, then asks which of the page's topics exist now.
+    /// Publishes shard records to the members their bucket's writes wait for, keeping the stamped
+    /// peers as genesis sources above, then asks which of the page's topics exist now.
     fn after_missing(&mut self) -> PageTurn {
         if let Some(config) = self.config.clone() {
             for (_, record, _) in &mut self.records {
                 if !record.target.uses_shard_topic() {
                     continue;
                 }
-                let members = bucket_membership(&config, &record.placement, self.now_ms).members;
-                if !members.is_empty() {
-                    record.peers = members;
+                let bucket = bucket_membership(&config, &record.placement, self.now_ms);
+                if !bucket.receivers.is_empty() {
+                    record.peers = bucket.receivers;
                 }
             }
         }
@@ -635,7 +635,14 @@ fn deletes_group(batch: &OutboxReadBatch) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::records::{CUTOVER_MS, Family, node};
     use aruna_core::calls::ChildOutcome;
+    use aruna_core::document::{
+        DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentSyncRevision,
+    };
+    use aruna_core::structs::placement::transition::TRANSITION_GRACE_MS;
+    use aruna_ops_identity::sync::outbox::record::new_identified_record;
+    use ulid::Ulid;
 
     fn page() -> DrainPageOperation {
         let local = iroh::SecretKey::from_bytes(&[1; 32]).public();
@@ -660,6 +667,44 @@ mod tests {
         };
         assert_eq!(page.end, PageEnd::Stop);
         assert!(page.invocation.read_failed);
+    }
+
+    // A row waits for a former holder only within its grace. One that never reports drained would
+    // else keep the row, and with it the drain report of every later holder that wrote it.
+    #[test]
+    fn late_holder_skipped() {
+        let family = Family::new([74; 32]).moved(&[1, 2], &[3]);
+        let id = Ulid::from_parts(1, 1);
+        let target = DocumentTarget::MetadataDocumentLifecycle { document_id: id };
+        let change = DocumentChange {
+            base: None,
+            current: DocumentSyncRevision {
+                generation: 2,
+                event_id: id,
+                actor: node(3),
+                updated_at_ms: 1,
+            },
+            kind: DocumentChangeKind::Delete,
+            placement: family.placement,
+        };
+        let event = DocumentOutboxEvent::Delete { change };
+        let stamped = vec![node(1), node(2), node(3)];
+        let record =
+            new_identified_record(id, node(3), target, stamped, event, family.placement, false);
+        let peers = |now_ms| {
+            let mut run = page();
+            run.config = Some(Arc::new(family.config.clone()));
+            run.now_ms = now_ms;
+            let topic = TopicId::from_bytes([4; 32]);
+            run.records = vec![(vec![1], record.clone(), topic)];
+            run.after_missing().expect("the topics are looked up");
+            let peers = run.records[0].1.peers.iter().copied();
+            peers.collect::<BTreeSet<NodeId>>()
+        };
+        let all = BTreeSet::from([node(1), node(2), node(3)]);
+        assert_eq!(peers(CUTOVER_MS), all);
+        let late = CUTOVER_MS + TRANSITION_GRACE_MS;
+        assert_eq!(peers(late), BTreeSet::from([node(3)]));
     }
 
     // An empty page at the tail ends the rotation.
