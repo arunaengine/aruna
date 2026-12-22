@@ -109,10 +109,12 @@ impl Operation for InstallGraphOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, InstallError> {
         if let Some(graph) = self.graph.take() {
-            // The caller read the replica before this hold; an edit may be queued since.
-            if let Some(current) = result.child::<Option<ReplicaRecord>, IoError>()?? {
-                self.replica = current;
-            }
+            // The caller read the replica before this hold; an edit may be queued since, or the
+            // document is no longer kept here.
+            let Some(current) = result.child::<Option<ReplicaRecord>, IoError>()?? else {
+                return Ok(Next::Done(false));
+            };
+            self.replica = current;
             let install = self.join(graph);
             return Ok(Next::Call(metadata_call(install)));
         }

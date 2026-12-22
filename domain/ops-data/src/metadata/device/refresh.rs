@@ -12,6 +12,7 @@ use aruna_core::id::NodeId;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
 use aruna_core::placement::read_holder_sets;
+use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::synced_folder::SyncRefusal;
@@ -20,8 +21,8 @@ use tracing::debug;
 use ulid::Ulid;
 
 use super::install_graph::{InstallError, InstallGraphOperation};
-use crate::device::replica::{ReplicaRecord, ReplicaScanError, ReplicaState};
-use crate::device::replica_store::{list_replicas, read_replica, store_replica};
+use crate::device::replica::{ReplicaRecord, ReplicaScanError, ReplicaState, replica_entry};
+use crate::device::replica_store::{list_replicas, read_replica};
 use crate::metadata::create_document::resolve_metadata_id;
 use aruna_core::metadata::protocol::{
     GraphState, MetadataTransportMessage, transport_message_kind,
@@ -313,11 +314,24 @@ impl PlannedRefreshOperation {
     }
 
     fn refused(&mut self, refusal: SyncRefusal) -> Refreshing {
+        let encoded =
+            |replica| replica_entry(replica).map_err(|error| IoError::Codec(error.to_string()));
+        let (space, key, seen) = encoded(&self.replica)?;
         self.replica.state = ReplicaState::Failed;
         self.replica.last_error = Some(refusal_reason(&refusal));
         self.refusal = Some(refusal);
         self.step = PlannedStep::Failed;
-        Ok(Next::Call(IoCall::child(store_replica(&self.replica))))
+        // An edit queued or dropped since the replica was read keeps its count.
+        let write = Some(encoded(&self.replica)?);
+        let row = SettledRow {
+            space,
+            key,
+            seen,
+            write,
+        };
+        Ok(Next::Call(IoCall::child(SettleRowsOperation::new(vec![
+            row,
+        ]))))
     }
 
     fn answered(&mut self, result: IoResult) -> Refreshing {

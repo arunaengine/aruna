@@ -748,9 +748,8 @@ async fn left_jobs_consent() {
     }
 }
 
-// The job another requester queued for the version may fail for good, so the copy keeps its
-// place and tries again. Another login of the same user is the same requester, whose job now
-// follows the copy and asks for no plaintext.
+// The job of another requester or login may fail for good, and one that asks for plaintext differs
+// from this copy, so the copy keeps its place and tries again. The same request goes on.
 #[tokio::test]
 async fn foreign_job_holds() {
     let resume = scope_resume();
@@ -763,10 +762,19 @@ async fn foreign_job_holds() {
         name: None,
         via: None,
     });
-    for (job, goes_on) in [(foreign, false), (login, true)] {
-        let [scope, queued] = [&resume.job, &job].map(|job| blob_job_entry(job).unwrap());
-        let rows = vec![scope, queued, plaintext_row(&job)];
-        let expected = (goes_on, [true, !goes_on, goes_on]);
+    let same = left_job(&resume);
+    let cases = [
+        (foreign, false, false),
+        (login, false, false),
+        (same.clone(), true, false),
+        (same, false, true),
+    ];
+    for (job, plaintext, goes_on) in cases {
+        let mut rows = [&resume.job, &job]
+            .map(|job| blob_job_entry(job).unwrap())
+            .to_vec();
+        rows.extend(plaintext.then(|| plaintext_row(&job)));
+        let expected = (goes_on, [true, plaintext, goes_on]);
         assert_eq!(leaves_version(&resume, rows).await, expected);
     }
 }
@@ -814,7 +822,7 @@ fn queued_version_stays() {
     let turn = moved.next(IoResult::Values(vec![
         scope, None, queued, None, None, None,
     ]));
-    assert!(matches!(turn, Ok(Next::Call(IoCall::Delete(rows))) if rows.len() == 2));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Delete(rows))) if rows.len() == 1));
     assert_eq!(
         moved.next(IoResult::Done),
         Ok(Next::Call(IoCall::Write(vec![place, job(2)])))

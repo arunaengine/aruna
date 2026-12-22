@@ -894,7 +894,14 @@ impl ReplicateScopeOperation {
             failed = self.result.failed,
             "Scope replication finished"
         );
-        Ok(Next::Done(self.result.clone()))
+        let mut result = self.result.clone();
+        // A failure that may pass keeps the job, or a version refused for good would end it too.
+        let mut errors = self.left.iter().filter_map(|left| left.error.as_ref());
+        if let Some(error) = errors.find(|error| error.failure == ReplicationFailure::Other) {
+            result.failure = Some(error.failure);
+            result.last_error = Some(error.message.clone());
+        }
+        Ok(Next::Done(result))
     }
 }
 
