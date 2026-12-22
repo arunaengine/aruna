@@ -10,19 +10,29 @@ use aruna_core::reducer::AdminDocumentState;
 use aruna_core::reducer::placement::overlay_placement;
 use std::path::Path;
 
-use aruna_core::document::DocumentTarget;
-use aruna_core::effects::StorageEffect;
-use aruna_core::events::{Event, StorageEvent};
+use aruna_core::alpn::Alpn;
+use aruna_core::document::{DocumentEffect, DocumentNetEvent, DocumentSyncPublish, DocumentTarget};
+use aruna_core::effects::{Effect, NetEffect, StorageEffect};
+use aruna_core::events::{Event, NetEvent, StorageEvent};
+use aruna_core::handle::Handle;
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::placement::record::PlacementStrategy;
 use aruna_core::structs::placement::transition::BucketCompletion;
-use aruna_p2p::NetHandle;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
+use aruna_p2p::shard_manifest::{
+    close_shard_stream, read_manifest_request, write_manifest, write_rejection,
+};
+use aruna_p2p::streams::BiStream;
+use aruna_p2p::{InboundEventHandler, NetHandle};
+use aruna_storage::scan::iter_prefix_page;
+use irokle::storage::Storage as _;
 use tempfile::tempdir;
 use ulid::Ulid;
 
 use super::*;
 use crate::realm::load_config::config_unavailable;
+use crate::shard::incoming::{ManifestAnswer, ServeManifestOperation};
+use crate::sync::outbox::batches::publish_from_outbox;
 use aruna_runner::driver::{DriverContext, drive};
 use byteview::ByteView;
 
@@ -939,4 +949,293 @@ async fn close_heals_malformed() {
         fence::admits(value.as_ref(), 5),
         "a successor generation must be writable again"
     );
+}
+
+/// One node of a hand over with a net of its own. It serves topic syncs and shard manifests, and
+/// holds a lost chain's documents back until `evictions` has a permit.
+struct Holder {
+    context: Arc<DriverContext>,
+    net: NetHandle,
+    realm_id: RealmId,
+    evicted: tokio::sync::Notify,
+    evictions: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl InboundEventHandler for Holder {
+    async fn handle_incoming_stream(&self, alpn: Alpn, mut stream: BiStream, peer: NodeId) {
+        if alpn == Alpn::DocumentSync {
+            drop(self.net.handle_sync_stream(stream, peer).await);
+            return;
+        }
+        let Ok(request) = read_manifest_request(&mut stream).await else {
+            return;
+        };
+        let serve = ServeManifestOperation::new((self.id(), self.realm_id), peer, request);
+        let written = match drive(serve, &self.context).await {
+            Ok(ManifestAnswer::Manifest(header)) => write_manifest(&mut stream, &header).await,
+            Ok(ManifestAnswer::Reject(reason)) => write_rejection(&mut stream, reason).await,
+            Err(error) => write_rejection(&mut stream, error.to_string()).await,
+        };
+        drop(written);
+        close_shard_stream(&mut stream).await;
+    }
+
+    async fn handle_evicted_documents(
+        &self,
+        documents: Vec<aruna_core::document::DocumentEvictedDocument>,
+    ) -> bool {
+        self.evicted.notify_one();
+        let Ok(_permit) = self.evictions.acquire().await else {
+            return false;
+        };
+        let reemit = crate::sync::evicted::ReemitEvictedOperation::new(self.id(), documents);
+        (drive(reemit, &self.context).await).is_ok_and(|outcome| outcome.complete)
+    }
+}
+
+impl Holder {
+    async fn spawn(root: &Path, realm_id: RealmId, seed: u8) -> Arc<Self> {
+        let storage_handle = aruna_storage::storage::memory::MemoryStorage::open();
+        let net = NetHandle::new(
+            NetConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                secret_key: Some(iroh::SecretKey::from_bytes(&[seed; 32])),
+                realm_id,
+                discovery_method: DiscoveryMethod::None,
+                relay_method: RelayMethod::None,
+                sync_storage_path: Some(root.join(format!("document-sync-{seed}"))),
+                ..NetConfig::default()
+            },
+            storage_handle.clone(),
+        )
+        .await
+        .unwrap();
+        let context = Arc::new(DriverContext {
+            net_handle: Some(net.clone()),
+            ..DriverContext::storage_only(storage_handle)
+        });
+        let holder = Arc::new(Self {
+            context,
+            net: net.clone(),
+            realm_id,
+            evicted: tokio::sync::Notify::new(),
+            evictions: tokio::sync::Semaphore::new(0),
+        });
+        net.set_inbound_handler(holder.clone());
+        holder
+    }
+
+    fn id(&self) -> NodeId {
+        self.net.node_id()
+    }
+
+    /// Stores the realm config every node of the test sees now.
+    async fn learn(&self, config: &RealmConfigDocument) {
+        store_config(&self.context, config).await;
+        self.net.refresh_document_peers(config).await.unwrap();
+    }
+
+    /// The membership and pull part of a placement pass, without its transition steps.
+    async fn reconcile(&self) {
+        let pass = crate::placement::process_placements::ReconcilePlacementsOperation::new(
+            self.realm_id,
+            self.id(),
+            false,
+        );
+        drive(pass, &self.context).await.expect("the pass runs");
+    }
+
+    async fn publish(&self, documents: Vec<DocumentSyncPublish>) {
+        let publish = DocumentEffect::PublishDocuments {
+            documents,
+            peers: Vec::new(),
+            expected: Vec::new(),
+        };
+        let event = self
+            .net
+            .send_effect(Effect::Net(NetEffect::DocumentSync(publish)))
+            .await;
+        assert!(
+            matches!(
+                event,
+                Event::Net(NetEvent::DocumentSync(
+                    DocumentNetEvent::DocumentsPublished { .. }
+                ))
+            ),
+            "{event:?}"
+        );
+    }
+
+    /// Publishes every waiting outbox row and deletes it, as a drain pass does.
+    async fn deliver(&self) {
+        let storage = &self.context.storage_handle;
+        let page = iter_prefix_page(storage, SYNC_OUTBOX_KEYSPACE, None, None, 64, None);
+        let (values, _) = page.await.expect("the outbox scans");
+        let documents = (values.iter())
+            .map(|(_, row)| postcard::from_bytes::<DocumentOutboxRecord>(row).expect("a row"))
+            .map(|row| {
+                let (id, target, event) = (row.outbox_id, row.target, row.event);
+                publish_from_outbox(id, target, event, row.placement, row.allow_genesis)
+            })
+            .collect();
+        self.publish(documents).await;
+        let delete = crate::sync::document_outbox::DeleteOutboxPlan {
+            keys: values.into_iter().map(|(key, _)| key.to_vec()).collect(),
+        };
+        let delete = aruna_core::row_plan::PlanOperation::new(delete);
+        drive(delete, &self.context).await.expect("the rows go");
+    }
+
+    fn genesis(&self, topic: irokle::TopicId) -> irokle::OpId {
+        let node = self.net.document_sync_node();
+        let state = node.storage().topic_state(&topic).unwrap();
+        state.expect("the topic is known").genesis
+    }
+
+    /// The ids of the document events the topic holds here.
+    fn events(&self, topic: irokle::TopicId) -> std::collections::BTreeSet<Ulid> {
+        let node = self.net.document_sync_node();
+        let ops = irokle::oplog::topological(node.storage(), &topic).unwrap();
+        (ops.iter())
+            .filter_map(|op| match &op.signed.body.payload {
+                irokle::TopicPayload::Event(event) => event
+                    .decode_event::<aruna_core::document::DocumentEvent>()
+                    .ok(),
+                _ => None,
+            })
+            .map(|event| match event {
+                aruna_core::document::DocumentEvent::Delete { event_id, .. }
+                | aruna_core::document::DocumentEvent::Upsert { event_id, .. } => event_id,
+                aruna_core::document::DocumentEvent::AdminOperation { event, .. } => event.event_id,
+            })
+            .collect()
+    }
+}
+
+/// A document event of `author` on `placement`, as a write before the cutover publishes it.
+fn authored(author: NodeId, placement: PlacementRef, seed: u8) -> DocumentSyncPublish {
+    let event_id = Ulid::from_bytes([seed; 16]);
+    DocumentSyncPublish::Delete {
+        event_id,
+        target: DocumentTarget::MetadataDocumentLifecycle {
+            document_id: event_id,
+        },
+        change: aruna_core::document::DocumentChange {
+            base: None,
+            current: aruna_core::document::DocumentSyncRevision {
+                generation: 1,
+                event_id,
+                actor: author,
+                updated_at_ms: 1,
+            },
+            kind: aruna_core::document::DocumentChangeKind::Delete,
+            placement,
+        },
+        allow_genesis: false,
+    }
+}
+
+/// The bucket at `old`, with an active transition that gives it to `target` alone.
+fn handing_config(
+    realm_id: RealmId,
+    old: [NodeId; 2],
+    target: NodeId,
+) -> (RealmConfigDocument, PlacementRef) {
+    let mut document = RealmConfigDocument::new(realm_id, Vec::new(), 2);
+    for holder in old {
+        document.ensure_node(holder, RealmNodeKind::Server);
+    }
+    let mut bucket = strategy(5, "first");
+    bucket.replica_count = None;
+    bucket.shard_count = 1;
+    let strategy_id = bucket.strategy_id;
+    document.strategies.push(bucket);
+    document.default_strategy_id = Some(strategy_id);
+    document.snapshot_candidate_map();
+    document.ensure_node(target, RealmNodeKind::Server);
+    let mut map = document.freeze_map(2);
+    map.nodes.retain(|entry| entry.node_id == target);
+    document.candidate_maps.push(map);
+    let request = TransitionRequest {
+        transition_id: Ulid::from_bytes([8; 16]),
+        strategy_id,
+        buckets: Vec::new(),
+        target_map_epoch: 2,
+        limits: TransitionLimits {
+            max_incomplete_buckets: 1,
+            grace_ms: 1_000,
+        },
+        created_by: old[0],
+        created_at_ms: 1,
+    };
+    let plan = plan_transition(&document, request).expect("the plan derives");
+    assert_eq!(plan.buckets[0].target_holders, vec![target]);
+    (document.placement_transitions).push(PlacementTransition::new(plan));
+    let placement = PlacementRef {
+        strategy_id,
+        shard: 0,
+    };
+    (document, placement)
+}
+
+#[tokio::test]
+async fn returned_holder_heals() {
+    // A cutover took the bucket from a holder and a later one gave it back before its drain was
+    // reported. While that old report waits, the holder still takes over a winning chain.
+    let root = tempdir().unwrap();
+    let realm_id = RealmId::from_bytes([70; 32]);
+    let mut nodes = [
+        Holder::spawn(root.path(), realm_id, 1).await,
+        Holder::spawn(root.path(), realm_id, 2).await,
+    ];
+    let ids = nodes.each_ref().map(|holder| holder.id());
+    let mut config = RealmConfigDocument::new(realm_id, Vec::new(), 2);
+    for holder in ids {
+        config.ensure_node(holder, RealmNodeKind::Server);
+    }
+    let mut bucket = strategy(5, "first");
+    (bucket.replica_count, bucket.shard_count) = (None, 1);
+    let placement = PlacementRef {
+        strategy_id: bucket.strategy_id,
+        shard: 0,
+    };
+    config.default_strategy_id = Some(bucket.strategy_id);
+    config.strategies.push(bucket);
+    config.snapshot_candidate_map();
+    config.placement_activations[0].activation_epoch = 3;
+    let topic = shard_topic_id(realm_id, &placement);
+    for (index, holder) in nodes.iter().enumerate() {
+        holder.learn(&config).await;
+        let other = vec![ids[1 - index]];
+        (holder.net.ensure_sync_topics(&[topic], other).await).unwrap();
+    }
+    nodes.sort_by_key(|holder| holder.genesis(topic));
+    let [winner, returned] = nodes;
+    let (mut left, _) = departing_config(realm_id);
+    let mut transition = left.placement_transitions.remove(0);
+    transition.plan.strategy_id = placement.strategy_id;
+    transition.plan.buckets[0].old_holders = vec![returned.id()];
+    transition.plan.buckets[0].target_holders = vec![winner.id()];
+    config.placement_transitions.push(transition);
+    returned.learn(&config).await;
+    write_outbox_row(&returned.context, placement, 1, 24).await;
+
+    let pass = ProcessTransitionsOperation::new(realm_id, returned.id(), Arc::new(config));
+    let pending = drive(pass, &returned.context).await.unwrap();
+    assert!(pending, "the row of the first tenure still waits");
+    let closed = closed_generation(&returned.context, realm_id, &placement).await;
+    assert_eq!(closed, 1);
+
+    winner.net.add_peer_addr(returned.net.endpoint_addr()).await;
+    returned.net.add_peer_addr(winner.net.endpoint_addr()).await;
+    let healed = returned
+        .net
+        .sync_topic_peers(topic, vec![winner.id()])
+        .await;
+    healed.expect("the holders sync");
+    assert_eq!(returned.genesis(topic), winner.genesis(topic));
+    for holder in [&winner, &returned] {
+        holder.net.shutdown().await;
+    }
 }

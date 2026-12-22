@@ -1053,7 +1053,8 @@ fn families_checked_last() {
 #[test]
 fn handover_wakes_outbox() {
     let kicked = |transition: PlacementTransition, now_ms| {
-        let mut config = config(&[node(1), node(2)], RealmNodeKind::Server);
+        let mut config = config(&[node(2)], RealmNodeKind::Server);
+        config.ensure_node(node(1), RealmNodeKind::Server);
         config.family_strategy_id = strategy_id();
         config.placement_transitions.push(transition);
         let mut operation = ProcessTransitionsOperation::new(realm(), node(1), Arc::new(config));
