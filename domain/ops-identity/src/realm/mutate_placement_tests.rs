@@ -26,7 +26,7 @@ use super::*;
 use crate::document_repository::GetConfigOperation;
 use aruna_core::placement::transition::{TransitionRequest, plan_transition};
 use aruna_core::structs::placement::transition::{
-    PlacementTransition, ProofClaim, TransitionLimits,
+    BucketCompletion, PlacementTransition, ProofClaim, TransitionLimits,
 };
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::memory_context;
@@ -1136,6 +1136,92 @@ fn rejects_plan_mismatch() {
         Err(MutatePlacementError::TransitionInFlight { transition_id })
             if transition_id == plan.transition_id
     ));
+}
+
+#[tokio::test]
+async fn restart_renews_fences() {
+    let context = memory_context();
+    let actor = actor(RealmId::from_bytes([47; 32]));
+    let seeded = seed_placement_config(&context, &actor, &[node(2)], Some(1)).await;
+    let strategy_id = seeded.default_strategy_id.unwrap();
+    let full = NodePlacementEntry {
+        full: true,
+        draining: false,
+        ..draining_entry(node(1))
+    };
+    let mut config = seeded.clone();
+    for mutation in [
+        RealmPlacementMutation::PublishCandidateMap(seeded.freeze_map(1)),
+        RealmPlacementMutation::InitializeActivations {
+            strategy_id,
+            candidate_map_epoch: 1,
+        },
+        RealmPlacementMutation::UpsertNode(full),
+    ] {
+        config = mutate(&context, &actor, mutation).await.unwrap();
+    }
+    let publish = RealmPlacementMutation::PublishCandidateMap(config.freeze_map(2));
+    config = mutate(&context, &actor, publish).await.unwrap();
+    let plan = plan_transition(&config, transition_request(strategy_id)).unwrap();
+    let start = RealmPlacementMutation::StartTransition(plan.clone());
+    mutate(&context, &actor, start).await.unwrap();
+    let mut buckets = plan.buckets.iter();
+    let fenced = buckets.find(|bucket| bucket.old_holders.contains(&node(1)));
+    let fence = RealmPlacementMutation::ReportBarrier {
+        transition_id: plan.transition_id,
+        bucket: fenced.expect("node 1 holds a bucket").bucket,
+        reported_by: node(1),
+        frontier: vec![1],
+    };
+    config = mutate(&context, &actor, fence).await.unwrap();
+    assert_eq!(config.placement_transitions[0].barriers.len(), 1);
+
+    let restart = RealmPlacementMutation::RestartTransition(strategy_id);
+    config = mutate(&context, &actor, restart).await.unwrap();
+
+    // The aborted move finished no bucket, so its record is gone at once.
+    let [running] = config.placement_transitions.as_slice() else {
+        panic!("only the restarted move is left");
+    };
+    assert!(!running.is_terminal());
+    assert_ne!(running.plan.transition_id, plan.transition_id);
+    assert_eq!(running.plan.buckets, plan.buckets);
+    assert_eq!(running.plan.target_map_epoch, plan.target_map_epoch);
+    assert!(running.barriers.is_empty());
+
+    let idle = RealmPlacementMutation::RestartTransition(config.family_strategy_id);
+    assert!(matches!(
+        mutate(&context, &actor, idle).await,
+        Err(MutatePlacementError::InvalidInput(reason)) if reason.contains("no running transition")
+    ));
+}
+
+#[test]
+fn restart_skips_finished() {
+    let (mut document, strategy_id) = transition_document();
+    let plan = plan_transition(&document, transition_request(strategy_id)).unwrap();
+    let mut transition = PlacementTransition::new(plan.clone());
+    transition.completed.push(BucketCompletion {
+        bucket: plan.buckets[0].bucket,
+        completed_at_ms: 1,
+    });
+    document.placement_transitions.push(transition);
+    let next = Ulid::from_bytes([48; 16]);
+    let steps = restart_steps(&document, strategy_id, next, node(2), 9).unwrap();
+    let [
+        RealmPlacementMutation::AbortTransition(aborted),
+        RealmPlacementMutation::StartTransition(restarted),
+    ] = steps.as_slice()
+    else {
+        panic!("a restart aborts, then starts: {steps:?}");
+    };
+    assert_eq!(*aborted, plan.transition_id);
+    assert_eq!(restarted.transition_id, next);
+    assert_eq!(restarted.buckets, plan.buckets[1..]);
+    assert_eq!(
+        (restarted.created_by, restarted.created_at_ms),
+        (node(2), 9)
+    );
 }
 
 fn issuer(realm_id: RealmId, node_id: aruna_core::id::NodeId) -> Actor {

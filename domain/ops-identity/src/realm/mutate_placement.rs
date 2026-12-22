@@ -268,6 +268,8 @@ pub enum RealmPlacementMutation {
         proof: CompletionProof,
     },
     AbortTransition(Ulid),
+    /// Aborts the running move of this strategy and starts its unfinished buckets again.
+    RestartTransition(Ulid),
     ForceFinalizeBucket {
         transition_id: Ulid,
         bucket: u32,
@@ -371,6 +373,11 @@ impl RealmPlacementMutation {
                 AdminDocumentOperation::ConfigTransitionAborted {
                     transition_id: *transition_id,
                 }
+            }
+            Self::RestartTransition(_) => {
+                return Err(MutatePlacementError::InvalidInput(
+                    "a restart cannot be batched".to_string(),
+                ));
             }
             Self::ForceFinalizeBucket {
                 transition_id,
@@ -902,8 +909,16 @@ impl PlacementWrite {
             .clone()
             .unwrap_or_else(|| AdminDocumentState::new(target));
         let pre_document = document.clone();
-        let mut admin_events = Vec::with_capacity(self.mutations.len());
-        for mutation in &self.mutations {
+        let mutations = match self.mutations.as_slice() {
+            [RealmPlacementMutation::RestartTransition(strategy_id)] => {
+                let transition_id = self.ids.mint(self.now_ms);
+                let issuer = self.actor.node_id;
+                restart_steps(&document, *strategy_id, transition_id, issuer, self.now_ms)?
+            }
+            mutations => mutations.to_vec(),
+        };
+        let mut admin_events = Vec::with_capacity(mutations.len());
+        for mutation in &mutations {
             mutation.authorize(&document, &self.actor)?;
             mutation.validate(&document)?;
             let admin_event = reducer_state.apply_operation(
@@ -1119,6 +1134,36 @@ impl PlacementWrite {
         ];
         Ok(Next::Then { output, calls })
     }
+}
+
+/// Aborts the running move of a strategy, then starts its unfinished buckets under `transition_id`,
+/// so every fence is taken anew. Both go into one transaction: a released move leaves no record,
+/// and without one no pass would start it again.
+fn restart_steps(
+    document: &RealmConfigDocument,
+    strategy_id: Ulid,
+    transition_id: Ulid,
+    issuer: NodeId,
+    now_ms: u64,
+) -> Result<Vec<RealmPlacementMutation>, MutatePlacementError> {
+    let mut transitions = document.placement_transitions.iter();
+    let running = transitions
+        .find(|transition| transition.plan.strategy_id == strategy_id && !transition.is_terminal())
+        .ok_or_else(|| {
+            MutatePlacementError::InvalidInput(format!(
+                "placement strategy {strategy_id} has no running transition"
+            ))
+        })?;
+    let mut plan = running.plan.clone();
+    plan.buckets
+        .retain(|bucket| running.completion(bucket.bucket).is_none());
+    plan.transition_id = transition_id;
+    plan.created_by = issuer;
+    plan.created_at_ms = now_ms;
+    Ok(vec![
+        RealmPlacementMutation::AbortTransition(running.plan.transition_id),
+        RealmPlacementMutation::StartTransition(plan),
+    ])
 }
 
 /// The configured kind of `node_id`, or `None` when the realm does not know it.
