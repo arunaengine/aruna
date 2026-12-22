@@ -457,7 +457,7 @@ async fn queue_recovers_create() -> Result<(), Box<dyn std::error::Error>> {
         "datasets/scheduled-recovery",
         "Scheduled Recovery Dataset",
     );
-    write_create_event(&test, &create_event).await?;
+    write_pending_event(&test, &create_event).await?;
 
     let before_recovery =
         drive(ListDocumentsOperation::new(group_id), test.context.as_ref()).await?;
