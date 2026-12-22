@@ -717,21 +717,123 @@ missing. Objects written after the database backup stay in S3 without a file ver
 ### Inspecting the database
 
 The node keeps its state in [Fjall](https://github.com/fjall-rs/fjall), an embedded key-value store
-in `DATABASE_DIR`. It has no SQL interface; `aruna-doctor` reads it instead. These commands open the
+in `DATABASE_DIR`. `aruna-doctor` reads it, also with SQL. These commands open the
 database read-only, so stop the node first, or run them on a backup restored into a new folder:
 
 ```bash
 cd /srv/aruna
 docker compose stop aruna
+docker compose run --rm --no-deps aruna /run/aruna-doctor sql /data "SELECT * FROM queues"
 docker compose run --rm --no-deps aruna /run/aruna-doctor explore keyspaces /data
 docker compose run --rm --no-deps aruna /run/aruna-doctor explore entries /data <keyspace>
 docker compose start aruna
 ```
 
-`explore keyspaces` lists the keyspaces, and `explore entries` prints the rows of one keyspace as
-JSON. `explore locations /data --backends-path /etc/aruna/backends.toml` lists stored files whose
+`sql` answers [SQL queries](#querying-the-database-with-sql). `explore keyspaces` lists the
+keyspaces, and `explore entries` prints the rows of one keyspace as JSON, with the secrets they
+hold. `explore locations /data --backends-path /etc/aruna/backends.toml` lists stored files whose
 backend is no longer configured. `report --database-path /data` prints a node report, and
 `reclaim status /data` shows the pending deletes of each backend.
+
+### Querying the database with SQL
+
+`aruna-doctor sql` runs [SQLite](https://www.sqlite.org/lang_select.html) queries over the database
+of a stopped node or of a restored backup. It refuses every statement that writes, and it refuses a
+database that a running node uses. Opening a database after a crash finishes the recovery, as a start
+of the node does; to keep the files exactly as they are, copy the folder first and query the copy. A
+database of another [storage layout](#storage-layout-number) needs the `aruna-doctor` of the release
+that wrote it.
+
+```bash
+docker compose run --rm --no-deps aruna /run/aruna-doctor sql /data "<query>"
+```
+
+Which queues hold work:
+
+```text
+SELECT * FROM queues WHERE waiting > 0 LIMIT 3
+
+queue                   | waiting
+------------------------+--------
+blob_pending_cleanups   | 1
+blob_reclaim_candidates | 1
+blob_replication_jobs   | 1
+(3 rows)
+```
+
+Which jobs did not succeed, and why:
+
+```text
+SELECT kind, state, attempts, created_at, error FROM jobs
+WHERE state <> 'succeeded' ORDER BY created_at DESC LIMIT 20
+
+kind      | state  | attempts | created_at               | error
+----------+--------+----------+--------------------------+------
+execution | queued | 0        | 2026-09-21T15:38:20.000Z |
+(1 row)
+```
+
+How many objects and bytes each bucket holds:
+
+```text
+SELECT bucket, COUNT(*) AS objects, SUM(size) AS bytes FROM objects
+GROUP BY bucket ORDER BY bytes DESC
+
+bucket        | objects | bytes
+--------------+---------+------
+upgrade-check | 1       | 1024
+(1 row)
+```
+
+Without a query the command lists the views and the tables that hold rows, and then reads one query
+per line. `.columns <table>` names the columns of a table and `.help` lists the other commands.
+`--format json` and `--format csv` print every cell whole; the text table cuts long ones.
+
+Every keyspace is one table. The tables behind common questions have plain columns: users, groups,
+buckets, objects, versions, stored copies, open uploads, metadata documents, jobs, the realm
+configuration, node information and the work queues. Three views join them:
+
+| View | Rows |
+| --- | --- |
+| `objects` | The current objects with size, hash and backend. |
+| `object_versions` | Every version, also delete markers, with the path of its stored copy. |
+| `queues` | Each work queue and how many rows wait in it. |
+
+Every table also has these columns. `SELECT *` leaves out most of them; name them to read them.
+
+| Column | Content |
+| --- | --- |
+| `key`, `key_hex` | The key in readable form, and its bytes. |
+| `value`, `value_type` | The decoded row as JSON and its type. Read a field with `value ->> '$.name'`. |
+| `status`, `problem` | `decoded`, `empty`, `not decoded` (no decoder in this release) or `unreadable`, with the reason. |
+| `value_bytes`, `value_hex` | The size of the stored value, and its bytes where the table holds no secret. |
+
+Keys, tokens, passwords and sealed secrets never appear. A hidden field reads `[hidden]`, and
+`value_hex` stays empty in every table that may hold a secret; `SELECT * FROM tables` gives the
+reason for each. Names, email addresses, object keys and the text of metadata documents do appear.
+
+These filters with `=` read only the matching part of a large table: `bucket`, also together with
+`object_key`, in `s3_buckets`, `blob_heads`, `blob_versions` and the two object views; the id in
+`users`, `groups` and `jobs`; `key_hex` in every table, and `key` in most. Other filters can read the
+whole table, row by row, without holding it in memory.
+
+The text of metadata documents is in a second database in the folder `craqle/store`. Query it with
+`sql /data/craqle/store`; its tables are `terms`, `quads` and `graphs`.
+
+`aruna-doctor sql-export` writes the same tables to a file:
+
+```bash
+docker compose run --rm --no-deps -v /srv/aruna/backups:/backups aruna \
+  /run/aruna-doctor sql-export /data /backups/node.sql
+docker compose run --rm --no-deps -v /srv/aruna/backups:/backups aruna \
+  /run/aruna-doctor sql-export /data /backups/objects.sqlite --table objects --table users
+```
+
+A name that ends in `.sql` gives a script that both SQLite (`sqlite3 node.db < node.sql`) and
+PostgreSQL (`psql -f node.sql`) read. A name that ends in `.db`, `.sqlite` or `.sqlite3` gives an
+SQLite database. `--table` limits the export and can be repeated; a view brings the tables it reads.
+The command replaces an existing file only with `--overwrite`. The file is a copy to look at: a node
+cannot start from it.
 
 ### Quiesced node bundles (offline)
 

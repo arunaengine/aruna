@@ -30,6 +30,7 @@ byteview = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
 craqle = { workspace = true }
+csv = { workspace = true }
 dotenvy = { workspace = true }
 ed25519-dalek = { workspace = true }
 fjall = { workspace = true }
@@ -40,6 +41,7 @@ jsonwebtoken = { workspace = true }
 postcard = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }
+rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
