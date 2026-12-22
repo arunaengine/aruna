@@ -212,8 +212,8 @@ impl RowPlan for CreateBatchPlan {
                 }
             }
         }
-        let (deletes, staged) = rows.end_run();
-        writes.extend(staged);
+        let joined = rows.end_run();
+        writes.extend(joined.writes);
         for candidate in &self.candidates {
             let apply = &candidate.apply;
             // A candidate that needs rows does not stop the others, so one read serves them all.
@@ -289,7 +289,7 @@ impl RowPlan for CreateBatchPlan {
                 .filter(|(topic, _)| !held.contains(topic))
                 .map(|(_, write)| write.clone()),
         );
-        Ok(Planned::changes(outcome, deletes, writes))
+        Ok(Planned::changes(outcome, joined.deletes, writes))
     }
 
     /// The batch reads many rows, so a writer of any one of them can void its commit.

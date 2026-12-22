@@ -102,15 +102,15 @@ impl PlanRows {
     }
 
     /// Ends the run with the last state of each row its plans changed, as deletes and writes.
-    pub fn end_run(&mut self) -> (Vec<(KeySpace, Key)>, Vec<(KeySpace, Key, Value)>) {
-        let (mut deletes, mut writes) = (Vec::new(), Vec::new());
+    pub fn end_run(&mut self) -> Planned<()> {
+        let mut run = Planned::output(());
         for ((space, key), value) in std::mem::take(&mut self.staged) {
             match value {
-                Some(value) => writes.push((space, key, value)),
-                None => deletes.push((space, key)),
+                Some(value) => run.writes.push((space, key, value)),
+                None => run.deletes.push((space, key)),
             }
         }
-        (deletes, writes)
+        run
     }
 
     /// The row, or a stop that asks for it and for every row wanted before.
