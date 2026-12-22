@@ -25,10 +25,9 @@ pub struct RootGuard {
     pub folder_id: Ulid,
 }
 
-/// Runs after a complete walk and before its result is recorded. The path of an unmounted drive
-/// is a directory with another file id, so a missing file counts as deleted only in the directory
-/// remembered from earlier passes; another one is remembered once it holds every synced file, and
-/// the first one, as after an upgrade, once it holds any.
+/// Runs after a walk and before its result is recorded. An unmounted drive leaves a directory with
+/// another file id, so only the remembered one may miss synced files. Another one is remembered
+/// once it holds all of them, the first one, as after an upgrade, once it holds any.
 #[derive(Debug, PartialEq)]
 pub(super) struct GuardRootOperation {
     guard: RootGuard,
