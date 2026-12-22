@@ -180,10 +180,9 @@ jobs:
       - name: Free disk space
         uses: ./.github/actions/free-disk
 
+      # Published programs are compiled from the source, without a build cache.
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
-        with:
-          shared-key: release-image-u24
 
       - name: Build the node binaries
         run: |
@@ -333,10 +332,9 @@ jobs:
         shell: pwsh
         run: Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE", "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
 
+      # Published programs are compiled from the source, without a build cache.
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
-        with:
-          shared-key: release-cli
 
       - name: Build the CLI
         shell: bash

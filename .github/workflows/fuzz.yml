@@ -28,9 +28,6 @@ jobs:
     # Hang cap for the fuzz build of every area and one five-minute run per target, 21 targets;
     # not a performance budget.
     timeout-minutes: 180
-    env:
-      # The cache keys and cleans by the active compiler, which must be the nightly cargo fuzz uses.
-      RUSTUP_TOOLCHAIN: nightly-2026-12-14
 
     steps:
       - name: Check out repository
@@ -48,12 +45,9 @@ jobs:
         with:
           toolchain: nightly-2026-12-14
 
-      # The fuzz crate is a workspace of its own, so the cache needs its target directory.
+      # A weekly cache would take space from the caches of CI, so this job has none.
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
-        with:
-          shared-key: fuzz
-          workspaces: fuzz
 
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --version 0.13.2 --locked
