@@ -8,8 +8,8 @@ use std::collections::VecDeque;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    S3_BUCKET_KEYSPACE, SYNC_BASE_KEYSPACE, SYNC_LOG_KEYSPACE, SYNC_UPLOAD_KEYSPACE,
-    SYNCED_FOLDER_KEYSPACE,
+    NODE_STATE_KEYSPACE, S3_BUCKET_KEYSPACE, SYNC_BASE_KEYSPACE, SYNC_LOG_KEYSPACE,
+    SYNC_UPLOAD_KEYSPACE, SYNCED_FOLDER_KEYSPACE,
 };
 use aruna_core::operation::{HoldScope, Operation};
 use aruna_core::rows::read_row;
@@ -30,6 +30,7 @@ use crate::s3::object::delete::bulk::{
     BulkDeleteEntry, BulkDeleteInput, BulkDeleteOperation, BulkDeleteOutcome,
 };
 use crate::s3::object::versions::{ListVersionsError, ListVersionsInput, ListVersionsOperation};
+use crate::staging::offer::root_guard::root_key;
 use crate::staging::offer::run::withdraw_offer;
 use crate::staging::offered_directory::{OfferedDirectoryError, WithdrawOfferInput};
 use aruna_core::structs::storage::listing::{
@@ -192,9 +193,11 @@ impl Operation for FinishUnbindOperation {
                     Err(error) => return Err(error.into()),
                 }
                 self.step = UnbindStep::Drop;
-                let key = folder_key(self.folder_id);
-                let row = (SYNCED_FOLDER_KEYSPACE, key);
-                Ok(Next::Call(IoCall::Delete(vec![row])))
+                let rows = vec![
+                    (SYNCED_FOLDER_KEYSPACE, folder_key(self.folder_id)),
+                    (NODE_STATE_KEYSPACE, root_key(self.folder_id)),
+                ];
+                Ok(Next::Call(IoCall::Delete(rows)))
             }
             UnbindStep::Drop => {
                 result.done()?;

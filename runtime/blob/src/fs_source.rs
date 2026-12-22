@@ -74,6 +74,21 @@ pub(crate) async fn check_root(root: &str, recover: bool) -> Result<(), StagingS
     }
 }
 
+/// The file id of the directory `root` names: its inode, or its file index on Windows. The
+/// device number is left out, because it can change with every mount of the same drive.
+pub(crate) async fn root_id(root: &str) -> Result<u64, StagingSourceError> {
+    let root = root.to_string();
+    tokio::task::spawn_blocking(move || {
+        let directory = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority());
+        let metadata = directory.and_then(|directory| directory.dir_metadata());
+        Ok(cap_fs_ext::MetadataExt::ino(
+            &metadata.map_err(map_io_error)?,
+        ))
+    })
+    .await
+    .map_err(|error| StagingSourceError::ReadError(error.to_string()))?
+}
+
 /// Opens one jailed file and fingerprints that handle before any bytes are read.
 pub(crate) async fn stable_source(
     access: &ResolvedSourceAccess,
@@ -598,6 +613,24 @@ pub(crate) mod tests {
     use super::*;
     use futures::StreamExt;
     use std::collections::HashMap;
+
+    // Emptying a folder keeps its id; another directory at the same path, as the mount point
+    // below an unmounted drive, has its own.
+    #[tokio::test]
+    async fn root_id_differs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, away) = (dir.path().join("root"), dir.path().join("away"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.txt"), b"x").unwrap();
+        let path = root.to_str().unwrap();
+        let filled = root_id(path).await.unwrap();
+        std::fs::remove_file(root.join("a.txt")).unwrap();
+        assert_eq!(root_id(path).await.unwrap(), filled);
+        std::fs::rename(&root, &away).unwrap();
+        assert_eq!(root_id(path).await, Err(StagingSourceError::NotFound));
+        std::fs::create_dir(&root).unwrap();
+        assert_ne!(root_id(path).await.unwrap(), filled);
+    }
 
     // The bound stops the scan of a wide directory itself, and names a page already passed get
     // no metadata.

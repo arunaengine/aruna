@@ -634,6 +634,10 @@ pub enum StagingSourceEffect {
     Health {
         accesses: Vec<ResolvedSourceAccess>,
     },
+    /// Which directory a local folder's path names now.
+    RootId {
+        root: String,
+    },
 }
 
 /// Writes into a folder the owner bound on their own machine. Every variant is non-destructive by

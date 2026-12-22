@@ -26,6 +26,12 @@ pub enum OfferedDirectoryError {
     NotOffered(String),
     #[error("the offered directory holds more than {0} files")]
     TooManyFiles(usize),
+    #[error(
+        "the folder is empty and is not the directory that was synced before, so its files do \
+         not count as deleted. Check that its drive is mounted. If you replaced the folder on \
+         purpose, put a file into it"
+    )]
+    RootReplaced,
     #[error("this node cannot read local directories")]
     HandleMissing,
     #[error(transparent)]
