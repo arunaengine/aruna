@@ -15,8 +15,8 @@ runs:
     - name: Add swap space
       shell: bash
       run: |
-        sudo fallocate -l "${{ inputs.size }}" /mnt/swapfile
-        sudo chmod 600 /mnt/swapfile
-        sudo mkswap /mnt/swapfile
-        sudo swapon /mnt/swapfile
+        file=$(sudo mktemp /mnt/aruna-swap.XXXXXXXX)
+        sudo fallocate -l "${{ inputs.size }}" "$file"
+        sudo mkswap "$file"
+        sudo swapon "$file"
         free -m

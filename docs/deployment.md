@@ -259,12 +259,14 @@ certificates. In a folder, every file must hold at least one; subfolders and nam
 dot are left out. The certificates add to the lists above and replace nothing, so CA updates still
 arrive with new images. They apply to every outgoing connection of the node, relays included, but do
 not change which addresses the egress screen refuses. The applet gateway reads the same setting for
-its connection to the nodes. Docker and Kubernetes keep the CA settings of their own client
-configuration.
+its connection to the nodes, and `aruna-doctor` for the OIDC sign-in and the portal download. Docker
+and Kubernetes keep the CA settings of their own client configuration.
 
-The node reads the files once at startup, so restart it after a change. A path that is missing,
-cannot be read or holds no certificate stops the start with an error that names the setting and the
-file.
+Put only CA certificates there, not the certificate of a server: each one is trusted as a root, and
+the date it expires is not checked. The node reads the files at startup, so restart it after a
+change. Only the check of a Git push reads them again each time, so replace the files as a whole and
+restart the node right after. A path that is missing, cannot be read or holds no certificate stops
+the start with an error that names the setting and the file.
 
 ## Deploying with Docker Compose
 
@@ -887,8 +889,9 @@ routing policies, or local/NFS import roots, mount a TOML file and set
 > At startup the node logs one error for each backend that stored files use but `backends.toml` does
 > not name. Downloads of those files fail with `503 ServiceUnavailable` and name the backend, until
 > you add the backend with its former settings or give a renamed one its old name back. Files on
-> `default` are an exception: they stay readable, but the node stores no new file there and does not
-> count that backend in its capacity. Still add `[backend.default]` to clear the error. Before you
+> `default` in `CONTENT_DIR` are an exception: they stay readable, but the node stores and deletes no
+> file there and does not count that backend in its capacity. Still add `[backend.default]` with its
+> former settings to clear the error and to free the space of deleted files. Before you
 > start the node on a changed `backends.toml`, list stored files whose backend is no longer
 > configured, with the node stopped:
 >

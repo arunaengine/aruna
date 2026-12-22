@@ -352,8 +352,8 @@ async fn completion_wins_race() {
     assert_eq!(record.state, JobState::Succeeded);
 }
 
-// A lease found at startup means the process ended hard. The attempt counts and backs off, so a
-// job that ends the process on every run settles instead of doing so on every start.
+// A lease found at startup means the process ended hard. A job that ran spends the attempt and
+// backs off, so one that ends the process on every run settles; a claimed one did nothing yet.
 #[tokio::test]
 async fn recover_requeues_inflight() {
     let (_dir, storage) = temp_storage();
@@ -361,9 +361,17 @@ async fn recover_requeues_inflight() {
     let runtime = JobsRuntime::new();
     let job_id = JobId::from_bytes([5u8; 16]);
     claim(&context, probe_record(job_id, 3, 0, None)).await;
+    assert_eq!(recover_stale_jobs(&runtime, &context).await.unwrap(), 1);
+    assert_eq!(reclaim(&context, job_id).await.attempts, 0);
 
     for attempt in 1..=JOB_MAX_ATTEMPTS {
         let before_ms = unix_timestamp_millis();
+        mutate_job(&context, job_id, |record| {
+            record.state = JobState::Running;
+            Ok(JobMutation::Persist)
+        })
+        .await
+        .unwrap();
         assert_eq!(recover_stale_jobs(&runtime, &context).await.unwrap(), 1);
         let recovered = read_job_record(&context, job_id, None)
             .await

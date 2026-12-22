@@ -1237,7 +1237,7 @@ pub struct BlobVersion {
     /// The coordinator epoch this version was written under; 0 in an ordinary bucket.
     pub original_epoch: OriginalEpoch,
     /// The key's head generation this version was written as, so history keeps its commit order;
-    /// 0 in an ordinary bucket for a version from before it was recorded.
+    /// 0 in an ordinary bucket for one from before it was recorded or a replica never current here.
     pub generation: u64,
     /// The logical content identity a distributed bucket fixed when it minted the version; it
     /// stays when the bytes change form, as a reference materialized on another member.

@@ -1462,9 +1462,9 @@ impl ProcessJobOperation {
             return self.store(Some((result.replicated, None)), outcome);
         }
         let failure = result.failure;
-        // A missing source must not retire another version still waiting for its key.
-        if failure == Some(ReplicationFailure::SourceVersionMissing) && !result.awaiting.is_empty()
-        {
+        // A version failed for good must not retire another one still waiting for its key.
+        let ended = failure.is_some_and(|failure| failure != ReplicationFailure::Other);
+        if ended && !result.awaiting.is_empty() {
             return self.finish(Ok(BlobJobOutcome::AwaitingKey(result.awaiting)));
         }
         if failure.is_some_and(ReplicationFailure::is_writer_denied) {
@@ -1749,6 +1749,7 @@ mod step_tests {
     use super::*;
     use aruna_core::calls::ChildOutcome;
     use aruna_core::errors::StorageError;
+    use aruna_core::structs::storage::encryption::BucketKeyRef;
     use aruna_core::structs::storage::replication_queue::{ReplicateScopeInput, ReplicationMode};
 
     fn empty_page() -> IoResult {
@@ -1822,8 +1823,6 @@ mod step_tests {
 
     #[test]
     fn missing_source_fails() {
-        use aruna_core::structs::storage::encryption::BucketKeyRef;
-
         let failed = |failure| ReplicateScopeResult {
             failed: 1,
             last_error: Some("failed".to_string()),
@@ -1845,6 +1844,26 @@ mod step_tests {
         assert!(scoped(Ok(failed(ReplicationFailure::Other))).is_err());
         let storage = Err(ReplicateScopeError::StorageError(StorageError::KeyNotFound));
         assert!(scoped(storage).is_err());
+    }
+
+    #[test]
+    fn refusal_keeps_waiting() {
+        // A version refused for good does not retire one that still waits for its key.
+        let key = BucketKeyRef::new(Ulid::from_parts(7, 7), 1);
+        for failure in [
+            ReplicationFailure::AccessDenied,
+            ReplicationFailure::WriterDenied,
+            ReplicationFailure::PlaintextRefused,
+        ] {
+            let refused = ReplicateScopeResult {
+                failed: 1,
+                failure: Some(failure),
+                awaiting: vec![key],
+                ..Default::default()
+            };
+            let waits = BlobJobOutcome::AwaitingKey(vec![key]);
+            assert_eq!(scoped(Ok(refused)), Ok(waits));
+        }
     }
 
     #[test]

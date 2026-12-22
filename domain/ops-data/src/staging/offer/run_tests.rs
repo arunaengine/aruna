@@ -99,7 +99,6 @@ fn guards_before_register() {
     let mut offer = offer_directory(input());
     offer.guard = Some(RootGuard {
         folder_id: Ulid::from_bytes([9; 16]),
-        had_files: true,
     });
     offer.first().unwrap();
     offer.next(child(Ok::<_, OfferError>(()))).unwrap();

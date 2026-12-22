@@ -2,9 +2,12 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::sync::Arc;
+
 use aruna_core::effects::StorageEffect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::StorageEvent;
+use tokio::sync::Notify;
 
 use super::handle::effect_txn_id;
 use super::telemetry::storage_effect_kind;
@@ -16,7 +19,7 @@ pub enum Fault {
     Refuse,
     /// The caller never learns the outcome, whether the call was applied or not.
     Lost { applied: bool },
-    /// The node ends at the call, whether it was applied or not. Every later call fails.
+    /// The node ends at the call, whether it was applied or not. No call is answered any more.
     Crash { applied: bool },
 }
 
@@ -63,7 +66,9 @@ impl WatchedCall {
 pub(super) struct FaultPlan {
     calls: Option<Vec<WatchedCall>>,
     armed: Option<(usize, Fault)>,
-    crashed: bool,
+    pub(super) crashed: bool,
+    /// Woken when a fault ends the node.
+    pub(super) ended: Arc<Notify>,
 }
 
 /// How a store treats one call.
@@ -81,7 +86,7 @@ impl FaultPlan {
         *self = Self {
             calls: Some(Vec::new()),
             armed,
-            crashed: false,
+            ..Self::default()
         };
     }
 
@@ -124,6 +129,7 @@ impl FaultPlan {
             },
             Some((_, Fault::Crash { applied })) => {
                 self.crashed = true;
+                self.ended.notify_one();
                 let error = StorageError::Closed;
                 Verdict::Fail { applied, error }
             }

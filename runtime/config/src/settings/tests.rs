@@ -235,6 +235,21 @@ fn persist_policy_validation() {
     assert_eq!(invalid_key(error), "ARUNA_FJALL_PERSIST_MODE");
 }
 
+// A credential in the wrong variable stays out of the error.
+#[test]
+fn bad_value_hidden() {
+    for key in [
+        "ARUNA_FJALL_PERSIST_MODE",
+        "ARUNA_FJALL_CACHE_MIB",
+        "ARUNA_NODE_LABELS",
+        "API_PUBLIC_URL",
+        "MCP",
+    ] {
+        let error = parse(&[(key, "s3cr3t")]).unwrap_err().to_string();
+        assert!(error.contains(key) && !error.contains("s3cr3t"), "{error}");
+    }
+}
+
 // The cache is set in MiB, defaults to the storage default and refuses zero.
 #[test]
 fn cache_size_validation() {

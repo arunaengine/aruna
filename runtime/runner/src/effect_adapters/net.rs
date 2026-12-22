@@ -158,7 +158,7 @@ pub(super) async fn dispatch_fetch(request: MemberFetch, context: &DriverContext
 
 /// The member clients of the outbound backend, or the default ones without that backend.
 fn member_clients(context: &DriverContext) -> &MemberClients {
-    (context.outbound_handle.as_ref()).map_or(&*MEMBERS, OutboundHandle::members)
+    (context.outbound_handle.as_ref()).map_or_else(|| &*MEMBERS, OutboundHandle::members)
 }
 
 /// Records, sends or keeps one heartbeat with the net handle; a send is cut off after
