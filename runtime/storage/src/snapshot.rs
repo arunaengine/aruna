@@ -588,8 +588,35 @@ mod tests {
         SnapshotError, SnapshotReader, SnapshotRecord, SnapshotWriter, consistent_snapshots,
         same_instant,
     };
+    use commonstorage::backup::{BackupReader, BackupRecord, BackupWriter};
     use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions, Readable};
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// The bytes of [`sample_stream`]. Backups of every release have this form, so it never changes.
+    const SAMPLE_BYTES: &[u8] = b"ARUNA_DB_SNAPSHOT\0\x01\
+        \0\0\0\0\0\0\0\x07\
+        \x01\0\0\0\0\0\0\0\x01a\
+        \x02\0\0\0\0\0\0\0\x02k1\0\0\0\0\0\0\0\x02v1\
+        \x02\0\0\0\0\0\0\0\x02k2\0\0\0\0\0\0\0\x02v2\
+        \x03\0\0\0\0\0\0\0\x02\
+        \x04\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x02\
+        \xaa\x7a\x84\xa3\x68\xcc\xc5\xed\x47\x0c\x62\x24\xac\x39\xc4\x7a\
+        \x67\x9f\xcb\x67\xd0\x71\xdb\xae\x2f\xdc\x4e\xb3\x9b\xdb\x60\x74";
+    /// BLAKE3 of [`node_stream`], which holds an empty keyspace, an empty value and a file tree.
+    const NODE_HASH: &str = "61521d43cb51946bc8998e2f86a92b2a9a2a1191f5b8035515d7231634cf4ed6";
+
+    /// The stream of a small node, written with the writer `$writer`.
+    macro_rules! node_stream {
+        ($writer:ident, $db:expr, $git:expr) => {{
+            let mut writer = $writer::new(Vec::new(), 11).unwrap();
+            writer.database($db, "main/").unwrap();
+            writer.begin_keyspace("git").unwrap();
+            let skip = |name: &str| name.ends_with(".lock");
+            writer.tree($git, skip, |_| ()).unwrap();
+            writer.end_keyspace().unwrap();
+            writer.finish().unwrap().0
+        }};
+    }
 
     fn sample_stream() -> Vec<u8> {
         let mut writer = SnapshotWriter::new(Vec::new(), 7).unwrap();
@@ -607,6 +634,41 @@ mod tests {
             records.push(record);
         }
         Ok(records)
+    }
+
+    // This writer and that of the storage crate give the same bytes, and each reads the other's.
+    #[test]
+    fn stream_bytes_fixed() {
+        assert_eq!(sample_stream(), SAMPLE_BYTES);
+        let mut reader = BackupReader::new(SAMPLE_BYTES).unwrap();
+        let mut values = Vec::new();
+        while let Some(record) = reader.next_record().unwrap() {
+            if let BackupRecord::Entry { value, .. } = record {
+                values.push(value);
+            }
+        }
+        assert_eq!(values, [b"v1", b"v2"]);
+        assert_eq!(read_all(SAMPLE_BYTES).unwrap().len(), 4);
+
+        for kind in DatabaseKind::DURABLE {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(*kind, dir.path().join("db"), OpenOptions::new()).unwrap();
+            let open = |name| db.keyspace(name, KeyspaceOptions::default()).unwrap();
+            open("empty");
+            let items = open("items");
+            items.insert("key", "value").unwrap();
+            items.insert([0_u8, 0xff], "").unwrap();
+            let git = dir.path().join("git");
+            std::fs::create_dir_all(git.join("one.git")).unwrap();
+            std::fs::write(git.join("one.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(git.join("one.git/index.lock"), "skipped").unwrap();
+            let bytes = node_stream!(SnapshotWriter, &db, &git);
+            assert_eq!(blake3::hash(&bytes).to_hex().as_str(), NODE_HASH, "{kind}");
+            assert_eq!(node_stream!(BackupWriter, &db, &git), bytes, "{kind}");
+            let mut reader = BackupReader::new(&bytes[..]).unwrap();
+            while reader.next_record().unwrap().is_some() {}
+            assert_eq!(reader.stats().entry_count, 4);
+        }
     }
 
     #[test]

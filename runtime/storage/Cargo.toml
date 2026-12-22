@@ -41,6 +41,6 @@ test-hooks = []
 
 [dev-dependencies]
 aruna-clock = { workspace = true, features = ["test-hooks"] }
-commonstorage = { workspace = true, features = ["test-hooks"] }
+commonstorage = { workspace = true, features = ["test-hooks", "tools"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
