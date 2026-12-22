@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use aruna_core::effects::StorageEffect;
+use aruna_core::effects::{StorageEffect, StoragePriority};
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
 use tempfile::tempdir;
@@ -13,6 +13,7 @@ use ulid::Ulid;
 
 use super::handle::{EffectHandle, StorageHandle, StorageReceivers};
 use super::persistence::{FjallPersistPolicy, probe};
+use super::records::run_read;
 use super::tests::{poll_queued, worker};
 use super::worker::{FjallStorage, SlowQueueAggregator};
 
@@ -127,6 +128,43 @@ async fn waiting_commits_group() {
         seen.await,
         Event::Storage(StorageEvent::ReadResult { value: Some(_), .. })
     ));
+}
+
+// A read that waits in its pool while a group commits sees none of the group, whose disk sync
+// comes last.
+#[tokio::test]
+async fn pooled_read_precedes() {
+    let dir = tempdir().unwrap();
+    let (handle, receivers) = StorageHandle::new();
+    let mut storage = worker(&dir, &handle);
+    storage.persist_policy = FjallPersistPolicy::SyncAll;
+    let (pool, held) = crossfire::mpmc::bounded_blocking(1);
+    storage.read_pool = pool;
+    let node = (&handle, &receivers);
+    let txns = [
+        begin(&mut storage, node).await,
+        begin(&mut storage, node).await,
+    ];
+    run(&mut storage, node, write("first", txns[0])).await;
+    let _seen = queue(&handle, read("first", None)).await;
+    let mut slow_queue = SlowQueueAggregator::default();
+    for item in waiting(&receivers) {
+        storage.forward_read((item, None), StoragePriority::Foreground, &mut slow_queue);
+    }
+    let answers = [
+        commit(&handle, txns[0]).await,
+        commit(&handle, txns[1]).await,
+    ];
+    storage.commit_waiting(waiting(&receivers), &mut slow_queue);
+    let ((effect, ..), txn) = held.recv().unwrap();
+    let row = run_read(&storage.store, txn.as_ref(), effect);
+    assert!(
+        matches!(row, StorageEvent::ReadResult { value: None, .. }),
+        "the read shows a commit from before its sync: {row:?}"
+    );
+    for answer in answers {
+        committed(answer.await);
+    }
 }
 
 // Nobody hears of a commit whose shared sync failed.
