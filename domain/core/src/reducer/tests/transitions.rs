@@ -771,6 +771,7 @@ struct Turnovers {
     state: AdminDocumentState,
     now_ms: u64,
     epoch: u64,
+    maps: u64,
 }
 
 impl Turnovers {
@@ -782,6 +783,7 @@ impl Turnovers {
             state: realm_config_state(),
             now_ms: 10_000,
             epoch: 1,
+            maps: 1,
         };
         let strategy = transition_strategy();
         let strategy_id = strategy.strategy_id;
@@ -821,7 +823,8 @@ impl Turnovers {
         plan.transition_id = id;
         plan.buckets.truncate(1);
         plan.buckets[0].predecessor_epoch = self.epoch;
-        plan.target_map_epoch = self.epoch + 1;
+        self.maps += 1;
+        plan.target_map_epoch = self.maps;
         plan.limits.grace_ms = Self::GRACE_MS;
         self.publish(plan.target_map_epoch, new);
         self.report(
@@ -965,4 +968,19 @@ fn earlier_id_succeeds() {
     // The departing holders close the epoch they held, which must not be the one writes use now.
     let closed = record.plan.buckets[0].predecessor_epoch;
     assert!(write_generation(&config, &moved_bucket()).is_some_and(|epoch| epoch > closed));
+}
+
+#[test]
+fn rival_successor_skipped() {
+    // Two plans leave the first epoch and the smaller id wins, also when its proof comes last.
+    // What followed the loser then never applies, although it names the epoch the winner reached.
+    let [winner, loser, next] = [8_500, 9_000, 8_000].map(|ms| Ulid::from_parts(ms, 0));
+    let mut turnovers = Turnovers::new(&[1, 2]);
+    turnovers.turn_over(loser, &[1, 2], &[3, 4]);
+    turnovers.turn_over(next, &[3, 4], &[5, 6]);
+    turnovers.epoch = 1;
+    turnovers.turn_over(winner, &[1, 2], &[7, 8]);
+    let holders = resolve_shard_holders(&turnovers.config(), &moved_bucket());
+    let holders: BTreeSet<_> = holders.into_iter().collect();
+    assert_eq!(holders, nodes_of(&[7, 8]));
 }
