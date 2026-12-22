@@ -74,6 +74,7 @@ use aruna_runner::driver::{DriverContext, drive, drive_retry};
 use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_scheduler::TaskHandle;
 use aruna_scheduler::shutdown::Shutdown;
+use aruna_storage::storage::persistence::FjallPersistPolicy;
 use aruna_storage::storage::worker::FjallStorage;
 use aruna_test_harness::documents::sync_topics;
 use aruna_test_harness::projection::{project_logged_events, replay_event_log};
@@ -1676,6 +1677,12 @@ pub async fn spawn_load_node(realm_id: RealmId, hold_shutdown: bool) -> Result<T
     Ok(node)
 }
 
+/// The persist mode of load nodes: `ARUNA_FJALL_PERSIST_MODE`, or the default.
+pub fn load_policy() -> FjallPersistPolicy {
+    let mode = std::env::var("ARUNA_FJALL_PERSIST_MODE").unwrap_or_default();
+    mode.parse().unwrap_or_default()
+}
+
 /// A management node on `dir` with production storage pools, a metadata store and running
 /// task queues; a fixed `secret_key` lets a restart keep the node id. With `hold_shutdown`
 /// the node installs the production net holder under a `Shutdown` it keeps for draining.
@@ -1687,10 +1694,13 @@ pub async fn spawn_node_with(
 ) -> Result<TestNode, BoxError> {
     let fjall_dir = dir.join("fjall");
     std::fs::create_dir_all(&fjall_dir)?;
-    let storage = FjallStorage::open(fjall_dir.to_str().ok_or("invalid storage path")?)?;
+    let policy = load_policy();
+    let storage =
+        FjallStorage::open_with_policy(fjall_dir.to_str().ok_or("invalid storage path")?, policy)?;
     let net = NetHandle::new(
         NetConfig {
             bind_addr: "127.0.0.1:0".parse().expect("valid bind addr"),
+            fjall_persist_policy: policy,
             secret_key,
             realm_id,
             discovery_method: DiscoveryMethod::None,
@@ -1707,7 +1717,8 @@ pub async fn spawn_node_with(
         net.node_id(),
         Some(net.document_sync_node()),
         Some(net.document_sync_database()),
-        aruna_rdf_graph::GraphOptions::default(),
+        aruna_rdf_graph::GraphOptions::default()
+            .with_sync_all(policy == FjallPersistPolicy::SyncAll),
     )?;
     storage.install_metadata_indexes(dir.join("metadata"));
 
