@@ -301,6 +301,7 @@ pub async fn resolve_config<H: Handle>(
         node_labels,
         node_location,
         node_weight,
+        fjall_slow_call: _,
         https,
         fjall_cache_bytes: _,
         vfs: _,

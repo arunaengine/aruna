@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use fjall::OptimisticTxDatabase;
 
@@ -17,9 +18,11 @@ use super::metrics::WorkerLifecycleGuard;
 use super::persistence::FjallPersistPolicy;
 use super::preimage::flush_empty;
 use super::rebuild::running_rebuild;
-use super::worker::{BULK_POOL_THREADS, FjallStorage, Store, read_pool_threads, spawn_read_pool};
+use super::worker::{
+    BULK_POOL_THREADS, FjallStorage, SlowCalls, Store, read_pool_threads, spawn_read_pool,
+};
 
-pub use aruna_core::persistence::CACHE_BYTES;
+pub use aruna_core::persistence::{CACHE_BYTES, SLOW_CALL};
 
 impl FjallStorage {
     #[tracing::instrument(name = "storage.open", level = "debug", fields(path = %path))]
@@ -29,7 +32,8 @@ impl FjallStorage {
 
     #[doc(hidden)]
     pub fn open_test(path: &str) -> Result<StorageHandle, StorageLibError> {
-        Self::open_pools(path, FjallPersistPolicy::default(), CACHE_BYTES, (1, 1))
+        let policy = FjallPersistPolicy::default();
+        Self::open_pools(path, policy, CACHE_BYTES, SLOW_CALL, (1, 1))
     }
 
     #[tracing::instrument(
@@ -50,19 +54,26 @@ impl FjallStorage {
         policy: FjallPersistPolicy,
         cache_bytes: u64,
     ) -> Result<StorageHandle, StorageLibError> {
-        Self::open_pools(
-            path,
-            policy,
-            cache_bytes,
-            (read_pool_threads(), BULK_POOL_THREADS),
-        )
+        Self::open_with_threshold(path, policy, cache_bytes, SLOW_CALL)
+    }
+
+    /// Opens the database and reports calls that take at least `slow_after` as slow.
+    pub fn open_with_threshold(
+        path: &str,
+        policy: FjallPersistPolicy,
+        cache_bytes: u64,
+        slow_after: Duration,
+    ) -> Result<StorageHandle, StorageLibError> {
+        let pools = (read_pool_threads(), BULK_POOL_THREADS);
+        Self::open_pools(path, policy, cache_bytes, slow_after, pools)
     }
 
     fn open_pools(
         path: &str,
         policy: FjallPersistPolicy,
         cache_bytes: u64,
-        (read_threads, bulk_threads): (usize, usize),
+        slow_after: Duration,
+        pools: (usize, usize),
     ) -> Result<StorageHandle, StorageLibError> {
         let db = OptimisticTxDatabase::builder(path)
             .manual_journal_persist(true)
@@ -75,7 +86,7 @@ impl FjallStorage {
         let _ = sender
             .database
             .set(OpenDatabase(Arc::new(move || database.clone())));
-        let mut storage = Self::new(Store::new(db), policy, &sender, read_threads, bulk_threads);
+        let mut storage = Self::new(Store::new(db), policy, &sender, slow_after, pools);
         let channel_closed = sender.metrics.channel_closed.clone();
 
         let worker = thread::spawn(move || {
@@ -110,19 +121,22 @@ impl FjallStorage {
         store: Store,
         policy: FjallPersistPolicy,
         handle: &StorageHandle,
-        read_threads: usize,
-        bulk_threads: usize,
+        slow_after: Duration,
+        (read_threads, bulk_threads): (usize, usize),
     ) -> Self {
         let compactor = Compactor::spawn();
+        let slow_calls = Arc::new(SlowCalls::new(slow_after));
         let (read_pool, mut pool_threads) = spawn_read_pool(
             store.clone(),
             compactor.handle(),
+            &slow_calls,
             read_threads,
             QUEUE_CAPACITY,
         );
         let (bulk_read_pool, bulk_threads) = spawn_read_pool(
             store.clone(),
             compactor.handle(),
+            &slow_calls,
             bulk_threads,
             EFFECT_QUEUE_CAPACITY,
         );
@@ -135,6 +149,7 @@ impl FjallStorage {
             txns: HashMap::new(),
             transaction_cleanup: handle.transaction_cleanup.clone(),
             metrics: handle.metrics.clone(),
+            slow_calls,
             read_pool,
             bulk_read_pool,
             pool_threads,

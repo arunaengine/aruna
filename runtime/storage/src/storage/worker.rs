@@ -14,6 +14,7 @@ use aruna_core::effects::{IterEnd, IterStart, StorageEffect, StoragePriority};
 use aruna_core::errors::StorageError;
 use aruna_core::events::StorageEvent;
 use aruna_core::keyspaces::{NODE_VAULT_KEYSPACE, REALM_CONFIG_KEYSPACE, prefix_upper_bound};
+use aruna_core::persistence::SLOW_CALL;
 use aruna_core::telemetry::duration_ms;
 use byteview::ByteView;
 use crossfire::select::Select;
@@ -95,9 +96,10 @@ pub(super) fn effect_keyspace(effect: &StorageEffect) -> Option<&str> {
         | StorageEffect::CompilePolicies(_) => None,
     }
 }
-const STORAGE_EFFECT_THRESHOLD: Duration = Duration::from_millis(50);
 const SLOW_SCAN_THRESHOLD: Duration = Duration::from_millis(200);
 const QUEUE_LOG_INTERVAL: Duration = Duration::from_secs(1);
+/// A slow disk stays slow, so its summary comes at most once a minute.
+pub(super) const SLOW_LOG_INTERVAL: Duration = Duration::from_secs(60);
 pub(super) const MAX_GROUP_COMMIT: usize = 256;
 pub(super) const READ_POOL_THREADS: usize = 4;
 pub(super) const READ_POOL_MAX: usize = 16;
@@ -170,6 +172,8 @@ pub struct FjallStorage {
     pub(super) txns: HashMap<Ulid, Txn>,
     pub(super) transaction_cleanup: Arc<Mutex<BTreeMap<Ulid, CleanupEntry>>>,
     pub(super) metrics: Arc<StorageMetrics>,
+    /// Slow calls of this thread and of the read pools.
+    pub(super) slow_calls: Arc<SlowCalls>,
     pub(super) read_pool: PoolSender,
     pub(super) bulk_read_pool: PoolSender,
     pub(super) pool_threads: Vec<thread::JoinHandle<()>>,
@@ -237,11 +241,11 @@ impl FjallStorage {
     }
 
     pub(super) fn process_effect(&mut self, effect: StorageEffect) -> StorageEvent {
+        self.metrics.call_clock.begin(Instant::now());
         let config_txn = touches_config(&effect).then(|| effect_txn_id(&effect));
         let rows = self.cache.rows(&effect);
         let rows_txn = effect_txn_id(&effect);
         if rows_txn.is_none() {
-        self.metrics.call_clock.begin(Instant::now());
             self.cache.begin(&rows);
         }
         let event = match effect {
@@ -354,11 +358,11 @@ impl FjallStorage {
             })
             .collect::<Vec<_>>();
         for (txn_id, kind) in retry {
+            self.metrics.call_clock.begin(Instant::now());
             // Past the fence an unknown commit must not be reissued: roll the
             // transaction back if it is still open and retire the entry.
             if matches!(kind, CleanupKind::CommitUnknown)
                 && self.metrics.mutations_fenced.load(Ordering::SeqCst)
-            self.metrics.call_clock.begin(Instant::now());
             {
                 self.retire_fenced_txn(txn_id);
                 continue;
@@ -377,14 +381,14 @@ impl FjallStorage {
 
     #[tracing::instrument(name = "storage.receive_loop", level = "debug", skip(self, receivers))]
     pub fn receive_loop(&mut self, receivers: StorageReceivers) {
-        let mut slow_queue = SlowQueueAggregator::default();
+        let mut slow_queue = SlowQueueAggregator::new(self.slow_calls.clone());
         let mut lanes = LaneScheduler::default();
         loop {
+            self.metrics.call_clock.idle();
             let (first, priority) = match lanes.next(&receivers) {
                 Ok(pair) => pair,
                 Err(_) => {
                     tracing::warn!(
-            self.metrics.call_clock.idle();
                         "Storage receiver channel closed, shutting down storage thread."
                     );
                     break;
@@ -633,11 +637,11 @@ impl FjallStorage {
         }
 
         let service_started = Instant::now();
+        self.metrics.call_clock.begin(service_started);
         let tx = match self.buffered_write_tx() {
             Ok(tx) => tx,
             Err(_) => {
                 for item in members {
-        self.metrics.call_clock.begin(service_started);
                     self.process_single(item, slow_queue);
                 }
                 return;
@@ -686,6 +690,7 @@ impl FjallStorage {
         }
 
         let service_elapsed = service_started.elapsed();
+        let mut observed = false;
         for ((effect, response_tx, span, enqueued_at, in_flight), outcome) in prepared {
             let _guard = span.enter();
             let queue_wait = enqueued_at.elapsed().saturating_sub(service_elapsed);
@@ -703,13 +708,16 @@ impl FjallStorage {
             span.record("service_ms", duration_ms(service_elapsed));
             span.record("result", result);
             span.record("path", "group_commit");
-            slow_queue.observe(
-                storage_effect_kind(&effect),
-                effect_keyspace(&effect),
-                queue_wait,
-                service_elapsed,
-                result,
-            );
+            let (operation, key_space) = (storage_effect_kind(&effect), effect_keyspace(&effect));
+            // The members share one commit, so a slow one is one slow call.
+            match std::mem::replace(&mut observed, true) {
+                false => {
+                    slow_queue.observe(operation, key_space, queue_wait, service_elapsed, result)
+                }
+                true => {
+                    slow_queue.observe_member(operation, key_space, queue_wait, service_elapsed)
+                }
+            }
             drop(in_flight);
             let _ = response_tx.send(event);
         }
@@ -1244,6 +1252,7 @@ pub(super) fn compact_slow_scan(
 pub(super) fn spawn_read_pool(
     store: Store,
     compactor: CompactorHandle,
+    slow_calls: &Arc<SlowCalls>,
     threads: usize,
     capacity: usize,
 ) -> (PoolSender, Vec<thread::JoinHandle<()>>) {
@@ -1251,13 +1260,19 @@ pub(super) fn spawn_read_pool(
     let handles = (0..threads)
         .map(|_| {
             let (store, compactor, receiver) = (store.clone(), compactor.clone(), receiver.clone());
-            thread::spawn(move || read_pool_loop(store, compactor, receiver))
+            let slow_calls = slow_calls.clone();
+            thread::spawn(move || read_pool_loop(store, compactor, slow_calls, receiver))
         })
         .collect();
     (sender, handles)
 }
 
-fn read_pool_loop(store: Store, compactor: CompactorHandle, receiver: PoolReceiver) {
+fn read_pool_loop(
+    store: Store,
+    compactor: CompactorHandle,
+    slow_calls: Arc<SlowCalls>,
+    receiver: PoolReceiver,
+) {
     while let Ok(((effect, response_tx, span, enqueued_at, in_flight), txn)) = receiver.recv() {
         let _guard = span.enter();
         if response_tx.is_closed() {
@@ -1272,20 +1287,13 @@ fn read_pool_loop(store: Store, compactor: CompactorHandle, receiver: PoolReceiv
         // Released before the answer, so the caller's next write finds the transaction free.
         drop(txn);
         let service_elapsed = service_started.elapsed();
+        let result = storage_event_kind(&event);
         span.record("queue_wait_ms", duration_ms(queue_wait));
         span.record("service_ms", duration_ms(service_elapsed));
-        span.record("result", storage_event_kind(&event));
+        span.record("result", result);
         span.record("path", "read_pool");
         record_storage_call(operation, key_space.as_deref(), queue_wait, service_elapsed);
-        if service_elapsed >= STORAGE_EFFECT_THRESHOLD {
-            warn!(
-                event = "storage.effect.slow",
-                operation = storage_event_kind(&event),
-                service_ms = duration_ms(service_elapsed),
-                queue_wait_ms = duration_ms(queue_wait),
-                "Slow storage read"
-            );
-        }
+        slow_calls.observe(operation, key_space.as_deref(), service_elapsed, result);
         compact_slow_scan(
             &store,
             &compactor,
@@ -1299,15 +1307,115 @@ fn read_pool_loop(store: Store, compactor: CompactorHandle, receiver: PoolReceiv
     }
 }
 
-#[derive(Default)]
+/// Sums up the calls that reach the threshold, so a slow disk costs one line per interval and
+/// not one per call. The storage thread and the read pools share it.
+#[derive(Debug)]
+pub(super) struct SlowCalls {
+    threshold: Duration,
+    seen: Mutex<SlowSummary>,
+}
+
+/// The slow calls since the last line, the slowest of them, and when that line was written.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct SlowSummary {
+    pub(super) calls: u64,
+    pub(super) slowest: Duration,
+    pub(super) operation: &'static str,
+    pub(super) key_space: Option<String>,
+    result: &'static str,
+    logged_at: Option<Instant>,
+}
+
+impl SlowCalls {
+    pub(super) fn new(threshold: Duration) -> Self {
+        Self {
+            threshold,
+            seen: Mutex::default(),
+        }
+    }
+
+    fn observe(
+        &self,
+        operation: &'static str,
+        key_space: Option<&str>,
+        service: Duration,
+        result: &'static str,
+    ) {
+        if service < self.threshold {
+            return;
+        }
+        let call = (operation, key_space, result);
+        let Some(summary) = self.note(call, service, Instant::now()) else {
+            return;
+        };
+        warn!(
+            event = "storage.effect.slow",
+            slow_calls = summary.calls,
+            slowest_ms = duration_ms(summary.slowest),
+            operation = summary.operation,
+            key_space = summary.key_space.as_deref().unwrap_or("none"),
+            result = summary.result,
+            threshold_ms = duration_ms(self.threshold),
+            "Slow storage calls since the last report"
+        );
+    }
+
+    /// Counts one slow call, named by its operation, keyspace and result; the summary to log once
+    /// a line is due.
+    pub(super) fn note(
+        &self,
+        (operation, key_space, result): (&'static str, Option<&str>, &'static str),
+        service: Duration,
+        now: Instant,
+    ) -> Option<SlowSummary> {
+        let mut seen = self.seen.lock();
+        seen.calls += 1;
+        if service > seen.slowest {
+            seen.slowest = service;
+            seen.operation = operation;
+            seen.key_space = key_space.map(str::to_string);
+            seen.result = result;
+        }
+        let due = seen
+            .logged_at
+            .is_none_or(|last| now.saturating_duration_since(last) >= SLOW_LOG_INTERVAL);
+        due.then(|| {
+            let logged_at = Some(now);
+            std::mem::replace(
+                &mut *seen,
+                SlowSummary {
+                    logged_at,
+                    ..SlowSummary::default()
+                },
+            )
+        })
+    }
+}
+
 pub(super) struct SlowQueueAggregator {
+    calls: Arc<SlowCalls>,
     queued_count: u64,
     max_queue_wait: Duration,
     last_flush: Option<Instant>,
 }
 
+impl Default for SlowQueueAggregator {
+    fn default() -> Self {
+        Self::new(Arc::new(SlowCalls::new(SLOW_CALL)))
+    }
+}
+
 impl SlowQueueAggregator {
-    fn observe(
+    pub(super) fn new(calls: Arc<SlowCalls>) -> Self {
+        Self {
+            calls,
+            queued_count: 0,
+            max_queue_wait: Duration::ZERO,
+            last_flush: None,
+        }
+    }
+
+    pub(super) fn observe(
         &mut self,
         operation: &'static str,
         key_space: Option<&str>,
@@ -1315,19 +1423,21 @@ impl SlowQueueAggregator {
         service_elapsed: Duration,
         result: &'static str,
     ) {
+        (self.calls).observe(operation, key_space, service_elapsed, result);
+        self.observe_member(operation, key_space, queue_wait, service_elapsed);
+    }
+
+    /// Counts a member of a group, whose shared commit is one call reported apart from it.
+    fn observe_member(
+        &mut self,
+        operation: &'static str,
+        key_space: Option<&str>,
+        queue_wait: Duration,
+        service_elapsed: Duration,
+    ) {
         record_storage_call(operation, key_space, queue_wait, service_elapsed);
-        if service_elapsed >= STORAGE_EFFECT_THRESHOLD {
-            warn!(
-                event = "storage.effect.slow",
-                operation,
-                result,
-                queue_wait_ms = duration_ms(queue_wait),
-                service_ms = duration_ms(service_elapsed),
-                threshold_ms = duration_ms(STORAGE_EFFECT_THRESHOLD),
-                "Slow storage effect"
-            );
-        }
-        if queue_wait < STORAGE_EFFECT_THRESHOLD {
+        let threshold = self.calls.threshold;
+        if queue_wait < threshold {
             return;
         }
         self.queued_count += 1;
@@ -1341,7 +1451,7 @@ impl SlowQueueAggregator {
                 event = "storage.queue.backlog",
                 slow_queued_effects = self.queued_count,
                 max_queue_wait_ms = duration_ms(self.max_queue_wait),
-                threshold_ms = duration_ms(STORAGE_EFFECT_THRESHOLD),
+                threshold_ms = duration_ms(threshold),
                 "Storage effects waited longer than threshold in queue"
             );
             self.queued_count = 0;

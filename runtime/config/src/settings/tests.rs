@@ -245,6 +245,16 @@ fn cache_size_validation() {
     assert_eq!(invalid_key(error), "ARUNA_FJALL_CACHE_MIB");
 }
 
+// Milliseconds from which a database call is reported as slow; zero would report every call.
+#[test]
+fn slow_call_validation() {
+    assert_eq!(parse(&[]).unwrap().fjall_slow_call, SLOW_CALL);
+    let raised = parse(&[("ARUNA_FJALL_SLOW_CALL_MS", "400")]).unwrap();
+    assert_eq!(raised.fjall_slow_call, Duration::from_millis(400));
+    let error = parse(&[("ARUNA_FJALL_SLOW_CALL_MS", "0")]).unwrap_err();
+    assert_eq!(invalid_key(error), "ARUNA_FJALL_SLOW_CALL_MS");
+}
+
 #[test]
 fn hang_limit_conventions() {
     assert_eq!(parse(&[]).unwrap().hang_limits, HangLimits::DEFAULT);

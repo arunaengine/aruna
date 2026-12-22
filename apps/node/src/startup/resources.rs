@@ -144,10 +144,11 @@ pub enum ResolveError {
 /// Opens the local store for parsed settings. The caller owns the handle from
 /// here on, before any identity or enrollment I/O needs it.
 pub fn open_storage(settings: &Settings) -> Result<StorageHandle, StorageLibError> {
-    FjallStorage::open_with_cache(
+    FjallStorage::open_with_threshold(
         &settings.storage_path,
         settings.fjall_persist_policy,
         settings.fjall_cache_bytes,
+        settings.fjall_slow_call,
     )
 }
 

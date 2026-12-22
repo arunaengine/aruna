@@ -39,6 +39,8 @@ mod tests_pool;
 mod tests_range;
 #[cfg(test)]
 mod tests_rebuild;
+#[cfg(test)]
+mod tests_slow;
 mod transactions;
 mod vault;
 pub mod worker;

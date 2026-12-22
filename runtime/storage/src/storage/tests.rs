@@ -713,8 +713,11 @@ pub(super) fn worker(dir: &tempfile::TempDir, handle: &StorageHandle) -> FjallSt
         super::worker::Store::new(db),
         FjallPersistPolicy::default(),
         handle,
-        super::worker::READ_POOL_THREADS,
-        super::worker::BULK_POOL_THREADS,
+        super::lifecycle::SLOW_CALL,
+        (
+            super::worker::READ_POOL_THREADS,
+            super::worker::BULK_POOL_THREADS,
+        ),
     )
 }
 

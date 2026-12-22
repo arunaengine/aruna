@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use aruna_core::calls::HangLimits;
 use aruna_core::listener::{MAX_BODY_SIZE, S3ServerTimeouts};
-use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy};
+use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
 use aruna_core::search::MetadataSearchStorage;
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::identity::features::Feature;
@@ -28,6 +28,7 @@ use aruna_core::structs::identity::realm::OidcProviderConfig;
 use aruna_core::structs::storage::backends::NodeBackendsConfig;
 use aruna_core::structs::storage::blob::{Backend, BackendConfig, BlobTimeoutConfig};
 
+use aruna_core::telemetry::duration_ms;
 use crate::{PortalConfig, RateLimitSettings, SetupError};
 use applets::{applets_env, check_applets};
 use backends::load_backends_config;
@@ -88,6 +89,8 @@ pub struct Settings {
     pub fjall_cache_bytes: u64,
     pub sync_storage_path: PathBuf,
     /// Writable disk directory of unnamed temporary spool files.
+    /// When a database call is reported as slow, from `ARUNA_FJALL_SLOW_CALL_MS`.
+    pub fjall_slow_call: Duration,
     pub spool_path: PathBuf,
     pub blob_root: String,
     pub blob_backends: NodeBackendsConfig,
@@ -192,6 +195,9 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
     let fjall_cache_bytes = fjall_cache_mib.saturating_mul(1 << 20);
     let sync_storage_path = env
         .var("DOCUMENT_SYNC_STORAGE_PATH")
+    let slow_call_ms = duration_ms(SLOW_CALL);
+    let slow_call_ms = positive_u64_env(env, "ARUNA_FJALL_SLOW_CALL_MS", slow_call_ms)?;
+    let fjall_slow_call = Duration::from_millis(slow_call_ms);
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("{storage_path}/document-sync")));
     let document_sync_runtime = load_sync_config(env)?;
@@ -340,6 +346,7 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
         .filter(|value| !value.is_empty());
     let node_weight = env
         .var("ARUNA_NODE_WEIGHT")
+        fjall_slow_call,
         .filter(|value| !value.trim().is_empty())
         .map(|value| value.trim().parse::<u32>())
         .transpose()?;

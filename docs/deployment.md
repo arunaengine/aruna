@@ -111,11 +111,15 @@ which can drop the last few writes on a sudden power loss. On machines with 16 t
 consider raising `ARUNA_FJALL_CACHE_MIB` from its `256` MiB default to `2048` or `4096` to reduce
 disk reads on busy nodes.
 
-SSD storage for the database is recommended, not required. The node logs a `Slow storage effect` or
-`Slow storage read` warning whenever one database call takes 50 ms or longer. With `sync_all`, every
-write waits for the disk, so on a disk that is not an SSD these warnings also appear on an idle
-node. They report latency and do not mean that data is at risk. Issue
-[#759](https://github.com/arunaengine/aruna/issues/759) tracks quieter, configurable warnings.
+SSD storage for the database is recommended, not required. A database call that takes 50 ms or
+longer counts as slow, and the node sums slow calls up in one warning at most once a minute:
+`Slow storage calls since the last report` with their number (`slow_calls`), the time of the slowest
+(`slowest_ms`) and its operation and keyspace. With `sync_all`, every write waits for the disk, so on
+a disk that is not an SSD the warning also appears on an idle node. It reports latency and does not
+mean that data is at risk. If requests are fast enough for your users, raise the limit above the
+usual time of your disk with `ARUNA_FJALL_SLOW_CALL_MS` (default `50`). Act when requests are slow,
+when `slowest_ms` reaches seconds, or when `Storage effects waited longer than threshold in queue`
+appears often: look for other load on the disk, then move `DATABASE_DIR` to an SSD.
 
 If you are setting up an internal test or pre-production realm with public URLs and do not want it
 listed in `https://registry.aruna-engine.org`, set `FEDERATION_REGISTRY_URL=` (empty) before the
