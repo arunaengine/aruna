@@ -800,9 +800,10 @@ restored `.env`.
    as draining and logs a warning at each start. An executor may have run a job after the backup,
    so its submitters first cancel each job that must not run again with
    `POST /api/v1/compute/jobs/{job_id}/cancel` and confirm it; the fence stays while that is open.
-   A workflow run is cancelled as a run, with `POST /api/v1/compute/workflow-runs/{run_id}/cancel`
-   on this node: a cancel of its job alone leaves the run and its child jobs active. Repeat the
-   call while the run shows `cancelling`, and confirm that the run and its children have ended.
+   A workflow run is cancelled on this node, with its job or with
+   `POST /api/v1/compute/workflow-runs/{run_id}/cancel`; either way its child jobs are cancelled
+   too. Repeat the call while the run shows `cancelling`, and confirm that the run and its children
+   have ended.
    Then an operator with WRITE on the realm configuration sends `POST /api/v1/compute/drain` with
    `{"draining": false}`. The fence lifts at the node's next successful catch-up with its
    management peers.
