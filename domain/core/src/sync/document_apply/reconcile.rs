@@ -9,6 +9,7 @@ use tracing::warn;
 use super::batch::{ApplyBatchOperation, BatchOutcome};
 use super::create::{CreateBatchOutcome, CreateBatchPlan, PendingCreateApply};
 use super::distribution::RetryParkedPlan;
+use super::events::ApplyEventPlan;
 use super::followups::FollowUpNode;
 use super::overflow::{ReplayOverflowOperation, overflow_key};
 use super::quarantine::CursorEvidencePlan;
@@ -37,10 +38,16 @@ use crate::types::{Key, Value};
 
 type DeferredTopics = BTreeMap<DocumentSyncDependency, BTreeSet<irokle::TopicId>>;
 
+/// Kept events after which a pass commits what it has, so a long catch-up holds a bounded
+/// amount in memory and a repeated pass starts from there.
+const PASS_EVENT_LIMIT: usize = 4_096;
+
 /// Topics still to reconcile plus the stored registry of topics waiting for a dependency.
 #[derive(Debug, Default, PartialEq)]
 pub struct ReconcileWork {
     deferred: DeferredTopics,
+    /// The registry row as read, so an unchanged registry is not written again.
+    stored: Option<Value>,
     queued: BTreeSet<irokle::TopicId>,
     queue: VecDeque<irokle::TopicId>,
 }
@@ -63,9 +70,12 @@ pub struct ReconcileTopicsOperation {
     work: ReconcileWork,
     result: DocumentReconcileResult,
     pending_creates: Vec<PendingCreateApply>,
+    late_events: Vec<ApplyEventPlan>,
     cursor_writes: Vec<(irokle::TopicId, Row)>,
     rejections: Vec<SyncRejection>,
     saved_deferred: Vec<u8>,
+    /// The first event that failed; the pass reports it once the other topics are stored.
+    failed: Option<ApplyError>,
     /// The node whose drain runs the follow-ups of what the pass applies, when it queues them.
     followups: Option<FollowUpNode>,
     stage: Stage,
@@ -79,8 +89,9 @@ enum Stage {
     Applying(BatchCursor),
     CheckingOverflow(BatchCursor, Box<BatchOutcome>),
     RecordingOverflow(BatchCursor, Box<BatchOutcome>),
-    WritingCursor(irokle::TopicId, BTreeSet<DocumentSyncDependency>),
     WritingEvidence(irokle::TopicId, BTreeSet<DocumentSyncDependency>),
+    /// The events kept so far are being applied; more topics follow.
+    ApplyingPart,
     SavingDeferred,
     ApplyingCreates,
     SavingUpdated,
@@ -117,17 +128,21 @@ impl Operation for ReconcileTopicsOperation {
                 )
             }
             Stage::LoadingBatch(topic) => {
-                match net_answer(result, "DocumentNetEvent::ReconcileBatch")? {
-                    DocumentNetEvent::ReconcileBatch(batch) => {
+                match net_answer(result, "DocumentNetEvent::ReconcileBatch") {
+                    Ok(DocumentNetEvent::ReconcileBatch(batch)) => {
                         self.on_batch(topic, batch.map(|batch| *batch))
                     }
-                    other => Err(ApplyError::Failed(format!(
+                    Ok(other) => Err(ApplyError::Failed(format!(
                         "unexpected reconcile batch answer: {other:?}"
                     ))),
+                    Err(error) => self.topic_failed(topic, error),
                 }
             }
             Stage::Applying(cursor) => {
-                let outcome = result.child::<BatchOutcome, ApplyError>()??;
+                let outcome = match result.child::<BatchOutcome, ApplyError>()? {
+                    Ok(outcome) => outcome,
+                    Err(error) => return self.topic_failed(cursor.topic_id, error),
+                };
                 if outcome.overflowed {
                     let read = read_row(APPLIED_OPS_KEYSPACE, overflow_key(cursor.topic_id));
                     return self.call(Stage::CheckingOverflow(cursor, Box::new(outcome)), read);
@@ -153,10 +168,6 @@ impl Operation for ReconcileTopicsOperation {
                 result.done()?;
                 self.settle(cursor, *outcome)
             }
-            Stage::WritingCursor(topic, satisfied) => {
-                result.done()?;
-                self.topic_done(topic, satisfied)
-            }
             Stage::WritingEvidence(topic, satisfied) => {
                 // Fail closed: without room for the evidence the events redeliver.
                 if !result.child::<bool, ApplyError>()?? {
@@ -164,13 +175,19 @@ impl Operation for ReconcileTopicsOperation {
                 }
                 self.topic_done(topic, satisfied)
             }
+            Stage::ApplyingPart => {
+                let outcome = result.child::<CreateBatchOutcome, ApplyError>()??;
+                self.on_applied(outcome);
+                self.next_topic()
+            }
             Stage::SavingDeferred => {
                 result.done()?;
                 self.apply_creates()
             }
             Stage::ApplyingCreates => {
                 let outcome = result.child::<CreateBatchOutcome, ApplyError>()??;
-                self.on_creates(outcome)
+                self.on_applied(outcome);
+                self.after_creates()
             }
             Stage::SavingUpdated => {
                 result.done()?;
@@ -208,9 +225,11 @@ impl ReconcileTopicsOperation {
             work: ReconcileWork::default(),
             result: DocumentReconcileResult::default(),
             pending_creates: Vec::new(),
+            late_events: Vec::new(),
             cursor_writes: Vec::new(),
             rejections: Vec::new(),
             saved_deferred: Vec::new(),
+            failed: None,
             followups: None,
             stage: Stage::Planning,
         }
@@ -245,12 +264,17 @@ impl ReconcileTopicsOperation {
     }
 
     fn next_topic(&mut self) -> PassNext {
+        if self.late_events.len() + self.pending_creates.len() >= PASS_EVENT_LIMIT {
+            let call = self.batch_call()?;
+            return self.call(Stage::ApplyingPart, call);
+        }
         let Some(topic_id) = self.work.queue.pop_front() else {
             return self.save_deferred();
         };
         self.work.queued.remove(&topic_id);
         self.pending_creates
             .retain(|pending| pending.identity.topic != topic_id);
+        self.late_events.retain(|event| event.topic_id != topic_id);
         self.cursor_writes.retain(|(topic, _)| *topic != topic_id);
         self.rejections
             .retain(|rejection| rejection.topic_id() != topic_id);
@@ -292,6 +316,7 @@ impl ReconcileTopicsOperation {
             .metadata_graph_tombstones
             .append(&mut outcome.graph_tombstones);
         self.pending_creates.append(&mut outcome.pending_creates);
+        self.late_events.append(&mut outcome.late_events);
         if !outcome.cross_topic.is_empty() {
             remove_deferred_topic(&mut self.work.deferred, topic_id);
             for dependency in outcome.cross_topic {
@@ -302,14 +327,13 @@ impl ReconcileTopicsOperation {
             return self.next_topic();
         }
         let write = (APPLIED_OPS_KEYSPACE, key, value);
-        if outcome.deferred_creates {
+        // The cursors of a pass move in its last commit. A pass that ends before repeats their
+        // events, which every apply allows, and a slow disk syncs once instead of per topic.
+        let waits = outcome.deferred_creates || self.keeps_events(topic_id);
+        if waits || outcome.rejections.is_empty() {
             self.rejections.append(&mut outcome.rejections);
             self.cursor_writes.push((topic_id, write));
             return self.topic_done(topic_id, outcome.satisfied);
-        }
-        if outcome.rejections.is_empty() {
-            let stage = Stage::WritingCursor(topic_id, outcome.satisfied);
-            return self.call(stage, IoCall::Write(vec![write]));
         }
         let plan = CursorEvidencePlan {
             rejections: outcome.rejections,
@@ -319,6 +343,21 @@ impl ReconcileTopicsOperation {
             Stage::WritingEvidence(topic_id, outcome.satisfied),
             plan_call(plan),
         )
+    }
+
+    /// Keeps the cursor of a topic that failed and goes on, so one bad topic holds back no other.
+    /// The pass reports the error at its end; failing storage ends it at once.
+    fn topic_failed(&mut self, topic_id: irokle::TopicId, error: ApplyError) -> PassNext {
+        if matches!(error, ApplyError::Storage(_)) {
+            return Err(error);
+        }
+        warn!(%topic_id, %error, "A sync topic failed; it waits for the next pass");
+        self.failed.get_or_insert(error);
+        self.next_topic()
+    }
+
+    fn keeps_events(&self, topic_id: irokle::TopicId) -> bool {
+        (self.late_events.iter()).any(|event| event.topic_id == topic_id)
     }
 
     fn defer(&mut self, dependency: DocumentSyncDependency, topic_id: irokle::TopicId) {
@@ -356,31 +395,53 @@ impl ReconcileTopicsOperation {
 
     fn save_deferred(&mut self) -> PassNext {
         let (bytes, call) = self.deferred_row()?;
+        let unchanged = match &self.work.stored {
+            Some(stored) => stored[..] == bytes[..],
+            None => self.work.deferred.is_empty(),
+        };
         self.saved_deferred = bytes;
-        self.call(Stage::SavingDeferred, call)
+        match unchanged {
+            true => self.apply_creates(),
+            false => self.call(Stage::SavingDeferred, call),
+        }
     }
 
     fn apply_creates(&mut self) -> PassNext {
+        let call = self.batch_call()?;
+        self.call(Stage::ApplyingCreates, call)
+    }
+
+    /// Applies everything the pass kept and moves the cursors that waited for it.
+    fn batch_call(&mut self) -> Result<IoCall, ApplyError> {
         let plan = CreateBatchPlan::new(
             std::mem::take(&mut self.pending_creates),
             std::mem::take(&mut self.cursor_writes),
             std::mem::take(&mut self.rejections),
         )?
+        .applying(std::mem::take(&mut self.late_events))
         .queuing(self.followups);
-        self.call(Stage::ApplyingCreates, plan_call(plan))
+        Ok(plan_call(plan))
     }
 
-    fn on_creates(&mut self, outcome: CreateBatchOutcome) -> PassNext {
+    fn on_applied(&mut self, outcome: CreateBatchOutcome) {
+        if let Some(error) = outcome.failed {
+            warn!(%error, "A replicated event failed; its topic waits for the next pass");
+            self.failed.get_or_insert(error);
+        }
         for note in outcome.notes {
             warn!(topic_id = %note.topic, document_id = %note.document_id, "{}", note.message);
         }
         for (dependency, topic_id) in outcome.deferred {
             self.defer(dependency, topic_id);
         }
+        self.result.targets.extend(outcome.applied);
         for (target, record) in outcome.accepted {
             self.result.targets.push(target);
             self.result.metadata_create_events.push(record);
         }
+    }
+
+    fn after_creates(&mut self) -> PassNext {
         let (bytes, call) = self.deferred_row()?;
         if bytes != self.saved_deferred {
             return self.call(Stage::SavingUpdated, call);
@@ -398,6 +459,9 @@ impl ReconcileTopicsOperation {
     }
 
     fn finish(&mut self) -> PassNext {
+        if let Some(error) = self.failed.take() {
+            return Err(error);
+        }
         let realm_config_applied = self
             .result
             .targets
@@ -422,14 +486,15 @@ impl RowPlan for PendingWorkPlan {
     type Error = ApplyError;
 
     fn plan(&self, rows: &mut PlanRows) -> Step<Planned<ReconcileWork>> {
-        let deferred: DeferredTopics = rows
-            .read(APPLIED_OPS_KEYSPACE, deferred_topics_key())?
-            .map(|bytes| postcard::from_bytes(&bytes))
+        let stored = rows.read(APPLIED_OPS_KEYSPACE, deferred_topics_key())?;
+        let deferred: DeferredTopics = (stored.as_ref())
+            .map(|bytes| postcard::from_bytes(bytes))
             .transpose()
             .map_err(invalid)?
             .unwrap_or_default();
         let mut work = ReconcileWork {
             deferred,
+            stored,
             ..ReconcileWork::default()
         };
         for topic_id in &self.topics {
