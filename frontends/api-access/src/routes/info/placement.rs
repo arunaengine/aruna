@@ -145,6 +145,9 @@ pub enum RealmPlacementRequest {
         strategy_id: String,
         group_id: Option<String>,
     },
+    RestartTransition {
+        strategy_id: String,
+    },
     SetNodeAttributes {
         node_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -419,6 +422,9 @@ impl RealmPlacementRequest {
                         .collect()
                 }),
             },
+            Self::RestartTransition { strategy_id } => {
+                RealmPlacementMutation::RestartTransition(parse_ulid(&strategy_id, "strategy_id")?)
+            }
             Self::ProvisionMetadataBinding {
                 strategy_id,
                 group_id,
@@ -564,8 +570,8 @@ management node serves the call and every other node relays it to one.
 **Behavior**
 - The body carries exactly one change, selected by its `mutation` field: define or replace a
   strategy, remove one, set the default, set or remove a binding for a scope, set or remove a
-  per-subject override, edit a node's placement attributes, or provision a metadata binding for a
-  strategy.
+  per-subject override, edit a node's placement attributes, provision a metadata binding for a
+  strategy, or restart a stuck transition.
 - `set_node_attributes` edits the location and labels of a node the realm already places. An
   omitted field keeps its stored value and a present `labels` list replaces the whole set. A real
   change advances that node's storage subject, which makes it revalidate its registered copies and
@@ -573,6 +579,9 @@ management node serves the call and every other node relays it to one.
   walk finishes. Submitting the values already stored changes nothing.
 - Provisioning is idempotent: an existing binding for the same scope and strategy is returned
   unchanged instead of allocating a second one.
+- `restart_transition` frees a transition that no longer makes progress, as `stalled_buckets` or
+  `overdue` report it. It aborts the running transition of the strategy and starts it again for the
+  buckets that have not moved yet, towards the same holders. Finished buckets stay as they are.
 - The whole strategy set after the change is returned, so a client never has to re-read to learn
   the new state.
 - The change is written to the replicated realm configuration: it is durable here when the response
@@ -584,7 +593,8 @@ management node serves the call and every other node relays it to one.
   reshaped; those mutations fail with `JobFamilyImmutable`.
 - `set_node_attributes` refuses an unknown node, a location longer than 64 bytes, a derived label
   key (`aruna-engine.org/kind`, `.../location`, `.../node`, `.../storage-class/*`), and any edit
-  while that node is draining."#,
+  while that node is draining.
+- `restart_transition` refuses a strategy without a running transition."#,
     request_body(
         content = RealmPlacementRequest,
         description = "Exactly one placement change, discriminated by `mutation`. Ids are ULIDs, node ids are hex-encoded, an override `subject` is a hex-encoded key prefix",
@@ -619,6 +629,13 @@ management node serves the call and every other node relays it to one.
                     "mutation": "provision_metadata_binding",
                     "strategy_id": "01JABCDEF0123456789ABCDEFG",
                     "group_id": null
+                })
+            )),
+            ("Restart a stuck transition" = (
+                summary = "Abort the running transition of a strategy and start its unfinished buckets again",
+                value = json!({
+                    "mutation": "restart_transition",
+                    "strategy_id": "01JABCDEF0123456789ABCDEFG"
                 })
             )),
             ("Edit node attributes" = (
@@ -662,7 +679,7 @@ management node serves the call and every other node relays it to one.
                 }
             })
         ),
-        (status = 400, description = "Malformed body, an id that is not a ULID, a node id or subject that does not decode, an unknown strategy, a node the realm does not place, a location or label the placement map refuses, or a change the realm configuration rejects as invalid", body = crate::error::ErrorResponse),
+        (status = 400, description = "Malformed body, an id that is not a ULID, a node id or subject that does not decode, an unknown strategy, a strategy without a running transition to restart, a node the realm does not place, a location or label the placement map refuses, or a change the realm configuration rejects as invalid", body = crate::error::ErrorResponse),
         (status = 403, description = "Caller is not a realm config admin", body = crate::error::ErrorResponse),
         (status = 404, description = "This node holds no configuration document for its realm", body = crate::error::ErrorResponse),
         (status = 409, description = "The strategy is still referenced by a binding or override (`StrategyReferenced`), so removing it would leave a dangling reference, the placement handle space is exhausted, or another update of the realm configuration won the race; the caller may retry", body = crate::error::ErrorResponse),
