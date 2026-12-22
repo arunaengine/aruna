@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::tests::fixtures::open_database;
 use aruna_core::structs::execution::source_access::{DigestOrigin, SourceDigest, SourceMetadata};
 use aruna_core::structs::execution::source_connector::SourceConnectorKind;
 use aruna_core::structs::execution::staging::{
@@ -68,14 +69,14 @@ fn stored(hash: [u8; 32]) -> BlobVersion {
 
 /// Writes heads and versions of `rows` into a new store.
 fn store(path: &Path, rows: Vec<(&str, &str, BlobVersion)>) {
-    let db = OptimisticTxDatabase::builder(path).open().unwrap();
+    let db = open_database(path);
     let heads = db
-        .keyspace(BLOB_HEAD_KEYSPACE, KeyspaceCreateOptions::default)
+        .keyspace(BLOB_HEAD_KEYSPACE, KeyspaceOptions::default())
         .unwrap();
     let versions = db
-        .keyspace(BLOB_VERSIONS_KEYSPACE, KeyspaceCreateOptions::default)
+        .keyspace(BLOB_VERSIONS_KEYSPACE, KeyspaceOptions::default())
         .unwrap();
-    let mut txn = db.write_tx().unwrap();
+    let mut txn = db.transaction().unwrap();
     for (at, (bucket, key, version)) in rows.into_iter().enumerate() {
         let id = ulid::Ulid::from_parts(at as u64, 1);
         let pointer = CurrentVersionPointer::new(id).to_bytes().unwrap();
@@ -87,7 +88,7 @@ fn store(path: &Path, rows: Vec<(&str, &str, BlobVersion)>) {
         let row = VersionKey::new(bucket, key, id).to_bytes().unwrap();
         txn.insert(&versions, row, version.to_bytes().unwrap());
     }
-    txn.commit().unwrap().unwrap();
+    txn.commit().unwrap();
 }
 
 // Every current object becomes one row, by connector or as an empty object; the rows map back

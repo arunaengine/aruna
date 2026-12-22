@@ -12,7 +12,7 @@ pub(super) enum ExplorerError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
-    Fjall(#[from] fjall::Error),
+    Database(#[from] commonstorage::Error),
     #[error(transparent)]
     Irokle(#[from] irokle::Error),
     #[error(transparent)]
@@ -21,6 +21,8 @@ pub(super) enum ExplorerError {
     KeyspaceNotFound(String),
     #[error("no database at {0}: name the folder of a node's database")]
     MissingDatabase(String),
+    #[error("the database at {0} is in use: stop the node first")]
+    InUse(String),
     #[error("decode failed: {0}")]
     Decode(String),
     #[error("refused: {0}")]
