@@ -23,6 +23,7 @@ use byteview::ByteView;
 use tracing::warn;
 use ulid::Ulid;
 
+use super::faults::{Fault, FaultPlan, Verdict, WatchedCall, failed};
 use super::handle::{
     CleanupEntry, CleanupKind, MAX_CLEANUP_ATTEMPTS, StorageHandle, cleanup_effect, effect_txn_id,
     finish_cleanup, observe_cleanup, storage_effect_mutates,
@@ -52,6 +53,39 @@ impl MemoryStorage {
         handle.cache = Some(Arc::new(HotCache::default()));
         handle.memory = Some(Arc::new(MemoryStore::new(&handle)));
         handle
+    }
+
+    /// The store a restart finds: the committed rows of `ended` behind a new handle, without its
+    /// open transactions. `ended` keeps none of them.
+    pub fn reopen(ended: &StorageHandle) -> StorageHandle {
+        let handle = Self::open();
+        if let (Some(ended), Some(opened)) = (&ended.memory, &handle.memory) {
+            let rows = std::mem::take(&mut ended.0.lock().rows);
+            opened.0.lock().rows = rows;
+        }
+        handle
+    }
+
+    /// Counts the calls of `handle` from now on; the call `armed` names by its position meets
+    /// its fault.
+    pub fn watch(handle: &StorageHandle, armed: Option<(usize, Fault)>) {
+        if let Some(memory) = &handle.memory {
+            memory.0.lock().faults.watch(armed);
+        }
+    }
+
+    /// The calls of `handle` since [`Self::watch`].
+    pub fn watched(handle: &StorageHandle) -> Vec<WatchedCall> {
+        (handle.memory.as_ref())
+            .map(|memory| memory.0.lock().faults.calls())
+            .unwrap_or_default()
+    }
+
+    /// Every committed row of `handle`.
+    pub fn rows(handle: &StorageHandle) -> BTreeMap<(&'static str, ByteView), ByteView> {
+        (handle.memory.as_ref())
+            .map(|memory| memory.0.lock().rows.current())
+            .unwrap_or_default()
     }
 }
 
@@ -98,12 +132,27 @@ impl MemoryStore {
             cache: CacheWriter::new(handle.cache.clone()),
             cleanup: handle.transaction_cleanup.clone(),
             metrics: handle.metrics.clone(),
+            faults: FaultPlan::default(),
         }))
     }
 
     /// Answers one effect as the worker does: the drain fence, the effect, then the cleanup.
     pub(super) fn run(&self, effect: StorageEffect) -> StorageEvent {
         let mut state = self.0.lock();
+        let verdict = state.faults.meet(&effect);
+        if let Verdict::Fail { applied, error } = verdict {
+            // A refused commit is over, so its transaction goes; a lost one stays for the cleanup.
+            match effect {
+                StorageEffect::CommitTransaction { txn_id } if !applied && refuses(&error) => {
+                    state.retire(txn_id);
+                }
+                effect if applied => {
+                    state.process(effect);
+                }
+                _ => {}
+            }
+            return failed(error);
+        }
         let cleanup = cleanup_effect(&effect);
         let fenced = state.metrics.mutations_fenced.load(Ordering::SeqCst);
         let event = match storage_effect_mutates(&effect) && fenced {
@@ -155,6 +204,11 @@ struct State {
     cache: CacheWriter,
     cleanup: Arc<Mutex<BTreeMap<Ulid, CleanupEntry>>>,
     metrics: Arc<StorageMetrics>,
+    faults: FaultPlan,
+}
+
+fn refuses(error: &StorageError) -> bool {
+    matches!(error, StorageError::TransactionConflict)
 }
 
 impl State {
@@ -845,6 +899,19 @@ struct Committed {
 }
 
 impl Committed {
+    /// Every row as of the last commit.
+    fn current(&self) -> BTreeMap<(&'static str, ByteView), ByteView> {
+        let mut rows = BTreeMap::new();
+        for (key_space, space) in &self.spaces {
+            for (key, versions) in space {
+                if let Some(value) = visible(versions, self.sequence) {
+                    rows.insert((*key_space, key.clone()), value);
+                }
+            }
+        }
+        rows
+    }
+
     fn get(&self, key_space: &str, key: &[u8], snapshot: u64) -> Option<ByteView> {
         visible(self.spaces.get(key_space)?.get(key)?, snapshot)
     }
