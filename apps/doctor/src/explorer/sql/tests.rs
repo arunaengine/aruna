@@ -6,10 +6,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use aruna_core::keyspaces::{
-    BLOB_VERSIONS_KEYSPACE, CONNECTOR_SECRET_KEYSPACE, GROUP_KEYSPACE, JOB_KEYSPACE,
-    KEYSPACE_CATALOG, NODE_STATE_KEY, NODE_STATE_KEYSPACE, ONBOARDING_KEYSPACE,
-    REPLICATION_JOB_KEYSPACE, S3_SESSION_KEYSPACE, UPLOAD_KEYSPACE, USER_ACCESS_KEYSPACE,
-    USER_KEYSPACE,
+    BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, CONNECTOR_SECRET_KEYSPACE, GROUP_KEYSPACE,
+    JOB_KEYSPACE, KEYSPACE_CATALOG, NODE_STATE_KEY, NODE_STATE_KEYSPACE, ONBOARDING_KEYSPACE,
+    PENDING_LOCATION_KEYSPACE, REPLICATION_JOB_KEYSPACE, S3_BUCKET_KEYSPACE, S3_SESSION_KEYSPACE,
+    UPLOAD_KEYSPACE, USER_ACCESS_KEYSPACE, USER_KEYSPACE,
 };
 use aruna_core::onboarding::{OnboardingMode, OnboardingPurpose, OnboardingSecretRecord};
 use aruna_core::structs::execution::job::input::JobPayload;
@@ -17,7 +17,9 @@ use aruna_core::structs::execution::job::local::{JobError, JobErrorKind, JobReco
 use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
 use aruna_core::structs::identity::node_state::{PersistedNodeIdentity, PersistedNodeState};
 use aruna_core::structs::identity::user::User;
-use aruna_core::structs::storage::blob::{BlobVersion, VersionKey};
+use aruna_core::structs::storage::blob::{
+    ArchiveKey, BackendLocation, BlobVersion, BlobVersionState, VersionKey,
+};
 use aruna_core::structs::storage::multipart::MultipartUpload;
 use aruna_core::structs::storage::replication_queue::BlobJobRecord;
 use base64::Engine as _;
@@ -263,8 +265,59 @@ fn filters_seek_rows() {
         }
     }
     let join = plan("SELECT size FROM objects WHERE bucket = 'upgrade-check' LIMIT 1");
-    assert_eq!(join.matches("VIRTUAL TABLE INDEX").count(), 3);
+    assert_eq!(join.matches("VIRTUAL TABLE INDEX").count(), 4);
     assert!(!join.contains(scan), "{join}");
+}
+
+#[test]
+fn or_keeps_matches() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let (name, _, value) = sample_row(S3_BUCKET_KEYSPACE);
+    let rows = ["alpha", "bravo"].map(|key| (name.clone(), key.into(), value.clone()));
+    write_rows(&path, rows.into());
+    let engine = open(&path).unwrap();
+    let query = "SELECT bucket FROM s3_buckets WHERE bucket = 'alpha' OR key = 'bravo' ORDER BY 1";
+    let found = cells(&engine.connection, query);
+    assert_eq!(found, vec![vec![text("alpha")], vec![text("bravo")]]);
+}
+
+#[test]
+fn shows_pending_archives() {
+    let (_temp, path) = sample_database();
+    let (.., stored) = sample_row(BLOB_LOCATIONS_KEYSPACE);
+    let location = BackendLocation::from_bytes(&stored).unwrap();
+    let archive = ArchiveKey::of(&location);
+    let pending = PENDING_LOCATION_KEYSPACE.to_string();
+    let (name, key, value) = sample_row(BLOB_VERSIONS_KEYSPACE);
+    let mut version = BlobVersion::from_bytes(&value).unwrap();
+    let row = (pending, archive.to_bytes(), stored);
+    version.state = BlobVersionState::PendingContent {
+        archive,
+        source: None,
+    };
+    write_rows(&path, vec![(name, key, version.to_bytes().unwrap()), row]);
+    let engine = open(&path).unwrap();
+    let query = "SELECT o.state, o.size, v.size, v.path FROM objects o \
+                 JOIN object_versions v ON v.version_id = o.version_id AND v.backend = o.backend";
+    let size = Value::Integer(i64::try_from(location.blob_size).unwrap());
+    let expected = vec![
+        text("pending"),
+        size.clone(),
+        size,
+        text(&location.backend_path),
+    ];
+    assert_eq!(cells(&engine.connection, query), vec![expected]);
+}
+
+#[test]
+fn counts_every_queue() {
+    let view = VIEWS.iter().find(|view| view.name == "queues").unwrap();
+    let queues = KEYSPACE_CATALOG
+        .iter()
+        .filter(|name| name.ends_with("_queue"));
+    let missing: Vec<_> = queues.filter(|name| !view.sources.contains(name)).collect();
+    assert!(missing.is_empty(), "{missing:?}");
 }
 
 #[test]
@@ -440,11 +493,17 @@ fn export_takes_choice() {
     let (temp, path) = sample_database();
     let engine = open(&path).unwrap();
     let target = temp.path().join("some.sql");
-    let summary = export(&engine, &path, &target, &["users", "objects"]);
+    let summary = export(&engine, &path, &target, &["users", "objects", "objects"]);
     let tables: Vec<_> = summary.tables.keys().map(String::as_str).collect();
     assert_eq!(
         tables,
-        ["blob_heads", "blob_locations", "blob_versions", "users"]
+        [
+            "blob_heads",
+            "blob_locations",
+            "blob_versions",
+            "pending_locations",
+            "users"
+        ]
     );
     assert_eq!(summary.views, ["objects"]);
 }
