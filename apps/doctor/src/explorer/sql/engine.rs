@@ -223,7 +223,11 @@ unsafe impl<'vtab> VTab<'vtab> for KeyspaceTable {
             format!("{} {}{hidden}", quoted(column.name), column.kind.sql_name())
         });
         let columns: Vec<_> = columns.collect();
-        let declared = CString::new(format!("CREATE TABLE keyspace ({})", columns.join(", ")))?;
+        // SQLite tells the matches of an `OR` apart by this key.
+        let declared = CString::new(format!(
+            "CREATE TABLE keyspace ({}, PRIMARY KEY (key_hex)) WITHOUT ROWID",
+            columns.join(", ")
+        ))?;
         let base = sqlite3_vtab::default();
         Ok((
             Cow::Owned(declared),
@@ -256,7 +260,6 @@ unsafe impl<'vtab> VTab<'vtab> for KeyspaceTable {
             table: self.table.clone(),
             pairs: Box::new(std::iter::empty()),
             row: None,
-            number: 0,
         })
     }
 }
@@ -272,7 +275,6 @@ struct RowCursor {
     table: Arc<Table>,
     pairs: StoredPairs,
     row: Option<StoredRow>,
-    number: i64,
 }
 
 impl RowCursor {
@@ -319,14 +321,12 @@ unsafe impl VTabCursor for RowCursor {
             .as_ref()
             .map_or(Plan::Scan, |_| Plan::of_number(number));
         self.pairs = (self.pairs(plan, &texts.unwrap_or_default())).map_err(module_error)?;
-        self.number = 0;
         self.next()
     }
 
     fn next(&mut self) -> rusqlite::Result<()> {
         let pair = self.pairs.next().transpose().map_err(module_error)?;
         self.row = pair.map(StoredRow::new);
-        self.number += 1;
         Ok(())
     }
 
@@ -341,8 +341,9 @@ unsafe impl VTabCursor for RowCursor {
         context.set_result(cell.unwrap_or(Value::Null))
     }
 
+    /// The tables have no row number, so SQLite never asks for one.
     fn rowid(&self) -> rusqlite::Result<i64> {
-        Ok(self.number)
+        Ok(0)
     }
 }
 
