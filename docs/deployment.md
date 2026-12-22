@@ -255,8 +255,8 @@ certificates. In a folder, every file must hold at least one; subfolders and nam
 dot are left out. The certificates add to the lists above and replace nothing, so CA updates still
 arrive with new images. They apply to every outgoing connection of the node, relays included, but do
 not change which addresses the egress screen refuses. The applet gateway reads the same setting for
-its connection to the nodes, and `aruna-doctor` reads it for its own connections. Docker and
-Kubernetes keep the CA settings of their own client configuration.
+its connection to the nodes, and `aruna-doctor` for the OIDC sign-in and the portal download. Docker
+and Kubernetes keep the CA settings of their own client configuration.
 
 Put only CA certificates there, not the certificate of a server: each one is trusted as a root, and
 the date it expires is not checked. The node reads the files at startup, so restart it after a

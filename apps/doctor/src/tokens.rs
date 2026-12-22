@@ -52,7 +52,7 @@ pub async fn create_bootstrap_token(
     let aruna_base_url = format!("http://{}", load_http_addr()?);
 
     exchange_bootstrap_token(
-        &Client::new(),
+        &trusted_client()?,
         &aruna_base_url,
         &oidc_token,
         bootstrap_secret,
@@ -105,10 +105,7 @@ pub async fn create_oidc_token(
         .next()
         .ok_or_else(|| CliError::OidcNotFound("No OIDC configured".to_string()))?;
 
-    let roots = extra_ca_env(&ProcessEnv).map_err(Box::new)?;
-    let client = Client::builder()
-        .tls_certs_merge(roots.parsed(Certificate::from_der)?)
-        .build()?;
+    let client = trusted_client()?;
     let oidc_token = request_oidc_token(&client, &provider, &username, &password, &scope).await?;
     if !oidc_only {
         let aruna_base_url = format!("http://{}", load_http_addr()?);
@@ -116,6 +113,13 @@ pub async fn create_oidc_token(
     } else {
         Ok(oidc_token)
     }
+}
+
+/// A client that trusts the extra CA certificates of the settings beside the system list.
+fn trusted_client() -> Result<Client, CliError> {
+    let roots = extra_ca_env(&ProcessEnv).map_err(Box::new)?;
+    let builder = Client::builder().tls_certs_merge(roots.parsed(Certificate::from_der)?);
+    Ok(builder.build()?)
 }
 
 pub async fn view_token(token: String) -> Result<String, CliError> {
