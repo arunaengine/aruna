@@ -34,11 +34,12 @@ runs:
       if: runner.os == 'Linux'
       shell: bash
       run: |
-        # A package index that failed to load leaves mold unknown, so each try loads it again.
+        # A package index that failed to load leaves mold unknown, so each try loads it again. A
+        # mirror that stops answering once held a job for 90 minutes, so each step has a limit.
         # Another repository of the runner image may fail the update; only the install decides.
         for attempt in 1 2 3 4 5; do
-          sudo apt-get update -qq || echo "the package index update reported an error" >&2
-          if sudo apt-get install -y -qq --no-install-recommends mold; then
+          sudo timeout 120 apt-get update -qq || echo "the package index update reported an error" >&2
+          if sudo timeout 120 apt-get install -y -qq --no-install-recommends mold; then
             exit 0
           fi
           echo "mold install attempt ${attempt} failed" >&2

@@ -792,16 +792,44 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  # GitHub often has no macOS machine free and then fails the whole run. So macOS only runs after a
+  # change to the build or to a crate the platform tests build that holds code for one platform.
+  platforms:
+    name: Choose platforms
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      os: ${{ steps.choose.outputs.os }}
+
+    steps:
+      # The first parent of a pull request's merge commit, and of one on main, is main before it.
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: Choose platforms
+        id: choose
+        run: |
+          set -euo pipefail
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          os='["windows-latest"]'
+          if grep -E '^(apps/cli/|runtime/(blob|clock|config|storage)/|\.cargo/|\.github/|Cargo\.|rust-toolchain)' <<< "$changed"; then
+            os='["macos-latest", "windows-latest"]'
+          fi
+          echo "os=$os" | tee -a "$GITHUB_OUTPUT"
+
   # Runs the tests of code with per-platform branches on macOS and Windows; Linux runs them above.
   platform-tests:
     name: platform tests (${{ matrix.os }})
+    needs: platforms
     runs-on: ${{ matrix.os }}
     # Hang cap for one crate test build, not a performance budget.
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.platforms.outputs.os) }}
     env:
       # Windows runners have no NASM; aws-lc-sys then uses its prebuilt NASM objects.
       AWS_LC_SYS_PREBUILT_NASM: 1
