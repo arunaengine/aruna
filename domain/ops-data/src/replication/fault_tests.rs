@@ -1,9 +1,10 @@
-//! Tries every storage fault from the request of a copy to the version stored at its target,
-//! with real files on both sides.
+//! Tries every storage fault of the source from the request of a copy to the version stored at
+//! its target, with real files on both sides. The storage of the target does not fail here.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -52,6 +53,8 @@ const STREAM_WAIT: Duration = Duration::from_secs(30);
 struct Copy {
     net: NetHandle,
     target: Arc<Target>,
+    /// Whether the request was accepted, also when the node ends while it works on the copy.
+    accepted: AtomicBool,
 }
 
 #[derive(Default)]
@@ -109,7 +112,12 @@ impl Copy {
         let net = own_net(SECRET, realm()).await;
         let target = Arc::new(Target::default());
         net.set_inbound_handler(target.clone());
-        Self { net, target }
+        let accepted = AtomicBool::new(false);
+        Self {
+            net,
+            target,
+            accepted,
+        }
     }
 
     async fn over(&self, storage: StorageHandle, files: &Path) -> DriverContext {
@@ -145,6 +153,7 @@ impl Scenario for Copy {
     }
 
     async fn seed(&self, context: &DriverContext) {
+        self.accepted.store(false, Ordering::Relaxed);
         seed_bucket(context).await;
         store_object(context).await;
         let files = tempfile::tempdir().unwrap();
@@ -166,6 +175,7 @@ impl Scenario for Copy {
         };
         let queue = QueueBlobOperation::new(input, None).with_plaintext(false);
         let queued = drive(queue, context).await;
+        self.accepted.store(queued.is_ok(), Ordering::Relaxed);
         let mut timer = TimerInput::new(aruna_core::time::unix_timestamp_millis(), Some(node()));
         timer.routing = node_routing(context);
         timer.serving = context.node_and_realm();
@@ -196,9 +206,10 @@ impl Scenario for Copy {
         &self,
         context: &DriverContext,
         files: &Path,
-        acknowledged: bool,
+        _acknowledged: bool,
     ) -> Vec<String> {
         let mut problems = Vec::new();
+        let accepted = self.accepted.load(Ordering::Relaxed);
         let target = self.target.context();
         let waiting = stored(context, REPLICATION_JOB_KEYSPACE).len();
         if waiting > 0 {
@@ -212,7 +223,7 @@ impl Scenario for Copy {
         let versions = stored(&target, BLOB_VERSIONS_KEYSPACE).len();
         let copied = match read_object(&target).await {
             Ok(Some(content)) => versions == 1 && content == CONTENT,
-            Ok(None) => versions == 0 && !acknowledged,
+            Ok(None) => versions == 0 && !accepted,
             Err(_) => false,
         };
         let held = head_version(&target);

@@ -212,7 +212,9 @@ impl Scenario for Change {
         }
         for attempt in 1..=ATTEMPTS {
             for job in claim(&runs, now_ms + attempt * RETRY_MS).await {
+                let ended = (listed(&runs).await.iter()).any(|run| run.state.is_terminal());
                 if prepare(&runs, &job).await {
+                    assert!(!ended, "a run that ended starts again");
                     finish(&runs, &job).await.unwrap();
                 }
             }
@@ -228,7 +230,9 @@ impl Scenario for Change {
         let mut problems = Vec::new();
         let runs = over(context);
         let (found, jobs) = (listed(&runs).await, jobs(context));
-        if found.len() > 1 || jobs.len() > found.len() || (acknowledged && jobs.is_empty()) {
+        // Only a start may leave nothing behind; the other changes get a stored run and its job.
+        let stored = acknowledged || !matches!(self, Change::Start(_));
+        if found.len() > 1 || jobs.len() > found.len() || (stored && jobs.is_empty()) {
             problems.push(format!("{} runs with {} jobs", found.len(), jobs.len()));
         }
         // An ended job is only scheduled for its removal after the retention.
@@ -263,7 +267,9 @@ impl Scenario for Change {
             let matches = match run.state {
                 RunState::Succeeded => job == Some(JobState::Succeeded),
                 RunState::Cancelled => job == Some(JobState::Cancelled),
-                RunState::Failed => job.is_none_or(|state| state == JobState::Failed),
+                // A lost answer leaves the job without the link of its run; it then fails as well.
+                RunState::Failed => (jobs.iter())
+                    .all(|job| job.state == JobState::Failed && run_spec(job).run_id == run.run_id),
                 _ => false,
             };
             if !matches || (acknowledged && run.state != ends) {
