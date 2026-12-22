@@ -1146,6 +1146,7 @@ async fn spawn_joiner_mode(
             sync_storage_path: Some(config.sync_storage_path.clone()),
             document_sync_runtime: Some(sync_runtime(config.document_sync_runtime)),
             fjall_persist_policy: config.fjall_persist_policy,
+            extra_roots: config.extra_roots.clone(),
         },
         storage_handle.clone(),
     )

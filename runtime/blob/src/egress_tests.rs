@@ -413,6 +413,7 @@ async fn drops_stalled_peer() {
         }
     });
     let client = guarded_client(
+        reqwest::Client::builder(),
         EgressPolicy::loopback(),
         fixed_lookup(address),
         None,

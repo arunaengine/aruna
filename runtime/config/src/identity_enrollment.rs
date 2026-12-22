@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use aruna_clock::unix_timestamp_secs;
 use aruna_core::document::DocumentTarget;
+use aruna_core::extra_roots::ExtraRoots;
 use aruna_core::network_config::parse_endpoint_config;
 use aruna_core::onboarding::{
     BootstrapOnboardingRequest, BootstrapOnboardingResponse, OnboardingMode, OnboardingPhase,
@@ -121,6 +122,7 @@ pub(crate) async fn bootstrap_node_state(
     node_weight: Option<u32>,
     node_labels: BTreeMap<String, String>,
     timeout: Duration,
+    roots: &ExtraRoots,
 ) -> Result<BootstrappedNodeState, IdentityError> {
     let decoded_secret = OnboardingSecret::decode(onboarding_secret)?;
     let node_signing_key = crate::identity::fresh_signing_key();
@@ -167,7 +169,7 @@ pub(crate) async fn bootstrap_node_state(
                 .to_string()
         });
 
-    let response = onboarding_bootstrap_client(timeout)?
+    let response = onboarding_bootstrap_client(timeout, roots)?
         .post(format!(
             "{}/api/v1/access/onboarding/bootstrap",
             decoded_secret.seed_url.trim_end_matches('/'),
@@ -286,6 +288,7 @@ pub(crate) async fn refresh_onboarding_bootstrap(
     node_weight: Option<u32>,
     node_labels: BTreeMap<String, String>,
     timeout: Duration,
+    roots: &ExtraRoots,
 ) -> Result<BootstrapOnboardingResponse, IdentityError> {
     let decoded_secret = OnboardingSecret::decode(onboarding_secret)?;
     let node_signing_key = SigningKey::from_bytes(&node_state.net_secret_key);
@@ -343,7 +346,7 @@ pub(crate) async fn refresh_onboarding_bootstrap(
                 .to_string()
         });
 
-    let response = onboarding_bootstrap_client(timeout)?
+    let response = onboarding_bootstrap_client(timeout, roots)?
         .post(format!(
             "{}/api/v1/access/onboarding/bootstrap",
             decoded_secret.seed_url.trim_end_matches('/'),
@@ -386,8 +389,12 @@ pub(crate) async fn refresh_onboarding_bootstrap(
     Ok(response)
 }
 
-fn onboarding_bootstrap_client(timeout: Duration) -> Result<reqwest::Client, IdentityError> {
+fn onboarding_bootstrap_client(
+    timeout: Duration,
+    roots: &ExtraRoots,
+) -> Result<reqwest::Client, IdentityError> {
     Ok(reqwest::Client::builder()
+        .tls_certs_merge(roots.parsed(reqwest::Certificate::from_der)?)
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .timeout(timeout)
         .build()?)

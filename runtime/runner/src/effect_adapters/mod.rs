@@ -19,6 +19,7 @@ mod workflow;
 
 use aruna_core::effects::{Effect, NetEffect};
 use aruna_core::events::{Event, GroupEvent, GroupResult, NetEvent, SubOperationEvent};
+use aruna_core::extra_roots::ExtraRoots;
 use aruna_core::key_index::{IndexError, IndexEvent};
 use aruna_core::member_read::MemberAnswer;
 use aruna_core::operation::SubOperation;
@@ -341,7 +342,7 @@ fn outbound_unavailable(effect: &OutboundEffect) -> OutboundEvent {
         OutboundEffect::RefreshMail(_) => OutboundEvent::MailRefreshed,
         // Both checks need no backend, so they answer as on a node with one.
         OutboundEffect::CheckSmtp(settings) => OutboundEvent::SmtpChecked {
-            result: aruna_egress::mail::check_smtp(settings),
+            result: aruna_egress::mail::check_smtp(settings, &ExtraRoots::default()),
         },
         OutboundEffect::CheckAddress(address) => OutboundEvent::AddressChecked {
             valid: aruna_egress::mail::valid_address(address),

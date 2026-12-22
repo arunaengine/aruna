@@ -3,12 +3,14 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::{OidcTokenSelector, OidcValidator};
+use crate::egress::outbound_client;
 use crate::error::OidcError;
 use crate::routes::management_relay::ManagementUrlCache;
 use aruna_core::auth::{ADMIN_CLAIMED_KEY, REALMS_LIST_KEY};
 use aruna_core::credential_encryption::CredentialEncryptionKey;
 use aruna_core::device_wipe::DeviceWipe;
 use aruna_core::errors::StorageError;
+use aruna_core::extra_roots::ExtraRoots;
 use aruna_core::id::NodeId;
 use aruna_core::metrics::NodeMetrics;
 use aruna_core::network_config::EndpointAddr;
@@ -76,6 +78,7 @@ pub struct ServerState {
     signin_codes: Arc<SigninCodes>,
     /// The digest-pinned node image `aruna query-job` runs from; query jobs need it.
     query_image: Option<String>,
+    extra_roots: ExtraRoots,
 }
 
 impl ServerState {
@@ -112,7 +115,7 @@ impl ServerState {
             .as_ref()
             .map(|net| net.credential_encryption_key())
             .unwrap_or_else(|| CredentialEncryptionKey::derive(&rand::random()));
-        let assistant_client = crate::egress::outbound_client(&node_capabilities);
+        let assistant_client = outbound_client(&node_capabilities, &ExtraRoots::default());
         let download_slots = driver_ctx
             .net_handle
             .as_ref()
@@ -166,12 +169,25 @@ impl ServerState {
             archive_links: Arc::default(),
             signin_codes: Arc::default(),
             query_image: None,
+            extra_roots: ExtraRoots::default(),
         };
         state
             .identity
             .persist_trusted_realms(state.driver_ctx.as_ref())
             .await;
         state
+    }
+
+    /// Sets the certificates that the outgoing API clients trust beside the system list and
+    /// builds the assistant client again with them. Call before serving.
+    pub fn with_extra_roots(mut self, roots: ExtraRoots) -> Self {
+        self.assistant.client = outbound_client(&self.identity.node_capabilities, &roots);
+        self.extra_roots = roots;
+        self
+    }
+
+    pub fn extra_roots(&self) -> &ExtraRoots {
+        &self.extra_roots
     }
 
     pub fn with_shutdown_token(mut self, token: CancellationToken) -> Self {
