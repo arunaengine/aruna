@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::topology::open_store;
 use aruna_blob::blob::BlobHandler;
 use aruna_core::blob_records::HeadAliasContext;
 use aruna_core::effects::StorageEffect;
@@ -60,7 +61,6 @@ use aruna_ops_data::transfer::copy::{
 };
 use aruna_p2p::NetHandle;
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_storage::storage;
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
 use tempfile::TempDir;
@@ -1351,7 +1351,7 @@ struct Faulty {
 
 async fn setup_faulty() -> Faulty {
     let temp_dir = tempfile::tempdir().unwrap();
-    let real = storage::worker::FjallStorage::open(temp_dir.path().to_str().unwrap()).unwrap();
+    let real = open_store(temp_dir.path().to_str().unwrap(), Default::default()).unwrap();
     let (proxy, receivers) = real.proxy_channels();
     let fault: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
@@ -1449,7 +1449,7 @@ impl Faulty {
         .unwrap();
         self.real.close().await;
         let storage_handle =
-            storage::worker::FjallStorage::open(_temp_dir.path().to_str().unwrap()).unwrap();
+            open_store(_temp_dir.path().to_str().unwrap(), Default::default()).unwrap();
         Harness {
             _temp_dir,
             driver: DriverContext {

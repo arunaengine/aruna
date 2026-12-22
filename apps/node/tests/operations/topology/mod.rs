@@ -30,6 +30,7 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::AuthToken;
 use aruna_core::metadata::api::CreateDocumentPayload;
+use aruna_core::persistence::{CACHE_BYTES, SLOW_CALL};
 use aruna_core::placement::resolver::{
     PlacementResolutionContext, meta_bucket_subject, strategy_for_target,
 };
@@ -74,10 +75,13 @@ use aruna_runner::driver::{DriverContext, drive, drive_retry};
 use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_scheduler::TaskHandle;
 use aruna_scheduler::shutdown::Shutdown;
+use aruna_storage::errors::StorageLibError;
+use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::persistence::FjallPersistPolicy;
 use aruna_storage::storage::worker::FjallStorage;
 use aruna_test_harness::documents::sync_topics;
 use aruna_test_harness::projection::{project_logged_events, replay_event_log};
+use commonstorage::DatabaseKind;
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
@@ -1699,6 +1703,23 @@ pub fn load_policy() -> FjallPersistPolicy {
     mode.parse().unwrap_or_default()
 }
 
+/// The database of load nodes and of the storage and restart tests: `ARUNA_DATABASE`, or the
+/// default. A wrong name fails, so no run measures another database than the one it names.
+pub fn load_database() -> DatabaseKind {
+    std::env::var("ARUNA_DATABASE").map_or_else(
+        |_| DatabaseKind::default(),
+        |name| name.parse().expect("ARUNA_DATABASE names a database"),
+    )
+}
+
+/// Opens the store at `path` on the database of [`load_database`].
+pub fn open_store(
+    path: &str,
+    policy: FjallPersistPolicy,
+) -> Result<StorageHandle, StorageLibError> {
+    FjallStorage::open_database(load_database(), path, policy, CACHE_BYTES, SLOW_CALL)
+}
+
 /// A management node on `dir` with production storage pools, a metadata store and running
 /// task queues; a fixed `secret_key` lets a restart keep the node id. With `hold_shutdown`
 /// the node installs the production net holder under a `Shutdown` it keeps for draining.
@@ -1711,11 +1732,11 @@ pub async fn spawn_node_with(
     let fjall_dir = dir.join("fjall");
     std::fs::create_dir_all(&fjall_dir)?;
     let policy = load_policy();
-    let storage =
-        FjallStorage::open_with_policy(fjall_dir.to_str().ok_or("invalid storage path")?, policy)?;
+    let storage = open_store(fjall_dir.to_str().ok_or("invalid storage path")?, policy)?;
     let net = NetHandle::new(
         NetConfig {
             bind_addr: "127.0.0.1:0".parse().expect("valid bind addr"),
+            database: load_database(),
             fjall_persist_policy: policy,
             secret_key,
             realm_id,
@@ -1734,6 +1755,7 @@ pub async fn spawn_node_with(
         Some(net.document_sync_node()),
         Some(net.document_sync_database()),
         aruna_rdf_graph::GraphOptions::default()
+            .with_database(load_database())
             .with_sync_all(policy == FjallPersistPolicy::SyncAll),
     )?;
     storage.install_metadata_indexes(dir.join("metadata"));
