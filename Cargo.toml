@@ -187,7 +187,6 @@ dbus-secret-service-keyring-store = { version = "1.1.0", features = [
 dirs = "7.0.0"
 dotenvy = "0.15.7"
 ed25519-dalek = { version = "3.0.0", features = ["pem"] }
-fjall = "3.1.13"
 flate2 = "1.1.11"
 futures = "0.3.34"
 futures-core = "0.3.34"

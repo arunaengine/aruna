@@ -262,6 +262,10 @@ BACKEND_DEV_TARGETS = {
     "aruna-blob": ("aruna-storage",),
     "aruna-vfs": ("aruna-storage",),
 }
+# Databases that only commonstorage may name, so that a node can change its database.
+DATABASE_CRATES = frozenset({"fjall", "lsm-tree", "rusqlite", "libsqlite3-sys"})
+# The doctor answers SQL over a node's rows with SQLite; the workspace table only sets its version.
+DATABASE_ALLOW = {"rusqlite": ("Cargo.toml", "apps/doctor/Cargo.toml")}
 # Layers are the first directory of a workspace member. Domain crates reach only domain
 # crates; the operations crates reach only lower ones, in tests as well.
 LAYERS = ("domain", "runtime", "frontends", "apps", "plugins", "testing")
@@ -1015,6 +1019,26 @@ def crate_manifests(root):
     return result
 
 
+def database_findings(root):
+    """Every manifest entry of the workspace, its members and the fuzz crate that names a database."""
+    manifests, _ = workspace_members(root)
+    for folder in (".", "fuzz"):
+        path = os.path.join(root, folder, "Cargo.toml")
+        if os.path.exists(path):
+            with open(path, "rb") as handle:
+                manifests[folder] = tomllib.load(handle)
+    found = []
+    for folder, data in sorted(manifests.items()):
+        path = os.path.normpath(os.path.join(folder, "Cargo.toml"))
+        sections = [data, data.get("workspace", {}), *data.get("target", {}).values()]
+        for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+            for key, value in (item for section in sections for item in section.get(kind, {}).items()):
+                name = value.get("package", key) if isinstance(value, dict) else key
+                if name in DATABASE_CRATES and path not in DATABASE_ALLOW.get(name, ()):
+                    found.append(f"{path} names {name}; use commonstorage")
+    return found
+
+
 def crate_findings(root, allow):
     """Return (outside, unused): dependencies outside target and allow list, and unused allow entries."""
     outside_deps, used = [], set()
@@ -1284,6 +1308,11 @@ def report(root, baseline, show_all):
     layer_breaks = layer_findings(root)
     print(f"layer order breaks: {len(layer_breaks)}")
     for finding in layer_breaks:
+        errors += 1
+        print(f"  error: {finding}")
+    databases = database_findings(root)
+    print(f"database crates outside commonstorage: {len(databases)}")
+    for finding in databases:
         errors += 1
         print(f"  error: {finding}")
     print("similar function names (report):")
