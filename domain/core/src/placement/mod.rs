@@ -537,7 +537,7 @@ pub struct FormerHolder {
     pub node_id: NodeId,
     pub transition_id: Ulid,
     pub completed_at_ms: u64,
-    /// The cutover kept this holder, so it alone knows all of the bucket up to now.
+    /// The cutover kept this holder, so its answer makes up for one that is missing.
     pub kept: bool,
 }
 
@@ -559,12 +559,14 @@ pub fn former_holders(
         .collect();
     let mut former = Vec::new();
     for (transition, bucket, completion) in &moves {
-        // Whoever left in this cutover or a later one and reported drained handed all over.
+        // Whoever left in this cutover or a later one and reported drained handed all over. The
+        // document drops a later one after its reports, so its nodes neither hold nor retain.
         let handed = |holder: &NodeId| {
             moves.iter().any(|(later, plan, _)| {
                 plan.predecessor_epoch >= bucket.predecessor_epoch
                     && later.drain_reported(shard, *holder)
-            })
+            }) || !(holds_placement(config, placement, *holder)
+                || retained_departing_holder(config, placement, *holder))
         };
         let kept = |holder: &NodeId| bucket.target_holders.contains(holder);
         let mut old = bucket.old_holders.iter();
