@@ -9,7 +9,9 @@ use std::time::Duration;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::SCHEDULE_INDEX_KEYSPACE;
 use aruna_core::operation::Operation;
-use aruna_core::structs::execution::job::identity::{JobExecutionClass, JobId, LEASE_INDEX_PREFIX};
+use aruna_core::structs::execution::job::identity::{
+    JobExecutionClass, JobId, JobState, LEASE_INDEX_PREFIX,
+};
 use aruna_core::structs::execution::job::key_wait::KeyWait;
 use aruna_core::structs::execution::job::local::{
     JobError, JobErrorKind, JobProgress, JobRecord, JobResultPayload, parse_schedule_key,
@@ -451,6 +453,7 @@ pub enum Recovery {
 #[derive(Debug, PartialEq)]
 enum RecoverStep {
     Read,
+    Release,
     Requeue,
 }
 
@@ -494,6 +497,12 @@ impl Operation for RecoverJobOperation {
                         let Some(claim) = record.claim.as_ref() else {
                             return Ok(Next::Done(Recovery::Untouched));
                         };
+                        // The running state is stored before a job does any work.
+                        if record.state == JobState::Claimed {
+                            self.step = RecoverStep::Release;
+                            let release = release_job(job_id, claim.claim_token, now_ms);
+                            return Ok(Next::Call(IoCall::child(release)));
+                        }
                         (Some(claim.claim_token), PROCESS_ENDED)
                     }
                     JobExecutionClass::ExternalAttempt => {
@@ -505,6 +514,14 @@ impl Operation for RecoverJobOperation {
                 let requeue = requeue_job(job_id, token, now_ms, None, error);
                 Ok(Next::Call(IoCall::child(requeue)))
             }
+            RecoverStep::Release => match result.child::<ReleaseOutcome, JobMutationError>()? {
+                Ok(ReleaseOutcome::Released(_)) => Ok(Next::Done(Recovery::Recovered)),
+                Ok(ReleaseOutcome::Skipped)
+                | Err(JobMutationError::NotFound | JobMutationError::TokenMismatch) => {
+                    Ok(Next::Done(Recovery::Untouched))
+                }
+                Err(error) => Err(error),
+            },
             RecoverStep::Requeue => match result.child::<RequeueOutcome, JobMutationError>()? {
                 Ok(RequeueOutcome::NeedsReconcile(record)) => {
                     Ok(Next::Done(Recovery::Reconcile(Box::new(record))))
