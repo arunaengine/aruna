@@ -777,6 +777,59 @@ Stored blob locations name the blob folder they were written to. Restore the blo
 configured `DOCUMENT_SYNC_STORAGE_PATH` and `CRAQLE_STORAGE_PATH`, and keep those paths in the
 restored `.env`.
 
+### Moving a node to another database
+
+A node keeps its state in one of two embedded databases, which `ARUNA_DATABASE` names: `fjall` (the
+default) or `sqlite`. The setting does not convert stored data. `aruna-doctor copy-database` copies
+a stopped node into a new folder on the database you choose, and leaves the old folder as it is.
+Use it to change the database of a node. For backups, use `backup` or `bundle`.
+
+Both folders exist at the same time, so check the free space first. The new folder needs room for
+every row, the Git repositories, open SMB and NFS writes, and the full text index. The command
+prints the size of the old databases when it starts. Fjall compresses its rows and SQLite does not,
+so a SQLite copy can be much larger than that. A full disk ends the copy and leaves no new folder.
+
+```bash
+cd /srv/aruna
+docker compose stop aruna
+docker run --rm -v /srv/aruna:/srv/aruna ghcr.io/arunaengine/aruna:<pinned-tag> \
+  /run/aruna-doctor copy-database --from /srv/aruna/data --to /srv/aruna/data-sqlite \
+  --database sqlite
+mv /srv/aruna/data /srv/aruna/data-old
+mv /srv/aruna/data-sqlite /srv/aruna/data
+# Set ARUNA_DATABASE=sqlite in the node's .env file, then:
+docker compose up -d
+```
+
+The command opens the old databases only for reads and holds them until it ends, so it refuses to
+run while the node is up, and the node cannot start meanwhile. It reads every copied row and file
+back, compares counts and checksums with the source, and only then creates the new folder. A copy
+that fails leaves no new folder. A copy that is killed leaves a folder `.restore-*` beside the
+target. The command prints its path when it starts. Delete that folder and run the command again.
+
+At its end the command prints the rows and the checksum of each keyspace and the next steps:
+
+- Give the new folder the path of the old one, as above. Stored blob locations name the folder they
+  were written to.
+- The command names the entries of the old folder that it did not copy. Move `blobstore/` into the
+  new folder when `CONTENT_DIR` is not set. `spool/` and other temporary folders are created again.
+- If `DOCUMENT_SYNC_STORAGE_PATH` or `CRAQLE_STORAGE_PATH` is set, name those folders with
+  `--sync-path` and `--craqle-path`. The copy holds them in `document-sync/` and `craqle/`. Move
+  them to new folders and change the settings, or remove the settings.
+
+> [!CAUTION]
+> Once the node has started on the copy, never start the old folder again as this node. Both would
+> continue the same signed operation log and use the same sequence numbers for different
+> operations.
+
+To go back before the node has started on the copy, undo the two renames, move `blobstore/` back if
+you moved it, and set `ARUNA_DATABASE` to its old value. After the node has started on the copy,
+stop it and copy the new folder with `--database fjall` in the same way, so that nothing written
+since is lost. Delete the old folder when you no longer need it. It holds the node's keys.
+
+`aruna-doctor restore` and `aruna-doctor import` create a Fjall database whichever database wrote
+the file. Add `--database sqlite` for a node with `ARUNA_DATABASE=sqlite`.
+
 ### Restoring from backup
 
 1. Restore `/srv/aruna/blobs` (or verify external S3 backends are reachable). For a bundle, move
