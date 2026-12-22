@@ -40,6 +40,7 @@ use aruna_core::structs::identity::node_state::{
     BootOrigin, PersistedNodeState, PersistedNodeStatus,
 };
 use byteview::ByteView;
+use commonstorage::DatabaseKind;
 use iroh::EndpointAddr;
 use iroh::KeyParsingError;
 use std::collections::BTreeMap;
@@ -53,6 +54,8 @@ pub struct Config {
     pub storage_path: String,
     pub metadata_storage_path: String,
     pub metadata_search_storage: MetadataSearchStorage,
+    /// The database of every store of the node.
+    pub database: DatabaseKind,
     pub fjall_persist_policy: FjallPersistPolicy,
     pub sync_storage_path: PathBuf,
     pub spool_path: PathBuf,
@@ -253,6 +256,7 @@ pub async fn resolve_config<H: Handle>(
         storage_path,
         metadata_storage_path,
         metadata_search_storage,
+        database,
         fjall_persist_policy,
         sync_storage_path,
         spool_path,
@@ -416,6 +420,7 @@ pub async fn resolve_config<H: Handle>(
         storage_path,
         metadata_storage_path,
         metadata_search_storage,
+        database,
         fjall_persist_policy,
         sync_storage_path,
         spool_path,

@@ -235,6 +235,28 @@ fn persist_policy_validation() {
     assert_eq!(invalid_key(error), "ARUNA_FJALL_PERSIST_MODE");
 }
 
+// Fjall unless set, and only a database that keeps its rows over a restart.
+#[test]
+fn database_name_validation() {
+    assert_eq!(parse(&[]).unwrap().database, DatabaseKind::Fjall);
+    for (name, kind) in [
+        ("fjall", DatabaseKind::Fjall),
+        ("sqlite", DatabaseKind::Sqlite),
+    ] {
+        let parsed = parse(&[("ARUNA_DATABASE", name)]).unwrap();
+        assert_eq!(parsed.database, kind);
+    }
+    for name in ["memory", "postgres", ""] {
+        let error = parse(&[("ARUNA_DATABASE", name)]).unwrap_err();
+        let shown = error.to_string();
+        assert!(
+            shown.contains("fjall") && shown.contains("sqlite"),
+            "{shown}"
+        );
+        assert_eq!(invalid_key(error), "ARUNA_DATABASE");
+    }
+}
+
 // The cache is set in MiB, defaults to the storage default and refuses zero.
 #[test]
 fn cache_size_validation() {
