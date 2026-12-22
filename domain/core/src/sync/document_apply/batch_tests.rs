@@ -191,6 +191,19 @@ fn keeps_trailing_registry() {
     assert!(outcome.applied_targets.is_empty());
 }
 
+// Thousands of events that need no call run in a loop, so a long catch-up needs no deep stack.
+#[test]
+fn long_batch_loops() {
+    let run = || {
+        let events = (1..=5_000).map(|seq| shard_event(registry_target(seq), seq));
+        done(shard_batch(events.collect()).first())
+            .late_events
+            .len()
+    };
+    let small = std::thread::Builder::new().stack_size(256 * 1024);
+    assert_eq!(small.spawn(run).unwrap().join().unwrap(), 5_000);
+}
+
 // An event of another kind observes the registry events before it, so they apply first and in
 // order; the ones after it are kept again.
 #[test]
