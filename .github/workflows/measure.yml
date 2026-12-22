@@ -33,13 +33,9 @@ jobs:
       - name: Add swap space
         uses: ./.github/actions/add-swap
 
-      # A weekly cache expires after seven days without use, so this job saves none and
-      # leaves the cache space to CI.
+      # A weekly cache would take space from the caches of CI, so this job has none.
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
-        with:
-          shared-key: measure-u24
-          save: "false"
 
       - name: Build the measurement example
         run: cargo build --release -p aruna --example measure --locked

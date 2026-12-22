@@ -13,6 +13,8 @@ pub mod device_admission;
 pub mod discard;
 pub mod drain;
 pub mod export;
+#[cfg(test)]
+mod fault_tests;
 pub mod fence;
 pub mod handed_imports;
 pub mod harvest;

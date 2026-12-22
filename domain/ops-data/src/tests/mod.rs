@@ -7,8 +7,10 @@ pub(crate) use aruna_ops_identity::tests::{calls, locations, peers};
 pub(crate) mod connectors;
 pub(crate) mod device;
 mod groups;
+pub(crate) mod loopback;
 pub(crate) mod metadata;
 pub(crate) mod metadata_api;
+pub(crate) mod objects;
 pub(crate) mod policy;
 
 /// The plugin journal events of row `kind` on this node, at most `limit`.

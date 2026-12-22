@@ -130,6 +130,37 @@ async fn waiting_commits_group() {
     ));
 }
 
+// Commits of background work share one sync too, and what waits between them is still answered.
+#[tokio::test]
+async fn bulk_commits_group() {
+    let dir = tempdir().unwrap();
+    let (handle, receivers) = StorageHandle::new();
+    let mut storage = worker(&dir, &handle);
+    storage.persist_policy = FjallPersistPolicy::SyncAll;
+    let node = (&handle, &receivers);
+    let txns = [
+        begin(&mut storage, node).await,
+        begin(&mut storage, node).await,
+    ];
+    run(&mut storage, node, write("first", txns[0])).await;
+    run(&mut storage, node, write("second", txns[1])).await;
+
+    let bulk = handle.bulk();
+    let first = commit(&bulk, txns[0]).await;
+    let seen = queue(&bulk, read("first", None)).await;
+    let second = commit(&bulk, txns[1]).await;
+    let opener = receivers.bulk.try_recv().expect("the first commit waits");
+    let syncs = probe::CALLS.get();
+    storage.serve_bulk_commit(&receivers, opener, &mut SlowQueueAggregator::default());
+    assert_eq!(probe::CALLS.get() - syncs, 1, "the group shares one sync");
+    assert_eq!(committed(first.await), 1);
+    assert_eq!(committed(second.await), 2);
+    assert!(matches!(
+        seen.await,
+        Event::Storage(StorageEvent::ReadResult { value: Some(_), .. })
+    ));
+}
+
 // A read that waits in its pool while a group commits sees none of the group, whose disk sync
 // comes last.
 #[tokio::test]

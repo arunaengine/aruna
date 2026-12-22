@@ -25,7 +25,7 @@ use tracing::warn;
 use ulid::Ulid;
 
 use super::admit::{ReconcileRunOperation, ReconciledRun};
-use super::run::{cancel_job_call, wake_call};
+use super::run::{FinalizeRunOperation, cancel_job_call, wake_call};
 use super::{
     RunAccessOperation, RunChange, RunTasksOperation, access_of, change_call, changed,
     creator_auth, tasks_answer,
@@ -48,6 +48,7 @@ enum CancelStep {
     Reread,
     Parent(Box<WorkflowRunRecord>),
     Stopped,
+    Finalize(Box<WorkflowRunRecord>),
     Tasks(Box<WorkflowRunRecord>),
     Child(Box<WorkflowRunRecord>, Vec<JobId>),
     LocalChild(Box<WorkflowRunRecord>, Vec<JobId>),
@@ -92,10 +93,14 @@ impl CancelRunOperation {
     /// Only a run that an authorized cancel already turned `cancelling` is finished.
     pub fn for_job(record: &JobRecord) -> Option<Self> {
         let (run_id, serving) = run_target(record)?;
-        let auth = AuthContext::new(record.created_by, serving.1);
-        let mut cancel = Self::new(&auth, run_id, serving);
-        cancel.job = Some(record.job_id);
-        Some(cancel)
+        Some(Self::resume(run_id, record.job_id, serving))
+    }
+
+    /// Finishes the cancel of a run that a stop left `cancelling` with its job `job_id`.
+    pub fn resume(run_id: Ulid, job_id: JobId, serving: (NodeId, RealmId)) -> Self {
+        let mut cancel = Self::new(&AuthContext::anonymous(serving.1), run_id, serving);
+        cancel.job = Some(job_id);
+        cancel
     }
 
     fn children(&mut self, record: Box<WorkflowRunRecord>) -> CancelNext {
@@ -126,7 +131,7 @@ impl CancelRunOperation {
             if std::mem::take(&mut self.ended) {
                 let change = RunChange::State {
                     state: RunState::Cancelled,
-                    error: Some("cancelled before it started".into()),
+                    error: (record.attempts == 0).then(|| "cancelled before it started".into()),
                 };
                 self.step = CancelStep::Stopped;
                 return Ok(Next::Call(change_call(self.run_id, vec![change])));
@@ -240,6 +245,18 @@ impl Operation for CancelRunOperation {
             }
             CancelStep::Stopped => {
                 let record = Box::new(changed(result)?);
+                // The coordinator that hands the end of a started run on is gone with its job.
+                if record.attempts > 0 {
+                    let finalize = FinalizeRunOperation::new(self.run_id, self.serving);
+                    self.step = CancelStep::Finalize(record);
+                    return Ok(Next::Call(IoCall::child(finalize)));
+                }
+                self.next_child(record, Vec::new())
+            }
+            CancelStep::Finalize(record) => {
+                if let Err(error) = result.child::<(), CatalogError>()? {
+                    warn!(%error, run = %self.run_id, "the end of a cancelled run was not handed on");
+                }
                 self.next_child(record, Vec::new())
             }
             CancelStep::Tasks(record) => {
