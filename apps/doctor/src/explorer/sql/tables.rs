@@ -104,6 +104,12 @@ const QUEUES: &[&str] = &[
     "plugin_queue",
     "repository_link_queue",
     "sync_upload_outbox",
+    "storage_check_queue",
+    "coverage_count_queue",
+    "compression_migration_queue",
+    "encryption_transition_queue",
+    "source_connector_prune_queue",
+    "staging_directory_queue",
 ];
 
 /// A named query over plain columns.
