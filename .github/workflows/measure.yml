@@ -58,6 +58,10 @@ jobs:
             echo "# cores $(nproc)"
           } > "$name.txt"
           cargo run --release -p aruna --example measure --locked | tee -a "$name.txt"
+          # A probe fails when its document is not visible on every node within a minute.
+          if grep -E 'failures=[1-9]' "$name.txt"; then
+            echo "::warning::some documents did not reach every node within a minute"
+          fi
           echo "name=$name" >> "$GITHUB_OUTPUT"
 
       - name: Write the rates to the job summary
