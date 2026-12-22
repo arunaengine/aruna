@@ -36,7 +36,7 @@ use aruna_ops_data::blob::unlocked::KeyUnlockedOperation;
 const WRITE_MAX_ATTEMPTS: u32 = 5;
 /// How long a deferred job waits before it may run again.
 pub const RETRY_AFTER_MS: u64 = 1_000;
-const PROCESS_ENDED: &str = "the node process ended while the job was running";
+pub const PROCESS_ENDED: &str = "the node process ended while the job was running";
 
 /// The terminal state one write gives a job.
 #[derive(Debug, PartialEq)]
@@ -445,6 +445,8 @@ impl Operation for LeasePageOperation {
 #[derive(Debug, PartialEq)]
 pub enum Recovery {
     Recovered,
+    /// Its last attempt is spent, so what the job ran for ends too.
+    GaveUp(Box<JobRecord>),
     Untouched,
     /// A submitted external attempt: only the reconciler may decide about it.
     Reconcile(Box<JobRecord>),
@@ -529,7 +531,7 @@ impl Operation for RecoverJobOperation {
                 Ok(RequeueOutcome::Exhausted(record)) => {
                     let attempts = record.attempts;
                     warn!(job_id = %job_id, attempts, "Gave up on a job the process ended with");
-                    Ok(Next::Done(Recovery::Recovered))
+                    Ok(Next::Done(Recovery::GaveUp(Box::new(record))))
                 }
                 Ok(RequeueOutcome::Requeued(_)) => Ok(Next::Done(Recovery::Recovered)),
                 Ok(RequeueOutcome::Skipped)

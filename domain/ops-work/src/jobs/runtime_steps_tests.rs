@@ -274,18 +274,20 @@ fn recovery_skips_unclaimed() {
     );
 }
 
-// A lease found at startup is requeued as a spent attempt, also when it was the last one.
+// A lease found at startup is requeued as a spent attempt; a job given up with the last one is
+// named, since what it ran for ends too.
 #[test]
 fn recovery_requeues_local() {
     let claimed = || record(JobExecutionClass::InProcess, true);
-    for outcome in [
-        RequeueOutcome::Requeued(claimed()),
-        RequeueOutcome::Exhausted(claimed()),
+    let given_up = Recovery::GaveUp(Box::new(claimed()));
+    for (outcome, recovery) in [
+        (RequeueOutcome::Requeued(claimed()), Recovery::Recovered),
+        (RequeueOutcome::Exhausted(claimed()), given_up),
     ] {
         let (mut run, next) = recover(Some(claimed()));
         assert!(is_child(&next));
         let reply = child(Ok::<_, JobMutationError>(outcome));
-        assert_eq!(run.next(reply), Ok(Next::Done(Recovery::Recovered)));
+        assert_eq!(run.next(reply), Ok(Next::Done(recovery)));
     }
 
     let (mut lost, _) = recover(Some(claimed()));
