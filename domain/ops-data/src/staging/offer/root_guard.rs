@@ -27,7 +27,8 @@ pub struct RootGuard {
 
 /// Runs after a complete walk and before its result is recorded. The path of an unmounted drive
 /// is a directory with another file id, so a missing file counts as deleted only in the directory
-/// remembered from earlier passes; another one is remembered once it holds every synced file.
+/// remembered from earlier passes; another one is remembered once it holds every synced file, and
+/// the first one, as after an upgrade, once it holds any.
 #[derive(Debug, PartialEq)]
 pub(super) struct GuardRootOperation {
     guard: RootGuard,
@@ -36,6 +37,11 @@ pub(super) struct GuardRootOperation {
     opened: u64,
     /// Whether the root was the same directory after the walk.
     steady: bool,
+    /// Whether an earlier pass remembered a directory.
+    known: bool,
+    /// Whether the walk found any synced file, and whether it missed one.
+    found: bool,
+    missed: bool,
     walked: BTreeSet<String>,
     bases: PrefixPages,
     step: GuardStep,
@@ -69,11 +75,17 @@ impl Operation for GuardRootOperation {
             }
             GuardStep::Remembered => self.remembered(result.value()?),
             GuardStep::Bases => {
-                let rows = self.bases.take(result)?;
-                if rows.iter().any(|(key, base)| self.lacks(key, base)) {
-                    return Err(OfferError::RootReplaced);
+                for (key, base) in self.bases.take(result)? {
+                    match self.holds(&key, &base) {
+                        Some(true) => self.found = true,
+                        Some(false) => self.missed = true,
+                        None => {}
+                    }
                 }
+                let strict = self.known || !self.steady;
                 match self.bases.done() {
+                    _ if self.missed && strict => Err(OfferError::RootReplaced),
+                    true if self.missed && !self.found => Err(OfferError::RootReplaced),
                     true => self.remember(),
                     false => Ok(Next::Call(self.bases.call())),
                 }
@@ -99,6 +111,9 @@ impl GuardRootOperation {
             root,
             opened,
             steady: false,
+            known: false,
+            found: false,
+            missed: false,
             walked,
             bases: PrefixPages::new(SYNC_BASE_KEYSPACE, prefix, 256),
             step: GuardStep::Identify,
@@ -106,6 +121,7 @@ impl GuardRootOperation {
     }
 
     fn remembered(&mut self, row: Option<Value>) -> GuardTurn {
+        self.known = row.is_some();
         let same = (row.as_ref()).is_some_and(|row| row[..] == self.opened.to_be_bytes()[..]);
         if same && self.steady {
             return Ok(Next::Done(()));
@@ -114,15 +130,12 @@ impl GuardRootOperation {
         Ok(Next::Call(self.bases.call()))
     }
 
-    /// Whether the walk missed the file of a base row, keyed by folder and path, that was synced
-    /// and in the folder when it was last looked at.
-    fn lacks(&self, key: &[u8], base: &[u8]) -> bool {
-        let base = SyncBase::from_bytes(base).ok();
-        let present = base.is_some_and(|base| base.synced.is_some() && base.local.is_some());
-        let path = key
-            .get(16..)
-            .and_then(|path| std::str::from_utf8(path).ok());
-        present && path.is_some_and(|path| !self.walked.contains(path))
+    /// Whether the walk found the file of a base row, keyed by folder and path; `None` for a file
+    /// that was not synced or not in the folder when it was last looked at.
+    fn holds(&self, key: &[u8], base: &[u8]) -> Option<bool> {
+        let base = SyncBase::from_bytes(base).ok()?;
+        let path = std::str::from_utf8(key.get(16..)?).ok()?;
+        (base.synced.is_some() && base.local.is_some()).then(|| self.walked.contains(path))
     }
 
     /// Remembers the walked directory; one that changed during the walk proves nothing.
@@ -227,8 +240,8 @@ mod tests {
         u64::from_be_bytes(rows[0].2[..].try_into().unwrap())
     }
 
-    // A synced file missing from a mount point is refused, whatever else lies there, also without
-    // a remembered id as after an upgrade, and when the drive appears or vanishes in the walk.
+    // A synced file missing from a mount point is refused, whatever else lies there, and when the
+    // drive appears or vanishes in the walk.
     #[test]
     fn refuses_unmounted_root() {
         let files: (&[&str], &[&str]) = (&["a", "stray"], &["a", "b"]);
@@ -240,7 +253,17 @@ mod tests {
             let refused = judged(looks, Some(VOLUME), files);
             assert_eq!(refused, Err(OfferError::RootReplaced));
         }
-        let refused = judged((MOUNT_POINT, MOUNT_POINT), None, files);
+        let refused = judged((MOUNT_POINT, VOLUME), None, files);
+        assert_eq!(refused, Err(OfferError::RootReplaced));
+    }
+
+    // The first look after an upgrade knows no directory. One with a synced file is the folder, and
+    // the others were deleted meanwhile; one with none is taken for a missing drive.
+    #[test]
+    fn first_look_adopts() {
+        let turn = judged((VOLUME, VOLUME), None, (&["a"], &["a", "b"]));
+        assert_eq!(stored(turn), VOLUME);
+        let refused = judged((MOUNT_POINT, MOUNT_POINT), None, (&["stray"], &["a", "b"]));
         assert_eq!(refused, Err(OfferError::RootReplaced));
     }
 
