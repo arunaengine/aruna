@@ -167,10 +167,12 @@ chacha20poly1305 = "0.11.0"
 chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 cmac = "0.8.0"
+commonstorage = { version = "0.1.0", features = ["fjall", "sqlite"] }
 # Pinned to craqle 0.3.2 main (dependency updates) and Irokle 0.3.2; resolves the irokle below.
 craqle = { git = "https://github.com/arunaengine/craqle", rev = "1654f4979f4e92becca6e900f5eba567df458cd0", features = [
     "iroh",
     "shacl-core",
+    "sqlite",
 ] }
 crc-fast = "1.10.0"
 croner = { version = "5.0.2", default-features = false, features = ["chrono"] }
@@ -225,6 +227,7 @@ iroh = "1.7.0"
 irokle = { git = "https://github.com/arunaengine/irokle.git", rev = "96ac409cd6eaef5aa0952a1aef685ab463502d70", features = [
     "fjall",
     "iroh",
+    "sqlite",
 ] }
 iroh-io = "0.6.2"
 jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
@@ -433,6 +436,8 @@ opt-level = 2
 [profile.dev.package.fjall]
 opt-level = 2
 [profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.libsqlite3-sys]
 opt-level = 2
 [profile.dev.package.lsm-tree]
 opt-level = 2
