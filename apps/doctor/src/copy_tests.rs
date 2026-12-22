@@ -6,8 +6,8 @@
 use super::{BEFORE_CHECK, CopyRequest, FileCopy, copy_node};
 use crate::bundle::tests::{check_serves, insert, leftovers, seed_stopped, stopped_node};
 use crate::tests::fixtures::{built_kinds, env_lock, node_env, open_database};
-use aruna_storage::snapshot::SnapshotError;
-use commonstorage::{DatabaseKind, KeyspaceOptions};
+use commonstorage::backup::BackupError;
+use commonstorage::{DatabaseKind, ErrorKind, KeyspaceOptions};
 use craqle::{CraqleNode, CraqleOptions};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -42,9 +42,9 @@ fn request(from: &Path, to: PathBuf, kind: DatabaseKind) -> CopyRequest {
     }
 }
 
-fn io_kind(error: &SnapshotError) -> Option<std::io::ErrorKind> {
+fn io_kind(error: &BackupError) -> Option<std::io::ErrorKind> {
     match error {
-        SnapshotError::Io(error) => Some(error.kind()),
+        BackupError::Io(error) => Some(error.kind()),
         _ => None,
     }
 }
@@ -253,7 +253,8 @@ fn refuses_used_target() {
     let to = dir.path().join("copy");
     std::fs::create_dir(&to).unwrap();
     let refused = copy_node(&request(&from, to.clone(), DatabaseKind::default()));
-    assert!(matches!(refused, Err(SnapshotError::TargetPathExists(_))));
+    let kind = io_kind(&refused.unwrap_err());
+    assert_eq!(kind, Some(std::io::ErrorKind::AlreadyExists));
     assert_eq!(std::fs::read_dir(&to).unwrap().count(), 0);
 
     let nested = from.join("copy");
@@ -286,7 +287,9 @@ fn damaged_copy_unpublished() {
             let refused = copy_node(&request(&from, to.clone(), kind));
             BEFORE_CHECK.set(None);
             let refused = refused.unwrap_err();
-            assert_eq!(io_kind(&refused), Some(std::io::ErrorKind::InvalidData));
+            let damaged = matches!(&refused, BackupError::Database(error)
+                if error.kind() == ErrorKind::Damaged);
+            assert!(damaged, "{refused}");
             assert!(!to.exists() && !leftovers(dir.path()), "{refused}");
         }
     }
