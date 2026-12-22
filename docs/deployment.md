@@ -232,11 +232,12 @@ trust with that reach.
 
 ### Private CAs for outgoing connections
 
-The node checks the certificate of every HTTPS server it connects to, such as the OIDC provider,
-external S3 storage, Zenodo or InvenioRDM. It trusts the Debian CA list in the image.
-`HTTPS_CA_PATH` does not change that list; it only completes the chain of the node's own
-certificate. When one of these servers has a certificate from a private CA, the connection fails.
-For the OIDC provider, every sign-in is rejected with `401` and the node logs
+The node checks the certificate of every TLS server it connects to, such as the OIDC provider,
+external S3 storage, Zenodo or InvenioRDM, other nodes of the realm and the SMTP server of the realm
+email profile. It trusts the system CA list, which is the Debian list in the image. Mail and the iroh
+relays use a list built into the node instead. `HTTPS_CA_PATH` changes neither list; it only completes
+the chain of the node's own certificate. When one of these servers has a certificate from a private
+CA, the connection fails. For the OIDC provider, every sign-in is rejected with `401` and the node logs
 `invalid peer certificate: UnknownIssuer`.
 
 To trust your own root as well, create `/srv/aruna/ca`, put the root certificate in it as a PEM
@@ -244,19 +245,22 @@ file, and add these lines to the `aruna` service in `compose.yaml`:
 
 ```yaml
     environment:
-      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
-      SSL_CERT_DIR: /etc/aruna/ca
+      ARUNA_EXTRA_CA_PATH: /etc/aruna/ca
     volumes:
       - /srv/aruna/ca:/etc/aruna/ca:ro
 ```
 
-Set both variables. The node then trusts the Debian list of the image and every certificate in the
-folder, and CA updates still arrive with new images. Do not replace `SSL_CERT_FILE` with your own
-copy of the Debian list: that copy stays frozen when the image updates.
+`ARUNA_EXTRA_CA_PATH` is the absolute path of one PEM file or of a folder. A file may hold several
+certificates. In a folder, every file must hold at least one; subfolders and names that start with a
+dot are left out. The certificates add to the lists above and replace nothing, so CA updates still
+arrive with new images. They apply to every outgoing connection of the node, relays included, but do
+not change which addresses the egress screen refuses. The applet gateway reads the same setting for
+its connection to the nodes. Docker and Kubernetes keep the CA settings of their own client
+configuration.
 
-This does not cover the SMTP server of the realm email profile, which needs a certificate from a
-public CA. Issue [#757](https://github.com/arunaengine/aruna/issues/757) tracks one setting for
-extra CAs on every outgoing connection.
+The node reads the files once at startup, so restart it after a change. A path that is missing,
+cannot be read or holds no certificate stops the start with an error that names the setting and the
+file.
 
 ## Deploying with Docker Compose
 
@@ -637,7 +641,7 @@ is fixed.
 | `/srv/aruna/data/backup.sock` | `<DATABASE_DIR>/backup.sock` | Unix socket for live backups while running | No |
 | `/srv/aruna/config` | `/run/.env`, `BLOB_BACKENDS_PATH` | Node config file and `backends.toml` | No (in `aruna-doctor bundle`) |
 | `/srv/aruna/tls` | `HTTPS_CERTIFICATE_PATH`, `HTTPS_KEY_PATH` | TLS chain and private key (Option A) | No |
-| `/srv/aruna/ca` | `SSL_CERT_DIR` | Optional private root certificates for outgoing connections | No |
+| `/srv/aruna/ca` | `ARUNA_EXTRA_CA_PATH` | Optional private root certificates for outgoing connections | No |
 | `/srv/aruna/legal` | `PORTAL_LEGAL` files | Optional Markdown legal documents | No |
 | `/srv/aruna/compute-state` | `ARUNA_COMPUTE_STATE_ROOT` | Active job workspaces and Apptainer SIF cache | No |
 

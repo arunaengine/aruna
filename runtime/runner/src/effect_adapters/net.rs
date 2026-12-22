@@ -31,7 +31,9 @@ use aruna_core::structs::storage::distribution::delegation::{
     BodyTrailer, Delegation, SignedDelegation,
 };
 use aruna_core::structs::storage::read_grant::SignedRequest;
-use aruna_egress::range_listing::ListingSigner;
+use aruna_egress::OutboundHandle;
+use aruna_egress::member_read::{MEMBERS, MemberClients, fetch_member};
+use aruna_egress::range_listing::{ListingSigner, list_range};
 use aruna_p2p::NetHandle;
 use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
@@ -143,15 +145,20 @@ pub(super) async fn dispatch_net(effect: NetEffect, context: &DriverContext) -> 
 /// Lists one key range through the outbound backend, signing with the net handle's key.
 pub(super) async fn dispatch_listing(listing: RangeListing, context: &DriverContext) -> Event {
     let signer = NodeSigner(context.net_handle.as_ref());
-    let answer = aruna_egress::range_listing::list_range(listing, &signer).await;
+    let answer = list_range(member_clients(context), listing, &signer).await;
     Event::Outbound(OutboundEvent::RangeListed(Box::new(answer)))
 }
 
 /// Sends one request to another member through the outbound backend.
 pub(super) async fn dispatch_fetch(request: MemberFetch, context: &DriverContext) -> Event {
     let seal = Arc::new(NodeSeal(context.net_handle.clone()));
-    let answer = aruna_egress::member_read::fetch_member(request, seal).await;
+    let answer = fetch_member(member_clients(context), request, seal).await;
     Event::Outbound(OutboundEvent::MemberAnswered(Box::new(answer)))
+}
+
+/// The member clients of the outbound backend, or the default ones without that backend.
+fn member_clients(context: &DriverContext) -> &MemberClients {
+    (context.outbound_handle.as_ref()).map_or(&*MEMBERS, OutboundHandle::members)
 }
 
 /// Records, sends or keeps one heartbeat with the net handle; a send is cut off after

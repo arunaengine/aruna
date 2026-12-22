@@ -62,8 +62,8 @@ pub use catalog::{
     rocrate_archive, search, search_enrichment,
 };
 pub use network::{
-    alpn, backoff, dht_protocol, egress, listener, member_read, native_reference, network_config,
-    outbound, replication_protocol, stream, trace_context,
+    alpn, backoff, dht_protocol, egress, extra_roots, listener, member_read, native_reference,
+    network_config, outbound, replication_protocol, stream, trace_context,
 };
 pub use realm::{federation, handoff, link, onboarding, transfer};
 pub use storage::{

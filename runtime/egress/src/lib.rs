@@ -16,6 +16,7 @@ pub mod transfers;
 use std::sync::Arc;
 
 use aruna_core::egress::EgressPolicy;
+use aruna_core::extra_roots::ExtraRoots;
 use aruna_core::outbound::{
     HttpMethod, HttpPost, HttpRequest, MailRequest, OutboundEffect, OutboundError, OutboundEvent,
 };
@@ -25,7 +26,7 @@ use connection::ConnectionSender;
 use connection::ScreenedSender;
 use mail::{MailBuilder, check_smtp, valid_address};
 use mail::{MailProfiles, smtp_builder};
-use member_read::fetch_member;
+use member_read::{MemberClients, fetch_member};
 use range_listing::list_range;
 
 /// The outbound backend: one screened HTTP client, the mail sender of the current realm email
@@ -41,6 +42,8 @@ struct Inner {
     mail: MailProfiles,
     backoffs: Backoffs,
     connections: Arc<dyn ConnectionSender>,
+    roots: ExtraRoots,
+    members: std::sync::OnceLock<MemberClients>,
     /// Made on the first lookup, inside the runtime that answers it.
     resolver: std::sync::OnceLock<iroh::dns::DnsResolver>,
 }
@@ -49,16 +52,17 @@ impl OutboundHandle {
     /// `http` must screen every address it connects to and follow no redirect; `policy`
     /// screens a literal host before the request starts.
     pub fn new(http: reqwest::Client, policy: EgressPolicy) -> Self {
-        Self::with_mail(http, policy, smtp_builder())
+        Self::with_roots(http, policy, ExtraRoots::default())
+    }
+
+    /// Like [`OutboundHandle::new`], with mail and member requests also trusting `roots`.
+    pub fn with_roots(http: reqwest::Client, policy: EgressPolicy, roots: ExtraRoots) -> Self {
+        Self::screened((http, policy), smtp_builder(roots.clone()), roots)
     }
 
     /// Like [`OutboundHandle::new`] with another mail sender builder, as tests use.
     pub fn with_mail(http: reqwest::Client, policy: EgressPolicy, builder: MailBuilder) -> Self {
-        let connections = Arc::new(ScreenedSender {
-            http: http.clone(),
-            policy: policy.clone(),
-        });
-        Self::assembled((http, policy), builder, connections)
+        Self::screened((http, policy), builder, ExtraRoots::default())
     }
 
     /// Like [`OutboundHandle::new`] with another connection sender, as tests use.
@@ -67,13 +71,32 @@ impl OutboundHandle {
         policy: EgressPolicy,
         connections: Arc<dyn ConnectionSender>,
     ) -> Self {
-        Self::assembled((http, policy), smtp_builder(), connections)
+        let roots = ExtraRoots::default();
+        Self::assembled(
+            (http, policy),
+            smtp_builder(roots.clone()),
+            connections,
+            roots,
+        )
+    }
+
+    fn screened(
+        (http, policy): (reqwest::Client, EgressPolicy),
+        builder: MailBuilder,
+        roots: ExtraRoots,
+    ) -> Self {
+        let connections = Arc::new(ScreenedSender {
+            http: http.clone(),
+            policy: policy.clone(),
+        });
+        Self::assembled((http, policy), builder, connections, roots)
     }
 
     fn assembled(
         (http, policy): (reqwest::Client, EgressPolicy),
         builder: MailBuilder,
         connections: Arc<dyn ConnectionSender>,
+        roots: ExtraRoots,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -82,9 +105,16 @@ impl OutboundHandle {
                 mail: MailProfiles::new(builder),
                 backoffs: Backoffs::default(),
                 connections,
+                roots,
+                members: std::sync::OnceLock::new(),
                 resolver: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// The clients of member requests, made on the first one.
+    pub fn members(&self) -> &MemberClients {
+        (self.inner.members).get_or_init(|| MemberClients::new(&self.inner.roots))
     }
 
     pub async fn run(&self, effect: OutboundEffect) -> OutboundEvent {
@@ -102,7 +132,7 @@ impl OutboundHandle {
                 result: self.request(*request).await,
             },
             OutboundEffect::CheckSmtp(settings) => OutboundEvent::SmtpChecked {
-                result: check_smtp(&settings),
+                result: check_smtp(&settings, &self.inner.roots),
             },
             OutboundEffect::CheckAddress(address) => OutboundEvent::AddressChecked {
                 valid: valid_address(&address),
@@ -112,11 +142,12 @@ impl OutboundHandle {
                 OutboundEvent::MailRefreshed
             }
             OutboundEffect::ListRange(listing) => OutboundEvent::RangeListed(Box::new(
-                list_range(*listing, &range_listing::NoSigner).await,
+                list_range(self.members(), *listing, &range_listing::NoSigner).await,
             )),
             OutboundEffect::MemberFetch(request) => {
                 let seal = std::sync::Arc::new(member_read::NoSeal);
-                OutboundEvent::MemberAnswered(Box::new(fetch_member(*request, seal).await))
+                let answer = fetch_member(self.members(), *request, seal).await;
+                OutboundEvent::MemberAnswered(Box::new(answer))
             }
             OutboundEffect::Connection(call) => OutboundEvent::ConnectionAnswered {
                 result: self.inner.connections.send(*call).await,

@@ -6,6 +6,7 @@ pub mod alpn;
 pub mod backoff;
 pub mod dht_protocol;
 pub mod egress;
+pub mod extra_roots;
 pub mod listener;
 pub mod member_read;
 pub mod native_reference;

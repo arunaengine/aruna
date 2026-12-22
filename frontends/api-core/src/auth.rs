@@ -6,6 +6,7 @@ use crate::error::{OidcError, ServerError, ServerResult, TokenError};
 use crate::server::state::ServerState;
 use crate::telemetry::record_auth_context;
 use aruna_core::errors::ConversionError;
+use aruna_core::extra_roots::ExtraRoots;
 use aruna_core::federation::AcceptedRealms;
 use aruna_core::structs::identity::auth::{AuthContext, NodeCapabilities, Permission, TokenClaims};
 use aruna_core::structs::identity::realm::{OidcProviderConfig, RealmId};
@@ -109,14 +110,22 @@ impl OidcTokenSelector {
 
 impl OidcValidator {
     pub fn new() -> Result<Self, AuthorizationError> {
+        Self::with_roots(&ExtraRoots::default())
+    }
+
+    /// A validator whose provider calls also trust `roots`.
+    pub fn with_roots(roots: &ExtraRoots) -> Result<Self, AuthorizationError> {
+        let roots = roots.parsed(reqwest::Certificate::from_der)?;
         Ok(Self {
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
                 .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+                .tls_certs_merge(roots.clone())
                 .build()?,
             userinfo_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
                 .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+                .tls_certs_merge(roots)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             provider_metadata_cache: RwLock::new(HashMap::new()),
