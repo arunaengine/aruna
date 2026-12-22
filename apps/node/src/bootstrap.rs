@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::auth::ONBOARDING_SECRET_KEY;
-use aruna_core::document::DocumentTarget;
+use aruna_core::document::{DocumentReconcileResult, DocumentTarget};
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
@@ -481,6 +481,7 @@ async fn sync_peer_topic(
             ))
         })?;
     synced
+        .and_then(DocumentReconcileResult::complete)
         .map(|_| ())
         .map_err(|error| SyncFailure::Refused(error.to_string()))
 }

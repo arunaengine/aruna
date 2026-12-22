@@ -76,6 +76,7 @@ impl AfterSyncOperation {
             targets,
             metadata_create_events,
             metadata_graph_tombstones,
+            failed: _,
         } = result;
         Self {
             node_id,
@@ -245,8 +246,7 @@ mod tests {
                 document_id: ulid::Ulid::generate(),
                 event_id: ulid::Ulid::generate(),
             }],
-            metadata_create_events: Vec::new(),
-            metadata_graph_tombstones: Vec::new(),
+            ..DocumentReconcileResult::default()
         };
 
         let after = AfterSyncOperation::new(None, result);
@@ -267,11 +267,7 @@ mod tests {
     }
 
     fn empty() -> DocumentReconcileResult {
-        DocumentReconcileResult {
-            targets: Vec::new(),
-            metadata_create_events: Vec::new(),
-            metadata_graph_tombstones: Vec::new(),
-        }
+        DocumentReconcileResult::default()
     }
 
     #[test]
@@ -355,8 +351,8 @@ mod tests {
                 document_id: ulid::Ulid::from_parts(4, 1),
                 event_id: ulid::Ulid::from_parts(4, 2),
             }],
-            metadata_create_events: Vec::new(),
             metadata_graph_tombstones: vec![tombstone],
+            ..DocumentReconcileResult::default()
         };
 
         let after = aruna_runner::driver::drive(AfterSyncOperation::new(None, result), &context);

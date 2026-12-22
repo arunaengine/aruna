@@ -545,9 +545,14 @@ async fn reconcile_inbound_topics(
     let reconcile_elapsed = run_started.elapsed();
     let applied = targets.applied();
     debug!(applied, "Reconciled inbound document sync events");
+    // A failed event holds back its own topic only; the rest was applied and is followed up.
+    if let Some(error) = &targets.failed {
+        error!(%error, "An inbound document sync topic failed");
+    }
+    let complete = targets.failed.is_none();
     if applied == 0 {
         // A pass that applied nothing still hands on work an earlier pass could not.
-        return settle_followups(context).await;
+        return settle_followups(context).await && complete;
     }
     let dashboard_changed = targets
         .targets
@@ -605,7 +610,7 @@ async fn reconcile_inbound_topics(
     if dashboard_changed {
         context.notify_dashboard_change();
     }
-    settled
+    settled && complete
 }
 
 /// The bao plane input: admits the peer, registers the stream, reads its first frame within

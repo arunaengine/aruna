@@ -74,8 +74,6 @@ pub struct ReconcileTopicsOperation {
     cursor_writes: Vec<(irokle::TopicId, Row)>,
     rejections: Vec<SyncRejection>,
     saved_deferred: Vec<u8>,
-    /// The first event that failed; the pass reports it once the other topics are stored.
-    failed: Option<ApplyError>,
     /// The node whose drain runs the follow-ups of what the pass applies, when it queues them.
     followups: Option<FollowUpNode>,
     stage: Stage,
@@ -229,7 +227,6 @@ impl ReconcileTopicsOperation {
             cursor_writes: Vec::new(),
             rejections: Vec::new(),
             saved_deferred: Vec::new(),
-            failed: None,
             followups: None,
             stage: Stage::Planning,
         }
@@ -352,7 +349,7 @@ impl ReconcileTopicsOperation {
             return Err(error);
         }
         warn!(%topic_id, %error, "A sync topic failed; it waits for the next pass");
-        self.failed.get_or_insert(error);
+        self.result.failed.get_or_insert(error);
         self.next_topic()
     }
 
@@ -426,7 +423,7 @@ impl ReconcileTopicsOperation {
     fn on_applied(&mut self, outcome: CreateBatchOutcome) {
         if let Some(error) = outcome.failed {
             warn!(%error, "A replicated event failed; its topic waits for the next pass");
-            self.failed.get_or_insert(error);
+            self.result.failed.get_or_insert(error);
         }
         for note in outcome.notes {
             warn!(topic_id = %note.topic, document_id = %note.document_id, "{}", note.message);
@@ -459,9 +456,6 @@ impl ReconcileTopicsOperation {
     }
 
     fn finish(&mut self) -> PassNext {
-        if let Some(error) = self.failed.take() {
-            return Err(error);
-        }
         let realm_config_applied = self
             .result
             .targets
