@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::BlobHandler;
+use super::registry::NodeBackend;
 use crate::error::BlobLibError;
 use crate::s3::make_bucket;
 use aruna_core::effects::{Effect, IterStart, StorageEffect};
@@ -21,6 +22,7 @@ use aruna_core::types::TxnId;
 use byteview::ByteView;
 use opendal::Operator;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -109,16 +111,26 @@ pub(super) fn intent_value(location: &BackendLocation) -> Result<ByteView, BlobE
 }
 
 impl BlobHandler {
-    pub(super) async fn ensure_multipart_bucket(&self) -> Result<(), BlobError> {
-        for (_, backend) in self.registry.entries() {
-            if backend.config.backend_type != Backend::S3 {
-                continue;
-            }
-            let Some(bucket) = backend.config.multipart_bucket.as_deref() else {
-                continue;
-            };
-            make_bucket(bucket, &backend.config.service_config).await?;
+    /// Creates the multipart bucket of an S3 backend unless this process already saw it there.
+    pub(super) async fn ensure_multipart_bucket(
+        &self,
+        backend: &NodeBackend,
+    ) -> Result<(), BlobError> {
+        let config = &backend.config;
+        let bucket = match config.multipart_bucket.as_deref() {
+            Some(bucket) if config.backend_type == Backend::S3 => bucket,
+            _ => return Ok(()),
+        };
+        if backend.parts.ready.load(Ordering::Relaxed) {
+            return Ok(());
         }
+        let wait = self.registry.timeouts().control_io_timeout;
+        let make = Box::pin(make_bucket(bucket, &config.service_config));
+        match tokio::time::timeout(wait, make).await {
+            Ok(made) => made?,
+            Err(_) => return Err(BlobError::MakeBucketError("timed out".to_string())),
+        }
+        backend.parts.ready.store(true, Ordering::Relaxed);
         Ok(())
     }
 

@@ -4560,6 +4560,9 @@ mod rewrite;
 #[path = "external_tests.rs"]
 mod external;
 
+#[path = "outage_tests.rs"]
+mod outage;
+
 #[path = "reserve_tests.rs"]
 mod reserve;
 

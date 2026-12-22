@@ -901,6 +901,9 @@ Startup enforces a few rules on `backends.toml`:
 [backend.default]
 type = "filesystem"
 default = true
+A node starts without an S3 backend it cannot reach. It reports the backend as unavailable, checks it
+every 30 seconds and creates its multipart bucket once it answers.
+
 class = "standard"
 root = "/blobs"
 multipart_bucket = "uploaded-parts"
