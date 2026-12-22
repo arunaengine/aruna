@@ -1,0 +1,32 @@
+# Saves the kache build cache of a job on main, packed small enough for GitHub's 10 GB per repository.
+# Copyright (c) 2026 The Aruna Contributors
+# SPDX-License-Identifier: MIT or Apache-2.0
+
+name: Save the build cache
+description: Keeps the cache entries this job used, on main only.
+inputs:
+  cache:
+    description: Name of the build cache, as given to rust-setup.
+    required: true
+runs:
+  using: composite
+  steps:
+    # Entries of earlier runs that this one did not use are older than the shortest age kache takes.
+    - name: Pack the build cache
+      if: github.ref == 'refs/heads/main'
+      shell: bash
+      run: |
+        set -euo pipefail
+        command -v kache > /dev/null || exit 0
+        kache gc --max-age 1h
+        kache daemon stop
+        cd "$RUNNER_TEMP"
+        tar -cf - -C kache . | zstd -q -12 --long=27 -T0 -o kache.tar.zst
+        du -sm kache kache.tar.zst
+
+    - name: Upload the build cache
+      if: github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/kache.tar.zst
+        key: kache-${{ inputs.cache }}-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}

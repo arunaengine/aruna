@@ -24,53 +24,6 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
-  # The three Linux test builds select different packages, so Cargo resolves different features
-  # for many shared crates and no single build holds the others' crates. Main builds the
-  # third-party crates of all three into the one cache they read.
-  test-deps:
-    name: Cache test dependencies
-    if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
-    # Hang cap for one cold dependency build, not a performance budget.
-    timeout-minutes: 90
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Free disk space
-        uses: ./.github/actions/free-disk
-
-      - name: Add swap space
-        uses: ./.github/actions/add-swap
-
-      - name: Set up Rust
-        id: rust
-        uses: ./.github/actions/rust-setup
-        with:
-          shared-key: tests-linux
-
-      # Same selections as the test builds below. The wrapper passes Cargo's rustc probes and fails
-      # each workspace crate at once; --keep-going still builds every third-party crate.
-      - name: Build the test dependencies
-        if: steps.rust.outputs.cache-hit != 'true'
-        run: |
-          export RUSTC_WORKSPACE_WRAPPER="$RUNNER_TEMP/rustc-skip"
-          cat > "$RUSTC_WORKSPACE_WRAPPER" <<'EOF'
-          #!/bin/sh
-          case " $* " in *" --crate-name ___ "*) ;; *" --crate-name "*) exit 1 ;; esac
-          exec "$@"
-          EOF
-          chmod +x "$RUSTC_WORKSPACE_WRAPPER"
-          cargo build --keep-going --workspace --exclude aruna --exclude aruna-api --exclude aruna-doctor \
-            --exclude aruna-api-core --exclude aruna-api-storage --exclude aruna-api-s3 --exclude aruna-api-access \
-            --exclude aruna-api-metadata --exclude aruna-api-work --exclude aruna-api-mcp \
-            --lib --bins --tests --all-features --locked || true
-          cargo build --keep-going -p aruna-api -p aruna-api-core -p aruna-api-storage -p aruna-api-s3 \
-            -p aruna-api-access -p aruna-api-metadata -p aruna-api-work -p aruna-api-mcp \
-            --lib --tests --all-features --locked || true
-          cargo build --keep-going -p aruna -p aruna-doctor --lib --bins --tests --all-features --locked || true
-
   # Compiles every instrumented crate test binary except the API and node ones; the jobs below
   # run parts of it. Examples and benches are left to clippy, which compiles all targets.
   test-build-crates:
@@ -93,8 +46,7 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
         with:
-          shared-key: tests-linux
-          save: "false"
+          cache: test-crates
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
@@ -106,10 +58,10 @@ jobs:
         run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
 
       # Instrument workspace crates only so third-party crates skip coverage codegen, shrinking
-      # compile time, archive size, and grcov memory. The step env keeps the cache key unchanged.
+      # compile time, archive size, and grcov memory.
       - name: Build the test archive
         env:
-          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
+          RUSTC_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: >-
           cargo nextest archive --workspace --exclude aruna --exclude aruna-api --exclude aruna-doctor
           --exclude aruna-api-core --exclude aruna-api-storage --exclude aruna-api-s3 --exclude aruna-api-access
@@ -120,7 +72,7 @@ jobs:
       # leaves Cargo nothing to rebuild.
       - name: Build the plugin test archive
         env:
-          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
+          RUSTC_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: >-
           cargo nextest archive --workspace --exclude aruna --exclude aruna-api --exclude aruna-doctor
           --exclude aruna-api-core --exclude aruna-api-storage --exclude aruna-api-s3 --exclude aruna-api-access
@@ -131,7 +83,7 @@ jobs:
       # nextest never runs doctests; this keeps them in the gate. The wrapper reuses the libraries.
       - name: Run doctests
         env:
-          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
+          RUSTC_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: >-
           cargo test --workspace --exclude aruna --exclude aruna-api --exclude aruna-doctor
           --exclude aruna-api-core --exclude aruna-api-storage --exclude aruna-api-s3 --exclude aruna-api-access
@@ -156,6 +108,11 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
+
+      - name: Save the build cache
+        uses: ./.github/actions/rust-save
+        with:
+          cache: test-crates
 
       - name: Upload the memory log
         if: ${{ !cancelled() }}
@@ -186,8 +143,7 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
         with:
-          shared-key: tests-linux
-          save: "false"
+          cache: test-api
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
@@ -198,11 +154,11 @@ jobs:
         run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
 
       # Three rustc jobs peaked at 7.0 GB of 15.7 GB (8.7 GB available), so four jobs fit with
-      # swap in reserve. Step env keeps the cache key unchanged.
+      # swap in reserve.
       - name: Build the test archive
         env:
           CARGO_BUILD_JOBS: "4"
-          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
+          RUSTC_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: >-
           cargo nextest archive -p aruna-api -p aruna-api-core -p aruna-api-storage -p aruna-api-s3
           -p aruna-api-access -p aruna-api-metadata -p aruna-api-work -p aruna-api-mcp
@@ -211,7 +167,7 @@ jobs:
       - name: Run doctests
         env:
           CARGO_BUILD_JOBS: "4"
-          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
+          RUSTC_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: >-
           cargo test -p aruna-api -p aruna-api-core -p aruna-api-storage -p aruna-api-s3
           -p aruna-api-access -p aruna-api-metadata -p aruna-api-work -p aruna-api-mcp
@@ -230,7 +186,7 @@ jobs:
       - name: Generate the OpenAPI document
         env:
           ARUNA_OPENAPI_ARTIFACT: ${{ github.workspace }}/target/openapi.json
-          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
+          RUSTC_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
           LLVM_PROFILE_FILE: /dev/null
           RUST_MIN_STACK: 8388608
         run: >-
@@ -245,6 +201,11 @@ jobs:
           name: openapi
           path: target/openapi.json
           if-no-files-found: error
+
+      - name: Save the build cache
+        uses: ./.github/actions/rust-save
+        with:
+          cache: test-api
 
       - name: Upload the memory log
         if: ${{ !cancelled() }}
@@ -277,8 +238,7 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
         with:
-          shared-key: tests-linux
-          save: "false"
+          cache: test-node
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
@@ -289,11 +249,11 @@ jobs:
         run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
 
       # Two rustc jobs peaked at 6.8 GB of 16.0 GB (9.2 GB available), so four jobs fit with
-      # swap in reserve. Step env keeps the cache key unchanged.
+      # swap in reserve.
       - name: Build the test archive
         env:
           CARGO_BUILD_JOBS: "4"
-          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
+          RUSTC_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: >-
           cargo nextest archive -p aruna -p aruna-doctor
           --lib --bins --tests --all-features --locked --archive-file nextest-node.tar.zst
@@ -301,7 +261,7 @@ jobs:
       - name: Run doctests
         env:
           CARGO_BUILD_JOBS: "4"
-          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
+          RUSTC_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: cargo test -p aruna -p aruna-doctor --all-features --locked --doc
 
       - name: Upload the test archive
@@ -319,7 +279,7 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           CARGO_BUILD_JOBS: "4"
-          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
+          RUSTC_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: |
           cargo build -p aruna -p aruna-doctor --lib --bins --tests --all-features --locked
           # A tarball keeps the executable bits that artifacts drop.
@@ -334,6 +294,11 @@ jobs:
           if-no-files-found: error
           compression-level: 1
           retention-days: 1
+
+      - name: Save the build cache
+        uses: ./.github/actions/rust-save
+        with:
+          cache: test-node
 
       - name: Upload the memory log
         if: ${{ !cancelled() }}
@@ -820,8 +785,7 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
         with:
-          shared-key: ${{ runner.os == 'Windows' && 'windows-ci-platform' || 'platform-tests' }}
-          save: ${{ runner.os != 'Windows' }}
+          cache: platform
 
       # One invocation compiles the crates both test sets share only once.
       - name: Run the local folder and portal install tests
@@ -848,6 +812,12 @@ jobs:
           cargo +nightly-2026-12-14 clippy -p aruna-cli --profile ci-platform --lib --tests --locked
           -- -D warnings
 
+      - name: Save the build cache
+        if: runner.os == 'macOS'
+        uses: ./.github/actions/rust-save
+        with:
+          cache: platform
+
   # The node itself must build on Windows; the other platform jobs never compile it there.
   windows-node-check:
     name: Windows node check
@@ -867,10 +837,9 @@ jobs:
         run: Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE", "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
 
       - name: Set up Rust
-        id: rust
         uses: ./.github/actions/rust-setup
         with:
-          shared-key: windows-ci-platform
+          cache: platform
 
       - name: Check the node build
         run: cargo check -p aruna --profile ci-platform --locked
@@ -894,8 +863,13 @@ jobs:
       # The node check only type-checks about 300 crates, such as the AWS SDK, that the Windows
       # platform tests build, so main builds those tests before it saves the shared cache.
       - name: Build the Windows platform tests
-        if: github.event_name == 'push' && steps.rust.outputs.cache-hit != 'true'
+        if: github.event_name == 'push'
         run: cargo test -p aruna-blob -p aruna-config --profile ci-platform --lib --no-run --locked
+
+      - name: Save the build cache
+        uses: ./.github/actions/rust-save
+        with:
+          cache: platform
 
   # The native Git run, unsharded so only this job needs Python; its coverage is one report part.
   native-git:
@@ -1053,12 +1027,10 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The coordinator is a workspace of its own, so the cache needs its target directory.
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
         with:
-          shared-key: coordinator
-          workspaces: apps/coordinator
+          cache: coordinator
 
       - name: Lint coordinator
         run: |
@@ -1080,6 +1052,11 @@ jobs:
           path: coordinator-binary.tar
           if-no-files-found: error
           retention-days: 1
+
+      - name: Save the build cache
+        uses: ./.github/actions/rust-save
+        with:
+          cache: coordinator
 
   # The example's own Python tests; the plugin examples job runs it in the plugin runtime.
   elabftw-python:
@@ -1140,8 +1117,7 @@ jobs:
         if: steps.examples.outputs.cache-hit != 'true'
         uses: ./.github/actions/rust-setup
         with:
-          shared-key: wasm-plugins
-          save: "false"
+          cache: wasm-plugins
 
       - name: Add the WASM target
         run: rustup target add wasm32-unknown-unknown
@@ -1229,7 +1205,7 @@ jobs:
       matrix:
         include:
           - name: default and compute
-            writer: true
+            cache: features-compute
             run: |
               cargo check --workspace --locked
               cargo check -p aruna-compute --all-targets --no-default-features --locked
@@ -1238,10 +1214,12 @@ jobs:
               done
           # The node compiles its own configuration under each feature, so it is checked apart.
           - name: node and docker
+            cache: features-docker
             run: |
               cargo check -p aruna --lib --bins --no-default-features --locked
               cargo check -p aruna --lib --bins --no-default-features --features docker --locked
           - name: node apptainer and kubernetes
+            cache: features-cluster
             run: |
               cargo check -p aruna --lib --bins --no-default-features --features apptainer --locked
               cargo check -p aruna --lib --bins --no-default-features --features kubernetes --locked
@@ -1250,34 +1228,20 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # One cache for every leg; only the writer leg saves it, so the legs never race on main.
       - name: Set up Rust
-        id: rust
         uses: ./.github/actions/rust-setup
         with:
-          shared-key: feature-checks
-          save: ${{ matrix.writer == true }}
+          cache: ${{ matrix.cache }}
 
       - name: Check the feature selection
         run: |
           set -euo pipefail
           ${{ matrix.run }}
 
-      # The node legs need other third-party features. The wrapper passes Cargo's rustc probes and
-      # fails each workspace crate at once; --keep-going still checks every third-party crate.
-      - name: Check the node legs' dependencies
-        if: matrix.writer && github.event_name == 'push' && steps.rust.outputs.cache-hit != 'true'
-        run: |
-          export RUSTC_WORKSPACE_WRAPPER="$RUNNER_TEMP/rustc-skip"
-          cat > "$RUSTC_WORKSPACE_WRAPPER" <<'EOF'
-          #!/bin/sh
-          case " $* " in *" --crate-name ___ "*) ;; *" --crate-name "*) exit 1 ;; esac
-          exec "$@"
-          EOF
-          chmod +x "$RUSTC_WORKSPACE_WRAPPER"
-          for features in "" docker apptainer kubernetes; do
-            cargo check --keep-going -p aruna --lib --bins --no-default-features --features "$features" --locked || true
-          done
+      - name: Save the build cache
+        uses: ./.github/actions/rust-save
+        with:
+          cache: ${{ matrix.cache }}
 
   # Builds the eLabFTW example for WASM and runs it in the plugin runtime against fakes.
   elabftw-example:
@@ -1294,7 +1258,7 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
         with:
-          shared-key: wasm-plugins
+          cache: wasm-plugins
 
       - name: Add the WASM target
         run: rustup target add wasm32-unknown-unknown
@@ -1306,6 +1270,11 @@ jobs:
         env:
           ELABFTW_MODULE: ${{ github.workspace }}/target/wasm32-unknown-unknown/release/elabftw_sync.wasm
         run: cargo test -p elabftw-sync --locked -- --include-ignored
+
+      - name: Save the build cache
+        uses: ./.github/actions/rust-save
+        with:
+          cache: wasm-plugins
 
   # Quick checks share one runner, so one push does not occupy a slot per check.
   static-checks:
@@ -1331,20 +1300,11 @@ jobs:
           cargo +nightly-2026-12-14 fmt --manifest-path fuzz/Cargo.toml -- --check
 
       # The seed example is linked, and .cargo/config.toml links with clang and mold.
-      - name: Install mold
+      - name: Set up Rust
         if: ${{ !cancelled() }}
-        run: |
-          # A package index that failed to load leaves mold unknown, so each try loads it again.
-          # Another repository of the runner image may fail the update; only the install decides.
-          for attempt in 1 2 3 4 5; do
-            sudo apt-get update -qq || echo "the package index update reported an error" >&2
-            if sudo apt-get install -y -qq --no-install-recommends mold; then
-              exit 0
-            fi
-            echo "mold install attempt ${attempt} failed" >&2
-            sleep 20
-          done
-          exit 1
+        uses: ./.github/actions/rust-setup
+        with:
+          cache: fuzz-check
 
       # The fuzz targets call entry points that only `--cfg fuzzing` builds, as cargo fuzz does.
       # The kpabe seeds must equal what the fixture writes, so the envelope keeps known answers.
@@ -1357,6 +1317,11 @@ jobs:
             --no-default-features --example seeds
           git diff --exit-code -- fuzz/seeds
           test -z "$(git status --porcelain -- fuzz/seeds)"
+
+      - name: Save the build cache
+        uses: ./.github/actions/rust-save
+        with:
+          cache: fuzz-check
 
       - name: Run the checker self-tests
         if: ${{ !cancelled() }}
@@ -1443,8 +1408,6 @@ jobs:
     # Hang cap for one workspace clippy build, not a performance budget.
     timeout-minutes: 60
     env:
-      # The cache keys and cleans by the active compiler, which must be the nightly Clippy uses.
-      RUSTUP_TOOLCHAIN: nightly-2026-12-14
       # Clippy skips code generation, with which one API crate build peaked at 3.8 GB, so four
       # jobs fit 15.7 GB plus 8 GB of swap. The memory log below records the real peak.
       CARGO_BUILD_JOBS: "4"
@@ -1467,12 +1430,19 @@ jobs:
 
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
+        with:
+          cache: clippy
 
       - name: Sample memory use
         run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
 
       - name: Run clippy
         run: cargo +nightly-2026-12-14 clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Save the build cache
+        uses: ./.github/actions/rust-save
+        with:
+          cache: clippy
 
       - name: Upload the memory log
         if: ${{ !cancelled() }}
@@ -1501,10 +1471,9 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Only main runs this build, so it leaves the cache space to the jobs of pull requests.
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
-        with:
-          shared-key: release-build-u24
 
       - name: Build the deployment binaries
         run: |
@@ -1520,6 +1489,37 @@ jobs:
           if-no-files-found: error
           compression-level: 1
           retention-days: 1
+
+  # Removes all but the newest build cache of each name, so they stay within GitHub's 10 GB.
+  old-caches:
+    name: Remove old build caches
+    needs:
+      - test-build-crates
+      - test-build-api
+      - test-build-node
+      - platform-tests
+      - windows-node-check
+      - coordinator
+      - feature-checks
+      - elabftw-example
+      - static-checks
+      - clippy
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+
+    steps:
+      - name: Remove old build caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh cache list --ref refs/heads/main --key kache- --limit 1000 --json id,key,createdAt --jq '
+            group_by(.key | sub("-[0-9]+-[0-9]+$"; "")) | .[] | sort_by(.createdAt) | .[:-1][].id' |
+            while read -r id; do gh cache delete "$id"; done
 
   # Pull requests start the instrumented node test binaries; main starts the release binaries.
   cluster-start:
