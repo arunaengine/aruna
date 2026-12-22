@@ -10,6 +10,7 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::StorageEvent;
 
 use super::handle::StorageHandle;
+use super::metrics::StorageFault;
 
 impl StorageHandle {
     /// Closes the store and waits until the worker released it, including the
@@ -50,6 +51,12 @@ impl StorageHandle {
     /// died. Latched and unrecoverable in-process; a cheap, lock-free read.
     pub fn channel_closed(&self) -> bool {
         self.metrics.channel_closed.load(Ordering::Relaxed)
+    }
+
+    /// What keeps storage from working until the node restarts; a cheap read. A slow
+    /// disk alone is no fault.
+    pub fn fault(&self) -> Option<StorageFault> {
+        self.metrics.fault_at(Instant::now())
     }
 
     /// Closes the write path before the final sync. Every mutating effect that

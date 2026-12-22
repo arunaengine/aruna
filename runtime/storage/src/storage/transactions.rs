@@ -238,6 +238,7 @@ impl FjallStorage {
                         error: StorageError::TransactionConflict,
                     },
                     Err(error) => {
+                        self.metrics.refuse_writes(&error);
                         warn!(
                             event = "storage.transaction.commit_failed",
                             txn_id = %txn_id,

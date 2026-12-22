@@ -30,6 +30,8 @@ mod tests_config;
 #[cfg(test)]
 mod tests_counters;
 #[cfg(test)]
+mod tests_health;
+#[cfg(test)]
 mod tests_memory;
 #[cfg(test)]
 mod tests_persistence;
@@ -39,6 +41,8 @@ mod tests_pool;
 mod tests_range;
 #[cfg(test)]
 mod tests_rebuild;
+#[cfg(test)]
+mod tests_slow;
 mod transactions;
 mod vault;
 pub mod worker;

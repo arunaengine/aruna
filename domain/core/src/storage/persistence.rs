@@ -1,9 +1,14 @@
-//! Defines the storage persist policy and the default block cache size of the node database.
+//! Defines the storage persist policy, the default block cache size of the node database and when
+//! one of its calls counts as slow.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::time::Duration;
+
 /// Block cache of the node database; Fjall's 32 MiB default rereads blocks on large scans.
 pub const CACHE_BYTES: u64 = 256 << 20;
+/// A database call that takes at least this long is reported as slow by default.
+pub const SLOW_CALL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FjallPersistPolicy {

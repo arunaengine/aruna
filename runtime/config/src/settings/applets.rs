@@ -7,7 +7,7 @@ use aruna_core::applet::settings::{
     HostingSettings, default_catalogue, image_pinned,
 };
 
-use super::env::{invalid_config_value, optional_nonempty_env};
+use super::env::{invalid_config_value, optional_nonempty_env, parse_number};
 use super::{Settings, SettingsEnv};
 use crate::SetupError;
 
@@ -38,7 +38,7 @@ pub(super) fn applets_env(env: &dyn SettingsEnv) -> Result<AppletSettings, Setup
                 })?;
             let max_origins = env
                 .var("APPLETS_MAX_ORIGINS")
-                .map(|value| value.trim().parse::<usize>())
+                .map(|value| parse_number("APPLETS_MAX_ORIGINS", value.trim()))
                 .transpose()?
                 .unwrap_or(DEFAULT_ORIGINS);
             let portal_origin = optional_nonempty_env(env, "APPLETS_PORTAL_ORIGIN")?
@@ -68,12 +68,12 @@ pub(super) fn applets_env(env: &dyn SettingsEnv) -> Result<AppletSettings, Setup
             let mirror = optional_nonempty_env(env, "APPLETS_BUILD_MIRROR")?;
             let max_drafts = env
                 .var("APPLETS_MAX_DRAFTS")
-                .map(|value| value.trim().parse::<usize>())
+                .map(|value| parse_number("APPLETS_MAX_DRAFTS", value.trim()))
                 .transpose()?
                 .unwrap_or(DEFAULT_DRAFTS);
             let draft_ttl_hours = env
                 .var("APPLETS_DRAFT_TTL_HOURS")
-                .map(|value| value.trim().parse::<u64>())
+                .map(|value| parse_number("APPLETS_DRAFT_TTL_HOURS", value.trim()))
                 .transpose()?
                 .unwrap_or(DEFAULT_DRAFT_HOURS);
             // A JSON list of `{name, version, role, license, license_source}` overrides defaults.

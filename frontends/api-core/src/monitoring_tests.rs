@@ -118,6 +118,22 @@ async fn healthz_fails_dead() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
+// A database that refuses writes for good fails liveness with its reason and still serves reads.
+#[tokio::test]
+async fn healthz_fails_refused() {
+    let ctx = memory_ctx();
+    ctx.storage_handle.poison();
+    let ops = MonitoringState::new(ctx.clone(), Arc::new(NodeMetrics::new()), Readiness::new());
+    let (status, body) = request(&router(ops), "/healthz").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("refuses writes"), "{body}");
+    assert!(body.contains("restart the node"), "{body}");
+    assert!(matches!(
+        ctx.probe_storage().await,
+        Event::Storage(StorageEvent::ReadResult { .. })
+    ));
+}
+
 #[tokio::test]
 async fn readyz_gates_startup() {
     // A real database, so the storage check runs its write probe.

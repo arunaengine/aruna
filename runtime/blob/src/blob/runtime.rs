@@ -688,11 +688,10 @@ impl BlobHandler {
             spool_budget: Arc::new(Semaphore::new(SPOOL_BUDGET_MIB)),
             git: Arc::default(),
         };
-        blob_handler.ensure_multipart_bucket().await?;
+        blob_handler.probe_all_backends().await?;
         if let Err(error) = blob_handler.backfill_free_index().await {
             tracing::warn!(%error, "Could not add provider buckets to the free index");
         }
-        blob_handler.probe_all_backends().await;
         let status_handler = blob_handler.clone();
         let monitor_cancel = blob_handler.monitor_cancel.clone();
         let monitor_task = tokio::spawn(async move {
@@ -1337,16 +1336,40 @@ impl BlobHandler {
         let mut interval = interval(Duration::from_secs(30));
         loop {
             interval.tick().await;
-            self.probe_all_backends().await;
+            if let Err(error) = self.probe_all_backends().await {
+                tracing::warn!(%error, "Could not check the storage backends");
+            }
             self.report_pressure();
         }
     }
 
-    async fn probe_all_backends(&self) {
-        for (_, backend) in self.registry.entries() {
-            let status = self.probe_backend_status(&backend.config).await;
+    /// Checks every backend and creates a multipart bucket that is still missing. An S3 backend
+    /// that does not let it is unavailable until a later check; only a bad configuration fails.
+    pub(super) async fn probe_all_backends(&self) -> Result<(), BlobError> {
+        for (name, backend) in self.registry.entries() {
+            let failed = &backend.parts.failed;
+            let status = match self.ensure_multipart_bucket(backend).await {
+                Ok(()) => {
+                    if failed.swap(false, Ordering::Relaxed) {
+                        tracing::info!(backend = %name, "Storage backend answers again");
+                    }
+                    self.probe_backend_status(&backend.config).await
+                }
+                Err(BlobError::MakeBucketError(error)) => {
+                    if !failed.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            backend = %name,
+                            %error,
+                            "Storage backend is unavailable; its multipart bucket is created later"
+                        );
+                    }
+                    Status::Unavailable
+                }
+                Err(error) => return Err(error),
+            };
             *backend.status.write().await = status;
         }
+        Ok(())
     }
 
     fn report_pressure(&self) {
