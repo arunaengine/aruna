@@ -656,11 +656,15 @@ fn failed_versions_move() {
 fn unreachable_target_waits() {
     // A target that is out of reach fails every version, so the run keeps its place and its job
     // backs off whole; one job for each version of the bucket would only fill the queue.
+    // A target that refuses every version, as with a full quota, is the same.
     let lost = ReplicateObjectError::Blob(BlobError::ConnectionFailed("down".to_string()));
-    let (op, turn) = ended_window(&scope_resume(), Err(lost));
-    assert_eq!(op.result.failed, 1);
-    assert!(!op.result.resumes);
-    assert_eq!(turn, Ok(Next::Done(op.result.clone())));
+    let full = crate::replication::error::ReplicationError::ReplicationRejected("quota".into());
+    for error in [lost, ReplicateObjectError::ReplicationError(full)] {
+        let (op, turn) = ended_window(&scope_resume(), Err(error));
+        assert_eq!(op.result.failed, 1);
+        assert!(!op.result.resumes);
+        assert_eq!(turn, Ok(Next::Done(op.result.clone())));
+    }
 }
 
 #[test]

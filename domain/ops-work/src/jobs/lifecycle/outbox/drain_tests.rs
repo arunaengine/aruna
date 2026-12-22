@@ -257,6 +257,28 @@ fn fresh_records_first() {
 }
 
 #[test]
+fn long_backlog_bounded() {
+    // A backlog without new records ends the search after a few reads, however long it is.
+    let family = Family::new([22u8; 32]);
+    let (failed, _) = queued(&family);
+    let mut drain = DrainOutboxOperation::new(REALM, node(1));
+    drain.first().expect("config read");
+    drain.next(config_row(&family)).expect("fresh scan");
+    let after = Key::from(b"after".to_vec());
+    let full = || IoResult::Page {
+        rows: vec![(failed.clone(), entry_row(1))],
+        next: Some(after.clone()),
+    };
+    for _ in 1..FRESH_SCAN_READS {
+        assert_eq!(
+            drain.next(full()),
+            scan(Some(after.clone()), FRESH_SCAN_PAGE)
+        );
+    }
+    assert_eq!(drain.next(full()), cursor_read());
+}
+
+#[test]
 fn dead_holder_once() {
     // A holder that gives no answer is asked once in a pass; the next record goes to the others
     // without waiting for it.

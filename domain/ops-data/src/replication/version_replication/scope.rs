@@ -154,6 +154,8 @@ pub struct ReplicateScopeOperation {
     pub(super) left: Vec<LeftVersion>,
     /// The latest item that needed the target could not connect to it.
     unreachable: bool,
+    /// Items the target or the source refused, such as for a full quota.
+    refused: usize,
 }
 
 impl From<IoError> for ReplicateScopeError {
@@ -191,6 +193,9 @@ impl Operation for ReplicateScopeOperation {
                     Err(ReplicateObjectError::Blob(BlobError::ConnectionFailed(_))) => {
                         self.unreachable = true;
                     }
+                    Err(ReplicateObjectError::ReplicationError(
+                        ReplicationError::ReplicationRejected(_),
+                    )) => self.refused += 1,
                     Err(_) | Ok(ReplicationSuboperationResult::AwaitingKey(_)) => {}
                     Ok(_) => self.unreachable = false,
                 }
@@ -433,6 +438,7 @@ impl ReplicateScopeOperation {
             running: None,
             left: Vec::new(),
             unreachable: false,
+            refused: 0,
         }
     }
 
@@ -869,17 +875,18 @@ impl ReplicateScopeOperation {
         Ok(Next::Call(IoCall::retry(place, &resume.row)))
     }
 
-    /// Whether the failures concern the whole scope: the target is out of reach, or the caller
-    /// was denied every version. The run then keeps its place and its job ends or retries whole,
-    /// instead of queueing one job for each version of the bucket.
+    /// Whether the failures concern the whole scope: the target is out of reach, or every version
+    /// was refused, as by a denied caller or a full target. The run then keeps its place and its
+    /// job ends or retries whole, instead of queueing one job for each version of the bucket.
     fn scope_refused(&self) -> bool {
-        let denied = |left: &LeftVersion| {
+        let denied = |left: &&LeftVersion| {
             (left.error.as_ref()).is_some_and(|error| error.failure.is_denied())
         };
+        let left = self.left.len();
         self.unreachable
             || (self.result.replicated + self.result.skipped == 0
-                && !self.left.is_empty()
-                && self.left.iter().all(denied))
+                && left > 0
+                && (self.refused == left || self.left.iter().filter(denied).count() == left))
     }
 
     fn finish_scope(&self) -> ScopeTurn {

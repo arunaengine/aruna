@@ -34,6 +34,9 @@ use crate::jobs::route::JobRouteError;
 const OUTBOX_CURSOR_KEY: &[u8] = b"job_family_outbox_cursor";
 /// Entries one read of the search for never offered records takes.
 const FRESH_SCAN_PAGE: usize = 512;
+/// Reads one pass spends on that search, so a long backlog is not read whole every time; the
+/// rotation still offers the records it did not reach.
+const FRESH_SCAN_READS: usize = 8;
 
 /// One drain pass: records never offered go first, then the next page of the others. A holder
 /// that gives no answer is left out for the rest of the pass, so it costs one timeout.
@@ -46,6 +49,8 @@ pub struct DrainOutboxOperation {
     realm: Option<Box<RealmConfigDocument>>,
     /// Entries never offered before this pass, with the rows as read.
     fresh: BTreeMap<Key, Value>,
+    /// Reads the search for them has spent.
+    searched: usize,
     /// Holders that gave no answer in this pass.
     away: BTreeSet<NodeId>,
     entries: VecDeque<Key>,
@@ -255,6 +260,7 @@ impl DrainOutboxOperation {
             now_ms: 0,
             realm: None,
             fresh: BTreeMap::new(),
+            searched: 0,
             away: BTreeSet::new(),
             entries: VecDeque::new(),
             next_cursor: None,
@@ -274,7 +280,9 @@ impl DrainOutboxOperation {
         };
         let room = OUTBOX_DRAIN_BATCH - self.fresh.len();
         self.fresh.extend(rows.into_iter().filter(fresh).take(room));
-        if next.is_some() && self.fresh.len() < OUTBOX_DRAIN_BATCH {
+        self.searched += 1;
+        let searching = self.searched < FRESH_SCAN_READS;
+        if next.is_some() && searching && self.fresh.len() < OUTBOX_DRAIN_BATCH {
             self.phase = Phase::Fresh;
             return scan(next, FRESH_SCAN_PAGE);
         }
