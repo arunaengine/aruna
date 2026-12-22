@@ -568,7 +568,7 @@ pub fn former_holders(
         };
         let kept = |holder: &NodeId| bucket.target_holders.contains(holder);
         let mut old = bucket.old_holders.iter();
-        if bucket.old_holders.contains(&node_id)
+        if old.clone().any(|holder| kept(holder) && *holder == node_id)
             || old.clone().any(|holder| kept(holder) && handed(holder))
             || old.all(|holder| kept(holder) || handed(holder))
         {
@@ -576,7 +576,8 @@ pub fn former_holders(
         }
         former.extend(
             (bucket.old_holders.iter().copied())
-                .filter(|holder| members.contains(holder) && !handed(holder))
+                .filter(|holder| *holder != node_id && !handed(holder))
+                .filter(|holder| members.contains(holder))
                 .map(|holder| FormerHolder {
                     node_id: holder,
                     transition_id: transition.plan.transition_id,

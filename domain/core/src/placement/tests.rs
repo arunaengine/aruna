@@ -1158,7 +1158,7 @@ fn former_holders_named() {
             .collect::<Vec<_>>()
     };
     assert_eq!(former(&config, 3), vec![(node(1), false), (node(2), false)]);
-    assert!(former(&config, 1).is_empty(), "an old holder asks nobody");
+    assert_eq!(former(&config, 1), vec![(node(2), false)]);
     config.placement_transitions[0].drained.push(BucketDrain {
         bucket: placement.shard,
         reported_by: node(1),
@@ -1173,6 +1173,21 @@ fn former_holders_named() {
     assert!(former(&kept, 2).is_empty());
     kept.placement_transitions[0].completed.clear();
     assert!(former(&kept, 3).is_empty());
+}
+
+// A node that comes back to a bucket asks every other old holder of the cutover it left in, since
+// one of them may hold the only copy.
+#[test]
+fn returning_holder_asks() {
+    let (mut config, placement) = cut_over(&[1, 2], &[3]);
+    let (mut back, _) = cut_over(&[3], &[1]);
+    let mut back = back.placement_transitions.remove(0);
+    back.plan.transition_id = Ulid::from_bytes([8; 16]);
+    back.plan.buckets[0].predecessor_epoch = 2;
+    config.placement_transitions.push(back);
+    let named = former_holders(&config, &placement, node(1)).into_iter();
+    let named: Vec<_> = named.map(|holder| holder.node_id).collect();
+    assert_eq!(named, vec![node(2), node(3)]);
 }
 
 // A kept holder that a later cutover replaced hands all it knows of the first one over too, so a
