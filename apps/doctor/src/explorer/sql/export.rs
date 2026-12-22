@@ -119,7 +119,9 @@ fn chosen<'a>(
     let mut views = Vec::new();
     for name in names {
         if let Some(view) = VIEWS.iter().find(|view| view.name == name) {
-            views.push(view);
+            if !views.iter().any(|chosen: &&View| chosen.name == name) {
+                views.push(view);
+            }
         } else if engine.source.table(name).is_some() {
             wanted.insert(name.as_str());
         } else {
