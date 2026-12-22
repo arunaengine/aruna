@@ -61,10 +61,15 @@ pub async fn backup(storage_path: String, target_path: String) -> Result<(), Cli
     Ok(())
 }
 
-pub async fn restore(backup_path: String, target_path: String) -> Result<(), CliError> {
+pub async fn restore(
+    backup_path: String,
+    target_path: String,
+    kind: DatabaseKind,
+) -> Result<(), CliError> {
     let backup = PathBuf::from(backup_path);
     let target = PathBuf::from(target_path);
-    let restored = tokio::task::spawn_blocking(move || restore_backup(&backup, &target)).await??;
+    let restored =
+        tokio::task::spawn_blocking(move || restore_backup(&backup, &target, kind)).await??;
     let stats = restored.stats;
     println!(
         "Backup restored: keyspaces={}, entries={}, created_at={}",
@@ -154,15 +159,19 @@ pub(crate) fn publish_file(
     Ok((bytes, reader.stats()))
 }
 
-/// Builds a new storage directory from a backup: the node database at `target`, `document-sync`,
-/// `craqle/store`, `git`, and for a bundle its blobs and configuration. It grows in an owner-only
+/// Builds a new storage directory from a backup: databases of `kind` at `target`, `document-sync`
+/// and `craqle/store`, `git`, and a bundle's blobs and configuration. It grows in an owner-only
 /// staging folder beside `target`, uniquely named, and is published once the whole file checked.
-pub fn restore_backup(backup: &Path, target: &Path) -> Result<Restored, SnapshotError> {
+pub fn restore_backup(
+    backup: &Path,
+    target: &Path,
+    kind: DatabaseKind,
+) -> Result<Restored, SnapshotError> {
     ensure_target_path(target)?;
     let mut reader = SnapshotReader::new(BufReader::new(File::open(backup)?))?;
     // Every error drops the staging directory, which removes it.
     let staging = staging_dir(target)?;
-    let bundle = restore_into(&mut reader, staging.path())?;
+    let bundle = restore_into(&mut reader, staging.path(), kind)?;
     publish_dir(staging.path(), target)?;
     let _published = staging.keep();
     let stats = reader.stats();
@@ -174,8 +183,9 @@ pub fn restore_backup(backup: &Path, target: &Path) -> Result<Restored, Snapshot
 fn restore_into(
     reader: &mut SnapshotReader<impl std::io::Read>,
     target: &Path,
+    kind: DatabaseKind,
 ) -> Result<bool, SnapshotError> {
-    let databases = open_targets(target)?;
+    let databases = open_targets(target, kind)?;
     let mut section = None;
     let mut kinds = BTreeSet::new();
     let mut node = None;
@@ -337,15 +347,20 @@ enum Section {
     Manifest,
 }
 
-/// Opens the three target databases in `PREFIXES` order. Irokle and Craqle first create their
+/// Opens three new databases of `kind` in `PREFIXES` order. Irokle and Craqle first create their
 /// keyspaces, since a keyspace keeps the options it was created with.
-fn open_targets(target: &Path) -> Result<[Database; 3], SnapshotError> {
-    let open = |path: &Path| Database::open(DatabaseKind::default(), path, OpenOptions::new());
+pub(crate) fn open_targets(
+    target: &Path,
+    kind: DatabaseKind,
+) -> Result<[Database; 3], SnapshotError> {
+    let open = |path: &Path| Database::open(kind, path, OpenOptions::new());
     let main = open(target)?;
     let sync = open(&target.join("document-sync"))?;
     irokle::DatabaseStorage::from_database(sync.clone()).map_err(std::io::Error::other)?;
     let craqle_root = target.join("craqle");
-    let options = CraqleOptions::new().with_search_storage(SearchStorage::Memory);
+    let options = CraqleOptions::new()
+        .with_search_storage(SearchStorage::Memory)
+        .with_database(kind);
     drop(CraqleNode::open_with_options(&craqle_root, options).map_err(std::io::Error::other)?);
     let metadata = open(&craqle_root.join("store"))?;
     Ok([main, sync, metadata])
@@ -439,11 +454,11 @@ fn holds_checkpoint(key: &[u8], value: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::restore_backup;
     use super::{
         COMPUTE_DEPARTURE_KEYSPACE, HEARTBEAT_FLOOR_KEY, clock_floor, decode_floor, encode_floor,
     };
-    use crate::tests::fixtures::open_database;
+    use super::{DatabaseKind, restore_backup};
+    use crate::tests::fixtures::{built_kinds, open_database};
     use aruna::backup::{BackupSources, write_backup};
     use aruna_core::keyspaces::{CHECK_QUEUE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE};
     use aruna_storage::snapshot::GIT_KEYSPACE;
@@ -522,7 +537,7 @@ mod tests {
         std::fs::write(&file, backup_bytes(&source_root, &source)).unwrap();
 
         let target = dir.path().join("restored");
-        let restored = restore_backup(&file, &target).unwrap();
+        let restored = restore_backup(&file, &target, DatabaseKind::default()).unwrap();
         assert_eq!(restored.stats.created_unix_seconds, 11);
         assert!(!restored.bundle);
 
@@ -559,6 +574,28 @@ mod tests {
         assert!(!repo.join("index.lock").exists());
     }
 
+    // A restore creates all three stores in the chosen database, whichever wrote the backup.
+    #[test]
+    fn restores_chosen_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_root = dir.path().join("source");
+        let source = open_source(&source_root);
+        let file = dir.path().join("node.backup");
+        std::fs::write(&file, backup_bytes(&source_root, &source)).unwrap();
+        for kind in built_kinds() {
+            let target = dir.path().join(kind.label());
+            restore_backup(&file, &target, kind).unwrap();
+            for (store, value) in [
+                (target.clone(), "main"),
+                (target.join("document-sync"), "sync"),
+                (target.join("craqle/store"), "metadata"),
+            ] {
+                assert_eq!(DatabaseKind::detect(&store).unwrap(), Some(kind));
+                assert_eq!(read_test_value(&open_database(&store)), value.as_bytes());
+            }
+        }
+    }
+
     // Peers hold heartbeats sent after the backup, so a restore raises the floor at least to the
     // wall-clock floor; a larger stored floor stays.
     #[test]
@@ -570,7 +607,7 @@ mod tests {
             let file = dir.path().join(format!("{name}.backup"));
             std::fs::write(&file, backup_bytes(&root, &source)).unwrap();
             let target = dir.path().join(name);
-            restore_backup(&file, &target).unwrap();
+            restore_backup(&file, &target, DatabaseKind::default()).unwrap();
             let main = open_database(&target);
             let key = std::str::from_utf8(HEARTBEAT_FLOOR_KEY).unwrap();
             let row = read_value(&main, COMPUTE_DEPARTURE_KEYSPACE, key);
@@ -610,7 +647,9 @@ mod tests {
         std::fs::write(&file, backup_bytes(&source_root, &source)).unwrap();
 
         let target = dir.path().join("restored");
-        let refused = restore_backup(&file, &target).err().expect("refused");
+        let refused = restore_backup(&file, &target, DatabaseKind::default())
+            .err()
+            .expect("refused");
 
         assert!(
             refused.to_string().contains("newer than layout"),
@@ -845,7 +884,7 @@ mod tests {
         std::fs::write(&file, bytes).unwrap();
         let target = dir.path().join("restored");
         std::fs::create_dir(dir.path().join("restored.partial")).unwrap();
-        restore_backup(&file, &target).unwrap();
+        restore_backup(&file, &target, DatabaseKind::default()).unwrap();
         let mode = std::fs::metadata(&target).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
     }
@@ -860,7 +899,7 @@ mod tests {
         writer.end_keyspace().unwrap();
         let file = dir.path().join("dir.backup");
         std::fs::write(&file, writer.finish().unwrap().0).unwrap();
-        let restored = restore_backup(&file, &dir.path().join("restored"));
+        let restored = restore_backup(&file, &dir.path().join("restored"), DatabaseKind::default());
         assert!(restored.is_err());
         assert!(!staging_left(dir.path()));
     }
@@ -884,7 +923,7 @@ mod tests {
         std::fs::write(&file, writer.finish().unwrap().0).unwrap();
 
         let target = dir.path().join("restored");
-        assert!(restore_backup(&file, &target).is_err());
+        assert!(restore_backup(&file, &target, DatabaseKind::default()).is_err());
         assert!(!dir.path().join("escaped").exists());
         assert!(!target.exists());
     }
@@ -899,7 +938,7 @@ mod tests {
         std::fs::write(&file, &bytes[..bytes.len() - 1]).unwrap();
 
         let target = dir.path().join("restored");
-        assert!(restore_backup(&file, &target).is_err());
+        assert!(restore_backup(&file, &target, DatabaseKind::default()).is_err());
         assert!(!target.exists());
         assert!(!staging_left(dir.path()), "no staging directory is left");
     }

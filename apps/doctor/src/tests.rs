@@ -29,7 +29,7 @@ pub(crate) mod fixtures {
     use aruna_scheduler::TaskHandle;
     use aruna_storage::storage::handle::StorageHandle;
     use aruna_storage::storage::worker::FjallStorage;
-    use commonstorage::{Database, DatabaseKind, OpenOptions};
+    use commonstorage::{Database, DatabaseKind, ErrorKind, OpenOptions};
     use std::path::Path;
     use std::sync::{Arc, OnceLock};
     use std::time::SystemTime;
@@ -51,6 +51,20 @@ pub(crate) mod fixtures {
     pub(crate) fn open_database(folder: impl AsRef<Path>) -> Database {
         let kind = DatabaseKind::detect(&folder).unwrap().unwrap_or_default();
         Database::open(kind, folder, OpenOptions::new()).unwrap()
+    }
+
+    /// The durable databases this build has an adapter for.
+    pub(crate) fn built_kinds() -> Vec<DatabaseKind> {
+        let is_built = |kind: &DatabaseKind| {
+            let folder = tempfile::tempdir().unwrap();
+            let opened = Database::open(*kind, folder.path(), OpenOptions::new());
+            !opened.is_err_and(|error| error.kind() == ErrorKind::Unsupported)
+        };
+        DatabaseKind::DURABLE
+            .iter()
+            .copied()
+            .filter(is_built)
+            .collect()
     }
 
     /// The node settings of a test node on the store `database` and the blob folder `blobs`.
@@ -103,6 +117,7 @@ pub(crate) mod fixtures {
                 discovery_method: DiscoveryMethod::None,
                 relay_method: RelayMethod::None,
                 sync_storage_path: Some(config.sync_storage_path.clone()),
+                database: config.database,
                 ..Default::default()
             },
             storage_handle.clone(),
@@ -170,10 +185,12 @@ pub(crate) mod fixtures {
     /// its layout number first, then its identity through the node's configuration step.
     pub(crate) async fn first_start() -> (Config, StorageHandle) {
         let settings = read_settings().unwrap();
-        let storage = FjallStorage::open_with_cache(
+        let storage = FjallStorage::open_database(
+            settings.database,
             &settings.storage_path,
             settings.fjall_persist_policy,
             settings.fjall_cache_bytes,
+            settings.fjall_slow_call,
         )
         .unwrap();
         let context = DriverContext::storage_only(storage.clone());

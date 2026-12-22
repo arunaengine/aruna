@@ -149,7 +149,8 @@ async fn run_command() -> Result<(), CliError> {
         Commands::Import {
             snapshot_path,
             target_path,
-        } => import(snapshot_path, target_path).await?,
+            database,
+        } => import(snapshot_path, target_path, database).await?,
         Commands::Backup {
             database_dir,
             target_path,
@@ -179,7 +180,8 @@ async fn run_command() -> Result<(), CliError> {
         Commands::Restore {
             backup_path,
             target_path,
-        } => restore(backup_path, target_path).await?,
+            database,
+        } => restore(backup_path, target_path, database).await?,
         Commands::Iroh { command } => match command {
             IrohCommands::Check {
                 info_url,

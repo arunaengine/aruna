@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use clap::{Parser, Subcommand};
+use commonstorage::DatabaseKind;
 use std::path::PathBuf;
 
 /// Operational CLI for inspecting, recovering and maintaining an Aruna node.
@@ -65,6 +66,9 @@ pub enum Commands {
     Import {
         snapshot_path: String,
         target_path: String,
+        /// Database to create: `fjall` or `sqlite`. The node needs the same `ARUNA_DATABASE`.
+        #[arg(long, default_value_t)]
+        database: DatabaseKind,
     },
     /// Write a consistent backup of the running node that uses `database_dir` to a new file,
     /// read from its `backup.sock` (Unix only). The node keeps serving while the backup runs.
@@ -101,6 +105,9 @@ pub enum Commands {
     Restore {
         backup_path: String,
         target_path: String,
+        /// Database to create: `fjall` or `sqlite`. The node needs the same `ARUNA_DATABASE`.
+        #[arg(long, default_value_t)]
+        database: DatabaseKind,
     },
     Iroh {
         #[command(subcommand)]

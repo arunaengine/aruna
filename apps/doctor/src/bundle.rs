@@ -57,7 +57,8 @@ pub fn write_bundle(
     sources: &BundleSources,
     target: &Path,
 ) -> Result<(u64, SnapshotStats), SnapshotError> {
-    let stores = open_stores(sources)?;
+    let metadata = sources.craqle_path.join("store");
+    let stores = open_stores([&sources.database_dir, &sources.sync_path, &metadata])?;
     let node = node_id(&stores[0])?;
     if !sources.content_dir.is_dir() {
         let missing = format!(
@@ -66,7 +67,13 @@ pub fn write_bundle(
         );
         return Err(std::io::Error::new(std::io::ErrorKind::NotFound, missing).into());
     }
-    check_target_path(sources, target)?;
+    let roots: [&Path; 4] = [
+        &sources.database_dir,
+        &sources.sync_path,
+        &sources.craqle_path,
+        &sources.content_dir,
+    ];
+    check_target_path(&roots, target)?;
     publish_file(target, |file| {
         let output_meta = file.metadata()?;
         let mut writer = SnapshotWriter::new(BufWriter::new(file), unix_now()?)?;
@@ -113,19 +120,14 @@ pub fn write_bundle(
     })
 }
 
-/// Rejects destinations inside any captured tree before `publish_file` creates a temp file.
-fn check_target_path(sources: &BundleSources, target: &Path) -> Result<(), SnapshotError> {
+/// Rejects destinations inside any captured tree of `roots` before anything is created there.
+pub(crate) fn check_target_path(roots: &[&Path], target: &Path) -> Result<(), SnapshotError> {
     let parent = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
     let resolved_parent = std::fs::canonicalize(parent)?;
-    for root in [
-        &sources.database_dir,
-        &sources.sync_path,
-        &sources.craqle_path,
-        &sources.content_dir,
-    ] {
+    for root in roots {
         let Ok(resolved_root) = std::fs::canonicalize(root) else {
             continue;
         };
@@ -133,7 +135,7 @@ fn check_target_path(sources: &BundleSources, target: &Path) -> Result<(), Snaps
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
-                    "bundle target {} lies inside captured source {}",
+                    "target {} lies inside captured source {}",
                     target.display(),
                     root.display()
                 ),
@@ -146,7 +148,7 @@ fn check_target_path(sources: &BundleSources, target: &Path) -> Result<(), Snaps
 
 /// Opens the node, document sync and metadata stores in `PREFIXES` order, only for reads. Each is
 /// locked while it is open, so this fails on a running node and keeps the node from starting.
-fn open_stores(sources: &BundleSources) -> Result<[Database; 3], SnapshotError> {
+pub(crate) fn open_stores(folders: [&Path; 3]) -> Result<[Database; 3], SnapshotError> {
     let open = |path: &Path| {
         let store = open_stopped(path, OpenOptions::new().read_only(true))?;
         if store.keyspace_names()?.is_empty() {
@@ -156,16 +158,12 @@ fn open_stores(sources: &BundleSources) -> Result<[Database; 3], SnapshotError> 
         }
         Ok(store)
     };
-    let metadata = sources.craqle_path.join("store");
-    Ok([
-        open(&sources.database_dir)?,
-        open(&sources.sync_path)?,
-        open(&metadata)?,
-    ])
+    let [main, sync, metadata] = folders;
+    Ok([open(main)?, open(sync)?, open(metadata)?])
 }
 
 /// The node id of the identity record in the node store `main`.
-fn node_id(main: &Database) -> Result<[u8; 32], SnapshotError> {
+pub(crate) fn node_id(main: &Database) -> Result<[u8; 32], SnapshotError> {
     let state = node_state(main).map_err(std::io::Error::other)?;
     let state = state.ok_or(SnapshotError::InvalidStructure(
         "the node store holds no node identity",
@@ -216,4 +214,4 @@ pub(crate) fn check_bundle(
 
 #[cfg(test)]
 #[path = "bundle_tests.rs"]
-mod tests;
+pub(crate) mod tests;

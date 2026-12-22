@@ -24,7 +24,7 @@ use std::path::Path;
 const NODE_SECRET: [u8; 32] = [7; 32];
 const BLOB: &[u8] = b"stored object bytes";
 
-fn insert(db: &Database, keyspace: &str, key: &[u8], value: &[u8]) {
+pub(crate) fn insert(db: &Database, keyspace: &str, key: &[u8], value: &[u8]) {
     let keyspace = db.keyspace(keyspace, KeyspaceOptions::default()).unwrap();
     keyspace.insert(key, value).unwrap();
 }
@@ -53,7 +53,7 @@ fn identity() -> Vec<u8> {
 
 /// A stopped node below `root`: its three stores with an identity record, a Git repository,
 /// local blobs, `.env` and `backends.toml`.
-fn stopped_node(root: &Path) -> BundleSources {
+pub(crate) fn stopped_node(root: &Path) -> BundleSources {
     let data = root.join("data");
     let main = open_database(&data);
     insert(&main, NODE_STATE_KEYSPACE, NODE_STATE_KEY, &identity());
@@ -88,7 +88,7 @@ fn stopped_node(root: &Path) -> BundleSources {
 }
 
 /// Whether `dir` holds a restore staging folder or a partial bundle file.
-fn leftovers(dir: &Path) -> bool {
+pub(crate) fn leftovers(dir: &Path) -> bool {
     std::fs::read_dir(dir).unwrap().any(|entry| {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         name.starts_with(".restore-") || name.ends_with(".partial")
@@ -104,7 +104,7 @@ fn restores_whole_node() {
     assert_eq!(bytes, std::fs::metadata(&file).unwrap().len());
 
     let target = dir.path().join("restored");
-    let restored = restore_backup(&file, &target).unwrap();
+    let restored = restore_backup(&file, &target, DatabaseKind::default()).unwrap();
     assert!(restored.bundle);
     assert_eq!(restored.stats, stats);
     assert!(!leftovers(dir.path()));
@@ -225,13 +225,16 @@ fn rejects_damaged_bundles() {
         let file = dir.path().join(format!("{name}.bundle"));
         std::fs::write(&file, bytes).unwrap();
         let target = dir.path().join("restored");
-        assert!(restore_backup(&file, &target).is_err(), "{name} restored");
+        assert!(
+            restore_backup(&file, &target, DatabaseKind::default()).is_err(),
+            "{name} restored"
+        );
         assert!(!target.exists(), "{name} published a target");
         assert!(!leftovers(dir.path()), "{name} left a staging folder");
     }
     let file = dir.path().join("whole.bundle");
     std::fs::write(&file, rewrite(&bytes, "", None)).unwrap();
-    restore_backup(&file, &dir.path().join("restored")).unwrap();
+    restore_backup(&file, &dir.path().join("restored"), DatabaseKind::default()).unwrap();
 }
 
 const CHILD_ENV: &str = "ARUNA_DOCTOR_BUNDLE_CHILD";
@@ -264,17 +267,13 @@ async fn child_seeds_node() {
     std::fs::write(Path::new(&dir).join("seeded"), facts).unwrap();
 }
 
-// A node restored into a fresh directory keeps its identity, opens its stored credentials with
-// the restored key and serves its object, while the source directories are gone.
-#[tokio::test]
-async fn restored_node_serves() {
-    let _guard = env_lock().lock().await;
-    let dir = tempfile::tempdir().unwrap();
-    let (source, blobs) = (dir.path().join("source"), dir.path().join("blobs"));
+/// Seeds a node in `source` and `blobs` below `dir` through [`child_seeds_node`] and answers what
+/// the child recorded. The caller holds the environment lock.
+pub(crate) fn seed_stopped(dir: &Path, source: &Path, blobs: &Path) -> String {
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", CHILD_TEST, "--nocapture"])
-        .env(CHILD_ENV, dir.path())
-        .envs(node_env(&source, &blobs))
+        .env(CHILD_ENV, dir)
+        .envs(node_env(source, blobs))
         .output()
         .unwrap();
     assert!(
@@ -282,30 +281,16 @@ async fn restored_node_serves() {
         "{}",
         String::from_utf8_lossy(&child.stderr)
     );
-    let facts = std::fs::read_to_string(dir.path().join("seeded")).unwrap();
+    std::fs::read_to_string(dir.join("seeded")).unwrap()
+}
+
+/// Starts the node `env` names and checks that it keeps the identity in `facts`, opens its stored
+/// credentials and serves its object. The caller holds the environment lock.
+pub(crate) async fn check_serves(env: &[(&str, String)], facts: &str) {
     let [access_key, secret_hash, node_id] = facts.lines().collect::<Vec<_>>()[..] else {
         panic!("the child records three facts");
     };
-
-    std::fs::write(dir.path().join(".env"), "DATABASE_DIR=/data\n").unwrap();
-    let sources = BundleSources {
-        database_dir: source.clone(),
-        sync_path: source.join("document-sync"),
-        craqle_path: source.join("craqle"),
-        content_dir: blobs.clone(),
-        env_file: dir.path().join(".env"),
-        backends_file: None,
-    };
-    let file = dir.path().join("node.bundle");
-    write_bundle(&sources, &file).unwrap();
-    std::fs::remove_dir_all(&source).unwrap();
-    std::fs::remove_dir_all(&blobs).unwrap();
-    let target = dir.path().join("restored");
-    assert!(restore_backup(&file, &target).unwrap().bundle);
-    // Stored blob locations name the blob folder, so the blobs return to `CONTENT_DIR`.
-    std::fs::rename(target.join("blobstore"), &blobs).unwrap();
-
-    let _env = EnvGuard::set(&node_env(&target, &blobs));
+    let _env = EnvGuard::set(env);
     let node = start_node().await;
     assert_eq!(node.config.node_id.to_string(), node_id);
     let context = node.context.as_ref();
@@ -339,6 +324,40 @@ async fn restored_node_serves() {
     }
     assert_eq!(read, OBJECT_DATA);
     node.stop().await;
+}
+
+// A node restored into a fresh directory keeps its identity, opens its stored credentials with
+// the restored key and serves its object, while the source directories are gone.
+#[tokio::test]
+async fn restored_node_serves() {
+    let _guard = env_lock().lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (source, blobs) = (dir.path().join("source"), dir.path().join("blobs"));
+    let facts = seed_stopped(dir.path(), &source, &blobs);
+
+    std::fs::write(dir.path().join(".env"), "DATABASE_DIR=/data\n").unwrap();
+    let sources = BundleSources {
+        database_dir: source.clone(),
+        sync_path: source.join("document-sync"),
+        craqle_path: source.join("craqle"),
+        content_dir: blobs.clone(),
+        env_file: dir.path().join(".env"),
+        backends_file: None,
+    };
+    let file = dir.path().join("node.bundle");
+    write_bundle(&sources, &file).unwrap();
+    std::fs::remove_dir_all(&source).unwrap();
+    std::fs::remove_dir_all(&blobs).unwrap();
+    let target = dir.path().join("restored");
+    assert!(
+        restore_backup(&file, &target, DatabaseKind::default())
+            .unwrap()
+            .bundle
+    );
+    // Stored blob locations name the blob folder, so the blobs return to `CONTENT_DIR`.
+    std::fs::rename(target.join("blobstore"), &blobs).unwrap();
+
+    check_serves(&node_env(&target, &blobs), &facts).await;
     let metadata = CraqleNode::open(target.join("craqle")).unwrap();
     let value = read_value(&metadata.store_database(), "bundle-test", b"key");
     assert_eq!(value.unwrap(), b"metadata");
@@ -402,7 +421,11 @@ fn bundles_moved_stores() {
     write_bundle(&sources, &file).unwrap();
 
     let target = dir.path().join("restored");
-    assert!(restore_backup(&file, &target).unwrap().bundle);
+    assert!(
+        restore_backup(&file, &target, DatabaseKind::default())
+            .unwrap()
+            .bundle
+    );
     let sync = open_database(target.join("document-sync"));
     assert_eq!(
         read_value(&sync, "bundle-test", b"state").unwrap(),

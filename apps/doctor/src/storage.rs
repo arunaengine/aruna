@@ -35,8 +35,8 @@ pub struct ImportStats {
 }
 
 /// Parses the operator settings, opens whichever database their node folder holds, checks its
-/// storage layout and resolves the configuration. A store without a node identity is refused before anything is
-/// written, because resolving the configuration would create a new node there.
+/// storage layout and resolves the configuration. A store without a node identity is refused before
+/// anything is written, because resolving the configuration would create a new node there.
 pub async fn load() -> Result<(Config, StorageHandle), CliError> {
     let settings = read_settings().map_err(Box::new)?;
     let Some(kind) = DatabaseKind::detect(&settings.storage_path)? else {
@@ -92,14 +92,19 @@ pub async fn snapshot(database_path: String, target_path: String) -> Result<(), 
     Ok(())
 }
 
-pub async fn import(snapshot_path: String, target_path: String) -> Result<(), CliError> {
+pub async fn import(
+    snapshot_path: String,
+    target_path: String,
+    kind: DatabaseKind,
+) -> Result<(), CliError> {
     let snapshot_path = PathBuf::from(snapshot_path);
     let target_path = PathBuf::from(target_path);
 
-    let stats =
-        tokio::task::spawn_blocking(move || import_new_database(&snapshot_path, &target_path))
-            .await
-            .map_err(std::io::Error::other)??;
+    let stats = tokio::task::spawn_blocking(move || {
+        import_new_database(&snapshot_path, &target_path, kind)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
 
     println!(
         "Snapshot imported: keyspaces={}, entries={}, target={}",
@@ -133,11 +138,13 @@ pub fn snapshot_database(
     Ok(stats)
 }
 
-/// Imports a snapshot into a new database at `target_db_path`. It is built in an owner-only
-/// staging folder and published only after the footer checked, so a failed import can retry.
+/// Imports a snapshot into a new database of `kind` at `target_db_path`. It is built in an
+/// owner-only staging folder and published only after the footer checked, so a failed import can
+/// retry.
 pub fn import_new_database(
     snapshot_path: impl AsRef<Path>,
     target_db_path: impl AsRef<Path>,
+    kind: DatabaseKind,
 ) -> Result<ImportStats, SnapshotError> {
     let snapshot_path = snapshot_path.as_ref();
     let target_db_path = target_db_path.as_ref();
@@ -147,7 +154,7 @@ pub fn import_new_database(
     let mut reader = SnapshotReader::new(BufReader::new(file))?;
     // Every error drops the staging directory, which removes it.
     let staging = staging_dir(target_db_path)?;
-    import_into(&mut reader, staging.path())?;
+    import_into(&mut reader, staging.path(), kind)?;
     publish_dir(staging.path(), target_db_path)?;
     let _published = staging.keep();
     let stats = reader.stats();
@@ -163,8 +170,9 @@ pub fn import_new_database(
 fn import_into(
     reader: &mut SnapshotReader<impl std::io::Read>,
     target: &Path,
+    kind: DatabaseKind,
 ) -> Result<(), SnapshotError> {
-    let db = Database::open(DatabaseKind::default(), target, DatabaseOptions::new())?;
+    let db = Database::open(kind, target, DatabaseOptions::new())?;
     let mut keyspace_state: Option<ImportKeyspaceState> = None;
 
     while let Some(record) = reader.next_record()? {
@@ -324,12 +332,14 @@ pub(crate) fn ensure_target_path(target_db_path: &Path) -> Result<(), SnapshotEr
 #[cfg(test)]
 mod tests {
     use super::{
-        BATCH_BYTE_LIMIT, CheckLayoutOperation, DriverContext, FjallStorage, IdentityStore,
-        ImportKeyspaceState, KeyspaceOptions, LAYOUT_NUMBER, drive, import_new_database, load,
-        snapshot_database,
+        BATCH_BYTE_LIMIT, CheckLayoutOperation, DatabaseKind, DriverContext, FjallStorage,
+        IdentityStore, ImportKeyspaceState, KeyspaceOptions, LAYOUT_NUMBER, drive,
+        import_new_database, load, snapshot_database,
     };
     use crate::error::CliError;
-    use crate::tests::fixtures::{env_lock, node_env, open_database, seed_node, start_node};
+    use crate::tests::fixtures::{
+        built_kinds, env_lock, node_env, open_database, seed_node, start_node,
+    };
     use aruna_core::keyspaces::{
         API_STATE_KEYSPACE, AUTH_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE,
         REALM_CONFIG_KEYSPACE, S3_BUCKET_KEYSPACE, USER_ACCESS_KEYSPACE,
@@ -352,7 +362,7 @@ mod tests {
             writer.end_keyspace().unwrap();
             let file = dir.path().join("bad.snapshot");
             std::fs::write(&file, writer.finish().unwrap().0).unwrap();
-            assert!(import_new_database(&file, &target).is_err());
+            assert!(import_new_database(&file, &target, DatabaseKind::default()).is_err());
             assert!(!target.exists(), "a failed import publishes nothing");
         }
         let staged = std::fs::read_dir(dir.path()).unwrap().count();
@@ -429,7 +439,6 @@ mod tests {
         let source_db_path = temp.path().join("source-db");
         let snapshot_db_path = temp.path().join("snapshot-source-db");
         let snapshot_path = temp.path().join("backup.aruna");
-        let restored_db_path = temp.path().join("restored-db");
         let blob_root = temp.path().join("blob-root");
 
         let _env = EnvGuard::set(&node_env(&source_db_path, &blob_root));
@@ -454,13 +463,16 @@ mod tests {
         assert!(snapshot_stats.keyspace_count >= 10);
         assert!(snapshot_stats.entry_count >= 10);
 
-        let import_stats = import_new_database(&snapshot_path, &restored_db_path).unwrap();
-        assert_eq!(import_stats.keyspace_count, snapshot_stats.keyspace_count);
-        assert_eq!(import_stats.entry_count, snapshot_stats.entry_count);
+        for kind in built_kinds() {
+            let target = temp.path().join(kind.label());
+            let import_stats = import_new_database(&snapshot_path, &target, kind).unwrap();
+            assert_eq!(import_stats.keyspace_count, snapshot_stats.keyspace_count);
+            assert_eq!(import_stats.entry_count, snapshot_stats.entry_count);
 
-        let after = read_database_contents(&restored_db_path).unwrap();
-
-        assert_eq!(before, after);
+            assert_eq!(DatabaseKind::detect(&target).unwrap(), Some(kind));
+            let after = read_database_contents(&target).unwrap();
+            assert_eq!(before, after);
+        }
     }
 
     type DatabaseContents = Result<BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>, SnapshotError>;
