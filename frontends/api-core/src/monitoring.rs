@@ -206,13 +206,13 @@ pub async fn serve_ops(
     axum::serve(listener, router(state).into_make_service()).await
 }
 
-/// Liveness: fails only on the latched, unrecoverable storage-worker death so
-/// k8s restarts the pod. A cheap, lock-free read; never blocks or awaits.
+/// Liveness: fails only on a storage fault that a restart alone can clear. The node itself stays
+/// up and keeps serving what it can. A cheap, lock-free read; never blocks or awaits.
 async fn healthz(State(state): State<Arc<MonitoringState>>) -> Response {
-    if state.ctx.storage_handle.channel_closed() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "storage worker dead").into_response();
+    match state.ctx.storage_handle.fault() {
+        Some(fault) => (StatusCode::SERVICE_UNAVAILABLE, fault.to_string()).into_response(),
+        None => (StatusCode::OK, "ok").into_response(),
     }
-    (StatusCode::OK, "ok").into_response()
 }
 
 async fn readyz(State(state): State<Arc<MonitoringState>>) -> Response {

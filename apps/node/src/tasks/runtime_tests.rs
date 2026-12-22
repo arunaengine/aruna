@@ -352,34 +352,46 @@ async fn completion_wins_race() {
     assert_eq!(record.state, JobState::Succeeded);
 }
 
+// A lease found at startup means the process ended hard. A job that ran spends the attempt and
+// backs off, so one that ends the process on every run settles; a claimed one did nothing yet.
 #[tokio::test]
 async fn recover_requeues_inflight() {
     let (_dir, storage) = temp_storage();
     let context = aruna_runner::testing::test_context(storage.clone());
     let runtime = JobsRuntime::new();
     let job_id = JobId::from_bytes([5u8; 16]);
-    let mut record = probe_record(job_id, 3, 0, None);
-    record.state = JobState::Running;
-    record.claim = Some(JobClaim {
-        holder_node_id: node_id(3),
-        claim_token: Ulid::generate(),
-        lease_expires_ms: unix_timestamp_millis() + 60_000,
-    });
-    insert_job(&context, &record).await.unwrap();
+    claim(&context, probe_record(job_id, 3, 0, None)).await;
+    assert_eq!(recover_stale_jobs(&runtime, &context).await.unwrap(), 1);
+    assert_eq!(reclaim(&context, job_id).await.attempts, 0);
 
-    for restart in 0..(JOB_MAX_ATTEMPTS + 2) {
+    for attempt in 1..=JOB_MAX_ATTEMPTS {
+        let before_ms = unix_timestamp_millis();
+        mutate_job(&context, job_id, |record| {
+            record.state = JobState::Running;
+            Ok(JobMutation::Persist)
+        })
+        .await
+        .unwrap();
         assert_eq!(recover_stale_jobs(&runtime, &context).await.unwrap(), 1);
         let recovered = read_job_record(&context, job_id, None)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(recovered.state, JobState::Queued, "restart {restart}");
-        assert_eq!(recovered.attempts, 0, "restart {restart}");
+        assert_eq!(recovered.attempts, attempt);
         assert!(recovered.claim.is_none());
-        if restart < JOB_MAX_ATTEMPTS + 1 {
-            reclaim(&context, job_id).await;
+        let reason = recovered.last_error.as_ref().unwrap();
+        assert!(reason.message.contains("the node process ended"));
+        if attempt < JOB_MAX_ATTEMPTS {
+            assert_eq!(recovered.state, JobState::Queued, "attempt {attempt}");
+            assert!(recovered.due_at_ms > before_ms, "attempt {attempt}");
+            claim_job(&context, job_id, node_id(3), recovered.due_at_ms)
+                .await
+                .unwrap();
+        } else {
+            assert!(recovered.is_settled(), "the last attempt ends the job");
         }
     }
+    assert_eq!(recover_stale_jobs(&runtime, &context).await.unwrap(), 0);
 }
 
 // finished_at must reflect completion time, not the job's start.

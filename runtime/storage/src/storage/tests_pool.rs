@@ -12,6 +12,7 @@ use tempfile::tempdir;
 use ulid::Ulid;
 
 use super::handle::StorageHandle;
+use super::lifecycle::SLOW_CALL;
 use super::persistence::FjallPersistPolicy;
 use super::worker::{FjallStorage, PoolItem, Store, Txn};
 
@@ -49,7 +50,7 @@ fn held_pools(path: &Path) -> (Store, StorageHandle, [Held; 2], thread::JoinHand
     let store = Store::new(db);
     let (handle, receivers) = StorageHandle::new();
     let policy = FjallPersistPolicy::default();
-    let mut storage = FjallStorage::new(store.clone(), policy, &handle, 0, 0);
+    let mut storage = FjallStorage::new(store.clone(), policy, &handle, SLOW_CALL, (0, 0));
     let (pool, held) = crossfire::mpmc::bounded_blocking(8);
     let (bulk_pool, bulk) = crossfire::mpmc::bounded_blocking(8);
     (storage.read_pool, storage.bulk_read_pool) = (pool, bulk_pool);

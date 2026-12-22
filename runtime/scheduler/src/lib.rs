@@ -1179,9 +1179,9 @@ fn spawn_timer_handler(
             );
         }
 
-        // A cooperative stop drops the handler future at its next await, then
-        // still reports completion so the scheduler releases the key and the
-        // drain only after the run really ended. A panic reports completion too.
+        // A cooperative stop drops the handler future at its next await, then still reports
+        // completion, so the scheduler releases the key and the drain only after the run ended.
+        // A panic does so only in builds that unwind; a release build aborts the whole node.
         let firing = handler.handle_firing(task.key.clone(), task.stamp);
         let run = std::panic::AssertUnwindSafe(firing);
         tokio::select! {

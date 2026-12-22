@@ -11,8 +11,8 @@ use aruna_ops_work::node::recovery_run::{RecoveryConfig, RecoveryOperation};
 use aruna_runner::driver::{DriverContext, drive};
 use tokio_util::sync::CancellationToken;
 
-/// Runs recovery until it converges or `cancelled` fires. A failure or panic of the run is
-/// reported as degraded rather than as completion.
+/// Runs recovery until it converges or `cancelled` fires. A failure of the run is reported as
+/// degraded rather than as completion, and so is a panic in builds that unwind.
 pub async fn run_recovery(
     context: Arc<DriverContext>,
     config: RecoveryConfig,

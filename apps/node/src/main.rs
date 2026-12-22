@@ -11,8 +11,8 @@ use aruna::application::ProcessOutcome;
 use aruna::application::run_node;
 use aruna::default_env;
 use aruna::startup::layout::LayoutRefused;
-use aruna::telemetry::{init_tracing, shutdown_tracing};
-use aruna_config::settings::{ProcessEnv, extra_ca_env};
+use aruna::telemetry::{init_tracing, log_panics, shutdown_tracing};
+use aruna_config::settings::{ProcessEnv, extra_ca_env, unknown_env};
 use aruna_gateway::settings::Settings;
 use tracing::warn;
 
@@ -87,6 +87,8 @@ fn run_gateway() -> i32 {
             return 1;
         }
         init_tracing();
+        log_panics();
+        report_unknown_env();
         let result = match gateway_settings() {
             Ok(settings) => aruna_gateway::run(settings).await.map_err(Into::into),
             Err(error) => Err(error),
@@ -133,6 +135,8 @@ fn start_runtime() {
 async fn run_runtime() {
     dotenv_optional(dotenvy::dotenv()).expect("Failed to load .env file");
     init_tracing();
+    log_panics();
+    report_unknown_env();
     aruna_storage::limits::raise_open_files();
 
     if let Err(error) = report_default_env() {
@@ -171,6 +175,17 @@ fn dotenv_optional(
         Ok(_) => Ok(()),
         Err(error) if error.not_found() => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+/// Names each `ARUNA_*` variable nothing reads, since a misspelt setting keeps its default.
+fn report_unknown_env() {
+    for unknown in unknown_env() {
+        warn!(
+            variable = %unknown.name,
+            closest_known = unknown.closest,
+            "Nothing reads this environment variable; check its spelling"
+        );
     }
 }
 

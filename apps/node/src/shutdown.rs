@@ -49,6 +49,9 @@ const TAIL_RESERVE: Duration = Duration::from_secs(
 const NET_TEARDOWN_MARGIN: Duration = Duration::from_secs(2);
 /// Time reserved for aborting timer handlers after their drain deadline.
 const TASK_ABORT_MARGIN: Duration = Duration::from_secs(2);
+/// Time reserved for handing back the leases of jobs that outlive their wait; a kept lease costs
+/// its job an attempt.
+const JOB_RELEASE_MARGIN: Duration = Duration::from_secs(1);
 /// Exit code when the watchdog has to kill a shutdown that would not finish.
 const FORCED_EXIT_CODE: i32 = 75;
 
@@ -224,8 +227,8 @@ impl NodeShutdown {
         }
 
         // 5. Job workers write storage: drain them before the close.
-        let job_budget = writer_budget(budget.remaining());
-        let job_grace = JOB_SHUTDOWN_GRACE.min(job_budget);
+        let job_budget = writer_budget(budget.remaining()).max(JOB_RELEASE_MARGIN);
+        let job_grace = JOB_SHUTDOWN_GRACE.min(job_budget - JOB_RELEASE_MARGIN);
         let mut job_report = None;
         phase("jobs", job_budget, async {
             job_report = Some(shutdown_jobs(&self.jobs_runtime, &self.driver_ctx, job_grace).await);

@@ -163,16 +163,49 @@ fn documents_parser_conventions() {
 #[test]
 fn accepts_disk_limit() {
     assert_eq!(
-        parse_disk_limit(Some("10737418240")),
+        parse_disk_limit("LIMIT", Some("10737418240")),
         Ok(Some(10_737_418_240))
     );
 }
 
 #[test]
 fn rejects_disk_limit() {
-    assert_eq!(parse_disk_limit(None), Ok(None));
-    assert!(parse_disk_limit(Some("invalid")).is_err());
-    assert!(parse_disk_limit(Some("0")).is_err());
+    assert_eq!(parse_disk_limit("LIMIT", None), Ok(None));
+    for value in ["invalid", "0"] {
+        let error = parse_disk_limit("LIMIT", Some(value)).unwrap_err();
+        assert!(error.starts_with("LIMIT "), "{error}");
+    }
+}
+
+/// Keeps the name of every compute setting asked for; only the backend is set.
+struct Asked {
+    backend: &'static str,
+    names: std::cell::RefCell<Vec<String>>,
+}
+
+impl aruna_config::settings::SettingsEnv for Asked {
+    fn var(&self, key: &str) -> Option<String> {
+        self.names.borrow_mut().push(key.to_string());
+        (key == "ARUNA_COMPUTE_EXECUTOR").then(|| self.backend.to_string())
+    }
+}
+
+// A setting read here and missing in the list of known names would be reported as a typo.
+#[test]
+fn read_names_known() {
+    for backend in ["none", "docker", "apptainer", "kubernetes", "slurm"] {
+        let asked = Asked {
+            backend,
+            names: Default::default(),
+        };
+        let _ = collect(&asked);
+        let names = asked.names.into_inner();
+        let unknown: Vec<_> = (names.iter())
+            .filter(|name| name.starts_with("ARUNA_"))
+            .filter(|name| !aruna_config::settings::is_known(name))
+            .collect();
+        assert!(unknown.is_empty(), "{backend}: {unknown:?}");
+    }
 }
 
 #[test]
