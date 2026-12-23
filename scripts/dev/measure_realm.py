@@ -313,9 +313,14 @@ class Host:
         words = ["bash", "-c", GUARD, "guard", self.folder]
         words = ["flock", self.lock_file, *words] if locked else words
         guard = subprocess.Popen(self.command(words), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        if guard.stdout.readline().strip() != "ready":
-            raise RunError(f"{self.name}: no lock on {self.lock_file}")
-        self.free_mb = int(guard.stdout.readline())
+        try:
+            if guard.stdout.readline().strip() != "ready":
+                raise RunError(f"{self.name}: no lock on {self.lock_file}")
+            self.free_mb = int(guard.stdout.readline())
+        except BaseException:
+            # Else it would go on waiting for the lock without its leader.
+            guard.kill()
+            raise
 
         def follow():
             for line in guard.stdout:
