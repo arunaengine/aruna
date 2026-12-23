@@ -485,19 +485,25 @@ async fn applied_rows(
     rows
 }
 
-/// The next events of one writer: a new document with its registry record, or an update of one.
-/// Some events carry something that no node can apply.
+/// The next events of one writer: a new document with its registry record, an update of one, or an
+/// update whose create is `withheld` until later. Some carry something that no node can apply.
 fn next_payloads(
     choices: &mut Choices,
     shard: u32,
-    written: &mut Vec<MetadataEventRecord>,
+    (written, withheld): (&mut Vec<MetadataEventRecord>, &mut Vec<MetadataEventRecord>),
 ) -> Vec<Bytes> {
     let number = written.len() as u64 + 1;
-    let known = (written.iter()).filter(|record| record.record.placement.shard == shard);
-    let known: Vec<_> = known.filter(|record| record.is_create()).cloned().collect();
-    let record = match choices.below(3) {
+    let known = written.iter().filter(|record| record.is_create());
+    let known: Vec<_> = known.cloned().collect();
+    let new = created(shard, number + 100 * u64::from(shard));
+    let record = match choices.below(5) {
         0 if !known.is_empty() => updated(&known[choices.below(known.len())], number),
-        _ => created(shard, number + 100 * u64::from(shard)),
+        1 if !withheld.is_empty() => withheld.remove(0),
+        2 => {
+            withheld.push(new.clone());
+            updated(&new, number)
+        }
+        _ => new,
     };
     let mut payloads = vec![payload(&logged(&record))];
     if record.is_create() {
@@ -513,8 +519,8 @@ fn next_payloads(
 }
 
 // Three nodes write documents, some alone and some many in one event, lose parts of what they send
-// each other, apply at any time and start over from an empty cursor. In the end all hold the same
-// rows, cursors and evidence as a fourth node that got one event at a time.
+// each other, get updates before their creates, apply at any time and start over from an empty
+// cursor. In the end all hold what was written, exactly as a node that got one event at a time.
 #[tokio::test]
 async fn random_orders_agree() {
     let seeds = [91, 92, 93].map(node);
@@ -538,8 +544,10 @@ async fn random_orders_agree() {
         for (other, _) in nodes[1..].iter().chain([&serial]) {
             exchange(first, other, &topics, || false);
         }
+        let mut unfit = 0;
         // Each shard has one writer, as a document has one node that takes its writes.
         let mut written = vec![Vec::new(); nodes.len()];
+        let mut withheld = vec![Vec::new(); nodes.len()];
         for _ in 0..60 {
             let index = choices.below(nodes.len());
             let (service, storage) = &nodes[index];
@@ -550,9 +558,14 @@ async fn random_orders_agree() {
                         payloads.extend(next_payloads(
                             &mut choices,
                             SHARDS[index],
-                            &mut written[index],
+                            (&mut written[index], &mut withheld[index]),
                         ));
                     }
+                    let fits = |payload: &&Bytes| {
+                        let event = DocumentEvent::from_payload(payload);
+                        event.is_ok_and(|event| event.placement().shard == SHARDS[index])
+                    };
+                    unfit += payloads.len() - payloads.iter().filter(fits).count();
                     let packed = choices.below(2) == 0;
                     let events = match packed {
                         true => vec![payloads],
@@ -576,6 +589,16 @@ async fn random_orders_agree() {
                 _ => reset_test_cursor(service, topics[choices.below(topics.len())]).await,
             }
             let _ = storage;
+        }
+        for (index, creates) in withheld.into_iter().enumerate() {
+            for create in creates {
+                append_pack(
+                    &nodes[index].0,
+                    topics[index],
+                    vec![payload(&logged(&create))],
+                );
+                written[index].push(create);
+            }
         }
         for _ in 0..3 {
             for from in &nodes {
@@ -606,6 +629,11 @@ async fn random_orders_agree() {
             for _ in 0..3 {
                 let pass = service.reconcile_document_topics(topics).await;
                 pass.expect("the pass runs");
+            }
+            assert_eq!(refused(storage).await.len(), unfit, "seed {seed}");
+            for record in written.iter().flatten() {
+                let row = row_of(storage, &logged(record)).await;
+                assert!(row.is_some(), "seed {seed} lost {}", record.event_id);
             }
             let rows = applied_rows(service, storage).await;
             assert!(rows.len() > topics.len(), "seed {seed} wrote nothing");
