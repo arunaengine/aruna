@@ -6,6 +6,7 @@
 use super::*;
 use crate::shard_manifest::lineage_root;
 use ::irokle::{BoundEvent, TopicControl, actor_id_for};
+use commonstorage::DatabaseKind;
 use std::path::Path;
 
 fn realm() -> RealmId {
@@ -17,22 +18,16 @@ async fn open_runs(
     policy: FjallPersistPolicy,
     dir: &Path,
 ) -> DocumentSyncService {
-    let (_storage_dir, storage) = test_storage();
+    runs_on(storage_on(kind, policy, dir), policy).await
+}
+
+async fn runs_on(storage: StorageHandle, policy: FjallPersistPolicy) -> DocumentSyncService {
     let options = SyncOptions {
-        database: kind,
         persist_policy: policy,
         ..sync_options()
     };
-    let path = dir.join("document-sync");
-    DocumentSyncService::open_with_policy(
-        test_endpoint(91).await,
-        storage,
-        path,
-        &[],
-        options,
-        realm(),
-    )
-    .expect("document sync service opens")
+    DocumentSyncService::open_with_policy(test_endpoint(91).await, storage, &[], options, realm())
+        .expect("document sync service opens")
 }
 
 fn shard_target(shard: u32) -> (DocumentTarget, PlacementRef) {
@@ -94,13 +89,13 @@ fn numbers(service: &DocumentSyncService, shard: u32) -> Vec<u64> {
         .collect()
 }
 
-/// Disk syncs of the sync store so far. With `SyncAll` each admission takes one, and a publish that
-/// found no earlier op adds none.
+/// Disk syncs of the node database so far. With `SyncAll` each admission takes one and the cursors
+/// of a publish another; a publish that found no earlier op adds none.
 fn syncs(service: &DocumentSyncService) -> u64 {
     service.database().sync_count()
 }
 
-/// Transactions of the sync store so far, with the empty ones its background sweep starts.
+/// Transactions of the sync rows so far, with the empty ones its background sweep starts.
 fn attempts(service: &DocumentSyncService) -> u64 {
     service.node().storage().counters().transaction_attempts
 }
@@ -135,7 +130,8 @@ async fn documents_share_admission() {
     for kind in DatabaseKind::DURABLE.iter().copied() {
         for policy in [FjallPersistPolicy::Buffer, FjallPersistPolicy::SyncAll] {
             let dir = tempfile::tempdir().expect("temp dir");
-            let service = open_runs(kind, policy, dir.path()).await;
+            let storage = storage_on(kind, policy, dir.path());
+            let service = runs_on(storage.clone(), policy).await;
             create_shards(&service, SHARDS);
             let documents: Vec<_> = (1..=2)
                 .flat_map(|number| (0..SHARDS).rev().map(move |shard| upsert(shard, number)))
@@ -145,7 +141,7 @@ async fn documents_share_admission() {
             let (before, started) = (syncs(&service), attempts(&service));
             published(&service, &documents).await;
             let after = syncs(&service);
-            assert_eq!(after - before, synced, "{kind} {policy:?}");
+            assert_eq!(after - before, 2 * synced, "{kind} {policy:?}");
             let transactions = attempts(&service) - started;
             assert!(transactions < 10, "{transactions} transactions for one run");
             let complete = |service: &DocumentSyncService| {
@@ -159,8 +155,7 @@ async fn documents_share_admission() {
             service.published.clear().expect("records removed");
             published(&service, &documents).await;
             assert!(complete(&service), "a repeated publish appended again");
-            service.shutdown().await;
-            drop(service);
+            stop_node(service, storage).await;
 
             let service = open_runs(kind, policy, dir.path()).await;
             published(&service, &documents).await;
@@ -285,7 +280,7 @@ async fn refused_document_waits() {
         (published_indices, retry_indices),
         (vec![0, 1, 4, 5], vec![2, 3])
     );
-    assert_eq!(syncs(&service) - before, 2);
+    assert_eq!(syncs(&service) - before, 3);
     let held = [0, 1, 2].map(|shard| numbers(&service, shard));
     assert_eq!(held, [vec![1, 2], vec![], vec![1, 2]]);
     service.shutdown().await;
@@ -332,7 +327,7 @@ async fn new_topic_apart() {
     ];
     let before = syncs(&service);
     published(&service, &documents).await;
-    assert_eq!(syncs(&service) - before, 3);
+    assert_eq!(syncs(&service) - before, 4);
     assert_eq!(
         (numbers(&service, 0), numbers(&service, 1)),
         (vec![1, 2], vec![1, 2])
@@ -388,7 +383,7 @@ async fn long_publish_splits() {
         .collect();
     let before = syncs(&service);
     published(&service, &documents).await;
-    assert_eq!(syncs(&service) - before, 2);
+    assert_eq!(syncs(&service) - before, 3);
     for shard in 0..3 {
         assert_eq!(numbers(&service, shard), (1..=100).collect::<Vec<u64>>());
     }

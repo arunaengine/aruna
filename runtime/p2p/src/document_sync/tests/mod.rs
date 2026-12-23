@@ -150,13 +150,10 @@ impl RowPlan for EvidencePlan {
 async fn eviction_preserves_event() {
     let (_dir_a, storage_a) = test_storage();
     let (_dir_b, storage_b) = test_storage();
-    let doc_a = tempfile::tempdir().expect("doc a");
-    let doc_b = tempfile::tempdir().expect("doc b");
     let realm_id = RealmId::from_bytes([71; 32]);
     let service_a = DocumentSyncService::open_with_policy(
         test_endpoint(71).await,
         storage_a,
-        doc_a.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -165,7 +162,6 @@ async fn eviction_preserves_event() {
     let service_b = DocumentSyncService::open_with_policy(
         test_endpoint(72).await,
         storage_b,
-        doc_b.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -454,12 +450,10 @@ async fn eviction_preserves_event() {
 #[tokio::test]
 async fn deferred_admin_retries() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([68; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(68).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -703,13 +697,11 @@ async fn deferred_admin_retries() {
 #[tokio::test]
 async fn quarantine_malformed_payloads() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     // `registry_record` binds its permission path to this realm.
     let realm_id = RealmId::from_bytes([42; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(78).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,

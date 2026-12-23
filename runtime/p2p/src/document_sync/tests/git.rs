@@ -15,12 +15,10 @@ use aruna_core::storage_entries::{shard_manifest_key, sync_revision_key};
 #[tokio::test]
 async fn git_record_manifest() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([81; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(81).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,

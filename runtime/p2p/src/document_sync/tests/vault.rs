@@ -40,7 +40,6 @@ impl Holder {
         let service = DocumentSyncService::open_with_policy(
             test_endpoint(82).await,
             storage.clone(),
-            doc_dir.path().join("document-sync"),
             &[],
             sync_options(),
             realm_id,

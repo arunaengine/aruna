@@ -129,7 +129,6 @@ async fn eviction_test_service() -> (TempDir, Arc<DocumentSyncService>) {
     let service = DocumentSyncService::open_with_policy(
         endpoint,
         storage,
-        dir.path().join("document-sync"),
         &[],
         sync_options(),
         RealmId::from_bytes([123u8; 32]),
@@ -676,7 +675,6 @@ async fn unregistered_handle() -> Result<(NetHandle, TempDir)> {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             discovery_method: DiscoveryMethod::None,
             relay_method: RelayMethod::None,
-            sync_storage_path: Some(temp_dir.path().join("sync")),
             ..NetConfig::default()
         },
         storage,

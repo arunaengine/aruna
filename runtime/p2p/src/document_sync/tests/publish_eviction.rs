@@ -13,12 +13,10 @@ use aruna_core::document_apply::cursor::AppliedCursor;
 #[tokio::test]
 async fn missing_requires_genesis() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([61u8; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(61).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -89,13 +87,11 @@ async fn missing_requires_genesis() {
 #[tokio::test]
 async fn blocked_allows_ready() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([62; 32]);
     let placement = aruna_core::structs::placement::record::PlacementRef::NIL;
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(62).await,
         storage,
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -221,12 +217,10 @@ fn moved_append_retries() {
 #[tokio::test]
 async fn moved_lineage_held() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([82; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(82).await,
         storage,
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -283,13 +277,11 @@ async fn moved_lineage_held() {
 #[tokio::test]
 async fn later_event_held() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([63; 32]);
     let placement = PlacementRef::NIL;
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(63).await,
         storage,
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -356,12 +348,10 @@ async fn later_event_held() {
 #[tokio::test]
 async fn held_topic_origin() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([81; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(81).await,
         storage,
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -428,13 +418,10 @@ async fn held_topic_origin() {
 async fn lost_eviction_replays() {
     let (_dir_a, storage_a) = test_storage();
     let (_dir_b, storage_b) = test_storage();
-    let doc_a = tempfile::tempdir().expect("doc a");
-    let doc_b = tempfile::tempdir().expect("doc b");
     let realm_id = RealmId::from_bytes([79; 32]);
     let service_a = DocumentSyncService::open_with_policy(
         test_endpoint(79).await,
         storage_a,
-        doc_a.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -443,7 +430,6 @@ async fn lost_eviction_replays() {
     let service_b = DocumentSyncService::open_with_policy(
         test_endpoint(80).await,
         storage_b.clone(),
-        doc_b.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -648,20 +634,19 @@ async fn lost_eviction_replays() {
 /// Opens a document sync service of node `seed` on `doc_dir` with fresh node storage.
 async fn open_at(
     seed: u8,
-    doc_dir: &std::path::Path,
+    dir: &std::path::Path,
     realm_id: RealmId,
-) -> (tempfile::TempDir, DocumentSyncService) {
-    let (dir, storage) = test_storage();
+) -> (StorageHandle, DocumentSyncService) {
+    let storage = storage_at(dir);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(seed).await,
-        storage,
-        doc_dir.join("document-sync"),
+        storage.clone(),
         &[],
         sync_options(),
         realm_id,
     )
     .expect("service opens");
-    (dir, service)
+    (storage, service)
 }
 
 #[tokio::test]
@@ -670,8 +655,8 @@ async fn eviction_survives_restart() {
     // same documents and event ids; once released, a later restart replays nothing.
     let realm_id = RealmId::from_bytes([81; 32]);
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let (_storage_a, service_a) = open_at(81, dirs[0].path(), realm_id).await;
-    let (_storage_b, service_b) = open_at(82, dirs[1].path(), realm_id).await;
+    let (storage_a, service_a) = open_at(81, dirs[0].path(), realm_id).await;
+    let (storage_b, service_b) = open_at(82, dirs[1].path(), realm_id).await;
     let services = [service_a, service_b];
     let nodes = services
         .each_ref()
@@ -739,12 +724,11 @@ async fn eviction_survives_restart() {
         .await
         .expect("the eviction is journalled");
     let [first, second] = services;
-    for service in [first, second] {
-        service.shutdown().await;
-    }
+    stop_node(first, storage_a).await;
+    stop_node(second, storage_b).await;
 
     let seed = 81 + loser as u8;
-    let (_storage, restarted) = open_at(seed, dirs[loser].path(), realm_id).await;
+    let (storage, restarted) = open_at(seed, dirs[loser].path(), realm_id).await;
     let pending = restarted.pending_evictions().await.expect("journal reads");
     assert_eq!(pending, vec![entry.clone()]);
     assert!(restarted.eviction_pending(&placement));
@@ -752,8 +736,7 @@ async fn eviction_survives_restart() {
         .clear_eviction(entry.key)
         .await
         .expect("entry releases");
-    restarted.shutdown().await;
-    drop(restarted);
+    stop_node(restarted, storage).await;
 
     let (_storage, released) = open_at(seed, dirs[loser].path(), realm_id).await;
     let pending = released.pending_evictions().await.expect("journal reads");

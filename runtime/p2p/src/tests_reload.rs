@@ -124,7 +124,6 @@ async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
 
 #[tokio::test]
 async fn stale_read_repaired() -> Result<()> {
-    let dir = tempfile::tempdir().map_err(|e| NetError::Io(e.to_string()))?;
     let real = aruna_storage::storage::memory::MemoryStorage::open();
     // The proxy shares the real worker's change count and holds one realm config reply.
     let (proxy, receivers) = real.proxy_channels();
@@ -175,7 +174,6 @@ async fn stale_read_repaired() -> Result<()> {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             discovery_method: DiscoveryMethod::None,
             relay_method: RelayMethod::None,
-            sync_storage_path: Some(dir.path().join("sync")),
             ..NetConfig::default()
         },
         proxy,

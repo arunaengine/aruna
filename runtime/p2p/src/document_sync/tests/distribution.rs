@@ -374,12 +374,10 @@ async fn parked_cursor_recovers() {
     // Through the real batch and cursor: the cursor passes a snapshot whose publisher is not
     // known yet, and the later membership update installs it.
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     const LOCAL: u8 = 44;
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(LOCAL).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm(),
@@ -551,12 +549,10 @@ async fn local_membership_retries() {
     // A local membership change is no replicated apply, yet the next pass installs the
     // parked snapshot even without new events.
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     const LOCAL: u8 = 45;
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(LOCAL).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm(),
@@ -613,12 +609,10 @@ async fn overflow_replays_snapshot() {
     // skipped snapshot once room frees, so it is never lost.
     use aruna_core::structs::storage::distribution::parking::MAX_PARKED;
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     const LOCAL: u8 = 46;
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(LOCAL).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm(),
@@ -684,12 +678,10 @@ async fn overflow_replays_snapshot() {
 async fn overflow_keeps_forks() {
     // Two replayed snapshots of one number behind a newer head still prove equivocation.
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     const LOCAL: u8 = 47;
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(LOCAL).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm(),

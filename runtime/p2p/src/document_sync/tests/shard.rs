@@ -25,12 +25,10 @@ async fn pid_placement_fence() {
     use aruna_core::structs::persistent_id::PersistentIdRevision;
 
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([76; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(76).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -244,12 +242,10 @@ async fn pid_placement_fence() {
 #[tokio::test]
 async fn capacity_holds_cursor() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([73u8; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(73).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -320,12 +316,10 @@ async fn capacity_holds_cursor() {
 #[tokio::test]
 async fn shard_membership_exact() {
     let (_dir, storage) = test_storage();
-    let doc = tempfile::tempdir().expect("document sync dir");
     let realm_id = restart_realm();
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(80).await,
         storage,
-        doc.path().join("document-sync"),
         &[node(81), node(82)],
         sync_options(),
         realm_id,
@@ -435,12 +429,10 @@ async fn advance_holds_reconcile() {
         }
     });
 
-    let doc = tempfile::tempdir().expect("document sync dir");
     let realm_id = restart_realm();
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(86).await,
         proxy,
-        doc.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -576,12 +568,10 @@ fn reconcile_survives_cancel() {
         .expect("runtime builds");
     runtime.block_on(async {
         let (_dir, storage) = test_storage();
-        let doc = tempfile::tempdir().expect("document sync dir");
         let realm_id = restart_realm();
         let service = DocumentSyncService::open_with_policy(
             test_endpoint(83).await,
             storage,
-            doc.path().join("document-sync"),
             &[node(84), node(85)],
             sync_options(),
             realm_id,
@@ -813,13 +803,10 @@ async fn replay_backlog() {
 async fn stale_publisher_rejected() {
     let (_receiver_dir, receiver_storage) = test_storage();
     let (_publisher_dir, publisher_storage) = test_storage();
-    let receiver_doc = tempfile::tempdir().expect("receiver document sync dir");
-    let publisher_doc = tempfile::tempdir().expect("publisher document sync dir");
     let realm_id = restart_realm();
     let receiver = DocumentSyncService::open_with_policy(
         test_endpoint(83).await,
         receiver_storage.clone(),
-        receiver_doc.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -828,7 +815,6 @@ async fn stale_publisher_rejected() {
     let publisher = DocumentSyncService::open_with_policy(
         test_endpoint(84).await,
         publisher_storage,
-        publisher_doc.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -958,12 +944,10 @@ async fn verification_gates_cutoff() {
     // An unverified shard freezes no former-holder cutoff; a verified shard does:
     // the local clock is a trustworthy cutover boundary only once verified.
     let (_dir, storage) = test_storage();
-    let doc = tempfile::tempdir().expect("document sync dir");
     let realm_id = restart_realm();
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(85).await,
         storage,
-        doc.path().join("document-sync"),
         &[node(86)],
         sync_options(),
         realm_id,
