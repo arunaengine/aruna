@@ -24,6 +24,11 @@ fn open_storage(dir: &tempfile::TempDir) -> StorageHandle {
         .expect("storage opens")
 }
 
+/// The database that [`open_storage`] opens, for the settings of a node.
+fn named_database() -> String {
+    std::env::var("ARUNA_DATABASE").unwrap_or_else(|_| DatabaseKind::default().to_string())
+}
+
 async fn read_usage(storage_handle: &StorageHandle, key: Vec<u8>) -> Option<Vec<u8>> {
     let event = storage_handle
         .send_storage_effect(StorageEffect::Read {
@@ -344,6 +349,7 @@ async fn stage_failure_releases() {
         let path = temp.path().to_str().expect("utf8 path").to_string();
         let map: std::collections::BTreeMap<String, String> = [
             ("DATABASE_DIR".to_string(), path.clone()),
+            ("ARUNA_DATABASE".to_string(), named_database()),
             ("SOCKET_ADDRESS".to_string(), "127.0.0.1:0".to_string()),
             ("P2P_SOCKET_ADDRESS".to_string(), "127.0.0.1:0".to_string()),
             ("S3_HOST".to_string(), "127.0.0.1:0".to_string()),
@@ -395,6 +401,7 @@ async fn cancelled_startup_skips() {
     let path = temp.path().to_str().expect("utf8 path").to_string();
     let map: std::collections::BTreeMap<String, String> = [
         ("DATABASE_DIR".to_string(), path.clone()),
+        ("ARUNA_DATABASE".to_string(), named_database()),
         ("SOCKET_ADDRESS".to_string(), "127.0.0.1:0".to_string()),
         ("P2P_SOCKET_ADDRESS".to_string(), "127.0.0.1:0".to_string()),
         ("S3_HOST".to_string(), "127.0.0.1:0".to_string()),
@@ -435,6 +442,7 @@ async fn cancelled_startup_skips() {
 fn reopen_settings(path: &str) -> Settings {
     let map: std::collections::BTreeMap<String, String> = [
         ("DATABASE_DIR", path),
+        ("ARUNA_DATABASE", named_database().as_str()),
         ("SOCKET_ADDRESS", "127.0.0.1:0"),
         ("S3_HOST", "127.0.0.1:0"),
         ("S3_ADDRESS", "127.0.0.1:0"),
