@@ -256,6 +256,7 @@ pub struct MetadataEventRecord {
     pub event_id: Ulid,
     pub record: MetadataRegistryRecord,
     pub user_id: UserId,
+    #[serde(deserialize_with = "crate::id::stored_node")]
     pub node_id: NodeId,
     pub payload: MetadataEventPayload,
     pub occurred_at_ms: u64,

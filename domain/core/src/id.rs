@@ -4,10 +4,12 @@
 
 use crate::structs::identity::realm::RealmId;
 use crate::types::GroupId;
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::Hash;
 use std::str::FromStr;
 use ulid::Ulid;
 
@@ -38,12 +40,55 @@ pub fn parse_node(text: &str) -> Option<NodeId> {
             return Some(*node_id);
         }
         let node_id = NodeId::from_str(text).ok()?;
-        if checked.len() >= CHECKED_NODES {
-            checked.clear();
-        }
-        checked.insert(text.to_string(), node_id);
+        remember(checked, text.to_string(), node_id);
         Some(node_id)
     })
+}
+
+/// Reads a node id of a stored row or event as serde does, but checks each key once per thread.
+pub fn stored_node<'de, D: Deserializer<'de>>(deserializer: D) -> Result<NodeId, D::Error> {
+    StoredNode::deserialize(deserializer).map(|node| node.0)
+}
+
+/// Reads a list of node ids like [`stored_node`].
+pub fn stored_nodes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<NodeId>, D::Error> {
+    let nodes = Vec::<StoredNode>::deserialize(deserializer)?;
+    Ok(nodes.into_iter().map(|node| node.0).collect())
+}
+
+struct StoredNode(NodeId);
+
+impl<'de> Deserialize<'de> for StoredNode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let node_id = match deserializer.is_human_readable() {
+            true => parse_node(&String::deserialize(deserializer)?),
+            false => check_node(&<[u8; 32]>::deserialize(deserializer)?),
+        };
+        node_id
+            .map(Self)
+            .ok_or_else(|| D::Error::custom("invalid node id"))
+    }
+}
+
+fn check_node(bytes: &[u8; 32]) -> Option<NodeId> {
+    thread_local! {
+        static CHECKED: RefCell<HashMap<[u8; 32], NodeId>> = RefCell::default();
+    }
+    CHECKED.with_borrow_mut(|checked| {
+        if let Some(node_id) = checked.get(bytes) {
+            return Some(*node_id);
+        }
+        let node_id = NodeId::from_bytes(bytes).ok()?;
+        remember(checked, *bytes, node_id);
+        Some(node_id)
+    })
+}
+
+fn remember<K: Eq + Hash>(checked: &mut HashMap<K, NodeId>, key: K, node_id: NodeId) {
+    if checked.len() >= CHECKED_NODES {
+        checked.clear();
+    }
+    checked.insert(key, node_id);
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
@@ -364,6 +409,36 @@ mod tests {
         assert_eq!(bytes[0], PREFIX_USERS);
         let parsed = TopicId::from_bytes(&bytes).unwrap();
         assert_eq!(topic, parsed);
+    }
+
+    #[test]
+    fn stored_nodes_match() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Row {
+            #[serde(deserialize_with = "stored_node")]
+            one: NodeId,
+            #[serde(deserialize_with = "stored_nodes")]
+            many: Vec<NodeId>,
+        }
+        let node = |seed: u8| iroh::SecretKey::from_bytes(&[seed; 32]).public();
+        let row = Row {
+            one: node(1),
+            many: vec![node(2), node(1), node(2)],
+        };
+        let bytes = postcard::to_allocvec(&row).unwrap();
+        let plain = postcard::to_allocvec(&(row.one, &row.many)).unwrap();
+        assert_eq!(bytes, plain);
+        for _ in 0..2 {
+            assert_eq!(postcard::from_bytes::<Row>(&bytes).unwrap(), row);
+            let text = serde_json::to_string(&row).unwrap();
+            assert_eq!(serde_json::from_str::<Row>(&text).unwrap(), row);
+        }
+        let broken = (0..=u8::MAX)
+            .map(|byte| [byte; 32])
+            .find(|bytes| NodeId::from_bytes(bytes).is_err())
+            .unwrap();
+        let bytes = postcard::to_allocvec(&(broken, Vec::<NodeId>::new())).unwrap();
+        assert!(postcard::from_bytes::<Row>(&bytes).is_err());
     }
 
     #[test]

@@ -666,6 +666,7 @@ pub struct JobRecord {
     pub payload: JobPayload,
     pub state: JobState,
     pub created_by: UserId,
+    #[serde(deserialize_with = "crate::id::stored_node")]
     pub owner_node_id: NodeId,
     pub created_at_ms: u64,
     pub started_at_ms: Option<u64>,

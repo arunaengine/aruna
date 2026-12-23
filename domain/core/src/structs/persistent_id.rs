@@ -70,6 +70,7 @@ pub struct PersistentIdFailure {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PersistentIdRevision {
     pub event_id: Ulid,
+    #[serde(deserialize_with = "crate::id::stored_node")]
     pub actor: NodeId,
     pub occurred_at_ms: u64,
 }

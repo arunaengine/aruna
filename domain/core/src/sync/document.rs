@@ -464,8 +464,10 @@ pub enum ShardTransportMessage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentOutboxRecord {
     pub outbox_id: Ulid,
+    #[serde(deserialize_with = "crate::id::stored_node")]
     pub node_id: NodeId,
     pub target: DocumentTarget,
+    #[serde(deserialize_with = "crate::id::stored_nodes")]
     pub peers: Vec<NodeId>,
     pub event: DocumentOutboxEvent,
     /// Placement reference this record rides under: for `Upsert`/`Delete` the
@@ -582,6 +584,7 @@ pub struct DocumentEvictedDocument {
 pub struct DocumentSyncRevision {
     pub generation: u64,
     pub event_id: Ulid,
+    #[serde(deserialize_with = "crate::id::stored_node")]
     pub actor: NodeId,
     pub updated_at_ms: u64,
 }
