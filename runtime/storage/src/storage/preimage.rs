@@ -84,10 +84,12 @@ impl FjallStorage {
         if self.usage_shadow.is_empty() {
             return Ok(());
         }
+        self.store.resolve_keyspace(USAGE_PREIMAGE_KEYSPACE)?;
         self.keep_values(&self.store.db.snapshot(), tx, rows)
     }
 
     /// Stages in `tx` the value each source row has in `state`, unless one is kept there already.
+    /// It runs within a commit, which must not create the keyspace of the kept values.
     pub(super) fn keep_values<'a>(
         &self,
         state: &impl Readable,
@@ -98,7 +100,8 @@ impl FjallStorage {
         let Some(first) = rows.next().filter(|_| !self.usage_shadow.is_empty()) else {
             return Ok(());
         };
-        let kept = self.store.resolve_keyspace(USAGE_PREIMAGE_KEYSPACE)?;
+        let kept = self.store.existing_keyspace(USAGE_PREIMAGE_KEYSPACE)?;
+        let kept = kept.ok_or_else(|| StorageError::KeyspaceError("no kept values".into()))?;
         for (key_space, key) in std::iter::once(first).chain(rows) {
             let row = tagged(key_space, key);
             if state.get(&kept, &row).map_err(read_error)?.is_some() {

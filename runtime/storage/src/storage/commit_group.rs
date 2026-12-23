@@ -11,6 +11,7 @@ use aruna_core::effects::{StorageEffect, StoragePriority};
 use aruna_core::errors::StorageError;
 use aruna_core::events::StorageEvent;
 use aruna_core::handle::CommitPart;
+use aruna_core::keyspaces::USAGE_PREIMAGE_KEYSPACE;
 use aruna_core::telemetry::duration_ms;
 use byteview::ByteView;
 use commonstorage::{Error, ErrorKind, WriteTransaction};
@@ -254,12 +255,21 @@ impl FjallStorage {
             .flat_map(|kept| std::mem::take(&mut kept.cached))
             .collect();
         self.cache.begin(&cached);
+        // A new keyspace is a commit of its own, which may not run within another one.
+        let preimages = match self.usage_shadow.is_empty() {
+            true => Ok(()),
+            false => (self.store.resolve_keyspace(USAGE_PREIMAGE_KEYSPACE)).map(drop),
+        };
         let durability = persist_mode(self.persist_policy);
         let outcomes = (self.store.db).commit_joined(txns, durability, |place, state, txn| {
             let kept = &mut kept[places[place]];
             let rows = kept.rows.iter().map(|(space, key)| (*space, key));
             let usage = std::mem::take(&mut kept.usage);
-            let written = (self.keep_values(state, txn, rows))
+            let ready = match kept.rows.is_empty() {
+                true => Ok(()),
+                false => preimages.clone(),
+            };
+            let written = (ready.and_then(|()| self.keep_values(state, txn, rows)))
                 .and_then(|()| self.stage_usage(state, usage, txn));
             written.map_err(|error| {
                 let refusal = Error::new(ErrorKind::Invalid, error.to_string());
