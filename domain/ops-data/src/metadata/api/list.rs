@@ -2,10 +2,12 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::effects::{Effect, EffectGroup, GroupForm};
+use aruna_core::errors::StorageReadError;
 use aruna_core::events::{GroupEvent, GroupResult};
 use aruna_core::metadata::api::{DocumentNodePage, DocumentPageRequest, ListPosition};
 use aruna_core::operation::{Operation, boxed_suboperation};
@@ -15,17 +17,25 @@ use super::export::{SummaryOperation, keep_summary};
 use super::fanout_types::{MetadataFanoutOperation, MetadataFanoutScope, fanout_bearer};
 use super::list_types::{
     ESTIMATE_MIN_LIMIT, ListVisibleRequest, ListVisibleResult, ListedMetadataDocument,
+    MetadataListOrder, effective_list_limit,
 };
 use super::node_fanout::{
     FanoutParts, NodeAsk, NodeCalls, NodeFanoutOperation, NodePart, child_part, peer_answer,
     peer_request,
 };
+use super::shard_page::{DocumentPageOperation, SummariesOperation};
 use super::{
+    AuthContext, AuthToken, DISTRIBUTED_QUERY_DEADLINE, Event, MetadataApiError, MetadataReadError,
+    MetadataRegistryRecord, MetadataTransportMessage, NodeId, QUERY_FANOUT_LIMIT, RealmId,
 };
+use crate::metadata::record_page::{list_order, position_of};
 use crate::metadata::record_reads::RecordMaterializedOperation;
 
 /// Records one page asks of a node at a time; a deep offset asks for several such pages.
 const NODE_PAGE_LIMIT: usize = 1_000;
+/// How often a listing asks for the next pages, besides those a full page needs, before it ends
+/// early and leaves the rest to the next request.
+const EXTRA_ROUNDS: usize = 8;
 /// Summaries asked of one node in one request.
 const SUMMARY_BATCH: usize = 50;
 
@@ -42,6 +52,8 @@ pub struct ListVisibleOperation {
     offset: usize,
     stage: ListStage,
     after: Option<ListPosition>,
+    rounds_left: usize,
+    next: Option<ListPosition>,
     skipped: usize,
     /// The records of the page, each with the node that listed it, if this one is on a network.
     selected: Vec<(Option<NodeId>, MetadataRegistryRecord)>,
@@ -90,10 +102,19 @@ impl ListVisibleOperation {
         (realm_id, local_node): (RealmId, Option<NodeId>),
         request: ListVisibleRequest,
     ) -> Self {
+        let limit = effective_list_limit(request.limit, request.auth.is_none());
+        let offset = request.offset.unwrap_or(0);
         Self {
             realm_id,
             local_node,
+            limit,
+            offset,
             stage: ListStage::Pages,
+            after: request.after,
+            request,
+            rounds_left: EXTRA_ROUNDS
+                .saturating_add(offset.saturating_add(limit) / NODE_PAGE_LIMIT),
+            next: None,
             skipped: 0,
             selected: Vec::new(),
             seen: HashSet::new(),
@@ -115,6 +136,7 @@ impl ListVisibleOperation {
             // Summary listings and recency listings must show documents whose projection has not
             // landed yet.
             pending: request.include_summary || request.order == MetadataListOrder::Recent,
+            count: self.counts(),
         };
         self.stage = ListStage::Pages;
         let caller = (self.realm_id, request.auth.clone());
@@ -133,10 +155,18 @@ impl ListVisibleOperation {
         Ok(Next::Call(IoCall::child(fanout)))
     }
 
+    /// Whether the next round is the first of a page that shows the total.
+    fn counts(&self) -> bool {
+        self.after.is_none() && self.limit >= ESTIMATE_MIN_LIMIT
+    }
+
     /// Takes the merged records up to the place every node listed to.
     fn merged(&mut self, parts: Vec<(Option<NodeId>, DocumentNodePage)>) -> ListTurn {
         let order = self.request.order;
+        if self.counts() {
+            self.total_estimate = parts.iter().map(|(_, page)| page.count).sum();
         }
+        let ends = parts.iter().filter_map(|(_, page)| page.end);
         let end = ends.min_by(|left, right| list_order(order, *left, *right));
         let mut records: Vec<_> = (parts.into_iter())
             .flat_map(|(node, page)| page.records.into_iter().map(move |record| (node, record)))
@@ -147,6 +177,10 @@ impl ListVisibleOperation {
         records.sort_by(|(_, left), (_, right)| {
             list_order(order, position_of(left), position_of(right))
         });
+        let mut records = records.into_iter();
+        while self.selected.len() < self.limit
+            && let Some((node, record)) = records.next()
+        {
             self.after = Some(position_of(&record));
             if !self.seen.insert(record.document_id) {
                 continue;
@@ -156,7 +190,21 @@ impl ListVisibleOperation {
                 false => self.selected.push((node, record)),
             }
         }
+        if self.selected.len() == self.limit {
+            let more = end.is_some() || records.next().is_some();
+            self.next = self.after.filter(|_| more);
+            return self.summaries();
         }
+        if end.is_none() {
+            return self.summaries();
+        }
+        self.after = end;
+        if self.rounds_left == 0 {
+            self.next = end;
+            return self.summaries();
+        }
+        self.rounds_left -= 1;
+        self.ask()
     }
 
     /// Asks the nodes that listed the records for their summaries.
@@ -257,6 +305,7 @@ impl ListVisibleOperation {
             total_returned,
             // Never report fewer than the page already discloses.
             total_estimate: (self.total_estimate).map(|estimate| estimate.max(total_returned)),
+            next: self.next,
             complete: self.complete,
         }
     }
@@ -381,6 +430,7 @@ mod call_tests {
     //! Drives the listing operations through their cache, page, child and group answers without I/O.
 
     use super::*;
+    use crate::metadata::api::GroupId;
     use crate::metadata::api::access::tests::realm;
     use crate::metadata::api::fanout_types::MetadataFanoutStats;
     use ulid::Ulid;
@@ -422,6 +472,7 @@ mod call_tests {
             path_prefix: None,
             include_summary: false,
             limit: None,
+            after: None,
             offset: None,
             order: MetadataListOrder::Created,
             auth: None,
@@ -434,7 +485,12 @@ mod call_tests {
     }
 
     fn node_page(documents: &[u64], more: bool) -> DocumentNodePage {
+        let records: Vec<_> = (documents.iter())
+            .map(|document| record(group(), *document))
+            .collect();
         DocumentNodePage {
+            end: records.last().map(position_of).filter(|_| more),
+            records,
             count: Some(documents.len()),
         }
     }
@@ -486,6 +542,43 @@ mod call_tests {
         assert_eq!(times(&page), vec![2, 3, 4]);
         assert!(page.complete);
         assert_eq!(page.total_estimate, None);
+        assert_eq!(page.next.map(|(_, id)| id.timestamp_ms()), Some(4));
+    }
+
+    // Nodes that look at many hidden documents answer empty pages. The listing goes on behind
+    // them a few times, then ends early and names the place for the next request.
+    #[test]
+    fn hidden_pages_bounded() {
+        let mut list = distributed(request(None));
+        let empty = |place: u64| DocumentNodePage {
+            end: Some((0, Ulid::from_parts(place, 3))),
+            ..DocumentNodePage::default()
+        };
+        for place in 1..=EXTRA_ROUNDS as u64 {
+            let pages = vec![empty(place), empty(place + 100)];
+            let turn = list.next(parts(pages, MetadataFanoutStats::default()));
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        }
+        let last = vec![empty(50), node_page(&[49, 60], false)];
+        let page = listed(list.next(parts(last, MetadataFanoutStats::default())));
+        assert_eq!(times(&page), vec![49], "60 waits behind the first node");
+        assert_eq!(page.next.map(|(_, id)| id.timestamp_ms()), Some(50));
+        assert_eq!(page.total_estimate, None, "no node could tell the total");
+    }
+
+    // The next request starts where the last page ended, whatever was created before it.
+    #[test]
+    fn cursor_resumes_listing() {
+        let after = Some((0, Ulid::from_parts(4, 3)));
+        let mut list = distributed(ListVisibleRequest {
+            after,
+            ..request(None)
+        });
+        assert_eq!(list.after, after);
+        let rest = vec![node_page(&[5], false)];
+        let page = listed(list.next(parts(rest, MetadataFanoutStats::default())));
+        assert_eq!((times(&page), page.next), (vec![5], None));
+        assert_eq!(page.total_estimate, None, "only the first page counts");
     }
 
     #[test]
