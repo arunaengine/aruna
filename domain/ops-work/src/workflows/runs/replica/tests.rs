@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, NetEffect};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
@@ -11,6 +11,7 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::protocol::{MetadataReadError, MetadataTransportMessage, decode_message};
 use aruna_core::operation::Operation;
+use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use aruna_core::structs::execution::workflow::{
     StoredWorkflowLanguage, ToolRecord, WorkflowRecord, WorkflowVersionRecord, tool_key,
     version_key,
@@ -1265,9 +1266,22 @@ fn resends_owed_copies() {
         vec![took],
         vec![took],
     ];
-    let rows = (runs.iter().zip(lacking))
+    let rows: Vec<_> = (runs.iter().zip(lacking))
         .map(|(run, peers)| (run_key(*run), owed(peers)))
         .collect();
+    let seen: std::collections::BTreeMap<_, _> = rows.iter().cloned().collect();
+    // Each row changes only while it is the one read; a newer copy writes its own.
+    let settle = |run: Ulid, left: Option<Vec<NodeId>>| {
+        let key = run_key(run);
+        let write = left.map(|peers| (RUN_DELIVERY_KEYSPACE, key.clone(), owed(peers)));
+        let settle = SettleRowsOperation::new(vec![SettledRow {
+            space: RUN_DELIVERY_KEYSPACE,
+            seen: seen[&key].clone(),
+            key,
+            write,
+        }]);
+        Next::Call(settle.into_call())
+    };
     let sent = |missed: Vec<NodeId>, unreached: Vec<NodeId>| {
         let report = SendReport {
             next_page: 0,
@@ -1278,11 +1292,9 @@ fn resends_owed_copies() {
     };
     let failed =
         |error: CatalogError| IoResult::Child(ChildOutcome::new(Err::<SendReport, _>(error)));
-    let kept = |run: Ulid, peers| {
-        let row = (RUN_DELIVERY_KEYSPACE, run_key(run), owed(peers));
-        Next::Call(IoCall::Write(vec![row]))
-    };
-    let gone = |run: Ulid| Next::Call(IoCall::Delete(vec![(RUN_DELIVERY_KEYSPACE, run_key(run))]));
+    let kept = |run: Ulid, peers| settle(run, Some(peers));
+    let gone = |run: Ulid| settle(run, None);
+    let settled = || IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
     let child =
         |next: Result<Next<()>, CatalogError>| matches!(next, Ok(Next::Call(IoCall::Child(_))));
     let mut resend = ResendOwedOperation::new(local);
@@ -1297,22 +1309,22 @@ fn resends_owed_copies() {
         kept(runs[0], vec![away])
     );
     // The second run owes only `away`, skipped in this pass; `refused` refuses the third run.
-    assert!(child(resend.next(IoResult::Done)));
+    assert!(child(resend.next(settled())));
     assert_eq!(
         resend.next(sent(vec![refused], Vec::new())).unwrap(),
         kept(runs[2], vec![refused])
     );
     // `refused` still gets the fourth run's copy and takes it.
-    assert!(child(resend.next(IoResult::Done)));
+    assert!(child(resend.next(settled())));
     assert_eq!(
         resend.next(sent(Vec::new(), Vec::new())).unwrap(),
         gone(runs[3])
     );
     // The fifth run was deleted meanwhile; the sixth has no resolved placement, so its row stays.
-    assert!(child(resend.next(IoResult::Done)));
+    assert!(child(resend.next(settled())));
     let deleted = failed(CatalogError::NotFound);
     assert_eq!(resend.next(deleted).unwrap(), gone(runs[4]));
-    assert!(child(resend.next(IoResult::Done)));
+    assert!(child(resend.next(settled())));
     let unresolved = failed(CatalogError::Unavailable("no placement".into()));
     assert_eq!(resend.next(unresolved).unwrap(), Next::Done(()));
 }

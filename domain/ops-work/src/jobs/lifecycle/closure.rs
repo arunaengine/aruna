@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use std::collections::{BTreeSet, VecDeque};
 use std::time::Duration;
 
@@ -303,6 +304,7 @@ impl Operation for SweepClosuresOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<usize>, IoError> {
         if std::mem::take(&mut self.deleting) {
+            result.child::<(), IoError>()??;
             return Ok(match self.after {
                 Some(_) => self.page(),
                 None => Next::Done(self.dropped),
@@ -318,11 +320,16 @@ impl Operation for SweepClosuresOperation {
         self.after = next;
         let expired: Vec<_> = (rows.into_iter())
             .filter(|(_, value)| closure_expired(value, self.now_ms))
-            .map(|(key, _)| (SUBMISSION_CLOSURE_KEYSPACE, key))
+            .map(|(key, seen)| SettledRow {
+                space: SUBMISSION_CLOSURE_KEYSPACE,
+                key,
+                seen,
+                write: None,
+            })
             .collect();
         self.dropped += expired.len();
         self.deleting = true;
-        Ok(Next::Call(IoCall::Delete(expired)))
+        Ok(Next::Call(SettleRowsOperation::new(expired).into_call()))
     }
 }
 
