@@ -15,7 +15,7 @@ use aruna_core::keyspaces::METADATA_ACTOR_KEYSPACE;
 use aruna_core::metadata::{
     MetadataActor, MetadataBatch, MetadataBatchSource, MetadataEffect, MetadataError, MetadataEvent,
 };
-use aruna_core::operation::{HoldScope, Operation};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{metadata_actor_entry, metadata_actor_key};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -346,6 +346,11 @@ impl Operation for RejectEditOperation {
 
     fn hold_scope(&self) -> Option<HoldScope> {
         Some(HoldScope::DocumentWrite(self.document_id))
+    }
+
+    /// Every change of the actor row runs under the hold.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
     }
 
     fn first(&mut self) -> Result<Next<bool>, IoError> {

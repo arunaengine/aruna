@@ -117,6 +117,11 @@ impl Operation for ProcessCleanupOperation {
     type Output = BlobCleanupOutcome;
     type Error = MigrationError;
 
+    /// Only the cleanup timer moves the cursor; a row goes only while it is the one that was read.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> DrainTurn {
         Ok(Next::Call(read_row(
             CLEANUP_CURSOR_KEYSPACE,
@@ -307,6 +312,11 @@ pub struct SweepUploadsOperation {
 impl Operation for SweepUploadsOperation {
     type Output = UploadSweepOutcome;
     type Error = MigrationError;
+
+    /// A receipt is stored once with its expiry, so a due one never gets a later time.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Turn<UploadSweepOutcome> {
         Ok(Next::Call(self.pages.call()))

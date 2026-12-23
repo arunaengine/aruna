@@ -289,6 +289,11 @@ impl Operation for ProjectEventsOperation {
     type Output = usize;
     type Error = MetadataProjectionError;
 
+    /// The commit child checks every row the plan rests on; markers belong to their event.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         if !self.started {
             self.now_ms = now_ms;
@@ -1146,6 +1151,11 @@ impl Operation for ProjectLoggedOperation {
     type Output = LoggedProjection;
     type Error = MetadataProjectionError;
 
+    /// A marker and its event are stored together, so a missing event never comes back.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> LoggedTurn {
         if self.targets.is_empty() {
             return Ok(Next::Done(LoggedProjection {
@@ -1273,6 +1283,11 @@ pub struct PendingProjectionResult {
 impl Operation for DrainProjectionOperation {
     type Output = PendingProjectionResult;
     type Error = MetadataProjectionError;
+
+    /// Only markers with a malformed key are deleted here, and nobody writes those.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> DrainTurn {
         self.page()

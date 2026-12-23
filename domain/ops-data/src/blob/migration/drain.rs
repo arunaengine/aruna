@@ -1161,6 +1161,11 @@ impl Operation for HandOverOperation {
     type Output = bool;
     type Error = MigrationError;
 
+    /// Only the migration timer writes the place; the queued work checks version and file again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Turn<bool> {
         Ok(Next::Call(routing_call(self.routing.clone(), &self.bucket)))
     }
@@ -1558,6 +1563,11 @@ enum AbandonStep {
 impl Operation for AbandonOperation {
     type Output = bool;
     type Error = MigrationError;
+
+    /// The queued release checks the file and its claims again before it deletes anything.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Turn<bool> {
         let stat = Effect::blob(BlobEffect::StatExternal {

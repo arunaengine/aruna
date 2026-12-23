@@ -157,6 +157,11 @@ impl Operation for ClearPrefixOperation {
     type Output = ();
     type Error = PurgeError;
 
+    /// A page is read again until none is left, so rows written meanwhile go too.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, PurgeError> {
         Ok(self.page())
     }
@@ -491,6 +496,11 @@ impl Operation for PurgeRangeOperation {
     type Output = (Purged, usize);
     type Error = PurgeError;
 
+    /// The cursor row belongs to the purge alone, and each step rechecks what it deletes.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }
@@ -787,6 +797,11 @@ enum ResumeState {
 impl Operation for DropResumeOperation {
     type Output = ();
     type Error = PurgeError;
+
+    /// The transfer ended, so nothing keeps rows to resume it any more.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, PurgeError> {
         let key = jobs_key(self.transfer_id);

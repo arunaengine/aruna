@@ -264,6 +264,11 @@ impl Operation for DeselectDocumentOperation {
         Some(HoldScope::DocumentWrite(self.document_id))
     }
 
+    /// Every change of the row happens under the hold.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<ReplicaRecord>, SelectionError> {
         Ok(Next::Call(read_call(self.document_id)))
     }

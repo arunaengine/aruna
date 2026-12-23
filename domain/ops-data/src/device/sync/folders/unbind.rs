@@ -11,7 +11,7 @@ use aruna_core::keyspaces::{
     NODE_STATE_KEYSPACE, S3_BUCKET_KEYSPACE, SYNC_BASE_KEYSPACE, SYNC_LOG_KEYSPACE,
     SYNC_UPLOAD_KEYSPACE, SYNCED_FOLDER_KEYSPACE,
 };
-use aruna_core::operation::{HoldScope, Operation};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
@@ -241,6 +241,11 @@ impl ClearRowsOperation {
 impl Operation for ClearRowsOperation {
     type Output = ();
     type Error = FolderError;
+
+    /// The folder unbinds under its pass scope, so nothing writes below its prefix any more.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, FolderError> {
         Ok(self.page())

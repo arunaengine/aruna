@@ -316,6 +316,11 @@ impl Operation for FinishDeleteOperation {
     type Output = bool;
     type Error = MigrationError;
 
+    /// A claim marked deleting is only ever finished, so its tombstone follows every answer.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Turn<bool> {
         if !self.file.has_blob {
             return Ok(Next::Done(false));
@@ -517,6 +522,11 @@ enum ClaimedStep {
 impl Operation for ReleaseClaimedOperation {
     type Output = Released;
     type Error = MigrationError;
+
+    /// Each mark must be stored and synced before the delete it announces is sent.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

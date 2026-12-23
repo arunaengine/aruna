@@ -487,6 +487,11 @@ impl Operation for ColdStartOperation {
     type Output = ColdStart;
     type Error = VfsError;
 
+    /// Runs alone when the node starts, before it serves files.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> ColdTurn {
         self.call(ColdStep::Boot, state_read(&[VfsKey::Boot])?)
     }

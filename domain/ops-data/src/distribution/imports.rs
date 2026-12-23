@@ -191,6 +191,11 @@ impl Operation for FencedImportsOperation {
     type Output = Vec<JobId>;
     type Error = ImportError;
 
+    /// Only the hand-over in the lifecycle pass writes the rows of a transfer.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<Vec<JobId>>, ImportError> {
         Ok(Next::Call(state_read(jobs_key(self.transfer_id))))
     }
@@ -380,6 +385,11 @@ enum FetchStep {
 impl Operation for FetchImportsOperation {
     type Output = bool;
     type Error = ImportError;
+
+    /// Only the lifecycle pass writes the row until this node coordinates the range.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Fetching {
         Ok(Next::Call(state_read(self.key())))

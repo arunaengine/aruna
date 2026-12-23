@@ -673,10 +673,11 @@ impl Operation for PutObjectOperation {
         }
     }
 
+    /// Before the publication only the intents of this write's own version change.
     fn transaction(&self) -> TransactionMode {
         match self.publishing {
             true => TransactionMode::Write,
-            false => TransactionMode::None,
+            false => TransactionMode::Separate,
         }
     }
 

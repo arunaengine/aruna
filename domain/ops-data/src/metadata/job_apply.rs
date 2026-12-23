@@ -29,7 +29,7 @@ use aruna_core::metadata::{
     MetadataMaterializationRecord, MetadataRawRevision, MetadataRequestDurability,
     ProfileValidationStatus, deterministic_materialization_actor,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::storage_entries::{
     document_job_key, materialization_job_key, profile_validation_entry,
 };
@@ -173,6 +173,11 @@ pub(super) struct MaterializedCreateEvent {
 impl Operation for MaterializationJobOperation {
     type Output = ProcessedMaterializationJob;
     type Error = MetadataMaterializationError;
+
+    /// The graph changes in between; the finish transaction judges the status again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
