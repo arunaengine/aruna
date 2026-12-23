@@ -302,6 +302,26 @@ fn job_run(status: Option<MaterializationStatusRecord>) -> MaterializationJobOpe
     run
 }
 
+// Only a create whose own status still waits skips the rows of an earlier graph. Whatever else the
+// status says, the graph may have left some.
+#[test]
+fn first_graph_known() {
+    let first = |status: Option<MaterializationStatusRecord>, event: &MetadataEventRecord| {
+        job_run(status).awaits_create(event)
+    };
+    let (create, mut merge) = (event(), event());
+    let pending = MaterializationStatusRecord::pending(&create, 1);
+    assert!(first(Some(pending.clone()), &create));
+    let newer = create_event(ids().0, Ulid::from_parts(32, 1), "newer");
+    let newer = MaterializationStatusRecord::pending(&newer, 1);
+    let done = materialization_success_status(&job(1), &create, None, 1);
+    for status in [None, Some(newer), Some(done)] {
+        assert!(!first(status, &create));
+    }
+    merge.payload = MetadataEventPayload::Checkpoint { snapshot: None };
+    assert!(!first(Some(pending), &merge));
+}
+
 /// The answer to the first read of a job: its event, no registry row and no deletion.
 fn found_event() -> IoResult {
     IoResult::Values(vec![None, Some(event_row()), None, None])

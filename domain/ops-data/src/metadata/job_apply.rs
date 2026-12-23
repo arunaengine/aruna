@@ -670,7 +670,7 @@ impl MaterializationJobOperation {
     }
 
     /// Whether the status still waits for this create, so that no graph of the document was stored.
-    fn awaits_create(&self, event: &MetadataEventRecord) -> bool {
+    pub(super) fn awaits_create(&self, event: &MetadataEventRecord) -> bool {
         event.is_create()
             && self.status.as_ref().is_some_and(|status| {
                 status.event_id == event.event_id
