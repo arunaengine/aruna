@@ -149,14 +149,19 @@ pub enum HoldScope {
     /// The admissions and reclaims of one distributed set on this node, so a range is never
     /// purged while the member takes it back.
     DistributionSet(ulid::Ulid),
+    /// Publishing this node's usage snapshots, so an older reading never replaces a newer one.
+    UsagePublish,
 }
 
 /// How the runner groups an operation's storage calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TransactionMode {
-    /// Each storage call runs on its own.
+    /// Each storage call runs on its own. The runner refuses a change of rows after a read.
     #[default]
     None,
+    /// Each storage call runs on its own although rows change after a read. Only for operations
+    /// that protect every such change in another way, which a comment at the mode names.
+    Separate,
     /// Every storage call runs in one write transaction, committed with the outcome and aborted
     /// on an error.
     Write,

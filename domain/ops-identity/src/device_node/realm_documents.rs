@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::rows::{outside_answer, outside_call};
+use aruna_core::rows::{HeldChange, outside_answer, outside_call};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::str::FromStr;
 use std::time::Duration;
@@ -159,6 +159,8 @@ pub struct FetchDocumentsOperation {
     asked: Option<NodeId>,
     selection: Selection,
     installed: bool,
+    /// The marker row as this attempt read it.
+    marker_row: Option<Value>,
     entropy: u128,
 }
 
@@ -225,7 +227,8 @@ impl Operation for FetchDocumentsOperation {
         match self.step {
             FetchStep::Config => self.configured(config_of(result)?),
             FetchStep::Marker => {
-                let marker = marker_of(outside_row(result));
+                self.marker_row = outside_row(result);
+                let marker = marker_of(self.marker_row.clone());
                 let plan = self.plan.as_mut().ok_or(IoError::Unfinished)?;
                 plan.marker = marker;
                 self.peers = plan.peers.clone().into();
@@ -238,7 +241,7 @@ impl Operation for FetchDocumentsOperation {
                 self.finish(installed, refused)
             }
             FetchStep::MarkBehind => {
-                result.done().ok();
+                result.child::<bool, IoError>()?.ok();
                 let refused = self.was_refused();
                 self.finish(false, refused)
             }
@@ -264,6 +267,7 @@ impl FetchDocumentsOperation {
             asked: None,
             selection: Selection::default(),
             installed: false,
+            marker_row: None,
             entropy: 0,
         }
     }
@@ -385,7 +389,8 @@ impl FetchDocumentsOperation {
                         behind: attempts,
                     };
                     self.step = FetchStep::MarkBehind;
-                    return Ok(Next::Call(marker_write(plan.realm_id, &marker)?));
+                    let seen = self.marker_row.take();
+                    return Ok(Next::Call(marker_write(plan.realm_id, seen, &marker)?));
                 }
                 warn!("Re-basing this device's realm marker on what its realm answers");
                 behind
@@ -1051,9 +1056,21 @@ fn refusal_count(row: Option<Value>) -> u32 {
         .map_or(0, u32::from_be_bytes)
 }
 
-fn marker_write(realm_id: RealmId, marker: &RealmMarker) -> Result<IoCall, IoError> {
+/// Stores the marker while the row still is `seen`, so an install that ended meanwhile keeps
+/// its newer one.
+fn marker_write(
+    realm_id: RealmId,
+    seen: Option<Value>,
+    marker: &RealmMarker,
+) -> Result<IoCall, IoError> {
     let bytes = postcard::to_allocvec(marker).map_err(|error| IoError::Codec(error.to_string()))?;
-    Ok(IoCall::Write(vec![marker_row(realm_id, bytes)]))
+    let (space, key, value) = marker_row(realm_id, bytes);
+    let change = HeldChange {
+        held: vec![(space, key.clone(), seen)],
+        writes: vec![(space, key, value)],
+        ..HeldChange::default()
+    };
+    Ok(change.into_call())
 }
 
 fn marker_row(realm_id: RealmId, bytes: Vec<u8>) -> (KeySpace, Key, Value) {

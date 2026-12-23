@@ -10,7 +10,7 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::metadata::{GraphLifecycleRecord, MetadataEventRecord, MetadataLifecycleRecord};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::repository::link::RepositoryLink;
 use aruna_core::rows::{read_row, values};
 use aruna_core::storage_entries::lifecycle_revision_change;
@@ -51,25 +51,12 @@ impl From<IoError> for AnnounceTopicError {
     }
 }
 
-/// Reads `document` and writes it to the sync outbox for `peers` with its revision change,
-/// then arms the outbox drain; a missing document has nothing to announce.
+/// Writes `document` to the sync outbox for `peers` with its revision change, then arms the
+/// outbox drain; a missing document has nothing to announce.
 #[derive(Debug, PartialEq)]
 pub struct AnnounceTopicOperation {
-    document: DocumentTarget,
-    local_node_id: NodeId,
-    peers: Vec<NodeId>,
-    placement: PlacementRef,
-    allow_genesis: bool,
-    /// The run's time, the revision of single-writer documents.
-    now_ms: u64,
-    phase: Phase,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Phase {
-    Reading,
-    Writing,
-    Scheduling,
+    announce: WriteAnnounceOperation,
+    scheduling: bool,
 }
 
 impl Operation for AnnounceTopicOperation {
@@ -77,44 +64,29 @@ impl Operation for AnnounceTopicOperation {
     type Error = AnnounceTopicError;
 
     fn first(&mut self) -> Result<Next<()>, AnnounceTopicError> {
-        let read = read_row(
-            self.document.storage_keyspace(),
-            self.document.storage_key(),
-        );
-        Ok(Next::Call(read))
+        let seed = self.announce.document.storage_key();
+        Ok(Next::Call(IoCall::retry(self.announce.clone(), &seed)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, AnnounceTopicError> {
-        match self.phase {
-            Phase::Reading => match values::<1>(result)? {
-                [Some(bytes)] => self.write_outbox(bytes),
-                [None] => Ok(Next::Done(())),
-            },
-            Phase::Writing => {
-                result.done()?;
-                self.phase = Phase::Scheduling;
-                let schedule = Box::new(schedule_drain_effect());
-                Ok(Next::Call(IoCall::Effect(schedule)))
+        if !self.scheduling {
+            if !result.child::<bool, AnnounceTopicError>()?? {
+                return Ok(Next::Done(()));
             }
-            Phase::Scheduling => {
-                let IoResult::Event(event) = result else {
-                    return Err(unexpected(result.label()));
-                };
-                match *event {
-                    Event::Task(TaskEvent::TimerScheduled { .. }) => Ok(Next::Done(())),
-                    Event::Task(TaskEvent::Error { message, .. }) => {
-                        Err(AnnounceTopicError::DocumentSync(format!(
-                            "durable document sync scheduling failed: {message}"
-                        )))
-                    }
-                    other => Err(unexpected(other.label())),
-                }
-            }
+            self.scheduling = true;
+            let schedule = Box::new(schedule_drain_effect());
+            return Ok(Next::Call(IoCall::Effect(schedule)));
         }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+        let IoResult::Event(event) = result else {
+            return Err(unexpected(result.label()));
+        };
+        match *event {
+            Event::Task(TaskEvent::TimerScheduled { .. }) => Ok(Next::Done(())),
+            Event::Task(TaskEvent::Error { message, .. }) => Err(AnnounceTopicError::DocumentSync(
+                format!("durable document sync scheduling failed: {message}"),
+            )),
+            other => Err(unexpected(other.label())),
+        }
     }
 }
 
@@ -127,17 +99,68 @@ impl AnnounceTopicOperation {
         allow_genesis: bool,
     ) -> Self {
         Self {
-            document,
-            local_node_id,
-            peers,
-            placement,
-            allow_genesis,
-            now_ms: 0,
-            phase: Phase::Reading,
+            announce: WriteAnnounceOperation {
+                document,
+                local_node_id,
+                peers,
+                placement,
+                allow_genesis,
+                now_ms: 0,
+                writing: false,
+            },
+            scheduling: false,
+        }
+    }
+}
+
+/// Reads the document and queues it in one transaction, so the newest revision is never
+/// announced with older bytes. Answers whether there was a document.
+#[derive(Clone, Debug, PartialEq)]
+struct WriteAnnounceOperation {
+    document: DocumentTarget,
+    local_node_id: NodeId,
+    peers: Vec<NodeId>,
+    placement: PlacementRef,
+    allow_genesis: bool,
+    /// The run's time, the revision of single-writer documents.
+    now_ms: u64,
+    writing: bool,
+}
+
+impl Operation for WriteAnnounceOperation {
+    type Output = bool;
+    type Error = AnnounceTopicError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<bool>, AnnounceTopicError> {
+        let read = read_row(
+            self.document.storage_keyspace(),
+            self.document.storage_key(),
+        );
+        Ok(Next::Call(read))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, AnnounceTopicError> {
+        if self.writing {
+            result.done()?;
+            return Ok(Next::Done(true));
+        }
+        match values::<1>(result)? {
+            [Some(bytes)] => self.write_outbox(bytes),
+            [None] => Ok(Next::Done(false)),
         }
     }
 
-    fn write_outbox(&mut self, bytes: Value) -> Result<Next<()>, AnnounceTopicError> {
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+}
+
+impl WriteAnnounceOperation {
+    fn write_outbox(&mut self, bytes: Value) -> Result<Next<bool>, AnnounceTopicError> {
         let bytes = bytes.to_vec();
         let change = self.document_upsert_change(&self.document, &bytes)?;
         // Announce only ever emits Upsert here, so the record mirrors the
@@ -152,7 +175,7 @@ impl AnnounceTopicOperation {
             self.allow_genesis,
         );
         let row = outbox_write_entry(&record).map_err(ConversionError::from)?;
-        self.phase = Phase::Writing;
+        self.writing = true;
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 
@@ -396,6 +419,9 @@ mod pure_tests {
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::types::GroupId;
     use aruna_core::user::id::UserId;
+    use aruna_runner::driver::drive_retry;
+    use aruna_runner::testing::{run_between, scan_prefix, test_context, write_entries};
+    use aruna_storage::storage::memory::MemoryStorage;
     use std::time::Duration;
 
     fn local_node_id() -> NodeId {
@@ -406,7 +432,18 @@ mod pure_tests {
         IoResult::Values(vec![value.map(Value::from)])
     }
 
-    fn written_record(next: Result<Next<()>, AnnounceTopicError>) -> DocumentOutboxRecord {
+    fn announce(
+        document: DocumentTarget,
+        local_node_id: NodeId,
+        peers: Vec<NodeId>,
+        placement: PlacementRef,
+        allow_genesis: bool,
+    ) -> WriteAnnounceOperation {
+        AnnounceTopicOperation::new(document, local_node_id, peers, placement, allow_genesis)
+            .announce
+    }
+
+    fn written_record(next: Result<Next<bool>, AnnounceTopicError>) -> DocumentOutboxRecord {
         let Ok(Next::Call(IoCall::Write(rows))) = next else {
             panic!("expected one outbox write");
         };
@@ -440,7 +477,7 @@ mod pure_tests {
             shard: 5,
         };
         for allow_genesis in [false, true] {
-            let mut operation = AnnounceTopicOperation::new(
+            let mut operation = announce(
                 document.clone(),
                 local_node_id(),
                 Vec::new(),
@@ -462,14 +499,7 @@ mod pure_tests {
             assert_eq!(actual, bytes);
             assert_eq!(change.kind, DocumentChangeKind::Upsert);
             assert_eq!(change.placement, placement);
-            let schedule = IoCall::Effect(Box::new(schedule_drain_effect()));
-            assert_eq!(operation.next(IoResult::Done), Ok(Next::Call(schedule)));
-            let scheduled = Event::Task(TaskEvent::TimerScheduled {
-                key: aruna_core::task::TaskKey::DrainSyncOutbox,
-                after: Duration::ZERO,
-            });
-            let scheduled = IoResult::Event(Box::new(scheduled));
-            assert_eq!(operation.next(scheduled), Ok(Next::Done(())));
+            assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(true)));
         }
     }
 
@@ -478,8 +508,7 @@ mod pure_tests {
         let realm_id = RealmId::from_bytes([2u8; 32]);
         let node_id = local_node_id();
         let document = DocumentTarget::NodeInfo { realm_id, node_id };
-        let mut operation =
-            AnnounceTopicOperation::new(document, node_id, Vec::new(), PlacementRef::NIL, false);
+        let mut operation = announce(document, node_id, Vec::new(), PlacementRef::NIL, false);
         operation.stamp(77);
         let record = written_record(operation.next(read(Some(b"info".to_vec()))));
         assert_eq!(record.outbox_id.timestamp_ms(), 77);
@@ -498,7 +527,7 @@ mod pure_tests {
         let node_id = local_node_id();
         let document = DocumentTarget::NodeInfo { realm_id, node_id };
         let outbox_id = |now_ms: u64, bytes: &[u8]| {
-            let mut operation = AnnounceTopicOperation::new(
+            let mut operation = announce(
                 document.clone(),
                 node_id,
                 Vec::new(),
@@ -516,14 +545,14 @@ mod pure_tests {
     #[test]
     fn missing_document_ends() {
         let (document, _) = lifecycle();
-        let mut operation = AnnounceTopicOperation::new(
+        let mut operation = announce(
             document,
             local_node_id(),
             Vec::new(),
             PlacementRef::NIL,
             true,
         );
-        assert_eq!(operation.next(read(None)), Ok(Next::Done(())));
+        assert_eq!(operation.next(read(None)), Ok(Next::Done(false)));
     }
 
     #[test]
@@ -541,7 +570,7 @@ mod pure_tests {
 
         for target in admin_targets {
             assert!(target.is_admin_document(), "misclassified {target:?}");
-            let mut operation = AnnounceTopicOperation::new(
+            let mut operation = announce(
                 target.clone(),
                 local_node_id(),
                 Vec::new(),
@@ -560,29 +589,75 @@ mod pure_tests {
         }
     }
 
+    // A queued document arms the drain; a missing one has nothing to announce.
     #[test]
-    fn refuses_bad_results() {
-        let (document, bytes) = lifecycle();
-        let mut operation = AnnounceTopicOperation::new(
-            document,
-            local_node_id(),
-            Vec::new(),
-            PlacementRef::NIL,
-            true,
-        );
-        assert!(matches!(
-            operation.next(IoResult::Done),
-            Err(AnnounceTopicError::Io(IoError::Unexpected { .. }))
-        ));
-        operation.next(read(Some(bytes))).unwrap();
-        operation.next(IoResult::Done).unwrap();
-        let refused = Event::Task(TaskEvent::Error {
+    fn queued_document_drains() {
+        let queued = |found: bool| {
+            let answer = Ok::<_, AnnounceTopicError>(found);
+            IoResult::Child(aruna_core::calls::ChildOutcome::new(answer))
+        };
+        let operation = || {
+            let (document, _) = lifecycle();
+            let placement = PlacementRef::NIL;
+            AnnounceTopicOperation::new(document, local_node_id(), Vec::new(), placement, true)
+        };
+        assert_eq!(operation().next(queued(false)), Ok(Next::Done(())));
+        let schedule = IoCall::Effect(Box::new(schedule_drain_effect()));
+        let mut scheduled = operation();
+        let armed = scheduled.next(queued(true));
+        assert_eq!(armed, Ok(Next::Call(schedule)));
+        let timer = Event::Task(TaskEvent::TimerScheduled {
+            key: aruna_core::task::TaskKey::DrainSyncOutbox,
+            after: Duration::ZERO,
+        });
+        let timer = IoResult::Event(Box::new(timer));
+        assert_eq!(scheduled.next(timer), Ok(Next::Done(())));
+
+        let mut refused = operation();
+        refused.next(queued(true)).unwrap();
+        let error = Event::Task(TaskEvent::Error {
             key: None,
             message: "no task handle".to_string(),
         });
         assert!(matches!(
-            operation.next(IoResult::Event(Box::new(refused))),
+            refused.next(IoResult::Event(Box::new(error))),
             Err(AnnounceTopicError::DocumentSync(_))
         ));
+        assert!(matches!(
+            operation().next(IoResult::Done),
+            Err(AnnounceTopicError::Io(IoError::Unexpected { .. }))
+        ));
+    }
+
+    // A document that changes while it is announced goes out as it is now, never as it was with
+    // the newer time of the announcement.
+    #[tokio::test]
+    async fn announces_newest_bytes() {
+        let (realm_id, node_id) = (RealmId::from_bytes([2u8; 32]), local_node_id());
+        let document = DocumentTarget::NodeInfo { realm_id, node_id };
+        let row = |bytes: &[u8]| {
+            let (space, key) = (document.storage_keyspace(), document.storage_key());
+            vec![(space, key, Value::from(bytes.to_vec()))]
+        };
+        for at in 0.. {
+            let storage = MemoryStorage::open();
+            write_entries(&storage, row(b"old")).await;
+            let context = test_context(storage.clone());
+            let placement = PlacementRef::NIL;
+            let queue = || announce(document.clone(), node_id, Vec::new(), placement, false);
+            let announced = drive_retry(queue, &context, b"announce");
+            let change = write_entries(&storage, row(b"new"));
+            let Some(announced) = run_between(&storage, at, announced, change).await else {
+                assert!(at > 0, "an announcement makes storage calls");
+                return;
+            };
+            assert_eq!(announced, Ok(true));
+            let queued = scan_prefix(&storage, SYNC_OUTBOX_KEYSPACE, b"").await;
+            let record: DocumentOutboxRecord = postcard::from_bytes(&queued[0].1).unwrap();
+            let DocumentOutboxEvent::Upsert { bytes, .. } = record.event else {
+                panic!("expected revisioned upsert");
+            };
+            assert_eq!(bytes, b"new", "at call {at}");
+        }
     }
 }

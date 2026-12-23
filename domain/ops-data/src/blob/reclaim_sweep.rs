@@ -12,7 +12,7 @@ use aruna_core::keyspaces::{
     STORAGE_BACKEND_KEYSPACE,
 };
 use aruna_core::operation::Operation;
-use aruna_core::rows::{PrefixPages, read_row};
+use aruna_core::rows::{PrefixPages, SettleRowsOperation, SettledRow, read_row};
 use aruna_core::structs::storage::blob::{ArchiveKey, BackendRef, BlobCleanupWork};
 use aruna_core::structs::storage::cleanup::{
     CleanupStrategy, ReclaimCandidate, ReclaimCandidateKey,
@@ -93,7 +93,8 @@ pub struct ReclaimSweepOperation {
     driven: usize,
     rows: VecDeque<(Key, Value)>,
     more: Option<Key>,
-    stale: Vec<Key>,
+    /// Rows to remove; one queued again meanwhile stays.
+    stale: Vec<SettledRow>,
     item: Option<SweepItem>,
     pending: PrefixPages,
 }
@@ -101,7 +102,7 @@ pub struct ReclaimSweepOperation {
 /// What the sweep looks at next, once the strategy of its backend is known.
 #[derive(Debug, PartialEq)]
 enum SweepItem {
-    Candidate(Key, ReclaimCandidateKey, ReclaimCandidate),
+    Candidate(SettledRow, ReclaimCandidateKey, ReclaimCandidate),
     Pending(ArchiveKey),
 }
 
@@ -134,7 +135,7 @@ impl Operation for ReclaimSweepOperation {
             SweepStep::Record(id) => self.record_read(id, result.value()?),
             SweepStep::Reclaim(cursor, backend) => self.reclaimed(cursor, backend, result.child()?),
             SweepStep::Stale => {
-                result.done()?;
+                result.child::<(), IoError>()??;
                 self.after_page()
             }
             SweepStep::Pending => {
@@ -183,20 +184,27 @@ impl ReclaimSweepOperation {
         self.call(SweepStep::Queue, page)
     }
 
-    fn drop_row(&mut self, key: Key) {
-        self.stale.push(key);
+    fn drop_row(&mut self, row: SettledRow) {
+        self.stale.push(row);
         self.outcome.dropped = self.outcome.dropped.saturating_add(1);
     }
 
     /// The next queued candidate, or the end of this page.
     fn next_candidate(&mut self) -> SweepTurn {
         while let Some((key, value)) = self.rows.pop_front() {
-            let Some((candidate, queued)) = decode_candidate(&key, &value) else {
-                self.drop_row(key);
+            let decoded = decode_candidate(&key, &value);
+            let row = SettledRow {
+                space: BLOB_RECLAIM_KEYSPACE,
+                key,
+                seen: value,
+                write: None,
+            };
+            let Some((candidate, queued)) = decoded else {
+                self.drop_row(row);
                 continue;
             };
             let backend = candidate.backend.clone();
-            self.item = Some(SweepItem::Candidate(key, candidate, queued));
+            self.item = Some(SweepItem::Candidate(row, candidate, queued));
             return self.with_strategy(&backend);
         }
         self.page_done()
@@ -230,8 +238,8 @@ impl ReclaimSweepOperation {
 
     fn strategy_known(&mut self, strategy: CleanupStrategy) -> SweepTurn {
         match self.item.take() {
-            Some(SweepItem::Candidate(key, candidate, queued)) => {
-                self.candidate_ready(key, candidate, queued, strategy)
+            Some(SweepItem::Candidate(row, candidate, queued)) => {
+                self.candidate_ready(row, candidate, queued, strategy)
             }
             Some(SweepItem::Pending(archive)) => {
                 // Retain keeps ownerless pending archives; only a reclaim grace frees them.
@@ -247,13 +255,13 @@ impl ReclaimSweepOperation {
 
     fn candidate_ready(
         &mut self,
-        key: Key,
+        row: SettledRow,
         candidate: ReclaimCandidateKey,
         queued: ReclaimCandidate,
         strategy: CleanupStrategy,
     ) -> SweepTurn {
         let Some(after) = strategy.grace() else {
-            self.drop_row(key);
+            self.drop_row(row);
             return self.next_candidate();
         };
         let due = queued.enqueued_at.checked_add(after);
@@ -265,7 +273,7 @@ impl ReclaimSweepOperation {
         let capped = self.driven >= RECLAIM_TICK_LIMIT;
         let backend = candidate.backend.clone();
         let reclaim = ReclaimBlobOperation::new(candidate, queued.enqueued_at, self.now);
-        let cursor = capped.then_some(key);
+        let cursor = capped.then_some(row.key);
         self.call(SweepStep::Reclaim(cursor, backend), IoCall::child(reclaim))
     }
 
@@ -303,10 +311,8 @@ impl ReclaimSweepOperation {
         if self.stale.is_empty() {
             return self.after_page();
         }
-        let deletes = (self.stale.drain(..))
-            .map(|key| (BLOB_RECLAIM_KEYSPACE, key))
-            .collect();
-        self.call(SweepStep::Stale, IoCall::Delete(deletes))
+        let settle = SettleRowsOperation::new(std::mem::take(&mut self.stale));
+        self.call(SweepStep::Stale, settle.into_call())
     }
 
     fn after_page(&mut self) -> SweepTurn {
@@ -572,6 +578,9 @@ fn cleanup_time(key: &Key) -> Option<SystemTime> {
 mod tests {
     use super::*;
     use aruna_core::structs::storage::format::EncodingClass;
+    use aruna_core::structs::storage::group_backend::GroupBackendKind;
+    use aruna_runner::driver::{DriverContext, drive};
+    use aruna_runner::testing::{assert_serial, write_entries};
 
     #[test]
     fn reclaim_retry_climbs() {
@@ -662,11 +671,49 @@ mod tests {
         operation.first().unwrap();
         let row = (Key::from(vec![1]), Value::from(vec![2]));
         let turn = operation.next(page(vec![row]));
-        let Ok(Next::Call(IoCall::Delete(deletes))) = turn else {
-            panic!("expected the stale row delete, got {turn:?}");
-        };
-        assert_eq!(deletes[0].0, BLOB_RECLAIM_KEYSPACE);
+        let settle = SettleRowsOperation::delete(BLOB_RECLAIM_KEYSPACE, vec![1], vec![2]);
+        assert_eq!(turn, Ok(Next::Call(settle.into_call())));
         assert_eq!(operation.outcome.dropped, 1);
+    }
+
+    // A copy queued again once its storage frees copies stays, also while a sweep that still
+    // knew the old strategy drops it.
+    #[tokio::test]
+    async fn requeued_copy_stays() {
+        let id = Ulid::from_bytes([5; 16]);
+        let key = ReclaimCandidateKey::new(BackendRef::Group(id), EncodingClass::Raw, [7; 32]);
+        let queued = |secs| {
+            let enqueued_at = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+            let candidate = ReclaimCandidate { enqueued_at };
+            let value = Value::from(candidate.to_bytes().unwrap());
+            (BLOB_RECLAIM_KEYSPACE, Key::from(key.to_bytes()), value)
+        };
+        let storage = GroupStorage {
+            backend_id: id,
+            group_id: Ulid::from_bytes([6; 16]),
+            name: "tenant".to_string(),
+            kind: GroupBackendKind::S3,
+            public_config: Default::default(),
+            created_at: SystemTime::UNIX_EPOCH,
+            updated_at: SystemTime::UNIX_EPOCH,
+            created_by: Default::default(),
+            disabled: false,
+            cleanup: CleanupStrategy::Reclaim {
+                after: Duration::from_secs(3600),
+            },
+        };
+        let sweep = async |context: DriverContext| {
+            drive(sweep(), &context).await.unwrap();
+        };
+        let requeue = async |context: DriverContext| {
+            let record = Value::from(storage.to_bytes().unwrap());
+            let rows = vec![
+                (STORAGE_BACKEND_KEYSPACE, backend_key(id), record),
+                queued(9),
+            ];
+            write_entries(&context.storage_handle, rows).await;
+        };
+        assert_serial(&[queued(0)], sweep, requeue).await;
     }
 
     // A backend the node does not configure keeps its rows; a retaining one drops them.
@@ -688,10 +735,8 @@ mod tests {
         operation.first().unwrap();
         let (gone, tape): ((Key, Value), (Key, Value)) = (row("gone"), row("tape"));
         let turn = operation.next(page(vec![gone, tape.clone()]));
-        let Ok(Next::Call(IoCall::Delete(deletes))) = turn else {
-            panic!("expected the retained row delete, got {turn:?}");
-        };
-        assert_eq!(deletes, vec![(BLOB_RECLAIM_KEYSPACE, tape.0)]);
+        let delete = SettleRowsOperation::delete(BLOB_RECLAIM_KEYSPACE, tape.0, tape.1);
+        assert_eq!(turn, Ok(Next::Call(delete.into_call())));
     }
 
     #[test]

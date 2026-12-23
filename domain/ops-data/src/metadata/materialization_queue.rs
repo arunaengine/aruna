@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::Duration;
 
@@ -1121,7 +1122,7 @@ enum LoadStage {
 struct GroupJobsOperation {
     document_id: Ulid,
     group: GroupJobs,
-    malformed: Vec<(&'static str, ByteView)>,
+    malformed: Vec<SettledRow>,
     stage: LoadStage,
 }
 
@@ -1151,7 +1152,12 @@ impl Operation for GroupJobsOperation {
                         Ok(_) => {}
                         Err(error) => {
                             warn!(error = %error, key = ?key.to_vec(), "Deleting malformed metadata materialization document job");
-                            self.malformed.push((DOCUMENT_JOB_KEYSPACE, key));
+                            self.malformed.push(SettledRow {
+                                space: DOCUMENT_JOB_KEYSPACE,
+                                key,
+                                seen: value,
+                                write: None,
+                            });
                         }
                     }
                 }
@@ -1162,11 +1168,11 @@ impl Operation for GroupJobsOperation {
                     return self.loaded();
                 }
                 self.stage = LoadStage::Delete;
-                let malformed = std::mem::take(&mut self.malformed);
-                Ok(Next::Call(IoCall::Delete(malformed)))
+                let settle = SettleRowsOperation::new(std::mem::take(&mut self.malformed));
+                Ok(Next::Call(settle.into_call()))
             }
             LoadStage::Delete => {
-                result.done()?;
+                result.child::<(), IoError>()??;
                 self.loaded()
             }
         }

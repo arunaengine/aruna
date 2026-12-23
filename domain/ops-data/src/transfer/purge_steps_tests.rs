@@ -6,6 +6,9 @@ use super::*;
 use crate::distribution::test_record::{binding, realm, record};
 use aruna_core::calls::ChildOutcome;
 use aruna_core::errors::StorageError;
+use aruna_core::structs::storage::blob::BackendRef;
+use aruna_core::structs::storage::format::StoredFormat;
+use aruna_runner::testing::{RowChanges, child_changes};
 
 fn target() -> PurgeTarget {
     let (snapshot, _) = record(true);
@@ -18,6 +21,24 @@ fn target() -> PurgeTarget {
         range_id: Ulid::from_bytes([3; 16]),
         lower: String::new(),
         upper: None,
+    }
+}
+
+fn location(size: u64) -> BackendLocation {
+    BackendLocation {
+        backend: BackendRef::node_default(),
+        storage_class: None,
+        root: "/data".to_string(),
+        storage_bucket: "hidden".to_string(),
+        backend_path: "_on_use/kept".to_string(),
+        ulid: Ulid::nil(),
+        format: StoredFormat::default(),
+        created_by: Default::default(),
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        staging: false,
+        partial: false,
+        blob_size: size,
+        hashes: Default::default(),
     }
 }
 
@@ -90,6 +111,27 @@ fn absent_copies_stop() {
     cached.first().unwrap();
     let absent = IoResult::Values(vec![None, None]);
     assert_eq!(cached.next(absent), Ok(Next::Done(())));
+}
+
+// An attachment stored again since it was read stays, and the newer one is dropped instead.
+#[test]
+fn newer_attachment_read() {
+    let mut drop = DropAttachmentOperation::new(Ulid::nil(), Ulid::nil());
+    drop.first().unwrap();
+    let stored = |size| {
+        let attachment = Attachment {
+            blake3: [1; 32],
+            location: location(size),
+        };
+        Value::from(attachment.to_bytes().unwrap())
+    };
+    let Ok(Next::Call(delete)) = drop.next(IoResult::Values(vec![Some(stored(1))])) else {
+        panic!("expected the delete");
+    };
+    let changes = child_changes(delete, |_| Some(stored(2)));
+    assert_eq!(changes, RowChanges::default());
+    let again = drop.next(child(Ok::<_, IoError>(false)));
+    assert!(matches!(again, Ok(Next::Call(IoCall::Read(_)))));
 }
 
 // Without an account the page's rows go and no counter moves.
@@ -215,6 +257,12 @@ fn clear_set(clearing: Option<DistributionBinding>) -> ClearSetOperation {
 #[test]
 fn replacement_ends_clear() {
     let mut clear = clear_set(None);
+    let hold = HoldScope::DistributionSet(target().binding.set_id);
+    assert_eq!(
+        clear.hold_scope(),
+        Some(hold),
+        "no admission binds it meanwhile"
+    );
     clear.first().unwrap();
     assert!(is_child(clear.next(no_row())));
     let cursor = clear.cursor_row();

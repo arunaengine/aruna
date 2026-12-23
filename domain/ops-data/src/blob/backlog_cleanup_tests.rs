@@ -7,9 +7,13 @@ use super::{
     ProcessCleanupOperation, ReconcileTargetOperation, RowOutcome,
 };
 use crate::blob::migration::shared::MigrationError;
+use crate::blob::release::{DELETING, DropClaimsOperation};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
-use aruna_core::keyspaces::{BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, UPLOAD_KEYSPACE};
+use aruna_core::keyspaces::{
+    BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, CLAIM_INDEX_KEYSPACE, DELETE_CLAIM_KEYSPACE,
+    RENAMED_ROW_KEYSPACE, UPLOAD_KEYSPACE,
+};
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobCleanupWork, BlobLocationKey, WriteOwner,
@@ -19,8 +23,10 @@ use aruna_core::structs::storage::format::StoredFormat;
 use aruna_core::structs::storage::multipart::{
     BackendUpload, MultipartUpload, MultipartUploadStatus,
 };
+use aruna_core::types::Key;
 use aruna_core::user::id::UserId;
-use aruna_runner::driver::{DriverContext, drive, node_routing};
+use aruna_runner::driver::{DriverContext, drive, drive_retry, node_routing};
+use aruna_runner::testing::{assert_serial, write_entries};
 use aruna_storage::scan::iter_prefix_page;
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
@@ -840,4 +846,51 @@ fn sweep_reaches_later() {
         Some(Ulid::from_parts(CLEANUP_PAGE_SIZE as u64, 1))
     );
     assert_eq!(sweep.outcome.failed, CLEANUP_PAGE_SIZE);
+}
+
+// Work queued again under the key of a row whose work ends is not deleted with it.
+#[tokio::test]
+async fn requeued_work_stays() {
+    let work = |rule: &[u8]| {
+        BlobCleanupWork::DropRows {
+            key_space: RENAMED_ROW_KEYSPACE.to_string(),
+            prefix: rule.to_vec(),
+        }
+        .to_bytes()
+        .unwrap()
+    };
+    let queued = |rule: &[u8]| {
+        let key = b"rule".to_vec().into();
+        (BLOB_CLEANUP_KEYSPACE, key, work(rule).into())
+    };
+    let moved = |key: &[u8]| (RENAMED_ROW_KEYSPACE, key.to_vec().into(), vec![1].into());
+    let rows = [queued(b"a/"), moved(b"b/1")];
+    let clean = async |context: DriverContext| {
+        process_cleanup_batch(&context).await.unwrap();
+    };
+    let requeue = async |context: DriverContext| {
+        write_entries(&context.storage_handle, vec![queued(b"b/")]).await;
+    };
+    assert_serial(&rows, clean, requeue).await;
+}
+
+// A delete that is sent while the claims of its rule are dropped keeps its mark.
+#[tokio::test]
+async fn sent_delete_stays() {
+    let import_id = Ulid::from_bytes([7; 16]);
+    let claim: Key = b"claim".to_vec().into();
+    let index = [&import_id.to_bytes()[..], b"claim"].concat().into();
+    let marked = |mark: &[u8]| (DELETE_CLAIM_KEYSPACE, claim.clone(), mark.to_vec().into());
+    let rows = [
+        marked(b"held"),
+        (CLAIM_INDEX_KEYSPACE, index, vec![].into()),
+    ];
+    let drop = async |context: DriverContext| {
+        let drop = || DropClaimsOperation::new(import_id);
+        drive_retry(drop, &context, b"claims").await.unwrap();
+    };
+    let send = async |context: DriverContext| {
+        write_entries(&context.storage_handle, vec![marked(DELETING)]).await;
+    };
+    assert_serial(&rows, drop, send).await;
 }

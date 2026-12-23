@@ -7,7 +7,7 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::document::DocumentTarget;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{NODE_STATE_KEYSPACE, PROMOTED_KEY_ROW};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::types::Value;
 use byteview::ByteView;
@@ -88,6 +88,10 @@ impl ServePromotionOperation {
 impl Operation for ServePromotionOperation {
     type Output = PromotionAnswer;
     type Error = MetadataReadError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 
     fn first(&mut self) -> Result<Next<PromotionAnswer>, MetadataReadError> {
         let config = DocumentTarget::RealmConfig {

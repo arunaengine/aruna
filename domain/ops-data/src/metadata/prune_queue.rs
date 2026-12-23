@@ -12,7 +12,7 @@ use aruna_core::keyspaces::{
     DATA_LINK_KEYSPACE, DOCUMENT_IRI_KEYSPACE, DOCUMENT_LINK_KEYSPACE, IRI_INDEX_KEYSPACE,
 };
 use aruna_core::metadata::{GraphLifecycleRecord, GraphPruneRecord, MetadataEffect, MetadataError};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::repository::link::{link_change_entry, schedule_drain};
 use aruna_core::repository::remote::NodeScope;
 use aruna_core::rows::{
@@ -114,6 +114,11 @@ enum IndexStage {
 impl Operation for DeletedIndexOperation {
     type Output = ();
     type Error = MetadataError;
+
+    /// A deleted document never comes back, so nothing writes its rows again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, MetadataError> {
         self.scan()

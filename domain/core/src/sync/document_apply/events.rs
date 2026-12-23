@@ -828,14 +828,16 @@ pub(super) fn family_target(target: &DocumentTarget) -> bool {
     )
 }
 
-/// Documents written as they arrive need no transaction; every other family fences its write.
+/// Documents written as they arrive need no transaction, and a Git row never changes under its
+/// key; every other family fences its write.
 fn event_mode(target: &DocumentTarget) -> TransactionMode {
     match target {
-        DocumentTarget::NodeUsage { .. }
-        | DocumentTarget::WatchInterest { .. }
-        | DocumentTarget::NodeInfo { .. }
-        | DocumentTarget::GitRecord { .. }
-        | DocumentTarget::GitPack { .. } => TransactionMode::None,
+        DocumentTarget::NodeUsage { .. } | DocumentTarget::WatchInterest { .. } => {
+            TransactionMode::None
+        }
+        DocumentTarget::GitRecord { .. } | DocumentTarget::GitPack { .. } => {
+            TransactionMode::Separate
+        }
         _ => TransactionMode::Write,
     }
 }

@@ -209,7 +209,7 @@ fn attempts_are_bounded() {
 }
 
 fn verifying(co_holders: Vec<NodeId>) -> VerifyShardOperation {
-    let mut operation = VerifyShardOperation::new(realm(), placement(), co_holders);
+    let mut operation = VerifyShardOperation::new((node(1), realm()), placement(), co_holders);
     operation.stamp(5);
     assert!(matches!(called(operation.first()), IoCall::Read(_)));
     operation
@@ -224,7 +224,7 @@ fn marked() -> IoResult {
 }
 
 fn marker_written() -> IoResult {
-    child(Ok::<(), IoError>(()))
+    child(Ok::<_, IoError>(true))
 }
 
 #[test]
@@ -295,7 +295,7 @@ fn failed_marker_verified() {
     let mut operation = with_holder();
     let converged = Some((node(2), [1u8; 32]));
     operation.next(child(Ok::<_, IoError>(converged))).unwrap();
-    let failed = child(Err::<(), _>(IoError::Conflict));
+    let failed = child(Err::<bool, _>(IoError::Conflict));
     assert_eq!(
         operation.next(failed),
         Ok(Next::Done(ShardVerdict::Verified))
@@ -317,11 +317,23 @@ fn marker_row_written() {
         verified_at_ms: 5,
     };
     let key = verification_key(realm(), &placement());
-    let mut operation = MarkVerifiedOperation {
-        key: key.clone(),
-        record: record.clone(),
+    let marking = |nodes: &[NodeId]| {
+        let mut operation = MarkVerifiedOperation {
+            node_id: node(1),
+            realm_id: realm(),
+            record: record.clone(),
+            marked: false,
+        };
+        assert_eq!(operation.transaction(), TransactionMode::Write);
+        operation.first().unwrap();
+        let config = postcard::to_allocvec(&config(nodes)).unwrap();
+        let turn = operation.next(IoResult::Values(vec![Some(config.into())]));
+        (operation, turn)
     };
-    let IoCall::Write(rows) = called(operation.first()) else {
+    // This node left the shard while it was verified, so no marker stays behind.
+    assert_eq!(marking(&[node(2)]).1, Ok(Next::Done(false)));
+    let (mut operation, turn) = marking(&[node(1), node(2)]);
+    let IoCall::Write(rows) = called(turn) else {
         panic!("expected the marker write");
     };
     assert_eq!(rows[0].0, SHARD_VERIFICATION_KEYSPACE);
@@ -330,7 +342,7 @@ fn marker_row_written() {
         postcard::from_bytes::<ShardVerificationRecord>(&rows[0].2).unwrap(),
         record
     );
-    assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(())));
+    assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(true)));
 }
 
 #[test]

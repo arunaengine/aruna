@@ -1,12 +1,14 @@
 //! Builds driver contexts, raw storage, graph, bucket and access rows, a local net config, a frozen
-//! clock and an RO-Crate import job record for the tests of the drivers, the operations and the node.
+//! clock and an import job record for tests, and runs one operation between the calls of another.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::HashMap;
+use std::future::Future;
 
 use aruna_blob::blob::BlobHandler;
-use aruna_core::effects::StorageEffect;
+use aruna_core::calls::IoCall;
+use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::egress::EgressPolicy;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
@@ -34,6 +36,7 @@ use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use aruna_rdf_graph::GraphHandle;
 use aruna_scheduler::{InboundTaskHandler, TaskHandle};
 use aruna_storage::storage::handle::StorageHandle;
+use aruna_storage::storage::memory::MemoryStorage;
 use byteview::ByteView;
 use ulid::Ulid;
 
@@ -139,7 +142,112 @@ pub fn temp_context() -> (tempfile::TempDir, DriverContext) {
 
 /// A storage-only driver context on a fresh in-memory store.
 pub fn memory_context() -> DriverContext {
-    test_context(aruna_storage::storage::memory::MemoryStorage::open())
+    test_context(MemoryStorage::open())
+}
+
+/// The deletes and writes a child asks for in its transaction while `read` answers its reads.
+pub fn child_changes(call: IoCall, read: impl Fn(&ByteView) -> Option<ByteView>) -> RowChanges {
+    let IoCall::Child(mut child) = call else {
+        panic!("expected a child, got {call:?}");
+    };
+    let mut changes = RowChanges::default();
+    let mut effects = child.start();
+    while let Some(Effect::Storage(effect)) = effects.pop() {
+        let answer = match effect {
+            StorageEffect::StartTransaction { .. } => StorageEvent::TransactionStarted {
+                txn_id: Ulid::from_parts(1, 1),
+            },
+            StorageEffect::BatchRead { reads, .. } => StorageEvent::BatchReadResult {
+                values: (reads.into_iter())
+                    .map(|(_, key)| (key.clone(), read(&key)))
+                    .collect(),
+            },
+            StorageEffect::BatchDelete { deletes, .. } => {
+                changes.deletes.extend(deletes);
+                let entries = Vec::new();
+                StorageEvent::BatchDeleteResult { entries }
+            }
+            StorageEffect::BatchWrite { writes, .. } => {
+                changes.writes.extend(writes);
+                let entries = Vec::new();
+                StorageEvent::BatchWriteResult { entries }
+            }
+            _ => break,
+        };
+        effects = child.step(Event::Storage(answer));
+    }
+    changes
+}
+
+/// What [`child_changes`] saw.
+#[derive(Debug, Default, PartialEq)]
+pub struct RowChanges {
+    pub deletes: Vec<(&'static str, ByteView)>,
+    pub writes: Vec<(&'static str, ByteView, ByteView)>,
+}
+
+/// Runs `one` and, right before its storage call `at`, all of `two`. `None` when `one` ended
+/// before that call, so `two` never ran.
+pub async fn run_between<T>(
+    storage: &StorageHandle,
+    at: usize,
+    one: impl Future<Output = T>,
+    two: impl Future<Output = ()>,
+) -> Option<T> {
+    let pause = MemoryStorage::pause(storage, at);
+    let mut one = std::pin::pin!(one);
+    tokio::select! {
+        biased;
+        _ = &mut one => return None,
+        () = pause.reached() => {}
+    }
+    two.await;
+    pause.resume();
+    Some(one.await)
+}
+
+/// Panics unless `one` and `two` leave the rows of one of their two orders wherever all of `two`
+/// runs between two storage calls of `one`. Neither may write its time or a new id.
+pub async fn assert_serial(
+    rows: &[(&'static str, ByteView, ByteView)],
+    one: impl AsyncFn(DriverContext),
+    two: impl AsyncFn(DriverContext),
+) {
+    let seeded = async || {
+        let storage = MemoryStorage::open();
+        write_entries(&storage, rows.to_vec()).await;
+        storage
+    };
+    let mut orders = Vec::new();
+    for first in [true, false] {
+        let storage = seeded().await;
+        let context = || test_context(storage.clone());
+        match first {
+            true => {
+                one(context()).await;
+                two(context()).await;
+            }
+            false => {
+                two(context()).await;
+                one(context()).await;
+            }
+        }
+        orders.push(MemoryStorage::rows(&storage));
+    }
+    for at in 0.. {
+        let storage = seeded().await;
+        let context = || test_context(storage.clone());
+        let ran = run_between(&storage, at, one(context()), two(context())).await;
+        if ran.is_none() {
+            assert!(at > 0, "the first operation makes no storage call");
+            return;
+        }
+        let left = MemoryStorage::rows(&storage);
+        assert!(
+            orders.contains(&left),
+            "at call {at} the rows are {left:?}, not one of {orders:?}"
+        );
+    }
 }
 
 /// Writes one value outside a transaction; panics on any other answer.

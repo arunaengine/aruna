@@ -7,7 +7,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{read_row, values};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::handle_allocation::HandleAllocationCursor;
@@ -122,6 +122,10 @@ impl AllocateHandleOperation {
 impl Operation for AllocateHandleOperation {
     type Output = AllocatedHandle;
     type Error = HandleAllocationError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 
     fn first(&mut self) -> Result<Next<AllocatedHandle>, HandleAllocationError> {
         let key = allocation_cursor_key(&self.realm_id);

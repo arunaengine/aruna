@@ -470,6 +470,8 @@ pub struct CallRun<P: Operation> {
     operation: P,
     mode: TransactionMode,
     txn_id: Option<TxnId>,
+    /// Whether the run read rows; without a transaction no change of rows may follow.
+    read: bool,
     conflicted: bool,
     state: State<P::Output, P::Error>,
 }
@@ -578,6 +580,7 @@ impl<P: Operation> CallRun<P> {
             mode: operation.transaction(),
             operation,
             txn_id: None,
+            read: false,
             conflicted: false,
             state: State::Created,
         }
@@ -620,7 +623,32 @@ impl<P: Operation> CallRun<P> {
         self.txn_id.filter(|_| in_mode(call, self.mode))
     }
 
+    /// The refusal of a call that changes rows after this run read some without a transaction:
+    /// what it read may have changed since. A release build only warns.
+    fn unprotected(&mut self, call: &mut IoCall) -> Option<IoError> {
+        if self.mode != TransactionMode::None {
+            return None;
+        }
+        let access = RowAccess::of(call);
+        let late = self.read && access.changes;
+        self.read |= access.reads;
+        if !late {
+            return None;
+        }
+        let expected = "a transaction or `TransactionMode::Separate` around reads and changes";
+        let error = unexpected(expected, "a change of rows after a read");
+        if cfg!(debug_assertions) {
+            return Some(error);
+        }
+        let operation = type_name::<P>();
+        warn!(operation, %error, "An operation changes rows on stale reads");
+        None
+    }
+
     fn request(&mut self, mut call: IoCall) -> Effects {
+        if let Some(error) = self.unprotected(&mut call) {
+            return self.fail_io(error);
+        }
         if self.txn_id.is_some()
             && let Some(got) = forbidden_in_txn(&call, self.mode)
         {
@@ -642,7 +670,13 @@ impl<P: Operation> CallRun<P> {
     /// Hands a window member to the operation; a call it returns joins the window.
     fn member(&mut self, event: GroupEvent) -> Effects {
         self.state = State::Waiting(Wait::Window);
-        match self.operation.next(IoResult::Group(event)) {
+        let mut turn = self.operation.next(IoResult::Group(event));
+        if let Ok(Next::Call(call)) = &mut turn
+            && let Some(error) = self.unprotected(call)
+        {
+            return self.fail_io(error);
+        }
+        match turn {
             Ok(Next::Wait) => smallvec![],
             // A window group returned from a member adds all its members to the open window.
             Ok(Next::Call(IoCall::Group(EffectGroup {
@@ -964,6 +998,60 @@ fn empty_result(call: &IoCall) -> Option<IoResult> {
     }
 }
 
+/// Whether a call reads or changes rows outside a transaction it names itself. The members of a
+/// group run at the same time, so none of them follows another.
+#[derive(Clone, Copy, Debug, Default)]
+struct RowAccess {
+    reads: bool,
+    changes: bool,
+}
+
+impl RowAccess {
+    fn of(call: &mut IoCall) -> Self {
+        let (reads, changes) = match call {
+            IoCall::Read(_) | IoCall::Page { .. } => (true, false),
+            IoCall::Write(_)
+            | IoCall::Delete(_)
+            | IoCall::AddUsage { .. }
+            | IoCall::AddCounters { .. } => (false, true),
+            IoCall::Effect(effect) => return Self::of_effect(effect),
+            IoCall::Group(group) => {
+                let members = group.members.iter_mut().map(Self::of_effect);
+                return members.fold(Self::default(), |all, one| Self {
+                    reads: all.reads || one.reads,
+                    changes: all.changes || one.changes,
+                });
+            }
+            IoCall::Sync | IoCall::Child(_) | IoCall::Delay(_) => (false, false),
+        };
+        Self { reads, changes }
+    }
+
+    fn of_effect(effect: &mut Effect) -> Self {
+        let Effect::Storage(storage) = effect else {
+            return Self::default();
+        };
+        let reads = reads_rows(storage);
+        let alone = storage.txn_slot().is_some_and(|slot| slot.is_none());
+        Self {
+            reads: alone && reads,
+            changes: alone && !reads,
+        }
+    }
+}
+
+fn reads_rows(storage: &StorageEffect) -> bool {
+    matches!(
+        storage,
+        StorageEffect::Read { .. }
+            | StorageEffect::BatchRead { .. }
+            | StorageEffect::Iter { .. }
+            | StorageEffect::IterRange { .. }
+            | StorageEffect::Last { .. }
+            | StorageEffect::VaultRead { .. }
+    )
+}
+
 /// Slow external effects refused while a storage transaction is open; blob and staging-source
 /// calls only in a write transaction, as snapshot reads stream both.
 fn forbidden_effect(effect: &Effect, mode: TransactionMode) -> Option<&'static str> {
@@ -1003,7 +1091,7 @@ fn forbidden_in_txn(call: &IoCall, mode: TransactionMode) -> Option<&'static str
 /// effect that takes a transaction id and names none; a snapshot takes only reads.
 fn in_mode(call: &mut IoCall, mode: TransactionMode) -> bool {
     let snapshot = match mode {
-        TransactionMode::None => return false,
+        TransactionMode::None | TransactionMode::Separate => return false,
         TransactionMode::Write => false,
         TransactionMode::ReadSnapshot | TransactionMode::UsageRebuild => true,
     };
@@ -1015,15 +1103,7 @@ fn in_mode(call: &mut IoCall, mode: TransactionMode) -> bool {
         | IoCall::AddCounters { .. } => !snapshot,
         IoCall::Effect(effect) => match effect.as_mut() {
             Effect::Storage(storage) => {
-                let reads = matches!(
-                    storage,
-                    StorageEffect::Read { .. }
-                        | StorageEffect::BatchRead { .. }
-                        | StorageEffect::Iter { .. }
-                        | StorageEffect::IterRange { .. }
-                        | StorageEffect::Last { .. }
-                        | StorageEffect::VaultRead { .. }
-                );
+                let reads = reads_rows(storage);
                 (reads || !snapshot) && storage.txn_slot().is_some_and(|slot| slot.is_none())
             }
             _ => false,

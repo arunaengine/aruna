@@ -4,12 +4,28 @@
 
 use aruna_core::calls::ChildOutcome;
 use aruna_core::id::NodeId;
+use aruna_core::row_plan::PlanOperation;
 use aruna_core::structs::execution::source_access::SourceEntryKind;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::user::id::UserId;
 use byteview::ByteView;
 
 use super::*;
+use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::assert_serial;
+
+/// The row of an offer of `group`.
+fn offered(group: u8) -> (&'static str, Key, Value) {
+    let record = OfferedDirectory {
+        bucket: "offer".to_string(),
+        group_id: Ulid::from_bytes([group; 16]),
+        root: "/data".to_string(),
+        created_at: SystemTime::UNIX_EPOCH,
+        created_by: input().user_id,
+    };
+    let value = Value::from(record.to_bytes().unwrap());
+    (OFFERED_DIRECTORY_KEYSPACE, offer_key("offer"), value)
+}
 
 fn input() -> OfferDirectoryInput {
     let realm_id = RealmId::from_bytes([7; 32]);
@@ -191,4 +207,55 @@ fn withdraw_needs_offer() {
     withdraw.first().unwrap();
     let answer = withdraw.next(IoResult::Values(vec![None]));
     assert_eq!(answer, Err(OfferError::NotOffered("offer".to_string())));
+}
+
+// An offer withdrawn while it is registered again does not come back under its old terms.
+#[tokio::test]
+async fn withdrawn_offer_gone() {
+    let register = async |context: DriverContext| {
+        // Without its offer the bucket is an ordinary one, which refuses the registration.
+        let _ = drive(RegisterBucketOperation::new(input()), &context).await;
+    };
+    let info = BucketInfo {
+        group_id: input().group_id,
+        created_at: SystemTime::UNIX_EPOCH,
+        created_by: input().user_id,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Compression::Off,
+        distribution: None,
+    };
+    let bucket = info.to_bytes().unwrap().into();
+    let rows = [offered(9), (S3_BUCKET_KEYSPACE, offer_key("offer"), bucket)];
+    let withdraw = async |context: DriverContext| {
+        let change = HeldChange {
+            deletes: vec![(OFFERED_DIRECTORY_KEYSPACE, offer_key("offer"))],
+            ..HeldChange::default()
+        };
+        drive(PlanOperation::new(change), &context).await.unwrap();
+    };
+    assert_serial(&rows, register, withdraw).await;
+}
+
+// A withdrawal that lost its offer row to another offer reads the group of the new one.
+#[test]
+fn replaced_offer_reread() {
+    let offer = input();
+    let mut withdraw = withdraw_offer(WithdrawOfferInput {
+        bucket: offer.bucket,
+        realm_id: offer.realm_id,
+        node_id: offer.node_id,
+        user_id: offer.user_id,
+    });
+    let read = withdraw.first().unwrap();
+    let deleted = withdraw.next(IoResult::Values(vec![Some(offered(9).2)]));
+    assert!(matches!(deleted, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(withdraw.next(child(Ok::<_, IoError>(false))), Ok(read));
+    withdraw
+        .next(IoResult::Values(vec![Some(offered(8).2)]))
+        .unwrap();
+    withdraw.next(child(Ok::<_, IoError>(true))).unwrap();
+    assert_eq!(withdraw.group_id, Some(Ulid::from_bytes([8; 16])));
 }

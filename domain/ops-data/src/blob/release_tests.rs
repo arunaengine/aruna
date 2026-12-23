@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use aruna_core::calls::ChildOutcome;
 use aruna_core::keyspaces::PATHS_INDEX_KEYSPACE;
 use aruna_core::structs::checksum::HASH_BLAKE3;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::format::{EncodingClass, StoredFormat, StoredLayout};
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::{RowChanges, child_changes};
 use aruna_storage::storage::memory::MemoryStorage;
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -136,6 +138,28 @@ fn tombstone_ends_release() {
     assert!(matches!(release.first(), Ok(Next::Call(IoCall::Read(_)))));
     let answer = IoResult::Values(vec![Some(Value::from(TOMBSTONE.to_vec()))]);
     assert_eq!(release.next(answer), Ok(Next::Done(true)));
+}
+
+// A claim another release completed since it was read keeps its tombstone.
+#[test]
+fn late_tombstone_stays() {
+    let file = ReleaseFile {
+        location: old(),
+        import_id: IMPORT,
+        version_id: VERSION,
+        version: "v1".to_string(),
+        has_blob: true,
+    };
+    let mut release = ReleaseRenamedOperation::new(file);
+    release.first().unwrap();
+    let turn = release.next(IoResult::Values(vec![None]));
+    let Ok(Next::Call(claim)) = turn else {
+        panic!("expected the claim");
+    };
+    let completed = child_changes(claim, |_| Some(Value::from(TOMBSTONE.to_vec())));
+    assert_eq!(completed, RowChanges::default());
+    let changed = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(false)));
+    assert_eq!(release.next(changed), Ok(Next::Done(false)));
 }
 
 #[test]

@@ -18,7 +18,7 @@ use aruna_core::node::state::{
     DEPARTURE_KEY, DrainState, DrainStateError, DrainStateOperation, NodeInfoError,
     ReadInfoOperation, SetDrainOperation,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::encoded_row;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::node_info::{
@@ -427,6 +427,11 @@ impl Operation for DepartureStateOperation {
     type Output = bool;
     type Error = InfoFlowError;
 
+    /// The report is only a note for people; the revision checks the stored flags again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<bool>, InfoFlowError> {
         Ok(Next::Call(row_call(self.node_id)))
     }
@@ -563,9 +568,8 @@ impl Operation for OperatorDrainOperation {
     type Error = InfoFlowError;
 
     fn first(&mut self) -> Result<Next<bool>, InfoFlowError> {
-        Ok(Next::Call(IoCall::child(SetDrainOperation::new(
-            self.draining,
-        ))))
+        let flag = SetDrainOperation::new(self.draining);
+        Ok(Next::Call(IoCall::retry(flag, b"operator-drain")))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, InfoFlowError> {

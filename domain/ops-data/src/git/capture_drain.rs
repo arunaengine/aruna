@@ -10,7 +10,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageReadError;
 use aruna_core::git::{CaptureMark, GitNode};
 use aruna_core::keyspaces::MATERIALIZATION_CAPTURE_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::{Key, Value};
 use byteview::ByteView;
@@ -57,6 +57,11 @@ type Turn = Result<Next<Option<Duration>>, IoError>;
 impl Operation for CaptureDrainOperation {
     type Output = Option<Duration>;
     type Error = IoError;
+
+    /// A mark has its own sequence and is written once; a failed snapshot keeps it.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Turn {
         self.page()

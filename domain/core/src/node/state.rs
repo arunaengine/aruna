@@ -8,7 +8,7 @@ use crate::calls::{IoCall, IoError, IoResult, Next};
 use crate::compute::quota::ComputeDepartureReport;
 use crate::id::NodeId;
 use crate::keyspaces::{COMPUTE_DEPARTURE_KEYSPACE, NODE_INFO_KEYSPACE};
-use crate::operation::Operation;
+use crate::operation::{Operation, TransactionMode};
 use crate::rows::values;
 use crate::structs::storage::node_info::{NodeInfoDocument, NodeUrls, node_info_key};
 use crate::types::{Key, KeySpace, Value};
@@ -144,6 +144,11 @@ impl Operation for InstallInfoOperation {
     type Output = ();
     type Error = NodeInfoError;
 
+    /// A fetched document replaces its row whole; the read only skips equal ones.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, NodeInfoError> {
         let reads = info_reads(self.documents.iter().map(|document| document.node_id));
         Ok(Next::Call(IoCall::Read(reads)))
@@ -266,7 +271,7 @@ impl Operation for DrainStateOperation {
 
 /// Sets or clears the operator drain flag; clearing it also deletes a restore mark. True when a
 /// row changed; a matching flag without a mark to delete writes nothing.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SetDrainOperation {
     draining: bool,
     writing: bool,
@@ -291,6 +296,10 @@ fn drain_row() -> (KeySpace, Key) {
 impl Operation for SetDrainOperation {
     type Output = bool;
     type Error = IoError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 
     fn first(&mut self) -> Result<Next<bool>, IoError> {
         Ok(Next::Call(IoCall::Read(vec![drain_row(), restored_row()])))

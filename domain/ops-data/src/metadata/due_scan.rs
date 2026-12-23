@@ -6,14 +6,14 @@ use super::{
     MATERIALIZATION_PAGE_SIZE, MaterializationTurn, MetadataMaterializationError, decode_status,
     event_read, job_superseded, logged_event, merges, sidecar_read, status_read,
 };
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageError;
 use aruna_core::keyspaces::{
     DOCUMENT_JOB_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
 };
 use aruna_core::metadata::{MetadataEventRecord, MetadataMaterializationRecord};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::values;
+use aruna_core::rows::{HeldChange, values};
 use aruna_core::storage_entries::{document_job_key, materialization_job_key};
 use aruna_core::types::{Key, Value};
 use byteview::ByteView;
@@ -65,7 +65,7 @@ impl Operation for JobsExistOperation {
                 };
                 let key = key.to_vec();
                 let Some((due_at_ms, document_id, event_id)) = job_key_parts(&key) else {
-                    return self.remove(vec![global_row(key)]);
+                    return self.remove(Vec::new(), vec![global_row(key)]);
                 };
                 self.stage = ExistStage::Sidecar(key, due_at_ms);
                 Ok(Next::Call(IoCall::Read(vec![sidecar_read(
@@ -75,6 +75,11 @@ impl Operation for JobsExistOperation {
             }
             ExistStage::Sidecar(key, due_at_ms) => {
                 let value = result.value()?;
+                let sidecar = job_key_target(&key).map(|(document_id, event_id)| {
+                    let (space, key) = sidecar_read(document_id, event_id);
+                    (space, key, value.clone())
+                });
+                let held = sidecar.into_iter().collect();
                 let job = value
                     .map(|value| postcard::from_bytes::<MetadataMaterializationRecord>(&value));
                 match job {
@@ -92,9 +97,9 @@ impl Operation for JobsExistOperation {
                             sidecar_read(document_id, event_id)
                         });
                         let deletes = sidecar.into_iter().chain([global_row(key)]).collect();
-                        self.remove(deletes)
+                        self.remove(held, deletes)
                     }
-                    _ => self.remove(vec![global_row(key)]),
+                    _ => self.remove(held, vec![global_row(key)]),
                 }
             }
             ExistStage::Live(key, job) => {
@@ -122,10 +127,11 @@ impl Operation for JobsExistOperation {
                 pruned(result)?;
                 self.advance()
             }
-            ExistStage::Removed => {
-                result.done()?;
-                self.advance()
-            }
+            // A job row written again meanwhile is a live job.
+            ExistStage::Removed => match result.child::<bool, IoError>()?? {
+                true => self.advance(),
+                false => Ok(Next::Done(true)),
+            },
         }
     }
 }
@@ -155,12 +161,19 @@ impl JobsExistOperation {
         }
     }
 
+    /// Deletes stale rows only while the job row read for them, `held`, is unchanged.
     pub(super) fn remove(
         &mut self,
+        held: Vec<(&'static str, Key, Option<Value>)>,
         deletes: Vec<(&'static str, ByteView)>,
     ) -> MaterializationTurn<bool> {
         self.stage = ExistStage::Removed;
-        Ok(Next::Call(IoCall::Delete(deletes)))
+        let change = HeldChange {
+            held,
+            deletes,
+            ..HeldChange::default()
+        };
+        Ok(Next::Call(change.into_call()))
     }
 }
 

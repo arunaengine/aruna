@@ -38,6 +38,8 @@ use aruna_core::metadata::{
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::repository::link::schedule_drain;
+use aruna_core::rows::HeldChange;
+use aruna_core::rows::SettleRowsOperation;
 use aruna_core::storage_entries::{
     capture_key, create_event_entry, dead_letter_entry, dead_letter_key, document_job_entry,
     document_job_key, document_job_prefix, materialization_job_key, materialization_status_entry,
@@ -237,12 +239,10 @@ fn load_drops_malformed() {
     let key = Key::from(sidecar_key());
     let rows = vec![(key.clone(), Value::from(vec![1, 2, 3]))];
     let deleted = load.next(IoResult::Page { rows, next: None });
-    let delete = vec![(DOCUMENT_JOB_KEYSPACE, key)];
-    assert_eq!(deleted, Ok(Next::Call(IoCall::Delete(delete))));
-    assert_eq!(
-        load.next(IoResult::Done),
-        Ok(Next::Done(GroupJobs::default()))
-    );
+    let delete = SettleRowsOperation::delete(DOCUMENT_JOB_KEYSPACE, key, vec![1, 2, 3]);
+    assert_eq!(deleted, Ok(Next::Call(delete.into_call())));
+    let settled = child(Ok::<_, IoError>(()));
+    assert_eq!(load.next(settled), Ok(Next::Done(GroupJobs::default())));
 }
 
 #[test]
@@ -790,9 +790,9 @@ fn sweep_drops_malformed() {
     let key = Key::from(vec![7]);
     let rows = vec![(key.clone(), Value::from(vec![1, 2, 3]))];
     let deleted = sweep.next(IoResult::Page { rows, next: None });
-    let delete = vec![(DEAD_LETTER_KEYSPACE, key)];
-    assert_eq!(deleted, Ok(Next::Call(IoCall::Delete(delete))));
-    assert_eq!(sweep.next(IoResult::Done), Ok(Next::Done(0)));
+    let delete = SettleRowsOperation::delete(DEAD_LETTER_KEYSPACE, key, vec![1, 2, 3]);
+    assert_eq!(deleted, Ok(Next::Call(delete.into_call())));
+    assert_eq!(sweep.next(child(Ok::<_, IoError>(()))), Ok(Next::Done(0)));
 }
 
 #[test]
@@ -828,7 +828,11 @@ fn exists_drops_malformed() {
     probe.first().unwrap();
     let rows = vec![(Key::from(vec![0]), Value::from(Vec::new()))];
     let removed = probe.next(IoResult::Page { rows, next: None });
-    let delete = vec![global_row(vec![0])];
-    assert_eq!(removed, Ok(Next::Call(IoCall::Delete(delete))));
-    assert_eq!(probe.next(IoResult::Done), Ok(Next::Done(false)));
+    let change = HeldChange {
+        deletes: vec![global_row(vec![0])],
+        ..HeldChange::default()
+    };
+    assert_eq!(removed, Ok(Next::Call(change.into_call())));
+    let done = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(true)));
+    assert_eq!(probe.next(done), Ok(Next::Done(false)));
 }

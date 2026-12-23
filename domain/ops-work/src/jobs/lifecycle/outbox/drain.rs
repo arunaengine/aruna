@@ -11,9 +11,9 @@ use aruna_core::effects::JobRecordFrame;
 use aruna_core::entropy::shuffle;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{FAMILY_OUTBOX_KEYSPACE, FAMILY_RECORD_KEYSPACE, NODE_STATE_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::{holds_placement, retained_departing_holder, try_resolve_holders};
-use aruna_core::rows::{SettleRowsOperation, SettledRow};
+use aruna_core::rows::{HeldChange, SettleRowsOperation, SettledRow};
 use aruna_core::structs::execution::job::family::{
     ExpiryReason, JobFamilyRecord, JobRecordEnvelope, JobRecordKey, JobRecordKind, LogicalJobSpec,
 };
@@ -50,6 +50,8 @@ pub struct DrainOutboxOperation {
     now_ms: u64,
     entropy: u128,
     realm: Option<Box<RealmConfigDocument>>,
+    /// The realm config row as it was read.
+    config_row: Option<Value>,
     /// Entries never offered before this pass, with the rows as read.
     fresh: BTreeMap<Key, Value>,
     /// Reads the search for them has spent.
@@ -99,6 +101,11 @@ impl Operation for DrainOutboxOperation {
     type Output = bool;
     type Error = LifecycleError;
 
+    /// Only the drain moves the cursor; an entry changes only while it is the one read.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }
@@ -118,7 +125,8 @@ impl Operation for DrainOutboxOperation {
     fn next(&mut self, result: IoResult) -> Step {
         match std::mem::replace(&mut self.phase, Phase::WriteCursor) {
             Phase::Config => {
-                let realm = single(result)?.map(|value| RealmConfigDocument::from_bytes(&value));
+                self.config_row = single(result)?;
+                let realm = (self.config_row.as_deref()).map(RealmConfigDocument::from_bytes);
                 match realm {
                     Some(Ok(realm)) => {
                         let queue = QueueFamiliesOperation::new(&realm, self.local, self.now_ms);
@@ -177,10 +185,11 @@ impl Operation for DrainOutboxOperation {
                 Some(frame) => self.offer(key, frame),
                 None => self.keep_entry(key),
             },
-            Phase::Clear => match result {
-                IoResult::Done => self.next_entry(),
-                _ => Err(unfit("outbox delete")),
-            },
+            // With a config that changed meanwhile the entry stays for the next pass.
+            Phase::Clear => {
+                result.child::<bool, IoError>()??;
+                self.next_entry()
+            }
             Phase::Marked => {
                 result.child::<(), IoError>()??;
                 self.next_entry()
@@ -288,6 +297,7 @@ impl DrainOutboxOperation {
             now_ms: 0,
             entropy: 0,
             realm: None,
+            config_row: None,
             fresh: BTreeMap::new(),
             searched: 0,
             away: BTreeSet::new(),
@@ -393,10 +403,16 @@ impl DrainOutboxOperation {
             .collect();
         if holders.is_empty() {
             self.phase = Phase::Clear;
-            return Ok(Next::Call(IoCall::Delete(vec![(
-                FAMILY_OUTBOX_KEYSPACE,
-                key,
-            )])));
+            let config = DocumentTarget::RealmConfig {
+                realm_id: self.realm_id,
+            };
+            let (space, row) = (config.storage_keyspace(), config.storage_key());
+            let change = HeldChange {
+                held: vec![(space, row, self.config_row.clone())],
+                deletes: vec![(FAMILY_OUTBOX_KEYSPACE, key)],
+                ..HeldChange::default()
+            };
+            return Ok(Next::Call(change.into_call()));
         }
         let launch = launch_key(frame.envelope());
         let config = PublishRecordConfig {

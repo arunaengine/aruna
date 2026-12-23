@@ -686,6 +686,7 @@ impl StorageHandle {
         if let Some(memory) = &self.memory {
             // One yield per effect lets joined futures interleave as they do on the worker queue.
             tokio::task::yield_now().await;
+            memory.wait_turn().await;
             let event = self.dispatch_memory(memory, effect);
             return match memory.ended() {
                 true => std::future::pending().await,

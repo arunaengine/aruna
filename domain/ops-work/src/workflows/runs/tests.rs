@@ -16,7 +16,7 @@ use aruna_core::keyspaces::{
     APPLETS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, REALM_CONFIG_KEYSPACE, RUN_EVENT_KEYSPACE,
     RUN_LOG_KEYSPACE, WORKFLOW_CRATE_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::{
     InputMode, InputSelection, InputSource, OutputDestination, WORKFLOW_RUN_TAG, WORKFLOW_TASK_TAG,
@@ -1012,6 +1012,10 @@ struct FirstPage {
 impl Operation for FirstPage {
     type Output = ();
     type Error = CatalogError;
+
+    fn transaction(&self) -> TransactionMode {
+        self.delete.transaction()
+    }
 
     fn first(&mut self) -> Result<Next<()>, CatalogError> {
         self.delete.first()

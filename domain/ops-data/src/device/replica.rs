@@ -8,7 +8,7 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::errors::ConversionError;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{DEVICE_GRAPH_KEYSPACE, DEVICE_REPLICA_KEYSPACE};
-use aruna_core::operation::{HoldScope, Operation};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::{GroupId, Key, Value};
@@ -264,6 +264,11 @@ impl Operation for DeselectDocumentOperation {
         Some(HoldScope::DocumentWrite(self.document_id))
     }
 
+    /// Every change of the row happens under the hold.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<ReplicaRecord>, SelectionError> {
         Ok(Next::Call(read_call(self.document_id)))
     }
@@ -309,6 +314,15 @@ impl TrackCreatedOperation {
 impl Operation for TrackCreatedOperation {
     type Output = ();
     type Error = SelectionError;
+
+    /// Every change of the row happens under this hold, such as an edit counted onto it.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::DocumentWrite(self.replica.document_id))
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, SelectionError> {
         Ok(Next::Call(read_call(self.replica.document_id)))
@@ -654,6 +668,7 @@ mod pure_tests {
         expected.origin = ReplicaOrigin::Device;
         expected.state = ReplicaState::LocalOnly;
         let mut track = make();
+        assert_eq!(track.hold_scope(), Some(HoldScope::DocumentWrite(id)));
         assert_eq!(track.first(), Ok(Next::Call(read_call(id))));
         let write = IoCall::Write(vec![replica_entry(&expected).unwrap()]);
         assert_eq!(track.next(stored(None)), Ok(Next::Call(write)));

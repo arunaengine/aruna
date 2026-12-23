@@ -1259,7 +1259,8 @@ fn event_rejects_document() {
             change: change(DocumentChangeKind::Upsert, PlacementRef::NIL),
         },
     };
-    assert_eq!(plan.transaction(), TransactionMode::None);
+    // This node may store a newer info of its own between the read and the write.
+    assert_eq!(plan.transaction(), TransactionMode::Write);
     let ran = run(plan, &nothing());
     assert!(ran.unchanged());
     assert!(matches!(ran.output(), ApplyOutcome::Rejected(_)));

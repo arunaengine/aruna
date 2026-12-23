@@ -8,7 +8,7 @@ use super::{
     status_obsoletes_job, status_read,
 };
 use aruna_core::backoff::capped_backoff;
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageError;
 use aruna_core::keyspaces::DEAD_LETTER_KEYSPACE;
 use aruna_core::metadata::{
@@ -16,7 +16,7 @@ use aruna_core::metadata::{
     MetadataMaterializationRecord,
 };
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::values;
+use aruna_core::rows::{SettleRowsOperation, values};
 use aruna_core::storage_entries::{
     dead_letter_key, document_job_entry, materialization_job_entry, materialization_status_entry,
 };
@@ -80,8 +80,8 @@ impl RequeueParkedOperation {
             let Ok(dead_letter) = postcard::from_bytes::<DeadLetterRecord>(&value) else {
                 warn!(key = ?key.to_vec(), "Deleting malformed metadata materialization dead letter");
                 self.stage = RequeueStage::Malformed;
-                let delete = (DEAD_LETTER_KEYSPACE, key);
-                return Ok(Next::Call(IoCall::Delete(vec![delete])));
+                let settle = SettleRowsOperation::delete(DEAD_LETTER_KEYSPACE, key, value);
+                return Ok(Next::Call(settle.into_call()));
             };
             if dead_letter.requeue_at_ms > self.due_ms {
                 continue;
@@ -131,7 +131,7 @@ impl Operation for RequeueParkedOperation {
                 self.rows = rows.into();
                 self.next = next;
             }
-            RequeueStage::Malformed => result.done()?,
+            RequeueStage::Malformed => result.child::<(), IoError>()??,
             RequeueStage::Requeue(document_id, event_id) => {
                 match result.child::<bool, MetadataMaterializationError>()? {
                     Ok(true) => self.requeued = self.requeued.saturating_add(1),

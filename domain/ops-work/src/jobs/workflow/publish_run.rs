@@ -9,7 +9,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::RUN_PUBLISH_KEYSPACE;
 use aruna_core::metadata::AuthToken;
-use aruna_core::operation::{HoldScope, Operation};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::JobPayload;
@@ -136,6 +136,11 @@ type PublishTurn = Result<Next<PublishedRun>, PublishRunError>;
 impl Operation for PublishRunOperation {
     type Output = PublishedRun;
     type Error = PublishRunError;
+
+    /// The held scope owns the publish row, and copies are pulled in between.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn hold_scope(&self) -> Option<HoldScope> {
         Some(HoldScope::RunPublish)

@@ -4,12 +4,14 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::structs::execution::job::family::SubmissionId;
+use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::InputContent;
 use aruna_core::structs::identity::auth::SessionKind;
 use aruna_core::structs::identity::realm::{RealmNode, RealmNodeKind};
 use aruna_core::structs::storage::read_grant::{GrantScope, ReadGrant};
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_runner::driver::drive;
+use aruna_runner::testing::{RowChanges, child_changes};
 use serde_json::json;
 
 use super::super::tests::{Runs, child, runs};
@@ -240,4 +242,26 @@ fn granted(runs: &Runs, holder: NodeId, session: Option<SessionRef>) -> Precaptu
             grant: Some(grant),
         },
     }
+}
+
+// A run whose job was refused goes with its key, unless a repeat queued it meanwhile.
+#[test]
+fn queued_run_stays() {
+    let record = super::super::tests::sample_run();
+    let key = Key::from(b"key".to_vec());
+    let drop = || drop_run(&record, Some(key.clone())).unwrap();
+    let stored = ByteView::from(record.to_bytes().unwrap());
+    let dropped = child_changes(drop(), |_| Some(stored.clone())).deletes;
+    let spaces: Vec<_> = dropped.iter().map(|(space, _)| *space).collect();
+    let expected = [
+        WORKFLOW_RUN_KEYSPACE,
+        RUN_EVENT_KEYSPACE,
+        RUN_IDEMPOTENCY_KEYSPACE,
+    ];
+    assert_eq!(spaces, expected);
+    let mut queued = record.clone();
+    queued.parent_job_id = Some(JobId::from_bytes([8; 16]));
+    let queued = ByteView::from(queued.to_bytes().unwrap());
+    let kept = child_changes(drop(), |_| Some(queued.clone()));
+    assert_eq!(kept, RowChanges::default());
 }

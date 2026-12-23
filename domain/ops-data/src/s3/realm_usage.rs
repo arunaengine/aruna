@@ -9,7 +9,7 @@ use aruna_core::document::DocumentTarget;
 use aruna_core::errors::ConversionError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{NODE_STATS_KEYSPACE, REALM_CONFIG_KEYSPACE, USAGE_STATS_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::usage::{
     NodeUsageSnapshot, SUMMARY_GLOBAL_KEY, USAGE_GLOBAL_PREFIX, UsageCounterError, UsageCounters,
@@ -96,6 +96,11 @@ impl Operation for RealmUsageOperation {
     /// One total per scope, in scope order.
     type Output = Vec<RealmUsage>;
     type Error = RealmUsageError;
+
+    /// The summary is a view of counters that change all the time; each refresh writes it anew.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Turn {
         let Some(realm_id) = self.realm_id else {

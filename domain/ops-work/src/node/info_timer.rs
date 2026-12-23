@@ -9,7 +9,7 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
 use aruna_core::node::facts::NodeFacts;
 use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, decode_floor, encode_floor};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::types::{Key, KeySpace, Value};
 use tracing::warn;
@@ -96,6 +96,11 @@ impl InfoTimerOperation {
 impl Operation for InfoTimerOperation {
     type Output = TimerPlan;
     type Error = IoError;
+
+    /// The floor must be synced before a heartbeat names a sequence above it.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<TimerPlan>, IoError> {
         if self.step == Step::Floor {

@@ -31,7 +31,7 @@ use aruna_core::managed_copy::{
     CopyRequest, serve_reads, split_serve_reads, validate_registration,
 };
 use aruna_core::native_reference::NATIVE_RELATIONSHIP_ID;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::replication_protocol::{
     MaterializedBlobInfo, MultipartObjectMetadata, VersionReplicationManifest,
     VersionReplicationMessage, VersionReplicationRequest,
@@ -264,6 +264,11 @@ enum ReplicateObjectState {
 impl Operation for ReplicateObjectOperation {
     type Output = ReplicationSuboperationResult;
     type Error = ReplicateObjectError;
+
+    /// The row notes what the target applied; a stale note only repeats a transfer.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> ObjectTurn {
         self.read_version()

@@ -98,8 +98,9 @@ impl RowPlan for OutboxPagePlan {
         Ok(Planned::changes(batch, deletes, Vec::new()))
     }
 
+    /// A record is stored once under its key, so the rows read are the rows deleted.
     fn transaction(&self) -> TransactionMode {
-        TransactionMode::None
+        TransactionMode::Separate
     }
 }
 
@@ -118,8 +119,9 @@ impl RowPlan for DeleteOutboxPlan {
         Ok(Planned::changes((), deletes, Vec::new()))
     }
 
+    /// A record is stored once under its key, so the rows read are the rows deleted.
     fn transaction(&self) -> TransactionMode {
-        TransactionMode::None
+        TransactionMode::Separate
     }
 }
 

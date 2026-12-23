@@ -14,8 +14,8 @@ use aruna_core::keyspaces::{
     JOB_KEYSPACE, PENDING_LOCATION_KEYSPACE, RECEIPT_EXPIRY_KEYSPACE, RENAMED_ROW_KEYSPACE,
     STORAGE_BACKEND_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE,
 };
-use aruna_core::operation::Operation;
-use aruna_core::rows::{PrefixPages, outside_call, read_row};
+use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::rows::{PrefixPages, SettleRowsOperation, SettledRow, outside_call, read_row};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::execution::job::local::{JobRecord, decode_job_record, job_record_key};
@@ -89,14 +89,15 @@ pub struct UploadSweepOutcome {
 }
 
 /// Pages through the whole queue so persistently failing rows cannot starve the rows behind
-/// them, deleting each page's completed rows before the next fetch.
+/// them, deleting each page's completed rows before the next fetch. A row replaced while its work
+/// ran names newer work and stays.
 #[derive(Debug, PartialEq)]
 pub struct ProcessCleanupOperation {
     node: CleanupNode,
     step: DrainStep,
     outcome: BlobCleanupOutcome,
     rows: VecDeque<(Key, Value)>,
-    done: Vec<(&'static str, Key)>,
+    done: Vec<SettledRow>,
     last: Option<Key>,
     more: Option<Key>,
     seen: usize,
@@ -106,8 +107,8 @@ pub struct ProcessCleanupOperation {
 enum DrainStep {
     Cursor,
     Page,
-    Backend(Key, Box<BlobCleanupWork>),
-    Work(Key),
+    Backend(SettledRow, Box<BlobCleanupWork>),
+    Work(SettledRow),
     Deleted,
     Stored,
 }
@@ -115,6 +116,11 @@ enum DrainStep {
 impl Operation for ProcessCleanupOperation {
     type Output = BlobCleanupOutcome;
     type Error = MigrationError;
+
+    /// Only the cleanup timer moves the cursor; a row goes only while it is the one that was read.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> DrainTurn {
         Ok(Next::Call(read_row(
@@ -134,19 +140,19 @@ impl Operation for ProcessCleanupOperation {
                 self.more = next;
                 self.next_row()
             }
-            DrainStep::Backend(key, work) => {
+            DrainStep::Backend(row, work) => {
                 // Only a record that is provably absent counts as removed; an unreadable one
                 // leaves the row queued.
                 if result.child::<bool, IoError>()?.unwrap_or(false) {
                     if let Some(backend) = work_backend(&work) {
                         error!(backend = %backend, "Dropping blob cleanup for a removed backend");
                     }
-                    self.row_dropped(key);
+                    self.row_dropped(row);
                     return self.next_row();
                 }
-                self.run_work(key, *work)
+                self.run_work(row, *work)
             }
-            DrainStep::Work(key) => {
+            DrainStep::Work(row) => {
                 let outcome = match result.child::<RowOutcome, MigrationError>()? {
                     Ok(outcome) => outcome,
                     Err(error) => {
@@ -154,11 +160,11 @@ impl Operation for ProcessCleanupOperation {
                         RowOutcome::Failed
                     }
                 };
-                self.worked(key, outcome);
+                self.worked(row, outcome);
                 self.next_row()
             }
             DrainStep::Deleted => {
-                result.done()?;
+                result.child::<(), IoError>()??;
                 self.after_deletes()
             }
             DrainStep::Stored => {
@@ -200,23 +206,25 @@ impl ProcessCleanupOperation {
         self.call(DrainStep::Page, page)
     }
 
-    fn row_done(&mut self, key: Key) {
-        self.done.push((BLOB_CLEANUP_KEYSPACE, key));
-    }
-
-    fn row_dropped(&mut self, key: Key) {
-        self.row_done(key);
+    fn row_dropped(&mut self, row: SettledRow) {
+        self.done.push(row);
         self.outcome.dropped = self.outcome.dropped.saturating_add(1);
     }
 
     fn next_row(&mut self) -> DrainTurn {
         while let Some((key, value)) = self.rows.pop_front() {
+            let row = SettledRow {
+                space: BLOB_CLEANUP_KEYSPACE,
+                key,
+                seen: value,
+                write: None,
+            };
             // A row nobody can decode would wedge the drain forever.
-            let work = match BlobCleanupWork::from_bytes(&value) {
+            let work = match BlobCleanupWork::from_bytes(&row.seen) {
                 Ok(work) => work,
                 Err(error) => {
                     warn!(error = %error, "Dropping undecodable blob cleanup row");
-                    self.row_dropped(key);
+                    self.row_dropped(row);
                     continue;
                 }
             };
@@ -224,25 +232,25 @@ impl ProcessCleanupOperation {
             // row forever would wedge the drain.
             if let Some(BackendRef::Group(id)) = work_backend(&work) {
                 let check = RemovedBackendOperation { backend_id: *id };
-                let step = DrainStep::Backend(key, Box::new(work));
+                let step = DrainStep::Backend(row, Box::new(work));
                 return self.call(step, IoCall::child(check));
             }
-            return self.run_work(key, work);
+            return self.run_work(row, work);
         }
         self.page_done()
     }
 
-    fn run_work(&mut self, key: Key, work: BlobCleanupWork) -> DrainTurn {
+    fn run_work(&mut self, row: SettledRow, work: BlobCleanupWork) -> DrainTurn {
         let run = CleanupWorkOperation::new(work, self.node.clone());
-        self.call(DrainStep::Work(key), IoCall::child(run))
+        self.call(DrainStep::Work(row), IoCall::child(run))
     }
 
-    fn worked(&mut self, key: Key, outcome: RowOutcome) {
+    fn worked(&mut self, row: SettledRow, outcome: RowOutcome) {
         let totals = &mut self.outcome;
         match outcome {
             RowOutcome::Done => {
                 totals.processed = totals.processed.saturating_add(1);
-                self.row_done(key);
+                self.done.push(row);
             }
             RowOutcome::Failed => totals.failed = totals.failed.saturating_add(1),
             RowOutcome::Kept => totals.kept = totals.kept.saturating_add(1),
@@ -253,8 +261,8 @@ impl ProcessCleanupOperation {
         if self.done.is_empty() {
             return self.after_deletes();
         }
-        let deletes = std::mem::take(&mut self.done);
-        self.call(DrainStep::Deleted, IoCall::Delete(deletes))
+        let settle = SettleRowsOperation::new(std::mem::take(&mut self.done));
+        self.call(DrainStep::Deleted, settle.into_call())
     }
 
     fn after_deletes(&mut self) -> DrainTurn {
@@ -304,6 +312,11 @@ pub struct SweepUploadsOperation {
 impl Operation for SweepUploadsOperation {
     type Output = UploadSweepOutcome;
     type Error = MigrationError;
+
+    /// A receipt is stored once with its expiry, so a due one never gets a later time.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Turn<UploadSweepOutcome> {
         Ok(Next::Call(self.pages.call()))
@@ -457,6 +470,10 @@ struct DropRowsOperation {
 impl Operation for DropRowsOperation {
     type Output = bool;
     type Error = MigrationError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 
     fn first(&mut self) -> Turn<bool> {
         Ok(Next::Call(IoCall::Page {
@@ -752,9 +769,9 @@ impl CleanupWorkOperation {
                 self.call(step, IoCall::child(drop))
             }
             BlobCleanupWork::DropClaims { import_id } => {
-                let drop = DropClaimsOperation::new(import_id);
+                let drop = move || DropClaimsOperation::new(import_id);
                 let step = WorkStep::Pass("Claims of a removed rule could not be dropped");
-                self.call(step, IoCall::child(drop))
+                self.call(step, IoCall::retry_with(drop, &import_id.to_bytes()))
             }
             BlobCleanupWork::DropTrail {
                 group_id,

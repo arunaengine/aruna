@@ -148,13 +148,11 @@ fn failed_changes_stay() {
 fn drain_removes_malformed() {
     let mut operation = drain();
     let key = ByteView::from(vec![1, 2]);
-    let row = (LINK_QUEUE_KEYSPACE, key.clone());
-    let answer = queue_page(vec![(key, ByteView::from(vec![0]))]);
-    assert_eq!(
-        operation.next(answer),
-        Ok(Next::Call(IoCall::Delete(vec![row])))
-    );
-    assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(None)));
+    let answer = queue_page(vec![(key.clone(), ByteView::from(vec![0]))]);
+    let remove = SettleRowsOperation::delete(LINK_QUEUE_KEYSPACE, key, vec![0]);
+    assert_eq!(operation.next(answer), Ok(Next::Call(remove.into_call())));
+    let removed = child::<_, IoError>(Ok(()));
+    assert_eq!(operation.next(removed), Ok(Next::Done(None)));
 }
 
 #[test]

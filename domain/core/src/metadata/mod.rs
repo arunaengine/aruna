@@ -1401,6 +1401,12 @@ pub enum MetadataEffect {
         graph_iri: String,
         cursor: Ulid,
     },
+    /// Keeps the summary of a graph in this node's summary cache for a document cursor.
+    KeepSummary {
+        graph_iri: String,
+        cursor: Ulid,
+        jsonld: String,
+    },
     /// Writes the graph store and its sync journal to disk.
     FlushGraph,
     // This node's registry cache.
@@ -1519,6 +1525,7 @@ impl MetadataEffect {
             MetadataEffect::CachedShapes { .. } => "cached_shapes",
             MetadataEffect::CacheShapes { .. } => "cache_shapes",
             MetadataEffect::ExportSummaryAt { .. } => "export_summary_at",
+            MetadataEffect::KeepSummary { .. } => "keep_summary",
             MetadataEffect::DescribeTitle { .. } => "describe_title",
             MetadataEffect::IriReferences { .. } => "iri_references",
             MetadataEffect::MergeRows { .. } => "merge_rows",
@@ -1559,6 +1566,7 @@ impl MetadataEffect {
             | MetadataEffect::ExportRoCrate { graph_iri }
             | MetadataEffect::ExportRoCrateSummary { graph_iri }
             | MetadataEffect::ExportSummaryAt { graph_iri, .. }
+            | MetadataEffect::KeepSummary { graph_iri, .. }
             | MetadataEffect::DescribeTitle { graph_iri, .. }
             | MetadataEffect::IriReferences { graph_iri }
             | MetadataEffect::DeleteGraph { graph_iri }

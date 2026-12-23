@@ -10,7 +10,7 @@ use aruna_core::backoff::capped_backoff;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::WATCH_OUTBOX_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::notification_watch::{QueuedWatchEvent, WatchRetry};
 use aruna_core::types::Key;
 use tracing::warn;
@@ -142,6 +142,11 @@ impl WatchDrainOperation {
 impl Operation for WatchDrainOperation {
     type Output = Option<Duration>;
     type Error = IoError;
+
+    /// Its emitter writes a row once, and after that only this timer changes it.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

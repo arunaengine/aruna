@@ -179,14 +179,22 @@ impl GraphHandle {
                         jsonld: jsonld.to_string(),
                     };
                 }
-                let event = Box::pin(self.run(MetadataEffect::ExportRoCrateSummary {
-                    graph_iri: graph_iri.clone(),
-                }))
-                .await;
-                if let MetadataEvent::RoCrateSummaryResult { jsonld, .. } = &event {
-                    (self.inner.summaries).insert(&graph_iri, cursor, jsonld, Instant::now());
+                // Only the reader knows whether the graph still is at the cursor, so it keeps
+                // the summary once it checked.
+                return Box::pin(self.run(MetadataEffect::ExportRoCrateSummary { graph_iri }))
+                    .await;
+            }
+            MetadataEffect::KeepSummary {
+                graph_iri,
+                cursor,
+                jsonld,
+            } => {
+                let (summaries, now) = (&self.inner.summaries, Instant::now());
+                // A summary that came from the cache keeps its age.
+                if summaries.get(&graph_iri, cursor, now).is_none() {
+                    summaries.insert(&graph_iri, cursor, &jsonld, now);
                 }
-                return event;
+                return MetadataEvent::RoCrateSummaryResult { graph_iri, jsonld };
             }
             effect => effect,
         };
@@ -975,6 +983,7 @@ fn handle_effect(inner: Arc<GraphInner>, effect: MetadataEffect) -> MetadataEven
         | MetadataEffect::SearchScope { .. }
         | MetadataEffect::DescribeHits { .. }
         | MetadataEffect::ExportSummaryAt { .. }
+        | MetadataEffect::KeepSummary { .. }
         | MetadataEffect::DescribeTitle { .. }
         | MetadataEffect::IriReferences { .. }
         | MetadataEffect::FlushGraph

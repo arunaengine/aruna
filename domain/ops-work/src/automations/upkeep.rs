@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use std::time::Duration;
 
 use aruna_core::automation::keys::{KEPT_ROW, REPLAY_ROW, SEEN_ROW, USAGE_ROW, record_prefix};
@@ -13,7 +14,7 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::AUTOMATIONS_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::types::Key;
+use aruna_core::types::{Key, Value};
 use tracing::{debug, warn};
 
 use super::AutomationError;
@@ -127,7 +128,7 @@ impl Operation for AutoUpkeepOperation {
                 let dead: Vec<_> = rows
                     .into_iter()
                     .filter(|(k, _)| counter_ended(k, self.now_ms))
-                    .map(|(k, _)| (AUTOMATIONS_KEYSPACE, k))
+                    .map(seen_row)
                     .collect();
                 let follow = match next {
                     Some(after) => UpkeepPhase::Counters(Some(after)),
@@ -136,7 +137,7 @@ impl Operation for AutoUpkeepOperation {
                 if !dead.is_empty() {
                     self.report.pruned_counters += dead.len();
                     self.phase = UpkeepPhase::DeleteBatch(Box::new(follow));
-                    return Ok(Next::Call(IoCall::Delete(dead)));
+                    return Ok(Next::Call(SettleRowsOperation::new(dead).into_call()));
                 }
                 Ok(self.continue_phase(follow))
             }
@@ -145,7 +146,7 @@ impl Operation for AutoUpkeepOperation {
                 let dead: Vec<_> = rows
                     .into_iter()
                     .filter(|(_, v)| count_u64(Some(v)) < cutoff)
-                    .map(|(k, _)| (AUTOMATIONS_KEYSPACE, k))
+                    .map(seen_row)
                     .collect();
                 let follow = match next {
                     Some(after) => UpkeepPhase::Seen(Some(after)),
@@ -154,7 +155,7 @@ impl Operation for AutoUpkeepOperation {
                 if !dead.is_empty() {
                     self.report.pruned_seen += dead.len();
                     self.phase = UpkeepPhase::DeleteBatch(Box::new(follow));
-                    return Ok(Next::Call(IoCall::Delete(dead)));
+                    return Ok(Next::Call(SettleRowsOperation::new(dead).into_call()));
                 }
                 Ok(self.continue_phase(follow))
             }
@@ -165,7 +166,7 @@ impl Operation for AutoUpkeepOperation {
                     .filter(|(_, v)| {
                         KeptEvent::from_bytes(v).is_ok_and(|ev| ev.kept_at_ms < cutoff)
                     })
-                    .map(|(k, _)| (AUTOMATIONS_KEYSPACE, k))
+                    .map(seen_row)
                     .collect();
                 let follow = match next {
                     Some(after) => UpkeepPhase::Kept(Some(after)),
@@ -174,7 +175,7 @@ impl Operation for AutoUpkeepOperation {
                 if !dead.is_empty() {
                     self.report.pruned_kept += dead.len();
                     self.phase = UpkeepPhase::DeleteBatch(Box::new(follow));
-                    return Ok(Next::Call(IoCall::Delete(dead)));
+                    return Ok(Next::Call(SettleRowsOperation::new(dead).into_call()));
                 }
                 Ok(self.continue_phase(follow))
             }
@@ -183,7 +184,7 @@ impl Operation for AutoUpkeepOperation {
                 let dead: Vec<_> = rows
                     .into_iter()
                     .filter(|(_, v)| parse_replay(v).is_some_and(|(_, at)| at < cutoff))
-                    .map(|(k, _)| (AUTOMATIONS_KEYSPACE, k))
+                    .map(seen_row)
                     .collect();
                 let follow = match next {
                     Some(after) => UpkeepPhase::Replay(Some(after)),
@@ -192,12 +193,12 @@ impl Operation for AutoUpkeepOperation {
                 if !dead.is_empty() {
                     self.report.pruned_seen += dead.len();
                     self.phase = UpkeepPhase::DeleteBatch(Box::new(follow));
-                    return Ok(Next::Call(IoCall::Delete(dead)));
+                    return Ok(Next::Call(SettleRowsOperation::new(dead).into_call()));
                 }
                 Ok(self.continue_phase(follow))
             }
             UpkeepPhase::DeleteBatch(follow) => {
-                result.done()?;
+                result.child::<(), IoError>()??;
                 Ok(self.continue_phase(*follow))
             }
             UpkeepPhase::Records(_) => {
@@ -279,5 +280,42 @@ impl Operation for UpkeepTimerOperation {
                 Ok(Next::Done(()))
             }
         }
+    }
+}
+
+/// One row as its page read it, to delete while it is unchanged.
+fn seen_row((key, seen): (Key, Value)) -> SettledRow {
+    SettledRow {
+        space: AUTOMATIONS_KEYSPACE,
+        key,
+        seen,
+        write: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aruna_core::structs::identity::realm::RealmId;
+    use aruna_core::types::Value;
+    use aruna_runner::driver::{DriverContext, drive};
+    use aruna_runner::testing::{assert_serial, write_entries};
+
+    // An event seen again while its old mark expires keeps the new mark.
+    #[tokio::test]
+    async fn renewed_mark_stays() {
+        let mark = |at: u64| {
+            let value = Value::from(at.to_be_bytes().to_vec());
+            (AUTOMATIONS_KEYSPACE, Key::from(vec![SEEN_ROW, 1]), value)
+        };
+        let node = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let upkeep = async |context: DriverContext| {
+            let upkeep = AutoUpkeepOperation::new((node, RealmId([1; 32])), RETENTION_MS + 9);
+            drive(upkeep, &context).await.unwrap();
+        };
+        let renew = async |context: DriverContext| {
+            write_entries(&context.storage_handle, vec![mark(u64::MAX)]).await;
+        };
+        assert_serial(&[mark(1)], upkeep, renew).await;
     }
 }

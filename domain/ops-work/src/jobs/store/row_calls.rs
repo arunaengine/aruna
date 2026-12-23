@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoResult, Next};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::key_wait::{KeyWait, parse_wait_key};
 use aruna_core::structs::execution::job::launch::LocalCrate;
 use aruna_core::structs::execution::job::local::{
@@ -427,6 +427,11 @@ impl Operation for FirstScheduleOperation {
     type Output = Option<(u64, JobId)>;
     type Error = JobMutationError;
 
+    /// Only a row with a malformed key is deleted, and nobody writes those.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<Self::Output>, JobMutationError> {
         Ok(Next::Call(IoCall::Page {
             space: SCHEDULE_INDEX_KEYSPACE,
@@ -552,6 +557,11 @@ impl WakePageOperation {
 impl Operation for WakePageOperation {
     type Output = (usize, bool);
     type Error = JobMutationError;
+
+    /// Only a row with a malformed key is deleted here; a job wakes in a child transaction.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> WakeNext {
         Ok(Next::Call(IoCall::Page {

@@ -14,7 +14,7 @@ use aruna_core::structs::identity::group::Group;
 use aruna_core::types::Key;
 
 use super::access::{ReadAccess, ReadAccessOperation, child_results, children, internal};
-use super::export::SummaryOperation;
+use super::export::{SummaryOperation, keep_summary};
 use super::list_types::{
     ESTIMATE_MIN_LIMIT, ListVisibleRequest, ListVisibleResult, ListedMetadataDocument,
     MetadataListOrder, check_policy_limit, effective_list_limit, merge_pending_records,
@@ -530,11 +530,13 @@ impl PendingRecordsOperation {
     }
 }
 
-/// The summary of one listed record, once its graph holds the record's accepted event.
+/// The summary of one listed record, while its graph holds the record's accepted event.
 #[derive(Debug, PartialEq)]
 pub struct RecordSummaryOperation {
     record: MetadataRegistryRecord,
     checked: bool,
+    /// The summary, held until the status is read again.
+    summary: Option<String>,
 }
 
 impl Operation for RecordSummaryOperation {
@@ -547,14 +549,19 @@ impl Operation for RecordSummaryOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<String>, MetadataApiError> {
-        if self.checked {
-            return Ok(Next::Done(result.child::<String, MetadataApiError>()??));
+        if self.checked && self.summary.is_none() {
+            self.summary = Some(result.child::<String, MetadataApiError>()??);
+            return self.first();
         }
         // A pending graph cannot export content from before its accepted event.
         match result.child::<bool, StorageReadError>()? {
             Ok(true) => {}
             Ok(false) => return Err(MetadataApiError::ServiceUnavailable),
             Err(error) => return Err(internal(error)),
+        }
+        if let Some(output) = self.summary.take() {
+            let calls = vec![keep_summary(&self.record, &output)];
+            return Ok(Next::Then { output, calls });
         }
         self.checked = true;
         let summary = SummaryOperation::new(&self.record.graph_iri, self.record.last_event_id);
@@ -567,6 +574,7 @@ impl RecordSummaryOperation {
         Self {
             record,
             checked: false,
+            summary: None,
         }
     }
 }
@@ -866,11 +874,24 @@ mod call_tests {
             Err(MetadataApiError::ServiceUnavailable)
         );
 
-        let mut summary = RecordSummaryOperation::new(record(group(), 1));
-        summary.first().unwrap();
-        let turn = summary.next(child(Ok::<_, StorageReadError>(true)));
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-        let done = summary.next(child(Ok::<_, MetadataApiError>("{}".to_string())));
-        assert_eq!(done, Ok(Next::Done("{}".to_string())));
+        // A summary counts only when the graph still holds the event after it was rendered.
+        let rendered = || {
+            let mut summary = RecordSummaryOperation::new(record(group(), 1));
+            summary.first().unwrap();
+            let turn = summary.next(child(Ok::<_, StorageReadError>(true)));
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+            let turn = summary.next(child(Ok::<_, MetadataApiError>("{}".to_string())));
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+            summary
+        };
+        let kept = Next::Then {
+            output: "{}".to_string(),
+            calls: vec![keep_summary(&record(group(), 1), "{}")],
+        };
+        let same = child(Ok::<_, StorageReadError>(true));
+        assert_eq!(rendered().next(same), Ok(kept));
+        let moved = child(Ok::<_, StorageReadError>(false));
+        let unavailable = Err(MetadataApiError::ServiceUnavailable);
+        assert_eq!(rendered().next(moved), unavailable);
     }
 }

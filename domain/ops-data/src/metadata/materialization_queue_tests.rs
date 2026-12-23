@@ -27,7 +27,7 @@ use std::thread;
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::StorageEvent;
 use aruna_core::time::unix_timestamp_millis;
-use aruna_runner::testing::{read_value, write_entries};
+use aruna_runner::testing::{assert_serial, read_value, write_entries};
 use aruna_test_harness::metadata::process_materialization_batch;
 
 use crate::stepper::Stepper;
@@ -425,6 +425,59 @@ async fn corrupt_global_job() {
             .await
             .unwrap()
     );
+}
+
+// A job or dead letter stored again over an unreadable row while that row is dropped stays.
+#[tokio::test]
+async fn restored_rows_stay() {
+    let (document_id, event_id) = (Ulid::from_parts(1, 1), Ulid::from_parts(2, 2));
+    let job = MetadataMaterializationRecord {
+        document_id,
+        event_id,
+        due_at_ms: 5,
+        attempts: 0,
+        failures: 0,
+        parks: 0,
+    };
+    let letter = DeadLetterRecord {
+        job: job.clone(),
+        last_error: String::new(),
+        parked_at_ms: 5,
+        parks: 1,
+        requeue_at_ms: u64::MAX,
+    };
+    let broken = |(space, key, _): (&'static str, ByteView, ByteView)| (space, key, vec![].into());
+    let store = |row: (&'static str, ByteView, ByteView)| {
+        async move |context: DriverContext| {
+            write_entries(&context.storage_handle, vec![row.clone()]).await;
+        }
+    };
+    let load = async |context: DriverContext| {
+        drive(GroupJobsOperation::new(document_id), &context)
+            .await
+            .unwrap();
+    };
+    let row = document_job_entry(&job).unwrap();
+    assert_serial(&[broken(row.clone())], load, store(row)).await;
+    let requeue = async |context: DriverContext| {
+        drive(RequeueParkedOperation::new(), &context)
+            .await
+            .unwrap();
+    };
+    let row = dead_letter_entry(&letter).unwrap();
+    assert_serial(&[broken(row.clone())], requeue, store(row)).await;
+
+    // A probe that met an index row without its job never drops the row of a new job.
+    let index = materialization_job_entry(&job).unwrap();
+    let probe = async |context: DriverContext| {
+        // The event of the job is not logged here, so a probe that finds the job prunes it.
+        drive(JobsExistOperation::new(), &context).await.unwrap();
+    };
+    let entries = vec![index.clone(), document_job_entry(&job).unwrap()];
+    let queue = async |context: DriverContext| {
+        write_entries(&context.storage_handle, entries.clone()).await;
+    };
+    assert_serial(&[index], probe, queue).await;
 }
 
 #[tokio::test]

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_runner::testing::{RowChanges, child_changes};
 use std::time::Duration;
 
 use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
@@ -186,14 +187,26 @@ fn clears_without_holders() {
     drain
         .next(page(vec![key.clone()], None))
         .expect("record read");
-    assert_eq!(
-        drain.next(row),
-        Ok(Next::Call(IoCall::Delete(vec![(
-            FAMILY_OUTBOX_KEYSPACE,
-            key,
-        )])))
-    );
-    assert_eq!(drain.next(IoResult::Done), cursor_write(None));
+    let Ok(Next::Call(clear)) = drain.next(row) else {
+        panic!("expected the entry delete");
+    };
+    let IoResult::Values(config) = config_row(&family) else {
+        panic!("one config row");
+    };
+    let (config, changed) = (config[0].clone(), Some(Value::from(vec![1])));
+    let changes = child_changes(clear, |_| config.clone());
+    assert_eq!(changes.deletes, vec![(FAMILY_OUTBOX_KEYSPACE, key.clone())]);
+    let cleared = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(true)));
+    assert_eq!(drain.next(cleared), cursor_write(None));
+
+    // With another config the record may have other holders, so its entry stays.
+    let mut drain = scanning(&family, None);
+    drain.next(page(vec![key], None)).expect("record read");
+    let Ok(Next::Call(clear)) = drain.next(queued(&family).1) else {
+        panic!("expected the entry delete");
+    };
+    let changes = child_changes(clear, |_| changed.clone());
+    assert_eq!(changes, RowChanges::default());
 }
 
 #[test]
@@ -326,8 +339,8 @@ fn dead_holder_once() {
     let mut results: Vec<GroupResult> = asked.iter().map(|_| replied(&accepted)).collect();
     results[0] = GroupResult::Unfinished;
     let kept = drain.next(IoResult::Group(GroupEvent::Finished { results }));
-    assert!(matches!(kept, Ok(Next::Call(IoCall::Write(_)))));
-    assert_eq!(drain.next(IoResult::Done), record_read(&keys[1]));
+    assert!(matches!(kept, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(drain.next(settled()), record_read(&keys[1]));
     drain.next(row_of(records[1])).expect("outbox read");
     assert_eq!(peers(drain.next(stored_entry())), asked[1..].to_vec());
 }
@@ -418,12 +431,9 @@ fn offers_bound_spec() {
     };
     let holders = group.members.len();
     let kept = drain.next(spec_needed(holders));
-    assert!(matches!(kept, Ok(Next::Call(IoCall::Write(_)))));
+    assert!(matches!(kept, Ok(Next::Call(IoCall::Child(_)))));
     let specs = LoadFamilyOperation::kind(family.family(), JobRecordKind::Spec);
-    assert_eq!(
-        drain.next(IoResult::Done),
-        Ok(Next::Call(IoCall::child(specs)))
-    );
+    assert_eq!(drain.next(settled()), Ok(Next::Call(IoCall::child(specs))));
     let loaded = Ok::<_, FamilyReadError>(vec![spec.clone()]);
     let reread = drain.next(IoResult::Child(ChildOutcome::new(loaded)));
     assert!(matches!(reread, Ok(Next::Call(IoCall::Read(_)))));
@@ -557,8 +567,13 @@ fn cancelled_receipt_stops() {
     );
     let stopped = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
     let cleared = drain.next(stopped);
-    assert!(matches!(cleared, Ok(Next::Call(IoCall::Delete(_)))));
-    assert_eq!(drain.next(IoResult::Done), cursor_write(None));
+    assert!(matches!(cleared, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(drain.next(settled()), cursor_write(None));
+}
+
+/// The answer of the settled outbox entry.
+fn settled() -> IoResult {
+    IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())))
 }
 
 // Two holders admitted the request under aliases of their own. The second one's cancel names a
@@ -599,13 +614,10 @@ fn unknown_alias_pulled() {
     assert!(matches!(append, Ok(Next::Call(IoCall::Child(_)))));
     let appended = ChildOutcome::new(Ok::<_, RecordStoreError>(outcome));
     let kept = drain.next(IoResult::Child(appended));
-    assert!(matches!(kept, Ok(Next::Call(IoCall::Write(_)))));
+    assert!(matches!(kept, Ok(Next::Call(IoCall::Child(_)))));
     let ids = (family.submission_id, Some(family.request_digest));
     let pull = PullFamilyOperation::new(&family.config, node(9), ids, 5, 1).expect("a pull");
-    assert_eq!(
-        drain.next(IoResult::Done),
-        Ok(Next::Call(IoCall::child(pull)))
-    );
+    assert_eq!(drain.next(settled()), Ok(Next::Call(IoCall::child(pull))));
     let pulled = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
     assert_eq!(drain.next(pulled), cursor_write(None));
 }
@@ -630,14 +642,11 @@ fn expires_stale_spec() {
     let stale = refusal(JobRecordRejection::StaleFamily, group.members.len());
     assert!(matches!(
         drain.next(stale),
-        Ok(Next::Call(IoCall::Delete(_)))
+        Ok(Next::Call(IoCall::Child(_)))
     ));
     let reason = ExpiryReason::StaleSpec;
     let cancel = PublishCancelOperation::expiry(spec, reason, Some((node(1), REALM)), 0);
-    assert_eq!(
-        drain.next(IoResult::Done),
-        Ok(Next::Call(IoCall::child(cancel)))
-    );
+    assert_eq!(drain.next(settled()), Ok(Next::Call(IoCall::child(cancel))));
     let published = IoResult::Child(ChildOutcome::new(Ok::<_, JobRouteError>(())));
     assert_eq!(drain.next(published), cursor_write(None));
 }
