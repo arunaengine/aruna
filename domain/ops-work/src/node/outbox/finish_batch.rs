@@ -308,6 +308,9 @@ impl FinishBatchOperation {
 
     fn delete(&mut self, rows: Vec<(Vec<u8>, Option<[u8; 32]>)>) -> FinishTurn {
         self.attempted = rows.len();
+        if self.record_keys.is_empty() {
+            return self.deleted(Ok(Vec::new()));
+        }
         let delete = PlanOperation::new(DeleteUnchanged { rows });
         self.ask(FinishStep::Delete, delete)
     }
@@ -446,6 +449,7 @@ mod tests {
         let stamp = RowStamp {
             lineage: Some([1; 32]),
             digest: None,
+            settled: false,
         };
         let synced = Event::Net(NetEvent::DocumentSync(error));
         let mut run = finish(synced).guarded(vec![(TopicId::hash(b"topic"), stamp)]);
@@ -468,6 +472,7 @@ mod tests {
         let stamp = RowStamp {
             lineage: Some([1; 32]),
             digest: None,
+            settled: false,
         };
         let mut run = finish(reconciled(Vec::new())).guarded(vec![(topic, stamp)]);
         run.first().unwrap();
