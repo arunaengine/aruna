@@ -13,7 +13,7 @@ use super::followups::{FollowUpNode, followup_id, followup_row, order_rows};
 use super::quarantine::quarantine_entries;
 use super::registry::{
     Row, accepted_create, create_fence, event_logged, lifecycle_stale, placement_fence,
-    revision_entries, same_create_event, validate_metadata_event,
+    same_create_event, validate_metadata_event,
 };
 use super::{ApplyError, PlacementOutcome, Step, invalid};
 use crate::deferred_topics::DocumentSyncDependency;
@@ -23,7 +23,7 @@ use crate::document::{
 use crate::metadata::MetadataEventRecord;
 use crate::row_plan::{NeedsRows, PlanRows, PlanStop, Planned, RowPlan};
 use crate::storage_entries::{
-    commit_message_entry, create_acceptance_entry, create_projection_entries,
+    commit_message_entry, create_projection_entries, logged_event_key, shard_revision_entry,
 };
 use crate::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
 
@@ -41,7 +41,8 @@ pub struct PendingCreateApply {
     pub message: Option<String>,
 }
 
-/// Stores one create event unless a delete or graph tombstone fences it out.
+/// Stores one create event unless a delete or graph tombstone fences it out or the document has
+/// another create.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateEventPlan {
     pub event: MetadataEventRecord,
@@ -57,9 +58,15 @@ impl RowPlan for CreateEventPlan {
         if create_fence(rows, &self.event)? {
             return Ok(Planned::output(()));
         }
+        let accepted = accepted_create(rows, self.event.record.document_id)?;
+        if self.event.is_create()
+            && accepted.is_some_and(|accepted| accepted.event_id != self.event.event_id)
+        {
+            return Ok(Planned::output(()));
+        }
         let writes = vec![(
             self.target.storage_keyspace(),
-            self.target.storage_key(),
+            logged_event_key(&self.event),
             ByteView::from(self.bytes.clone()),
         )];
         Ok(Planned::changes((), Vec::new(), writes))
@@ -302,7 +309,7 @@ impl RowPlan for CreateBatchPlan {
 #[derive(Clone, Debug, PartialEq)]
 struct Candidate {
     apply: PendingCreateApply,
-    revision: Vec<Row>,
+    revision: Option<Row>,
     entries: Vec<Row>,
 }
 
@@ -414,8 +421,8 @@ fn note(apply: &PendingCreateApply, message: &str) -> CreateNote {
 
 fn candidate(apply: PendingCreateApply) -> Result<Candidate, ApplyError> {
     let revision = match &apply.lifecycle_revision {
-        Some(change) => revision_rows(&apply.target, change)?,
-        None => Vec::new(),
+        Some(change) => Some(shard_revision_entry(&apply.target, change).map_err(invalid)?),
+        None => None,
     };
     let mut entries = create_projection_entries(&apply.record).map_err(invalid)?;
     if let Some((_, _, value)) = entries.first_mut() {
@@ -424,19 +431,9 @@ fn candidate(apply: PendingCreateApply) -> Result<Candidate, ApplyError> {
     if let Some(message) = &apply.message {
         entries.push(commit_message_entry(&apply.record, message).map_err(invalid)?);
     }
-    if apply.record.is_create() {
-        entries.push(create_acceptance_entry(&apply.record).map_err(invalid)?);
-    }
     Ok(Candidate {
         apply,
         revision,
         entries,
-    })
-}
-
-fn revision_rows(target: &DocumentTarget, change: &DocumentChange) -> Result<Vec<Row>, ApplyError> {
-    revision_entries(target, change).map_err(|stop| match stop {
-        PlanStop::Failed(error) => error,
-        PlanStop::NeedsRows => ApplyError::Failed("revision rows read storage".to_string()),
     })
 }
