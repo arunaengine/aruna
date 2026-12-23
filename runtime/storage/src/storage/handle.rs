@@ -29,6 +29,7 @@ use tracing::{Span, warn};
 use ulid::Ulid;
 
 use super::hot_cache::{HotCache, Row, cached_slot};
+use super::joined::join_call;
 use super::metrics::{InFlightGuard, StorageMetrics, StorageMetricsSnapshot};
 use super::owner::TransactionOwner;
 use super::policies::PolicyPrograms;
@@ -673,6 +674,15 @@ impl StorageHandle {
     }
 
     async fn dispatch_queued(&self, effect: StorageEffect) -> StorageEvent {
+        match join_call(effect) {
+            ControlFlow::Break(answer) => answer.await.unwrap_or(StorageEvent::Error {
+                error: StorageError::ChannelClosed,
+            }),
+            ControlFlow::Continue(effect) => self.dispatch_alone(effect).await,
+        }
+    }
+
+    pub(super) async fn dispatch_alone(&self, effect: StorageEffect) -> StorageEvent {
         let effect = match self.stage_call(effect) {
             ControlFlow::Break(event) => return self.observe_storage_event(event),
             ControlFlow::Continue(effect) => effect,
@@ -972,7 +982,7 @@ impl StorageHandle {
         skip(self, event),
         fields(event = storage_event_kind(&event))
     )]
-    fn observe_storage_event(&self, event: StorageEvent) -> StorageEvent {
+    pub(super) fn observe_storage_event(&self, event: StorageEvent) -> StorageEvent {
         if let StorageEvent::Error { error } = &event {
             self.observe_storage_error(error);
         }

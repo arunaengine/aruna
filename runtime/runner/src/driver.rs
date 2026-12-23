@@ -46,6 +46,8 @@ use crate::recorder;
 mod groups;
 #[path = "holds.rs"]
 mod holds;
+#[path = "sets.rs"]
+mod sets;
 #[path = "transactions.rs"]
 mod transactions;
 
@@ -57,6 +59,7 @@ use transactions::{
 };
 
 pub use aruna_core::calls::HangLimits;
+pub(crate) use sets::graph_call;
 
 /// Drives an operation under one wall-clock deadline. Cleanup after expiry is
 /// bounded and unresolved transaction ownership is handed to storage.

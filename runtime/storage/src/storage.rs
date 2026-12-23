@@ -7,6 +7,7 @@ mod commit_group;
 pub mod faults;
 pub mod handle;
 mod hot_cache;
+pub mod joined;
 #[cfg(debug_assertions)]
 mod ledger;
 pub mod lifecycle;
