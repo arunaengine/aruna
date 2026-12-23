@@ -302,7 +302,7 @@ fn remote_asks_peer() {
         node: node(2),
         auth_token: None,
     };
-    let mut fetch = TieFetchOperation::new(partition, (None, ASK.to_string()), None, 5_000);
+    let mut fetch = TieFetchOperation::new((partition, None), (None, ASK.to_string()), None, 5_000);
     fetch.stamp(1_000);
     let Ok(Next::Call(IoCall::Effect(call))) = fetch.first() else {
         panic!("expected one peer request");

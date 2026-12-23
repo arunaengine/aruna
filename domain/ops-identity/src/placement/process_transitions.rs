@@ -43,6 +43,7 @@ use crate::realm::mutate_placement::{
     RealmPlacementMutation, is_management,
 };
 use crate::shard::pull::PullTopicsOperation;
+use crate::shard::records::ShardRecordsOperation;
 use crate::shard::verify::ConvergeOperation;
 use crate::shard::{AssembleManifestOperation, ManifestError, shard_answer, shard_call};
 use crate::sync::document_outbox::OutboxTimerOperation;
@@ -696,6 +697,8 @@ enum CompletionStage {
     Exists,
     Pull,
     Converge,
+    /// The registry entries of the shard's documents, which lists and searches here rest on.
+    Records,
     Root,
     Activation([u8; 32]),
     Sign,
@@ -751,10 +754,14 @@ impl Operation for CompletionStepOperation {
             }
             CompletionStage::Converge => {
                 match result.child::<Option<(NodeId, [u8; 32])>, IoError>()?? {
-                    Some(_) => self.root_call(),
+                    Some(_) => self.records(),
                     None => Ok(Next::Done(self.stalled())),
                 }
             }
+            CompletionStage::Records => match result.child::<bool, IoError>()?? {
+                true => self.root_call(),
+                false => Ok(Next::Done(StepPlan::Pending)),
+            },
             CompletionStage::Root => match shard_answer(result)? {
                 ShardNetEvent::Root(Ok(root)) => {
                     self.stage = CompletionStage::Activation(root);
@@ -814,6 +821,12 @@ impl CompletionStepOperation {
         shard_topic_id(self.realm_id, &self.placement)
     }
 
+    fn records(&mut self) -> CompletionTurn {
+        self.stage = CompletionStage::Records;
+        let records = ShardRecordsOperation::new(self.realm_id, self.placement);
+        Ok(Next::Call(IoCall::child(records)))
+    }
+
     fn root_call(&mut self) -> CompletionTurn {
         self.stage = CompletionStage::Root;
         Ok(Next::Call(shard_call(ShardNetEffect::FrontierRoot {
@@ -851,7 +864,7 @@ impl CompletionStepOperation {
         // A source-less bucket still binds its fenced frontier and topic genesis,
         // not its moving live fingerprint.
         if self.sources.is_empty() {
-            return self.root_call();
+            return self.records();
         }
         // Proofs dominate all reported fenced frontiers, including unreachable pull sources.
         self.stage = CompletionStage::Converge;

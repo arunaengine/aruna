@@ -19,13 +19,13 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structured_id::{MetaResourceId, StructuredId};
 use aruna_core::user::id::UserId;
+use aruna_ops_data::metadata::api::find_record::FindRecordOperation;
 use aruna_ops_data::metadata::create_document::{
     CreateDocumentConfig, CreateDocumentError, CreateDocumentOperation, CreateDocumentResult,
 };
 use aruna_ops_data::metadata::create_entry::DocumentMintOperation;
 use aruna_ops_data::metadata::forward::route_create::RouteCreateOperation;
 use aruna_ops_data::metadata::forward::write::MetadataWriteError;
-use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_identity::auth::check_permissions::{
     CheckPermissionsConfig, CheckPermissionsOperation,
 };
@@ -159,7 +159,7 @@ impl Operation for WriteWorkflowCrate {
     type Error = PublishRunError;
 
     fn first(&mut self) -> Result<Next<RunCrateStatus>, PublishRunError> {
-        Ok(Next::Call(IoCall::child(DocumentRecordOperation::new(
+        Ok(Next::Call(IoCall::child(FindRecordOperation::new(
             self.doc_id,
         ))))
     }

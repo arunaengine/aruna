@@ -797,9 +797,11 @@ impl Load {
             offset: None,
             order: MetadataListOrder::Created,
             auth: None,
+            bearer_token: None,
         };
         let started = Instant::now();
-        let list = ListVisibleOperation::new(self.actor.realm_id, request);
+        let caller = (self.actor.realm_id, Some(self.actor.node_id));
+        let list = ListVisibleOperation::new(caller, request);
         let listed = drive(list, self.context.as_ref()).await;
         let records = listed.as_ref().map_or_else(
             |_| Vec::new(),

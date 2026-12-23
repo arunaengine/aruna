@@ -383,7 +383,8 @@ mod tests {
         COMPUTE_DEPARTURE_KEYSPACE, HEARTBEAT_FLOOR_KEY, clock_floor, decode_floor, encode_floor,
     };
     use super::{DatabaseKind, restore_backup};
-    use crate::tests::fixtures::{built_kinds, open_database, open_graphs, open_sync};
+    use crate::merge::tests::assert_old_graphs;
+    use crate::tests::fixtures::{OLD_GRAPHS, built_kinds, open_database, open_graphs, open_sync};
     use aruna::backup::{BackupSources, write_backup};
     use aruna_core::keyspaces::{
         CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE,
@@ -560,6 +561,19 @@ mod tests {
             assert_eq!(read_value(&graphs, GRAPH_ROWS, "key").unwrap(), b"metadata");
             let head = std::fs::read(target.join("git/one.git/HEAD")).unwrap();
             assert_eq!(head, b"ref: refs/heads/main\n");
+        }
+    }
+
+    // The marker rows of the new database hide no step that turns old graphs into the new format.
+    #[test]
+    fn old_graphs_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("old.backup");
+        std::fs::write(&file, OLD_GRAPHS).unwrap();
+        for kind in built_kinds() {
+            let target = dir.path().join(kind.label());
+            restore_backup(&file, &target, kind).unwrap();
+            assert_old_graphs(&target);
         }
     }
 

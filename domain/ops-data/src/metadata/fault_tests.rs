@@ -238,9 +238,7 @@ impl Scenario for CreateDocument {
             .map(|record: DocumentOutboxRecord| record.target)
             .collect();
         let announces = |kind: fn(&DocumentTarget) -> bool| announced.iter().any(kind);
-        if !announces(|kind| matches!(kind, DocumentTarget::MetadataDocumentLifecycle { .. }))
-            || !announces(|kind| matches!(kind, DocumentTarget::MetadataRegistry { .. }))
-        {
+        if !announces(|kind| matches!(kind, DocumentTarget::MetadataDocumentLifecycle { .. })) {
             problems.push(format!("only {announced:?} is announced"));
         }
         let done = materialized(&context.storage_handle);
@@ -296,7 +294,7 @@ impl Scenario for WorkSet {
                 problems.push(format!("{space} is not worked off"));
             }
         }
-        // One audit row and one of each announcement per document: nothing ran twice.
+        // One audit row and one announcement per document: nothing ran twice.
         let announced: Vec<DocumentTarget> = (rows(context, SYNC_OUTBOX_KEYSPACE).await.iter())
             .map(|value| postcard::from_bytes(value).unwrap())
             .map(|record: DocumentOutboxRecord| record.target)
@@ -306,11 +304,10 @@ impl Scenario for WorkSet {
         };
         let counts = [
             count(|kind| matches!(kind, DocumentTarget::MetadataDocumentLifecycle { .. })),
-            count(|kind| matches!(kind, DocumentTarget::MetadataRegistry { .. })),
-            count(|kind| matches!(kind, DocumentTarget::PersistentIdMapping { .. })),
+            announced.len(),
             rows(context, METADATA_AUDIT_KEYSPACE).await.len(),
         ];
-        if counts != [SET_PATHS.len(); 4] {
+        if counts != [SET_PATHS.len(); 3] {
             problems.push(format!("not one row per document: {counts:?}"));
         }
         for event in rows(context, EVENT_LOG_KEYSPACE).await {

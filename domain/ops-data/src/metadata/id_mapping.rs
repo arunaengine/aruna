@@ -195,7 +195,7 @@ pub fn tombstone_transition(
     if !mapping.mark_tombstoned(mapping_revision(route, event_id, deleted_at_ms)) {
         return Ok(None);
     }
-    let writes = transition_entries(route, &mapping, outbox_id)?;
+    let writes = transition_entries(route, &mapping, Some(outbox_id))?;
     Ok(Some((mapping, writes)))
 }
 
@@ -203,10 +203,11 @@ pub type TransitionEntry = (&'static str, ByteView, ByteView);
 
 /// Row, identifier index, sync sidecar, shard-manifest entry and outbox publish under
 /// `outbox_id`, so an accepted transition is either fully durable and replicated or not taken.
+/// Without an id nothing is published, since the event of the document's create brings it.
 pub fn transition_entries(
     route: &Option<MappingRoute>,
     mapping: &PersistentIdMapping,
-    outbox_id: Ulid,
+    outbox_id: Option<Ulid>,
 ) -> Result<Vec<TransitionEntry>, PersistentIdError> {
     let target = persistent_id_target(mapping.target);
     let mut writes = vec![(
@@ -223,7 +224,7 @@ pub fn transition_entries(
         {
             writes.push(entry);
         }
-        if !route.peers.is_empty() {
+        if let Some(outbox_id) = outbox_id.filter(|_| !route.peers.is_empty()) {
             let record = new_identified_record(
                 outbox_id,
                 route.actor,

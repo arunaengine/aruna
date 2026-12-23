@@ -7,12 +7,13 @@ use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTa
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::handle::Handle;
-use aruna_core::metadata::{MetadataEventPayload, MetadataLifecycleRecord};
-use aruna_core::placement::registry_placement;
+use aruna_core::metadata::{MetadataBatchSource, MetadataEventPayload, MetadataLifecycleRecord};
 use aruna_core::storage_entries::{create_event_entry, pending_projection_key};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
+use aruna_core::structs::persistent_id::PersistentIdRevision;
 use aruna_core::structs::placement::record::{PlacementRef, PlacementStrategy};
 use aruna_core::task::TaskKey;
+use aruna_core::testing::batch_payload;
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::{read_value, run_between, test_context, write_entries};
@@ -629,8 +630,6 @@ async fn outbox_rides_stored() {
 
     let expected_holders = resolve_shard_holders(&config, &event.record.placement);
 
-    // Two publishes, on two topics: the lifecycle event onto the document's own capped
-    // bucket, the registry row onto the everywhere-bound registry class.
     let records = match storage
         .send_storage_effect(StorageEffect::Iter {
             key_space: aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE,
@@ -650,7 +649,8 @@ async fn outbox_rides_stored() {
             .collect::<Vec<_>>(),
         other => panic!("expected outbox iter result, got {other:?}"),
     };
-    assert_eq!(records.len(), 2);
+    // One event tells the holders everything about a create.
+    assert_eq!(records.len(), 1);
 
     let outbox = records
         .iter()
@@ -667,14 +667,132 @@ async fn outbox_rides_stored() {
         panic!("expected lifecycle upsert outbox event");
     };
     assert_eq!(change.placement, event.record.placement);
+}
 
-    let registry = records
-        .iter()
-        .find(|record| matches!(record.target, DocumentTarget::MetadataRegistry { .. }))
-        .expect("origin projection writes a registry outbox record");
-    let registry_ref = registry_placement(&config, &event.record);
-    assert_eq!(registry.placement, registry_ref);
-    assert_ne!(registry_ref, event.record.placement);
+/// The persistent id the announced create brings along when `mapping` is stored beside it.
+async fn announced_mapping(
+    event: &MetadataEventRecord,
+    mapping: &PersistentIdMapping,
+) -> Option<PersistentIdMapping> {
+    let storage = MemoryStorage::open();
+    let config = realm_config(event.record.realm_id, &[event.node_id, node(2), node(3)]);
+    let config_key = ByteView::from(*event.record.realm_id.as_bytes());
+    let (space, key) = mapping_row(event.record.document_id);
+    let rows = vec![
+        (
+            aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
+            config_key,
+            ByteView::from(postcard::to_allocvec(&config).expect("config serializes")),
+        ),
+        (space, key, ByteView::from(mapping.to_bytes().unwrap())),
+    ];
+    write_entries(&storage, rows).await;
+    let context = DriverContext {
+        storage_handle: storage.clone(),
+        net_handle: None,
+        blob_handle: None,
+        graph_handle: None,
+        task_handle: None,
+        compute_handle: None,
+        outbound_handle: None,
+        vfs_handle: None,
+        jobs_runtime: None,
+        query_handle: None,
+    };
+    let event = stamped(event.clone(), &config);
+    project_create_event(&context, event.clone(), Some(event.node_id))
+        .await
+        .expect("projection succeeds");
+    let rows = storage
+        .send_storage_effect(StorageEffect::Iter {
+            key_space: aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE,
+            prefix: None,
+            start: None,
+            limit: 4,
+            txn_id: None,
+        })
+        .await;
+    let Event::Storage(StorageEvent::IterResult { values, .. }) = rows else {
+        panic!("expected outbox iter result, got {rows:?}");
+    };
+    let [(_, value)] = &values[..] else {
+        panic!("a create is one event: {}", values.len());
+    };
+    let outbox: DocumentOutboxRecord = postcard::from_bytes(value).unwrap();
+    let DocumentOutboxEvent::Upsert { bytes, .. } = outbox.event else {
+        panic!("expected lifecycle upsert outbox event");
+    };
+    let lifecycle: MetadataLifecycleRecord = postcard::from_bytes(&bytes).unwrap();
+    assert!(
+        lifecycle
+            .upsert()
+            .is_some_and(MetadataEventRecord::is_create)
+    );
+    lifecycle.mapping().cloned()
+}
+
+// A node that comes back to a shard still has the graph of the entry it moved aside, so an update
+// that opens the document waits for its own graph; without such an entry there is no old graph.
+#[tokio::test]
+async fn update_minds_aside() {
+    for aside in [true, false] {
+        let storage = MemoryStorage::open();
+        let mut event = create_event();
+        event.record.placement = PlacementRef {
+            strategy_id: Ulid::from_parts(9, 9),
+            shard: 4,
+        };
+        let mut left = event.record.clone();
+        left.public = false;
+        event.event_id = Ulid::generate();
+        event.record.last_event_id = event.event_id;
+        event.record.updated_at_ms += 1;
+        event.payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
+            jsonld: "{}".to_string(),
+        });
+        assert!(!event.is_create());
+        let key = left_record_key(&left.placement, left.document_id);
+        let value = ByteView::from(postcard::to_allocvec(&left).unwrap());
+        if aside {
+            write_entries(&storage, vec![(LEFT_RECORD_KEYSPACE, key, value)]).await;
+        }
+        let context = test_context(storage.clone());
+        project_create_event(&context, event.clone(), Some(node(2)))
+            .await
+            .expect("projection succeeds");
+        let row = metadata_document_key(event.record.document_id).to_vec();
+        let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, row).await;
+        let row: MetadataRegistryRecord = postcard::from_bytes(&row.expect("a row")).unwrap();
+        assert_eq!((row.public, row.last_event_id), (!aside, event.event_id));
+    }
+}
+
+// The holders refuse a create with the persistent id of another author, so only the author's
+// own active one travels with it.
+#[tokio::test]
+async fn create_brings_mapping() {
+    let event = create_event();
+    let revision = |actor| PersistentIdRevision {
+        event_id: event.event_id,
+        actor,
+        occurred_at_ms: 1,
+    };
+    let requested = PersistentIdMapping::requested(
+        event.record.document_id,
+        false,
+        event.user_id,
+        None,
+        true,
+        event.record.permission_path.clone(),
+        revision(event.node_id),
+    );
+    assert_eq!(announced_mapping(&event, &requested).await, None);
+    let mut own = requested.clone();
+    assert!(own.activate(event.user_id, revision(event.node_id)));
+    assert_eq!(announced_mapping(&event, &own).await, Some(own));
+    let mut foreign = requested;
+    assert!(foreign.activate(event.user_id, revision(node(2))));
+    assert_eq!(announced_mapping(&event, &foreign).await, None);
 }
 
 /// Rows that arrived before the create event: none, its registry row, or the registry row
@@ -1064,7 +1182,7 @@ fn recipient_not_synthesize() {
 #[test]
 fn outbox_uses_lifecycle() {
     let event = create_event();
-    let outbox = create_outbox_record(&event, None, None, true);
+    let outbox = create_outbox_record(&event, (None, None), None, true);
 
     assert!(outbox.allow_genesis);
     assert_eq!(outbox.outbox_id, event.event_id);
@@ -1111,7 +1229,7 @@ fn create_update_stamp() {
 
     let placement_of = |event: &MetadataEventRecord| {
         let DocumentOutboxEvent::Upsert { change, .. } =
-            create_outbox_record(event, None, Some(&config), true).event
+            create_outbox_record(event, (None, None), Some(&config), true).event
         else {
             panic!("expected upsert outbox event");
         };

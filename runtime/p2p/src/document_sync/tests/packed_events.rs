@@ -88,18 +88,23 @@ pub(super) fn logged(record: &MetadataEventRecord) -> DocumentEvent {
     upsert_event(target, bytes, (record.event_id, record.record.placement))
 }
 
-/// The event that carries the registry record of `record`.
-pub(super) fn registered(record: &MetadataEventRecord) -> DocumentEvent {
-    let target = DocumentTarget::MetadataRegistry {
-        group_id: record.record.group_id,
-        document_id: record.record.document_id,
-    };
-    let bytes = postcard::to_allocvec(&record.record).expect("the record encodes");
+/// The event that carries the persistent id of the document of `record`, sent by the writer of
+/// its shard.
+pub(super) fn minted(record: &MetadataEventRecord) -> DocumentEvent {
+    let placement = record.record.placement;
+    let writer = node(91 + (placement.shard - SHARDS[0]) as u8);
     let event_id = Ulid::from_parts(
         record.event_id.timestamp_ms(),
         record.event_id.random() + 500,
     );
-    upsert_event(target, bytes, (event_id, record.record.placement))
+    let mapping = pid_mapping(record.record.document_id, writer, event_id);
+    let bytes = mapping.to_bytes().expect("the mapping encodes");
+    DocumentEvent::Upsert {
+        event_id,
+        target: persistent_id_target(mapping.target),
+        bytes,
+        change: persistent_id_change(&mapping, placement),
+    }
 }
 
 fn publishable(event: DocumentEvent) -> DocumentSyncPublish {
@@ -137,14 +142,14 @@ pub(super) fn append_pack(
         .expect("the event appends")
 }
 
-/// One event with a good document, one that cannot be read, one of another topic, and the registry
-/// record of the good one.
+/// One event with a good document, one that cannot be read, one of another topic, and the
+/// persistent id of the good one.
 pub(super) fn mixed_payloads(good: &MetadataEventRecord) -> Vec<Bytes> {
     vec![
         payload(&logged(good)),
         Bytes::from_static(&[0xff; 3]),
         payload(&logged(&created(SHARDS[1], 9))),
-        payload(&registered(good)),
+        payload(&minted(good)),
     ]
 }
 
@@ -236,7 +241,7 @@ async fn mixed_event_settles() {
             .await
             .expect("the pass runs");
         assert!(row_of(&storage, &logged(&good)).await.is_some());
-        assert!(row_of(&storage, &registered(&good)).await.is_some());
+        assert!(row_of(&storage, &minted(&good)).await.is_some());
         assert!(row_of(&storage, &logged(&update)).await.is_none());
         assert_eq!(refused(&storage).await, evidence);
         assert!(!cursor_advanced(&service, topic_id).await);
@@ -438,9 +443,7 @@ async fn applied_rows(
     let mut rows = BTreeMap::new();
     for space in [
         EVENT_LOG_KEYSPACE,
-        METADATA_INDEX_KEYSPACE,
-        METADATA_HOLDERS_KEYSPACE,
-        DOCUMENT_INDEX_KEYSPACE,
+        ID_MAPPING_KEYSPACE,
         CREATE_ACCEPTANCE_KEYSPACE,
         DOCUMENT_CONFLICT_KEYSPACE,
     ] {
@@ -485,7 +488,7 @@ async fn applied_rows(
     rows
 }
 
-/// The next events of one writer: a new document with its registry record, an update of one, or an
+/// The next events of one writer: a new document with its persistent id, an update of one, or an
 /// update whose create is `withheld` until later. Some carry something that no node can apply.
 fn next_payloads(
     choices: &mut Choices,
@@ -507,7 +510,7 @@ fn next_payloads(
     };
     let mut payloads = vec![payload(&logged(&record))];
     if record.is_create() {
-        payloads.push(payload(&registered(&record)));
+        payloads.push(payload(&minted(&record)));
     }
     written.push(record);
     match choices.below(8) {

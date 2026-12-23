@@ -4,6 +4,7 @@
 
 use super::*;
 use aruna_blob::blob::BlobHandler;
+use aruna_clock::testing::poll_until;
 use aruna_core::document::{
     DocumentChange, DocumentChangeKind, DocumentEffect, DocumentNetEvent, DocumentSyncPublish,
     DocumentSyncRevision,
@@ -383,13 +384,10 @@ async fn backlog_applies_fully() {
     let fixture = initialize_incoming_fixture(context.clone()).expect("net handle installs");
     let handler = fixture.handler.upgrade().expect("handler stays");
     handler.handle_fetched_topics(vec![topic]).await;
-    let applied = async {
-        while cursors.get(&key).unwrap().as_ref() != Some(&end) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    let waited = tokio::time::timeout(Duration::from_secs(60), applied).await;
-    assert!(waited.is_ok(), "the backlog was not applied to its end");
+    let applied = poll_until(Duration::from_secs(60), async || {
+        (cursors.get(&key).unwrap().as_ref() == Some(&end)).then_some(())
+    });
+    assert!(applied.await.is_some(), "the backlog did not apply fully");
     drop(handler);
     assert!(fixture.stop(Duration::from_secs(30)).await);
     net.shutdown().await;

@@ -32,7 +32,7 @@ impl FjallStorage {
 
     #[doc(hidden)]
     pub fn open_test(path: &str) -> Result<StorageHandle, StorageLibError> {
-        let (kind, policy) = (DatabaseKind::Fjall, FjallPersistPolicy::default());
+        let (kind, policy) = (named_database()?, FjallPersistPolicy::default());
         Self::open_pools(kind, path, policy, CACHE_BYTES, SLOW_CALL, (1, 1))
     }
 
@@ -64,7 +64,7 @@ impl FjallStorage {
         cache_bytes: u64,
         slow_after: Duration,
     ) -> Result<StorageHandle, StorageLibError> {
-        Self::open_database(DatabaseKind::Fjall, path, policy, cache_bytes, slow_after)
+        Self::open_database(named_database()?, path, policy, cache_bytes, slow_after)
     }
 
     /// Opens the database of `kind` in `path`, which must not hold a database of another kind.
@@ -181,4 +181,12 @@ impl FjallStorage {
             cache: CacheWriter::new(handle.cache.clone()),
         }
     }
+}
+
+/// The database of the callers that name none, which are tests: `ARUNA_DATABASE` or the default.
+fn named_database() -> Result<DatabaseKind, StorageLibError> {
+    let Ok(name) = std::env::var("ARUNA_DATABASE") else {
+        return Ok(DatabaseKind::default());
+    };
+    Ok(name.parse()?)
 }

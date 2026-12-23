@@ -1,4 +1,4 @@
-//! Admits replicated metadata create, update and registry events of a reconcile pass as one batch.
+//! Admits replicated metadata create, update and mapping events of a reconcile pass as one batch.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -12,8 +12,8 @@ use super::events::{ApplyEventPlan, ApplyOutcome};
 use super::followups::{FollowUpNode, followup_id, followup_row, order_rows};
 use super::quarantine::quarantine_entries;
 use super::registry::{
-    Row, accepted_create, create_fence, event_logged, lifecycle_stale, placement_fence,
-    revision_entries, same_create_event, validate_metadata_event, want_fences,
+    PidMappingPlan, Row, accepted_create, create_fence, event_logged, lifecycle_stale,
+    placement_fence, revision_entries, same_create_event, validate_metadata_event, want_fences,
 };
 use super::{ApplyError, PlacementOutcome, Step, invalid};
 use crate::deferred_topics::DocumentSyncDependency;
@@ -22,7 +22,7 @@ use crate::document::{
     order_counter_key,
 };
 use crate::keyspaces::{
-    APPLIED_ORDER_KEYSPACE, CREATE_ACCEPTANCE_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    APPLIED_ORDER_KEYSPACE, CREATE_ACCEPTANCE_KEYSPACE, ID_MAPPING_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use crate::metadata::MetadataEventRecord;
 use crate::row_plan::{NeedsRows, PlanRows, PlanStop, Planned, RowPlan};
@@ -30,6 +30,7 @@ use crate::storage_entries::{
     commit_message_entry, create_acceptance_entry, create_acceptance_key,
     create_projection_entries, sync_revision_key,
 };
+use crate::structs::persistent_id::{PersistentIdMapping, persistent_id_key};
 use crate::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
 
 /// One replicated create or update waiting for the batch's single transaction.
@@ -44,6 +45,8 @@ pub struct PendingCreateApply {
     pub lifecycle_revision: Option<DocumentChange>,
     /// The author's commit message for the event's ARC snapshot.
     pub message: Option<String>,
+    /// The persistent id that became active together with a create.
+    pub mapping: Option<PersistentIdMapping>,
 }
 
 /// Stores one create event unless a delete or graph tombstone fences it out.
@@ -83,7 +86,7 @@ pub struct CreateNote {
 #[derive(Debug, Default, PartialEq)]
 pub struct CreateBatchOutcome {
     pub accepted: Vec<(DocumentTarget, MetadataEventRecord)>,
-    /// Targets of the registry events that applied.
+    /// Targets of the mapping events that applied.
     pub applied: Vec<DocumentTarget>,
     /// Topics whose events wait for a dependency to replicate.
     pub deferred: Vec<(DocumentSyncDependency, irokle::TopicId)>,
@@ -96,7 +99,7 @@ pub struct CreateBatchOutcome {
     pub held: BTreeSet<irokle::TopicId>,
 }
 
-/// Applies the registry events a reconcile pass kept for its end, admits its pending creates and
+/// Applies the mapping events a reconcile pass kept for its end, admits its pending creates and
 /// writes the cursors that waited, with the evidence of everything rejected, in one transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateBatchPlan {
@@ -221,13 +224,11 @@ impl RowPlan for CreateBatchPlan {
                 ApplyOutcome::Rejected(rejection) => rejections.push(*rejection),
                 ApplyOutcome::Skipped => {}
                 ApplyOutcome::Pending(_) => {
-                    let reason = "a create cannot join the registry events of a pass".to_string();
+                    let reason = "a create cannot join the mapping events of a pass".to_string();
                     return Err(ApplyError::Invalid(reason).into());
                 }
             }
         }
-        let joined = rows.end_run();
-        writes.extend(joined.writes);
         for candidate in &self.candidates {
             let apply = &candidate.apply;
             if queued.is_some() {
@@ -250,6 +251,18 @@ impl RowPlan for CreateBatchPlan {
             };
             match verdict {
                 Verdict::Accept { with_revision } => {
+                    // Staged, so it meets the mapping events of this pass and never replaces a
+                    // newer one.
+                    if let Some(mapping) = &apply.mapping {
+                        match mapping_plan(apply, mapping).plan(rows) {
+                            Ok(planned) => rows.stage(planned.deletes, planned.writes),
+                            Err(PlanStop::NeedsRows) => {
+                                waiting = true;
+                                continue;
+                            }
+                            Err(stop) => return Err(stop),
+                        }
+                    }
                     writes.extend(candidate.entries.iter().cloned());
                     if with_revision {
                         writes.extend(candidate.revision.iter().cloned());
@@ -281,9 +294,12 @@ impl RowPlan for CreateBatchPlan {
                 }
             }
         }
+        let mut joined = rows.end_run();
         if waiting {
             return Err(NeedsRows.into());
         }
+        joined.writes.append(&mut writes);
+        let mut writes = joined.writes;
         if let Some((node, queued)) = queued
             && !identities.is_empty()
         {
@@ -366,6 +382,9 @@ impl BatchRun {
             create_acceptance_key(document_id),
         );
         rows.want(SYNC_REVISION_KEYSPACE, sync_revision_key(&apply.target));
+        if let Some(mapping) = &apply.mapping {
+            rows.want(ID_MAPPING_KEYSPACE, persistent_id_key(mapping.target));
+        }
         if create_fence(rows, &apply.record)? {
             return Ok(Verdict::Skip);
         }
@@ -423,6 +442,15 @@ impl BatchRun {
             ));
         }
         Ok(Verdict::Accept { with_revision })
+    }
+}
+
+/// The merge of a create's own persistent id into whatever this node already knows of it.
+fn mapping_plan(apply: &PendingCreateApply, mapping: &PersistentIdMapping) -> PidMappingPlan {
+    PidMappingPlan {
+        realm_id: apply.record.record.realm_id,
+        incoming: mapping.clone(),
+        placement: apply.record.record.placement,
     }
 }
 
