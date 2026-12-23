@@ -19,10 +19,9 @@ use super::{
     GroupJobsOperation, JobGroupOperation, JobMode, JobSetOperation, MATERIALIZATION_PAGE_SIZE,
     MaterializationBatchOperation, MaterializationGroupOutcome, MaterializationTurn, Member,
     MetadataDrainResult, MetadataMaterializationError, NextTimerOperation, Opened,
-    ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, SetOutcome, SetPart, event_read,
+    ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, SetOutcome, SetPart, ask_store, event_read,
     finished_document_id, graph_call, lifecycle_read, record_read, sidecar_read, status_read,
 };
-use crate::git::capture_drain::ask_store;
 use crate::metadata::raw_events::RawRevisionState;
 use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, GroupForm};

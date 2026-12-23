@@ -39,9 +39,8 @@ use thiserror::Error;
 use tracing::{info, warn};
 use ulid::Ulid;
 
-use crate::git::capture_drain::{ask_store, takes_captures};
 use crate::metadata::deletion_guard::metadata_call;
-use aruna_core::git::{CaptureMark, GitNode, schedule_capture_drain};
+use aruna_core::git::{CaptureMark, GitAnswer, GitCall, GitNode, schedule_capture_drain};
 use aruna_ops_identity::queue_backoff::{RETRY_BASE_MS, due_after, retry_delay_ms};
 
 use super::data_links::{AssociateVersionsOperation, DataLinkError, Links, names_versions};
@@ -581,6 +580,19 @@ impl MaterializationBatchOperation {
             has_more_due,
             next_due_after,
         }))
+    }
+}
+
+/// Asks whether this node has a Git store that takes snapshots.
+fn ask_store(document_id: Ulid) -> IoCall {
+    IoCall::from(Effect::Git(Box::new(GitCall::Configured(document_id))))
+}
+
+/// The answer to [`ask_store`]. Without one the graphs are marked, and the drain finds out.
+fn takes_captures(result: IoResult) -> bool {
+    match result.event() {
+        Ok(Event::Git(answer)) => !matches!(*answer, GitAnswer::Failed(_)),
+        _ => true,
     }
 }
 
