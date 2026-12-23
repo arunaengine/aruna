@@ -1006,6 +1006,11 @@ impl Operation for ProcessJobOperation {
     type Output = JobRun;
     type Error = BlobQueueError;
 
+    /// Only a new watch event is written here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }

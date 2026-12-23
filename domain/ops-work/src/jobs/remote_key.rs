@@ -13,7 +13,7 @@ use aruna_core::id::NodeId;
 use aruna_core::jobs::{JobRequest, JobResponse, WaitTarget};
 use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
 use aruna_core::metadata::AuthToken;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::key_wait::KeyWait;
@@ -329,6 +329,11 @@ impl RegisterWaitsOperation {
 impl Operation for RegisterWaitsOperation {
     type Output = Vec<KeyWait>;
     type Error = KeyCheckError;
+
+    /// A wait is stored before its key is checked, so no unlock in between is missed.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> RegisterNext {
         if self.targets.len() > MAX_AWAITED {

@@ -9,7 +9,7 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{AUTOMATION_CREATES_KEYSPACE, AUTOMATION_INTENTS_KEYSPACE};
 use aruna_core::metadata::AuthToken;
 use aruna_core::metadata::api::CreateDocumentPayload;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::CallIntent;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
@@ -69,6 +69,11 @@ enum DatasetPhase {
 impl Operation for DatasetStageOp {
     type Output = StageOutcome;
     type Error = AutomationError;
+
+    /// The begun intent makes this run the only writer; a rerun would end as unknown.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<StageOutcome>, AutomationError> {
         let auth = automation_auth_for(&self.auto, &self.firing.spec, self.local.1)

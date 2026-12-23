@@ -59,6 +59,11 @@ impl Operation for SeedCheckpointOperation {
     type Output = ();
     type Error = StagingStoreError;
 
+    /// The row belongs to a job that is not queued yet.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, StagingStoreError> {
         let value = postcard::to_allocvec(&self.checkpoint)
             .map_err(|error| StagingStoreError(error.to_string()))?;

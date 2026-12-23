@@ -109,6 +109,11 @@ impl Operation for ApplyEditOperation {
     type Output = MetadataRegistryRecord;
     type Error = DeviceEditError;
 
+    /// The replica changes only under the hold of its document, which this edit has.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn hold_scope(&self) -> Option<HoldScope> {
         let record = self.record.as_ref()?;
         Some(HoldScope::DocumentWrite(record.document_id))

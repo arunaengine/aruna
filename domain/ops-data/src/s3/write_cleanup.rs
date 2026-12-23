@@ -12,7 +12,7 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     ABE_PENDING_KEYSPACE, BLOB_CLEANUP_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::storage::blob::{BackendLocation, BlobCleanupWork};
 use aruna_core::structs::storage::multipart::{MultipartPart, MultipartPartKey};
 use aruna_core::types::Key;
@@ -96,6 +96,11 @@ impl Operation for RollbackWrite {
     type Output = ();
     type Error = StorageError;
 
+    /// Only a new cleanup row is written here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, StorageError> {
         let location = self.location.clone();
         Ok(Next::Call(
@@ -156,6 +161,11 @@ impl ReleaseWrite {
 impl Operation for ReleaseWrite {
     type Output = ();
     type Error = StorageError;
+
+    /// Only a new cleanup row is written here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, StorageError> {
         let release = BlobEffect::ReleaseReservation { id: self.id };

@@ -91,6 +91,11 @@ impl Operation for VfsReceiptOperation {
     type Output = ReceiptOutcome;
     type Error = VfsError;
 
+    /// The receipt goes last, under the id of its attempt, which is never used again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> ReceiptTurn {
         // Work submitted earlier on the foreground queue is drained before the receipt is read.
         self.call(ReceiptStep::Synced, IoCall::Sync)

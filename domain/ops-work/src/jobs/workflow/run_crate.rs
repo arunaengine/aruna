@@ -47,7 +47,7 @@ use aruna_core::errors::StorageReadError;
 use aruna_core::jobs::JobRunOutcome;
 use aruna_core::metadata::AuthToken;
 use aruna_core::metadata::api::CreateDocumentPayload;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::replication_protocol::{LocationSummary, LocationSummaryRequest};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_ops_data::metadata::create_document::{
@@ -313,6 +313,11 @@ enum RecordStep {
 impl Operation for RecordCrateOperation {
     type Output = String;
     type Error = JobError;
+
+    /// Only a new watch event is written here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> RecordNext {
         let actor = self.actor()?;

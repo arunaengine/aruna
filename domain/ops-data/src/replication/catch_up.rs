@@ -729,6 +729,11 @@ impl Operation for SeedChildOperation {
     type Output = Option<BootstrapCursor>;
     type Error = BlobQueueError;
 
+    /// A cursor that is set back only walks a part of the range again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Turn<Option<BootstrapCursor>> {
         Ok(Next::Call(read_cursor(self.key(self.range.range_id))))
     }

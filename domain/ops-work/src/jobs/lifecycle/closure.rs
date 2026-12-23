@@ -594,6 +594,11 @@ impl Operation for CloseLaunchOperation {
     type Output = ClosureOutcome;
     type Error = LifecycleError;
 
+    /// What closes a launch is final, so a later answer changes nothing.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }
