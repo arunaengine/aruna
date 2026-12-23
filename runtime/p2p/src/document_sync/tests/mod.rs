@@ -99,6 +99,7 @@ mod git;
 mod group_targets;
 mod lifecycle;
 mod links;
+mod packed_events;
 mod publish_eviction;
 mod publish_runs;
 mod quarantine;
