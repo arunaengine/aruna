@@ -5,7 +5,9 @@
 use super::super::{CompleteUploadInput, CompleteUploadResult};
 use super::*;
 use aruna_core::calls::ChildOutcome;
-use aruna_core::keyspaces::{BACKEND_VERSION_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE};
+use aruna_core::keyspaces::{
+    BACKEND_VERSION_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, IMPORT_COUNT_KEYSPACE,
+};
 use aruna_core::operation::Operation;
 use aruna_core::structs::checksum::HASH_BLAKE3;
 use aruna_core::structs::identity::realm::RealmId;
@@ -18,7 +20,10 @@ use aruna_core::structs::storage::format::{EncodingClass, StoredFormat};
 use aruna_core::structs::storage::multipart::{
     MultipartChecksumType, MultipartObjectKey, MultipartUpload, MultipartUploadStatus,
 };
+use aruna_core::structs::storage::overflow::{BucketLimits, BucketOverflow, count_key};
 use aruna_core::structs::storage::routing::{BackendCatalog, GroupRoutingInputs};
+use aruna_core::structs::storage::usage::{BucketCounters, BucketDelta};
+use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::user::id::UserId;
 use std::collections::{BTreeSet, HashMap};
 use std::time::SystemTime;
@@ -946,4 +951,197 @@ fn reuses_current_file() {
     operation.finalizing = true;
     operation.check_hash_lookup().unwrap();
     assert_eq!(operation.state, CompleteUploadState::CheckHashLookup);
+}
+
+/// The rules of the provider buckets `lab` and `lab-2`; the second one takes new files.
+const OLDER: Ulid = Ulid::from_parts(4, 4);
+const OPEN: Ulid = Ulid::from_parts(6, 6);
+
+/// An upload to a bucket with two provider buckets, of which each may hold ten files.
+fn overflowed() -> CompleteUploadOperation {
+    let link = |import_id: Ulid, folder: &str| BackendImport {
+        backend_prefix: folder.to_string(),
+        ..rule(import_id, "bucket", "", "{dir}{name}")
+    };
+    let mut operation = operation("{dir}{name}");
+    let overflow = BucketOverflow {
+        limits: Some(BucketLimits {
+            max_objects: Some(10),
+            max_bytes: None,
+        }),
+        open: OPEN,
+        failure: None,
+    };
+    let routing = operation.routing.as_mut().expect("the upload's routing");
+    routing.imports = vec![link(OLDER, "lab/"), link(OPEN, "lab-2/")];
+    routing.overflows.insert("bucket".to_string(), overflow);
+    operation
+}
+
+fn recorded_for(key: &str) -> Option<Value> {
+    let row = ImportedObject::written(Ulid::from_parts(8, 8), key.to_string(), 1, None);
+    Some(row.to_bytes().unwrap().into())
+}
+
+/// The row in which rule `import_id` records the file at `path`.
+fn recorded_at(import_id: Ulid, path: &str) -> (&'static str, Key) {
+    (IMPORTED_OBJECT_KEYSPACE, object_key(import_id, path))
+}
+
+fn counted(objects: u64) -> Option<Value> {
+    let counts = BucketCounters {
+        objects,
+        ..Default::default()
+    };
+    Some(counts.to_bytes().unwrap().into())
+}
+
+/// Ends the upload with three bytes at `path`; returns what its finalize counted and whether
+/// the next provider bucket is asked for.
+fn ended(operation: &mut CompleteUploadOperation, path: &str) -> (Vec<(Key, BucketDelta)>, bool) {
+    let location = BackendLocation {
+        backend: BackendRef::Group(backend_id()),
+        storage_class: None,
+        root: String::new(),
+        storage_bucket: String::new(),
+        backend_path: path.to_string(),
+        ulid: operation.version_id.unwrap(),
+        format: StoredFormat::default(),
+        created_by: UserId::default(),
+        created_at: SystemTime::UNIX_EPOCH,
+        staging: false,
+        partial: false,
+        blob_size: 3,
+        hashes: HashMap::from([(HASH_BLAKE3.to_string(), vec![7u8; 32])]),
+    };
+    operation.composed_location = Some(location.clone());
+    let mut child = operation.finalize_child();
+    child.final_location = Some(location);
+    let mut counts = Vec::new();
+    let mut turn = child.obligation_written();
+    while let Ok(Next::Call(call)) = &turn {
+        if let IoCall::AddUsage { space, buckets, .. } = call
+            && *space == IMPORT_COUNT_KEYSPACE
+        {
+            counts.extend(buckets.iter().cloned());
+        }
+        turn = child.next(IoResult::Done);
+    }
+    let Ok(Next::Done(result)) = turn else {
+        panic!("expected the finalized upload, got {turn:?}")
+    };
+    let Next::Then { calls, .. } = operation.finished(result) else {
+        panic!("expected the calls after the commit")
+    };
+    let wake = IoCall::task(TaskEffect::ShortenTimer {
+        key: TaskKey::RunBackendImports,
+        after: std::time::Duration::ZERO,
+    });
+    (counts, calls.contains(&wake))
+}
+
+fn added(import_id: Ulid, objects: i128) -> (Key, BucketDelta) {
+    let delta = BucketDelta {
+        objects,
+        logical_bytes: 3,
+        ..Default::default()
+    };
+    (count_key(import_id), delta)
+}
+
+#[test]
+fn composes_open_bucket() {
+    // A new key composes in the open provider bucket; the object that fills it asks for the
+    // next one, and the one before does not.
+    for (before, wakes) in [(8, false), (9, true)] {
+        let mut operation = overflowed();
+        let turn = operation.compose_blob();
+        let Ok(Next::Call(IoCall::Read(reads))) = &turn else {
+            panic!("expected the records of the paths, got {turn:?}")
+        };
+        let expected = [
+            recorded_at(OPEN, "lab-2/in/object"),
+            recorded_at(OLDER, "lab/in/object"),
+            (IMPORT_COUNT_KEYSPACE, count_key(OPEN)),
+        ];
+        assert_eq!(*reads, expected);
+        let records = vec![None, None, counted(before)];
+        operation.next(values(records)).unwrap();
+        let turn = operation.next(stat(false, None));
+        let turn = past_intent(&mut operation, turn);
+        assert_eq!(plain_compose(&turn).path, "lab-2/in/object");
+        let ended = ended(&mut operation, "lab-2/in/object");
+        assert_eq!(ended, (vec![added(OPEN, 1)], wakes));
+    }
+}
+
+#[test]
+fn composes_older_bucket() {
+    // An overwrite stays in the provider bucket that holds the key and adds no file.
+    let mut operation = overflowed();
+    operation.compose_blob().unwrap();
+    let records = vec![None, recorded_for("in/object"), counted(9)];
+    operation.next(values(records)).unwrap();
+    let turn = operation.next(stat(true, Some("v1")));
+    let turn = past_intent(&mut operation, turn);
+    let plain = plain_compose(&turn);
+    assert_eq!(plain.path, "lab/in/object");
+    assert!(!plain.if_not_exists);
+    let id = operation.version_id.unwrap();
+    let intents = intent_keys(OLDER, "lab/in/object", id, false);
+    assert_eq!(operation.written_intent, intents);
+    let ended = ended(&mut operation, "lab/in/object");
+    assert_eq!(ended, (vec![added(OLDER, 0)], false));
+}
+
+#[test]
+fn ends_where_opened() {
+    // An upload that opened before the next provider bucket did ends and counts in the older
+    // one, which takes no new files any more, so it asks for nothing.
+    let id = Ulid::from_parts(7, 7);
+    let opened = |open: Ulid| {
+        let mut operation = overflowed();
+        let routing = operation.routing.as_mut().unwrap();
+        let overflow = routing.overflows.get_mut("bucket").unwrap();
+        overflow.open = open;
+        let location = BackendLocation {
+            backend: BackendRef::Group(backend_id()),
+            storage_class: None,
+            root: String::new(),
+            storage_bucket: String::new(),
+            backend_path: "lab/in/object".to_string(),
+            ulid: id,
+            format: Default::default(),
+            created_by: UserId::default(),
+            created_at: SystemTime::UNIX_EPOCH,
+            staging: false,
+            partial: false,
+            blob_size: 0,
+            hashes: HashMap::new(),
+        };
+        if let Some(upload) = operation.upload_record.as_mut() {
+            upload.backend_upload = Some(BackendUpload {
+                location,
+                upload_id: "provider".to_string(),
+                record_id: Ulid::from_parts(1, 1),
+            });
+        }
+        let turn = operation.compose_blob();
+        let Ok(Next::Call(IoCall::Read(reads))) = &turn else {
+            panic!("expected the record of the path, got {turn:?}")
+        };
+        let expected = [
+            recorded_at(OLDER, "lab/in/object"),
+            (IMPORT_COUNT_KEYSPACE, count_key(OLDER)),
+        ];
+        assert_eq!(*reads, expected);
+        operation.next(values(vec![None, counted(9)])).unwrap();
+        let turn = operation.next(stat(false, None));
+        let turn = past_intent(&mut operation, turn);
+        assert!(provider_condition(&turn));
+        ended(&mut operation, "lab/in/object")
+    };
+    assert_eq!(opened(OPEN), (vec![added(OLDER, 1)], false));
+    // While it is still the open one, the upload that fills it asks for the next.
+    assert_eq!(opened(OLDER), (vec![added(OLDER, 1)], true));
 }
