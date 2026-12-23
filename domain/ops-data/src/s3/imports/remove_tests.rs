@@ -89,9 +89,8 @@ fn keeps_filled_link() {
     );
 }
 
-#[test]
-fn keeps_only_storage() {
-    // A 1:1 link on a storage without a shared bucket is all the bucket has.
+/// A 1:1 link of `bucket` and its storage, which has no shared bucket.
+fn mapped() -> (BackendImport, GroupStorage) {
     let mut rule = rule();
     rule.backend_prefix = "lab/".to_string();
     rule.write_pattern = aruna_core::structs::storage::backend_import::PLAIN_PATTERN.to_string();
@@ -108,16 +107,83 @@ fn keeps_only_storage() {
         disabled: false,
         cleanup: Default::default(),
     };
+    (rule, record)
+}
+
+#[test]
+fn keeps_only_storage() {
+    // A 1:1 link on a storage without a shared bucket is all the bucket has.
+    let (rule, record) = mapped();
     let mut drop = dropping();
     drop.next(rule_rows(&rule)).unwrap();
     let read = IoResult::Values(vec![
         Some(record.to_bytes().unwrap().into()),
         Some(Value::from(vec![1])),
+        None,
     ]);
     assert_eq!(
         drop.next(read),
         Err(ImportRuleError::Conflict(ONLY_STORAGE.to_string()))
     );
+}
+
+/// Drops the link of a bucket with an overflow row up to the page of the group's rules.
+fn limited() -> (DropRule, BackendImport) {
+    let (rule, mut record) = mapped();
+    let shared = ("default_bucket".to_string(), "lab-shared".to_string());
+    record.public_config.extend([shared]);
+    let mut drop = dropping();
+    assert_eq!(drop.import_id, rule.import_id);
+    drop.next(rule_rows(&rule)).unwrap();
+    let turn = drop.next(IoResult::Values(vec![
+        Some(record.to_bytes().unwrap().into()),
+        Some(Value::from(vec![1])),
+        Some(Value::from(vec![1])),
+    ]));
+    assert!(matches!(
+        turn,
+        Ok(Next::Call(IoCall::Page { space, .. })) if space == BACKEND_IMPORT_KEYSPACE
+    ));
+    (drop, rule)
+}
+
+fn rule_page(rules: &[&BackendImport]) -> IoResult {
+    let rows = rules.iter();
+    IoResult::Page {
+        rows: rows
+            .map(|rule| (rule.key(), rule.to_bytes().unwrap().into()))
+            .collect(),
+        next: None,
+    }
+}
+
+#[test]
+fn keeps_several_links() {
+    // One of several provider buckets never ends alone, whether it takes new files or not.
+    let (mut drop, rule) = limited();
+    let mut second = rule.clone();
+    second.import_id = Ulid::from_parts(5, 5);
+    second.backend_prefix = "lab-2/".to_string();
+    assert_eq!(
+        drop.next(rule_page(&[&rule, &second])),
+        Err(ImportRuleError::Conflict(SEVERAL_BUCKETS.to_string()))
+    );
+}
+
+#[test]
+fn last_link_clears() {
+    // The only link takes the limits and the count of its files with it.
+    let (mut drop, rule) = limited();
+    let mut other = rule.clone();
+    (other.import_id, other.bucket) = (Ulid::from_parts(5, 5), "other".to_string());
+    drop.next(rule_page(&[&rule, &other])).unwrap();
+    let Ok(Next::Call(IoCall::Delete(deletes))) = drop.next(page(0)) else {
+        panic!("expected the rule delete");
+    };
+    let limits = overflow_key(rule.group_id, &rule.bucket);
+    assert!(deletes.contains(&(BUCKET_OVERFLOW_KEYSPACE, limits)));
+    let count = count_key(rule.import_id);
+    assert!(deletes.contains(&(IMPORT_COUNT_KEYSPACE, count)));
 }
 
 #[test]
