@@ -9,12 +9,11 @@ use crate::reducer::placement::overlay_placement;
 use crate::structs::identity::auth::Actor;
 use crate::structs::identity::realm::{RealmId, RealmNodeKind};
 use crate::structs::placement::record::{
-    AffinityRule, BindingScope, NodePlacementEntry, StrategyBinding,
+    AffinityRule, BindingScope, DocumentClass, NodePlacementEntry, StrategyBinding,
 };
 use crate::structs::placement::transition::{
     CandidateMapNode, CandidatePlacementMap, PlacementActivation,
 };
-use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
 use ulid::Ulid;
 
 use crate::placement::transition::holders_in_map;
@@ -55,80 +54,6 @@ fn strategy_of(config: &RealmConfigDocument) -> &PlacementStrategy {
 
 fn subject(seed: u64) -> [u8; 32] {
     *blake3::hash(&seed.to_le_bytes()).as_bytes()
-}
-
-#[test]
-fn registry_uses_class() {
-    let (mut config, _) = config_and_placement();
-    let group_id = Ulid::from_bytes([6u8; 16]);
-    let document_id = Ulid::from_bytes([7u8; 16]);
-    let general_strategy_id = config.default_strategy_id.unwrap();
-    let class_strategy = PlacementStrategy {
-        strategy_id: Ulid::from_bytes([8u8; 16]),
-        name: "registry".to_string(),
-        replica_count: None,
-        distinct_locations: false,
-        affinity: Vec::new(),
-        shard_count: 16,
-    };
-    config.strategies.push(class_strategy.clone());
-    config.strategy_bindings = vec![
-        StrategyBinding {
-            scope: BindingScope::Group(group_id),
-            strategy_id: general_strategy_id,
-        },
-        StrategyBinding {
-            scope: BindingScope::Class(DocumentClass::MetadataRegistry),
-            strategy_id: class_strategy.strategy_id,
-        },
-    ];
-    config.placement_overrides = vec![PlacementOverride {
-        subject: document_id.to_bytes().to_vec(),
-        pinned: Vec::new(),
-        excluded: Vec::new(),
-        strategy_id: Some(general_strategy_id),
-    }];
-    let record = MetadataRegistryRecord {
-        realm_id: RealmId::from_bytes([3u8; 32]),
-        group_id,
-        document_id,
-        document_path: "datasets/example".to_string(),
-        graph_iri: MetadataRegistryRecord::graph_iri_for(document_id),
-        public: false,
-        permission_path: String::new(),
-        placement: PlacementRef::NIL,
-        holder_node_ids: Vec::new(),
-        created_at_ms: 0,
-        updated_at_ms: 0,
-        establishing_event_id: Ulid::from_bytes([9u8; 16]),
-        last_event_id: Ulid::from_bytes([9u8; 16]),
-    };
-
-    let placement = registry_placement(&config, &record);
-    assert_eq!(placement.strategy_id, class_strategy.strategy_id);
-    assert_eq!(
-        placement.shard,
-        shard_for_subject(&document_id.to_bytes(), class_strategy.shard_count)
-    );
-
-    config.strategy_bindings[1].strategy_id = Ulid::from_bytes([99u8; 16]);
-    assert_eq!(registry_placement(&config, &record), PlacementRef::NIL);
-
-    config.strategy_bindings.truncate(1);
-    let fallback = registry_placement(&config, &record);
-    assert_eq!(fallback.strategy_id, config.default_strategy_id.unwrap());
-
-    config.default_strategy_id = Some(Ulid::from_bytes([99u8; 16]));
-    assert_eq!(registry_placement(&config, &record), PlacementRef::NIL);
-
-    config.default_strategy_id = None;
-    assert_eq!(
-        registry_placement(&config, &record).strategy_id,
-        config.strategies[0].strategy_id
-    );
-
-    config.strategies.clear();
-    assert_eq!(registry_placement(&config, &record), PlacementRef::NIL);
 }
 
 #[test]

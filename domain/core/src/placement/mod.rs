@@ -15,10 +15,9 @@ use crate::document::DocumentTarget;
 use crate::id::NodeId;
 use crate::structs::identity::realm::RealmConfigDocument;
 use crate::structs::placement::record::{
-    DocumentClass, PlacementOverride, PlacementRef, PlacementStrategy, shard_for_subject,
+    PlacementOverride, PlacementRef, PlacementStrategy, shard_for_subject,
 };
 use crate::structs::placement::transition::CandidatePlacementMap;
-use crate::types::GroupId;
 use ulid::Ulid;
 
 use crate::placement::selector::{ROLE_SHARD, rank_weighted};
@@ -67,38 +66,6 @@ pub fn target_placement_ref(
         },
         None => PlacementRef::NIL,
     }
-}
-
-/// Bucket the document's registry row rides: resolved from the registry class,
-/// not the document's precedence chain, so every node carries the row while the
-/// document's replica-capped bucket reaches only its holders.
-pub fn registry_placement(
-    config: &RealmConfigDocument,
-    record: &crate::structs::storage::metadata_registry::MetadataRegistryRecord,
-) -> PlacementRef {
-    registry_placement_for(config, record.group_id, record.document_id)
-}
-
-pub fn registry_placement_for(
-    config: &RealmConfigDocument,
-    group_id: GroupId,
-    document_id: Ulid,
-) -> PlacementRef {
-    let Some(strategy) = registry_strategy(config) else {
-        return PlacementRef::NIL;
-    };
-    let target = DocumentTarget::MetadataRegistry {
-        group_id,
-        document_id,
-    };
-    PlacementRef {
-        strategy_id: strategy.strategy_id,
-        shard: shard_for_subject(&subject_bytes(&target), strategy.shard_count),
-    }
-}
-
-pub fn registry_strategy(config: &RealmConfigDocument) -> Option<&PlacementStrategy> {
-    resolver::strategy_for_class(config, DocumentClass::MetadataRegistry)
 }
 
 /// Placement plan for a document `target`: its shard's rank-ordered holder set,

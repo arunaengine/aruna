@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::document::DocumentTarget;
 use crate::id::NodeId;
-use crate::structs::identity::realm::{ClassStrategyError, RealmConfigDocument, RealmId};
+use crate::structs::identity::realm::{RealmConfigDocument, RealmId};
 use crate::structs::placement::record::{
     AffinityEffect, BindingScope, DocumentClass, LabelMatch, PlacementOverride, PlacementStrategy,
 };
@@ -145,19 +145,6 @@ pub fn strategy_for_target<'a>(
         Err(_) => return None,
     };
     Some((strategy, override_))
-}
-
-/// Resolves a class binding without subject, path, or group precedence.
-pub(super) fn strategy_for_class(
-    config: &RealmConfigDocument,
-    class: DocumentClass,
-) -> Option<&PlacementStrategy> {
-    let strategy = match resolve_class_strategy(config, class) {
-        Ok(Some(strategy)) => strategy,
-        Ok(None) => config.strategies.first()?,
-        Err(_) => return None,
-    };
-    Some(strategy)
 }
 
 /// Coarse document class used for class-scoped strategy bindings.
@@ -390,15 +377,6 @@ fn resolve_strategy<'a>(
         return config.strategy(&id).map(Some).ok_or(());
     }
     Ok(None)
-}
-
-fn resolve_class_strategy(
-    config: &RealmConfigDocument,
-    class: DocumentClass,
-) -> Result<Option<&PlacementStrategy>, ClassStrategyError> {
-    // One implementation, so an adapter deriving a class bucket without this
-    // resolver cannot disagree with it.
-    config.class_strategy(class)
 }
 
 /// Length of the normalized prefix when it equals `normalized_path` or is one of
