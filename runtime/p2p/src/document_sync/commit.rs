@@ -1,5 +1,5 @@
 //! Commits sync rows and the rows of the node that belong to them in one commit of the storage
-//! thread: new events with their notes, the cursors of their topics and the outbox rows they end.
+//! thread: new events with their notes, the marks of their topics and the outbox rows they end.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ::irokle::net::IrohNet;
 use ::irokle::storage::Storage as _;
-use ::irokle::{BoundEvent, DatabaseStorage, Op, OpId, StagedChange, TopicId, TopicPayload};
+use ::irokle::{
+    BoundEvent, DatabaseStorage, Op, OpBody, OpId, StagedChange, TopicId, TopicPayload,
+};
 use aruna_core::document::SettledRow;
-use aruna_core::document_apply::cursor::AppliedCursor;
 use aruna_core::document_apply::topic_cursor_key;
 use aruna_core::effects::StorageEffect;
 use aruna_core::errors::StorageError;
@@ -26,15 +27,15 @@ use commonstorage::Durability;
 use tracing::warn;
 
 use super::DocumentSyncService;
-use super::cursor::cursor_bytes;
-use super::published::{TAIL_PAGE, mark_row, note_row};
+use super::cursor::applied_cursor_clock;
+use super::published::{OwnMark, TAIL_PAGE, note_row};
 use crate::error::{NetError, Result};
 
 /// Tries of one commit. Each conflict means that another commit changed a row it had read.
 const COMMIT_TRIES: usize = 8;
-/// About the bytes one event's note and one topic's cursor and mark add to a commit.
+/// About the bytes one event's note and one topic's mark add to a commit.
 const NOTE_BYTES: usize = 128;
-const CURSOR_BYTES: usize = 1024;
+const MARK_BYTES: usize = 128;
 
 /// Signed events that go into one commit, and the documents they carry.
 #[derive(Default)]
@@ -85,10 +86,10 @@ impl DocumentSyncService {
             ::irokle::Error::GenesisMoved => NetError::LineageMoved(joined_names(&topics)),
             error => failed(error),
         })?;
-        let mut marks = BTreeMap::new();
-        for op in &ops {
-            let body = &op.signed.body;
-            marks.insert(body.topic_id, mark_row((body.actor_seq, op.id)));
+        let mut chains: BTreeMap<TopicId, (OpId, Vec<&Op>)> = BTreeMap::new();
+        for (event, op) in run.events.iter().zip(&ops) {
+            let chain = chains.entry(event.topic_id);
+            (chain.or_insert_with(|| (event.genesis, Vec::new())).1).push(op);
         }
         for document in &run.documents {
             let (event, position) = document.place;
@@ -96,10 +97,12 @@ impl DocumentSyncService {
             let note = note_row((op.id, position));
             txn.insert(&self.published, document.key.as_slice(), note);
         }
-        for (topic_id, mark) in marks {
-            txn.insert(&self.published, topic_id.as_bytes(), mark);
+        for (topic_id, (genesis, ops)) in &chains {
+            if let Some(mark) = self.moved_mark((*topic_id, *genesis), ops)? {
+                txn.insert(&self.published, topic_id.as_bytes(), mark.row());
+            }
         }
-        let bytes = run.documents.len() * NOTE_BYTES + topics.len() * CURSOR_BYTES;
+        let bytes = run.documents.len() * NOTE_BYTES + topics.len() * MARK_BYTES;
         change.charge_rows(bytes as u64).map_err(failed)?;
         let late = Arc::new(AtomicBool::new(false));
         let part = SyncPart {
@@ -109,7 +112,7 @@ impl DocumentSyncService {
             late: late.clone(),
         };
         let owner = self.storage.attach(txn, Box::new(part))?;
-        let settled = self.runtime.block_on(self.settle_run(owner, run, &ops));
+        let settled = self.runtime.block_on(self.settle_run(owner, run));
         if settled.as_ref().is_err_and(unknown_outcome) {
             // The events may be there now or later, but nobody else syncs their topics then.
             late.store(true, Ordering::SeqCst);
@@ -122,28 +125,14 @@ impl DocumentSyncService {
     }
 
     /// Adds the rows of the node to the transaction of `owner` and commits it.
-    async fn settle_run(
-        &self,
-        mut owner: TransactionOwner,
-        run: &EventRun,
-        ops: &[Op],
-    ) -> Result<Vec<bool>> {
+    async fn settle_run(&self, mut owner: TransactionOwner, run: &EventRun) -> Result<Vec<bool>> {
         let Some(txn_id) = owner.id() else {
             return Err(StorageError::TransactionNotFound.into());
         };
-        let mut chains: BTreeMap<TopicId, (OpId, Vec<&Op>)> = BTreeMap::new();
-        for (event, op) in run.events.iter().zip(ops) {
-            let chain = chains.entry(event.topic_id);
-            (chain.or_insert_with(|| (event.genesis, Vec::new())).1).push(op);
-        }
-        let cursors = chains
-            .keys()
-            .map(|topic| (APPLIED_OPS_KEYSPACE, topic_cursor_key(*topic)));
         let rows = run.documents.iter().filter_map(|one| one.row.as_ref());
         let rows = rows.map(|(row, _)| (SYNC_OUTBOX_KEYSPACE, row.key.clone()));
         let config = (REALM_CONFIG_KEYSPACE, Key::from(*self.realm_id.as_bytes()));
-        let reads: Vec<(&'static str, Key)> =
-            [config].into_iter().chain(cursors).chain(rows).collect();
+        let reads: Vec<(&'static str, Key)> = [config].into_iter().chain(rows).collect();
         let read = StorageEffect::BatchRead {
             reads,
             txn_id: Some(txn_id),
@@ -155,13 +144,6 @@ impl DocumentSyncService {
             other => return Err(unexpected(other)),
         };
         let config: Option<Value> = values.next().flatten();
-        let mut writes = Vec::with_capacity(chains.len());
-        for (topic_id, (genesis, ops)) in &chains {
-            let stored = values.next().flatten();
-            if let Some(cursor) = self.moved_cursor((*topic_id, *genesis), stored, ops)? {
-                writes.push((APPLIED_OPS_KEYSPACE, topic_cursor_key(*topic_id), cursor));
-            }
-        }
         // A row that was replaced since the drain read it stays for the next drain. In a moving
         // bucket a row stays until its sync, or a holder that leaves could report all delivered.
         let config = (config.filter(|_| run.documents.iter().any(|one| one.row.is_some())))
@@ -184,21 +166,14 @@ impl DocumentSyncService {
                 deletes.push((SYNC_OUTBOX_KEYSPACE, row.key.clone()));
             }
         }
-        for change in [
-            StorageEffect::BatchWrite {
-                writes,
-                txn_id: Some(txn_id),
-            },
-            StorageEffect::BatchDelete {
-                deletes,
-                txn_id: Some(txn_id),
-            },
-        ] {
-            if let event @ Event::Storage(StorageEvent::Error { .. }) =
-                self.storage.send_storage_effect(change).await
-            {
-                return Err(unexpected(event));
-            }
+        let ended = StorageEffect::BatchDelete {
+            deletes,
+            txn_id: Some(txn_id),
+        };
+        if let event @ Event::Storage(StorageEvent::Error { .. }) =
+            self.storage.send_storage_effect(ended).await
+        {
+            return Err(unexpected(event));
         }
         let commit = StorageEffect::CommitTransaction { txn_id };
         match self.storage.send_storage_effect(commit).await {
@@ -219,51 +194,54 @@ impl DocumentSyncService {
         }
     }
 
-    /// The stored cursor of a topic moved over `ops`, the next own ops of this node, which applied
-    /// before they were published. `None` leaves it where an own event below them still waits for a
-    /// reconcile, as after a restore from a backup, since the cursor would skip it.
-    fn moved_cursor(
+    /// The mark of a topic after `ops`, the next own ops of this node, whose events applied before
+    /// they were published. Its applied sequence stays where an own event below them still waits
+    /// for a pass, as after a restore from a backup, since the node would skip it.
+    fn moved_mark(
         &self,
         (topic_id, genesis): (TopicId, OpId),
-        stored: Option<Value>,
         ops: &[&Op],
-    ) -> Result<Option<Value>> {
+    ) -> Result<Option<OwnMark>> {
         let (Some(first), Some(last)) = (ops.first(), ops.last()) else {
             return Ok(None);
         };
-        let storage = self.node.storage();
-        let (first, last) = (&first.signed.body, (&last.signed.body, last.id));
-        let mut cursor = match AppliedCursor::decode(stored.as_deref(), genesis) {
-            Some(cursor)
-                if (cursor.stands(|actor, seq| storage.actor_index(&topic_id, actor, seq)))
-                    .map_err(failed)? =>
-            {
-                cursor
-            }
-            _ => AppliedCursor {
-                lineage: genesis,
-                ..AppliedCursor::default()
-            },
-        };
-        let (own, position) = (first.actor_id, cursor.clock.get(&first.actor_id));
-        let between = first.actor_seq.saturating_sub(position.saturating_add(1));
+        let first = &first.signed.body;
+        let mut applied = self.own_mark(topic_id)?.map_or(0, |mark| mark.applied);
+        if first.actor_seq > applied.saturating_add(1) {
+            // Only a pass can have applied more. It moves on in the same lineage alone, so what is
+            // read here stays true.
+            let stored = self.storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id));
+            let stored = self.runtime.block_on(stored)?;
+            let cursor = applied_cursor_clock(self.node.storage(), topic_id, genesis, stored)?;
+            applied = applied.max(cursor.get(&first.actor_id));
+        }
+        if self.follows_applied(topic_id, first, applied)? {
+            applied = last.signed.body.actor_seq;
+        }
+        Ok(Some(OwnMark {
+            seq: last.signed.body.actor_seq,
+            op_id: last.id,
+            applied,
+        }))
+    }
+
+    /// Whether no own event lies between the applied sequence and the op `first`.
+    fn follows_applied(&self, topic_id: TopicId, first: &OpBody, applied: u64) -> Result<bool> {
+        let between = first.actor_seq.saturating_sub(applied.saturating_add(1));
         let between = usize::try_from(between).unwrap_or(usize::MAX);
-        if between > TAIL_PAGE {
-            return Ok(None);
+        if between == 0 || between > TAIL_PAGE {
+            return Ok(between == 0);
         }
-        if between > 0 {
-            let skipped = storage.actor_range(&topic_id, &own, position, between);
-            for (_, op_id) in skipped.map_err(failed)? {
-                let op = storage.get_op(&op_id).map_err(failed)?;
-                let event = |op: &Op| matches!(op.signed.body.payload, TopicPayload::Event(_));
-                if op.as_ref().is_none_or(event) {
-                    return Ok(None);
-                }
+        let storage = self.node.storage();
+        let skipped = storage.actor_range(&topic_id, &first.actor_id, applied, between);
+        for (_, op_id) in skipped.map_err(failed)? {
+            let op = storage.get_op(&op_id).map_err(failed)?;
+            let event = |op: &Op| matches!(op.signed.body.payload, TopicPayload::Event(_));
+            if op.as_ref().is_none_or(event) {
+                return Ok(false);
             }
         }
-        cursor.clock.observe(own, last.0.actor_seq);
-        cursor.marks.insert(own, last.1);
-        cursor_bytes(&cursor).map(Some)
+        Ok(true)
     }
 }
 

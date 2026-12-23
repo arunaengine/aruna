@@ -2,10 +2,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::commit::unexpected;
 use super::cursor::{
-    PeerTopicProbe, advance_cursor, applied_cursor_clock, classify_probe_responses, current_cursor,
-    finish_batch_sync, peer_endpoint_addr, remove_cursor, summary_is_empty,
+    PeerTopicProbe, advance_cursor, classify_probe_responses, current_cursor, finish_batch_sync,
+    peer_endpoint_addr, remove_cursor, summary_is_empty,
 };
 use super::{
     DocumentSyncService, FetchedTopics, PEER_SYNC_TIMEOUT, PeerSelection, SHARD_PROBE_CONCURRENCY,
@@ -15,10 +14,7 @@ use crate::error::{NetError, Result};
 use ::irokle::sync::SyncMessage;
 use ::irokle::{Event as _, PeerId, Storage as _, TopicControl};
 use aruna_core::document::{BATCH_TOPIC_LIMIT, DocumentBatch};
-use aruna_core::document_apply::cursor::AppliedCursor;
 use aruna_core::document_apply::topic_cursor_key;
-use aruna_core::effects::StorageEffect;
-use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::{NodeId, short_display_id};
 use aruna_core::keyspaces::APPLIED_OPS_KEYSPACE;
 use aruna_core::telemetry::duration_ms;
@@ -161,7 +157,7 @@ impl DocumentSyncService {
         };
         let key = topic_cursor_key(topic_id);
         let stored = (self.storage_read(APPLIED_OPS_KEYSPACE, key)).await?;
-        let cursor = applied_cursor_clock(self.node.storage(), topic_id, genesis, stored)?;
+        let cursor = self.applied_clock((topic_id, genesis), stored)?;
         Ok(targets.iter().all(|target| cursor.dominates(target)))
     }
 
@@ -404,26 +400,21 @@ impl DocumentSyncService {
         &self,
         topic_ids: Vec<::irokle::TopicId>,
     ) -> Result<Vec<::irokle::TopicId>> {
-        let keys = topic_ids.iter().map(|topic_id| topic_cursor_key(*topic_id));
-        let read = StorageEffect::BatchRead {
-            reads: keys.map(|key| (APPLIED_OPS_KEYSPACE, key)).collect(),
-            txn_id: None,
-        };
-        let values = match self.storage.send_storage_effect(read).await {
-            Event::Storage(StorageEvent::BatchReadResult { values }) => values,
-            other => return Err(unexpected(other)),
-        };
         let mut unapplied = Vec::new();
-        for (topic_id, (_, stored)) in topic_ids.into_iter().zip(values) {
+        for topic_id in topic_ids {
             let own = ::irokle::actor_id_for(topic_id, self.node.peer_id());
-            let Some(genesis) = self.topic_genesis(topic_id)? else {
-                continue;
-            };
             let tip = (self.node.storage().actor_tip(&topic_id, &own))
                 .map_err(|error| NetError::Bootstrap(error.to_string()))?;
-            let applied = AppliedCursor::decode(stored.as_deref(), genesis);
-            let applied = applied.map_or(0, |cursor| cursor.clock.get(&own));
-            if tip.is_some_and(|(seq, _)| seq > applied) {
+            let applied = self.own_mark(topic_id)?.map_or(0, |mark| mark.applied);
+            let (Some((seq, _)), Some(genesis)) = (
+                tip.filter(|(seq, _)| *seq > applied),
+                self.topic_genesis(topic_id)?,
+            ) else {
+                continue;
+            };
+            let stored = self.storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id));
+            let clock = self.applied_clock((topic_id, genesis), stored.await?)?;
+            if seq > clock.get(&own) {
                 unapplied.push(topic_id);
             }
         }

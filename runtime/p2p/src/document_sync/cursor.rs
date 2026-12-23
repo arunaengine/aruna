@@ -57,12 +57,7 @@ pub(in crate::document_sync) fn applied_cursor_value(
     };
     let cursor = AppliedCursor::marked(genesis, clock.clone(), held)
         .map_err(|error| NetError::Bootstrap(error.to_string()))?;
-    cursor_bytes(&cursor)
-}
-
-/// The stored form of `cursor`.
-pub(in crate::document_sync) fn cursor_bytes(cursor: &AppliedCursor) -> Result<ByteView> {
-    postcard::to_allocvec(cursor)
+    postcard::to_allocvec(&cursor)
         .map(ByteView::from)
         .map_err(|error| NetError::Bootstrap(error.to_string()))
 }
