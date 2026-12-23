@@ -390,6 +390,206 @@ def start_nodes(options, hosts, settings):
     return nodes
 
 
+class Realm:
+    """The nodes of one run, the load on them and what it did."""
+
+    def __init__(self, options, nodes, settings):
+        self.options, self.nodes, self.settings = options, nodes, settings
+        self.keepers = {node.host.name: node for node in reversed(nodes)}
+        self.series = []
+        self.samples = 0
+        self.tallies = {}
+
+    def ask_all(self, order, timeout=120):
+        """Gives all nodes one order at the same time, or each its own, and awaits all answers."""
+        for index, node in enumerate(self.nodes):
+            node.send(order(index, node) if callable(order) else order)
+        return [node.receive(timeout) for node in self.nodes]
+
+    def form(self):
+        """Lets the nodes find each other, installs one config and waits until all are ready."""
+        self.ask_all({"do": "join", "peers": [node.hello["address"] for node in self.nodes]})
+        nodes = [node.hello["node"] for node in self.nodes]
+        draft = self.nodes[0].ask({"do": "draft", "nodes": nodes, "copies": self.options.copies})
+        self.holders = [[nodes.index(holder) for holder in shard] for shard in draft["holders"]]
+        self.copies = min(self.options.copies, len(nodes))
+        groups, count = draft["groups"], len(nodes)
+        self.ask_all(
+            lambda index, _: {"do": "install", "config": draft["config"], "groups": groups, "own": groups[index::count]}
+        )
+        for _ in range(100):
+            if not any(answer["pending"] for answer in self.ask_all({"do": "settle"})):
+                break
+            time.sleep(0.2)
+        else:
+            raise RunError("the shards of the realm did not get ready")
+        self.error_ms = max(self.read_clock(node) for node in self.keepers.values())
+        for node in self.nodes:
+            node.offset = self.keepers[node.host.name].offset
+
+    def read_clock(self, node):
+        """Finds how far the clock of a host is ahead of this one; returns the largest error in ms."""
+        best = None
+        for _ in range(25):
+            before = time.time_ns()
+            now = node.ask({"do": "clock"})["now"]
+            after = time.time_ns()
+            if best is None or after - before < best[0]:
+                best = (after - before, now - (before + after) // 2)
+        node.offset = best[1]
+        return best[0] / 2e6
+
+    def measure(self, rate):
+        """The ramp if no rate is given, the warm-up, the steady time, the rest and the check."""
+        options = self.options
+        ramp = 0 if rate else 60
+        begin = time.time_ns() + 2_000_000_000
+        seconds = ramp + options.warm + options.seconds + 5
+        self.plan_samples(begin, seconds)
+        first = rate / len(self.nodes) if rate else options.start
+        self.ask_all(
+            lambda _, node: {
+                "do": "load",
+                "at": begin + node.offset,
+                "rate": max(first - self.options.samples, 0),
+                "writers": options.writers,
+                "mixed": options.load == "mixed",
+            }
+        )
+        sleep_until(begin / 1e9)
+        self.per_node = first
+        if not rate:
+            rate = self.climb(options.start) * len(self.nodes)
+        progress(f"steady load of {rate:.0f}/s")
+        self.set_rate(rate / len(self.nodes))
+        self.watch_load(options.warm)
+        self.forget_work()
+        window = [self.read_stats(full=True)]
+        window += self.watch_load(options.seconds - 1, STOP_LAG)
+        window.append(self.read_stats(full=True))
+        halted = time.time_ns() + 300_000_000
+        ended = self.ask_all(lambda _, node: {"do": "halt", "at": halted + node.offset})
+        left = sum(answer["left"] for answer in ended)
+        drained, waiting = self.await_all(halted / 1e9)
+        progress(f"{drained} s after the load {waiting or 'all documents arrived'}, comparing the copies")
+        flushed = after = None
+        if waiting:
+            # The search keeps an error to itself; only a flush tells it.
+            flushed = [answer["search"] for answer in self.ask_all({"do": "flush"})]
+            after = self.read_stats()["queues"]
+            progress(f"a flush of the search answers: {flushed}, then {after}")
+        result = self.describe(rate, window, left)
+        result["drain_seconds"], result["latency"] = drained, self.latencies(window)
+        try:
+            check = self.check_copies(bool(waiting))
+            result.update(self.count_rows(max(check["full_copies"][0], 1)))
+        except RunError as error:
+            check = {"documents": 0, "full_copies": [], "elsewhere": 0, "problems": [str(error)]}
+        if waiting:
+            check["problems"].append(f"still waiting {drained} s after the load: {waiting}")
+            check["problems"].append(f"a flush of the search answers: {flushed}, then {after}")
+        if result["latency"]["unseen"]:
+            check["problems"].append(f"{result['latency']['unseen']} samples were not seen by all holders")
+        check["ok"] = not check["problems"]
+        result["check"] = check
+        return result
+
+    def plan_samples(self, begin, seconds):
+        """Lets each node name the documents it creates at known times and tells all holders."""
+        rate = self.options.samples
+        spacing = 1_000_000_000 // rate
+
+        def times(index, node):
+            shift = begin + node.offset + index * spacing // len(self.nodes)
+            return {"do": "plan", "times": [shift + turn * spacing for turn in range(seconds * rate)]}
+
+        planned = self.ask_all(times)
+        self.creators = {}
+        samples = []
+        for index, answer in enumerate(planned):
+            for name, group, at in answer["samples"]:
+                samples.append((name, group, at - self.nodes[index].offset))
+                self.creators[name] = index
+        self.ask_all(
+            lambda _, node: {"do": "watch", "samples": [(name, group, at + node.offset) for name, group, at in samples]}
+        )
+
+    def set_rate(self, per_node):
+        self.per_node = per_node
+        self.ask_all({"do": "rate", "rate": max(per_node - self.options.samples, 0)})
+
+    def climb(self, rate):
+        """Raises the rate step by step until the documents fall behind; returns a rate below that."""
+        # The search takes its documents in turns, so only the least delay of a step tells a backlog.
+        before, last = 0, rate
+        while True:
+            self.set_rate(rate)
+            step = self.watch_load(STEP_SECONDS)
+            behind = min(stats["lag"] for stats in step) + step[-1]["late"]
+            progress(f"{rate * len(self.nodes):.0f}/s: {behind:.1f} s behind, queues {step[-1]['queues']}")
+            if behind > RAMP_LAG or rate > MOST_RATE:
+                break
+            before, last = behind, rate
+            rate *= STEP_FACTOR
+        grown = min((behind - before) / STEP_SECONDS, 1)
+        self.set_rate(self.options.samples)
+        for _ in range(15):
+            stats = self.watch_load(1)[-1]
+            if stats["lag"] < 1 and stats["late"] == 0:
+                break
+        return max(rate * (1 - grown), last) * 0.95
+
+    def watch_load(self, seconds, most=float("inf")):
+        """Reads the state of all nodes once a second until they are more than `most` seconds behind."""
+        until = time.time() + seconds
+        read = []
+        while time.time() < until - 0.5:
+            sleep_until(min(time.time() + 1, until))
+            read.append(self.read_stats())
+            if read[-1]["lag"] + read[-1]["late"] > most:
+                break
+        return read
+
+    def read_stats(self, full=False):
+        keepers = set(map(id, self.keepers.values()))
+        answers = self.ask_all(lambda _, node: {"do": "stats", "full": full, "host": id(node) in keepers})
+        queues = collections.Counter()
+        for answer in answers:
+            queues.update(answer["queues"])
+            for kind, tally in answer.pop("work", {}).items():
+                merge_tally(self.tallies.setdefault(kind, {"count": 0, "times": {}, "errors": {}}), tally)
+        unseen = sum(answer["unseen"] for answer in answers)
+        unstarted = sum(answer.get("unstarted", 0) for answer in answers)
+        stats = {
+            "at": time.time(),
+            # Samples arrive at a known rate, so the waiting ones tell how long a document takes.
+            "lag": unseen / (self.options.samples * len(self.nodes) * self.copies),
+            "late": unstarted / max(self.per_node * len(self.nodes), 1),
+            "queues": dict(queues),
+            "created": self.tallies.get("create", {"count": 0})["count"],
+            "updated": self.tallies.get("update", {"count": 0})["count"],
+            "nodes": answers,
+        }
+        self.series.append(
+            {
+                "second": round(stats["at"] - self.series_start(stats["at"]), 1),
+                "per_node": round(self.per_node, 1),
+                "created": stats["created"],
+                "lag": round(stats["lag"], 2),
+                "late": round(stats["late"], 2),
+                "queues": stats["queues"],
+            }
+        )
+        return stats
+
+    def series_start(self, now):
+        self.started = getattr(self, "started", now)
+        return self.started
+
+    def forget_work(self):
+        self.tallies = {}
+
+
 def prepare_binary(options):
     """Builds the node program, or takes the given one, and returns it with its revision."""
     if options.binary:
