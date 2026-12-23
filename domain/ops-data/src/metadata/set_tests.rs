@@ -4,12 +4,14 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use aruna_core::document::DocumentReconcileResult;
 use aruna_core::effects::StorageEffect;
 use aruna_core::keyspaces::{
     DOCUMENT_INDEX_KEYSPACE, LINK_CHANGE_KEYSPACE, PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE,
 };
+use aruna_core::metadata::api::{ExportMetadataResult, RoCrateExportView};
 use aruna_core::metadata::{GraphLifecycleRecord, MetadataQueryResults};
 use aruna_core::storage_entries::{
     create_projection_entries, graph_lifecycle_entry, metadata_document_key,
@@ -19,6 +21,7 @@ use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::task::{PersistedTaskTimer, TaskKey};
 use aruna_rdf_graph::{GraphHandle, GraphOptions};
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::explore::{Scenario, assert_sound};
 use aruna_runner::testing::{
     run_between, seed_open_access, test_context, write_entries, write_value,
 };
@@ -29,6 +32,9 @@ use aruna_test_harness::metadata::export_rocrate_jsonld;
 use super::tests::{create_event, node};
 use super::*;
 use crate::metadata::after_sync::AfterSyncOperation;
+use crate::metadata::api::export::ExportOperation;
+use crate::metadata::api::export_types::ExportMetadataRequest;
+use crate::metadata::deletion_guard::PruneGraphsOperation;
 use crate::metadata::local_query::LocalQueryOperation;
 use crate::metadata::projection::ProjectEventsOperation;
 
@@ -43,6 +49,19 @@ type RowKey = (&'static str, Vec<u8>);
 struct Left {
     rows: BTreeMap<RowKey, Vec<u8>>,
     graphs: BTreeMap<Ulid, Option<String>>,
+}
+
+impl Left {
+    /// Panics with the rows and graphs that differ from `other`.
+    fn assert_same(&self, other: &Self, at: &str) {
+        assert_eq!(self.graphs, other.graphs, "{at}");
+        let rows = self.rows.keys().chain(other.rows.keys());
+        let differ: BTreeSet<_> = rows
+            .filter(|row| self.rows.get(*row) != other.rows.get(*row))
+            .map(|(space, key)| (space, String::from_utf8_lossy(key)))
+            .collect();
+        assert!(differ.is_empty(), "{at}: {differ:?}");
+    }
 }
 
 /// One change a node received: a logged event, or the deletion of a document's graph.
@@ -98,11 +117,14 @@ impl Node {
         drive(after, &self.context).await.is_ok()
     }
 
-    /// Materializes until nothing is due: the documents of a pass as a set, or one after
-    /// another.
+    /// Materializes until nothing is due: the documents as sets, or one after another.
     async fn materialize(&self, as_set: bool) {
+        self.work_off(|| Pass::new(as_set)).await;
+    }
+
+    async fn work_off(&self, pass: impl Fn() -> Pass) {
         for _ in 0..20 {
-            let pass = drive(Pass::new(as_set), &self.context).await;
+            let pass = drive(pass(), &self.context).await;
             if pass.expect("the pass ends") == 0 {
                 return;
             }
@@ -161,26 +183,35 @@ fn untimed(
     Some(((space, key), value))
 }
 
-/// One materialization pass, as if every retry were due.
+/// One materialization run, as if every retry were due.
 #[derive(Debug, PartialEq)]
 struct Pass {
-    as_set: bool,
     batch: MaterializationBatchOperation,
 }
 
 impl Pass {
+    /// Works off the due documents in sets of up to three, or one document after another.
     fn new(as_set: bool) -> Self {
-        let batch = MaterializationBatchOperation::new(GitNode::default(), 4, false);
-        Self { as_set, batch }
+        let mut batch = MaterializationBatchOperation::new(GitNode::default(), 4, false);
+        let (sets, documents) = if as_set { (4, 3) } else { (1, 1) };
+        batch.limits = SetLimits {
+            sets,
+            documents,
+            ..batch.limits
+        };
+        Self { batch }
     }
 
-    /// Runs the members of a set one after another, unless they run as a set.
+    /// Works off one set after another, so that every run makes the same calls.
+    fn steady() -> Self {
+        let mut pass = Self::new(true);
+        pass.batch.limits.sets = 1;
+        pass.batch.limits.pause = None;
+        pass
+    }
+
     fn turn(&self, next: Next<MetadataDrainResult>) -> Next<usize> {
         match next {
-            Next::Call(IoCall::Group(mut group)) if !self.as_set => {
-                (group.limit, group.form) = (1, GroupForm::All { deadline: None });
-                Next::Call(IoCall::Group(group))
-            }
             Next::Call(call) => Next::Call(call),
             Next::Done(drained) => Next::Done(drained.processed),
             other => panic!("unexpected turn: {other:?}"),
@@ -255,6 +286,7 @@ fn random_changes(seed: u64) -> Vec<Change> {
         let mut event = create_event(document_id, event_id, "set");
         event.record.updated_at_ms = turn;
         event.occurred_at_ms = turn;
+        event.record.public = below(&mut random, 2) == 0;
         match below(&mut random, 12) {
             0 => {
                 let record = &event.record;
@@ -294,26 +326,38 @@ fn documents_of(changes: &[Change]) -> Vec<Ulid> {
     documents.into_iter().collect()
 }
 
-// Random creates, updates and deletes leave the same rows, graphs and open work whether they
-// are worked off as sets or one after another.
+// Random creates, updates, deletes and changes of the readers leave the same rows, graphs and
+// open work whether they are worked off as sets or one after another, and whether a graph is
+// staged with its rows or changed ahead of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sets_match_single() {
     let (mut deleted, mut failed) = (0, 0);
     for seed in 1..=12 {
         let changes = random_changes(seed);
         let documents = documents_of(&changes);
-        let (set, single) = (Node::new(), Node::new());
-        set.receive(&changes).await;
-        single.receive(&changes).await;
+        let (set, single, ahead) = (Node::new(), Node::new(), Node::new());
+        for node in [&set, &single, &ahead] {
+            node.receive(&changes).await;
+        }
         let mut single_ok = true;
         for change in &changes {
             single_ok &= single.follow_up(std::slice::from_ref(change)).await;
         }
         assert_eq!(set.follow_up(&changes).await, single_ok, "seed {seed}");
+        ahead.follow_up(&changes).await;
         set.materialize(true).await;
         single.materialize(false).await;
+        ahead
+            .work_off(|| {
+                let mut pass = Pass::new(true);
+                pass.batch.mode.stages = false;
+                pass
+            })
+            .await;
         let (set, single) = (set.left(&documents).await, single.left(&documents).await);
-        assert_eq!(set, single, "seed {seed}");
+        set.assert_same(&single, &format!("seed {seed}, one by one"));
+        let ahead = ahead.left(&documents).await;
+        set.assert_same(&ahead, &format!("seed {seed}, graphs ahead"));
         deleted += set.graphs.values().filter(|graph| graph.is_none()).count();
         failed += (set.rows.iter())
             .filter(|((space, _), _)| *space == MATERIALIZATION_STATUS_KEYSPACE)
@@ -392,6 +436,48 @@ async fn projection_sees_change() {
                 "{racing:?} at call {at} left what no order leaves"
             );
         }
+    }
+}
+
+// A deletion between any two calls of a set wins: the graph never comes back, and nothing stays
+// due. The other documents of the set are built.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn materializing_sees_deletion() {
+    let (changes, newer) = three_documents();
+    let record = newer.record;
+    let tombstone = GraphLifecycleRecord::deleted(
+        record.graph_iri,
+        record.realm_id,
+        record.group_id,
+        record.document_id,
+        9,
+    );
+    let racing = [Change::Delete(tombstone)];
+    for at in 0.. {
+        let node = Node::new();
+        node.receive(&changes).await;
+        assert!(node.follow_up(&changes).await);
+        let race = async {
+            node.receive(&racing).await;
+            assert!(node.follow_up(&racing).await);
+        };
+        let pass = drive(Pass::new(true), &node.context);
+        if run_between(&node.storage, at, pass, race).await.is_none() {
+            assert!(at > 5, "the set makes too few calls");
+            break;
+        }
+        node.materialize(true).await;
+        // What a set committed before the deletion is left to the prune.
+        drive(PruneGraphsOperation::new(), &node.context)
+            .await
+            .expect("the prune");
+        let left = node.left(&documents_of(&changes)).await;
+        let built: Vec<_> = left.graphs.values().map(Option::is_some).collect();
+        assert_eq!(built, [true, false, true], "call {at}");
+        let jobs = left.rows.keys().filter(|(space, _)| {
+            [MATERIALIZATION_JOB_KEYSPACE, DOCUMENT_JOB_KEYSPACE].contains(space)
+        });
+        assert_eq!(jobs.count(), 0, "call {at}");
     }
 }
 
@@ -479,31 +565,28 @@ fn is_open(node: &Node) -> bool {
         .public
 }
 
-/// The first and a later revision of document 1 with these readers.
-fn two_revisions(readers: [bool; 2]) -> [Change; 2] {
-    let mut turn = 0;
-    readers.map(|public| {
-        turn += 1;
+/// Revisions of document 1 one after another with these readers.
+fn revisions(readers: &[bool]) -> Vec<Change> {
+    let revision = |(turn, public): (u64, &bool)| {
         let mut event = create_event(document(1), Ulid::from_parts(1_000 + turn, 1), "readers");
-        let name = if public { "open" } else { "secret" };
+        let name = if *public { "open" } else { "secret" };
         event.payload = crate_payload(document(1), &format!("{name} {turn}"));
-        event.record.public = public;
+        event.record.public = *public;
+        event.record.establishing_event_id = Ulid::from_parts(1_001, 1);
         (event.record.updated_at_ms, event.occurred_at_ms) = (turn, turn);
         Change::Event(event)
-    })
+    };
+    (1..).zip(readers).map(revision).collect()
 }
 
-/// A node with a readable realm where the first revision is there and the later one is known.
-async fn revised_node(changes: &[Change; 2]) -> (Node, RealmId) {
+/// A node with a readable realm where the first revision is there and the others are known.
+async fn revised_node(changes: &[Change]) -> (Node, RealmId) {
     let node = Node::new();
     let Change::Event(event) = &changes[0] else {
         panic!("a revision is an event");
     };
-    let scope = (
-        event.record.realm_id,
-        event.record.group_id,
-        super::tests::node(9),
-    );
+    let record = &event.record;
+    let scope = (record.realm_id, record.group_id, super::tests::node(9));
     seed_open_access(&node.context, scope, "/denied", None, Vec::new()).await;
     for change in changes {
         let change = std::slice::from_ref(change);
@@ -513,7 +596,7 @@ async fn revised_node(changes: &[Change; 2]) -> (Node, RealmId) {
             node.materialize(true).await;
         }
     }
-    (node, event.record.realm_id)
+    (node, record.realm_id)
 }
 
 // The readers of a revision come with its graph: a private one is never shown because the next
@@ -521,8 +604,14 @@ async fn revised_node(changes: &[Change; 2]) -> (Node, RealmId) {
 // two calls of the materialization.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn readers_follow_graph() {
-    for readers in [[false, true], [true, false], [false, false]] {
-        let changes = two_revisions(readers);
+    for readers in [
+        &[false, true][..],
+        &[true, false],
+        &[false, true, false],
+        &[true, false, true],
+    ] {
+        let changes = revisions(readers);
+        let last = readers[readers.len() - 1];
         for at in 0.. {
             let (node, realm_id) = revised_node(&changes).await;
             assert!(!is_open(&node), "{readers:?} opened before its graph");
@@ -531,7 +620,7 @@ async fn readers_follow_graph() {
             let read = async {
                 let names = open_names(&node, realm_id).await;
                 assert!(!names.iter().any(|name| name.contains("secret")));
-                assert!(names.is_empty() || readers[1], "{readers:?} at call {at}");
+                assert!(names.is_empty() || last, "{readers:?} at call {at}");
             };
             let pass = drive(Pass::new(true), &node.context);
             if run_between(&node.storage, at, pass, read).await.is_none() {
@@ -539,11 +628,146 @@ async fn readers_follow_graph() {
                 break;
             }
             node.materialize(true).await;
-            assert_eq!(is_open(&node), readers[1]);
+            assert_eq!(is_open(&node), last);
             let shown = open_names(&node, realm_id).await;
-            assert_eq!(shown, vec!["\"open 2\""; usize::from(readers[1])]);
+            let name = format!("\"open {}\"", readers.len());
+            assert_eq!(shown, vec![name; usize::from(last)], "{readers:?}");
         }
     }
+}
+
+// The row of a revision is stored, but the cache does not have it when the graph follows, as
+// when the projection stops in between. Nobody reads the new content under the old readers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uncached_row_counts() {
+    let changes = revisions(&[true, false]);
+    let (node, realm_id) = revised_node(&changes[..1]).await;
+    assert_eq!(open_names(&node, realm_id).await, ["\"open 1\""]);
+    node.receive(&changes[1..]).await;
+    let Change::Event(event) = &changes[1] else {
+        panic!("a revision is an event");
+    };
+    let project = ProjectEventsOperation::new(vec![event.clone()], None);
+    let cacheless = test_context(node.storage.clone());
+    drive(project, &cacheless).await.expect("the projection");
+    node.materialize(true).await;
+    assert!(node.graph(document(1)).await.unwrap().contains("secret 2"));
+    assert_eq!(open_names(&node, realm_id).await, [""; 0]);
+}
+
+// An event is logged before its row says who may read it. Until then the raw view shows the
+// revision before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_view_waits() {
+    let changes = revisions(&[true, false]);
+    let (node, realm_id) = revised_node(&changes[..1]).await;
+    node.receive(&changes[1..]).await;
+    let view = || {
+        let request = ExportMetadataRequest {
+            document_id: document(1),
+            auth: None,
+            view: RoCrateExportView::Raw,
+            limit: None,
+            offset: None,
+            after: None,
+        };
+        drive(ExportOperation::new(realm_id, request), &node.context)
+    };
+    let Ok(ExportMetadataResult::Raw { raw, .. }) = view().await else {
+        panic!("everybody may read the first revision");
+    };
+    assert!(raw.revision.jsonld.contains("open 1"));
+    assert!(node.follow_up(&changes[1..]).await);
+    assert!(view().await.is_err(), "the document is private now");
+}
+
+/// Four due documents, one of them broken and one with a further revision, and their run.
+struct DocumentSet {
+    changes: Vec<Change>,
+    /// What a run without a fault leaves.
+    left: std::sync::OnceLock<Left>,
+}
+
+impl DocumentSet {
+    fn new() -> Self {
+        let (mut changes, newer) = three_documents();
+        let event_id = Ulid::from_parts(1_004, 1);
+        changes.push(Change::Event(create_event(document(4), event_id, "set")));
+        if let Change::Event(event) = &mut changes[0] {
+            let jsonld = "{\"@graph\": 7}".to_string();
+            event.payload = MetadataEventPayload::RoCrate { jsonld };
+        }
+        changes.push(Change::Event(newer));
+        let left = std::sync::OnceLock::new();
+        Self { changes, left }
+    }
+
+    fn node(context: &DriverContext) -> Node {
+        Node {
+            storage: context.storage_handle.clone(),
+            context: context.clone(),
+            _files: tempfile::tempdir().expect("a folder"),
+        }
+    }
+}
+
+impl Scenario for DocumentSet {
+    async fn context(&self, storage: StorageHandle, files: &Path) -> DriverContext {
+        let (files, options) = (files.join("meta"), GraphOptions::default());
+        let graph = GraphHandle::open(files, node(9), None, storage.clone(), options);
+        DriverContext {
+            graph_handle: Some(graph.expect("the graph store opens")),
+            ..test_context(storage)
+        }
+    }
+
+    async fn seed(&self, context: &DriverContext) {
+        let node = Self::node(context);
+        node.receive(&self.changes).await;
+        assert!(node.follow_up(&self.changes).await);
+    }
+
+    async fn act(&self, context: &DriverContext) -> Result<(), String> {
+        let pass = drive(Pass::steady(), context).await;
+        pass.map(|_| ()).map_err(|error| error.to_string())
+    }
+
+    async fn recover(&self, context: &DriverContext) {
+        Self::node(context).materialize(true).await;
+    }
+
+    async fn check(&self, context: &DriverContext, _: &Path, _: bool) -> Vec<String> {
+        let left = (Self::node(context))
+            .left(&documents_of(&self.changes))
+            .await;
+        // A fault that hit an attempt is counted, which changes nothing else.
+        let left = Left {
+            rows: (left.rows.into_iter())
+                .filter(|((space, _), _)| *space != MATERIALIZATION_STATUS_KEYSPACE)
+                .collect(),
+            ..left
+        };
+        let expected = self.left.get_or_init(|| Left {
+            rows: left.rows.clone(),
+            graphs: left.graphs.clone(),
+        });
+        let rows = |left: &Left| left.rows.keys().cloned().collect::<BTreeSet<_>>();
+        let mut problems = Vec::new();
+        if left.graphs != expected.graphs {
+            problems.push("the graphs differ".to_string());
+        }
+        for row in rows(&left).symmetric_difference(&rows(expected)) {
+            problems.push(format!("{row:?} is there only once"));
+        }
+        problems
+    }
+}
+
+// Whatever call of a set fails or is the last one of the process, the next runs leave the same
+// graphs, rows and open work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn faults_leave_sets() {
+    assert_sound(&DocumentSet::new()).await;
 }
 
 /// The event the stored status of a document names.
