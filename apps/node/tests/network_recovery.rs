@@ -141,7 +141,7 @@ async fn rejoin_peer(
         directory.path().join("metadata"),
         peer.node_id(),
         Some(peer.document_sync_node()),
-        Some(peer.document_sync_database()),
+        context_storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     ) {
         Ok(metadata) => metadata,

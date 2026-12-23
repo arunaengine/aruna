@@ -72,8 +72,13 @@ async fn open_harness(
     if let Some(pool_size) = backend_pool_size {
         options = options.with_pool_size(pool_size);
     }
-    let graph =
-        aruna_rdf_graph::GraphHandle::open(metadata_dir.path(), node_id, None, None, options)?;
+    let graph = aruna_rdf_graph::GraphHandle::open(
+        metadata_dir.path(),
+        node_id,
+        None,
+        storage.clone(),
+        options,
+    )?;
     storage.install_metadata_indexes(metadata_dir.path());
     // Policy loading fails closed without realm config and group documents.
     let group_id = Ulid::generate();

@@ -44,7 +44,7 @@ fn open_handle(
         metadata_dir,
         node_id,
         None,
-        None,
+        storage.clone(),
         GraphOptions::default().with_search_storage(MetadataSearchStorage::Memory),
     )?;
     storage.install_metadata_indexes(metadata_dir);

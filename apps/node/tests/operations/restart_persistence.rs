@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use crate::topology::{load_database, open_store};
+use crate::topology::open_store;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
@@ -178,10 +178,9 @@ fn build_context(
         metadata_path,
         actor.node_id,
         None,
-        None,
+        storage_handle.clone(),
         aruna_rdf_graph::GraphOptions::default()
             .with_search_storage(aruna_rdf_graph::MetadataSearchStorage::Disk)
-            .with_database(load_database())
             .with_sync_all(true),
     )?;
     storage_handle.install_metadata_indexes(metadata_path);

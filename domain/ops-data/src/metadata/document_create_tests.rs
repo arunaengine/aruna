@@ -672,7 +672,7 @@ fn conflict_test_context(storage: StorageHandle, temp: &std::path::Path) -> Arc<
         temp.join("meta"),
         node_id,
         None,
-        None,
+        metadata_storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .unwrap();

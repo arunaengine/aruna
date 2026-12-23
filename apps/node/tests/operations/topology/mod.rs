@@ -1163,7 +1163,7 @@ pub async fn spawn_sync_node(
         temp_dir.path().join("metadata"),
         net.node_id(),
         Some(net.document_sync_node()),
-        Some(net.document_sync_database()),
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )?;
     storage.install_metadata_indexes(temp_dir.path().join("metadata"));
@@ -1756,9 +1756,8 @@ pub async fn spawn_node_with(
         dir.join("metadata"),
         net.node_id(),
         Some(net.document_sync_node()),
-        Some(net.document_sync_database()),
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default()
-            .with_database(load_database())
             .with_sync_all(policy == FjallPersistPolicy::SyncAll),
     )?;
     storage.install_metadata_indexes(dir.join("metadata"));
@@ -2161,7 +2160,7 @@ pub async fn spawn_replica_with(
                 temp_dir.path().join("metadata"),
                 net.node_id(),
                 Some(net.document_sync_node()),
-                Some(net.document_sync_database()),
+                storage.clone(),
                 Default::default(),
             )?)
         }

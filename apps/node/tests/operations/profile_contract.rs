@@ -1709,7 +1709,7 @@ async fn build_context(
         metadata_dir.path(),
         node_id,
         None,
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default().with_validation_disabled(validator_disabled),
     )?;
     storage.install_metadata_indexes(metadata_dir.path());
