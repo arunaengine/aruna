@@ -88,7 +88,7 @@ fn buffered_publish_child() {
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
 
     runtime.block_on(async {
-        let service = open_restart_on(database, &root, "child-storage").await;
+        let service = open_restart_on(database, &root, "storage").await;
         let target = restart_target();
         // Shard topics are join-only at publish time; this node plays the
         // shard's rank-0 holder and creates the genesis eagerly first.
@@ -148,7 +148,7 @@ async fn survive_restart(database: DatabaseKind) {
 
     run_restart_child(database, root);
 
-    let service = open_restart_on(database, root, "parent-storage").await;
+    let service = open_restart_on(database, root, "storage").await;
     let topic = service
         .node()
         .open_topic::<DocumentEvent>(restart_topic())
@@ -221,7 +221,7 @@ async fn restart_appends_nothing() {
 async fn repeat_after_restart(database: DatabaseKind) {
     let dir = tempfile::tempdir().expect("temp dir");
     run_restart_child(database, dir.path());
-    let service = open_restart_on(database, dir.path(), "parent-storage").await;
+    let service = open_restart_on(database, dir.path(), "storage").await;
     let tip = own_tip(&service);
     assert!(tip.is_some(), "the child appended the event");
 

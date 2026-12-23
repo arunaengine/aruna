@@ -2,26 +2,23 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::cursor::cursor_bytes;
+use super::commit::{EventRun, unknown_outcome};
 use super::published::event_key;
-use super::{DocumentSyncService, PublishEventsOutcome, PublishedOps, node_to_peer, persist_mode};
+use super::{DocumentSyncService, PublishEventsOutcome, node_to_peer, persist_mode};
 use crate::error::{NetError, Result};
 use crate::shard_manifest::lineage_root;
-use ::irokle::oplog::Oplog;
 use ::irokle::{
     BoundEvent, Event as _, EventEnvelope, PeerId, ReplicationPolicy, Storage as _, TopicControl,
     TopicGenesis,
 };
 use aruna_core::admin_documents::AdminDocumentEvent;
-use aruna_core::document::{DocumentEvent, DocumentNetEvent, DocumentSyncPublish, HeldDomains};
-use aruna_core::document_apply::cursor::AppliedCursor;
-use aruna_core::document_apply::topic_cursor_key;
+use aruna_core::document::{
+    DocumentEvent, DocumentNetEvent, DocumentSyncPublish, HeldDomains, SettledRow,
+};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::APPLIED_OPS_KEYSPACE;
 use aruna_core::persistence::FjallPersistPolicy;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::telemetry::duration_ms;
-use aruna_core::types::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 use tracing::{debug, error, info, warn};
@@ -70,25 +67,35 @@ impl DocumentSyncService {
         documents: Vec<DocumentSyncPublish>,
         peers: Vec<NodeId>,
     ) -> DocumentNetEvent {
-        self.publish_expecting(documents, peers, Vec::new()).await
+        self.publish_expecting(documents, peers, Vec::new(), Vec::new())
+            .await
     }
 
     /// Publishes `documents`; one whose topic no longer has the lineage `expected` names at its
-    /// position retries, and holds its topic and origin for the later ones.
+    /// position retries, and holds its topic and origin for the later ones. The outbox row that
+    /// `rows` name at its position goes with the commit of its event.
     pub async fn publish_expecting(
         &self,
         documents: Vec<DocumentSyncPublish>,
         peers: Vec<NodeId>,
         expected: Vec<Option<[u8; 32]>>,
+        rows: Vec<Option<SettledRow>>,
     ) -> DocumentNetEvent {
         let targets = documents
             .iter()
             .map(|document| document.target().clone())
             .collect::<Vec<_>>();
-        match self.publish_events(documents, peers, expected).await {
+        match self
+            .publish_events(documents, peers, (expected, rows))
+            .await
+        {
             Ok(outcome) if outcome.retry_indices.is_empty() => {
                 let lineages = outcome.lineage_list(targets.len());
-                DocumentNetEvent::DocumentsPublished { targets, lineages }
+                DocumentNetEvent::DocumentsPublished {
+                    targets,
+                    lineages,
+                    settled: outcome.settled,
+                }
             }
             Ok(outcome) if outcome.published_indices.is_empty() => DocumentNetEvent::Error {
                 target: outcome
@@ -107,6 +114,7 @@ impl DocumentSyncService {
                 error: outcome
                     .retry_error
                     .unwrap_or_else(|| "Document sync topic not ready".to_string()),
+                settled: outcome.settled,
             },
             Err(error) => DocumentNetEvent::Error {
                 target: None,
@@ -267,7 +275,7 @@ impl DocumentSyncService {
         &self,
         documents: Vec<DocumentSyncPublish>,
         peers: Vec<NodeId>,
-        expected: Vec<Option<[u8; 32]>>,
+        bounds: PublishBounds,
     ) -> Result<PublishEventsOutcome> {
         if documents.is_empty() {
             return Ok(PublishEventsOutcome::default());
@@ -275,15 +283,13 @@ impl DocumentSyncService {
         let sync_peers = self.sync_peers(peers);
         self.allow_sync_peers(&sync_peers)?;
         let service = self.clone();
-        let (mut outcome, found) = tokio::task::spawn_blocking(move || {
-            service.publish_events_blocking(documents, &sync_peers, &expected)
+        let (outcome, found) = tokio::task::spawn_blocking(move || {
+            service.publish_events_blocking(documents, &sync_peers, &bounds)
         })
         .await
         .map_err(|error| NetError::Bootstrap(error.to_string()))??;
-        let published = std::mem::take(&mut outcome.published);
-        self.advance_topic_cursors(published).await?;
-        // With `SyncAll` each op this call appended was synced by its own commit, and its rows are
-        // rebuilt from the oplog. An op found from an earlier process may still wait for a sync.
+        // With `SyncAll` each op this call appended was synced by its own commit. An op found from
+        // an earlier process may still wait for a sync.
         if found || self.persist_policy == FjallPersistPolicy::Buffer {
             self.flush_database()?;
         }
@@ -296,7 +302,7 @@ impl DocumentSyncService {
         &self,
         documents: Vec<DocumentSyncPublish>,
         sync_peers: &BTreeSet<PeerId>,
-        expected: &[Option<[u8; 32]>],
+        (expected, rows): &PublishBounds,
     ) -> Result<(PublishEventsOutcome, bool)> {
         let publish_started = Instant::now();
         let document_count = documents.len();
@@ -306,7 +312,8 @@ impl DocumentSyncService {
             let entries: Vec<PublishEntry> = (documents.by_ref().take(RUN_DOCUMENTS))
                 .map(|(index, document)| {
                     let bound = expected.get(index).copied().flatten();
-                    self.publish_entry(document, (index, bound))
+                    let row = rows.get(index).cloned().flatten();
+                    self.publish_entry(document, (index, bound), row)
                 })
                 .collect();
             if entries.is_empty() {
@@ -314,12 +321,12 @@ impl DocumentSyncService {
             }
             // Held from the checks to the records, so no other publish appends an event between.
             let _locks = self.lock_topics(entries.iter().map(|entry| entry.place.topic_id));
-            self.publish_entries(entries, sync_peers, &mut progress)?;
+            self.publish_entries(entries, sync_peers, &mut progress);
         }
         let PublishProgress {
             outcome,
-            fast_path,
-            fallback,
+            topics,
+            appended,
             joined,
             found,
             ..
@@ -327,8 +334,8 @@ impl DocumentSyncService {
         // Member fan-out for admin publishes without explicit peers: the drain
         // sync stage pushes only to record peers, so publishing fans out itself.
         if sync_peers.is_empty() {
-            for topic_id in outcome.published.keys() {
-                self.net.schedule_topic_recheck(*topic_id)?;
+            for topic_id in topics {
+                self.net.schedule_topic_recheck(topic_id)?;
             }
         }
         let published_count = outcome.published_indices.len();
@@ -337,9 +344,8 @@ impl DocumentSyncService {
             documents = document_count,
             published = published_count,
             retry = outcome.retry_indices.len(),
-            fast_path,
-            fallback,
-            existing = published_count.saturating_sub(fast_path + fallback),
+            existing = published_count.saturating_sub(appended),
+            settled = outcome.settled.len(),
             joined,
             total_ms = duration_ms(publish_started.elapsed()),
             "Document sync publish batch breakdown"
@@ -352,6 +358,7 @@ impl DocumentSyncService {
         &self,
         document: DocumentSyncPublish,
         (index, expected): (usize, Option<[u8; 32]>),
+        row: Option<SettledRow>,
     ) -> PublishEntry {
         let allow_genesis = document.allow_genesis();
         let mut origin = None;
@@ -410,7 +417,8 @@ impl DocumentSyncService {
                             allow_genesis,
                             may_create_topic: false,
                             expected,
-                            event: Err(EntryFault::Unsigned(error)),
+                            row: None,
+                            event: Err(error),
                         };
                     }
                 };
@@ -439,7 +447,8 @@ impl DocumentSyncService {
             // publish onto a genesis-less shard defers the outbox record.
             may_create_topic: !event.target().uses_shard_topic(),
             expected,
-            event: encoded.map_err(EntryFault::Unencoded),
+            row: row.map(|row| (row, event.placement())),
+            event: encoded,
         }
     }
 
@@ -450,21 +459,21 @@ impl DocumentSyncService {
         entries: Vec<PublishEntry>,
         sync_peers: &BTreeSet<PeerId>,
         progress: &mut PublishProgress,
-    ) -> Result<()> {
+    ) {
         let mut run = PublishRun::default();
         for entry in entries {
             match self.joining_event(&entry, &mut run, sync_peers, progress) {
                 Some((key, event)) => run.push(entry, key, event),
                 None => {
-                    self.append_run(std::mem::take(&mut run), sync_peers, progress)?;
-                    self.publish_alone(entry, sync_peers, progress)?;
+                    self.append_run(std::mem::take(&mut run), sync_peers, progress);
+                    self.publish_alone(entry, sync_peers, progress);
                 }
             }
             if run.bytes >= RUN_BYTES {
-                self.append_run(std::mem::take(&mut run), sync_peers, progress)?;
+                self.append_run(std::mem::take(&mut run), sync_peers, progress);
             }
         }
-        self.append_run(run, sync_peers, progress)
+        self.append_run(run, sync_peers, progress);
     }
 
     /// The event of `entry` with its key if it can join `run`: its topic stands ready on the lineage
@@ -481,7 +490,7 @@ impl DocumentSyncService {
             topic_id, origin, ..
         } = entry.place;
         // Asked on a copy, since a waiting record holds more domains and the run comes before it.
-        if progress.held.clone().waits(topic_id, origin) || run.keys.contains(key) {
+        if progress.held.clone().waits(topic_id, origin) || run.events.keys.contains(key) {
             return None;
         }
         let ready = run.topics.entry(topic_id);
@@ -517,33 +526,40 @@ impl DocumentSyncService {
             .then_some(state.genesis)
     }
 
-    /// Appends the entries of a run in one transaction. If that fails nothing was appended, or the
-    /// store takes no write until it is reopened, so each entry then goes alone.
+    /// Appends the entries of a run in one commit. If that certainly appended nothing, each entry
+    /// goes alone; without a known outcome all of them retry, and the next drain finds what is there.
     fn append_run(
         &self,
         run: PublishRun,
         sync_peers: &BTreeSet<PeerId>,
         progress: &mut PublishProgress,
-    ) -> Result<()> {
+    ) {
         if run.entries.len() > 1 {
-            match self.node.create_events(&run.events) {
-                Ok(ops) => {
-                    self.keep_published(run.keys.iter().map(Vec::as_slice).zip(&ops))?;
-                    progress.joined += ops.len();
-                    for ((entry, event), op) in run.entries.iter().zip(&run.events).zip(&ops) {
-                        progress.confirm(entry.place, op, lineage_root(&event.genesis));
+            match self.commit_run(&run.events) {
+                Ok(appended) => {
+                    progress.joined += appended.ops.len();
+                    let genesis = run.events.events.iter().map(|event| event.genesis);
+                    let done = appended.settled.into_iter().zip(genesis);
+                    for (entry, (settled, genesis)) in run.entries.iter().zip(done) {
+                        progress.append(entry.place, lineage_root(&genesis), settled);
                     }
-                    return Ok(());
+                    return;
+                }
+                Err(error) if unknown_outcome(&error) => {
+                    for entry in run.entries {
+                        progress.retry(entry.place, &error);
+                    }
+                    return;
                 }
                 Err(error) => {
-                    debug!(events = run.events.len(), %error, "Publishing the events of a run one by one");
+                    debug!(events = run.entries.len(), %error, "Publishing the events of a run one by one");
                 }
             }
         }
-        for entry in run.entries {
-            self.publish_alone(entry, sync_peers, progress)?;
+        for (mut entry, row) in run.entries.into_iter().zip(run.events.rows) {
+            entry.row = row;
+            self.publish_alone(entry, sync_peers, progress);
         }
-        Ok(())
     }
 
     /// Publishes one entry, creating or extending its topic where it may. The caller holds the
@@ -553,56 +569,51 @@ impl DocumentSyncService {
         entry: PublishEntry,
         sync_peers: &BTreeSet<PeerId>,
         progress: &mut PublishProgress,
-    ) -> Result<()> {
+    ) {
         let place = entry.place;
-        let EntryPlace {
-            index,
-            topic_id,
-            origin,
-        } = place;
-        let event = match entry.event {
-            Err(EntryFault::Unsigned(error)) => {
-                progress.retry(place, &error);
-                return Ok(());
-            }
-            Err(EntryFault::Unencoded(error)) => Err(error),
-            Ok(event) => Ok(event),
-        };
-        if progress.held.waits(topic_id, origin) {
-            progress.outcome.retry_indices.push(index);
-            return Ok(());
+        if entry.event.is_ok() && progress.held.waits(place.topic_id, place.origin) {
+            progress.outcome.retry_indices.push(place.index);
+            return;
         }
-        let (key, envelope) = event?;
+        if let Err(error) = self.publish_single(entry, sync_peers, progress) {
+            progress.retry(place, &error);
+        }
+    }
+
+    fn publish_single(
+        &self,
+        entry: PublishEntry,
+        sync_peers: &BTreeSet<PeerId>,
+        progress: &mut PublishProgress,
+    ) -> Result<()> {
+        let (place, (key, envelope)) = (entry.place, entry.event?);
+        let topic_id = place.topic_id;
         let actor_id = ::irokle::actor_id_for(topic_id, self.node.peer_id());
         // A successor bound to a lineage appends only while its topic still has it.
         let bound = bound_lineage(entry.expected, &progress.confirmed, topic_id);
-        // A publish repeated after a restart finds the op it became on the current lineage; a
-        // new one appends only on the bound lineage, which Irokle checks inside its turn.
-        let published = match self.published_op(topic_id, actor_id, &key)? {
-            Some(op) => {
-                progress.found = true;
-                self.found_lineage(op, bound, &key)
-            }
-            None => self
-                .publish_event_op(
-                    self.node.oplog(),
-                    (topic_id, actor_id, envelope),
-                    sync_peers,
-                    (entry.allow_genesis, entry.may_create_topic, bound),
-                    (&mut progress.fast_path, &mut progress.fallback),
-                )
-                .and_then(|(op, lineage)| {
-                    let row = [(key.as_slice(), &op)];
-                    self.keep_published(row).map(|()| (op, lineage))
-                }),
-        };
-        match published {
-            Ok((op, lineage)) => progress.confirm(place, &op, lineage),
-            Err(error @ (NetError::TopicNotReady(_) | NetError::LineageMoved(_))) => {
-                progress.retry(place, &error);
-            }
-            Err(error) => return Err(error),
+        // A repeated publish finds the op it became on the current lineage; a new one appends only
+        // on the bound lineage, which Irokle checks inside its turn.
+        if let Some(op) = self.published_op(topic_id, actor_id, &key)? {
+            progress.found = true;
+            let lineage = self.found_lineage(op, bound, &key)?;
+            progress.confirm(place, lineage);
+            return Ok(());
         }
+        let may_create = (entry.allow_genesis, entry.may_create_topic);
+        let genesis = self.prepare_topic(topic_id, sync_peers, (may_create, bound))?;
+        let run = EventRun {
+            events: vec![BoundEvent {
+                topic_id,
+                actor_id,
+                event: envelope,
+                genesis,
+            }],
+            keys: vec![key],
+            rows: vec![entry.row],
+        };
+        let appended = self.commit_run(&run)?;
+        let settled = appended.settled.first().is_some_and(|settled| *settled);
+        progress.append(place, lineage_root(&genesis), settled);
         Ok(())
     }
 
@@ -628,83 +639,44 @@ impl DocumentSyncService {
         Ok(iroh::Signature::from_bytes(&signature.to_bytes()))
     }
 
-    /// Appends the event and answers its op with the lineage it was appended on. With a `bound`
-    /// lineage it appends only while the topic keeps it, else it fails with `LineageMoved`.
-    pub(in crate::document_sync) fn publish_event_op(
+    /// The genesis an event of the topic may be appended on, after the topic was created or got its
+    /// missing peers where the event may do that. With a `bound` lineage it fails with
+    /// `LineageMoved` once the topic has another one.
+    pub(in crate::document_sync) fn prepare_topic(
         &self,
-        oplog: &Oplog<::irokle::DatabaseStorage>,
-        (topic_id, actor_id, envelope): (::irokle::TopicId, ::irokle::ActorId, EventEnvelope),
+        topic_id: ::irokle::TopicId,
         sync_peers: &BTreeSet<PeerId>,
-        (allow_genesis, may_create_topic, bound): (bool, bool, Option<[u8; 32]>),
-        (fast_path, fallback): (&mut usize, &mut usize),
-    ) -> Result<(::irokle::Op, [u8; 32])> {
-        let topic_missing = self
-            .node
-            .storage()
-            .topic_state(&topic_id)
-            .map_err(|error| NetError::Bootstrap(error.to_string()))?
-            .is_none();
+        ((allow_genesis, may_create_topic), bound): ((bool, bool), Option<[u8; 32]>),
+    ) -> Result<::irokle::OpId> {
+        let genesis = || -> Result<Option<::irokle::OpId>> {
+            let state = self.node.storage().topic_state(&topic_id);
+            let state = state.map_err(|error| NetError::Bootstrap(error.to_string()))?;
+            Ok(state.map(|state| state.genesis))
+        };
+        let topic_missing = genesis()?.is_none();
         if topic_missing && !may_create_topic {
             return Err(NetError::Bootstrap(format!(
                 "shard topic {topic_id} has no genesis yet; only its rank-0 holder creates it"
             )));
         }
-        if topic_missing {
-            // Only the document's origin may mint its topic genesis. Any other
-            // publisher waits (retryable) for that genesis to replicate in.
-            if !allow_genesis {
-                return Err(NetError::TopicNotReady(topic_id.to_string()));
-            }
-            if bound.is_some() {
-                return Err(NetError::LineageMoved(topic_id.to_string()));
-            }
-            // Fast path for brand-new topics: genesis and first event in one
-            // transaction; a lost genesis race falls back to the two-step flow.
-            let genesis = TopicGenesis {
-                event_type_id: DocumentEvent::TYPE_ID.to_string(),
-                initial_peers: sync_peers.clone(),
-                replication_policy: ReplicationPolicy::all(),
-            };
-            match oplog.create_topic_genesis_with_event(
-                topic_id,
-                actor_id,
-                genesis,
-                envelope.clone(),
-                self.node.signer(),
-            ) {
-                Ok((genesis_op, event_op)) => {
-                    *fast_path += 1;
-                    self.net.schedule_topic_recheck(topic_id)?;
-                    return Ok((event_op, lineage_root(&genesis_op.id)));
-                }
-                Err(error) => {
-                    *fallback += 1;
-                    debug!(%topic_id, error = %error, "genesis+event fast path failed, falling back");
-                }
-            }
+        // Only the document's origin may mint its topic genesis. Any other
+        // publisher waits (retryable) for that genesis to replicate in.
+        if topic_missing && !allow_genesis {
+            return Err(NetError::TopicNotReady(topic_id.to_string()));
+        }
+        if topic_missing && bound.is_some() {
+            return Err(NetError::LineageMoved(topic_id.to_string()));
         }
         if may_create_topic {
             self.ensure_topic(topic_id, sync_peers, allow_genesis)?;
         }
-        let state = (self.node.storage().topic_state(&topic_id))
-            .map_err(|error| NetError::Bootstrap(error.to_string()))?;
-        let Some(genesis) = state.map(|state| state.genesis) else {
+        let Some(genesis) = genesis()? else {
             return Err(NetError::TopicNotReady(topic_id.to_string()));
         };
-        let lineage = lineage_root(&genesis);
-        let moved = || NetError::LineageMoved(topic_id.to_string());
-        if bound.is_some_and(|bound| bound != lineage) {
-            return Err(moved());
+        if bound.is_some_and(|bound| bound != lineage_root(&genesis)) {
+            return Err(NetError::LineageMoved(topic_id.to_string()));
         }
-        // Irokle checks the genesis inside the topic's admission turn, against the state the
-        // append commits on, so a history received meanwhile refuses the append.
-        let op = oplog
-            .create_event_on(topic_id, actor_id, envelope, self.node.signer(), genesis)
-            .map_err(|error| match error {
-                ::irokle::Error::GenesisMoved => moved(),
-                error => NetError::Bootstrap(error.to_string()),
-            })?;
-        Ok((op, lineage))
+        Ok(genesis)
     }
 
     /// The lineage of an op an earlier publish became, read with its actor index entry; one off
@@ -714,112 +686,15 @@ impl DocumentSyncService {
         op: ::irokle::Op,
         bound: Option<[u8; 32]>,
         key: &[u8],
-    ) -> Result<(::irokle::Op, [u8; 32])> {
+    ) -> Result<[u8; 32]> {
         let topic_id = op.signed.body.topic_id;
         if let Some(lineage) = confirmed_lineage(self.appended_lineage(&op), bound) {
-            return Ok((op, lineage));
+            return Ok(lineage);
         }
         if let Err(error) = self.forget_published(key) {
             warn!(%topic_id, %error, "Cannot forget a moved publish");
         }
         Err(NetError::LineageMoved(topic_id.to_string()))
-    }
-
-    /// Marks locally published ops, which always applied before their publish, as applied in the
-    /// topic cursors, so the origin's own reconcile does not emit them again. A publish never
-    /// waits for a running reconcile; the next one advances first.
-    pub(in crate::document_sync) async fn advance_topic_cursors(
-        &self,
-        published: BTreeMap<::irokle::TopicId, PublishedOps>,
-    ) -> Result<()> {
-        if published.is_empty() {
-            return Ok(());
-        }
-        self.leave_ops(published);
-        match self.reconcile_lock.try_lock() {
-            Ok(_reconcile_guard) => self.advance_waiting().await,
-            Err(_) => Ok(()),
-        }
-    }
-
-    fn leave_ops(&self, published: BTreeMap<::irokle::TopicId, PublishedOps>) {
-        let mut waiting = self.waiting_ops.lock();
-        for (topic_id, ops) in published {
-            waiting.entry(topic_id).or_default().join(ops);
-        }
-    }
-
-    /// Advances the cursors of all ops that wait. The caller holds the reconcile lock, since the
-    /// cursor read and write must not interleave with a reconcile or an eviction.
-    pub(in crate::document_sync) async fn advance_waiting(&self) -> Result<()> {
-        let published = std::mem::take(&mut *self.waiting_ops.lock());
-        if published.is_empty() {
-            return Ok(());
-        }
-        let advanced = self.advance_cursors(&published).await;
-        if advanced.is_err() {
-            self.leave_ops(published);
-        }
-        advanced
-    }
-
-    async fn advance_cursors(
-        &self,
-        published: &BTreeMap<::irokle::TopicId, PublishedOps>,
-    ) -> Result<()> {
-        let mut writes = Vec::with_capacity(published.len());
-        for (topic_id, ops) in published {
-            let cursor_key = topic_cursor_key(*topic_id);
-            let key_space = APPLIED_OPS_KEYSPACE;
-            let stored = self.storage_read(key_space, cursor_key.clone()).await?;
-            if let Some(cursor) = self.advanced_cursor(*topic_id, ops, stored)? {
-                writes.push((key_space, cursor_key, cursor_bytes(&cursor)?));
-            }
-        }
-        self.storage_batch_write(writes).await
-    }
-
-    /// The stored cursor advanced over `ops`, with the genesis and every position read from one
-    /// snapshot. After a tie-break since the publish, `ops` stand on a chain that no longer
-    /// exists: the winning cursor stays as it is (`None`) and the next reconcile replays it.
-    fn advanced_cursor(
-        &self,
-        topic_id: ::irokle::TopicId,
-        ops: &PublishedOps,
-        stored: Option<Value>,
-    ) -> Result<Option<AppliedCursor>> {
-        let (peer, actors) = (self.node.peer_id(), BTreeSet::new());
-        let read = |snapshot: &dyn ::irokle::storage::SnapshotRead| -> ::irokle::Result<_> {
-            let held = |actor_id: &::irokle::ActorId,
-                        actor_seq: u64|
-             -> ::irokle::Result<Option<::irokle::OpId>> {
-                let after = actor_seq.saturating_sub(1);
-                let indexed = snapshot.actor_range(&topic_id, actor_id, after, 1)?;
-                let found = indexed.first().filter(|(seq, _)| *seq == actor_seq);
-                Ok(found.map(|(_, op_id)| *op_id))
-            };
-            let Some(view) = snapshot.request_view(&topic_id, &peer, &actors)? else {
-                return Ok(None);
-            };
-            let mut moved = lineage_root(&view.genesis) != ops.lineage;
-            for (actor_id, (actor_seq, op_id)) in &ops.tips {
-                moved = moved || held(actor_id, *actor_seq)? != Some(*op_id);
-            }
-            if moved {
-                debug!(%topic_id, "Leaving a cursor whose published ops left its lineage");
-                return Ok(None);
-            }
-            let mut clock = match AppliedCursor::decode(stored.as_deref(), view.genesis) {
-                Some(cursor) if cursor.stands(held)? => cursor.clock,
-                _ => ::irokle::ActorClock::default(),
-            };
-            for (actor_id, (actor_seq, _)) in &ops.tips {
-                clock.observe(*actor_id, *actor_seq);
-            }
-            AppliedCursor::marked(view.genesis, clock, held).map(Some)
-        };
-        (self.node.storage().read_snapshot(read))
-            .map_err(|error| NetError::Bootstrap(error.to_string()))
     }
 
     pub(in crate::document_sync) fn flush_database(&self) -> Result<()> {
@@ -903,6 +778,9 @@ impl DocumentSyncService {
     }
 }
 
+/// The lineage and the outbox row of each document, by its position.
+type PublishBounds = (Vec<Option<[u8; 32]>>, Vec<Option<SettledRow>>);
+
 /// One document of a publish with its event, ready to append.
 struct PublishEntry {
     place: EntryPlace,
@@ -910,8 +788,10 @@ struct PublishEntry {
     may_create_topic: bool,
     /// The lineage the caller bound the event to.
     expected: Option<[u8; 32]>,
+    /// The outbox row that goes with the commit of the event, and the placement of the event.
+    row: Option<(SettledRow, PlacementRef)>,
     /// The key the published op is recorded under, and the encoded event.
-    event: std::result::Result<(Vec<u8>, EventEnvelope), EntryFault>,
+    event: Result<(Vec<u8>, EventEnvelope)>,
 }
 
 /// Where an entry stands in the publish, and the domains whose order it keeps.
@@ -923,29 +803,23 @@ struct EntryPlace {
     origin: Option<NodeId>,
 }
 
-/// Why a document has no event to append.
-enum EntryFault {
-    Unsigned(NetError),
-    Unencoded(NetError),
-}
-
-/// Entries that share one append, with the event and the key of each in the same order.
+/// Entries that share one append, with what each puts into its commit.
 #[derive(Default)]
 struct PublishRun {
     entries: Vec<PublishEntry>,
-    events: Vec<BoundEvent>,
-    keys: Vec<Vec<u8>>,
+    events: EventRun,
     /// The genesis of each topic asked for, `None` where the topic is not ready.
     topics: BTreeMap<::irokle::TopicId, Option<::irokle::OpId>>,
     bytes: usize,
 }
 
 impl PublishRun {
-    fn push(&mut self, entry: PublishEntry, key: Vec<u8>, event: BoundEvent) {
+    fn push(&mut self, mut entry: PublishEntry, key: Vec<u8>, event: BoundEvent) {
         self.bytes += event.event.payload.len();
+        self.events.rows.push(entry.row.take());
+        self.events.events.push(event);
+        self.events.keys.push(key);
         self.entries.push(entry);
-        self.events.push(event);
-        self.keys.push(key);
     }
 }
 
@@ -958,21 +832,30 @@ struct PublishProgress {
     held: HeldDomains,
     /// The lineage each topic's first confirmed entry of this batch stands on.
     confirmed: BTreeMap<::irokle::TopicId, [u8; 32]>,
-    fast_path: usize,
-    fallback: usize,
-    /// Events appended by runs.
+    /// The topics that events were found or appended on.
+    topics: BTreeSet<::irokle::TopicId>,
+    /// Events this publish appended, and those of them that shared a commit.
+    appended: usize,
     joined: usize,
     /// Whether an event was found that an earlier publish had appended.
     found: bool,
 }
 
 impl PublishProgress {
-    fn confirm(&mut self, place: EntryPlace, op: &::irokle::Op, lineage: [u8; 32]) {
+    fn confirm(&mut self, place: EntryPlace, lineage: [u8; 32]) {
         self.confirmed.entry(place.topic_id).or_insert(lineage);
         self.outcome.lineages.insert(place.index, lineage);
         self.outcome.published_indices.push(place.index);
-        let published = self.outcome.published.entry(place.topic_id).or_default();
-        published.observe(op, lineage);
+        self.topics.insert(place.topic_id);
+    }
+
+    /// Takes in an event this publish appended, and whether its outbox row went with it.
+    fn append(&mut self, place: EntryPlace, lineage: [u8; 32], settled: bool) {
+        self.confirm(place, lineage);
+        self.appended += 1;
+        if settled {
+            self.outcome.settled.push(place.index);
+        }
     }
 
     /// Leaves the entry for a later publish and holds back what must stay behind it.

@@ -97,7 +97,9 @@ pub struct Settings {
     pub fjall_cache_bytes: u64,
     /// When a database call is reported as slow, from `ARUNA_FJALL_SLOW_CALL_MS`.
     pub fjall_slow_call: Duration,
-    pub sync_storage_path: PathBuf,
+    /// Where an earlier release kept its own document sync database, from
+    /// `DOCUMENT_SYNC_STORAGE_PATH`. Nothing is stored there any more.
+    pub old_sync_path: Option<PathBuf>,
     /// Writable disk directory of unnamed temporary spool files.
     pub spool_path: PathBuf,
     pub blob_root: String,
@@ -207,10 +209,7 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
     let slow_call_ms = duration_ms(SLOW_CALL);
     let slow_call_ms = positive_u64_env(env, "ARUNA_FJALL_SLOW_CALL_MS", slow_call_ms)?;
     let fjall_slow_call = Duration::from_millis(slow_call_ms);
-    let sync_storage_path = env
-        .var("DOCUMENT_SYNC_STORAGE_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("{storage_path}/document-sync")));
+    let old_sync_path = env.var("DOCUMENT_SYNC_STORAGE_PATH").map(PathBuf::from);
     let document_sync_runtime = load_sync_config(env)?;
     let spool_path = env
         .var("SPOOL_PATH")
@@ -357,7 +356,7 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
         fjall_persist_policy,
         fjall_cache_bytes,
         fjall_slow_call,
-        sync_storage_path,
+        old_sync_path,
         spool_path,
         blob_root,
         blob_backends,

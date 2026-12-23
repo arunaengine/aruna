@@ -635,7 +635,6 @@ async fn removed_peer_denied() {
     let service = DocumentSyncService::open_with_policy(
         restart_endpoint().await,
         storage_at(&root.path().join("storage")),
-        root.path().join("document-sync"),
         &[startup],
         sync_options(),
         restart_realm(),

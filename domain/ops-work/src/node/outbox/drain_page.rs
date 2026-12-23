@@ -580,6 +580,7 @@ impl DrainPageOperation {
             let stamp = |(topic, key): (&TopicId, &Vec<u8>)| RowStamp {
                 lineage: lineages.get(topic).copied().flatten(),
                 digest: self.digests.get(key).copied(),
+                settled: false,
             };
             subbatch.stamps = entries.map(stamp).collect();
         }

@@ -11,10 +11,9 @@ use aruna_core::keyspaces::{
     APPLIED_OPS_KEYSPACE, QUARANTINE_USAGE_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_QUARANTINE_KEYSPACE,
 };
 use aruna_core::structs::sync_quarantine::QUARANTINE_USAGE_KEY;
-use commonstorage::{DatabaseKind, Durability, KeyspaceOptions, OpenOptions};
-use irokle::{DatabaseStorage, Storage, TopicId};
+use commonstorage::{Durability, KeyspaceOptions, OpenOptions};
+use irokle::{Storage, TopicId};
 use serde::Serialize;
-use std::path::Path;
 
 #[derive(Debug, Serialize)]
 pub struct PurgeOutput {
@@ -31,18 +30,13 @@ pub struct PurgeOutput {
 
 pub async fn purge_topic(
     database_path: String,
-    sync_path: Option<String>,
     topic_id: String,
     apply: bool,
 ) -> Result<(), CliError> {
-    let output = tokio::task::spawn_blocking(move || {
-        let sync_path = sync_path
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| Path::new(&database_path).join("document-sync"));
-        purge_output(&database_path, &sync_path, &topic_id, apply)
-    })
-    .await
-    .map_err(std::io::Error::other)??;
+    let output =
+        tokio::task::spawn_blocking(move || purge_output(&database_path, &topic_id, apply))
+            .await
+            .map_err(std::io::Error::other)??;
 
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
@@ -50,7 +44,6 @@ pub async fn purge_topic(
 
 fn purge_output(
     database_path: &str,
-    sync_path: &Path,
     topic_id: &str,
     apply: bool,
 ) -> Result<PurgeOutput, ExplorerError> {
@@ -58,14 +51,16 @@ fn purge_output(
         .parse::<TopicId>()
         .map_err(|error| ExplorerError::Refused(format!("topic id: {error}")))?;
     // Opening takes the store lock, so this refuses while the node runs.
-    let db = open_stopped(database_path, OpenOptions::new())?;
+    let options = OpenOptions::new().cache_bytes(topic_rows::PURGE_CACHE);
+    let db = open_stopped(database_path, options)?;
     refuse_newer(stored_layout(&db)?)?;
+    let sync = topic_rows::open_sync(&db)?;
     let realm_id = topic_rows::node_realm(&db)?
         .ok_or_else(|| ExplorerError::Refused("node has no realm".to_string()))?;
-    let held = DatabaseKind::detect(sync_path)?.is_some()
-        && DatabaseStorage::from_database(open_stopped(sync_path, OpenOptions::new())?)?
-            .topic_state(&topic)?
-            .is_some();
+    let held = match &sync {
+        Some(sync) => sync.topic_state(&topic)?.is_some(),
+        None => false,
+    };
     let applied = db.keyspace(APPLIED_OPS_KEYSPACE, KeyspaceOptions::default())?;
     let quarantine = db.keyspace(SYNC_QUARANTINE_KEYSPACE, KeyspaceOptions::default())?;
     let usage = db.keyspace(QUARANTINE_USAGE_KEYSPACE, KeyspaceOptions::default())?;
@@ -113,9 +108,9 @@ fn purge_output(
     }
     batch.commit()?;
     // The node rows go first and durably, so an interrupted purge still finds the topic.
-    if held {
+    if let Some(sync) = sync.filter(|_| held) {
         (output.ops_deleted, output.fanout_deleted) =
-            topic_rows::purge_topics(sync_path, &cleanup.topics)?;
+            topic_rows::purge_topics(&sync, &cleanup.topics)?;
     }
     Ok(output)
 }
@@ -125,7 +120,7 @@ mod tests {
     use super::super::tests::{node_state, read, write};
     use super::super::topic_rows::tests::{genesis, node, outbox};
     use super::*;
-    use crate::tests::fixtures::open_database;
+    use crate::tests::fixtures::{open_database, open_sync};
     use aruna_core::document::DocumentTarget;
     use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
     use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
@@ -139,7 +134,6 @@ mod tests {
     struct Store {
         _temp: tempfile::TempDir,
         path: std::path::PathBuf,
-        sync: std::path::PathBuf,
         purged: TopicId,
         kept: TopicId,
     }
@@ -148,7 +142,6 @@ mod tests {
     fn two_topics() -> Store {
         let temp = tempdir().unwrap();
         let path = temp.path().join("db");
-        let sync = path.join("document-sync");
         node_state(&path);
         let usage = DocumentTarget::NodeUsage {
             realm_id: REALM,
@@ -162,7 +155,7 @@ mod tests {
         let purged = usage.sync_topic_id(REALM, &PlacementRef::NIL);
         let kept = info.sync_topic_id(REALM, &PlacementRef::NIL);
         {
-            let storage = DatabaseStorage::from_database(open_database(&sync)).unwrap();
+            let storage = open_sync(&open_database(&path));
             genesis(&storage, purged);
             genesis(&storage, kept);
         }
@@ -189,18 +182,17 @@ mod tests {
         Store {
             _temp: temp,
             path,
-            sync,
             purged,
             kept,
         }
     }
 
     fn run(store: &Store, topic_id: &str, apply: bool) -> Result<PurgeOutput, ExplorerError> {
-        purge_output(store.path.to_str().unwrap(), &store.sync, topic_id, apply)
+        purge_output(store.path.to_str().unwrap(), topic_id, apply)
     }
 
     fn topic_exists(store: &Store, topic_id: &TopicId) -> bool {
-        let storage = DatabaseStorage::from_database(open_database(&store.sync)).unwrap();
+        let storage = open_sync(&open_database(&store.path));
         storage.topic_state(topic_id).unwrap().is_some()
     }
 
@@ -226,10 +218,10 @@ mod tests {
             QUARANTINE_USAGE_KEYSPACE,
             vec![(QUARANTINE_USAGE_KEY, total.to_bytes().unwrap())],
         );
-        let fanout = "document-sync-fanout";
+        let fanout = "sync/document-sync-fanout";
         let cursor = topic_rows::cursor_key(&store.purged);
         write(
-            &store.sync,
+            &store.path,
             fanout,
             vec![(cursor.as_slice(), b"cursor".to_vec())],
         );
@@ -243,7 +235,7 @@ mod tests {
         let usage_row = &read(&store.path, QUARANTINE_USAGE_KEYSPACE)[QUARANTINE_USAGE_KEY];
         let left = SyncQuarantineUsage::from_bytes(usage_row).unwrap();
         assert_eq!((left.records, left.bytes), (1, 6));
-        assert!(read(&store.sync, fanout).is_empty());
+        assert!(read(&store.path, fanout).is_empty());
         assert_eq!(output.ops_deleted, 1);
         assert!(!topic_exists(&store, &store.purged));
         assert!(topic_exists(&store, &store.kept));
@@ -290,7 +282,9 @@ mod tests {
     fn retry_removes_rows() {
         // A crash after the topic went but before its rows were durable leaves only the rows.
         let store = two_topics();
-        topic_rows::purge_topics(&store.sync, &[store.purged]).unwrap();
+        let sync = open_sync(&open_database(&store.path));
+        topic_rows::purge_topics(&sync, &[store.purged]).unwrap();
+        drop(sync);
 
         let output = run(&store, &store.purged.to_string(), true).unwrap();
 
@@ -320,9 +314,10 @@ mod tests {
     #[test]
     fn refuses_running_node() {
         let store = two_topics();
-        let _running = open_database(&store.path);
+        let running = open_database(&store.path);
 
         let error = run(&store, &store.purged.to_string(), true).unwrap_err();
+        drop(running);
 
         assert!(matches!(error, ExplorerError::InUse(_)), "{error}");
         assert!(topic_exists(&store, &store.purged));

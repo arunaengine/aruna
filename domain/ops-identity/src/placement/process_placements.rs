@@ -1009,7 +1009,6 @@ mod tests {
     // topic, so a repeated pass signs no membership change.
     #[tokio::test]
     async fn sole_holder_local() {
-        let dir = tempfile::tempdir().expect("temp dir");
         let realm_id = RealmId::from_bytes([61u8; 32]);
         let storage_handle = aruna_storage::storage::memory::MemoryStorage::open();
         let peer = iroh::SecretKey::from_bytes(&[62u8; 32]).public();
@@ -1020,7 +1019,6 @@ mod tests {
                 peer_nodes: vec![peer],
                 discovery_method: DiscoveryMethod::None,
                 relay_method: RelayMethod::None,
-                sync_storage_path: Some(dir.path().join("document-sync")),
                 ..NetConfig::default()
             },
             storage_handle.clone(),

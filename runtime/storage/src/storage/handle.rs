@@ -16,13 +16,13 @@ use aruna_core::credential_encryption::CredentialEncryptionKey;
 use aruna_core::effects::{Effect, StorageEffect, StoragePriority};
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
-use aruna_core::handle::{Handle, StoragePort};
+use aruna_core::handle::{CommitPart, Handle, StoragePort};
 use aruna_core::node::vault::NodeVaultKey;
 use aruna_core::realm_vault::{RealmKeys, RealmVaultError};
 use aruna_core::telemetry::record_stage;
 use async_trait::async_trait;
 use byteview::ByteView;
-use commonstorage::{Database, Durability};
+use commonstorage::{Database, Durability, WriteTransaction};
 use crossfire::{TrySendError, mpsc};
 use tokio::sync::oneshot;
 use tracing::{Span, warn};
@@ -33,7 +33,7 @@ use super::metrics::{InFlightGuard, StorageMetrics, StorageMetricsSnapshot};
 use super::owner::TransactionOwner;
 use super::policies::PolicyPrograms;
 use super::sealing::{open_event, seal_effect};
-use super::staged::{StagedCalls, StagedTxns};
+use super::staged::{Attached, StagedCalls, StagedTxns};
 use super::telemetry::{effect_kind, storage_effect_kind, storage_effect_span, storage_event_kind};
 use super::transactions::reserve_txn;
 use super::vault::{vault_effect, vault_event};
@@ -117,6 +117,9 @@ pub struct StorageHandle {
     /// The in-memory store that answers effects in place of the worker, in tests.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(super) memory: Option<Arc<super::memory::MemoryStore>>,
+    /// The handle a test proxy stands for, whose database and transactions backends use.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(super) origin: Arc<Mutex<Option<StorageHandle>>>,
 }
 
 /// The opened node database behind a `Send + Sync` object, so the auto trait proofs of handle
@@ -198,6 +201,8 @@ impl StorageHandle {
                 staged: None,
                 #[cfg(any(test, feature = "test-hooks"))]
                 memory: None,
+                #[cfg(any(test, feature = "test-hooks"))]
+                origin: Arc::default(),
             },
             StorageReceivers { foreground, bulk },
         )
@@ -255,7 +260,17 @@ impl StorageHandle {
     pub fn proxy_channels(&self) -> (StorageHandle, StorageReceivers) {
         let (mut handle, receivers) = StorageHandle::new();
         handle.metrics = self.metrics.clone();
+        #[cfg(any(test, feature = "test-hooks"))]
+        handle.origin.lock().replace(self.clone());
         (handle, receivers)
+    }
+
+    /// Parts a test proxy and its clones from the handle they stand for, which can then close
+    /// while one of them is still held.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn leave_origin(&self) {
+        self.origin.lock().take();
     }
 
     /// Seals connector secret and share link rows with `key` from now on, for this
@@ -442,6 +457,33 @@ impl StorageHandle {
         }
     }
 
+    /// Takes over a transaction a backend opened on the node database, with what its commit
+    /// publishes. It counts as started from here on.
+    pub fn attach(
+        &self,
+        txn: WriteTransaction,
+        part: Box<dyn CommitPart>,
+    ) -> Result<TransactionOwner, StorageError> {
+        let _close_guard = self.metrics.close_lock.read();
+        let fenced = self.metrics.mutations_fenced.load(Ordering::SeqCst);
+        if fenced || self.writes_closed() {
+            return Err(StorageError::Closed);
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(origin) = self.origin.lock().clone() {
+            return origin.attach(txn, part);
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(memory) = &self.memory {
+            let txn_id = memory.attach(txn, part)?;
+            return Ok(TransactionOwner::new(Arc::new(self.clone()), txn_id));
+        }
+        let staged = self.staged.as_ref().ok_or(StorageError::InvalidEffect)?;
+        let txn_id = reserve_txn(&self.transaction_cleanup)?;
+        staged.start(txn_id, Some(Attached::new(txn, part)));
+        Ok(TransactionOwner::new(Arc::new(self.clone()), txn_id))
+    }
+
     #[tracing::instrument(
         name = "storage.handle.dispatch",
         level = "debug",
@@ -607,7 +649,7 @@ impl StorageHandle {
         if let StorageEffect::StartTransaction { read: false } = effect {
             return ControlFlow::Break(match reserve_txn(&self.transaction_cleanup) {
                 Ok(txn_id) => {
-                    staged.start(txn_id);
+                    staged.start(txn_id, None);
                     StorageEvent::TransactionStarted { txn_id }
                 }
                 Err(error) => StorageEvent::Error { error },
@@ -1444,6 +1486,26 @@ impl StoragePort for StorageHandle {
 
     async fn start_transaction(&self, read: bool) -> Result<TransactionOwner, StorageError> {
         StorageHandle::start_transaction(self, read).await
+    }
+
+    fn database(&self) -> Option<Database> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(origin) = self.origin.lock().clone() {
+            return StoragePort::database(&origin);
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(memory) = &self.memory {
+            return Some(memory.database());
+        }
+        StorageHandle::database(self)
+    }
+
+    fn attach(
+        &self,
+        txn: WriteTransaction,
+        part: Box<dyn CommitPart>,
+    ) -> Result<TransactionOwner, StorageError> {
+        StorageHandle::attach(self, txn, part)
     }
 
     fn config_changes(&self) -> u64 {

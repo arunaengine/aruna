@@ -19,12 +19,10 @@ async fn applied_cursor_lineage() {
     // A cursor is trusted only while it describes the topic's current history:
     // another genesis, a rebuilt position, or unreadable bytes restart replay.
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([81; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(81).await,
         storage,
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -123,12 +121,10 @@ async fn applied_cursor_lineage() {
 #[tokio::test]
 async fn whole_admin_skipped() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([54u8; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(54).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -846,12 +842,10 @@ async fn malformed_targets_rejected() {
 #[tokio::test]
 async fn rejection_advances_cursor() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([63; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(63).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -1061,12 +1055,10 @@ async fn unknown_report_quarantined() {
     // An invented transition report must not park realm-config replay: it is
     // quarantined after same-topic retry and the valid mutation still applies.
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([74; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(74).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -1185,12 +1177,10 @@ async fn plan_report_coalesce() {
     // Plan and report share one coalesced run, so the report is unknown on
     // the first pass and must be accepted by the post-flush retry.
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([75; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(75).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,

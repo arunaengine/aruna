@@ -833,11 +833,13 @@ impl DocumentEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocumentEffect {
     /// `expected` names, by document position, the lineage root a topic must still have for
-    /// its event to append; a document on a moved topic retries.
+    /// its event to append; a document on a moved topic retries. `rows` name in the same way the
+    /// outbox row that goes with the commit of the event.
     PublishDocuments {
         documents: Vec<DocumentSyncPublish>,
         peers: Vec<NodeId>,
         expected: Vec<Option<[u8; 32]>>,
+        rows: Vec<Option<SettledRow>>,
     },
     SyncDocument {
         topic: irokle::TopicId,
@@ -864,19 +866,30 @@ pub enum DocumentEffect {
     NoteGitRecord { document_id: Ulid },
 }
 
+/// The outbox row an event was read from. The commit that appends the event deletes it, but only
+/// while it still holds the content of `digest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledRow {
+    pub key: Key,
+    pub digest: [u8; 32],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocumentNetEvent {
     /// `lineages` hold, by document position, the lineage root each event was found or
-    /// appended on; `None` where it is unknown.
+    /// appended on; `None` where it is unknown. `settled` are the positions whose outbox row went
+    /// with the commit of the event.
     DocumentsPublished {
         targets: Vec<DocumentTarget>,
         lineages: Vec<Option<[u8; 32]>>,
+        settled: Vec<usize>,
     },
     DocumentsPartiallyPublished {
         published_indices: Vec<usize>,
         retry_indices: Vec<usize>,
         error: String,
         lineages: Vec<Option<[u8; 32]>>,
+        settled: Vec<usize>,
     },
     DocumentsReconciled {
         applied: usize,

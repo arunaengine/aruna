@@ -8,7 +8,6 @@ use aruna_core::admin_documents::{
 use aruna_core::placement::fence;
 use aruna_core::reducer::AdminDocumentState;
 use aruna_core::reducer::placement::overlay_placement;
-use std::path::Path;
 
 use aruna_core::alpn::Alpn;
 use aruna_core::document::{DocumentEffect, DocumentNetEvent, DocumentSyncPublish, DocumentTarget};
@@ -26,7 +25,6 @@ use aruna_p2p::streams::BiStream;
 use aruna_p2p::{InboundEventHandler, NetHandle};
 use aruna_storage::scan::iter_prefix_page;
 use irokle::storage::Storage as _;
-use tempfile::tempdir;
 use ulid::Ulid;
 
 use super::*;
@@ -65,13 +63,12 @@ fn context() -> Arc<DriverContext> {
 
 /// A drain consults the eviction journal through the net handle, so a
 /// context without one never exercises that gate.
-async fn net_context(root: &Path) -> (Arc<DriverContext>, NetHandle) {
-    net_over(root, aruna_storage::storage::memory::MemoryStorage::open()).await
+async fn net_context() -> (Arc<DriverContext>, NetHandle) {
+    net_over(aruna_storage::storage::memory::MemoryStorage::open()).await
 }
 
-/// A net over existing storage, with an eviction journal of its own under `root`.
+/// A net over existing storage, as after a restart of the node.
 async fn net_over(
-    root: &Path,
     storage_handle: aruna_storage::storage::handle::StorageHandle,
 ) -> (Arc<DriverContext>, NetHandle) {
     let net_handle = NetHandle::new(
@@ -79,7 +76,6 @@ async fn net_over(
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             discovery_method: DiscoveryMethod::None,
             relay_method: RelayMethod::None,
-            sync_storage_path: Some(root.join("document-sync")),
             ..NetConfig::default()
         },
         storage_handle.clone(),
@@ -502,8 +498,7 @@ async fn write_outbox_row(
 async fn drain_fences_first() {
     // The close comes first, a predecessor-generation row blocks the
     // report, and a successor-generation row never does.
-    let directory = tempdir().unwrap();
-    let (context, _net_handle) = net_context(directory.path()).await;
+    let (context, _net_handle) = net_context().await;
     let realm_id = RealmId::from_bytes([64; 32]);
     let (document, placement) = departing_config(realm_id);
     let transition = &document.placement_transitions[0];
@@ -547,8 +542,7 @@ async fn drain_fences_first() {
 async fn eviction_blocks_first() {
     // The eviction hand-off commits its rows before it releases the entry,
     // so a scan that ran first would pass a stream the hand-off then fills.
-    let directory = tempdir().unwrap();
-    let (context, net_handle) = net_context(directory.path()).await;
+    let (context, net_handle) = net_context().await;
     let realm_id = RealmId::from_bytes([66; 32]);
     let (document, placement) = departing_config(realm_id);
     store_config(&context, &document).await;
@@ -570,8 +564,7 @@ async fn eviction_blocks_first() {
 #[tokio::test]
 async fn eviction_scopes_bucket() {
     // A journalled eviction for another bucket must not stall this one.
-    let directory = tempdir().unwrap();
-    let (context, net_handle) = net_context(directory.path()).await;
+    let (context, net_handle) = net_context().await;
     let realm_id = RealmId::from_bytes([67; 32]);
     let (document, placement) = departing_config(realm_id);
     store_config(&context, &document).await;
@@ -605,8 +598,7 @@ async fn eviction_scopes_bucket() {
 async fn eviction_release_order() {
     // A genesis tie-break lost during the hand-off: the fence closes first, the journal
     // blocks the report, then its unfenced replacement rows do until they are delivered.
-    let directory = tempdir().unwrap();
-    let (context, net_handle) = net_context(directory.path()).await;
+    let (context, net_handle) = net_context().await;
     let realm_id = RealmId::from_bytes([68; 32]);
     let (mut document, placement) = departing_config(realm_id);
     store_config(&context, &document).await;
@@ -629,9 +621,8 @@ async fn eviction_release_order() {
 
     let reemit = crate::sync::evicted::ReemitEvictedOperation::new(node(1), pending.documents);
     assert_eq!(drive(reemit, &context).await.unwrap().written, 1);
-    // The hand-off releases the entry once its rows commit: a fresh journal over the same rows.
-    let released = directory.path().join("released");
-    let (context, net_handle) = net_over(&released, context.storage_handle.clone()).await;
+    // The hand-off releases the entry once its rows commit: a new net finds none in the journal.
+    let (context, net_handle) = net_over(context.storage_handle.clone()).await;
     assert!(!net_handle.eviction_pending(&placement));
     let replayed = drive(step(&document), &context).await.unwrap();
     assert_eq!(
@@ -995,7 +986,7 @@ impl InboundEventHandler for Holder {
 }
 
 impl Holder {
-    async fn spawn(root: &Path, realm_id: RealmId, seed: u8) -> Arc<Self> {
+    async fn spawn(realm_id: RealmId, seed: u8) -> Arc<Self> {
         let storage_handle = aruna_storage::storage::memory::MemoryStorage::open();
         let net = NetHandle::new(
             NetConfig {
@@ -1004,7 +995,6 @@ impl Holder {
                 realm_id,
                 discovery_method: DiscoveryMethod::None,
                 relay_method: RelayMethod::None,
-                sync_storage_path: Some(root.join(format!("document-sync-{seed}"))),
                 ..NetConfig::default()
             },
             storage_handle.clone(),
@@ -1051,6 +1041,7 @@ impl Holder {
             documents,
             peers: Vec::new(),
             expected: Vec::new(),
+            rows: Vec::new(),
         };
         let event = self
             .net
@@ -1187,19 +1178,17 @@ struct Fork {
     winner: Arc<Holder>,
     loser: Arc<Holder>,
     target: Arc<Holder>,
-    _root: tempfile::TempDir,
 }
 
 impl Fork {
     /// Old holders that never met, with one document each: events 51 and 52.
     async fn open(realm_seed: u8) -> Self {
-        let root = tempdir().unwrap();
         let realm_id = RealmId::from_bytes([realm_seed; 32]);
         let mut old = [
-            Holder::spawn(root.path(), realm_id, 1).await,
-            Holder::spawn(root.path(), realm_id, 2).await,
+            Holder::spawn(realm_id, 1).await,
+            Holder::spawn(realm_id, 2).await,
         ];
-        let target = Holder::spawn(root.path(), realm_id, 3).await;
+        let target = Holder::spawn(realm_id, 3).await;
         let ids = old.each_ref().map(|holder| holder.id());
         let (config, placement) = handing_config(realm_id, ids, target.id());
         let topic = shard_topic_id(realm_id, &placement);
@@ -1221,7 +1210,6 @@ impl Fork {
             winner,
             loser,
             target,
-            _root: root,
         }
     }
 
@@ -1413,11 +1401,10 @@ async fn lost_fence_holds() {
 async fn returned_holder_heals() {
     // A cutover took the bucket from a holder and a later one gave it back before its drain was
     // reported. While that old report waits, the holder still takes over a winning chain.
-    let root = tempdir().unwrap();
     let realm_id = RealmId::from_bytes([70; 32]);
     let mut nodes = [
-        Holder::spawn(root.path(), realm_id, 1).await,
-        Holder::spawn(root.path(), realm_id, 2).await,
+        Holder::spawn(realm_id, 1).await,
+        Holder::spawn(realm_id, 2).await,
     ];
     let ids = nodes.each_ref().map(|holder| holder.id());
     let mut config = RealmConfigDocument::new(realm_id, Vec::new(), 2);

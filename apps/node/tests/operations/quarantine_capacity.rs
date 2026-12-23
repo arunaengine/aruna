@@ -188,6 +188,7 @@ async fn capacity_blocks_releases() {
                 }],
                 peers: Vec::new(),
                 expected: Vec::new(),
+                rows: Vec::new(),
             },
         )))
         .await;

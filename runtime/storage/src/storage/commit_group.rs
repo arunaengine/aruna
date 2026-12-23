@@ -10,6 +10,8 @@ use std::time::Instant;
 use aruna_core::effects::{StorageEffect, StoragePriority};
 use aruna_core::errors::StorageError;
 use aruna_core::events::StorageEvent;
+use aruna_core::handle::CommitPart;
+use aruna_core::keyspaces::USAGE_PREIMAGE_KEYSPACE;
 use aruna_core::telemetry::duration_ms;
 use byteview::ByteView;
 use commonstorage::{Error, ErrorKind, WriteTransaction};
@@ -42,6 +44,8 @@ struct Kept {
     rows: Vec<(&'static str, ByteView)>,
     cached: Vec<Row>,
     config: bool,
+    /// What the commit publishes for the backend that attached the transaction.
+    part: Option<Box<dyn CommitPart>>,
     /// Why a counter or an old value could not be written.
     failure: Option<StorageError>,
 }
@@ -49,7 +53,7 @@ struct Kept {
 impl Closing {
     /// A transaction that changed nothing saw one state, so its reads need no check.
     fn changed(&self) -> bool {
-        self.txn.write_bytes() > 0 || !self.kept.usage.is_empty()
+        self.txn.write_bytes() > 0 || !self.kept.usage.is_empty() || self.kept.part.is_some()
     }
 }
 
@@ -213,6 +217,7 @@ impl FjallStorage {
             rows: self.txn_rows.remove(&txn_id).unwrap_or_default(),
             cached: self.cache.take(txn_id),
             config: self.config_txns.remove(&txn_id),
+            part: self.txn_parts.remove(&txn_id),
             failure: None,
         };
         self.usage_views.remove(&txn_id);
@@ -250,12 +255,21 @@ impl FjallStorage {
             .flat_map(|kept| std::mem::take(&mut kept.cached))
             .collect();
         self.cache.begin(&cached);
+        // A new keyspace is a commit of its own, which may not run within another one.
+        let preimages = match self.usage_shadow.is_empty() {
+            true => Ok(()),
+            false => (self.store.resolve_keyspace(USAGE_PREIMAGE_KEYSPACE)).map(drop),
+        };
         let durability = persist_mode(self.persist_policy);
         let outcomes = (self.store.db).commit_joined(txns, durability, |place, state, txn| {
             let kept = &mut kept[places[place]];
             let rows = kept.rows.iter().map(|(space, key)| (*space, key));
             let usage = std::mem::take(&mut kept.usage);
-            let written = (self.keep_values(state, txn, rows))
+            let ready = match kept.rows.is_empty() {
+                true => Ok(()),
+                false => preimages.clone(),
+            };
+            let written = (ready.and_then(|()| self.keep_values(state, txn, rows)))
                 .and_then(|()| self.stage_usage(state, usage, txn));
             written.map_err(|error| {
                 let refusal = Error::new(ErrorKind::Invalid, error.to_string());
@@ -277,9 +291,14 @@ impl FjallStorage {
     fn settle_commit(
         &mut self,
         txn_id: Ulid,
-        kept: Kept,
+        mut kept: Kept,
         outcome: Result<(), Error>,
     ) -> StorageEvent {
+        match (kept.part.take(), &outcome) {
+            (Some(part), Ok(())) => part.publish(),
+            (Some(part), Err(error)) => part.refuse(error),
+            (None, _) => {}
+        }
         self.take_txn_deletes(txn_id, outcome.is_ok());
         // An unknown outcome may still have committed.
         if kept.config && !outcome.as_ref().is_err_and(Error::is_unapplied) {

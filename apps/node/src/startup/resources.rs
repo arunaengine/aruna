@@ -36,6 +36,7 @@ use aruna_scheduler::TaskHandle;
 use aruna_scheduler::shutdown::Shutdown;
 use aruna_storage::errors::StorageLibError;
 use aruna_storage::storage::handle::StorageHandle;
+use aruna_storage::storage::metrics::StorageFault;
 use aruna_storage::storage::persistence::FjallPersistPolicy;
 use aruna_storage::storage::worker::FjallStorage;
 use aruna_vfs::{VfsConfig, VfsHandle};
@@ -212,9 +213,15 @@ pub(crate) async fn acquire(
     let storage_handle = open_storage(&settings)?;
     // Before an operation reads a row or a task starts, so no row of another layout loads.
     super::layout::check_layout(&storage_handle, &settings.storage_path).await?;
+    let old_sync = super::layout::old_sync_store(&settings).map_err(ResolveError::from)?;
     // The node runtime always exists here; a missing one is a concrete startup
     // error, never a scheduler-less handle that only looks started.
     let task_handle = TaskHandle::try_new().map_err(std::io::Error::other)?;
+    if let Some(folder) = old_sync {
+        let listener = TcpListener::bind(settings.ops_socket_addr).await?;
+        let acquired = Acquired::new(storage_handle, task_handle);
+        return hold_start(listener, &folder, acquired, stop, on_drain).await;
+    }
     acquire_with_storage(
         settings,
         storage_handle,
@@ -224,6 +231,28 @@ pub(crate) async fn acquire(
         on_drain,
     )
     .await
+}
+
+/// Keeps a node up that must not start without the sync rows in `folder`, so that its health check
+/// tells why, until `stop`. Nothing but the ops server runs.
+async fn hold_start(
+    listener: TcpListener,
+    folder: &std::path::Path,
+    mut acquired: Acquired,
+    stop: &tokio_util::sync::CancellationToken,
+    on_drain: &mut impl FnMut(),
+) -> Result<Option<NodeResources>, Box<dyn std::error::Error>> {
+    let storage = acquired.storage_handle.clone();
+    storage.report_old_sync();
+    error!(event = "startup.old_sync_store", folder = %folder.display(), "{}", StorageFault::OldSyncStore);
+    acquired.driver_ctx = Some(Arc::new(DriverContext::storage_only(storage)));
+    let served = serve_health(listener, &mut acquired);
+    if served.is_ok() {
+        stop.cancelled().await;
+    }
+    on_drain();
+    let cleanup = acquired.cleanup(shutdown_grace_env()).await;
+    served.and_then(|()| cleanup_stop_outcome(cleanup))
 }
 
 /// Acquires the node resources from parsed settings and an already-open store,
@@ -500,9 +529,7 @@ async fn fill(
             relay_method: config.relay_method.clone(),
             max_uni_streams: config.max_uni_streams,
             max_bidi_streams: config.max_bidi_streams,
-            sync_storage_path: Some(config.sync_storage_path.clone()),
             document_sync_runtime: Some(sync_runtime(config.document_sync_runtime)),
-            database: config.database,
             fjall_persist_policy: config.fjall_persist_policy,
             extra_roots: config.extra_roots.clone(),
         },
@@ -593,29 +620,17 @@ async fn fill(
     }
 
     // Start ops before realm bootstrap so readiness reports startup failure.
-    let ops_state = MonitoringState::with_recovery(
-        driver_ctx.clone(),
-        acquired.metrics.clone(),
-        acquired.readiness.clone(),
-        acquired.recovery.clone(),
-    );
-    acquired.monitoring = Some(ops_state.clone());
-    ops_state.watch_volumes(
-        config.storage_path.clone().into(),
-        config.blob_root.clone().into(),
-    );
+    let ops_listener = TcpListener::bind(config.ops_socket_addr).await?;
+    serve_health(ops_listener, acquired)?;
+    if let Some(ops_state) = acquired.monitoring.as_ref() {
+        ops_state.watch_volumes(
+            config.storage_path.clone().into(),
+            config.blob_root.clone().into(),
+        );
+    }
     if let Some(net_handle) = driver_ctx.net_handle.as_ref() {
         net_handle.peer_metrics().register(&acquired.metrics);
     }
-    let ops_listener = TcpListener::bind(config.ops_socket_addr).await?;
-    let bound = ops_listener.local_addr()?;
-    let ops_handle = tokio::spawn(async move {
-        if let Err(error) = serve_ops(ops_listener, ops_state).await {
-            error!(error = %error, "Ops server stopped");
-        }
-    });
-    info!(ops_address = %bound, "Ops server listening");
-    acquired.ops_handle = Some(ops_handle);
     checkpoint(StartupStage::Ops)?;
     stopped(stop)?;
 
@@ -683,6 +698,30 @@ async fn fill(
     acquired.task_queues = Some(task_queues);
     checkpoint(StartupStage::TaskQueues)?;
 
+    Ok(())
+}
+
+/// Starts the ops server on `ops_listener` for the acquired driver context.
+fn serve_health(
+    ops_listener: TcpListener,
+    acquired: &mut Acquired,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let driver_ctx = acquired.driver_ctx.clone().ok_or("no driver context")?;
+    let ops_state = MonitoringState::with_recovery(
+        driver_ctx,
+        acquired.metrics.clone(),
+        acquired.readiness.clone(),
+        acquired.recovery.clone(),
+    );
+    acquired.monitoring = Some(ops_state.clone());
+    let bound = ops_listener.local_addr()?;
+    let ops_handle = tokio::spawn(async move {
+        if let Err(error) = serve_ops(ops_listener, ops_state).await {
+            error!(error = %error, "Ops server stopped");
+        }
+    });
+    info!(ops_address = %bound, "Ops server listening");
+    acquired.ops_handle = Some(ops_handle);
     Ok(())
 }
 

@@ -11,12 +11,10 @@ use aruna_core::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection
 #[tokio::test]
 async fn quarantine_keeps_placement() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([72u8; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(72).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -95,12 +93,10 @@ async fn quarantine_retains_families() {
     };
 
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([70u8; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(70).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -317,12 +313,10 @@ async fn quarantine_retains_families() {
 #[tokio::test]
 async fn quarantine_rejects_placement() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([42; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(75).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -515,12 +509,10 @@ async fn quarantine_rejects_placement() {
 #[tokio::test]
 async fn quarantine_batch_accounting() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([79; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(79).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,

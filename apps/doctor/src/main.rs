@@ -133,23 +133,20 @@ async fn run_command() -> Result<(), CliError> {
             TopicCommands::Purge {
                 database_path,
                 id,
-                sync_path,
                 apply,
-            } => purge_topic(database_path, sync_path, id, apply).await?,
+            } => purge_topic(database_path, id, apply).await?,
         },
         Commands::Metadata { command } => match command {
             MetadataCommands::RepairCursor {
                 database_path,
                 graph,
                 craqle_path,
-                sync_path,
                 apply,
             } => {
                 repair_cursor(CursorRepair {
                     database_path,
                     graph,
                     craqle_path,
-                    sync_path,
                     apply,
                 })
                 .await?
@@ -177,15 +174,12 @@ async fn run_command() -> Result<(), CliError> {
             env_file,
             backends_file,
             content_dir,
-            sync_path,
             craqle_path,
         } => {
             let content_dir = content_dir.unwrap_or_else(|| format!("{database_dir}/blobstore"));
-            let sync_path = sync_path.unwrap_or_else(|| format!("{database_dir}/document-sync"));
             let craqle_path = craqle_path.unwrap_or_else(|| format!("{database_dir}/craqle"));
             let sources = BundleSources {
                 database_dir: database_dir.into(),
-                sync_path: sync_path.into(),
                 craqle_path: craqle_path.into(),
                 content_dir: content_dir.into(),
                 env_file: env_file.into(),
@@ -202,14 +196,12 @@ async fn run_command() -> Result<(), CliError> {
             from,
             to,
             database,
-            sync_path,
             craqle_path,
         } => {
             copy_database(CopyRequest {
                 from,
                 to,
                 kind: database,
-                sync_path,
                 craqle_path,
             })
             .await?

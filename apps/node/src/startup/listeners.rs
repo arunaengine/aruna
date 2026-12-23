@@ -595,7 +595,6 @@ fn wipe_plan(config: &Config, vfs: &VfsSettings) -> (Vec<std::path::PathBuf>, Ve
     roots.extend([
         std::path::PathBuf::from(&config.storage_path),
         std::path::PathBuf::from(&config.metadata_storage_path),
-        config.sync_storage_path.clone(),
         std::path::PathBuf::from(&config.blob_root),
     ]);
     roots.extend(vfs.stage_dir.clone());

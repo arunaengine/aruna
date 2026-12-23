@@ -67,6 +67,7 @@ fn small_handle(capacity: usize) -> (StorageHandle, super::handle::StorageReceiv
         cache: None,
         staged: None,
         memory: None,
+        origin: std::sync::Arc::default(),
     };
     (handle, super::handle::StorageReceivers { foreground, bulk })
 }
@@ -367,6 +368,7 @@ fn bulk_full_rejects() {
         commits: 0,
         txn_deletes: std::collections::HashMap::new(),
         txn_usage: std::collections::HashMap::new(),
+        txn_parts: std::collections::HashMap::new(),
         failed_txns: std::collections::HashMap::new(),
         config_txns: std::collections::HashSet::new(),
         usage_shadow: std::collections::HashSet::new(),
@@ -599,6 +601,7 @@ fn worker_exit_latches() {
         cache: _,
         staged: _,
         memory: _,
+        origin: _,
     } = handle;
 
     assert!(!metrics.channel_closed.load(Ordering::Relaxed));
@@ -1377,6 +1380,7 @@ fn unknown_commit_runs() {
         commits: 0,
         txn_deletes: std::collections::HashMap::new(),
         txn_usage: std::collections::HashMap::new(),
+        txn_parts: std::collections::HashMap::new(),
         failed_txns: std::collections::HashMap::new(),
         config_txns: std::collections::HashSet::new(),
         usage_shadow: std::collections::HashSet::new(),
@@ -1435,6 +1439,7 @@ fn unknown_commit_retires() {
         commits: 0,
         txn_deletes: std::collections::HashMap::new(),
         txn_usage: std::collections::HashMap::new(),
+        txn_parts: std::collections::HashMap::new(),
         failed_txns: std::collections::HashMap::new(),
         config_txns: std::collections::HashSet::new(),
         usage_shadow: std::collections::HashSet::new(),
@@ -1487,6 +1492,7 @@ fn retry_skips_queued() {
         commits: 0,
         txn_deletes: std::collections::HashMap::new(),
         txn_usage: std::collections::HashMap::new(),
+        txn_parts: std::collections::HashMap::new(),
         failed_txns: std::collections::HashMap::new(),
         config_txns: std::collections::HashSet::new(),
         usage_shadow: std::collections::HashSet::new(),

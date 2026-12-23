@@ -1,5 +1,5 @@
-//! Remembers the oplog op each local publish became, so a publish repeated after a restart finds
-//! that op instead of appending the event again.
+//! Remembers the oplog op each local publish became, so a repeated publish finds that op instead of
+//! appending the event again.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -7,9 +7,8 @@ use super::DocumentSyncService;
 use crate::error::{NetError, Result};
 use ::irokle::{Storage as _, TopicPayload};
 use aruna_core::document::DocumentEvent;
-use commonstorage::WriteBatch;
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Event keys (topic, then a hash of event id and target) to the op id they became; a topic id
 /// alone keys the mark: the sequence and id of this node's last own op the keyspace covers.
@@ -17,7 +16,7 @@ pub(in crate::document_sync) const PUBLISHED_KEYSPACE: &str = "document-sync-pub
 /// Locks for the check and the append of a topic; a topic takes the one its first byte names.
 pub(in crate::document_sync) const PUBLISH_LOCKS: usize = 64;
 /// Own ops one read of the unrecorded tail takes.
-const TAIL_PAGE: usize = 256;
+pub(in crate::document_sync) const TAIL_PAGE: usize = 256;
 
 pub(in crate::document_sync) fn event_key(
     topic_id: ::irokle::TopicId,
@@ -37,6 +36,13 @@ fn failed(error: impl std::fmt::Display) -> NetError {
 fn stored_id(value: &[u8]) -> Option<::irokle::OpId> {
     let bytes: [u8; 32] = value.try_into().ok()?;
     Some(::irokle::OpId::from_bytes(bytes))
+}
+
+/// The mark of a topic whose last own op the keyspace covers is `op_id` at `seq`.
+pub(in crate::document_sync) fn mark_row((seq, op_id): (u64, ::irokle::OpId)) -> Vec<u8> {
+    let mut mark = seq.to_be_bytes().to_vec();
+    mark.extend_from_slice(op_id.as_bytes());
+    mark
 }
 
 fn read_mark(value: &[u8]) -> Option<(u64, ::irokle::OpId)> {
@@ -95,43 +101,13 @@ impl DocumentSyncService {
         self.node.storage().get_op(&op_id).map_err(failed)
     }
 
-    /// Records the event of each op under its key and moves the mark of each topic to its last op,
-    /// in one commit. The ops of a topic come in the order they were appended.
-    pub(in crate::document_sync) fn keep_published<'a>(
-        &self,
-        published: impl IntoIterator<Item = (&'a [u8], &'a ::irokle::Op)>,
-    ) -> Result<()> {
-        let mut rows = self.db.batch();
-        let mut marks = BTreeMap::new();
-        for (key, op) in published {
-            rows.insert(&self.published, key, op.id.as_bytes());
-            let body = &op.signed.body;
-            marks.insert(body.topic_id, (body.actor_seq, op.id));
-        }
-        for (topic_id, mark) in marks {
-            self.move_mark(&mut rows, topic_id, mark);
-        }
-        rows.commit().map_err(failed)
-    }
-
-    fn move_mark(
-        &self,
-        rows: &mut WriteBatch,
-        topic_id: ::irokle::TopicId,
-        (seq, op_id): (u64, ::irokle::OpId),
-    ) {
-        let mut mark = seq.to_be_bytes().to_vec();
-        mark.extend_from_slice(op_id.as_bytes());
-        rows.insert(&self.published, topic_id.as_bytes(), mark);
-    }
-
     /// Forgets the op the event under `key` became, so its next publish appends it again.
     pub(in crate::document_sync) fn forget_published(&self, key: &[u8]) -> Result<()> {
         self.published.remove(key).map_err(failed)
     }
 
-    /// Records the own ops after the mark, appended but not recorded when the process stopped in
-    /// between. A mark the lineage lost reads from this node's first op again.
+    /// Records the own ops after the mark: control ops, and events that peers brought back to a
+    /// node restored from a backup. A mark the lineage lost reads from this node's first op again.
     fn record_tail(&self, topic_id: ::irokle::TopicId, actor_id: ::irokle::ActorId) -> Result<()> {
         let storage = self.node.storage();
         let mark = self.published.get(topic_id.as_bytes()).map_err(failed)?;
@@ -160,7 +136,7 @@ impl DocumentSyncService {
                     rows.insert(&self.published, key, op.id.as_bytes());
                 }
             }
-            self.move_mark(&mut rows, topic_id, last);
+            rows.insert(&self.published, topic_id.as_bytes(), mark_row(last));
             rows.commit().map_err(failed)?;
             after = last.0;
             if page.len() < TAIL_PAGE {

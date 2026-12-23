@@ -316,6 +316,7 @@ async fn seed_sync_topic(
                 }],
                 peers: Vec::new(),
                 expected: Vec::new(),
+                rows: Vec::new(),
             },
         )))
         .await

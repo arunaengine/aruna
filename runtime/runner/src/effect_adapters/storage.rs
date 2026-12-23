@@ -85,7 +85,6 @@ mod tests {
     use byteview::ByteView;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tempfile::tempdir;
 
     /// Writes one row in its own write transaction; the runner commits it when it is done.
     #[derive(Debug, PartialEq)]
@@ -130,7 +129,7 @@ mod tests {
             txn_id: None,
         })));
         let direct = storage::memory::MemoryStorage::open();
-        let (storage_handle, receivers) = storage::handle::StorageHandle::new();
+        let (storage_handle, receivers) = direct.proxy_channels();
         let receiver = receivers.foreground;
         drop(receivers.bulk);
         let committed = Arc::new(AtomicBool::new(false));
@@ -271,13 +270,11 @@ mod tests {
 
     #[tokio::test]
     async fn config_commit_reloads() {
-        let directory = tempdir().unwrap();
         let storage_handle = storage::memory::MemoryStorage::open();
         let net_handle = aruna_p2p::NetHandle::new(
             aruna_p2p::config::NetConfig {
                 discovery_method: aruna_p2p::config::DiscoveryMethod::None,
                 relay_method: aruna_p2p::config::RelayMethod::None,
-                sync_storage_path: Some(directory.path().join("sync")),
                 ..aruna_p2p::config::NetConfig::default()
             },
             storage_handle.clone(),

@@ -378,28 +378,19 @@ impl NetworkServices {
         // joiner admits its seed's pushes before the first realm config applies.
         let mut document_sync_peers = realm_peer_nodes;
         document_sync_peers.extend(runtime.peer_hints.iter().copied());
-        // A failed open drops the temporary folder after the database it held.
-        let opened = match sync_storage(config.sync_storage_path.clone()) {
-            Ok((path, fallback)) => {
-                let options = SyncOptions {
-                    alpns: runtime.app_alpns.clone(),
-                    runtime: config.document_sync_runtime.unwrap_or_default(),
-                    database: config.database,
-                    persist_policy: config.fjall_persist_policy,
-                };
-                let service = DocumentSyncService::open_with_policy(
-                    runtime.endpoint.clone(),
-                    storage.clone(),
-                    path,
-                    &document_sync_peers,
-                    options,
-                    config.realm_id,
-                );
-                service.map(|service| (service, fallback))
-            }
-            Err(error) => Err(error),
+        let options = SyncOptions {
+            alpns: runtime.app_alpns.clone(),
+            runtime: config.document_sync_runtime.unwrap_or_default(),
+            persist_policy: config.fjall_persist_policy,
         };
-        let (mut document_sync, fallback_dir) = match opened {
+        let opened = DocumentSyncService::open_with_policy(
+            runtime.endpoint.clone(),
+            storage.clone(),
+            &document_sync_peers,
+            options,
+            config.realm_id,
+        );
+        let mut document_sync = match opened {
             Ok(opened) => opened,
             Err(error) => {
                 runtime.shutdown.cancel();
@@ -413,7 +404,6 @@ impl NetworkServices {
         };
         // Dial-side half of the ALPN x kind matrix: sync never targets a device.
         document_sync.set_peer_kinds(peers.inbound_admission.peer_kinds());
-        document_sync.keep_fallback(fallback_dir);
         let document_sync = Arc::new(document_sync);
 
         let streams = Arc::new(StreamsService::new(connection_pool.clone()));
@@ -428,21 +418,6 @@ impl NetworkServices {
             dht_resources,
         ))
     }
-}
-
-/// Where the document sync database lives: the configured folder, or a temporary one whose
-/// guard the caller keeps for the database's lifetime, so it is removed with it.
-fn sync_storage(
-    configured: Option<std::path::PathBuf>,
-) -> Result<(std::path::PathBuf, Option<tempfile::TempDir>)> {
-    if let Some(path) = configured {
-        return Ok((path, None));
-    }
-    let dir = tempfile::Builder::new()
-        .prefix("aruna-document-sync-")
-        .tempdir()
-        .map_err(|error| NetError::Bootstrap(error.to_string()))?;
-    Ok((dir.path().to_path_buf(), Some(dir)))
 }
 
 /// Background loops started last, owned together for shutdown.
@@ -588,26 +563,5 @@ impl BackgroundRuntime {
             accept_shutdown,
             tasks,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // A database without a configured folder lives in a temporary one that goes with its guard,
-    // which the service keeps last; a configured folder is used as it is and stays.
-    #[test]
-    fn fallback_dir_removed() {
-        let (path, guard) = sync_storage(None).unwrap();
-        assert!(path.is_dir());
-        drop(guard);
-        assert!(!path.exists());
-
-        let kept = tempfile::tempdir().unwrap();
-        let (path, guard) = sync_storage(Some(kept.path().to_path_buf())).unwrap();
-        assert_eq!(path, kept.path());
-        assert!(guard.is_none());
-        assert!(kept.path().is_dir());
     }
 }

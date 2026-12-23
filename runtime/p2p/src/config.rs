@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
 
 use ::irokle::net::IrohRuntimeConfig;
 use aruna_core::extra_roots::ExtraRoots;
@@ -14,7 +13,6 @@ pub use aruna_core::network_config::{
 };
 use aruna_core::persistence::FjallPersistPolicy;
 use aruna_core::structs::identity::realm::RealmId;
-use commonstorage::DatabaseKind;
 use iroh::EndpointAddr;
 
 #[derive(Clone)]
@@ -29,10 +27,7 @@ pub struct NetConfig {
     pub relay_method: RelayMethod,
     pub max_uni_streams: Option<u64>,
     pub max_bidi_streams: Option<u64>,
-    pub sync_storage_path: Option<PathBuf>,
     pub document_sync_runtime: Option<IrohRuntimeConfig>,
-    /// The database of the document sync store.
-    pub database: DatabaseKind,
     pub fjall_persist_policy: FjallPersistPolicy,
     /// Trusted for relays, pkarr and DNS over HTTPS beside the compiled-in list.
     pub extra_roots: ExtraRoots,
@@ -51,9 +46,7 @@ impl Default for NetConfig {
             relay_method: RelayMethod::N0,
             max_bidi_streams: None,
             max_uni_streams: None,
-            sync_storage_path: None,
             document_sync_runtime: None,
-            database: DatabaseKind::default(),
             fjall_persist_policy: FjallPersistPolicy::default(),
             extra_roots: ExtraRoots::default(),
         }
@@ -74,7 +67,6 @@ impl std::fmt::Debug for NetConfig {
             )
             .field("discovery_method", &self.discovery_method)
             .field("relay_method", &self.relay_method)
-            .field("database", &self.database)
             .field("fjall_persist_policy", &self.fjall_persist_policy)
             .finish()
     }

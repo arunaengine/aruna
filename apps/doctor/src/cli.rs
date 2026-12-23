@@ -114,9 +114,6 @@ pub enum Commands {
         /// Local blob folder (`CONTENT_DIR`); defaults to `<database_dir>/blobstore`.
         #[arg(long)]
         content_dir: Option<String>,
-        /// Document sync store (`DOCUMENT_SYNC_STORAGE_PATH`); defaults to `<database_dir>/document-sync`.
-        #[arg(long)]
-        sync_path: Option<String>,
         /// Craqle metadata store root (`CRAQLE_STORAGE_PATH`); defaults to `<database_dir>/craqle`.
         #[arg(long)]
         craqle_path: Option<String>,
@@ -131,7 +128,7 @@ pub enum Commands {
         #[arg(long, default_value_t)]
         database: DatabaseKind,
     },
-    /// Copy a stopped node into a new folder on another database: its three stores, Git
+    /// Copy a stopped node into a new folder on another database: both its stores, Git
     /// repositories, open file server writes and full text index. Compares every row and file
     /// before the new folder appears. Refuses while the node runs.
     CopyDatabase {
@@ -144,9 +141,6 @@ pub enum Commands {
         /// Database of the copy: `fjall` or `sqlite`.
         #[arg(long)]
         database: DatabaseKind,
-        /// Document sync store (`DOCUMENT_SYNC_STORAGE_PATH`); defaults to `<from>/document-sync`.
-        #[arg(long)]
-        sync_path: Option<PathBuf>,
         /// Craqle metadata store root (`CRAQLE_STORAGE_PATH`); defaults to `<from>/craqle`.
         #[arg(long)]
         craqle_path: Option<PathBuf>,
@@ -181,7 +175,7 @@ pub enum Commands {
     /// The file holds every secret of the node, such as its private key: keep it as safe as the
     /// node. On Unix only its owner can read it. Refuses while the node runs.
     ExportRaw {
-        /// Folder of the database: `DATABASE_DIR`, or in it `document-sync` or `craqle/store`.
+        /// Folder of the database: `DATABASE_DIR`, or in it `craqle/store`.
         database_path: PathBuf,
         /// New file, for example `node.sqlite`.
         target_path: PathBuf,
@@ -279,9 +273,6 @@ pub enum TopicCommands {
         /// Topic id as 64 hex characters.
         #[arg(long)]
         id: String,
-        /// Document sync store; defaults to `<database_path>/document-sync`.
-        #[arg(long)]
-        sync_path: Option<String>,
         #[arg(long)]
         apply: bool,
     },
@@ -301,9 +292,6 @@ pub enum MetadataCommands {
         /// Craqle store; defaults to `<database_path>/craqle`.
         #[arg(long)]
         craqle_path: Option<String>,
-        /// Document sync store; defaults to `<database_path>/document-sync`.
-        #[arg(long)]
-        sync_path: Option<String>,
         #[arg(long)]
         apply: bool,
     },

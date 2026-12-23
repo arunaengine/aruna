@@ -1388,6 +1388,7 @@ async fn publish_to_peer(
                 }],
                 peers: vec![peer],
                 expected: Vec::new(),
+                rows: Vec::new(),
             },
         )))
         .await

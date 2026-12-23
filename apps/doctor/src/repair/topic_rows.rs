@@ -3,23 +3,23 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::node_layout::open_stopped;
+use crate::bundle::refuse_old_sync;
 use crate::explorer::ExplorerError;
 use aruna_core::document::DocumentOutboxRecord;
-use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
+use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE, SYNC_SPACE_PREFIX};
 use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::sync_quarantine::{QUARANTINE_USAGE_KEY, SyncQuarantineUsage};
-use commonstorage::{Database, Keyspace, KeyspaceOptions, OpenOptions, Readable};
+use commonstorage::{Database, Durability, Keyspace, KeyspaceOptions, Readable};
+use irokle::storage::StoragePressure;
 use irokle::{DatabaseStorage, Storage, TopicId};
-use std::path::Path;
 
 /// Rows one purge transaction deletes: large, since each step rescans the rows earlier steps
 /// deleted, but within irokle's 128 MiB transaction buffer.
 const PURGE_STEP: usize = 250_000;
 /// Block cache for the purge; the 32 MiB default rereads each table block per removed op.
-const PURGE_CACHE: u64 = 1 << 30;
-/// Fan-out cursors of the document sync store.
+pub(super) const PURGE_CACHE: u64 = 1 << 30;
+/// Fan-out cursors of document sync.
 const FANOUT_KEYSPACE: &str = "document-sync-fanout";
 
 /// Rows of the node database to delete, and the topics to purge after they are gone.
@@ -109,18 +109,31 @@ pub(super) fn topic_rows(
     Ok(cleanup)
 }
 
-/// Purges `topics` and their fan-out cursors from the document sync store, in order. Returns ops
+/// The document sync rows in the open node database; `None` where the node never stored any.
+pub(super) fn open_sync(db: &Database) -> Result<Option<DatabaseStorage>, ExplorerError> {
+    if let Some(folder) = db.path() {
+        refuse_old_sync(folder)?;
+    }
+    // Opening them creates the keyspace, and an inspection writes nothing.
+    if !db.keyspace_exists(&format!("{SYNC_SPACE_PREFIX}records"))? {
+        return Ok(None);
+    }
+    let (durability, pressure) = (Durability::SyncAll, StoragePressure::default());
+    let sync = DatabaseStorage::open_shared(db.clone(), SYNC_SPACE_PREFIX, durability, pressure)?;
+    Ok(Some(sync))
+}
+
+/// Purges `topics` and their fan-out cursors from the document sync rows, in order. Returns ops
 /// and cursors deleted.
 pub(super) fn purge_topics(
-    sync_path: &Path,
+    storage: &DatabaseStorage,
     topics: &[TopicId],
 ) -> Result<(usize, usize), ExplorerError> {
     if topics.is_empty() {
         return Ok((0, 0));
     }
-    let db = open_stopped(sync_path, OpenOptions::new().cache_bytes(PURGE_CACHE))?;
-    let fanout = db.keyspace(FANOUT_KEYSPACE, KeyspaceOptions::default())?;
-    let storage = DatabaseStorage::from_database(db.clone())?;
+    let name = format!("{SYNC_SPACE_PREFIX}{FANOUT_KEYSPACE}");
+    let fanout = (storage.database()).keyspace(&name, KeyspaceOptions::default())?;
     let (mut ops, mut cursors) = (0, 0);
     for topic_id in topics {
         for provisional in storage.provisional_topics()? {
