@@ -166,7 +166,7 @@ groups:
             lower bound. Treat this as urgent backlog. Never delete the outbox.
 
       - alert: ArunaOutboxOld
-        expr: max by (instance, queue) (aruna_queue_oldest_age_seconds) > 900
+        expr: max by (instance, queue) (aruna_queue_oldest_age_seconds{queue!="document_sync_delivery"}) > 900
         for: 10m
         labels:
           severity: warning
@@ -175,6 +175,19 @@ groups:
           description: >-
             Convergence SLO breach. Records are accepted but not draining;
             check peer reachability and the pipeline.drain.summary events.
+
+      # A document leaves the outbox once it is published, before other holders have it.
+      - alert: ArunaDeliveryOld
+        expr: max by (instance) (aruna_queue_oldest_age_seconds{queue="document_sync_delivery"}) > 900
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna events are not confirmed by other nodes for 15 minutes
+          description: >-
+            A node that should hold documents of this node has not confirmed them,
+            so fewer copies exist than wanted. Check that every node of the realm
+            runs and is reachable. Do not wipe or remove this node meanwhile.
 
       - alert: ArunaQueueProbeDown
         expr: min by (instance, queue) (aruna_queue_probe_up) == 0

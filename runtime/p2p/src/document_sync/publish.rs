@@ -373,6 +373,7 @@ impl DocumentSyncService {
             found,
             ..
         } = progress;
+        self.delivery.note(&topics);
         // Member fan-out for admin publishes without explicit peers: the drain
         // sync stage pushes only to record peers, so publishing fans out itself.
         if sync_peers.is_empty() {

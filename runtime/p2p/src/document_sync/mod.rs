@@ -35,6 +35,7 @@ pub(crate) mod reconcile;
 pub(crate) mod storage;
 mod sync;
 mod topics;
+pub mod undelivered;
 
 use self::published::*;
 
@@ -75,6 +76,7 @@ pub struct DocumentSyncService {
     /// The oplog op each local publish became, so a repeated publish appends nothing.
     published: Keyspace,
     publish_locks: Arc<Vec<Mutex<()>>>,
+    delivery: Arc<undelivered::DeliveryWatch>,
     persist_policy: FjallPersistPolicy,
     pub(crate) storage: Arc<dyn StoragePort>,
     default_peers: Arc<RwLock<BTreeSet<PeerId>>>,
@@ -194,6 +196,7 @@ impl DocumentSyncService {
             fanout_cursors,
             published,
             publish_locks: Arc::new((0..PUBLISH_LOCKS).map(|_| Mutex::new(())).collect()),
+            delivery: Arc::default(),
             persist_policy,
             storage,
             default_peers: Arc::new(RwLock::new(default_peers.clone())),
