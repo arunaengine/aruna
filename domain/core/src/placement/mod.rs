@@ -11,6 +11,10 @@ pub mod resolver;
 pub mod selector;
 pub mod transition;
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
 use crate::document::DocumentTarget;
 use crate::id::NodeId;
 use crate::structs::identity::realm::RealmConfigDocument;
@@ -23,8 +27,8 @@ use ulid::Ulid;
 use crate::placement::selector::{ROLE_SHARD, rank_weighted};
 
 use resolver::{
-    PlacementResolutionContext, PlacementView, build_view, resolve_holders, strategy_for_target,
-    subject_bytes, view_from_map,
+    PlacementResolutionContext, ResolvedNode, build_view, ranked_holders, resolve_holders,
+    strategy_for_target, subject_bytes, view_from_map,
 };
 
 /// Canonical rendezvous subject for a shard's holder resolution:
@@ -232,7 +236,7 @@ fn selection_epoch(
 /// config (bootstrap, before any map) or one frozen candidate map whose
 /// selector and shard overrides never see later config edits.
 pub(crate) struct FrozenSelection<'a> {
-    view: PlacementView,
+    nodes: Cow<'a, [ResolvedNode]>,
     strategy: PlacementStrategy,
     map: Option<&'a CandidatePlacementMap>,
     config: &'a RealmConfigDocument,
@@ -245,7 +249,7 @@ impl FrozenSelection<'_> {
             Some(map) => map.shard_override(&subject),
             None => shard_override(self.config, placement),
         };
-        resolve_holders(&self.view, &self.strategy, &subject, override_)
+        ranked_holders(&self.nodes, &self.strategy, &subject, override_)
     }
 
     fn bound_replicas(&mut self, limit: u32) {
@@ -271,7 +275,7 @@ pub(crate) fn frozen_selection<'a>(
 ) -> Result<FrozenSelection<'a>, PlacementResolveError> {
     match epoch {
         None => Ok(FrozenSelection {
-            view: build_view(config),
+            nodes: Cow::Owned(config.candidate_nodes()),
             strategy: strategy.clone(),
             map: None,
             config,
@@ -295,7 +299,7 @@ pub(crate) fn map_selection<'a>(
 ) -> Option<FrozenSelection<'a>> {
     let selector = map.selector(&strategy.strategy_id)?;
     Some(FrozenSelection {
-        view: view_from_map(map),
+        nodes: Cow::Borrowed(&map.nodes),
         strategy: PlacementStrategy {
             strategy_id: strategy.strategy_id,
             name: strategy.name.clone(),
@@ -705,31 +709,46 @@ pub fn strategy_holders(
     config: &RealmConfigDocument,
     strategy: &PlacementStrategy,
 ) -> Vec<(PlacementRef, Vec<NodeId>)> {
-    // Buckets of one strategy usually share an activated epoch, so the frozen
-    // selections are built once each rather than once per bucket.
-    let mut selections: std::collections::BTreeMap<Option<u64>, FrozenSelection<'_>> =
-        std::collections::BTreeMap::new();
-    let mut holders = Vec::with_capacity(strategy.shard_count as usize);
-    for shard in 0..strategy.shard_count {
-        let placement = PlacementRef {
-            strategy_id: strategy.strategy_id,
-            shard,
-        };
-        let Ok(epoch) = selection_epoch(config, &placement) else {
-            continue;
-        };
-        let selection = match selections.entry(epoch) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let Ok(selection) = frozen_selection(config, strategy, epoch) else {
-                    continue;
-                };
-                entry.insert(selection)
+    let mut selections = Selections::new(config, strategy);
+    (0..strategy.shard_count)
+        .filter_map(|shard| {
+            let placement = PlacementRef {
+                strategy_id: strategy.strategy_id,
+                shard,
+            };
+            Some((placement, selections.holders(&placement)?))
+        })
+        .collect()
+}
+
+/// The selections of one strategy. Its buckets usually share an activated epoch, so each is built
+/// once rather than once per bucket.
+struct Selections<'a> {
+    config: &'a RealmConfigDocument,
+    strategy: &'a PlacementStrategy,
+    built: BTreeMap<Option<u64>, FrozenSelection<'a>>,
+}
+
+impl<'a> Selections<'a> {
+    fn new(config: &'a RealmConfigDocument, strategy: &'a PlacementStrategy) -> Self {
+        Self {
+            config,
+            strategy,
+            built: BTreeMap::new(),
+        }
+    }
+
+    /// The holders of a bucket of the strategy, `None` when it does not resolve.
+    fn holders(&mut self, placement: &PlacementRef) -> Option<Vec<NodeId>> {
+        let epoch = selection_epoch(self.config, placement).ok()?;
+        let selection = match self.built.entry(epoch) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(frozen_selection(self.config, self.strategy, epoch).ok()?)
             }
         };
-        holders.push((placement, selection.resolve(&placement)));
+        Some(selection.resolve(placement))
     }
-    holders
 }
 
 /// Buckets of `strategy` that `node_id` is a holder of. Empty when the node is
@@ -758,13 +777,16 @@ pub fn choose_origin_bucket(
         .map(|shard| (shard.to_be_bytes(), 1))
         .collect();
     let mut held = None;
+    let mut selections = Selections::new(config, strategy);
     // In ranked order, so only as many shards are resolved as it takes to find a fitting one.
     for index in rank_weighted(ROLE_SHARD, subject, &shards) {
         let placement = PlacementRef {
             strategy_id: strategy.strategy_id,
             shard: u32::from_be_bytes(shards[index].0),
         };
-        let holders = resolve_shard_holders(config, &placement);
+        let Some(holders) = selections.holders(&placement) else {
+            continue;
+        };
         // A bucket this node leads keeps the create local: the leading holder is also the
         // persistent-id authority, so no forward is needed.
         if holders.first() == Some(&origin) {
