@@ -462,6 +462,20 @@ pub fn journal_key(kind: u8, journaled_ms: u64, unique: Ulid) -> Vec<u8> {
 pub fn journal_entries(
     event: &SourceEvent,
 ) -> Result<Vec<(&'static str, ByteView, ByteView)>, ConversionError> {
+    let mut entries = audited_entries(event)?;
+    entries.push((
+        EVENT_JOURNAL_KEYSPACE,
+        source_key(&event.source).into(),
+        event.anchor_ms.to_be_bytes().to_vec().into(),
+    ));
+    Ok(entries)
+}
+
+/// The rows of [`journal_entries`] without the source-id row, for a metadata event whose audit
+/// row is written in the same batch: it keeps the event from being journaled again.
+pub fn audited_entries(
+    event: &SourceEvent,
+) -> Result<Vec<(&'static str, ByteView, ByteView)>, ConversionError> {
     let unique = source_suffix(&event.source);
     let value = ByteView::from(event.to_bytes()?);
     let mut entries: Vec<_> = [JOURNAL_ROW, PENDING_ROW]
@@ -478,11 +492,6 @@ pub fn journal_entries(
         let key = journal_key(AUTO_PENDING_ROW, event.journaled_ms, unique);
         entries.push((EVENT_JOURNAL_KEYSPACE, key.into(), value));
     }
-    entries.push((
-        EVENT_JOURNAL_KEYSPACE,
-        source_key(&event.source).into(),
-        event.anchor_ms.to_be_bytes().to_vec().into(),
-    ));
     Ok(entries)
 }
 
