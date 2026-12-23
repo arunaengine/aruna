@@ -615,6 +615,8 @@ pub const CRAQLE_TERMS_KEYSPACE: &str = "graph/terms";
 pub const CRAQLE_QUADS_KEYSPACE: &str = "graph/quads";
 pub const CRAQLE_GRAPHS_KEYSPACE: &str = "graph/graphs";
 pub const CRAQLE_LOG_KEYSPACE: &str = "graph/log";
+/// Small graphs, one row each with everything the other keyspaces hold of a larger one.
+pub const CRAQLE_ROWS_KEYSPACE: &str = "graph/graph_rows";
 /// The local fence row of each distributed bucket set by set id; publication transactions read it.
 pub const DISTRIBUTION_FENCE_KEYSPACE: &str = "distribution_fences";
 /// Sets whose record holds open lifecycle work for this node, by set id, until it is settled.
@@ -974,6 +976,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     CRAQLE_QUADS_KEYSPACE,
     CRAQLE_GRAPHS_KEYSPACE,
     CRAQLE_LOG_KEYSPACE,
+    CRAQLE_ROWS_KEYSPACE,
     TRANSITION_KEYSPACE,
     TRANSITION_QUEUE_KEYSPACE,
     TRANSITION_CLEANUP_KEYSPACE,
