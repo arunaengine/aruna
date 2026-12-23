@@ -9,8 +9,9 @@ use ::irokle::{BoundEvent, TopicControl, actor_id_for};
 use commonstorage::DatabaseKind;
 use std::path::Path;
 
+/// The realm of the metadata records that tests build.
 fn realm() -> RealmId {
-    RealmId::from_bytes([91; 32])
+    RealmId::from_bytes([42; 32])
 }
 
 async fn open_runs(
@@ -21,7 +22,10 @@ async fn open_runs(
     runs_on(storage_on(kind, policy, dir), policy).await
 }
 
-async fn runs_on(storage: StorageHandle, policy: FjallPersistPolicy) -> DocumentSyncService {
+pub(super) async fn runs_on(
+    storage: StorageHandle,
+    policy: FjallPersistPolicy,
+) -> DocumentSyncService {
     let options = SyncOptions {
         persist_policy: policy,
         ..sync_options()
@@ -39,13 +43,13 @@ fn shard_target(shard: u32) -> (DocumentTarget, PlacementRef) {
     )
 }
 
-fn shard_topic(shard: u32) -> ::irokle::TopicId {
+pub(super) fn shard_topic(shard: u32) -> ::irokle::TopicId {
     let (target, placement) = shard_target(shard);
     target.sync_topic_id(realm(), &placement)
 }
 
 /// Event `number` of the topic of `shard`.
-fn upsert(shard: u32, number: u64) -> DocumentSyncPublish {
+pub(super) fn upsert(shard: u32, number: u64) -> DocumentSyncPublish {
     let (target, placement) = shard_target(shard);
     let event_id = Ulid::from_parts(number, u128::from(shard));
     DocumentSyncPublish::Upsert {
@@ -67,7 +71,7 @@ fn upsert(shard: u32, number: u64) -> DocumentSyncPublish {
     }
 }
 
-fn create_shards(service: &DocumentSyncService, shards: u32) {
+pub(super) fn create_shards(service: &DocumentSyncService, shards: u32) {
     let topics: Vec<_> = (0..shards).map(shard_topic).collect();
     service
         .ensure_sync_topics(&topics, Vec::new())
@@ -75,7 +79,7 @@ fn create_shards(service: &DocumentSyncService, shards: u32) {
 }
 
 /// The numbers of the events the topic of `shard` holds, in the order they were appended.
-fn numbers(service: &DocumentSyncService, shard: u32) -> Vec<u64> {
+pub(super) fn numbers(service: &DocumentSyncService, shard: u32) -> Vec<u64> {
     let ops = ::irokle::oplog::topological(service.node().storage(), &shard_topic(shard));
     let events = ops
         .expect("ops read")
@@ -89,8 +93,8 @@ fn numbers(service: &DocumentSyncService, shard: u32) -> Vec<u64> {
         .collect()
 }
 
-/// Disk syncs of the node database so far. With `SyncAll` each admission takes one and the cursors
-/// of a publish another; a publish that found no earlier op adds none.
+/// Disk syncs of the node database so far. With `SyncAll` each run takes one for its events, notes
+/// and cursors; a publish that found no earlier op adds none.
 fn syncs(service: &DocumentSyncService) -> u64 {
     service.database().sync_count()
 }
@@ -104,7 +108,10 @@ async fn published(service: &DocumentSyncService, documents: &[DocumentSyncPubli
     let event = service
         .publish_documents(documents.to_vec(), Vec::new())
         .await;
-    let DocumentNetEvent::DocumentsPublished { targets, lineages } = event else {
+    let DocumentNetEvent::DocumentsPublished {
+        targets, lineages, ..
+    } = event
+    else {
         panic!("every document publishes: {event:?}");
     };
     assert_eq!(
@@ -141,7 +148,7 @@ async fn documents_share_admission() {
             let (before, started) = (syncs(&service), attempts(&service));
             published(&service, &documents).await;
             let after = syncs(&service);
-            assert_eq!(after - before, 2 * synced, "{kind} {policy:?}");
+            assert_eq!(after - before, synced, "{kind} {policy:?}");
             let transactions = attempts(&service) - started;
             assert!(transactions < 10, "{transactions} transactions for one run");
             let complete = |service: &DocumentSyncService| {
@@ -149,9 +156,9 @@ async fn documents_share_admission() {
             };
             assert!(complete(&service));
 
-            // The records behind the last synced commit and the found ops reach the disk again.
+            // The notes went to the disk with their events, so finding those leaves nothing to sync.
             published(&service, &documents).await;
-            assert_eq!(syncs(&service), after + synced);
+            assert_eq!(syncs(&service), after);
             service.published.clear().expect("records removed");
             published(&service, &documents).await;
             assert!(complete(&service), "a repeated publish appended again");
@@ -266,7 +273,7 @@ async fn refused_document_waits() {
     let moved = vec![None, None, Some([0; 32])];
     let before = syncs(&service);
     let event = service
-        .publish_expecting(documents, Vec::new(), moved)
+        .publish_expecting(documents, Vec::new(), moved, Vec::new())
         .await;
     let DocumentNetEvent::DocumentsPartiallyPublished {
         published_indices,
@@ -280,7 +287,7 @@ async fn refused_document_waits() {
         (published_indices, retry_indices),
         (vec![0, 1, 4, 5], vec![2, 3])
     );
-    assert_eq!(syncs(&service) - before, 3);
+    assert_eq!(syncs(&service) - before, 2);
     let held = [0, 1, 2].map(|shard| numbers(&service, shard));
     assert_eq!(held, [vec![1, 2], vec![], vec![1, 2]]);
     service.shutdown().await;
@@ -335,8 +342,8 @@ async fn new_topic_apart() {
     service.shutdown().await;
 }
 
-// A run that Irokle refuses as a whole goes one by one: what comes before the refused event is
-// appended, the call fails as before, and the next publish appends nothing twice.
+// A run that Irokle refuses as a whole goes one by one: only the refused event retries, and the
+// next publish appends nothing twice.
 #[tokio::test]
 async fn failed_run_singly() {
     for policy in [FjallPersistPolicy::Buffer, FjallPersistPolicy::SyncAll] {
@@ -351,12 +358,17 @@ async fn failed_run_singly() {
             .expect("this node leaves the topic");
         let documents = vec![upsert(0, 1), upsert(2, 1), upsert(1, 1), upsert(0, 2)];
         let event = service.publish_documents(documents, Vec::new()).await;
-        assert!(
-            matches!(event, DocumentNetEvent::Error { target: None, .. }),
-            "{event:?}"
-        );
+        let DocumentNetEvent::DocumentsPartiallyPublished {
+            published_indices,
+            retry_indices,
+            ..
+        } = event
+        else {
+            panic!("only the refused event retries: {event:?}");
+        };
+        assert_eq!((published_indices, retry_indices), (vec![0, 1, 3], vec![2]));
         let held = [0, 1, 2].map(|shard| numbers(&service, shard));
-        assert_eq!(held, [vec![1], vec![], vec![1]]);
+        assert_eq!(held, [vec![1, 2], vec![], vec![1]]);
 
         published(&service, &[upsert(0, 1), upsert(2, 1), upsert(0, 2)]).await;
         assert_eq!(
@@ -383,7 +395,7 @@ async fn long_publish_splits() {
         .collect();
     let before = syncs(&service);
     published(&service, &documents).await;
-    assert_eq!(syncs(&service) - before, 3);
+    assert_eq!(syncs(&service) - before, 2);
     for shard in 0..3 {
         assert_eq!(numbers(&service, shard), (1..=100).collect::<Vec<u64>>());
     }

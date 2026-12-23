@@ -1041,6 +1041,7 @@ impl Holder {
             documents,
             peers: Vec::new(),
             expected: Vec::new(),
+            rows: Vec::new(),
         };
         let event = self
             .net

@@ -2,9 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::{
-    DocumentSyncService, FRAME_LEN_LIMIT, PublishedOps, REPLAY_BATCH_LIMIT, node_to_peer,
-};
+use super::super::{DocumentSyncService, FRAME_LEN_LIMIT, REPLAY_BATCH_LIMIT, node_to_peer};
 use super::*;
 use crate::test_support::sync_options;
 use ::irokle::oplog::Oplog;
@@ -381,20 +379,27 @@ async fn shard_membership_exact() {
     service.shutdown().await;
 }
 
-/// A published cursor advance holds the reconcile lock from its cursor read through its write,
-/// so a reconcile that waits meanwhile keeps the position the advance wrote.
+/// Events published while a reconcile runs move the cursor in their own commit. The reconcile
+/// neither applies them again nor moves the cursor back, whatever it had read before.
 #[tokio::test]
-async fn advance_holds_reconcile() {
+async fn reconcile_keeps_publish() {
     use ::irokle::{Ed25519Signer, Signer as _};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let (_dir, real) = test_storage();
-    // The proxy forwards every effect to the real store and holds the reply of one armed read.
+    let realm_id = restart_realm();
+    let remote_node = node(87);
+    let topic_id = DocumentTarget::NodeInfo {
+        realm_id,
+        node_id: remote_node,
+    }
+    .sync_topic_id(realm_id, &PlacementRef::NIL);
+    // The proxy forwards every effect to the real store and holds the reply of each armed read of
+    // the cursor until the test releases it.
     let (proxy, receivers) = real.proxy_channels();
     drop(receivers.bulk);
     let armed = Arc::new(AtomicBool::new(false));
-    let (admitted, admission) = tokio::sync::oneshot::channel();
-    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (held, mut holding) = tokio::sync::mpsc::unbounded_channel();
     std::thread::spawn({
         let (armed, real) = (armed.clone(), real.clone());
         move || {
@@ -402,25 +407,34 @@ async fn advance_holds_reconcile() {
                 .enable_all()
                 .build()
                 .expect("proxy runtime builds");
-            let mut gate = Some((admitted, released));
             while let Ok((effect, response, _span, _queued, in_flight)) =
                 receivers.foreground.recv()
             {
-                let gated = matches!(
-                    &effect,
-                    StorageEffect::Read { key_space, .. } if *key_space == APPLIED_OPS_KEYSPACE
-                ) && armed.swap(false, Ordering::AcqRel);
+                let cursor = (APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id));
+                // A publish reads the cursor in its transaction, a pass outside of one.
+                let reads = match &effect {
+                    StorageEffect::Read { key_space, key, .. } => {
+                        (*key_space, key.clone()) == cursor
+                    }
+                    StorageEffect::BatchRead {
+                        reads,
+                        txn_id: None,
+                    } => reads.contains(&cursor),
+                    _ => false,
+                };
+                let gated = reads && armed.swap(false, Ordering::AcqRel);
                 let Event::Storage(event) = runtime.block_on(real.send_storage_effect(effect))
                 else {
                     unreachable!("the storage proxy only forwards storage effects");
                 };
-                let Some((admitted, released)) = gate.take_if(|_| gated) else {
+                if !gated {
                     let _ = response.send(event);
                     continue;
-                };
+                }
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                let _ = held.send(release);
                 // Later effects keep flowing while this reply waits for its release.
                 std::thread::spawn(move || {
-                    let _ = admitted.send(());
                     let _ = released.recv();
                     let _ = response.send(event);
                     drop(in_flight);
@@ -429,7 +443,6 @@ async fn advance_holds_reconcile() {
         }
     });
 
-    let realm_id = restart_realm();
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(86).await,
         proxy,
@@ -438,120 +451,85 @@ async fn advance_holds_reconcile() {
         realm_id,
     )
     .expect("document sync service opens");
-    let (local_node, remote_node) = (service.local_node_id().expect("local node"), node(87));
-    let topic_id = DocumentTarget::NodeInfo {
-        realm_id,
-        node_id: remote_node,
-    }
-    .sync_topic_id(realm_id, &PlacementRef::NIL);
+    let local_node = service.local_node_id().expect("local node");
     service
         .ensure_sync_topics(&[topic_id], vec![remote_node])
         .expect("topic exists");
-    let event = |node_id: NodeId, seed: u128| {
-        let event_id = Ulid::from_parts(1_727_000_000_000, seed);
-        let event = DocumentEvent::Upsert {
+    let change = |node_id: NodeId, event_id| DocumentChange {
+        base: None,
+        current: DocumentSyncRevision {
+            generation: 1,
             event_id,
-            target: DocumentTarget::NodeInfo { realm_id, node_id },
-            bytes: node_info_bytes(node_id, 1),
-            change: DocumentChange {
-                base: None,
-                current: DocumentSyncRevision {
-                    generation: 1,
-                    event_id,
-                    actor: node_id,
-                    updated_at_ms: 1,
-                },
-                kind: DocumentChangeKind::Upsert,
-                placement: PlacementRef::NIL,
-            },
-        };
-        EventEnvelope::encode_event(&event).expect("event encodes")
+            actor: node_id,
+            updated_at_ms: 1,
+        },
+        kind: DocumentChangeKind::Upsert,
+        placement: PlacementRef::NIL,
     };
-    let oplog = Oplog::with_storage(service.node().storage().clone());
+    let event_id = Ulid::from_parts(1_727_000_000_000, 1);
+    let remote_target = DocumentTarget::NodeInfo {
+        realm_id,
+        node_id: remote_node,
+    };
+    let event = DocumentEvent::Upsert {
+        event_id,
+        target: remote_target.clone(),
+        bytes: node_info_bytes(remote_node, 1),
+        change: change(remote_node, event_id),
+    };
     let remote_signer = Ed25519Signer::from_bytes(&[87; 32]);
     let remote_actor = ::irokle::actor_id_for(topic_id, remote_signer.peer_id());
-    let remote_op = oplog
+    let remote_op = Oplog::with_storage(service.node().storage().clone())
         .create_event_op(
             topic_id,
             remote_actor,
-            event(remote_node, 1),
+            EventEnvelope::encode_event(&event).expect("event encodes"),
             &remote_signer,
         )
         .expect("remote event appends");
-    let local_actor = ::irokle::actor_id_for(topic_id, node_to_peer(&local_node));
-    let local_op = oplog
-        .create_event_op(
-            topic_id,
-            local_actor,
-            event(local_node, 2),
-            service.node().signer(),
-        )
-        .expect("local event appends");
-    let genesis = service.topic_genesis(topic_id).expect("genesis reads");
-    let mut published = PublishedOps::default();
-    let lineage = crate::shard_manifest::lineage_root(&genesis.expect("topic genesis"));
-    published.observe(&local_op, lineage);
+    let publish = async |seed| {
+        let event_id = Ulid::from_parts(1_727_000_000_000, seed);
+        let document = DocumentSyncPublish::Upsert {
+            event_id,
+            target: DocumentTarget::NodeInfo {
+                realm_id,
+                node_id: local_node,
+            },
+            bytes: node_info_bytes(local_node, 1),
+            change: change(local_node, event_id),
+            allow_genesis: true,
+        };
+        let event = service.publish_documents(vec![document], Vec::new()).await;
+        assert!(
+            matches!(event, DocumentNetEvent::DocumentsPublished { .. }),
+            "a publish never waits for a reconcile: {event:?}"
+        );
+    };
 
     armed.store(true, Ordering::Release);
-    let advance = tokio::spawn({
-        let service = service.clone();
-        async move {
-            let published = BTreeMap::from([(topic_id, published)]);
-            service.advance_topic_cursors(published).await
-        }
-    });
-    admission.await.expect("the advance reads its cursor");
-    assert!(
-        service.reconcile_lock.try_lock().is_err(),
-        "the advance reads its cursor under the reconcile lock"
-    );
     let reconcile = tokio::spawn({
         let service = service.clone();
         async move { service.reconcile_document_topics([topic_id]).await }
     });
+    let release = holding.recv().await.expect("the pass reads its cursor");
+    publish(2).await;
+    armed.store(true, Ordering::Release);
     release.send(()).expect("the proxy holds the read");
-    advance
-        .await
-        .expect("advance task ends")
-        .expect("cursor advance succeeds");
-    reconcile
-        .await
-        .expect("reconcile task ends")
-        .expect("reconcile succeeds");
+    let release = holding.recv().await.expect("the batch reads the cursor");
+    publish(3).await;
+    release.send(()).expect("the proxy holds the read");
+    let result = reconcile.await.expect("reconcile task ends");
+    let targets = result.expect("reconcile succeeds").targets;
+    assert_eq!(targets, [remote_target], "own events were applied again");
 
     let cursor = read_test_cursor(&real, topic_id)
         .await
         .expect("cursor stored");
-    assert_eq!(cursor.get(&local_actor), local_op.signed.body.actor_seq);
+    let local_actor = ::irokle::actor_id_for(topic_id, node_to_peer(&local_node));
+    let own_tip = service.node().storage().actor_tip(&topic_id, &local_actor);
+    let (own_seq, _) = own_tip.expect("own tip reads").expect("own events exist");
+    assert_eq!(cursor.get(&local_actor), own_seq);
     assert_eq!(cursor.get(&remote_actor), remote_op.signed.body.actor_seq);
-
-    // A publish during a reconcile returns at once, and the next holder of the lock advances the
-    // cursor before it reads one.
-    let running = service.hold_reconcile().await;
-    let mut position = local_op.signed.body.actor_seq;
-    for seed in 3..5 {
-        let op = oplog
-            .create_event_op(
-                topic_id,
-                local_actor,
-                event(local_node, seed),
-                service.node().signer(),
-            )
-            .expect("local event appends");
-        let mut published = PublishedOps::default();
-        published.observe(&op, lineage);
-        service
-            .advance_topic_cursors(BTreeMap::from([(topic_id, published)]))
-            .await
-            .expect("a publish never waits for a reconcile");
-        let cursor = read_test_cursor(&real, topic_id).await;
-        assert_eq!(cursor.unwrap().get(&local_actor), position);
-    }
-    position += 2;
-    drop(running);
-    drop(service.hold_reconcile().await);
-    let cursor = read_test_cursor(&real, topic_id).await;
-    assert_eq!(cursor.unwrap().get(&local_actor), position);
     service.shutdown().await;
 }
 

@@ -1418,6 +1418,7 @@ async fn seed_config_topic(
                 }],
                 peers: Vec::new(),
                 expected: Vec::new(),
+                rows: Vec::new(),
             },
         )))
         .await
