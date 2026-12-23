@@ -22,7 +22,7 @@ use std::sync::Arc;
 use tracing::warn;
 use ulid::Ulid;
 
-const POLICY_BULK_LIMIT: usize = 1024;
+pub const POLICY_BULK_LIMIT: usize = 1024;
 
 /// The policy sets of one load, the realm's first, then the group's when a group is named.
 #[derive(Clone, Debug, PartialEq)]
@@ -344,6 +344,15 @@ impl PolicyEvaluator {
     /// nothing about the paths below it.
     pub fn reads_path(&self) -> bool {
         self.realm.needs_path || self.group.as_ref().is_some_and(|group| group.needs_path)
+    }
+
+    /// What tells the policies of the realm and of the group apart from others; `None` for a
+    /// scope that has none, which decides the same for every request.
+    pub fn hashes(&self) -> [Option<[u8; 32]>; 2] {
+        [
+            self.realm.hash,
+            self.group.as_ref().and_then(|group| group.hash),
+        ]
     }
 
     pub fn evaluate(&self, request: &PolicyRequest) -> Result<(), PolicyEnforcementError> {

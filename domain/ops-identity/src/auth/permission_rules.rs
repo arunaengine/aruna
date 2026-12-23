@@ -175,6 +175,18 @@ impl PermissionRules {
         }
     }
 
+    /// Whether some path that starts with `path` could be readable.
+    fn reaches(&self, path: &str) -> bool {
+        self.inner.rules.iter().any(|rule| {
+            let grants = rule.direct && rule.permission != Permission::DENY
+                || rule.public && rule.permission == Permission::READ;
+            let pattern = rule.matcher.glob().glob();
+            let fixed = pattern.split(['*', '?', '[', ']', '{', '}', '\\']).next();
+            let fixed = fixed.unwrap_or_default();
+            grants && (fixed.starts_with(path) || path.starts_with(fixed))
+        })
+    }
+
     /// Like [`Self::reads_below`] for `required` access: a WRITE needs WRITE grants on the whole
     /// subtree, and no deny of a role or a scoped token may reach into it.
     pub fn holds_below(&self, path: &str, required: &Permission) -> bool {
@@ -194,6 +206,29 @@ impl PermissionRules {
         });
         covers_below(&patterns, path)
             && restrictions.is_none_or(|restrictions| covers_below(&restrictions, path))
+    }
+
+    fn hash_into(&self, hasher: &mut blake3::Hasher) {
+        let mut add = |matcher: &GlobMatcher, permission: &Permission, flags: u8| {
+            let pattern = matcher.glob().glob();
+            hasher.update(&(pattern.len() as u64).to_le_bytes());
+            hasher.update(pattern.as_bytes());
+            let permission = match permission {
+                Permission::DENY => 0,
+                Permission::READ => 1,
+                Permission::WRITE => 2,
+            };
+            hasher.update(&[permission, flags]);
+        };
+        for rule in &self.inner.rules {
+            let flags = u8::from(rule.direct) | (u8::from(rule.public) << 1);
+            add(&rule.matcher, &rule.permission, flags);
+        }
+        for rule in self.inner.restrictions.iter().flatten() {
+            add(&rule.matcher, &rule.permission, 4);
+        }
+        // Restrictions that name nothing allow nothing, which no restrictions do not.
+        hasher.update(&[u8::MAX, u8::from(self.inner.restrictions.is_some())]);
     }
 
     fn restrictions_allow(&self, path: &str, required: &Permission) -> bool {
@@ -260,6 +295,30 @@ impl GroupPermissionRules {
 
     pub fn group_count(&self) -> usize {
         self.groups.len()
+    }
+
+    /// Whether the caller may read every path that starts with `path` in a group, or none of
+    /// them; `None` when that depends on the path.
+    pub fn reads_all(&self, group_id: GroupId, path: &str) -> Option<bool> {
+        let Some(rules) = self.groups.get(&group_id) else {
+            return Some(false);
+        };
+        match (rules.reads_below(path), rules.reaches(path)) {
+            (true, _) => Some(true),
+            (false, false) => Some(false),
+            (false, true) => None,
+        }
+    }
+
+    /// Adds what tells these rules apart from others, so callers with the same rules agree.
+    pub fn hash_into(&self, hasher: &mut blake3::Hasher) {
+        let mut groups: Vec<_> = self.groups.iter().collect();
+        groups.sort_unstable_by_key(|(group_id, _)| **group_id);
+        hasher.update(&(groups.len() as u64).to_le_bytes());
+        for (group_id, rules) in groups {
+            hasher.update(&group_id.to_bytes());
+            rules.hash_into(hasher);
+        }
     }
 }
 
