@@ -3,13 +3,14 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::tests::fixtures::{open_database, open_sync};
+use crate::tests::fixtures::{open_database, open_graphs, open_sync};
+use aruna_core::keyspaces::GRAPH_SPACE_PREFIX;
 use aruna_core::metadata::{MetadataBatch, MetadataBatchSource, MetadataEventPayload};
 use aruna_core::testing::batch_payload;
 use commonstorage::ErrorKind;
 use craqle::{
     AllowAllAuthorizer, CraqleIrokleOptions, CraqleNode, CraqleOptions, CraqleRequestDurability,
-    CreateCrateRequest, GraphPolicy, SearchStorage,
+    CreateCrateRequest, GraphPolicy, SearchStorage, SharedStore,
 };
 use irokle::{DatabaseStorage, Ed25519Signer, Irokle, PeerId};
 use std::collections::BTreeSet;
@@ -157,12 +158,17 @@ fn replica_irokle(path: &Path) -> Irokle<DatabaseStorage> {
         .unwrap()
 }
 
-fn member<S: Storage>(path: &Path, irokle: &Irokle<S>, peers: &[PeerId]) -> CraqleNode {
+fn member<S: Storage>(database: &Database, irokle: &Irokle<S>, peers: &[PeerId]) -> CraqleNode {
     let sync = CraqleIrokleOptions::new().with_initial_peers(peers.iter().copied());
     let options = CraqleOptions::new()
         .with_search_storage(SearchStorage::Memory)
         .with_irokle(irokle.clone(), sync);
-    CraqleNode::open_with_options(path, options).unwrap()
+    let shared = SharedStore {
+        database: database.clone(),
+        prefix: GRAPH_SPACE_PREFIX,
+        search_folder: Path::new(""),
+    };
+    CraqleNode::open_shared(shared, options).unwrap()
 }
 
 fn push<A: Storage, B: Storage>(from: &Irokle<A>, to: &Irokle<B>, topic: TopicId) {
@@ -246,10 +252,10 @@ fn replaced_replica(setup: Setup) -> (TempDir, CursorRepair) {
     let replica_sync = replica_irokle(temp.path());
     let replica_id = replica_sync.peer_id();
     let other = signed(8).peer_id();
-    let first_node = member(&temp.path().join("first"), &first, &[replica_id]);
-    let second_node = member(&temp.path().join("second"), &second, &[replica_id, other]);
+    let first_node = member(&Database::memory(), &first, &[replica_id]);
+    let second_node = member(&Database::memory(), &second, &[replica_id, other]);
     let replica = member(
-        &temp.path().join("craqle"),
+        replica_sync.storage().database(),
         &replica_sync,
         &[first.peer_id()],
     );
@@ -339,7 +345,6 @@ fn dry_request(path: &Path) -> CursorRepair {
     CursorRepair {
         database_path: path.display().to_string(),
         graph: GRAPH.to_string(),
-        craqle_path: None,
         apply: false,
     }
 }
@@ -350,13 +355,9 @@ fn rejoined_replica() -> (TempDir, CursorRepair) {
     store_identity(temp.path());
     let first = signed(1);
     let replica_sync = replica_irokle(temp.path());
-    let first_node = member(
-        &temp.path().join("first"),
-        &first,
-        &[replica_sync.peer_id()],
-    );
+    let first_node = member(&Database::memory(), &first, &[replica_sync.peer_id()]);
     let replica = member(
-        &temp.path().join("craqle"),
+        replica_sync.storage().database(),
         &replica_sync,
         &[first.peer_id()],
     );
@@ -396,30 +397,21 @@ fn dry_run_reports() {
     assert_eq!(again.old_cursor_digest, output.old_cursor_digest);
 }
 
-/// Every key and value of the Craqle and node stores, read without starting a node.
+/// Every key and value of the node database, read without starting a node.
 fn store_state(path: &Path) -> BTreeMap<(String, Vec<u8>), Vec<u8>> {
     let mut state = BTreeMap::new();
-    let craqle = open_database(path.join("craqle").join("store"));
-    for name in craqle.keyspace_names().unwrap() {
-        let keyspace = craqle.keyspace(&name, KeyspaceOptions::default()).unwrap();
-        for guard in keyspace.iter() {
-            let (key, value) = guard.into_inner().unwrap();
-            state.insert((format!("craqle {name}"), key.to_vec()), value.to_vec());
-        }
-    }
-    drop(craqle);
     let db = open_database(path);
     for name in db.keyspace_names().unwrap() {
         let keyspace = db.keyspace(&name, KeyspaceOptions::default()).unwrap();
         for guard in keyspace.iter() {
             let (key, value) = guard.into_inner().unwrap();
-            state.insert((format!("node {name}"), key.to_vec()), value.to_vec());
+            state.insert((name.clone(), key.to_vec()), value.to_vec());
         }
     }
     state
 }
 
-/// A dry run starts no node, so it rebuilds, repairs or settles nothing in any store.
+/// A dry run starts no node, so it rebuilds, repairs or settles nothing.
 #[test]
 fn dry_run_untouched() {
     let (temp, request) = replaced_replica(Setup {
@@ -432,26 +424,22 @@ fn dry_run_untouched() {
     assert!(!temp.path().join("craqle").join("search").exists());
 }
 
-/// Both stores stay locked from validation through the write, so nothing changes between.
+/// The database stays locked from validation through the write, so nothing changes between.
 #[test]
-fn holds_store_locks() {
+fn holds_store_lock() {
     let (temp, mut request) = replaced_replica(Setup::default());
-    let store = temp.path().join("craqle").join("store");
     let node = temp.path().to_path_buf();
-    let locked = std::rc::Rc::new(std::cell::Cell::new((false, false)));
+    let locked = std::rc::Rc::new(std::cell::Cell::new(false));
     let seen = locked.clone();
     BEFORE_WRITE.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
-            let locked = |folder: &Path| {
-                let refused = Database::open_existing(folder, OpenOptions::new()).err();
-                refused.is_some_and(|error| error.kind() == ErrorKind::Locked)
-            };
-            seen.set((locked(&store), locked(&node)));
+            let refused = Database::open_existing(&node, OpenOptions::new()).err();
+            seen.set(refused.is_some_and(|error| error.kind() == ErrorKind::Locked));
         }));
     });
     request.apply = true;
     assert!(repair_output(&request).unwrap().applied);
-    assert_eq!(locked.get(), (true, true), "craqle and node store locks");
+    assert!(locked.get());
 }
 
 /// One signer minted both geneses, so its sequences collide and the cursor stays.
@@ -580,7 +568,7 @@ fn rejects_malformed_metadata() {
 }
 
 /// Every path below `path`, so a refused dry run can be shown to have created nothing.
-fn files(path: &Path) -> BTreeSet<PathBuf> {
+fn files(path: &Path) -> BTreeSet<std::path::PathBuf> {
     let mut found = BTreeSet::new();
     let mut pending = vec![path.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -595,8 +583,8 @@ fn files(path: &Path) -> BTreeSet<PathBuf> {
     found
 }
 
-/// A root or Craqle store that is not an existing database is refused before anything opens it,
-/// so a dry run creates no database there. A node without an identity keeps its rows.
+/// A root that is not an existing database is refused before anything opens it, so a dry run
+/// creates no database there. A node without an identity, and one without graphs, keep their rows.
 #[test]
 fn refuses_missing_stores() {
     let empty = tempdir().unwrap();
@@ -614,11 +602,10 @@ fn refuses_missing_stores() {
 
     let bare = tempdir().unwrap();
     store_identity(bare.path());
-    std::fs::create_dir_all(bare.path().join("craqle/store")).unwrap();
-    let before = files(bare.path());
+    let before = store_state(bare.path());
     let error = repair_output(&dry_request(bare.path())).unwrap_err();
     assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
-    assert_eq!(files(bare.path()), before);
+    assert_eq!(store_state(bare.path()), before);
 }
 
 /// Only an Aruna metadata graph IRI in its canonical form names a document to inspect.
@@ -695,7 +682,7 @@ fn apply_repairs_cursor() {
     );
 
     let replica_sync = replica_irokle(temp.path());
-    let replica = member(&temp.path().join("craqle"), &replica_sync, &[]);
+    let replica = member(replica_sync.storage().database(), &replica_sync, &[]);
     replica.reconcile_irokle().unwrap();
     let graph = GraphId::new(GRAPH);
     let export = replica.export_rocrate(&AllowAllAuthorizer, &graph).unwrap();
@@ -708,8 +695,7 @@ fn apply_repairs_cursor() {
 #[test]
 fn refuses_running_node() {
     let (temp, mut request) = replaced_replica(Setup::default());
-    let craqle_path = temp.path().join("craqle");
-    let running = CraqleNode::open_with_options(&craqle_path, CraqleOptions::new()).unwrap();
+    let running = open_graphs(&open_database(temp.path()), &temp.path().join("craqle"));
     request.apply = true;
     assert!(repair_output(&request).is_err());
     drop(running);
