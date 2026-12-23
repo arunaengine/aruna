@@ -696,6 +696,8 @@ key the caller may read are counted and listed.
   listed, and a rename leaves it in place.
 - A filter limits the plan and the pages alike.
 - Changing the pattern renames nothing; only `POST` on this path does.
+- Files in a provider bucket that no longer takes new files, as its bucket has a later one, count
+  as `unchanged_files`; a rename leaves them in place.
 
 **Limits**
 - Pages hold 1 to 1000 files, in path order; `next` resumes after the last listed file. The

@@ -518,7 +518,8 @@ pub async fn get_group_routing(
   as `default_bucket` in its `public_config`. A later request without `bucket` keeps that bucket.
 - `bucket_template`, like `aruna-{group}-{bucket}`, gives each bucket created later its own
   provider bucket on that storage, linked whole with the naming `{dir}{name}`; `{group}` is the
-  group's name in lowercase. Existing buckets stay where they are. An empty template clears it;
+  group's name in lowercase. Groups that share one S3 account need `{group}` in it, else their
+  provider buckets can meet. Existing buckets stay where they are. An empty template clears it;
   without it the storage keeps its stored template. With a template no shared `bucket` is
   needed, as long as every bucket the group already has on this node has its own provider
   bucket; else 409, since those buckets would have no storage left. The storage record keeps it as `bucket_template`, and both responses return it with

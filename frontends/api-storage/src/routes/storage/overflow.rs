@@ -143,7 +143,7 @@ impl From<ProviderBucket> for ProviderBucketResponse {
 - `limits` is absent while the bucket has none; no further provider bucket opens then.
 - `provider_buckets` lists every provider bucket linked whole to the bucket, oldest first, and is
   empty without one. New files go to the one with `open`; an overwrite stays in the provider bucket
-  that holds the file.
+  that holds the file under the key's current name.
 - While the bucket has limits, deletes do not lower `objects` and `bytes`, so they can be too high;
   the files are counted again before the next provider bucket opens. Without limits this request
   counts the files, which takes longer for a large bucket.
@@ -204,8 +204,11 @@ pub async fn get_bucket_overflow(
 - When the provider bucket that takes new files reaches a limit, Aruna creates the next one and
   new files go there. After `aruna-data` come `aruna-data-2`, `aruna-data-3` and so on; a name in
   use is skipped.
-- Existing files stay where they are. An overwrite of a key stays in the provider bucket that
-  holds its file. The bucket keeps its name, keys and versions on every interface.
+- Existing files stay where they are. An overwrite stays in the provider bucket that holds the
+  file under the key's current name; after a rename of the key or a changed write pattern it goes
+  to the open one. The bucket keeps its name, keys and versions on every interface.
+- Files in a provider bucket that no longer takes new files keep their names, so rename files of
+  an earlier write pattern before setting limits.
 - Limits can be set on an existing bucket at any time and replace the stored ones whole. The first
   ones count the files the bucket has, which takes longer for a large bucket. A bucket that is
   already full gets its next provider bucket at once, and the answer names it.
@@ -288,7 +291,8 @@ pub async fn put_bucket_overflow(
 
 **Behavior**
 - The provider buckets opened so far stay linked and keep their files. New files still go to the
-  last opened one, and an overwrite stays in the provider bucket that holds the file.
+  last opened one, and an overwrite stays in the provider bucket that holds the file under the
+  key's current name.
 - A bucket without limits answers 204 as well.
 
 **Limits**

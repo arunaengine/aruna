@@ -156,7 +156,8 @@ impl PutDefaultOperation {
             && (!template.contains("{bucket}") || !valid_bucket(&sample(template)))
         {
             return invalid(
-                "A bucket template needs {bucket} and gives S3 bucket names, like aruna-{bucket}.",
+                "A bucket template needs {bucket} and gives S3 bucket names, like \
+                 aruna-{group}-{bucket}.",
             );
         }
         let owned = self.template.as_deref().is_some_and(|t| !t.is_empty());
