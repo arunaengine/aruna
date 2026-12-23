@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use aruna_core::id::NodeId;
-use aruna_core::metadata::AuthToken;
 use aruna_core::metadata::api::UpdateDocumentMutation;
+use aruna_core::metadata::{AuthToken, MetadataSearchHit};
 use aruna_core::placement::cover::document_shard;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
@@ -20,6 +20,7 @@ use aruna_core::structured_id::{MetaResourceId, StructuredId};
 use aruna_core::time::unix_timestamp_millis;
 use aruna_core::user::id::UserId;
 use aruna_ops_data::metadata::api::MetadataApiError;
+use aruna_ops_data::metadata::api::document_query::DocumentQueryOperation;
 use aruna_ops_data::metadata::api::export_types::GetVisibleRequest;
 use aruna_ops_data::metadata::api::list::ListVisibleOperation;
 use aruna_ops_data::metadata::api::list_types::{
@@ -27,7 +28,7 @@ use aruna_ops_data::metadata::api::list_types::{
 };
 use aruna_ops_data::metadata::api::path::LookupPathOperation;
 use aruna_ops_data::metadata::api::path_types::MetadataLookupRequest;
-use aruna_ops_data::metadata::api::read_types::ApiQueryMode;
+use aruna_ops_data::metadata::api::read_types::{ApiQueryMode, DocumentQueryRequest};
 use aruna_ops_data::metadata::api::realm_search::search_metadata;
 use aruna_ops_data::metadata::api::search_types::MetadataSearchRequest;
 use aruna_ops_data::metadata::create_document::mint_local_document;
@@ -192,18 +193,28 @@ async fn read(
 
 /// The documents a search across the realm finds, over all of its pages.
 async fn search(
-    (node, context): &Node,
+    node: &Node,
     realm: &Topology,
     user: Option<UserId>,
 ) -> Result<BTreeSet<String>, MetadataApiError> {
-    let mut found = BTreeSet::new();
+    let hits = search_word(node, realm, user, COMMON_WORD).await?;
+    Ok(hits.into_iter().map(|hit| hit.document_id).collect())
+}
+
+async fn search_word(
+    (node, context): &Node,
+    realm: &Topology,
+    user: Option<UserId>,
+    word: &str,
+) -> Result<Vec<MetadataSearchHit>, MetadataApiError> {
+    let mut found = Vec::new();
     let mut cursor = None;
     loop {
         let request = MetadataSearchRequest {
             auth: caller(realm, user),
             bearer_token: user.map(|user| realm.bearer_string_for(user)),
             graph_iris: None,
-            query: COMMON_WORD.to_string(),
+            query: word.to_string(),
             conforms_to: None,
             group_id: None,
             limit: Some(20),
@@ -217,7 +228,7 @@ async fn search(
         )
         .await?;
         assert_eq!(page.fanout_stats.nodes_failed, 0, "every shard is searched");
-        found.extend(page.hits.into_iter().map(|hit| hit.document_id));
+        found.extend(page.hits);
         match page.next_cursor {
             Some(next) => cursor = Some(next),
             None => return Ok(found),
@@ -689,6 +700,135 @@ async fn same_path_agreed() -> TestResult<()> {
     model.learn(right);
     let nodes = node_targets(&realm.nodes);
     settle(&realm, &nodes, &[Some(realm.user_id)], &model).await?;
+    realm.shutdown().await;
+    Ok(())
+}
+
+/// The word each private revision of a document holds, and the one each public revision holds.
+const CLOSED_WORD: &str = "nightjar";
+const OPEN_WORD: &str = "skylark";
+
+/// Revision `number` of a document: an even one is private, an odd one is public.
+fn turned_crate(record: &MetadataRegistryRecord, number: usize) -> (bool, String) {
+    let (public, word) = match number % 2 {
+        0 => (false, CLOSED_WORD),
+        _ => (true, OPEN_WORD),
+    };
+    let iri = &record.graph_iri;
+    let jsonld = format!(
+        r#"{{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
+            {{"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+              "conformsTo": {{"@id": "https://w3id.org/ro/crate/1.2"}},
+              "about": {{"@id": "{iri}"}}}},
+            {{"@id": "{iri}", "@type": "Dataset", "name": "{word} {number}",
+              "description": "{COMMON_WORD}", "datePublished": "2026-12-23",
+              "license": {{"@id": "https://creativecommons.org/licenses/by/4.0/"}}}}]}}"#
+    );
+    (public, jsonld)
+}
+
+/// Reads a document on `node` as everybody may, until `stop`: no answer ever holds the word of a
+/// private revision. Tells how many answers held the word of a public one.
+async fn read_openly(
+    (node, realm): (Node, Arc<Topology>),
+    document_id: Ulid,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> usize {
+    let mut opened = 0;
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        // The text index follows the graph a moment later, so an old word may still find the
+        // document, but what a hit shows comes from the graph.
+        for hit in (search_word(&node, &realm, None, CLOSED_WORD).await).expect("a search answers")
+        {
+            let shown = format!("{} {:?}", hit.title, hit.snippet);
+            assert!(!shown.contains(CLOSED_WORD), "{shown}");
+        }
+        let query = DocumentQueryRequest {
+            document_id,
+            auth: None,
+            bearer_token: None,
+            query: "SELECT ?name WHERE { ?crate <http://schema.org/name> ?name }".to_string(),
+            mode: Some(ApiQueryMode::Distributed),
+            allow_partial: false,
+        };
+        let query = DocumentQueryOperation::new(realm.realm_id, node.0, query);
+        match drive(query, node.1.as_ref()).await {
+            Ok(answer) => {
+                let answer = format!("{:?}", answer.results);
+                assert!(!answer.contains(CLOSED_WORD), "{answer}");
+                opened += usize::from(answer.contains(OPEN_WORD));
+            }
+            Err(MetadataApiError::NotFound | MetadataApiError::ServiceUnavailable) => {}
+            Err(error) => panic!("a query answers or hides the document: {error:?}"),
+        }
+        let page = list(&node, realm.realm_id, None, MetadataListOrder::Recent).await;
+        let page = page.expect("a list answers");
+        assert!(page.documents.iter().all(|listed| listed.record.public));
+    }
+    opened
+}
+
+// While a document turns private and public again and again, no node shows a private revision to
+// everybody, and in the end all nodes agree on who may read it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turning_document_guarded() -> TestResult<()> {
+    let realm = Arc::new(Topology::spawn_sharded(NODES, 0, COPIES, SHARDS).await?);
+    let group_id = realm.seed_group().await?;
+    let nodes = node_targets(&realm.nodes);
+    let mut model = Model::default();
+    model
+        .readable
+        .insert(realm.user_id, BTreeSet::from([group_id]));
+    let record = create(&realm, realm.node(0), group_id, "datasets/turning").await?;
+    let users = [Some(realm.user_id), None];
+    model.learn(record.clone());
+    settle(&realm, &nodes, &users, &model).await?;
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let readers = nodes.iter().map(|node| {
+        let source = (node.clone(), realm.clone());
+        tokio::spawn(read_openly(source, record.document_id, stop.clone()))
+    });
+    let readers: Vec<_> = readers.collect();
+    let holders = realm.holders(&record.placement);
+    for number in 0..12 {
+        let (public, jsonld) = turned_crate(&record, number);
+        let origin = realm.find(holders[0]);
+        let updated = route_metadata_update(
+            &origin.context,
+            realm.actor(origin),
+            None,
+            record.document_id,
+            Some(public),
+            UpdateDocumentMutation::ReplaceRoCrate { jsonld },
+            None,
+            Some(realm.bearer_token()),
+            None,
+        );
+        model.learn(updated.await?);
+        // Some revisions follow each other before their graphs are built, others wait.
+        if number % 4 > 1 {
+            settle(&realm, &nodes, &users, &model).await?;
+            wait_for_convergence::<_, _, Box<dyn std::error::Error>>(
+                "everybody still finds a private revision by its word",
+                || async {
+                    let mut found = 0;
+                    for node in &nodes {
+                        found += search_word(node, &realm, None, CLOSED_WORD).await?.len();
+                    }
+                    Ok(found)
+                },
+            )
+            .await?;
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut opened = 0;
+    for reader in readers {
+        opened += reader.await?;
+    }
+    assert!(opened > 0, "nobody read a public revision");
+    let realm = Arc::try_unwrap(realm).map_err(|_| "a reader still uses the realm")?;
     realm.shutdown().await;
     Ok(())
 }
