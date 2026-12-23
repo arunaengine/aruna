@@ -2,27 +2,20 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::VecDeque;
 
-use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::keyspaces::METADATA_INDEX_KEYSPACE;
 use aruna_core::metadata::{MetadataEffect, MetadataEvent};
-use aruna_core::operation::Operation;
 use aruna_core::rows::{PrefixPages, decode};
 use aruna_core::storage_entries::metadata_registry_prefix;
 use aruna_core::structs::identity::group::Group;
 use aruna_core::types::Key;
 
-use super::access::{ReadAccess, ReadAccessOperation, child_results, children, internal};
 use super::export::{SummaryOperation, keep_summary};
 use super::list_types::{
     ESTIMATE_MIN_LIMIT, ListVisibleRequest, ListVisibleResult, ListedMetadataDocument,
     MetadataListOrder, check_policy_limit, effective_list_limit, merge_pending_records,
 };
 use super::{
-    EVENT_LOG_KEYSPACE, Event, GroupId, HashMap, LIST_METADATA_SIZE, ListGroupOperation,
-    MetadataApiError, MetadataEventRecord, MetadataRegistryRecord, PENDING_PROJECTION_KEYSPACE,
-    REGISTRY_CANDIDATE_LIMIT, RealmId, event_log_key, pending_projection_target,
 };
 use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::live_records::{LiveRecordsError, LiveRecordsOperation};
@@ -33,9 +26,6 @@ use aruna_ops_identity::groups::list_groups::ListGroupError;
 type Records = Vec<MetadataRegistryRecord>;
 type PendingRecords = HashMap<GroupId, Records>;
 
-/// The page of documents the caller may see. It lists the candidate rows, orders them, checks
-/// read rules and request policies, and pages the visible rows; summaries are read for the page
-/// only.
 #[derive(Debug, PartialEq)]
 pub struct ListVisibleOperation {
     realm_id: RealmId,
@@ -43,145 +33,49 @@ pub struct ListVisibleOperation {
     limit: usize,
     offset: usize,
     stage: ListStage,
-    records: Records,
-    selected: Records,
     total_estimate: Option<usize>,
 }
 
 #[derive(Debug, PartialEq)]
 enum ListStage {
-    Candidates,
-    Access,
-    Summaries,
 }
 
 impl Operation for ListVisibleOperation {
     type Output = ListVisibleResult;
     type Error = MetadataApiError;
 
-    fn first(&mut self) -> Result<Next<ListVisibleResult>, MetadataApiError> {
-        // Summary listings and recency listings must show documents whose projection has not
-        // landed yet.
-        let pending = self.request.include_summary || self.recent();
-        let scan = CandidateScan::Listing { pending };
-        let candidates = CandidatesOperation::new(self.request.group_id, scan);
-        Ok(Next::Call(IoCall::child(candidates)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<ListVisibleResult>, MetadataApiError> {
-        match self.stage {
-            ListStage::Candidates => {
-                self.records = result.child::<Records, MetadataApiError>()??;
-                self.access()
             }
-            ListStage::Access => {
-                let access = result.child::<ReadAccess, MetadataApiError>()??;
-                self.select(access)
             }
-            ListStage::Summaries => self.summarized(result),
         }
     }
 }
 
 impl ListVisibleOperation {
-    pub fn new(realm_id: RealmId, request: ListVisibleRequest) -> Self {
         Self {
             realm_id,
             limit: effective_list_limit(request.limit, request.auth.is_none()),
             offset: request.offset.unwrap_or(0),
             request,
-            stage: ListStage::Candidates,
-            records: Vec::new(),
             selected: Vec::new(),
             total_estimate: None,
         }
     }
 
-    fn recent(&self) -> bool {
-        self.request.order == MetadataListOrder::Recent
     }
 
-    /// The read rules and request policies of every listed group.
-    fn access(&mut self) -> Result<Next<ListVisibleResult>, MetadataApiError> {
-        // Ordering precedes both the estimate scan and the offset window so that pagination
-        // and the early exit page the same sequence.
-        if self.recent() {
-            self.records.sort_by(|left, right| {
-                (right.updated_at_ms.cmp(&left.updated_at_ms))
-                    .then_with(|| right.document_id.cmp(&left.document_id))
-            });
         }
-        self.stage = ListStage::Access;
-        let auth = self.request.auth.clone();
-        let access = ReadAccessOperation::new(self.realm_id, auth, &self.records);
-        Ok(Next::Call(IoCall::child(access)))
-    }
-
-    fn select(&mut self, access: ReadAccess) -> Result<Next<ListVisibleResult>, MetadataApiError> {
-        let path_prefix = self.request.path_prefix.as_deref();
-        let shown = |record: &MetadataRegistryRecord| {
-            record_matches_filters(record, path_prefix) && access.shows(record)
-        };
-        if self.limit >= ESTIMATE_MIN_LIMIT {
-            self.total_estimate = Some(self.records.iter().filter(|record| shown(record)).count());
-        }
-        let needed = self.offset.saturating_add(self.limit);
-        let mut selected = Vec::with_capacity(self.limit.min(self.records.len()));
-        let mut visible_count = 0usize;
-        for record in std::mem::take(&mut self.records) {
-            if !shown(&record) {
                 continue;
             }
-            visible_count += 1;
-            if visible_count > self.offset {
-                selected.push(record);
-                if visible_count >= needed {
-                    break;
-                }
             }
         }
-        if !self.request.include_summary || selected.is_empty() {
-            let documents = selected.into_iter().map(|record| ListedMetadataDocument {
-                record,
-                rocrate_summary_jsonld: None,
-            });
-            return Ok(Next::Done(self.result(documents.collect())));
         }
-        let summaries = selected
-            .iter()
-            .cloned()
-            .map(RecordSummaryOperation::new)
             .collect();
-        self.selected = selected;
-        self.stage = ListStage::Summaries;
-        Ok(Next::Call(children(summaries)))
-    }
-
-    fn summarized(
-        &mut self,
-        result: IoResult,
-    ) -> Result<Next<ListVisibleResult>, MetadataApiError> {
-        let summaries = child_results::<String, MetadataApiError>(result)?;
-        let mut documents = Vec::with_capacity(summaries.len());
-        for (record, summary) in std::mem::take(&mut self.selected)
-            .into_iter()
-            .zip(summaries)
-        {
-            let rocrate_summary_jsonld = match summary {
-                Some(Ok(summary)) => Some(summary),
-                Some(Err(MetadataApiError::ServiceUnavailable)) => None,
-                Some(Err(error)) => return Err(error),
-                None => return Err(internal("metadata summary did not finish")),
             };
-            documents.push(ListedMetadataDocument {
-                record,
-                rocrate_summary_jsonld,
-            });
         }
-        Ok(Next::Done(self.result(documents)))
     }
 
-    fn result(&self, documents: Vec<ListedMetadataDocument>) -> ListVisibleResult {
         let total_returned = documents.len();
         ListVisibleResult {
             documents,
@@ -598,9 +492,6 @@ mod call_tests {
     //! Drives the listing operations through their cache, page, child and group answers without I/O.
 
     use super::*;
-    use crate::metadata::api::access::tests::{access_for, realm};
-    use aruna_core::calls::ChildOutcome;
-    use aruna_core::events::{GroupEvent, GroupResult};
     use aruna_core::metadata::{MetadataError, MetadataEventPayload};
     use aruna_core::storage_entries::pending_projection_key;
     use aruna_core::types::Value;
@@ -795,7 +686,6 @@ mod call_tests {
     #[test]
     fn visible_page_windows() {
         let mut list = ListVisibleOperation::new(
-            realm(),
             ListVisibleRequest {
                 limit: Some(1),
                 offset: Some(1),
@@ -804,63 +694,24 @@ mod call_tests {
             },
         );
         assert!(matches!(list.first(), Ok(Next::Call(IoCall::Child(_)))));
-        let records = vec![record(group(), 1), record(group(), 2), record(group(), 3)];
-        let turn = list.next(child(Ok::<_, MetadataApiError>(records.clone())));
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-        let access = access_for(&records, None);
-        let Ok(Next::Done(page)) = list.next(child(Ok::<_, MetadataApiError>(access))) else {
-            panic!("expected the page");
-        };
         // Recent order is newest first, so the second visible record is document 2.
-        let ids = page
-            .documents
-            .iter()
-            .map(|document| document.record.document_id);
-        assert_eq!(
-            ids.collect::<Vec<_>>(),
-            vec![record(group(), 2).document_id]
-        );
         assert_eq!((page.limit, page.offset, page.total_returned), (1, 1, 1));
         assert_eq!(page.total_estimate, None);
     }
 
     #[test]
     fn summaries_tolerate_pending() {
-        let mut list = ListVisibleOperation::new(
-            realm(),
-            ListVisibleRequest {
-                include_summary: true,
-                ..request(Some(group()))
-            },
-        );
-        list.first().unwrap();
-        let records = vec![record(group(), 1), record(group(), 2)];
-        list.next(child(Ok::<_, MetadataApiError>(records.clone())))
-            .unwrap();
-        let access = access_for(&records, None);
-        let turn = list.next(child(Ok::<_, MetadataApiError>(access)));
         let Ok(Next::Call(IoCall::Group(group_call))) = turn else {
             panic!("expected the summary group");
         };
         assert_eq!(group_call.members.len(), 2);
-        let member = |result: Result<String, MetadataApiError>| {
-            GroupResult::Done(Box::new(Event::Child(ChildOutcome::new(result))))
-        };
-        let results = vec![
-            member(Ok("{}".to_string())),
-            member(Err(MetadataApiError::ServiceUnavailable)),
         ];
-        let finished = IoResult::Group(GroupEvent::Finished { results });
-        let Ok(Next::Done(page)) = list.next(finished) else {
-            panic!("expected the page");
-        };
         let summaries = page
             .documents
             .iter()
             .map(|document| document.rocrate_summary_jsonld.clone());
         assert_eq!(
             summaries.collect::<Vec<_>>(),
-            vec![Some("{}".to_string()), None]
         );
     }
 
