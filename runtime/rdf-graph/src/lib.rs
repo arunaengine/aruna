@@ -18,6 +18,7 @@ use craqle::{
 };
 use tokio::sync::{OwnedMutexGuard, Semaphore};
 
+use crate::caches::AppliedWrite;
 use crate::convert::{error_from_craqle, irokle_peer_id, persist_mode, policy_from_craqle};
 use crate::persist::flush_metadata_persistence;
 
@@ -213,13 +214,14 @@ impl GraphHandle {
     /// Removes the local copy of one graph.
     pub async fn delete_graph(&self, graph_iri: String) -> Result<(), MetadataError> {
         let graph = graph_iri.clone();
+        let applied = AppliedWrite::new(&self.inner);
         self.blocking(move |node| {
+            let _applied = applied;
             node.delete_graph(&AllowAllAuthorizer, &GraphId::new(&graph))
                 .map_err(Box::new)
         })
         .await?;
         self.inner.summaries.remove(&graph_iri);
-        self.inner.queries.bump_apply();
         Ok(())
     }
 
@@ -255,11 +257,17 @@ impl GraphHandle {
     /// Applies document sync updates that arrived from peers; returns the changed graphs.
     pub async fn reconcile(&self) -> Result<Vec<String>, MetadataError> {
         let inner = self.inner.clone();
-        let applied =
-            tokio::task::spawn_blocking(move || inner.node.reconcile_irokle().map_err(Box::new))
-                .await
-                .map_err(|error| MetadataError::TaskJoin(error.to_string()))?
-                .map_err(|error| MetadataError::Backend(error.to_string()))?;
+        let applied = tokio::task::spawn_blocking(move || {
+            let applied = inner.node.reconcile_irokle().map_err(Box::new);
+            // A failed pass may have applied some of the graphs.
+            if !matches!(&applied, Ok(graphs) if graphs.is_empty()) {
+                drop(AppliedWrite::new(&inner));
+            }
+            applied
+        })
+        .await
+        .map_err(|error| MetadataError::TaskJoin(error.to_string()))?
+        .map_err(|error| MetadataError::Backend(error.to_string()))?;
         // Peer sync invalidates summaries because their cursor may precede newly applied content.
         let applied: Vec<String> = applied
             .iter()
@@ -267,9 +275,6 @@ impl GraphHandle {
             .collect();
         for graph in &applied {
             self.inner.summaries.remove(graph);
-        }
-        if !applied.is_empty() {
-            self.inner.queries.bump_apply();
         }
         Ok(applied)
     }
@@ -468,6 +473,28 @@ mod tests {
             stale,
             aruna_core::metadata::MetadataEvent::RoCrateSummaryResult { .. }
         ));
+    }
+
+    // The write goes on after its caller left, so results cached before it must not stay valid.
+    #[tokio::test]
+    async fn abandoned_write_counted() {
+        use aruna_core::metadata::MetadataEffect;
+        let dir = tempfile::tempdir().expect("graph dir");
+        let graph = GraphHandle::open(dir.path(), node_id(1), None, None, memory_options())
+            .expect("graph opens");
+        let before = graph.inner.queries.stamp(0);
+        let mut write = Box::pin(graph.run(MetadataEffect::DeleteGraph {
+            graph_iri: "https://w3id.org/aruna/abandoned".to_string(),
+        }));
+        assert!(futures_util::poll!(&mut write).is_pending());
+        drop(write);
+        let counted = async {
+            while graph.inner.queries.stamp(0) == before {
+                tokio::task::yield_now().await;
+            }
+        };
+        let counted = tokio::time::timeout(Duration::from_secs(60), counted).await;
+        assert!(counted.is_ok(), "the write left the cached results valid");
     }
 
     #[tokio::test]
