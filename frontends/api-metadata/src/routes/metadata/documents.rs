@@ -244,9 +244,10 @@ pub fn map_location_error(error: GitError) -> ServerError {
 identity may read, an anonymous caller only public documents.
 
 **Behavior**
-- Answered from this node's eventually consistent registry view, so a just-accepted create can be
-  missing for a moment, and a document whose graph is not materialized yet is listed without its
-  RO-Crate summary.
+- Merged from the nodes that hold the documents. Their registries are eventually consistent, so a
+  just-accepted create can be missing for a moment, and a document whose graph is not materialized
+  yet is listed without its RO-Crate summary.
+- `complete` is false when no holder of some documents answered, so documents may be missing.
 - Pagination is offset-based over the filtered, visibility-checked sequence, so a page is stable
   only as far as concurrent metadata churn allows.
 - `limit` and `offset` echo the values actually applied after clamping.
@@ -296,7 +297,8 @@ identity may read, an anonymous caller only public documents.
                             "limit": 50,
                             "offset": 0,
                             "total_returned": 1,
-                            "total_estimate": 1
+                            "total_estimate": 1,
+                            "complete": true
                         })
                     )
                 )
@@ -309,12 +311,13 @@ identity may read, an anonymous caller only public documents.
 pub async fn list_all_documents(
     State(state): State<Arc<ServerState>>,
     Extension(auth): Extension<Option<AuthContext>>,
+    Extension(bearer_token): Extension<Option<ValidatedBearer>>,
     Query(query): Query<ListMetadataQuery>,
 ) -> ServerResult<(StatusCode, Json<ListMetadataResponse>)> {
     let group_id = query.group_id.as_deref().map(parse_group_id).transpose()?;
     Ok((
         StatusCode::OK,
-        Json(run_document_list(&state, auth, query, group_id).await?),
+        Json(run_document_list(&state, (auth, bearer_token), query, group_id).await?),
     ))
 }
 
@@ -329,9 +332,10 @@ pub async fn list_all_documents(
 group their identity may read, an anonymous caller only public documents.
 
 **Behavior**
-- Answered from this node's eventually consistent registry view, so a just-accepted create can be
-  missing for a moment, and a document whose graph is not materialized yet is listed without its
-  RO-Crate summary.
+- Merged from the nodes that hold the documents. Their registries are eventually consistent, so a
+  just-accepted create can be missing for a moment, and a document whose graph is not materialized
+  yet is listed without its RO-Crate summary.
+- `complete` is false when no holder of some documents answered, so documents may be missing.
 - Pagination is offset-based over the filtered, visibility-checked sequence, and `limit` and
   `offset` echo the values actually applied after clamping.
 - `total_estimate` is only present for browse-sized pages (an effective limit of 24 or more)."#,
@@ -368,7 +372,8 @@ group their identity may read, an anonymous caller only public documents.
                             "limit": 50,
                             "offset": 0,
                             "total_returned": 1,
-                            "total_estimate": 1
+                            "total_estimate": 1,
+                            "complete": true
                         })
                     )
                 )
@@ -381,13 +386,14 @@ group their identity may read, an anonymous caller only public documents.
 pub async fn list_metadata_documents(
     State(state): State<Arc<ServerState>>,
     Extension(auth): Extension<Option<AuthContext>>,
+    Extension(bearer_token): Extension<Option<ValidatedBearer>>,
     Path(group_id): Path<String>,
     Query(query): Query<ListMetadataQuery>,
 ) -> ServerResult<(StatusCode, Json<ListMetadataResponse>)> {
     let group_id = parse_group_id(&group_id)?;
     Ok((
         StatusCode::OK,
-        Json(run_document_list(&state, auth, query, Some(group_id)).await?),
+        Json(run_document_list(&state, (auth, bearer_token), query, Some(group_id)).await?),
     ))
 }
 
@@ -402,8 +408,8 @@ pub async fn list_metadata_documents(
 anonymous caller resolves the winner among public documents only.
 
 **Behavior**
-- The winner and its conflicts are the ones reported consistently by every current replica of the
-  path's registry shards, under a bounded fan-out and a deadline of a few seconds.
+- The claims come from nodes that together hold every document of the group, under a deadline of
+  a few seconds, and every node picks the same winner among them.
 - A path whose only claims are invisible answers 404 rather than disclosing that it is taken."#,
     params(
         ("group_id" = String, Path, description = "Group ULID that owns the path"),
@@ -439,7 +445,7 @@ anonymous caller resolves the winner among public documents only.
         (status = 401, description = "A replica rejected the forwarded credential as unauthenticated", body = ErrorResponse),
         (status = 403, description = "A replica denied READ for this caller on the path's documents", body = ErrorResponse),
         (status = 404, description = "No claim for the path is visible to the caller, which is also the answer when the path is taken by claims the caller may not read", body = ErrorResponse),
-        (status = 503, description = "The current-replica path view is unavailable, divergent, or past the lookup deadline, so the lookup fails closed instead of answering from a partial view; retryable", body = ErrorResponse)
+        (status = 503, description = "No holder of some documents answered before the lookup deadline, so the lookup fails instead of answering from a partial view; retryable", body = ErrorResponse)
     ),
     security((), ("bearer_auth" = []))
 )]

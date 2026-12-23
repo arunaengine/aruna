@@ -20,7 +20,7 @@ use aruna_ops_data::metadata::api::preflight_types::{
     MetadataStorageOperation, ReferenceExecution, ReferenceRequest, ReferenceTarget,
 };
 use aruna_ops_data::metadata::api::read_types::MetadataReferencesRequest;
-use aruna_ops_data::metadata::api::references::ReferencesOperation;
+use aruna_ops_data::metadata::api::references::ListReferencesOperation;
 use aruna_runner::driver::drive;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -38,9 +38,9 @@ use std::sync::Arc;
 filtered by the caller's READ permission, so an unreadable referencing document is omitted.
 
 **Behavior**
-- The lookup is answered from the local node's reference index only, without realm fan-out, so
-  references held solely by other nodes are missing and a just-accepted write may not be indexed
-  yet.
+- The lookup is merged from the reference indexes of the nodes that hold the documents, so a
+  just-accepted write may not be indexed yet. It answers 503 when no holder of some documents
+  answered.
 - Documents are returned in document id order, with one entry per predicate that names `iri`.
   Each returned document is checked for its current revision and the caller's READ permission;
   a page can therefore hold fewer than `limit` documents while `next_after` is still set.
@@ -103,21 +103,23 @@ filtered by the caller's READ permission, so an unreadable referencing document 
         ),
         (status = 400, description = "Missing iri, or an iri or predicate that is not a valid absolute IRI", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm", body = ErrorResponse),
-        (status = 503, description = "The reference index could not answer within the page budget", body = ErrorResponse)
+        (status = 503, description = "The reference index could not answer within the page budget, or no node that holds some of the documents answered", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
 pub async fn metadata_references(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
+    Extension(bearer_token): Extension<Option<ValidatedBearer>>,
     Query(params): Query<MetadataReferencesParams>,
 ) -> ServerResult<(StatusCode, Json<MetadataReferencesResponse>)> {
     let ctx = state.get_ctx();
     let execution = drive(
-        ReferencesOperation::new(
-            state.get_realm_id(),
+        ListReferencesOperation::new(
+            (state.get_realm_id(), ctx.node_id()),
             MetadataReferencesRequest {
                 auth: Some(auth),
+                bearer_token: bearer_token_string(bearer_token),
                 iri: params.iri,
                 predicate: params.predicate,
                 limit: params.limit,

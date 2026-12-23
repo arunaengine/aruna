@@ -325,9 +325,13 @@ async fn earliest_skips_denied() {
         .unwrap();
     seed_group(&fixture, denied, vec![deny_read()]).await;
 
-    let body = identify(&fixture.ctx, "https://example.test/api/v1/oai")
-        .await
-        .unwrap();
+    let body = identify(
+        &fixture.ctx,
+        fixture.realm_id,
+        "https://example.test/api/v1/oai",
+    )
+    .await
+    .unwrap();
     let earliest = format_from(1_000 + tail).unwrap();
     assert!(body.contains(&format!(
         "<earliestDatestamp>{earliest}</earliestDatestamp>"
@@ -550,9 +554,13 @@ async fn formats_check_identifier() {
 async fn identify_uses_earliest() {
     let fixture = fixture(RoCrateLimits::default()).await;
     seed_records(&fixture, 3, true).await;
-    let body = identify(&fixture.ctx, "https://example.test/api/v1/oai")
-        .await
-        .unwrap();
+    let body = identify(
+        &fixture.ctx,
+        fixture.realm_id,
+        "https://example.test/api/v1/oai",
+    )
+    .await
+    .unwrap();
     assert!(body.contains("<baseURL>https://example.test/api/v1/oai</baseURL>"));
     let earliest = format_from(1_000).unwrap();
     assert!(body.contains(&format!(
