@@ -543,6 +543,37 @@ async fn watch_lists(
     runs
 }
 
+/// Sweeps the registry of `node` as its own timer does, until it has the newest entry of each
+/// document in `shard` if it holds the shard, and else none.
+async fn registry_settles(
+    realm: &Topology,
+    node: NodeId,
+    shard: &PlacementRef,
+    model: &Model,
+) -> TestResult<()> {
+    let context = &realm.find(node).context;
+    let holds = realm.is_holder(node, shard);
+    wait_for_convergence::<_, _, Box<dyn std::error::Error>>(
+        "the registry never matched the shards of the node",
+        || async {
+            let mut state = ShardSweep::default();
+            for _ in 0..2 {
+                let sweep = ShardSweepOperation::new((node, realm.realm_id), state);
+                state = drive(sweep, context.as_ref()).await?;
+            }
+            let mut wrong = 0;
+            for record in model.alive().filter(|record| record.placement == *shard) {
+                let read = DocumentRecordOperation::new(record.document_id);
+                let found = drive(read, context.as_ref()).await?;
+                let expected = holds.then_some(record.last_event_id);
+                wrong += usize::from(found.map(|record| record.last_event_id) != expected);
+            }
+            Ok(wrong)
+        },
+    )
+    .await
+}
+
 // One holder of a shard leaves and later returns while lists and creates go on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn moving_shard_listed() -> TestResult<()> {
@@ -556,6 +587,24 @@ async fn moving_shard_listed() -> TestResult<()> {
     let changed = (model.alive().next().map(|record| record.document_id)).expect("a document");
     let leaver = realm.holders(&moved)[0];
     let nodes = node_targets(&realm.nodes);
+    // A second document of the shard that nobody changes, so no event brings it back later.
+    for index in 0.. {
+        let path = format!("datasets/untouched-{index}");
+        let record = create(&realm, realm.find(leaver), group_id, &path).await?;
+        let found = record.placement == moved;
+        model.learn(record);
+        if found {
+            break;
+        }
+    }
+    settle(&realm, &nodes, &[user], &model).await?;
+    registry_settles(&realm, leaver, &moved, &model).await?;
+
+    let known: Vec<_> = (model.alive())
+        .filter(|record| record.placement == moved)
+        .map(|record| record.document_id)
+        .collect();
+    assert!(known.len() > 1);
 
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let before = model.alive().map(|record| record.document_id).collect();
@@ -583,8 +632,17 @@ async fn moving_shard_listed() -> TestResult<()> {
         model.learn(create(&realm, origin, group_id, &path).await?);
         realm.await_transition(transition).await?;
         assert_eq!(realm.is_holder(leaver, &moved), !full);
+        // It counts as a holder again only with the documents it knew before it left.
+        for id in known.iter().filter(|_| !full) {
+            assert!(entered(&realm.find(leaver).context, *id).await, "{id}");
+        }
         realm.await_release(transition).await?;
-        // The leaver must not come back with what it knew of this document before it left.
+        // With the released config one more pass takes the leaver off the topic of the shard.
+        realm.await_release(transition).await?;
+        registry_settles(&realm, leaver, &moved, &model).await?;
+
+        // An event about a document reaches its holders only, and the leaver does not come back
+        // with what it knew of the document before it left.
         let origin = realm.find(stays);
         let entity = format!(r#"{{"@id":"./{full}.txt","@type":"File","name":"moved"}}"#);
         let updated = route_metadata_update(
@@ -599,21 +657,10 @@ async fn moving_shard_listed() -> TestResult<()> {
             None,
         );
         model.learn(updated.await?);
-
-        // Two sweeps, as the node's own timer runs them, bring the registry in line.
-        let context = &realm.find(leaver).context;
-        let node = (leaver, realm.realm_id);
-        let mut state = ShardSweep::default();
-        for _ in 0..2 {
-            let sweep = ShardSweepOperation::new(node, state);
-            state = drive(sweep, context.as_ref()).await?;
-        }
         settle(&realm, &nodes, &[user], &model).await?;
-        for record in model.alive().filter(|record| record.placement == moved) {
-            let read = DocumentRecordOperation::new(record.document_id);
-            let found = drive(read, context.as_ref()).await?;
-            let expected = (!full).then_some(record.last_event_id);
-            assert_eq!(found.map(|record| record.last_event_id), expected);
+        match full {
+            true => assert!(!entered(&realm.find(leaver).context, changed).await),
+            false => registry_settles(&realm, leaver, &moved, &model).await?,
         }
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
