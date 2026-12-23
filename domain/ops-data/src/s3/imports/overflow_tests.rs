@@ -313,3 +313,295 @@ fn shown(status: &OverflowStatus) -> Vec<(&str, u64, bool)> {
         .collect()
 }
 
+#[tokio::test]
+async fn full_bucket_opens() {
+    // A bucket that is over the limit already gets its next provider bucket with the setting.
+    let mut world = World::new(3).await;
+    let mapping = DiscoveryRules {
+        rules: vec![DiscoveryRule {
+            pattern: "*.fna".to_string(),
+            folder: "seq/".to_string(),
+        }],
+    };
+    let mapping: Value = mapping.to_bytes().unwrap().into();
+    let first = link(FIRST, BUCKET, "lab").key();
+    let row = (IMPORT_DISCOVERY_KEYSPACE, first, mapping.clone());
+    world.write(vec![row]).await;
+
+    world.set(files(2)).await.unwrap();
+
+    let status = world.status(BUCKET).await;
+    assert_eq!(shown(&status), [("lab", 3, false), ("lab-2", 0, true)]);
+    assert_eq!((status.limits, status.failure), (files(2), None));
+    assert_eq!(status.buckets[0].bytes, 30);
+    // The new link stands for the full one: the same bucket, schedule and mapping rules.
+    let rules = world.rules().await;
+    let [old, new] = rules.as_slice() else {
+        panic!("expected two links, got {rules:?}");
+    };
+    assert_eq!((old.import_id, new.mapped_bucket()), (FIRST, Some("lab-2")));
+    assert_eq!((&new.bucket, &new.schedule), (&old.bucket, &old.schedule));
+    let copied = world.stored(IMPORT_DISCOVERY_KEYSPACE, new.key()).await;
+    assert_eq!(copied, Some(mapping));
+    let state = world.storage_state("lab-2").await;
+    assert_eq!(state.as_deref(), Some("created"));
+}
+
+#[tokio::test]
+async fn half_full_waits() {
+    let mut world = World::new(2).await;
+    world.set(files(4)).await.unwrap();
+    assert_eq!(shown(&world.status(BUCKET).await), [("lab", 2, true)]);
+    assert!(world.asked.is_empty());
+    // Other limits need no new count: 20 bytes fill the bucket now.
+    let bytes = BucketLimits {
+        max_objects: None,
+        max_bytes: Some(20),
+    };
+    world.set(Some(bytes)).await.unwrap();
+    let status = world.status(BUCKET).await;
+    assert_eq!(shown(&status), [("lab", 2, false), ("lab-2", 0, true)]);
+}
+
+#[tokio::test]
+async fn skips_taken_names() {
+    // `lab-2` belongs to another bucket, `lab-3` holds foreign files, `lab-4` Aruna's own files
+    // and `lab-5` is still being removed.
+    let mut world = World::new(2).await;
+    world.add_bucket(OTHER, ("seq", "lab-2"), 0).await;
+    world.provider.insert("lab-3".to_string(), 1);
+    let record = storage(&[("layout:lab-4", "true"), ("bucket:lab-5", "deleting")]);
+    world.write(record_writes(&record).unwrap()).await;
+    world.set(files(2)).await.unwrap();
+    let status = world.status(BUCKET).await;
+    assert_eq!(shown(&status), [("lab", 2, false), ("lab-6", 0, true)]);
+    assert_eq!(world.asked, ["lab-3", "lab-6"]);
+}
+
+#[tokio::test]
+async fn takes_empty_leftover() {
+    // A crash after the provider bucket was created left it empty and without a link.
+    let mut world = World::new(2).await;
+    world.provider.insert("lab-2".to_string(), 0);
+    world.set(files(2)).await.unwrap();
+    let status = world.status(BUCKET).await;
+    assert_eq!(shown(&status), [("lab", 2, false), ("lab-2", 0, true)]);
+    // Aruna cannot tell that it created the bucket, so it never deletes it.
+    let state = world.storage_state("lab-2").await;
+    assert_eq!(state.as_deref(), Some("found"));
+}
+
+#[tokio::test]
+async fn lost_race_ends() {
+    let (limited, key) = (BUCKET_OVERFLOW_KEYSPACE, overflow_key(GROUP, BUCKET));
+    let value = |limits, open| Some(limits_row(BUCKET, limits, open).2);
+    let first = link(FIRST, BUCKET, "lab").key();
+    let changes = [
+        // Another run opened a bucket, the limits were cleared or raised, the bucket is gone.
+        (limited, key.clone(), value(files(2), OTHER)),
+        (limited, key.clone(), value(None, FIRST)),
+        (limited, key.clone(), value(files(100), FIRST)),
+        (limited, key, None),
+        // The full link is gone.
+        (BACKEND_IMPORT_KEYSPACE, first, None),
+    ];
+    for (space, key, value) in changes {
+        let mut world = World::new(2).await;
+        world.write(vec![limits_row(BUCKET, files(2), FIRST)]).await;
+        world.meanwhile = vec![(space, key.clone(), value.clone())];
+        assert!(!world.open_next().await, "{space}: {value:?}");
+        assert_eq!(world.asked, ["lab-2"]);
+        // Nothing is linked, and what the other writer stored stays as it is.
+        assert_eq!(world.stored(space, key).await, value);
+        let others = world.rules().await;
+        assert!(others.iter().all(|rule| rule.import_id == FIRST));
+        let overflow = world.overflow().await;
+        assert!(overflow.is_none_or(|row| row.failure.is_none()));
+    }
+}
+
+#[tokio::test]
+async fn failure_waits_minute() {
+    let mut world = World::new(2).await;
+    world.refused = Some("lab-2".to_string());
+    // The refusal is stored with the limits and does not fail them.
+    world.set(files(2)).await.unwrap();
+    let failure = OpenFailure {
+        reason: "No access to the bucket.".to_string(),
+        at_ms: NOW_MS,
+    };
+    let status = world.status(BUCKET).await;
+    assert_eq!((status.limits, &status.failure), (files(2), &Some(failure)));
+    assert_eq!(shown(&status), [("lab", 2, true)]);
+
+    world.refused = None;
+    let retry_at = NOW_MS + OPEN_RETRY_MS;
+    let early = OpenFullOperation::new(retry_at - 1);
+    assert_eq!(world.run(early).await, Ok(true));
+    assert_eq!(world.asked, ["lab-2"]);
+    assert_eq!(world.run(OpenFullOperation::new(retry_at)).await, Ok(true));
+    let status = world.status(BUCKET).await;
+    assert_eq!(shown(&status), [("lab", 2, false), ("lab-2", 0, true)]);
+    assert_eq!(status.failure, None);
+}
+
+#[tokio::test]
+async fn hides_listing_text() {
+    // The text of a listing error can carry signed URLs and never reaches the stored reason.
+    let denied = "PermissionDenied at list => GET https://s3.example.test/lab-2?sig=SECRET";
+    for (text, reason) in [
+        (denied, "No access to the bucket"),
+        ("sig=SECRET", UNLISTED),
+    ] {
+        let mut world = World::new(2).await;
+        world.provider.insert("lab-2".to_string(), 0);
+        world.unlisted = Some(text.to_string());
+        world.set(files(2)).await.unwrap();
+        let failure = world.status(BUCKET).await.failure.unwrap();
+        assert_eq!(failure.reason, reason);
+        assert_eq!(world.rules().await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn missing_storage_fails() {
+    // A storage disabled later is named as the reason, before the provider is asked.
+    let mut world = World::new(2).await;
+    world.write(vec![limits_row(BUCKET, files(2), FIRST)]).await;
+    let mut record = storage(&[]);
+    record.disabled = true;
+    world.write(record_writes(&record).unwrap()).await;
+    assert!(!world.open_next().await);
+    let failure = world.overflow().await.unwrap().failure.unwrap();
+    assert_eq!(failure.reason, NO_STORAGE);
+    assert!(world.asked.is_empty());
+}
+
+#[tokio::test]
+async fn recount_finds_room() {
+    // Deleted files do not lower the count, so a full count is checked before anything opens.
+    let mut world = World::new(1).await;
+    let row = BucketOverflow {
+        limits: files(5),
+        open: FIRST,
+        failure: Some(OpenFailure {
+            reason: "No access to the bucket.".to_string(),
+            at_ms: 1,
+        }),
+    };
+    let row = overflow_write(GROUP, BUCKET, &row).unwrap();
+    world.write(vec![row, counts_row(FIRST, 5)]).await;
+    assert_eq!(world.run(OpenFullOperation::new(NOW_MS)).await, Ok(true));
+    assert!(world.asked.is_empty());
+    assert_eq!(world.count(FIRST).await, Some(1));
+    assert_eq!(world.overflow().await.unwrap().failure, None);
+}
+
+#[tokio::test]
+async fn clearing_keeps_open() {
+    // With one provider bucket the row and the count go.
+    let mut world = World::new(2).await;
+    world.set(files(9)).await.unwrap();
+    assert_eq!(world.count(FIRST).await, Some(2));
+    world.set(None).await.unwrap();
+    assert_eq!(world.overflow().await, None);
+    assert_eq!(world.count(FIRST).await, None);
+
+    // With several the row stays, as it names the one that takes new files.
+    world.set(files(2)).await.unwrap();
+    world.set(None).await.unwrap();
+    let status = world.status(BUCKET).await;
+    assert_eq!(shown(&status), [("lab", 2, false), ("lab-2", 0, true)]);
+    assert_eq!(status.limits, None);
+    assert_eq!(world.run(OpenFullOperation::new(NOW_MS)).await, Ok(false));
+
+    // New limits count the open provider bucket only and go on from there.
+    let open = status.buckets[1].import_id;
+    world.write(vec![file_row(open, "lab-2/a")]).await;
+    world.set(files(1)).await.unwrap();
+    let status = world.status(BUCKET).await;
+    let expected = [("lab", 2, false), ("lab-2", 1, false), ("lab-3", 0, true)];
+    assert_eq!(shown(&status), expected);
+}
+
+#[tokio::test]
+async fn refuses_unfit_buckets() {
+    let mut tagged = link(FIRST, BUCKET, "lab");
+    tagged.write_pattern = DEFAULT_PATTERN.to_string();
+    let fixed = record_writes(&storage(&[("bucket", "fixed")])).unwrap();
+    let mut disabled = storage(&[]);
+    disabled.disabled = true;
+    let disabled = record_writes(&disabled).unwrap();
+    let none = BucketLimits::default();
+    for (rows, limits, reason) in [
+        (vec![rule_row(&tagged)], files(1), UNLINKED.to_string()),
+        (fixed, files(1), FIXED_BUCKET.to_string()),
+        (disabled, files(1), NO_STORAGE.to_string()),
+        (Vec::new(), Some(none), LimitError::Missing.to_string()),
+        (Vec::new(), files(0), LimitError::Zero.to_string()),
+    ] {
+        let mut world = World::new(2).await;
+        if !rows.is_empty() {
+            world.write(rows).await;
+        }
+        let refused = Err(ImportRuleError::Invalid(reason));
+        assert_eq!(world.set(limits).await, refused);
+        assert_eq!(world.overflow().await, None);
+        assert!(world.asked.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn stale_count_refused() {
+    // A count belongs to one provider bucket and ends with its limits.
+    for (row, counted) in [
+        (limits_row(BUCKET, files(5), OTHER), true),
+        (limits_row(BUCKET, None, FIRST), false),
+    ] {
+        let mut world = World::new(2).await;
+        world.write(vec![row.clone()]).await;
+        let store = StoreLimits {
+            link: link(FIRST, BUCKET, "lab"),
+            limits: files(9).unwrap(),
+            counts: counted.then(BucketCounters::default),
+            written: false,
+        };
+        let changed = Err(ImportRuleError::Conflict(LINKS_CHANGED.to_string()));
+        assert_eq!(world.run(store).await, changed);
+        assert_eq!(world.stored(row.0, row.1).await, Some(row.2));
+    }
+}
+
+#[tokio::test]
+async fn failures_stop_nobody() {
+    // Two full buckets lie more than a page apart; the first one fails.
+    let mut world = World::new(0).await;
+    let (first, last) = (Ulid::from_parts(5, 1), Ulid::from_parts(5, 2));
+    world.add_bucket(first, ("a", "one"), 2).await;
+    world.add_bucket(last, ("z", "two"), 2).await;
+    world.refused = Some("one-2".to_string());
+    let mut rows = vec![counts_row(first, 2), counts_row(last, 2)];
+    rows.push(limits_row("a", files(2), first));
+    rows.push(limits_row("z", files(2), last));
+    rows.extend((0..LIMIT_PAGE).map(|at| limits_row(&format!("m{at:04}"), files(2), OTHER)));
+    world.write(rows).await;
+
+    assert_eq!(world.run(OpenFullOperation::new(NOW_MS)).await, Ok(true));
+
+    assert_eq!(world.asked, ["one-2", "two-2"]);
+    assert!(world.status("a").await.failure.is_some());
+    let status = world.status("z").await;
+    assert_eq!(shown(&status), [("two", 2, false), ("two-2", 0, true)]);
+}
+
+#[tokio::test]
+async fn counts_unlimited_files() {
+    // Without limits nothing keeps a count, so a read counts the files.
+    let mut world = World::new(2).await;
+    let status = world.status(BUCKET).await;
+    assert_eq!(shown(&status), [("lab", 2, true)]);
+    assert_eq!((status.limits, status.buckets[0].bytes), (None, 20));
+    assert_eq!(world.count(FIRST).await, None);
+    // A bucket without a 1:1 link has no provider bucket of its own.
+    assert_eq!(world.status("other").await, OverflowStatus::default());
+}
