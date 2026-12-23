@@ -26,6 +26,8 @@ mod telemetry;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_attached;
+#[cfg(test)]
 mod tests_cache;
 #[cfg(test)]
 mod tests_commits;
