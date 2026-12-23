@@ -232,6 +232,16 @@ impl CaptureDrainOperation {
     }
 }
 
+/// Asks whether this node has a Git store that takes snapshots.
+pub(crate) fn ask_store(document_id: Ulid) -> IoCall {
+    configured_call(document_id)
+}
+
+/// The answer to [`ask_store`]. Without one the graphs are marked, and the drain finds out.
+pub(crate) fn takes_captures(result: IoResult) -> bool {
+    has_store(result).unwrap_or(true)
+}
+
 /// The document of a queued capture mark, keyed by the document and its sequence.
 fn mark_document(key: &[u8]) -> Option<Ulid> {
     let document = <[u8; 16]>::try_from(key.get(..16)?).ok()?;

@@ -34,6 +34,8 @@ pub struct RawStateCache {
 pub struct RawEventPlan {
     pub revision: Option<MetadataRawRevision>,
     pub rebuild: bool,
+    /// Whether nothing of the document was materialized before.
+    pub first: bool,
     pub state_write: (&'static str, ByteView, ByteView),
     state: RawRevisionState,
 }
@@ -57,6 +59,7 @@ impl RawEventPlan {
         Ok(Self {
             revision: state.revision.clone(),
             rebuild,
+            first: false,
             state_write,
             state,
         })
@@ -146,7 +149,10 @@ impl PrepareRawOperation {
             RawReadError::InconsistentLog(format!("raw event log is missing {}", event.event_id))
         })?;
         let rebuild = state.revision.is_some() && !event_matches_state(event, &state);
-        Ok(Next::Done(RawEventPlan::new(event, state, rebuild)?))
+        Ok(Next::Done(RawEventPlan {
+            first: true,
+            ..RawEventPlan::new(event, state, rebuild)?
+        }))
     }
 }
 
