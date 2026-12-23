@@ -25,7 +25,6 @@ use crossfire::{RecvError, TryRecvError, TrySendError, mpmc};
 use tracing::warn;
 use ulid::Ulid;
 
-use super::commit_group::Unsynced;
 use super::handle::{
     CleanupEntry, CleanupKind, EffectHandle, MAX_CLEANUP_ATTEMPTS, ResponseSender,
     StorageReceivers, cleanup_effect, effect_txn_id, finish_cleanup, observe_cleanup,
@@ -196,8 +195,6 @@ pub struct FjallStorage {
     pub(super) txn_rows: HashMap<Ulid, Vec<(&'static str, ByteView)>>,
     /// The handle's hot cache, whose changed rows are dropped before a write replies.
     pub(super) cache: CacheWriter,
-    /// Set while a group of commits runs that shares one disk sync.
-    pub(super) unsynced: Option<Unsynced>,
 }
 
 impl FjallStorage {
@@ -529,15 +526,10 @@ impl FjallStorage {
 
     pub(super) fn forward_read(
         &mut self,
-        mut item: PoolItem,
+        item: PoolItem,
         priority: StoragePriority,
         slow_queue: &mut SlowQueueAggregator,
     ) {
-        if self.syncs_commits() {
-            // Taken between commit groups, so the read sees no commit that waits for its disk sync.
-            item.1
-                .get_or_insert_with(|| Txn::Read(self.store.db.snapshot()));
-        }
         // A large batch reads on the bulk pool, so small foreground reads never wait behind it.
         let priority = match &item.0.0 {
             StorageEffect::BatchRead { reads, .. } if reads.len() > READ_CHUNK => {

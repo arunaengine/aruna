@@ -177,7 +177,6 @@ impl FjallStorage {
             usage_shadow,
             usage_views: HashSet::new(),
             txn_rows: HashMap::new(),
-            unsynced: None,
             cache: CacheWriter::new(handle.cache.clone()),
         }
     }
