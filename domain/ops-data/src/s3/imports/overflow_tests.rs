@@ -542,6 +542,12 @@ async fn clearing_keeps_open() {
     assert_eq!(status.limits, None);
     assert_eq!(world.run(OpenFullOperation::new(NOW_MS)).await, Ok(false));
 
+    // Without limits a deleted file also leaves the shown files of the older provider bucket.
+    let (space, key, _) = file_row(FIRST, "lab/0");
+    world.change(space, key, None).await;
+    let status = world.status(BUCKET).await;
+    assert_eq!(shown(&status), [("lab", 1, false), ("lab-2", 0, true)]);
+
     // New limits count the open provider bucket only and go on from there.
     let open = status.buckets[1].import_id;
     world.write(vec![file_row(open, "lab-2/a")]).await;

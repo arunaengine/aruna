@@ -324,8 +324,8 @@ impl ReadOverflowOperation {
         let limited = self.status.limits.is_some();
         let buckets = self.status.buckets.iter_mut().zip(values);
         for (at, (found, value)) in buckets.enumerate() {
-            // Without limits the counts of the open bucket end where the limits did.
-            match value.filter(|_| limited || !found.open) {
+            // Without limits nothing keeps the stored counts, so the files are counted.
+            match value.filter(|_| limited) {
                 Some(value) => found.count(&BucketCounters::from_bytes(&value)?),
                 None => self.left.push_back(at),
             }
