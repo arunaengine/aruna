@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ulid::Ulid;
 
-use crate::errors::StorageError;
+use crate::errors::{ConversionError, StorageError};
 use crate::id::NodeId;
 use crate::structs::identity::auth::AuthContext;
 use crate::structs::identity::realm::RealmId;
@@ -309,7 +309,8 @@ PREFIX fts: <urn:craqle:fts:>\n";
 pub const EVENT_LIMIT: u32 = 1024;
 pub const RAW_BYTES_LIMIT: u64 = 16 * 1024 * 1024;
 
-/// What the history budget needs of one logged event, so a write never decodes the events.
+/// What the history budget needs of one logged event, so a write never decodes the events. The
+/// create has no row for it, since its event is one read away under the document id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventSize {
     pub node_id: NodeId,
@@ -317,7 +318,17 @@ pub struct EventSize {
     pub bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl EventSize {
+    pub fn of(event: &MetadataEventRecord) -> Result<Self, ConversionError> {
+        Ok(Self {
+            node_id: event.node_id,
+            bytes: postcard::experimental::serialized_size(event)? as u64,
+        })
+    }
+}
+
+/// What one origin may write into a history window and has written, counted from the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawOriginBudget {
     pub document_id: Ulid,
     pub node_id: NodeId,

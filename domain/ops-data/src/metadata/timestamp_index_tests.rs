@@ -58,7 +58,7 @@ fn context() -> (DriverContext, tempfile::TempDir) {
 async fn store(context: &DriverContext, record: &MetadataRegistryRecord) {
     let writes = create_outbox_entries(
         record,
-        &crate::tests::metadata::create_audit(record),
+        Some(&crate::tests::metadata::create_audit(record)),
         Ulid::generate(),
         None,
     )

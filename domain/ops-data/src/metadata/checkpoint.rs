@@ -4,7 +4,7 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
-use aruna_core::metadata::{EVENT_LIMIT, RAW_BYTES_LIMIT};
+use aruna_core::metadata::{EVENT_LIMIT, EventSize, MetadataEventRecord, RAW_BYTES_LIMIT};
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -32,6 +32,8 @@ pub enum CheckpointError {
 pub struct CheckpointOperation {
     local_node: Option<NodeId>,
     record: MetadataRegistryRecord,
+    /// The size of the materialized event if it is the create, which the window then need not read.
+    create: Option<EventSize>,
     /// This node's place among the origins and their share of the window, once read.
     origin: Option<(NodeId, usize)>,
     updating: bool,
@@ -40,10 +42,13 @@ pub struct CheckpointOperation {
 type CheckpointTurn = Result<Next<()>, CheckpointError>;
 
 impl CheckpointOperation {
-    pub fn new(local_node: Option<NodeId>, record: MetadataRegistryRecord) -> Self {
+    /// The check after `event` materialized here.
+    pub fn new(local_node: Option<NodeId>, event: &MetadataEventRecord) -> Self {
+        let create = event.is_create().then(|| EventSize::of(event).ok());
         Self {
             local_node,
-            record,
+            record: event.record.clone(),
+            create: create.flatten(),
             origin: None,
             updating: false,
         }
@@ -108,6 +113,7 @@ impl Operation for CheckpointOperation {
         self.origin = Some((node_id, position));
         Ok(Next::Call(IoCall::child(CheckpointWindowOperation::new(
             self.record.document_id,
+            self.create,
         ))))
     }
 
@@ -123,6 +129,7 @@ impl Operation for CheckpointOperation {
 #[cfg(test)]
 mod call_tests {
     use super::*;
+    use crate::metadata::raw_revision::tests::test_event;
     use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::identity::realm::RealmId;
     use ulid::Ulid;
@@ -150,21 +157,28 @@ mod call_tests {
         }
     }
 
+    fn event(holders: Vec<NodeId>) -> MetadataEventRecord {
+        MetadataEventRecord {
+            record: record(holders),
+            ..test_event(Ulid::from_parts(1, 1), 1)
+        }
+    }
+
     fn used(events: u64, bytes: u64) -> IoResult {
         IoResult::Child(ChildOutcome::new(Ok::<_, IoError>((events, bytes))))
     }
 
     #[test]
     fn non_origin_skips() {
-        let mut offline = CheckpointOperation::new(None, record(vec![node(1)]));
+        let mut offline = CheckpointOperation::new(None, &event(vec![node(1)]));
         assert_eq!(offline.first(), Ok(Next::Done(())));
-        let mut outsider = CheckpointOperation::new(Some(node(2)), record(vec![node(1)]));
+        let mut outsider = CheckpointOperation::new(Some(node(2)), &event(vec![node(1)]));
         assert_eq!(outsider.first(), Ok(Next::Done(())));
     }
 
     #[test]
     fn full_window_checkpoints() {
-        let mut checkpoint = CheckpointOperation::new(Some(node(1)), record(vec![node(1)]));
+        let mut checkpoint = CheckpointOperation::new(Some(node(1)), &event(vec![node(1)]));
         assert!(matches!(
             checkpoint.first(),
             Ok(Next::Call(IoCall::Child(_)))
@@ -183,13 +197,13 @@ mod call_tests {
     // Its update child holds the document; a hold here too would wait on itself forever.
     #[test]
     fn update_holds_document() {
-        let checkpoint = CheckpointOperation::new(Some(node(1)), record(vec![node(1)]));
+        let checkpoint = CheckpointOperation::new(Some(node(1)), &event(vec![node(1)]));
         assert_eq!(checkpoint.hold_scope(), None);
     }
 
     #[test]
     fn open_window_skips() {
-        let mut checkpoint = CheckpointOperation::new(Some(node(1)), record(vec![node(1)]));
+        let mut checkpoint = CheckpointOperation::new(Some(node(1)), &event(vec![node(1)]));
         checkpoint.first().unwrap();
         assert_eq!(checkpoint.next(used(1, 1)), Ok(Next::Done(())));
     }

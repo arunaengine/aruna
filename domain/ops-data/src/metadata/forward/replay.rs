@@ -8,14 +8,14 @@ use crate::metadata::create_document::resolve_metadata_id;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    CREATE_ACCEPTANCE_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
+    DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
 };
 use aruna_core::metadata::MetadataEventRecord;
 use aruna_core::metadata::protocol::MetadataTransportMessage;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::holds_placement;
 use aruna_core::rows::{decode, read_row, values};
-use aruna_core::storage_entries::{create_acceptance_key, metadata_document_key};
+use aruna_core::storage_entries::{create_event_key, metadata_document_key};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -80,10 +80,7 @@ fn pending_scan(document_id: Ulid) -> IoCall {
 fn create_rows(document_id: Ulid) -> IoCall {
     IoCall::Read(vec![
         (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id)),
-        (
-            CREATE_ACCEPTANCE_KEYSPACE,
-            create_acceptance_key(document_id),
-        ),
+        (EVENT_LOG_KEYSPACE, create_event_key(document_id)),
     ])
 }
 

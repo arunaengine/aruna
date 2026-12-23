@@ -2,12 +2,17 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::metadata::{
+    MetadataBatch, MetadataBatchSource, MetadataDot, MetadataEventPayload, MetadataQuadOp,
+    deterministic_materialization_actor,
+};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structured_id::{BucketId, MetaResourceId, PlacementHandle, StructuredId};
 use aruna_core::types::GroupId;
 use aruna_storage::storage;
+use craqle::{ActorId, VectorClock};
 use tempfile::{TempDir, tempdir};
 use ulid::Ulid;
 
@@ -49,6 +54,50 @@ pub(crate) fn metadata_test() -> MetadataTest {
         },
         _storage_dir: storage_dir,
         _metadata_dir: metadata_dir,
+    }
+}
+
+/// The change of the event `new` that gives a document its name in place of the one the event
+/// `old` gave it; `jsonld` is the whole crate with the new name.
+pub(crate) fn rename_payload(
+    graph_iri: &str,
+    old: (Ulid, &str),
+    new: (Ulid, &str),
+    jsonld: String,
+) -> MetadataEventPayload {
+    // Materializing a create gives its quads this actor too.
+    let actor = |event_id| deterministic_materialization_actor(event_id);
+    let mut witnessed = VectorClock::default();
+    witnessed.advance(ActorId::from_bytes(actor(old.0)), 1);
+    let subject = format!("<{graph_iri}>");
+    let predicate = "<http://schema.org/name>".to_string();
+    let ops = vec![
+        MetadataQuadOp::Remove {
+            subject: subject.clone(),
+            predicate: predicate.clone(),
+            object: format!("\"{}\"", old.1),
+            witnessed: witnessed.clone(),
+        },
+        MetadataQuadOp::Add {
+            subject,
+            predicate,
+            object: format!("\"{}\"", new.1),
+            dot: MetadataDot {
+                actor: actor(new.0),
+                counter: 1,
+            },
+        },
+    ];
+    MetadataEventPayload::ApplyBatch {
+        batch: MetadataBatch {
+            graph_iri: graph_iri.to_string(),
+            actor: actor(new.0),
+            counter: 1,
+            base_clock: witnessed,
+            ops,
+            timestamp_millis: 1,
+        },
+        authored: MetadataBatchSource::ReplaceRoCrate { jsonld },
     }
 }
 

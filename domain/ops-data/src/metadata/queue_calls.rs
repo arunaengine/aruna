@@ -20,7 +20,7 @@ use super::{
     GroupJobsOperation, JobGroupOperation, JobMode, JobSetOperation, MATERIALIZATION_PAGE_SIZE,
     MaterializationBatchOperation, MaterializationGroupOutcome, MaterializationTurn, Member,
     MetadataDrainResult, MetadataMaterializationError, NextTimerOperation, Opened,
-    ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, SetOutcome, SetPart, ask_store, event_read,
+    ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, SetOutcome, SetPart, ask_store,
     finished_document_id, graph_call, lifecycle_read, record_read, sidecar_read, status_read,
 };
 use crate::metadata::raw_events::RawRevisionState;
@@ -45,8 +45,8 @@ use aruna_core::rows::HeldChange;
 use aruna_core::rows::SettleRowsOperation;
 use aruna_core::storage_entries::{
     capture_key, create_event_entry, dead_letter_entry, dead_letter_key, document_job_entry,
-    document_job_key, document_job_prefix, graph_lifecycle_entry, materialization_job_key,
-    materialization_status_entry,
+    document_job_key, document_job_prefix, graph_lifecycle_entry, logged_event_reads,
+    materialization_job_key, materialization_status_entry,
 };
 use aruna_core::task::{TaskEvent, TaskKey};
 use aruna_core::types::{Key, Value};
@@ -86,6 +86,16 @@ fn job(due_at_ms: u64) -> MetadataMaterializationRecord {
 
 fn event_row() -> Value {
     create_event_entry(&event()).unwrap().2
+}
+
+/// The answer to the two reads of the create.
+fn logged() -> IoResult {
+    IoResult::Values(vec![None, Some(event_row())])
+}
+
+fn with_status(event: [(&'static str, Key); 2]) -> Vec<(&'static str, Key)> {
+    let status = [status_read(ids().0)];
+    status.into_iter().chain(event).collect()
 }
 
 fn sidecar_row(job: &MetadataMaterializationRecord) -> Value {
@@ -154,9 +164,9 @@ fn scan_finds_due() {
     let read = vec![sidecar_read(document_id, event_id)];
     same_call(sidecars, Ok(Next::Call(IoCall::Read(read))));
     let live = scan.next(IoResult::Values(vec![Some(sidecar_row(&job(1)))]));
-    let reads = vec![status_read(document_id), event_read(document_id, event_id)];
+    let reads = with_status(logged_event_reads(document_id, event_id));
     same_call(live, Ok(Next::Call(IoCall::Read(reads))));
-    let done = scan.next(IoResult::Values(vec![None, Some(event_row())]));
+    let done = scan.next(IoResult::Values(vec![None, None, Some(event_row())]));
     assert_eq!(
         done,
         Ok(Next::Done((vec![(job_key(), job(1))], false, None)))
@@ -266,9 +276,9 @@ fn load_drops_malformed() {
 fn older_event_blocks() {
     let (document_id, event_id) = ids();
     let mut older = OlderJobOperation::new(vec![job(1)]);
-    let read = vec![event_read(document_id, event_id)];
-    assert_eq!(older.first(), Ok(Next::Call(IoCall::Read(read))));
-    let blocked = older.next(IoResult::Values(vec![Some(event_row())]));
+    let reads = logged_event_reads(document_id, event_id).to_vec();
+    assert_eq!(older.first(), Ok(Next::Call(IoCall::Read(reads))));
+    let blocked = older.next(logged());
     assert_eq!(blocked, Ok(Next::Done(true)));
 }
 
@@ -276,7 +286,7 @@ fn older_event_blocks() {
 fn older_orphan_pruned() {
     let mut older = OlderJobOperation::new(vec![job(1)]);
     older.first().unwrap();
-    assert!(is_child(&older.next(IoResult::Values(vec![None]))));
+    assert!(is_child(&older.next(IoResult::Values(vec![None, None]))));
     let done = older.next(child(Ok::<(), Error>(())));
     assert_eq!(done, Ok(Next::Done(false)));
 }
@@ -292,9 +302,29 @@ fn job_run(status: Option<MaterializationStatusRecord>) -> MaterializationJobOpe
     run
 }
 
+// Only a create whose own status still waits skips the rows of an earlier graph. Whatever else the
+// status says, the graph may have left some.
+#[test]
+fn first_graph_known() {
+    let first = |status: Option<MaterializationStatusRecord>, event: &MetadataEventRecord| {
+        job_run(status).awaits_create(event)
+    };
+    let (create, mut merge) = (event(), event());
+    let pending = MaterializationStatusRecord::pending(&create, 1);
+    assert!(first(Some(pending.clone()), &create));
+    let newer = create_event(ids().0, Ulid::from_parts(32, 1), "newer");
+    let newer = MaterializationStatusRecord::pending(&newer, 1);
+    let done = materialization_success_status(&job(1), &create, None, 1);
+    for status in [None, Some(newer), Some(done)] {
+        assert!(!first(status, &create));
+    }
+    merge.payload = MetadataEventPayload::Checkpoint { snapshot: None };
+    assert!(!first(Some(pending), &merge));
+}
+
 /// The answer to the first read of a job: its event, no registry row and no deletion.
 fn found_event() -> IoResult {
-    IoResult::Values(vec![Some(event_row()), None, None])
+    IoResult::Values(vec![None, Some(event_row()), None, None])
 }
 
 fn processed(
@@ -310,13 +340,10 @@ fn processed(
 fn missing_event_settles() {
     let (document_id, event_id) = ids();
     let mut run = job_run(None);
-    let read = vec![
-        event_read(document_id, event_id),
-        record_read(document_id),
-        lifecycle_read(document_id),
-    ];
+    let mut read = logged_event_reads(document_id, event_id).to_vec();
+    read.extend([record_read(document_id), lifecycle_read(document_id)]);
     assert_eq!(run.first(), Ok(Next::Call(IoCall::Read(read))));
-    let processed = processed(run.next(IoResult::Values(vec![None, None, None])));
+    let processed = processed(run.next(IoResult::Values(vec![None, None, None, None])));
     let settled = CompletedMaterializationJob::without_rows(job_key(), sidecar_key(), None);
     let finished = FinishedMaterializationJob::Completed(settled);
     assert_eq!(processed.finished, Some(finished));
@@ -337,7 +364,7 @@ fn deleted_graph_fails() {
         2,
     );
     let deleted = graph_lifecycle_entry(&deleted).unwrap().2;
-    let read = IoResult::Values(vec![Some(event_row()), None, Some(deleted)]);
+    let read = IoResult::Values(vec![None, Some(event_row()), None, Some(deleted)]);
     let processed = processed(run.next(read));
     let Some(FinishedMaterializationJob::Completed(completed)) = processed.finished else {
         panic!("expected a completed job");
@@ -475,7 +502,7 @@ fn materialized(raw_revision: Option<MetadataRawRevision>) -> MaterializedCreate
     );
     MaterializedCreateEvent {
         raw_revision,
-        raw_state_write: state_write,
+        raw_state_write: Some(state_write),
         validation_write: None,
     }
 }
@@ -545,7 +572,7 @@ fn applied_scaffold_marked() {
     let mut operation = marking();
     operation.stage = JobStage::Raw;
     let applied = operation.next(child(Ok::<_, RawReadError>(plan)));
-    let create = graph_materialization_effect(&event(), None, false);
+    let create = graph_materialization_effect(&event());
     assert_eq!(applied, Ok(graph_call(create)));
     let graph_iri = event().record.graph_iri;
     let created = MetadataEvent::CreateCrateResult {
@@ -564,8 +591,8 @@ fn applied_scaffold_marked() {
     assert_eq!(operation.next(created), Ok(graph_call(export)));
 }
 
-// The finish that stores a job's graph queues its capture mark under the document's next
-// capture sequence and drops the hold; a job that stored none only drops its hold.
+// The finish that stores a create's graph queues its capture mark as the document's first and
+// drops the hold; a job that stored none only drops its hold.
 #[test]
 fn finish_readies_mark() {
     let capture = capture_mark(ids().1, "{}");
@@ -581,7 +608,7 @@ fn finish_readies_mark() {
         panic!("expected the finish writes, got {written:?}");
     };
     assert!(writes.contains(&queued(0, &capture)));
-    assert!(writes.contains(&counter(1)));
+    assert!(!writes.contains(&counter(1)));
     let deleted = commit.next(IoResult::Done);
     let Ok(Next::Call(IoCall::Delete(deletes))) = deleted else {
         panic!("expected the finish deletes, got {deleted:?}");
@@ -654,7 +681,7 @@ fn pending_readies_capture() {
     let Ok(Next::Call(IoCall::Write(writes))) = written else {
         panic!("expected the finish writes, got {written:?}");
     };
-    assert_eq!(writes, vec![queued(0, &capture), counter(1)]);
+    assert_eq!(writes, vec![queued(0, &capture)]);
 }
 
 // A finished job whose graph the finish keeps, with the capture its job made.
@@ -692,6 +719,46 @@ fn finish_orders_captures() {
     assert!(writes.contains(&queued(5, &capture_mark(ids().1, "newer"))));
     assert!(writes.contains(&queued(6, &capture_mark(ids().1, "late"))));
     assert!(writes.contains(&counter(7)));
+}
+
+// The capture of a create needs no counter: whatever comes with or after it counts from 1, also
+// when it finishes first.
+#[test]
+fn create_stores_none() {
+    let create = || captured(Ulid::from_parts(32, 1), "create", false);
+    let merge = || captured(Ulid::from_parts(33, 1), "merge", true);
+    let captures = |jobs: Vec<FinishedMaterializationJob>, counted: Option<u64>| {
+        let mut commit = CommitFinishOperation::new(jobs);
+        commit.first().unwrap();
+        let counted = counted.map(|next| Value::from(next.to_be_bytes().to_vec()));
+        let Ok(Next::Call(IoCall::Write(writes))) =
+            commit.next(IoResult::Values(vec![None, counted]))
+        else {
+            panic!("expected the finish writes");
+        };
+        let ours = [MATERIALIZATION_CAPTURE_KEYSPACE, CAPTURE_SEQUENCE_KEYSPACE];
+        let rows = writes
+            .into_iter()
+            .filter(|(space, _, _)| ours.contains(space));
+        rows.collect::<Vec<_>>()
+    };
+    let (first, second) = (
+        capture_mark(ids().1, "create"),
+        capture_mark(ids().1, "merge"),
+    );
+    assert_eq!(captures(vec![create()], None), [queued(0, &first)]);
+    assert_eq!(
+        captures(vec![merge()], None),
+        [queued(1, &second), counter(2)]
+    );
+    assert_eq!(
+        captures(vec![create()], Some(2)),
+        [queued(2, &first), counter(3)]
+    );
+    assert_eq!(
+        captures(vec![create(), merge()], None),
+        [queued(0, &first), queued(1, &second), counter(2)]
+    );
 }
 
 fn drain_result(turn: MaterializationTurn<MetadataDrainResult>) -> MetadataDrainResult {
@@ -928,7 +995,6 @@ fn staged_jobs(count: u64) -> Vec<StagedJob> {
             job,
             raw: StagedRaw::Known {
                 revision: None,
-                rebuild: false,
                 state_write: materialized(None).raw_state_write,
             },
             first: true,
@@ -1261,7 +1327,7 @@ fn requeue_drops_orphan() {
     let (document_id, event_id) = ids();
     let mut requeue = RequeueJobOperation::new(dead_letter(1));
     requeue.first().unwrap();
-    let dropped = requeue.next(IoResult::Values(vec![None, None]));
+    let dropped = requeue.next(IoResult::Values(vec![None, None, None]));
     let delete = vec![(DEAD_LETTER_KEYSPACE, dead_letter_key(document_id, event_id))];
     assert_eq!(dropped, Ok(Next::Call(IoCall::Delete(delete))));
     assert_eq!(requeue.next(IoResult::Done), Ok(Next::Done(false)));
@@ -1277,9 +1343,9 @@ fn exists_finds_live() {
     let read = vec![sidecar_read(document_id, event_id)];
     assert_eq!(sidecar, Ok(Next::Call(IoCall::Read(read))));
     let live = probe.next(IoResult::Values(vec![Some(sidecar_row(&job(1)))]));
-    let reads = vec![event_read(document_id, event_id), status_read(document_id)];
+    let reads = with_status(logged_event_reads(document_id, event_id));
     assert_eq!(live, Ok(Next::Call(IoCall::Read(reads))));
-    let found = probe.next(IoResult::Values(vec![Some(event_row()), None]));
+    let found = probe.next(IoResult::Values(vec![None, None, Some(event_row())]));
     assert_eq!(found, Ok(Next::Done(true)));
 }
 

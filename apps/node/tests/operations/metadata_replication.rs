@@ -17,9 +17,7 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, NetEvent, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{
-    EVENT_LOG_KEYSPACE, METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE,
-};
+use aruna_core::keyspaces::METADATA_INDEX_KEYSPACE;
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::{
     GraphLifecycleRecord, MetadataBatchSource, MetadataDeleteRecord, MetadataEffect, MetadataEvent,
@@ -30,7 +28,8 @@ use aruna_core::placement::resolver::{
 };
 use aruna_core::placement::{choose_origin_bucket, held_buckets, resolve_shard_holders};
 use aruna_core::storage_entries::{
-    create_event_entry, event_log_key, lifecycle_revision_change, metadata_registry_key,
+    create_event_entry, lifecycle_revision_change, logged_event_reads, logged_event_value,
+    metadata_registry_key,
 };
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
@@ -243,7 +242,7 @@ async fn replan_reaches_replacement() -> Result<(), Box<dyn std::error::Error>> 
         nodes[0].context.as_ref(),
     )
     .await?;
-    let (latest_registry, _) = read_holder_set(&nodes[0], group_id, document_id)
+    let latest_registry = read_holder_set(&nodes[0], group_id, document_id)
         .await?
         .expect("origin persisted latest metadata update");
     let latest_update_id = latest_registry.last_event_id;
@@ -1444,14 +1443,16 @@ async fn read_event_value(
     match node
         .context
         .storage_handle
-        .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: EVENT_LOG_KEYSPACE,
-            key: event_log_key(document_id, event_id),
+        .send_effect(Effect::Storage(StorageEffect::BatchRead {
+            reads: logged_event_reads(document_id, event_id).to_vec(),
             txn_id: None,
         }))
         .await
     {
-        Event::Storage(StorageEvent::ReadResult { value, .. }) => Ok(value),
+        Event::Storage(StorageEvent::BatchReadResult { values }) => {
+            let mut values = values.into_iter().map(|(_, value)| value);
+            Ok(logged_event_value(event_id, &mut values))
+        }
         Event::Storage(StorageEvent::Error { error }) => Err(error.into()),
         other => Err(format!("unexpected event log read event: {other:?}").into()),
     }
@@ -1461,36 +1462,21 @@ async fn read_holder_set(
     node: &TestNode,
     group_id: Ulid,
     document_id: Ulid,
-) -> Result<Option<(MetadataRegistryRecord, Vec<aruna_core::id::NodeId>)>, Box<dyn std::error::Error>>
-{
+) -> Result<Option<MetadataRegistryRecord>, Box<dyn std::error::Error>> {
     let key = metadata_registry_key(group_id, document_id);
     match node
         .context
         .storage_handle
-        .send_effect(Effect::Storage(StorageEffect::BatchRead {
-            reads: vec![
-                (METADATA_INDEX_KEYSPACE, key.clone()),
-                (METADATA_HOLDERS_KEYSPACE, key),
-            ],
+        .send_effect(Effect::Storage(StorageEffect::Read {
+            key_space: METADATA_INDEX_KEYSPACE,
+            key,
             txn_id: None,
         }))
         .await
     {
-        Event::Storage(StorageEvent::BatchReadResult { values }) => {
-            let [(_, registry), (_, holders)] = values.as_slice() else {
-                return Err(
-                    format!("unexpected metadata index read count: {}", values.len()).into(),
-                );
-            };
-            match (registry, holders) {
-                (Some(registry), Some(holders)) => Ok(Some((
-                    postcard::from_bytes(registry)?,
-                    postcard::from_bytes(holders)?,
-                ))),
-                (None, None) => Ok(None),
-                _ => Err("metadata registry and holder indexes diverged".into()),
-            }
-        }
+        Event::Storage(StorageEvent::ReadResult { value, .. }) => Ok(value
+            .map(|value| postcard::from_bytes(&value))
+            .transpose()?),
         Event::Storage(StorageEvent::Error { error }) => Err(error.into()),
         other => Err(format!("unexpected metadata index read event: {other:?}").into()),
     }
@@ -1532,15 +1518,15 @@ async fn wait_persisted_update(
         || async {
             renew_presence(renew).await;
             Ok(match read_holder_set(node, group_id, document_id).await? {
-                Some((registry, _)) if registry.last_event_id == expected_event_id => 0,
+                Some(registry) if registry.last_event_id == expected_event_id => 0,
                 _ => 1,
             })
         },
     )
     .await?;
-    let (registry, _) = read_holder_set(node, group_id, document_id)
+    let registry = read_holder_set(node, group_id, document_id)
         .await?
-        .filter(|(registry, _)| registry.last_event_id == expected_event_id)
+        .filter(|registry| registry.last_event_id == expected_event_id)
         .ok_or_else(|| -> Box<dyn std::error::Error> {
             format!("replacement did not converge to update {expected_event_id}").into()
         })?;
@@ -1566,9 +1552,8 @@ async fn wait_holder_set(
                     .find(|node| node.net.node_id() == *node_id)
                     .ok_or("holder fixture node missing")?;
                 match read_holder_set(node, group_id, document_id).await? {
-                    Some((registry, holders))
-                        if same_holder_set(&registry.holder_node_ids, expected_holders)
-                            && same_holder_set(&holders, expected_holders) => {}
+                    Some(registry)
+                        if same_holder_set(&registry.holder_node_ids, expected_holders) => {}
                     _ => pending += 1,
                 }
             }

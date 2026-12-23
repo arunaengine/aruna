@@ -214,7 +214,7 @@ async fn waits_until_readable() {
 #[tokio::test]
 async fn concurrent_describe_clean() {
     use aruna_core::events::{Event, StorageEvent};
-    use aruna_core::keyspaces::DOCUMENT_LIFECYCLE_KEYSPACE;
+    use aruna_core::keyspaces::EVENT_LOG_KEYSPACE;
 
     let test = setup_network_state().await;
     add_bucket(&test).await;
@@ -237,7 +237,7 @@ async fn concurrent_describe_clean() {
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: DOCUMENT_LIFECYCLE_KEYSPACE,
+            key_space: EVENT_LOG_KEYSPACE,
             prefix: None,
             start: None,
             limit: 64,

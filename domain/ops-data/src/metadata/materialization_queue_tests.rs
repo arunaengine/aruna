@@ -6,14 +6,16 @@ use super::*;
 use crate::metadata::revision_read::RawViewOperation;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    DOCUMENT_IRI_KEYSPACE, IRI_INDEX_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE,
-    RAW_REVISION_KEYSPACE,
+    DOCUMENT_IRI_KEYSPACE, EVENT_LOG_KEYSPACE, IRI_INDEX_KEYSPACE,
+    MATERIALIZATION_CAPTURE_KEYSPACE, RAW_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::{
-    MetadataBatchSource, MetadataRawRevision, MetadataRequestDurability,
-    deterministic_materialization_actor,
+    MetadataBatchSource, MetadataRequestDurability, deterministic_materialization_actor,
 };
-use aruna_core::storage_entries::{create_event_entry, materialization_job_key, raw_revision_key};
+use aruna_core::storage_entries::{
+    create_event_entry, create_event_key, document_event_key, materialization_job_key,
+    raw_revision_key,
+};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -27,7 +29,7 @@ use std::thread;
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::StorageEvent;
 use aruna_core::time::unix_timestamp_millis;
-use aruna_runner::testing::{assert_serial, read_value, write_entries};
+use aruna_runner::testing::{assert_serial, read_value, scan_prefix, write_entries};
 use aruna_test_harness::metadata::process_materialization_batch;
 
 use crate::stepper::Stepper;
@@ -1161,7 +1163,10 @@ async fn deadletter_drops_superseded() {
     let old_event_id = Ulid::from_parts(1, 1);
     let newer_event_id = Ulid::from_parts(2, 1);
     let old_event = create_event(document_id, old_event_id, "old");
-    let newer_event = create_event(document_id, newer_event_id, "newer");
+    let newer_event = with_payload(
+        create_event(document_id, newer_event_id, "newer"),
+        MetadataEventPayload::Checkpoint { snapshot: None },
+    );
     let newer_status = materialized_status(document_id, &newer_event);
     let due = DeadLetterRecord {
         job: MetadataMaterializationRecord {
@@ -1238,12 +1243,16 @@ fn requeue_reads_guard() {
     assert_eq!(
         requeue.first(),
         Ok(Next::Call(IoCall::Read(vec![
-            event_read(document_id, event_id),
             status_read(document_id),
+            (
+                EVENT_LOG_KEYSPACE,
+                document_event_key(document_id, event_id)
+            ),
+            (EVENT_LOG_KEYSPACE, create_event_key(document_id)),
         ])))
     );
     let event_row = create_event_entry(&event).unwrap().2;
-    let written = requeue.next(IoResult::Values(vec![Some(event_row), None]));
+    let written = requeue.next(IoResult::Values(vec![None, None, Some(event_row)]));
     let Ok(Next::Call(IoCall::Write(rows))) = written else {
         panic!("expected the requeue rows, got {written:?}");
     };
@@ -1323,7 +1332,7 @@ fn effect_uses_event() {
     let event = create_event(document_id, event_id, "deterministic");
     let deterministic_actor = Some(deterministic_materialization_actor(event_id));
 
-    match graph_materialization_effect(&event, None, false) {
+    match graph_materialization_effect(&event) {
         MetadataEffect::CreateCrate { request } => {
             assert_eq!(
                 request.durability,
@@ -1340,27 +1349,8 @@ fn effect_uses_event() {
             jsonld: "{}".to_string(),
         },
     );
-    match graph_materialization_effect(&rocrate, None, false) {
+    match graph_materialization_effect(&rocrate) {
         MetadataEffect::ApplyRoCrate { request } => {
-            assert_eq!(
-                request.durability,
-                MetadataRequestDurability::WalAlreadyDurable
-            );
-            assert_eq!(request.deterministic_actor, deterministic_actor);
-        }
-        other => panic!("unexpected materialization effect: {other:?}"),
-    }
-
-    let raw_revision = MetadataRawRevision {
-        jsonld: r#"{"@context":"https://w3id.org/ro/crate/1.2/context","@graph":[]}"#.to_string(),
-        winning_event_id: event_id,
-        context_digest: [1; 32],
-        dataset_digest: Some([2; 32]),
-        merged: None,
-    };
-    match graph_materialization_effect(&rocrate, Some(&raw_revision), true) {
-        MetadataEffect::ApplyRoCrate { request } => {
-            assert_eq!(request.jsonld, raw_revision.jsonld);
             assert_eq!(
                 request.durability,
                 MetadataRequestDurability::WalAlreadyDurable
@@ -1385,8 +1375,8 @@ fn replaying_same_event() {
 
     for event in [event, data] {
         assert_eq!(
-            graph_materialization_effect(&event, None, false),
-            graph_materialization_effect(&event, None, false)
+            graph_materialization_effect(&event),
+            graph_materialization_effect(&event)
         );
     }
 }
@@ -1587,7 +1577,10 @@ async fn finish_keeps_newer() {
     let old_event_id = Ulid::from_parts(1, 1);
     let newer_event_id = Ulid::from_parts(2, 1);
     let old_event = create_event(document_id, old_event_id, "old");
-    let newer_event = create_event(document_id, newer_event_id, "newer");
+    let newer_event = with_payload(
+        create_event(document_id, newer_event_id, "newer"),
+        MetadataEventPayload::Checkpoint { snapshot: None },
+    );
     let old_job = MetadataMaterializationRecord {
         document_id,
         event_id: old_event_id,
@@ -1888,7 +1881,7 @@ async fn late_merges_chain() {
     write_entries(
         &storage,
         vec![
-            stored.state_write,
+            stored.state_write.unwrap(),
             materialization_status_entry(&newer_status).unwrap(),
         ],
     )
@@ -1923,7 +1916,7 @@ async fn late_merges_chain() {
                 )),
                 iri_index_writes: Vec::new(),
                 link_deletes: Vec::new(),
-                raw_state_write: Some(plan.state_write),
+                raw_state_write: plan.state_write,
                 validation_write: None,
                 merge: true,
                 opens: false,
@@ -2142,19 +2135,20 @@ async fn supersedes_prior_rows() {
             .as_ref()
             .to_vec()
     };
-    let document_row = |object: &str| {
-        aruna_core::structs::storage::data::link::document_key(document_id, &key_of(object))
-    };
     assert!(
         !storage_key_exists(&storage, IRI_INDEX_KEYSPACE, key_of("o1")).await,
         "prior revision rows must be removed"
     );
-    assert!(!storage_key_exists(&storage, DOCUMENT_IRI_KEYSPACE, document_row("o1")).await);
     assert!(
         storage_key_exists(&storage, IRI_INDEX_KEYSPACE, key_of("o2")).await,
         "current revision rows must remain"
     );
-    assert!(storage_key_exists(&storage, DOCUMENT_IRI_KEYSPACE, document_row("o2")).await);
+    let prefix = document_id.to_bytes().to_vec();
+    let lists = scan_prefix(&storage, DOCUMENT_IRI_KEYSPACE, &prefix).await;
+    let [(_, list)] = lists.as_slice() else {
+        panic!("the document lists its postings in one row, got {lists:?}");
+    };
+    assert_eq!(list.as_ref(), &key_of("o2")[..64]);
     match storage
         .send_storage_effect(StorageEffect::Read {
             key_space: RAW_REVISION_KEYSPACE,

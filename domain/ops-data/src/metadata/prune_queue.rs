@@ -27,6 +27,7 @@ use thiserror::Error;
 use tracing::{info, warn};
 use ulid::Ulid;
 
+use super::iri_index::{LIST_PAGE, listed_postings};
 use super::prune_jobs::{DuePrune, DuePruneOperation, settled_prune};
 use crate::metadata::deletion_guard::{PruneGraphOperation, metadata_call};
 use crate::metadata::graph_deleted::{GraphDeletedError, GraphDeletedOperation};
@@ -148,10 +149,11 @@ impl DeletedIndexOperation {
         }
     }
 
-    fn space(&self) -> &'static str {
+    /// The rows a document's pages read, and how many at once.
+    fn space(&self) -> (&'static str, usize) {
         match self.stage {
-            IndexStage::Iri => DOCUMENT_IRI_KEYSPACE,
-            _ => DOCUMENT_LINK_KEYSPACE,
+            IndexStage::Iri => (DOCUMENT_IRI_KEYSPACE, LIST_PAGE),
+            _ => (DOCUMENT_LINK_KEYSPACE, ROW_PAGE),
         }
     }
 
@@ -168,7 +170,8 @@ impl DeletedIndexOperation {
             }
             if let Some(document_id) = self.documents.get(self.position) {
                 let prefix = Key::from(document_id.to_bytes().to_vec());
-                self.pages = Some(PrefixPages::new(self.space(), prefix, ROW_PAGE));
+                let (space, limit) = self.space();
+                self.pages = Some(PrefixPages::new(space, prefix, limit));
                 continue;
             }
             match self.stage {
@@ -184,21 +187,20 @@ impl DeletedIndexOperation {
     fn page_read(&mut self, result: IoResult) -> Result<Next<()>, MetadataError> {
         let document_id = self.documents[self.position];
         let pages = self.pages.as_mut().ok_or(MetadataError::InvalidEffect)?;
-        for (key, _) in pages.take(result)? {
+        for (key, value) in pages.take(result)? {
+            if self.stage == IndexStage::Iri {
+                // The list goes after its postings, so a stop in between forgets none.
+                let postings = listed_postings(document_id, &value);
+                (self.iri).extend(postings.map(|key| (IRI_INDEX_KEYSPACE, Key::from(key))));
+                self.iri.push((DOCUMENT_IRI_KEYSPACE, key));
+                continue;
+            }
             let Some(posting) = key.get(16..).map(<[u8]>::to_vec) else {
                 continue;
             };
             let row = Key::from(document_key(document_id, &posting));
-            match self.stage {
-                IndexStage::Iri => {
-                    self.iri.push((IRI_INDEX_KEYSPACE, Key::from(posting)));
-                    self.iri.push((DOCUMENT_IRI_KEYSPACE, row));
-                }
-                _ => {
-                    self.links.push((DOCUMENT_LINK_KEYSPACE, row));
-                    self.links.push((DATA_LINK_KEYSPACE, Key::from(posting)));
-                }
-            }
+            self.links.push((DOCUMENT_LINK_KEYSPACE, row));
+            self.links.push((DATA_LINK_KEYSPACE, Key::from(posting)));
         }
         self.scan()
     }

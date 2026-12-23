@@ -4,7 +4,7 @@
 
 use super::{
     MATERIALIZATION_BATCH_BYTES, MATERIALIZATION_PAGE_SIZE, MaterializationTurn,
-    MetadataMaterializationError, decode_status, event_read, job_superseded, logged_event, merges,
+    MetadataMaterializationError, decode_status, job_superseded, logged_event, merges,
     sidecar_read, status_read,
 };
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -14,8 +14,10 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::{MetadataEventRecord, MetadataMaterializationRecord};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::{HeldChange, values};
-use aruna_core::storage_entries::{document_job_key, materialization_job_key};
+use aruna_core::rows::HeldChange;
+use aruna_core::storage_entries::{
+    document_job_key, logged_event_reads, logged_event_value, materialization_job_key,
+};
 use aruna_core::types::{Key, Value};
 use byteview::ByteView;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -85,11 +87,10 @@ impl Operation for JobsExistOperation {
                     .map(|value| postcard::from_bytes::<MetadataMaterializationRecord>(&value));
                 match job {
                     Some(Ok(job)) if job.due_at_ms == due_at_ms => {
-                        let reads = vec![
-                            event_read(job.document_id, job.event_id),
-                            status_read(job.document_id),
-                        ];
+                        let status = [status_read(job.document_id)];
+                        let event = logged_event_reads(job.document_id, job.event_id);
                         self.stage = ExistStage::Live(key, job);
+                        let reads = status.into_iter().chain(event).collect();
                         Ok(Next::Call(IoCall::Read(reads)))
                     }
                     Some(Err(error)) => {
@@ -104,7 +105,9 @@ impl Operation for JobsExistOperation {
                 }
             }
             ExistStage::Live(key, job) => {
-                let [event, status] = values::<2>(result)?;
+                let mut values = result.values()?.into_iter();
+                let status = values.next().flatten();
+                let event = logged_event_value(job.event_id, &mut values);
                 let live = match logged_event(job.document_id, job.event_id, event) {
                     Ok(event) => !(decode_status(status)?)
                         .is_some_and(|status| job_superseded(&status, &job, merges(&event))),
@@ -333,7 +336,8 @@ impl DueJobsOperation {
         let statuses = documents
             .iter()
             .map(|document_id| status_read(*document_id));
-        let events = (due.iter()).map(|(_, job)| event_read(job.document_id, job.event_id));
+        let events =
+            (due.iter()).flat_map(|(_, job)| logged_event_reads(job.document_id, job.event_id));
         let reads = statuses.chain(events).collect();
         self.stage = ScanStage::Live(due);
         Ok(Next::Call(IoCall::Read(reads)))
@@ -355,7 +359,8 @@ impl DueJobsOperation {
             }
         }
         let mut live = Vec::with_capacity(due.len());
-        for ((key, job), event) in due.into_iter().zip(values) {
+        for (key, job) in due {
+            let event = logged_event_value(job.event_id, &mut values);
             let merge = (event.as_ref())
                 .and_then(|event| postcard::from_bytes::<MetadataEventRecord>(event).ok())
                 .is_some_and(|event| merges(&event));

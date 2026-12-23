@@ -29,10 +29,9 @@ use aruna_core::document_apply::{deferred_topics_key, topic_cursor_key};
 use aruna_core::errors::StorageError;
 use aruna_core::events::Event;
 use aruna_core::keyspaces::{
-    APPLIED_OPS_KEYSPACE, AUTH_KEYSPACE, CREATE_ACCEPTANCE_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE,
-    DOCUMENT_STATE_KEYSPACE, EVENT_LOG_KEYSPACE, GROUP_KEYSPACE, ID_MAPPING_KEYSPACE,
-    OWNER_INDEX_KEYSPACE, PRUNE_JOB_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE, SUBJECT_INDEX_KEYSPACE,
-    USER_KEYSPACE,
+    APPLIED_OPS_KEYSPACE, AUTH_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE, DOCUMENT_STATE_KEYSPACE,
+    EVENT_LOG_KEYSPACE, GROUP_KEYSPACE, ID_MAPPING_KEYSPACE, OWNER_INDEX_KEYSPACE,
+    PRUNE_JOB_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE, SUBJECT_INDEX_KEYSPACE, USER_KEYSPACE,
 };
 use aruna_core::metadata::{
     GraphLifecycleRecord, GraphPruneRecord, MetadataDeleteRecord, MetadataEventRecord,
@@ -48,7 +47,7 @@ use aruna_core::reducer::paths::{
 use aruna_core::reducer::revocation::REVOCATIONS_PER_ORIGIN;
 use aruna_core::reducer::{AdminDocumentState, decode_reducer_state};
 use aruna_core::storage_entries::{
-    create_acceptance_key, event_log_key, reducer_conflict_key, reducer_state_entry,
+    create_event_key, document_event_key, reducer_conflict_key, reducer_state_entry,
     reducer_state_key, subject_index_key, subject_index_value,
 };
 use aruna_core::structs::execution::job::identity::JobId;

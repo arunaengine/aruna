@@ -9,11 +9,13 @@ use aruna_core::document::{DocumentEffect, DocumentNetEvent, DocumentSyncPublish
 use aruna_core::effects::{Effect, NetEffect, StorageEffect};
 use aruna_core::events::{Event, NetEvent, StorageEvent};
 use aruna_core::handle::Handle;
+use aruna_core::keyspaces::EVENT_LOG_KEYSPACE;
 use aruna_core::metadata::api::CreateDocumentPayload;
 use aruna_core::node::state::ReadInfoOperation;
 use aruna_core::placement::resolve_shard_holders;
 use aruna_core::placement::resolver::{build_view, resolve_holders};
 use aruna_core::reducer::AdminDocumentState;
+use aruna_core::storage_entries::create_event_key;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::{
@@ -68,16 +70,12 @@ async fn policy_converges_inventory() -> Result<(), Box<dyn std::error::Error>> 
     // it holds; every record of the document rides that bucket.
     let created = create_metadata_document(&nodes[0], realm_id, group_id, document_id).await?;
     let placement = created.placement;
-    let target = DocumentTarget::MetadataCreateEvent {
-        document_id,
-        event_id: created.last_event_id,
-    };
 
     let mut expected_initial = resolve_shard_holders(&initial_config, &placement);
     sort_node_ids(&mut expected_initial);
     assert_eq!(expected_initial.len(), 2);
     assert!(expected_initial.contains(&nodes[0].net.node_id()));
-    wait_holder_document(&nodes, &expected_initial, &target).await?;
+    wait_holder_document(&nodes, &expected_initial, document_id).await?;
 
     let obsolete = expected_initial[0];
     let old_entry = initial_config
@@ -135,7 +133,7 @@ async fn policy_converges_inventory() -> Result<(), Box<dyn std::error::Error>> 
             .any(|holder| !expected_initial.contains(holder)),
         "policy change should add replacement/top-up holders"
     );
-    wait_holder_document(&nodes, &expected_final, &target).await?;
+    wait_holder_document(&nodes, &expected_final, document_id).await?;
 
     shutdown_nodes(nodes).await;
     Ok(())
@@ -265,21 +263,21 @@ async fn create_metadata_document(
 async fn wait_holder_document(
     nodes: &[TestNode],
     holders: &[aruna_core::id::NodeId],
-    target: &DocumentTarget,
+    document_id: Ulid,
 ) -> Result<(), Box<dyn std::error::Error>> {
     for holder in holders {
         let node = nodes
             .iter()
             .find(|node| node.net.node_id() == *holder)
             .expect("holder should be a fixture node");
-        wait_for_document(node, target).await?;
+        wait_for_document(node, document_id).await?;
     }
     Ok(())
 }
 
 async fn wait_for_document(
     node: &TestNode,
-    target: &DocumentTarget,
+    document_id: Ulid,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let context = format!("document did not reach final holder {}", node.net.node_id());
     wait_for_convergence::<_, _, Box<dyn std::error::Error>>(&context, || async {
@@ -287,8 +285,8 @@ async fn wait_for_document(
             .context
             .storage_handle
             .send_effect(Effect::Storage(StorageEffect::Read {
-                key_space: target.storage_keyspace(),
-                key: target.storage_key(),
+                key_space: EVENT_LOG_KEYSPACE,
+                key: create_event_key(document_id),
                 txn_id: None,
             }))
             .await

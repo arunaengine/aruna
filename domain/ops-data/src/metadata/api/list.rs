@@ -30,11 +30,11 @@ use super::node_fanout::{
 };
 use super::shard_page::{DocumentPageOperation, SummariesOperation, list_order, position_of};
 use super::{
-    AuthContext, AuthToken, DISTRIBUTED_QUERY_DEADLINE, EVENT_LOG_KEYSPACE, Event, GroupId,
-    HashMap, LIST_METADATA_SIZE, ListGroupOperation, MetadataApiError, MetadataEventRecord,
+    AuthContext, AuthToken, DISTRIBUTED_QUERY_DEADLINE, Event, GroupId, HashMap,
+    LIST_METADATA_SIZE, ListGroupOperation, MetadataApiError, MetadataEventRecord,
     MetadataReadError, MetadataRegistryRecord, MetadataTransportMessage, NodeId,
     PENDING_PROJECTION_KEYSPACE, QUERY_FANOUT_LIMIT, REGISTRY_CANDIDATE_LIMIT, RealmId,
-    event_log_key, pending_projection_target,
+    logged_event_reads, logged_event_value, pending_projection_target,
 };
 use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::live_records::{LiveRecordsError, LiveRecordsOperation};
@@ -634,26 +634,24 @@ impl PendingRecordsOperation {
             return Ok(Next::Done(HashMap::new()));
         }
         let reads = (self.targets.iter())
-            .map(|(document_id, event_id)| {
-                let key = event_log_key(*document_id, *event_id);
-                (EVENT_LOG_KEYSPACE, key)
-            })
+            .flat_map(|(document_id, event_id)| logged_event_reads(*document_id, *event_id))
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
     fn events(&mut self, result: IoResult) -> Result<Next<PendingRecords>, MetadataApiError> {
         let values = result.values().map_err(internal)?;
-        if values.len() != self.targets.len() {
+        if values.len() != self.targets.len().saturating_mul(2) {
             return Err(internal(format!(
                 "metadata pending event batch returned {} values for {} targets",
                 values.len(),
                 self.targets.len()
             )));
         }
-        let mut pending = Vec::with_capacity(values.len());
-        for ((document_id, event_id), value) in self.targets.iter().zip(values) {
-            let Some(value) = value else {
+        let mut pending = Vec::with_capacity(self.targets.len());
+        let mut values = values.into_iter();
+        for (document_id, event_id) in &self.targets {
+            let Some(value) = logged_event_value(*event_id, &mut values) else {
                 continue;
             };
             let event: MetadataEventRecord = postcard::from_bytes(&value).map_err(internal)?;
@@ -889,9 +887,12 @@ mod call_tests {
         let Ok(Next::Call(IoCall::Read(reads))) = operation.next(page) else {
             panic!("expected the event reads");
         };
-        assert_eq!(reads.len(), 2);
+        assert_eq!(reads.len(), 4);
+        // The markers name creates, so the rows of later events are missing.
         let values = vec![
+            None,
             Some(encoded(&event(pending.clone()))),
+            None,
             Some(encoded(&event(other))),
         ];
         let turn = operation.next(IoResult::Values(values));

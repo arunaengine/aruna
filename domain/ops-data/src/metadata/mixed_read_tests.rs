@@ -39,7 +39,7 @@ use crate::metadata::local_query::LocalQueryOperation;
 use crate::metadata::materialization_queue::MaterializationBatchOperation;
 use crate::metadata::projection::ProjectEventsOperation;
 use crate::metadata::text_search::LocalSearchOperation;
-use crate::tests::metadata_api::public_record;
+use crate::tests::metadata_api::{public_record, rename_payload};
 
 const DOCUMENTS: usize = 4;
 /// Revisions of each document while it is read.
@@ -332,14 +332,23 @@ async fn names(context: &DriverContext, record: &MetadataRegistryRecord) -> Vec<
 
 /// Receives revision `number` of a document, as after a sync, and projects it.
 async fn receive(context: &DriverContext, record: &MetadataRegistryRecord, number: usize) {
+    let before = number.checked_sub(1).map(|before| revision(record, before));
     let ReviseOperation { record, name } = revision(record, number);
+    let jsonld = crate_named(&record.graph_iri, &name);
+    // The first revision creates the document, and the others change its name.
+    let payload = match &before {
+        None => MetadataEventPayload::RoCrate { jsonld },
+        Some(before) => {
+            let old = (before.record.last_event_id, before.name.as_str());
+            let new = (record.last_event_id, name.as_str());
+            rename_payload(&record.graph_iri, old, new, jsonld)
+        }
+    };
     let event = MetadataEventRecord {
         event_id: record.last_event_id,
         user_id: UserId::local(Ulid::from_parts(5, 5), record.realm_id),
         node_id: iroh::SecretKey::from_bytes(&[4; 32]).public(),
-        payload: MetadataEventPayload::RoCrate {
-            jsonld: crate_named(&record.graph_iri, &name),
-        },
+        payload,
         occurred_at_ms: record.updated_at_ms,
         record,
     };

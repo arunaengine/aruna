@@ -4,7 +4,7 @@
 
 use super::{
     MATERIALIZATION_MAX_FAILURES, MaterializationTurn, MetadataMaterializationError,
-    REQUEUE_BASE_MS, REQUEUE_MAX_MS, REQUEUE_PAGE_SIZE, decode_status, event_read, logged_event,
+    REQUEUE_BASE_MS, REQUEUE_MAX_MS, REQUEUE_PAGE_SIZE, decode_status, logged_event,
     status_obsoletes_job, status_read,
 };
 use aruna_core::backoff::capped_backoff;
@@ -16,9 +16,10 @@ use aruna_core::metadata::{
     MetadataMaterializationRecord,
 };
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::{SettleRowsOperation, values};
+use aruna_core::rows::SettleRowsOperation;
 use aruna_core::storage_entries::{
-    dead_letter_key, document_job_entry, materialization_job_entry, materialization_status_entry,
+    dead_letter_key, document_job_entry, logged_event_reads, logged_event_value,
+    materialization_job_entry, materialization_status_entry,
 };
 use aruna_core::types::{Key, Value};
 use std::collections::VecDeque;
@@ -217,7 +218,9 @@ impl RequeueJobOperation {
 
     pub(super) fn requeue(&mut self, result: IoResult) -> MaterializationTurn<bool> {
         let job = self.job();
-        let [event, status] = values::<2>(result)?;
+        let mut values = result.values()?.into_iter();
+        let status = values.next().flatten();
+        let event = logged_event_value(job.event_id, &mut values);
         let event = match logged_event(job.document_id, job.event_id, event) {
             Ok(event) => event,
             Err(MetadataMaterializationError::CreateEventMissing { .. }) => {
@@ -264,10 +267,11 @@ impl Operation for RequeueJobOperation {
 
     fn first(&mut self) -> MaterializationTurn<bool> {
         let job = &self.dead_letter.job;
-        Ok(Next::Call(IoCall::Read(vec![
-            event_read(job.document_id, job.event_id),
-            status_read(job.document_id),
-        ])))
+        let status = [status_read(job.document_id)];
+        let event = logged_event_reads(job.document_id, job.event_id);
+        Ok(Next::Call(IoCall::Read(
+            status.into_iter().chain(event).collect(),
+        )))
     }
 
     fn next(&mut self, result: IoResult) -> MaterializationTurn<bool> {

@@ -12,15 +12,18 @@ use aruna_core::document::{DocumentOutboxRecord, DocumentTarget};
 use aruna_core::git::GitNode;
 use aruna_core::handle::Handle;
 use aruna_core::keyspaces::{
-    DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
-    MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE, METADATA_AUDIT_KEYSPACE,
-    METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    CAPTURE_SEQUENCE_KEYSPACE, DOCUMENT_IRI_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
+    EVENT_JOURNAL_KEYSPACE, EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
+    IRI_INDEX_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
+    METADATA_AUDIT_KEYSPACE, METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
+    PRUNE_JOB_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
-use aruna_core::metadata::api::CreateDocumentPayload;
+use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::{
     GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataEventRecord,
 };
 use aruna_core::operation::Operation;
+use aruna_core::storage_entries::{shard_revision_read, shard_revision_value};
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::{
@@ -43,7 +46,11 @@ use super::create_document::{CreateDocumentConfig, CreateDocumentOperation};
 use super::create_entry::CreateEntryOperation;
 use super::delete_document::DeleteDocumentOperation;
 use super::materialization_queue::MaterializationBatchOperation;
+use super::profile::validation::StoredStatusOperation;
 use super::projection::DrainProjectionOperation;
+use super::revision_read::RawStateOperation;
+use super::update_document::{UpdateDocumentConfig, UpdateDocumentOperation};
+use super::update_entry::UpdateEntryOperation;
 
 /// Long after the last retry of a failed projection.
 const LATER_MS: u64 = 60 * 60 * 1000;
@@ -114,7 +121,7 @@ async fn drain(context: &DriverContext) -> bool {
         ids: context.node_and_realm(),
         routing: node_routing(context),
     };
-    let build = MaterializationBatchOperation::new(node, 1, false);
+    let build = MaterializationBatchOperation::new(node, 1, false).steady();
     drive(Later(build), context).await.is_ok() && projected
 }
 
@@ -211,6 +218,8 @@ impl Scenario for CreateDocument {
                 DOCUMENT_JOB_KEYSPACE,
                 MATERIALIZATION_STATUS_KEYSPACE,
                 SYNC_OUTBOX_KEYSPACE,
+                METADATA_AUDIT_KEYSPACE,
+                EVENT_JOURNAL_KEYSPACE,
             ] {
                 if !rows(context, space).await.is_empty() {
                     problems.push(format!("{space} holds rows of no event"));
@@ -243,12 +252,62 @@ impl Scenario for CreateDocument {
         }
         let done = materialized(&context.storage_handle);
         let event: MetadataEventRecord = postcard::from_bytes(&events[0]).unwrap();
+        problems.extend(joined_rows(context, &event.record, &events).await);
         let export = export_rocrate_jsonld(context, event.record.graph_iri).await;
         if !done || !export.is_ok_and(|jsonld| jsonld.contains("Created while storage fails")) {
             problems.push(format!("the graph lacks the document, job done: {done}"));
         }
         problems
     }
+}
+
+/// What is wrong with the rows that hold more than one fact of a document, given its log.
+async fn joined_rows(
+    context: &DriverContext,
+    record: &MetadataRegistryRecord,
+    events: &[Vec<u8>],
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let events: Vec<MetadataEventRecord> = (events.iter())
+        .map(|event| postcard::from_bytes(event).unwrap())
+        .collect();
+    // An audit row for each event, and with it the kept and the pending row of the journal.
+    let audits = rows(context, METADATA_AUDIT_KEYSPACE).await.len();
+    let journal = rows(context, EVENT_JOURNAL_KEYSPACE).await.len();
+    if (audits, journal) != (events.len(), 2 * events.len()) {
+        problems.push(format!("{audits} audit and {journal} journal rows"));
+    }
+    if rows(context, EVENT_SIZE_KEYSPACE).await.len() != events.len() - 1 {
+        problems.push("not one size row for each event after the create".to_string());
+    }
+    let target = DocumentTarget::MetadataDocumentLifecycle {
+        document_id: record.document_id,
+    };
+    let (space, key) = shard_revision_read(&target, &record.placement);
+    let stored = scan_prefix(&context.storage_handle, space, &key).await;
+    let newest = events.last().map(|event| event.event_id);
+    let revision = (stored.first()).map(|(_, value)| shard_revision_value(space, value).unwrap());
+    if revision.map(|revision| revision.event_id) != newest {
+        problems.push(format!(
+            "the revision is {revision:?}, not that of {newest:?}"
+        ));
+    }
+    let listed = rows(context, DOCUMENT_IRI_KEYSPACE).await.concat().len() / 64;
+    let index = rows(context, IRI_INDEX_KEYSPACE).await.len();
+    if listed == 0 || listed != index {
+        problems.push(format!("{listed} listed postings, {index} in the index"));
+    }
+    let stored = StoredStatusOperation::new(record.document_id, Some(actor().node_id));
+    let status = drive(stored, context).await.unwrap();
+    if status.is_none_or(|status| Some(status.dataset_revision) != newest) {
+        problems.push("the validation status is not that of the newest event".to_string());
+    }
+    let state = drive(RawStateOperation::new(record.document_id), context).await;
+    let state = state.unwrap();
+    if state.is_none_or(|state| state.merged != (events.len() > 1)) {
+        problems.push("the raw state is not that of the newest event".to_string());
+    }
+    problems
 }
 
 /// Works off the queued creates of three documents as one set.
@@ -310,6 +369,10 @@ impl Scenario for WorkSet {
         if counts != [SET_PATHS.len(); 3] {
             problems.push(format!("not one row per document: {counts:?}"));
         }
+        // Only a second capture of a document counts.
+        if !rows(context, CAPTURE_SEQUENCE_KEYSPACE).await.is_empty() {
+            problems.push("a create was captured twice".to_string());
+        }
         for event in rows(context, EVENT_LOG_KEYSPACE).await {
             let event: MetadataEventRecord = postcard::from_bytes(&event).unwrap();
             let path = event.record.document_path.clone();
@@ -330,6 +393,81 @@ async fn creating_survives_faults() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sets_survive_faults() {
     assert_sound(&WorkSet::default()).await;
+}
+
+/// Changes the document [`CreateDocument`] builds.
+#[derive(Default)]
+struct ChangeDocument {
+    document: DeleteDocument,
+    changed: AtomicBool,
+}
+
+impl Scenario for ChangeDocument {
+    async fn context(&self, storage: StorageHandle, files: &Path) -> DriverContext {
+        self.document.context(storage, files).await
+    }
+
+    async fn seed(&self, context: &DriverContext) {
+        self.document.seed(context).await;
+    }
+
+    async fn act(&self, context: &DriverContext) -> Result<(), String> {
+        self.changed.store(false, Ordering::Relaxed);
+        let record = self.document.record();
+        let change = UpdateDocumentOperation::new(UpdateDocumentConfig {
+            actor: actor(),
+            group_id: record.group_id,
+            document_id: record.document_id,
+            public: Some(false),
+            mutation: UpdateDocumentMutation::UpsertDataEntity {
+                jsonld: r#"{"@id":"ada.csv","@type":"File","name":"Ada"}"#.to_string(),
+            },
+            expected_revision: None,
+        });
+        let change = UpdateEntryOperation::new(change, Some(actor().node_id));
+        let changed = drive(change, context).await;
+        self.changed.store(changed.is_ok(), Ordering::Relaxed);
+        let drained = drain(context).await;
+        changed.map_err(|error| error.to_string())?;
+        match drained {
+            true => Ok(()),
+            false => Err("the drains did not build the change".to_string()),
+        }
+    }
+
+    async fn recover(&self, context: &DriverContext) {
+        assert!(drain(context).await, "the drains run without a fault");
+    }
+
+    async fn check(
+        &self,
+        context: &DriverContext,
+        _files: &Path,
+        acknowledged: bool,
+    ) -> Vec<String> {
+        let acknowledged = acknowledged || self.changed.load(Ordering::Relaxed);
+        let events = rows(context, EVENT_LOG_KEYSPACE).await;
+        let mut problems = joined_rows(context, &self.document.record(), &events).await;
+        if acknowledged && events.len() != 2 {
+            problems.push("the acknowledged change is gone".to_string());
+        }
+        for space in [MATERIALIZATION_JOB_KEYSPACE, DOCUMENT_JOB_KEYSPACE] {
+            if !rows(context, space).await.is_empty() {
+                problems.push(format!("{space} is not worked off"));
+            }
+        }
+        let changed = events.len() == 2;
+        let export = export_rocrate_jsonld(context, self.document.record().graph_iri).await;
+        if export.is_ok_and(|jsonld| jsonld.contains("Ada")) != changed {
+            problems.push(format!("the change is logged: {changed}, unlike the graph"));
+        }
+        problems
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changing_survives_faults() {
+    assert_sound(&ChangeDocument::default()).await;
 }
 
 /// Deletes the document [`CreateDocument`] builds.

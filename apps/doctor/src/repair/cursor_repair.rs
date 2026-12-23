@@ -11,7 +11,7 @@ use aruna_core::keyspaces::{CRAQLE_GRAPHS_KEYSPACE, CRAQLE_ROWS_KEYSPACE, EVENT_
 use aruna_core::metadata::{
     MetadataActor, MetadataEventRecord, deterministic_materialization_actor,
 };
-use aruna_core::storage_entries::{event_log_key, event_log_prefix};
+use aruna_core::storage_entries::{event_log_prefix, logged_event_key};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use commonstorage::{Database, DatabaseKind, Durability, Keyspace};
 use commonstorage::{OpenOptions, Readable};
@@ -507,7 +507,9 @@ fn local_writers(
         let event: MetadataEventRecord = postcard::from_bytes(&value)
             .map_err(|error| ExplorerError::Decode(format!("metadata event: {error}")))?;
         let id = event.event_id;
-        if key.as_ref() != event_log_key(document_id, id).as_ref() {
+        if event.record.document_id != document_id
+            || key.as_ref() != logged_event_key(&event).as_ref()
+        {
             return Err(ExplorerError::Decode(format!(
                 "metadata event {id} is stored under another key"
             )));
