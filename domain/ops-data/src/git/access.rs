@@ -13,7 +13,7 @@ use ulid::Ulid;
 
 use super::GitError;
 use super::publish::HoldersOperation;
-use crate::metadata::record_reads::DocumentRecordOperation;
+use crate::metadata::api::find_record::FindRecordOperation;
 use crate::metadata::repository::{parse_lifecycle_read, read_lifecycle_effect};
 use aruna_core::errors::StorageReadError;
 use aruna_core::request_policy::PolicyRequestExtras;
@@ -57,7 +57,7 @@ impl Operation for DocumentAccessOperation {
     type Error = GitError;
 
     fn first(&mut self) -> AccessTurn {
-        let read = DocumentRecordOperation::new(self.id);
+        let read = FindRecordOperation::new(self.id);
         Ok(Next::Call(IoCall::child(read)))
     }
 

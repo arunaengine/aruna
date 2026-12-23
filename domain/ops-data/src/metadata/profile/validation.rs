@@ -31,11 +31,11 @@ use super::rules::{
     DCTERMS_CONFORMS_TO, DX_PROFILE, EVALUATOR_NAME, data_graph, has_type, not_profiled_status,
     objects, profile_tags, stale_status, submission_profile_tag,
 };
+use crate::metadata::api::find_record::FindRecordOperation;
 use crate::metadata::builtin::{BUILTIN_REVISION, builtin_shapes};
 use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::forward::profile_export::ProfileExportOperation;
 use crate::metadata::raw_events::{RawReadError, RawRevisionState};
-use crate::metadata::record_reads::DocumentRecordOperation;
 use crate::metadata::revision_read::{RawStateOperation, RawViewOperation, RawViewOutput};
 use aruna_core::errors::StorageReadError;
 use aruna_core::metadata::api::ExportMetadataResult;
@@ -333,7 +333,7 @@ impl ProfileAssessOperation {
         };
         self.requested_iri = requested_iri;
         self.stage = AssessStage::Registry;
-        Ok(Next::Call(IoCall::child(DocumentRecordOperation::new(
+        Ok(Next::Call(IoCall::child(FindRecordOperation::new(
             profile_id,
         ))))
     }
@@ -647,7 +647,7 @@ impl ValidationStatusOperation {
         };
         self.status = Some(status);
         self.stage = StatusStage::Profile;
-        Ok(Next::Call(IoCall::child(DocumentRecordOperation::new(
+        Ok(Next::Call(IoCall::child(FindRecordOperation::new(
             profile_id,
         ))))
     }

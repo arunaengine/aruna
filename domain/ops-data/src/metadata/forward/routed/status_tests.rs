@@ -90,7 +90,13 @@ fn document_not_found() {
     let mut status = RoutedStatusOperation::new((Some(node(1)), realm()), request(), None, false);
     assert!(matches!(status.first(), Ok(Next::Call(IoCall::Child(_)))));
     let missing = child(Ok::<Option<MetadataRegistryRecord>, LiveRecordsError>(None));
-    assert_eq!(status.next(missing), Err(MetadataApiError::NotFound));
+    // The holders of its shard may know a document that this node does not.
+    assert!(matches!(
+        status.next(missing),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let nowhere = child(Ok::<Option<MetadataRegistryRecord>, StorageReadError>(None));
+    assert_eq!(status.next(nowhere), Err(MetadataApiError::NotFound));
 }
 
 #[test]
