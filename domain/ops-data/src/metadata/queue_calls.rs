@@ -768,7 +768,7 @@ fn draining(
 /// The effects a turn adds to the window.
 fn added(turn: MaterializationTurn<MetadataDrainResult>) -> Vec<Effect> {
     match turn {
-        Ok(Next::Call(IoCall::Group(group))) if group.form == GroupForm::Window => group.members,
+        Ok(Next::Call(IoCall::Group(group))) if group.form == GroupForm::Tasks => group.members,
         other => panic!("expected window members, got {other:?}"),
     }
 }

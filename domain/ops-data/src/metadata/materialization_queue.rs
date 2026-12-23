@@ -72,8 +72,9 @@ const MATERIALIZATION_BATCH_SIZE: usize = 512;
 const MATERIALIZATION_BATCH_BYTES: usize = 16 * 1024 * 1024;
 /// Scans whose sets may be open at once. One slow set leaves room for those after it.
 const OPEN_SCANS: usize = 3;
-/// Sets that run side by side at most, each with a transaction of the node database.
-const SETS_LIMIT: usize = 16;
+/// Sets that run side by side at most, each with a transaction of the node database. More of them
+/// only wait for the one thread that commits.
+const SETS_LIMIT: usize = 8;
 /// Documents of one set at most.
 const SET_DOCUMENTS: usize = 64;
 /// How long one run starts sets, since it wakes the drains behind it only at its end.
@@ -499,7 +500,7 @@ impl MaterializationBatchOperation {
         Ok(Next::Call(IoCall::Group(EffectGroup {
             members: effects,
             limit: self.limits.sets + 1,
-            form: GroupForm::Window,
+            form: GroupForm::Tasks,
         })))
     }
 
