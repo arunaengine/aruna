@@ -138,6 +138,11 @@ impl Operation for StoreSkewOperation {
     type Output = ();
     type Error = IoError;
 
+    /// The row holds the last skew that was measured.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, IoError> {
         let row = (
             NODE_STATE_KEYSPACE,

@@ -233,6 +233,11 @@ impl Operation for EnqueuePruneOperation {
     type Output = ();
     type Error = MetadataGraphError;
 
+    /// Every prune job of a graph asks for the same.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         if !self.written {
             self.now_ms = now_ms;

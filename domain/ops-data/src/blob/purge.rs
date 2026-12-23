@@ -16,7 +16,7 @@ use aruna_core::keyspaces::{
     BACKEND_VERSION_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
     BLOB_VERSIONS_KEYSPACE, IMPORTED_OBJECT_KEYSPACE, PATHS_INDEX_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::structs::storage::backend_import::{
     BackendImport, ImportedObject, names_version, object_key, version_key,
@@ -606,6 +606,11 @@ pub struct PlanFilesOperation {
 impl Operation for PlanFilesOperation {
     type Output = ();
     type Error = PurgeFilesError;
+
+    /// The rows belong to one purge job, which plans one page at a time.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, PurgeFilesError> {
         let mut writes = Vec::new();
