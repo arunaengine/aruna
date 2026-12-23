@@ -142,23 +142,32 @@ impl FjallStorage {
             Err(error) => return StorageEvent::Error { error },
         };
 
+        match self.open_transaction(txn_id, read) {
+            Ok(()) => StorageEvent::TransactionStarted { txn_id },
+            Err(error) => {
+                self.transaction_cleanup.lock().remove(&txn_id);
+                StorageEvent::Error { error }
+            }
+        }
+    }
+
+    /// Opens the transaction under an id that has its cleanup slot.
+    pub(super) fn open_transaction(
+        &mut self,
+        txn_id: Ulid,
+        read: bool,
+    ) -> Result<(), StorageError> {
         let txn = if read {
             Txn::Read(self.store.db.snapshot())
         } else {
-            match self.store.db.transaction() {
-                Ok(txn) => Txn::Write(Arc::new(txn.durability(persist_mode(self.persist_policy)))),
-                Err(error) => {
-                    self.metrics.refuse_writes(&self.store.db, &error);
-                    self.transaction_cleanup.lock().remove(&txn_id);
-                    return StorageEvent::Error {
-                        error: StorageError::TransactionConflict,
-                    };
-                }
-            }
+            let txn = self.store.db.transaction().map_err(|error| {
+                self.metrics.refuse_writes(&self.store.db, &error);
+                StorageError::TransactionConflict
+            })?;
+            Txn::Write(Arc::new(txn.durability(persist_mode(self.persist_policy))))
         };
-
         self.txns.insert(txn_id, txn);
-        StorageEvent::TransactionStarted { txn_id }
+        Ok(())
     }
 
     #[tracing::instrument(name = "storage.abort_transaction", level = "debug", skip(self), fields(txn_id = %txn_id))]
@@ -168,15 +177,12 @@ impl FjallStorage {
                 error: StorageError::TransactionConflict,
             };
         }
-        self.take_txn_deletes(txn_id, false);
-        self.txn_usage.remove(&txn_id);
-        self.txn_rows.remove(&txn_id);
-        self.usage_views.remove(&txn_id);
-        self.config_txns.remove(&txn_id);
-        self.cache.take(txn_id);
+        let failed = self.failed_txns.contains_key(&txn_id);
         // A read still running in the transaction drops the last handle, which rolls it back.
-        match self.txns.remove(&txn_id) {
+        match self.forget_txn(txn_id) {
             Some(Txn::Write(_) | Txn::Read(_)) => StorageEvent::TransactionAborted { txn_id },
+            // It never opened, which only its failure tells.
+            None if failed => StorageEvent::TransactionAborted { txn_id },
             None => StorageEvent::Error {
                 error: StorageError::TransactionNotFound,
             },
@@ -185,9 +191,18 @@ impl FjallStorage {
 
     #[tracing::instrument(name = "storage.commit_transaction", level = "debug", skip(self), fields(txn_id = %txn_id))]
     pub(super) fn commit_transaction(&mut self, txn_id: Ulid) -> StorageEvent {
-        let open = self.txns.contains_key(&txn_id);
+        let open = self.txns.contains_key(&txn_id) || self.failed_txns.contains_key(&txn_id);
         if let Some(event) = commit_gate(&self.transaction_cleanup, txn_id, open) {
             return event;
+        }
+        if let Some(error) = self.failed_txns.get(&txn_id).cloned() {
+            self.forget_txn(txn_id);
+            // Unlike an unknown commit, a confirmed rollback lets the caller undo work.
+            let error = match error {
+                StorageError::TransactionConflict => error,
+                error => StorageError::RolledBack(Box::new(error)),
+            };
+            return StorageEvent::Error { error };
         }
 
         let config_txn = self.config_txns.remove(&txn_id);
@@ -269,6 +284,18 @@ impl FjallStorage {
                 error: StorageError::TransactionNotFound,
             },
         }
+    }
+
+    /// Drops everything kept for a transaction that ends without a commit, and gives it back.
+    pub(super) fn forget_txn(&mut self, txn_id: Ulid) -> Option<Txn> {
+        self.take_txn_deletes(txn_id, false);
+        self.txn_usage.remove(&txn_id);
+        self.failed_txns.remove(&txn_id);
+        self.txn_rows.remove(&txn_id);
+        self.usage_views.remove(&txn_id);
+        self.config_txns.remove(&txn_id);
+        self.cache.take(txn_id);
+        self.txns.remove(&txn_id)
     }
 
     /// Asks for a sweep once write log files pile up.

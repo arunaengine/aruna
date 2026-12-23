@@ -74,7 +74,10 @@ impl FjallStorage {
         let mut pending = vec![first];
         while pending.len() < BULK_GROUP {
             match receivers.bulk.try_recv() {
-                Ok(item) => pending.push(item),
+                Ok(mut item) => {
+                    self.admit(&mut item);
+                    pending.push(item);
+                }
                 Err(_) => break,
             }
         }

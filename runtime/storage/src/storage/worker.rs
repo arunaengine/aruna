@@ -184,6 +184,8 @@ pub struct FjallStorage {
     pub(super) commits: u64,
     pub(super) txn_deletes: HashMap<Ulid, HashMap<&'static str, u64>>,
     pub(super) txn_usage: HashMap<Ulid, PendingChanges>,
+    /// Open transactions with a call that failed after it was answered; they never commit.
+    pub(super) failed_txns: HashMap<Ulid, StorageError>,
     /// Open write transactions that wrote or deleted realm config rows.
     pub(super) config_txns: HashSet<Ulid>,
     /// Keyspaces whose committed usage deltas also go to their rebuild rows.
@@ -225,13 +227,8 @@ impl FjallStorage {
     /// Rolls a fenced transaction back and retires its cleanup entry through the
     /// terminal `Aborted` state, whether it was open or had a commit queued.
     pub(super) fn retire_fenced_txn(&mut self, txn_id: Ulid) {
-        self.take_txn_deletes(txn_id, false);
-        self.txn_usage.remove(&txn_id);
-        self.txn_rows.remove(&txn_id);
-        self.config_txns.remove(&txn_id);
-        self.cache.take(txn_id);
         // Dropping the last handle rolls the transaction back.
-        self.txns.remove(&txn_id);
+        self.forget_txn(txn_id);
         if let Some(entry) = self.transaction_cleanup.lock().get_mut(&txn_id) {
             entry.kind = CleanupKind::Aborted;
             entry.attempts = 0;
@@ -240,8 +237,47 @@ impl FjallStorage {
         finish_cleanup(&self.transaction_cleanup, txn_id);
     }
 
+    /// Runs the calls of a transaction that wait ahead of the call that carries them. Their
+    /// callers were answered, so a failure answers the later calls of the transaction instead.
+    pub(super) fn admit(&mut self, (effect, response_tx, ..): &mut EffectHandle) {
+        let Some(calls) = response_tx.staged.take() else {
+            return;
+        };
+        let Some(txn_id) = effect_txn_id(effect) else {
+            return;
+        };
+        let mut outcome = match calls.start {
+            true => self.open_transaction(txn_id, false),
+            false => Ok(()),
+        };
+        for call in calls.effects {
+            if outcome.is_err() {
+                break;
+            }
+            if let StorageEvent::Error { error } = self.process_effect(call) {
+                outcome = Err(error);
+            }
+        }
+        if let Err(error) = outcome {
+            self.failed_txns.entry(txn_id).or_insert(error);
+        }
+    }
+
+    /// The failure that answers `effect` in place of its own result.
+    fn failed_call(&self, effect: &StorageEffect) -> Option<StorageError> {
+        let ends = matches!(
+            effect,
+            StorageEffect::CommitTransaction { .. } | StorageEffect::AbortTransaction { .. }
+        );
+        let txn_id = effect_txn_id(effect).filter(|_| !ends)?;
+        self.failed_txns.get(&txn_id).cloned()
+    }
+
     pub(super) fn process_effect(&mut self, effect: StorageEffect) -> StorageEvent {
         self.metrics.call_clock.begin(Instant::now());
+        if let Some(error) = self.failed_call(&effect) {
+            return StorageEvent::Error { error };
+        }
         let config_txn = touches_config(&effect).then(|| effect_txn_id(&effect));
         let rows = self.cache.rows(&effect);
         let rows_txn = effect_txn_id(&effect);
@@ -385,7 +421,7 @@ impl FjallStorage {
         let mut lanes = LaneScheduler::default();
         loop {
             self.metrics.call_clock.idle();
-            let (first, priority) = match lanes.next(&receivers) {
+            let (mut first, priority) = match lanes.next(&receivers) {
                 Ok(pair) => pair,
                 Err(_) => {
                     tracing::warn!(
@@ -394,6 +430,7 @@ impl FjallStorage {
                     break;
                 }
             };
+            self.admit(&mut first);
             match priority {
                 StoragePriority::Foreground => {
                     let served = self.serve_foreground_batch(&receivers, first, &mut slow_queue);
@@ -425,7 +462,10 @@ impl FjallStorage {
         pending.push(first);
         while pending.len() < MAX_GROUP_COMMIT {
             match receivers.foreground.try_recv() {
-                Ok(item) => pending.push(item),
+                Ok(mut item) => {
+                    self.admit(&mut item);
+                    pending.push(item);
+                }
                 Err(_) => break,
             }
         }
@@ -482,6 +522,7 @@ impl FjallStorage {
         match txn_id {
             None => Some(None),
             Some(txn_id) if self.usage_views.contains(&txn_id) => None,
+            Some(txn_id) if self.failed_txns.contains_key(&txn_id) => None,
             Some(txn_id) => self.txns.get(&txn_id).cloned().map(Some),
         }
     }

@@ -91,6 +91,7 @@ impl FjallStorage {
 
         let (mut sender, receivers) = StorageHandle::new();
         sender.cache = Some(Arc::new(HotCache::default()));
+        sender.staged = Some(Arc::default());
         let database = db.clone();
         let _ = sender
             .database
@@ -171,6 +172,7 @@ impl FjallStorage {
             commits: 0,
             txn_deletes: HashMap::new(),
             txn_usage: HashMap::new(),
+            failed_txns: HashMap::new(),
             config_txns: HashSet::new(),
             usage_shadow,
             usage_views: HashSet::new(),

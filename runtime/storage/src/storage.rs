@@ -21,6 +21,7 @@ mod rebuild;
 mod records;
 pub mod sealing;
 mod shutdown;
+mod staged;
 mod telemetry;
 #[cfg(test)]
 mod tests;
