@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+pub mod cover;
 #[cfg(test)]
 mod distribution;
 pub mod fence;
@@ -732,18 +733,16 @@ pub fn draining_former_holders(
         .collect()
 }
 
-/// Buckets of `strategy` that `node_id` is a holder of. Empty when the node is
-/// not sync-eligible, is unknown to the config, or is filtered out everywhere.
-pub fn held_buckets(
+/// The holders of every bucket of `strategy` that resolves, in bucket order.
+pub fn strategy_holders(
     config: &RealmConfigDocument,
     strategy: &PlacementStrategy,
-    node_id: NodeId,
-) -> Vec<u32> {
+) -> Vec<(PlacementRef, Vec<NodeId>)> {
     // Buckets of one strategy usually share an activated epoch, so the frozen
     // selections are built once each rather than once per bucket.
     let mut selections: std::collections::BTreeMap<Option<u64>, FrozenSelection<'_>> =
         std::collections::BTreeMap::new();
-    let mut held = Vec::new();
+    let mut holders = Vec::with_capacity(strategy.shard_count as usize);
     for shard in 0..strategy.shard_count {
         let placement = PlacementRef {
             strategy_id: strategy.strategy_id,
@@ -761,11 +760,22 @@ pub fn held_buckets(
                 entry.insert(selection)
             }
         };
-        if selection.resolve(&placement).contains(&node_id) {
-            held.push(shard);
-        }
+        holders.push((placement, selection.resolve(&placement)));
     }
-    held
+    holders
+}
+
+/// Buckets of `strategy` that `node_id` is a holder of. Empty when the node is
+/// not sync-eligible, is unknown to the config, or is filtered out everywhere.
+pub fn held_buckets(
+    config: &RealmConfigDocument,
+    strategy: &PlacementStrategy,
+    node_id: NodeId,
+) -> Vec<u32> {
+    (strategy_holders(config, strategy).into_iter())
+        .filter(|(_, holders)| holders.contains(&node_id))
+        .map(|(placement, _)| placement.shard)
+        .collect()
 }
 
 /// Bucket the create-receiving node picks for `subject`: the best-ranked of the

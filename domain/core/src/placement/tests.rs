@@ -1117,7 +1117,7 @@ fn holders_limit_order() {
 }
 
 /// The bucket of the default config after a cutover from the `old` nodes to the `new` ones.
-fn cut_over(old: &[u8], new: &[u8]) -> (RealmConfigDocument, PlacementRef) {
+pub(super) fn cut_over(old: &[u8], new: &[u8]) -> (RealmConfigDocument, PlacementRef) {
     use crate::structs::placement::transition::{
         BucketCompletion, BucketPlan, PlacementTransition, TransitionPlan,
     };
