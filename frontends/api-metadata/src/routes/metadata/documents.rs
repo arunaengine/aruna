@@ -248,17 +248,23 @@ identity may read, an anonymous caller only public documents.
   just-accepted create can be missing for a moment, and a document whose graph is not materialized
   yet is listed without its RO-Crate summary.
 - `complete` is false when no holder of some documents answered, so documents may be missing.
-- Pagination is offset-based over the filtered, visibility-checked sequence, so a page is stable
-  only as far as concurrent metadata churn allows.
+- `next_cursor` names where the next page starts. Pass it as `cursor` with the same filter and
+  order. Its time does not depend on how many documents come before. Without it the page was the
+  last one. A page can hold fewer documents than asked for, or none, and still name a next one,
+  because the server looks at a bounded number of documents per request.
+- `offset` skips visible documents and gets slower the larger it is.
 - `limit` and `offset` echo the values actually applied after clamping.
-- `total_estimate` is only present for browse-sized pages (an effective limit of 24 or more),
-  where it counts the documents visible to the caller across all pages of the same filter."#,
+- `total_estimate` is only present on a first page of 24 documents or more. It counts the
+  documents visible to the caller across all pages of the same filter, and is up to a few seconds
+  old when there are many. It is absent when the caller may read only a part of the private
+  documents of a group, or when a path prefix matches many documents."#,
     params(
         ("group_id" = Option<String>, Query, description = "Optional group ULID filter. Restricts the listing to that group; omitted lists every group visible to the caller"),
         ("path_prefix" = Option<String>, Query, description = "Normalized metadata path prefix, for example profiles/. Matches the prefix itself and any path directly below it, never a partial path segment"),
         ("include" = Option<String>, Query, description = "Comma-separated includes. Currently supports summary, which adds a compact RO-Crate summary per document. Any other value is rejected with 400"),
         ("limit" = Option<usize>, Query, description = "Maximum documents to return. Default 50, clamped to 1..1000 for an authenticated caller and to 1..100 for an anonymous one"),
         ("offset" = Option<usize>, Query, description = "Number of filtered, visible documents to skip. Default 0"),
+        ("cursor" = Option<String>, Query, description = "The next_cursor of the page before, with the same filter and order. One of another order is rejected with 400"),
         ("order" = Option<String>, Query, description = "Page order: created (default, ascending document id) or recent (descending updated_at, tie-broken by descending document id). Any other value is rejected with 400")
     ),
     responses(
@@ -304,7 +310,7 @@ identity may read, an anonymous caller only public documents.
                 )
             )
         ),
-        (status = 400, description = "Group id that is not a ULID, unknown include value, or unknown order value", body = ErrorResponse)
+        (status = 400, description = "Group id that is not a ULID, unknown include value, unknown order value, or a cursor of another order", body = ErrorResponse)
     ),
     security((), ("bearer_auth" = []))
 )]
@@ -336,15 +342,18 @@ group their identity may read, an anonymous caller only public documents.
   just-accepted create can be missing for a moment, and a document whose graph is not materialized
   yet is listed without its RO-Crate summary.
 - `complete` is false when no holder of some documents answered, so documents may be missing.
-- Pagination is offset-based over the filtered, visibility-checked sequence, and `limit` and
-  `offset` echo the values actually applied after clamping.
-- `total_estimate` is only present for browse-sized pages (an effective limit of 24 or more)."#,
+- `next_cursor` names where the next page starts. Pass it as `cursor` with the same filter and
+  order. A page can hold fewer documents than asked for, or none, and still name a next one.
+- `limit` and `offset` echo the values actually applied after clamping.
+- `total_estimate` is only present on a first page of 24 documents or more, and is absent when the
+  caller may read only a part of the private documents of the group."#,
     params(
         ("group_id" = String, Path, description = "Group ULID whose metadata documents are listed"),
         ("path_prefix" = Option<String>, Query, description = "Normalized metadata path prefix, for example profiles/. Matches the prefix itself and any path directly below it, never a partial path segment"),
         ("include" = Option<String>, Query, description = "Comma-separated includes. Currently supports summary, which adds a compact RO-Crate summary per document. Any other value is rejected with 400"),
         ("limit" = Option<usize>, Query, description = "Maximum documents to return. Default 50, clamped to 1..1000 for an authenticated caller and to 1..100 for an anonymous one"),
         ("offset" = Option<usize>, Query, description = "Number of filtered, visible documents to skip. Default 0"),
+        ("cursor" = Option<String>, Query, description = "The next_cursor of the page before, with the same filter and order. One of another order is rejected with 400"),
         ("order" = Option<String>, Query, description = "Page order: created (default, ascending document id) or recent (descending updated_at, tie-broken by descending document id). Any other value is rejected with 400")
     ),
     responses(
@@ -379,7 +388,7 @@ group their identity may read, an anonymous caller only public documents.
                 )
             )
         ),
-        (status = 400, description = "Group id that is not a ULID, unknown include value, or unknown order value", body = ErrorResponse)
+        (status = 400, description = "Group id that is not a ULID, unknown include value, unknown order value, or a cursor of another order", body = ErrorResponse)
     ),
     security((), ("bearer_auth" = []))
 )]

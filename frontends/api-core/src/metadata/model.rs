@@ -269,11 +269,15 @@ pub struct ListMetadataResponse {
     pub limit: usize,
     pub offset: usize,
     pub total_returned: usize,
-    /// Exact total of documents visible to the caller across all pages,
-    /// evaluated per document against the caller's permission rules. Absent
-    /// on targeted lookups, whose limit is too small to be worth the scan.
+    /// Total of documents visible to the caller across all pages. Absent on targeted lookups,
+    /// on pages behind a cursor, and when the rights of the caller differ within a group, since
+    /// only a look at every document could tell then.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_estimate: Option<usize>,
+    /// Where the next page starts, as `cursor` of the next request. Absent on the last page. A
+    /// page can hold fewer documents than asked for, or none, and still name a next one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     /// Whether every part of the realm answered. When false, documents may be missing from the
     /// page and the total until the nodes that hold them can be reached again.
     pub complete: bool,
@@ -318,6 +322,8 @@ pub struct ListMetadataQuery {
     pub limit: Option<usize>,
     #[serde(default)]
     pub offset: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<String>,
     #[serde(default)]
     pub order: Option<String>,
 }

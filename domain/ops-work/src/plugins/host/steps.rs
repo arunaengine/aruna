@@ -59,7 +59,7 @@ use aruna_ops_data::metadata::api::MetadataApiError;
 use aruna_ops_data::metadata::api::export_types::ExportMetadataRequest;
 use aruna_ops_data::metadata::api::list::ListVisibleOperation;
 use aruna_ops_data::metadata::api::list_types::{
-    ListVisibleRequest, ListVisibleResult, MetadataListOrder,
+    ListVisibleRequest, ListVisibleResult, MetadataListOrder, encode_cursor, parse_cursor,
 };
 use aruna_ops_data::metadata::forward::authorized_create::CreateAuthorizedError;
 use aruna_ops_data::metadata::forward::pinned::{PinnedCreate, PinnedMintOperation};
@@ -458,7 +458,6 @@ enum ListPhase {
 pub struct ListDatasets {
     scope: RunScope,
     cursor: Option<String>,
-    offset: usize,
     documents: VecDeque<(String, String)>,
     current: Option<String>,
     resources: Vec<String>,
@@ -472,7 +471,6 @@ impl ListDatasets {
         Self {
             scope: scope.clone(),
             cursor,
-            offset: 0,
             documents: VecDeque::new(),
             current: None,
             resources: Vec::new(),
@@ -531,17 +529,19 @@ impl Operation for ListDatasets {
         match std::mem::replace(&mut self.phase, ListPhase::Listing) {
             ListPhase::Listing => {
                 let Granted { install, auth } = granted(result)?;
-                let offset = self.cursor.as_deref().map(str::parse::<usize>).transpose();
-                self.offset = offset
-                    .map_err(|_| CallError(invalid("bad cursor")))?
-                    .unwrap_or(0);
+                let order = MetadataListOrder::Created;
+                let after = (self.cursor.as_deref())
+                    .map(|cursor| parse_cursor(order, cursor))
+                    .map(|place| place.ok_or_else(|| CallError(invalid("bad cursor"))))
+                    .transpose()?;
                 let request = ListVisibleRequest {
                     group_id: Some(install.group_id),
                     path_prefix: None,
                     include_summary: false,
                     limit: Some(LIST_PAGE),
-                    offset: Some(self.offset),
-                    order: MetadataListOrder::Created,
+                    after,
+                    offset: None,
+                    order,
                     auth: Some(auth),
                     bearer_token: None,
                 };
@@ -557,9 +557,9 @@ impl Operation for ListDatasets {
                 if !listed.complete {
                     return Err(api_error(MetadataApiError::ServiceUnavailable));
                 }
-                let count = listed.documents.len();
-                let next = (count >= LIST_PAGE).then(|| (self.offset + count).to_string());
-                self.next_cursor = next;
+                let next = listed.next;
+                self.next_cursor =
+                    next.map(|place| encode_cursor(MetadataListOrder::Created, place));
                 self.documents = (listed.documents.iter())
                     .map(|document| {
                         let record = &document.record;

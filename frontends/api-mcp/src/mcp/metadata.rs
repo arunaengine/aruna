@@ -208,6 +208,7 @@ impl McpServer {
                 include: Some("summary".to_string()),
                 limit: Some(1_000),
                 offset: Some(0),
+                cursor: None,
                 order: None,
             },
             None,
@@ -1148,6 +1149,7 @@ async fn profile_id(
         include: None,
         limit: Some(1_000),
         offset: Some(0),
+        cursor: None,
         order: None,
     };
     let listed = crate::metadata::run_document_list(

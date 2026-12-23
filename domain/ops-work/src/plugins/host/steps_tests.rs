@@ -228,6 +228,7 @@ fn listed(paths: &[String]) -> IoResult {
         limit: LIST_PAGE,
         offset: 0,
         total_estimate: None,
+        next: None,
         complete: true,
     };
     child_result(Ok::<_, MetadataApiError>(result))
@@ -266,6 +267,7 @@ fn list_refuses_gaps() {
         offset: 0,
         total_returned: 0,
         total_estimate: None,
+        next: None,
         complete: false,
     };
     let Err(CallError(error)) = list.next(child_result(Ok::<_, MetadataApiError>(gap))) else {
