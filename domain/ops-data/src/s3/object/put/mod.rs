@@ -155,13 +155,15 @@ pub enum PutObjectState {
     CheckCreateLiveness,
     /// Reads the head location to verify `If-Match` before writing to a tenant path.
     CheckCreateLocation,
-    /// Reads which key the rule recorded at the path of a same-name write.
+    /// Reads which key the rules recorded at the paths the write may take.
     ReadPlainOwner,
     /// Looks at the path of a same-name write before the bytes go there.
     StatPlain,
     WritePlainRecords,
     /// Reads the import rule in the version transaction.
     ReadImportRule,
+    /// Reads whether the rule records an imported file already, where files are counted.
+    ReadImportRecord,
     /// Records what a plain write will be before its bytes reach the path.
     WriteIntent,
     /// Syncs that record to disk before the write.
@@ -562,7 +564,7 @@ impl Operation for PutObjectOperation {
             PutObjectState::CheckCreateHead => self.create_head_read(result.value()?),
             PutObjectState::CheckCreateLiveness => self.create_liveness_read(result.value()?),
             PutObjectState::CheckCreateLocation => self.create_location_read(result.value()?),
-            PutObjectState::ReadPlainOwner => self.plain_owner(result.value()?),
+            PutObjectState::ReadPlainOwner => self.plain_owner(result.values()?),
             PutObjectState::StatPlain => self.plain_stat(result.event()?),
             PutObjectState::WritePlainRecords => {
                 result.done()?;
@@ -573,6 +575,7 @@ impl Operation for PutObjectOperation {
                 self.finish_publish()
             }
             PutObjectState::ReadImportRule => self.import_rule_read(result.values()?),
+            PutObjectState::ReadImportRecord => self.import_record_read(result.value()?),
             PutObjectState::WriteIntent => self.intent_written(result),
             PutObjectState::SyncIntent => self.intent_synced(result),
             PutObjectState::DropIntent => {
@@ -1260,8 +1263,9 @@ impl PutObjectOperation {
             self.written_location = Some(location);
             return self.start_publish();
         }
-        if let Some(target) = self.plain_target(&resolved) {
-            return self.start_plain(target, resolved);
+        let places = self.plain_places(&resolved);
+        if !places.is_empty() {
+            return self.start_plain(places, resolved);
         }
         // A mapped bucket stores every key 1:1 or not at all.
         if self.config.routing.mapped(&self.config.request.bucket) {

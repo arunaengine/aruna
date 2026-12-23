@@ -636,6 +636,9 @@ impl PutObjectOperation {
     }
 
     pub(super) fn charge_usage(&mut self) -> Turn {
+        if let Some(turn) = self.read_import_record() {
+            return turn;
+        }
         let location = self.get_output().cloned();
         let location = location.ok_or(PutObjectError::MissingOutput)?;
         let size = i128::from(location.blob_size);
@@ -673,6 +676,7 @@ impl PutObjectOperation {
         self.usage_update = Some(
             UsageCounterUpdate::with_stored(self.config.group_id, group_delta, stored)
                 .in_bucket(&self.config.request.bucket, RowChange::AddedVersion)
+                .in_link(self.link_delta())
                 .with_inventory(inventory),
         );
 
@@ -825,6 +829,7 @@ impl PutObjectOperation {
             &self.config.request.bucket,
             self.changed_heads(),
         ));
+        calls.extend(self.opening_call());
         Ok(Next::Then {
             output: PutObjectResult {
                 location,
