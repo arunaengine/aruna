@@ -85,6 +85,7 @@ fn identity() -> SyncQuarantineIdentity {
         topic: config_topic(),
         actor: actor(),
         actor_seq: 1,
+        position: 0,
     }
 }
 
@@ -215,6 +216,7 @@ fn applies(next: Answer, event: &BatchEvent) -> bool {
             topic: topic_id,
             actor: event.actor,
             actor_seq: event.actor_seq,
+            position: 0,
         },
         event: event.event.clone(),
     };
@@ -426,6 +428,7 @@ fn drops_obsolete_rejections() {
         event,
         actor: identity.actor,
         actor_seq: identity.actor_seq,
+        position: 0,
         publisher_allowed: true,
     };
     for (applied, kept) in [(true, 1), (false, 2)] {
@@ -460,6 +463,7 @@ fn drops_obsolete_rejections() {
         event: replay_event,
         actor: replay_id.actor,
         actor_seq: replay_id.actor_seq,
+        position: 0,
         publisher_allowed: true,
     };
     let mut batch = ApplyBatchOperation::new(
@@ -505,6 +509,7 @@ fn routes_family_admin() {
             topic,
             actor: actor(),
             actor_seq: 1,
+            position: 0,
         },
         event,
     };

@@ -130,6 +130,7 @@ fn rejection() -> SyncRejection {
         topic: config_topic(),
         actor: actor(),
         actor_seq: 1,
+        position: 0,
     };
     let event = DocumentEvent::Delete {
         event_id: ulid::Ulid::from_parts(1, 1),

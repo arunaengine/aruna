@@ -339,6 +339,7 @@ fn identity() -> SyncQuarantineIdentity {
         topic: config_topic(),
         actor: actor(),
         actor_seq: 1,
+        position: 0,
     }
 }
 

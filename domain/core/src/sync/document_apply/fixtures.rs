@@ -110,6 +110,7 @@ pub(super) fn batch_event(event: DocumentEvent) -> BatchEvent {
         event,
         actor: actor(),
         actor_seq: 1,
+        position: 0,
         publisher_allowed: true,
     }
 }
@@ -179,6 +180,7 @@ pub(super) fn info_upsert_epoch(
         topic,
         actor: irokle::actor_id_for(topic, peer),
         actor_seq: seq,
+        position: 0,
     };
     let utilization = NodeUtilization {
         storage_bytes_used: seq,
