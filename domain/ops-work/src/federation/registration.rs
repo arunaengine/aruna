@@ -73,7 +73,7 @@ impl Operation for PublishRegistrationOperation {
 
     fn first(&mut self) -> SendTurn {
         let decide = PublishOperation::new(self.realm_id, self.node_id);
-        Ok(Next::Call(IoCall::child(decide)))
+        Ok(Next::Call(IoCall::retry(decide, b"federation")))
     }
 
     fn next(&mut self, result: IoResult) -> SendTurn {
@@ -730,7 +730,7 @@ mod tests {
     #[test]
     fn registers_with_counts() {
         let mut publish = publisher();
-        let decide = IoCall::child(PublishOperation::new(realm(), node()));
+        let decide = IoCall::retry(PublishOperation::new(realm(), node()), b"federation");
         assert_eq!(publish.first(), Ok(Next::Call(decide)));
         let documents = IoCall::child(RealmDocumentsOperation::new(realm()));
         let answer = publish.next(child::<_, PublishError>(Ok(register())));
