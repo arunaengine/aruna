@@ -1373,3 +1373,7 @@ mod tests;
 #[cfg(test)]
 #[path = "queue_calls.rs"]
 mod call_tests;
+
+#[cfg(test)]
+#[path = "set_tests.rs"]
+mod set_tests;
