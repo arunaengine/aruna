@@ -9,8 +9,8 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::ConversionError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{DISTRIBUTION_KEYSPACE, JOB_KEYSPACE, NODE_STATE_KEYSPACE};
-use aruna_core::operation::Operation;
-use aruna_core::rows::{PrefixPages, read_row};
+use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::rows::{HeldChange, PrefixPages, read_row};
 use aruna_core::structs::execution::job::identity::{JobId, RECORD_KEY_PREFIX};
 use aruna_core::structs::execution::job::input::{
     JobPayload, StagingJobCheckpoint, StagingJobSpec,
@@ -580,6 +580,8 @@ pub struct ContinueImportsOperation {
     rows: VecDeque<(Key, Value)>,
     /// The handover row being worked on, with its range.
     current: Option<(Vec<u8>, Value, Ulid)>,
+    /// The set record the current row is decided from, as it was read.
+    record: Option<Value>,
     kept: Option<Kept>,
     starts: Vec<KeptStart>,
 }
@@ -615,7 +617,8 @@ impl Operation for ContinueImportsOperation {
                 self.next_row()
             }
             ContinueStep::Record => {
-                let Some(record) = result.value()? else {
+                self.record = result.value()?;
+                let Some(record) = self.record.clone() else {
                     return self.drop_row();
                 };
                 let view = DistributionView::from_bytes(&record)?;
@@ -630,7 +633,7 @@ impl Operation for ContinueImportsOperation {
                 self.next_row()
             }
             ContinueStep::Delete => {
-                result.done()?;
+                result.child::<bool, IoError>()??;
                 self.next_row()
             }
         }
@@ -644,6 +647,7 @@ impl ContinueImportsOperation {
             step: ContinueStep::Page,
             rows: VecDeque::new(),
             current: None,
+            record: None,
             kept: None,
             starts: Vec::new(),
         }
@@ -661,10 +665,21 @@ impl ContinueImportsOperation {
         Ok(Next::Done(std::mem::take(&mut self.starts)))
     }
 
+    /// Drops the row unless a new transfer kept imports for the range or changed the set since.
     fn drop_row(&mut self) -> Continuing {
-        let (key, ..) = self.current.take().ok_or(IoError::Unfinished)?;
+        let (key, value, _) = self.current.take().ok_or(IoError::Unfinished)?;
+        let (set_id, _) = handover_parts(&key).ok_or(IoError::Unfinished)?;
+        let (key, set) = (Key::from(key), Key::from(set_id.to_bytes().to_vec()));
+        let change = HeldChange {
+            held: vec![
+                (NODE_STATE_KEYSPACE, key.clone(), Some(value)),
+                (DISTRIBUTION_KEYSPACE, set, self.record.take()),
+            ],
+            deletes: vec![(NODE_STATE_KEYSPACE, key)],
+            ..HeldChange::default()
+        };
         self.step = ContinueStep::Delete;
-        Ok(Next::Call(state_delete(key)))
+        Ok(Next::Call(change.into_call()))
     }
 
     /// Decides the row from the record: run its jobs, keep waiting for the transfer, or drop it.
@@ -779,10 +794,6 @@ fn state_row(key: Vec<u8>, value: Vec<u8>) -> IoCall {
 
 fn state_read(key: Vec<u8>) -> IoCall {
     read_row(NODE_STATE_KEYSPACE, key)
-}
-
-fn state_delete(key: Vec<u8>) -> IoCall {
-    IoCall::Delete(vec![(NODE_STATE_KEYSPACE, key.into())])
 }
 
 fn record_read(set_id: Ulid) -> IoCall {
