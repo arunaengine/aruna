@@ -1213,7 +1213,7 @@ fn counters(value: Option<Value>) -> Result<BucketCounters, ConversionError> {
 }
 
 /// The pages of a group's import rules, oldest first.
-fn rule_pages(group_id: GroupId) -> PrefixPages {
+pub(super) fn rule_pages(group_id: GroupId) -> PrefixPages {
     let prefix = group_id.to_bytes().to_vec();
     PrefixPages::new(BACKEND_IMPORT_KEYSPACE, prefix, RULE_PAGE)
 }
