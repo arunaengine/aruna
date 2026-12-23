@@ -18,8 +18,8 @@ use aruna_core::keyspaces::{
     RANGE_ACCOUNT_KEYSPACE, RANGE_COUNTER_KEYSPACE, RANGE_INDEX_KEYSPACE, SEARCH_FEED_KEYSPACE,
     SEARCH_INDEX_KEYSPACE, SOURCE_ROOT_KEYSPACE, UPLOAD_INVENTORY_KEYSPACE, VERSION_INDEX_KEYSPACE,
 };
-use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::{read_row, values};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
+use aruna_core::rows::{HeldChange, read_row, values};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BackendLocation, BucketInfo, HiddenBlobKey};
 use aruna_core::structs::storage::distribution::DistributionBinding;
@@ -875,6 +875,16 @@ impl Operation for ClearSetOperation {
     type Output = (Purged, usize);
     type Error = PurgeError;
 
+    /// No admission binds the bucket to the set again while its rows go.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::DistributionSet(self.set_id))
+    }
+
+    /// The hold keeps the checked binding until the page is deleted.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> ClearNext {
         Ok(Next::Call(read_row(
             DISTRIBUTION_PURGE_KEYSPACE,
@@ -1092,7 +1102,9 @@ impl Operation for DropAttachmentOperation {
             return Ok(Next::Done(()));
         }
         if let Some(location) = self.location.take() {
-            result.done()?;
+            if !result.child::<bool, IoError>()?.map_err(fault)? {
+                return self.first();
+            }
             self.deleted = true;
             return Ok(Next::Call(IoCall::child(DropCopyOperation::new(location))));
         }
@@ -1101,8 +1113,13 @@ impl Operation for DropAttachmentOperation {
         };
         let attachment = Attachment::from_bytes(&stored).map_err(fault)?;
         self.location = Some(attachment.location);
-        let row = (ATTACHMENT_KEYSPACE, self.key.clone().into());
-        Ok(Next::Call(delete_call(vec![row])))
+        let key: Key = self.key.clone().into();
+        let change = HeldChange {
+            held: vec![(ATTACHMENT_KEYSPACE, key.clone(), Some(stored))],
+            deletes: vec![(ATTACHMENT_KEYSPACE, key)],
+            ..HeldChange::default()
+        };
+        Ok(Next::Call(change.into_call()))
     }
 }
 
