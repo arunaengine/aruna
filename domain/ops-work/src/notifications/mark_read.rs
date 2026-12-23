@@ -235,13 +235,18 @@ impl MarkPageOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notifications::inbox::UpsertInboxOperation;
+    use crate::notifications::prune::PruneNotificationsOperation;
     use crate::tests::notifications::{context_with_storage, seed, user};
     use aruna_core::effects::StorageEffect;
     use aruna_core::events::{Event, StorageEvent};
     use aruna_core::keyspaces::PRUNE_INDEX_KEYSPACE;
     use aruna_core::structs::execution::notification::{NotificationClass, notification_inbox_key};
     use aruna_runner::driver::{DriverContext, drive};
+    use aruna_runner::mixed::{assert_ordered, caller};
+    use aruna_runner::testing::assert_serial;
     use aruna_storage::storage::handle::StorageHandle;
+    use aruna_storage::storage::memory::MemoryStorage;
 
     fn record(recipient: UserId, created_at_ms: u64) -> NotificationRecord {
         crate::tests::notifications::record(recipient, NotificationClass::Direct, created_at_ms)
@@ -619,5 +624,34 @@ mod tests {
         );
         let after = read_prune_index(&context.storage_handle).await;
         assert_eq!(before, after);
+    }
+
+    // Adding, marking and pruning at once leave the inbox and the answers of one of their orders.
+    #[tokio::test(start_paused = true)]
+    async fn mixed_inbox_ordered() {
+        let recipient = user(1, 1);
+        let records: Vec<_> = (1..=4).map(|ts| record(recipient, ts * 10)).collect();
+        let storage = MemoryStorage::open();
+        seed(&storage, &records[..3]).await;
+        let rows = MemoryStorage::rows(&storage).into_iter();
+        let rows: Vec<_> = rows.map(|((space, key), row)| (space, key, row)).collect();
+        let mark = |ids: &[usize], up_to_ms| {
+            let input = MarkReadInput {
+                recipient,
+                ids: ids.iter().map(|at| records[*at].notification_id).collect(),
+                up_to_ms,
+                now_ms: 50,
+            };
+            caller(move || MarkReadOperation::new(input.clone()))
+        };
+        let added = records[2..].to_vec();
+        let expired = records[0].expires_at_ms();
+        let callers = [
+            caller(move || UpsertInboxOperation::new(added.clone())),
+            mark(&[0, 3], None),
+            mark(&[], Some(30)),
+            caller(move || PruneNotificationsOperation::new(expired, 512)),
+        ];
+        assert_ordered(&rows, &callers, 0..200).await;
     }
 }
