@@ -716,7 +716,7 @@ jobs:
             --binaries-metadata target/nextest/binaries-metadata.json \
             --target-dir-remap target --workspace-remap . \
             --profile ci --run-ignored only --no-tests fail \
-            -E 'package(aruna) & binary(regimes) & test(/^storage_regime::(multipart::s3_|linked_import::)/)'
+            -E 'package(aruna) & binary(regimes) & test(/^storage_regime::(multipart::s3_|linked_import::|bucket_overflow::)/)'
 
       - name: Keep the S3 report
         if: ${{ !cancelled() && matrix.shard == 1 }}
