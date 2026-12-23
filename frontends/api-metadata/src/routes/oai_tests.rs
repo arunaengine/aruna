@@ -205,7 +205,7 @@ async fn store_record(fixture: &Fixture, record: &MetadataRegistryRecord) {
         occurred_at_ms: record.updated_at_ms,
         details: None,
     };
-    let writes = create_outbox_entries(record, &audit, Ulid::generate(), None).unwrap();
+    let writes = create_outbox_entries(record, Some(&audit), Ulid::generate(), None).unwrap();
     store(&fixture.ctx, writes).await;
 }
 

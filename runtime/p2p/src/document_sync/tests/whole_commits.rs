@@ -376,8 +376,13 @@ async fn stopped_apply_whole() {
         for document in &documents {
             let covers = cursor_covers(&storage, &service, document.topic).await;
             for (target, ..) in &document.events {
-                let (space, key) = (target.storage_keyspace(), target.storage_key());
-                let row = read_storage_value(&storage, space, key).await;
+                let key = match target {
+                    DocumentTarget::MetadataCreateEvent { document_id, .. } => {
+                        create_event_key(*document_id)
+                    }
+                    _ => target.storage_key(),
+                };
+                let row = read_storage_value(&storage, target.storage_keyspace(), key).await;
                 assert_eq!(row.is_some(), covers, "the rows of {target:?}");
             }
             applied.push(covers);
