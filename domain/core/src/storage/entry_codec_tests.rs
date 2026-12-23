@@ -22,9 +22,8 @@ use crate::document::{
 use crate::id::NodeId;
 use crate::keyspaces::{
     DOCUMENT_CONFLICT_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_STATE_KEYSPACE,
-    IRI_INDEX_KEYSPACE, METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE,
-    SHARD_MANIFEST_KEYSPACE, SYNC_CONFLICT_KEYSPACE, SYNC_REVISION_KEYSPACE,
-    UPDATED_INDEX_KEYSPACE,
+    IRI_INDEX_KEYSPACE, METADATA_INDEX_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_CONFLICT_KEYSPACE,
+    SYNC_REVISION_KEYSPACE, UPDATED_INDEX_KEYSPACE,
 };
 use crate::metadata::{GraphLifecycleRecord, IriIndexRecord};
 use crate::reducer::{AdminAttributeVersion, AdminConflict, AdminDocumentState};
@@ -541,22 +540,18 @@ fn registry_bytes_reused() {
         vec![
             METADATA_INDEX_KEYSPACE,
             DOCUMENT_INDEX_KEYSPACE,
-            METADATA_HOLDERS_KEYSPACE,
             UPDATED_INDEX_KEYSPACE,
         ]
     );
     let registry_key = metadata_registry_key(record.group_id, record.document_id);
     assert_eq!(entries[0].1, registry_key);
     assert_eq!(entries[1].1, metadata_document_key(record.document_id));
-    assert_eq!(entries[2].1, registry_key);
     assert_eq!(
-        entries[3].1,
+        entries[2].1,
         updated_index_key(record.updated_at_ms, record.document_id)
     );
     assert_eq!(entries[0].2.as_ref(), encoded.as_slice());
     assert_eq!(entries[1].2, entries[0].2);
     assert_eq!(entries[0].2.as_ref(), entries[1].2.as_ref());
-    let holders: Vec<NodeId> = postcard::from_bytes(entries[2].2.as_ref()).unwrap();
-    assert_eq!(holders, record.holder_node_ids);
-    assert!(entries[3].2.is_empty());
+    assert!(entries[2].2.is_empty());
 }

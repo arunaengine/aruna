@@ -312,7 +312,6 @@ mod pure_tests {
     use super::*;
     use aruna_core::document::{DocumentChange, DocumentChangeKind};
     use aruna_core::keyspaces::DOCUMENT_INDEX_KEYSPACE;
-    use aruna_core::keyspaces::METADATA_HOLDERS_KEYSPACE;
     use aruna_core::keyspaces::METADATA_INDEX_KEYSPACE;
     use aruna_core::keyspaces::{
         SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
@@ -456,9 +455,8 @@ mod pure_tests {
         let outbox_row_key = outbox_key(&outbox);
         let manifest_key = shard_manifest_key(&outbox.placement, &outbox.target);
         let expected = vec![
-            (METADATA_INDEX_KEYSPACE, registry_key.clone()),
+            (METADATA_INDEX_KEYSPACE, registry_key),
             (DOCUMENT_INDEX_KEYSPACE, document_key),
-            (METADATA_HOLDERS_KEYSPACE, registry_key),
             (UPDATED_INDEX_KEYSPACE, updated_key),
             (METADATA_AUDIT_KEYSPACE, audit_key),
             (SYNC_OUTBOX_KEYSPACE, outbox_row_key),
@@ -501,15 +499,14 @@ mod pure_tests {
         let updated_key = updated_index_key(record.updated_at_ms, record.document_id);
         let audit_key = metadata_audit_key(record.group_id, record.document_id, audit_id);
         let expected = vec![
-            (METADATA_INDEX_KEYSPACE, registry_key.clone()),
+            (METADATA_INDEX_KEYSPACE, registry_key),
             (DOCUMENT_INDEX_KEYSPACE, document_key),
-            (METADATA_HOLDERS_KEYSPACE, registry_key),
             (UPDATED_INDEX_KEYSPACE, updated_key),
             (METADATA_AUDIT_KEYSPACE, audit_key),
             (SYNC_OUTBOX_KEYSPACE, outbox_key(&delete)),
         ];
 
-        assert_eq!(writes.len(), 6);
+        assert_eq!(writes.len(), 5);
         assert_eq!(keys(&writes), expected);
         for (key_space, _, _) in &writes {
             assert_ne!(*key_space, SYNC_REVISION_KEYSPACE);

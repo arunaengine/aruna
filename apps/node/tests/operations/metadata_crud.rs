@@ -11,8 +11,8 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
     DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
-    METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
-    REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    SYNC_OUTBOX_KEYSPACE,
 };
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::{
@@ -896,15 +896,6 @@ async fn assert_projection_absent(
             test,
             DOCUMENT_INDEX_KEYSPACE,
             metadata_document_key(record.document_id),
-        )
-        .await?
-        .is_none()
-    );
-    assert!(
-        read_storage_value(
-            test,
-            METADATA_HOLDERS_KEYSPACE,
-            metadata_registry_key(record.group_id, record.document_id),
         )
         .await?
         .is_none()

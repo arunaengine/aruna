@@ -17,11 +17,10 @@ use crate::keyspaces::{
     DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE,
     DOCUMENT_STATE_KEYSPACE, EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
     IRI_INDEX_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
-    METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE, NOTIFICATION_INBOX_KEYSPACE,
-    NOTIFICATION_OUTBOX_KEYSPACE, PENDING_PROJECTION_KEYSPACE, PRUNE_INDEX_KEYSPACE,
-    PRUNE_JOB_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SUBJECT_INDEX_KEYSPACE, SYNC_CONFLICT_KEYSPACE,
-    SYNC_REVISION_KEYSPACE, UPDATED_INDEX_KEYSPACE, VALIDATION_STATUS_KEYSPACE,
-    WATCH_SUBSCRIPTIONS_KEYSPACE,
+    METADATA_INDEX_KEYSPACE, NOTIFICATION_INBOX_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE, PRUNE_INDEX_KEYSPACE, PRUNE_JOB_KEYSPACE, SHARD_MANIFEST_KEYSPACE,
+    SUBJECT_INDEX_KEYSPACE, SYNC_CONFLICT_KEYSPACE, SYNC_REVISION_KEYSPACE, UPDATED_INDEX_KEYSPACE,
+    VALIDATION_STATUS_KEYSPACE, WATCH_SUBSCRIPTIONS_KEYSPACE,
 };
 use crate::metadata::{
     DeadLetterRecord, EventSize, GraphLifecycleRecord, GraphPruneRecord, IriIndexRecord,
@@ -895,11 +894,6 @@ pub fn registry_write_entries(
             metadata_document_key(record.document_id),
             record_bytes,
         ),
-        (
-            METADATA_HOLDERS_KEYSPACE,
-            metadata_registry_key(record.group_id, record.document_id),
-            postcard::to_allocvec(&record.holder_node_ids)?.into(),
-        ),
         updated_index_entry(record),
     ])
 }
@@ -923,10 +917,6 @@ pub fn registry_delete_entries(record: &MetadataRegistryRecord) -> Vec<(KeySpace
             metadata_registry_key(group_id, document_id),
         ),
         (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id)),
-        (
-            METADATA_HOLDERS_KEYSPACE,
-            metadata_registry_key(group_id, document_id),
-        ),
         updated_index_delete(record),
     ]
 }

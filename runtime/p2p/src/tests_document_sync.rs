@@ -23,8 +23,8 @@ use aruna_core::handle::StoragePort;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     APPLIED_OPS_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE,
-    GRAPH_LIFECYCLE_KEYSPACE, METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE,
-    QUARANTINE_USAGE_KEYSPACE, SYNC_QUARANTINE_KEYSPACE,
+    GRAPH_LIFECYCLE_KEYSPACE, METADATA_INDEX_KEYSPACE, QUARANTINE_USAGE_KEYSPACE,
+    SYNC_QUARANTINE_KEYSPACE,
 };
 use aruna_core::metadata::{
     GraphLifecycleRecord, MetadataDeleteRecord, MetadataEventPayload, MetadataEventRecord,
@@ -460,18 +460,9 @@ pub(crate) async fn assert_registry_present(
         metadata_document_key(record.document_id),
     )
     .await;
-    let holder_value = read_storage_value(
-        storage,
-        METADATA_HOLDERS_KEYSPACE,
-        metadata_registry_key(record.group_id, record.document_id),
-    )
-    .await
-    .expect("holder index exists");
-    let holders: Vec<NodeId> = postcard::from_bytes(&holder_value).expect("holders decode");
 
     assert_eq!(primary, *record);
     assert_eq!(document_index, *record);
-    assert_eq!(holders, record.holder_node_ids);
 }
 
 pub(crate) async fn assert_registry_deleted(
@@ -493,15 +484,6 @@ pub(crate) async fn assert_registry_deleted(
             storage,
             DOCUMENT_INDEX_KEYSPACE,
             metadata_document_key(document_id),
-        )
-        .await
-        .is_none()
-    );
-    assert!(
-        read_storage_value(
-            storage,
-            METADATA_HOLDERS_KEYSPACE,
-            metadata_registry_key(group_id, document_id),
         )
         .await
         .is_none()
