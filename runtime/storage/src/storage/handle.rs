@@ -1522,6 +1522,21 @@ impl StoragePort for StorageHandle {
         StorageHandle::database(self)
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn stored_rows(
+        &self,
+        reads: &[(&'static str, ByteView)],
+    ) -> Result<Vec<Option<ByteView>>, StorageError> {
+        if let Some(origin) = self.origin.lock().clone() {
+            return origin.stored_rows(reads);
+        }
+        if let Some(memory) = &self.memory {
+            return Ok(memory.stored_rows(reads));
+        }
+        let database = StorageHandle::database(self).ok_or(StorageError::InvalidEffect)?;
+        aruna_core::handle::database_rows(&database, reads)
+    }
+
     fn attach(
         &self,
         txn: WriteTransaction,

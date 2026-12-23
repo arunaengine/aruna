@@ -187,6 +187,15 @@ impl MemoryStore {
         self.0.lock().database.clone()
     }
 
+    /// The latest committed values of these rows, which this store keeps beside its database.
+    pub(super) fn stored_rows(&self, reads: &[(&'static str, ByteView)]) -> Vec<Option<ByteView>> {
+        let state = self.0.lock();
+        let latest = state.rows.sequence;
+        let rows = reads.iter();
+        rows.map(|(key_space, key)| state.rows.get(key_space, key, latest))
+            .collect()
+    }
+
     /// Opens a write transaction that commits together with `txn` and ends `part`.
     pub(super) fn attach(
         &self,
