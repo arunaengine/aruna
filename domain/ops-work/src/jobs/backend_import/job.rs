@@ -17,7 +17,6 @@ use aruna_core::structs::storage::backend_import::{BackendImportCheckpoint, Exte
 use aruna_core::structs::storage::blob::BackendRef;
 use aruna_core::structs::storage::usage::BucketCounters;
 use byteview::ByteView;
-use tracing::warn;
 
 use super::object::ImportObjectOperation;
 use super::prepare::{PrepareRunOperation, RunEnd};
@@ -49,8 +48,8 @@ enum Step {
     Object,
     Persist(AfterPersist),
     Reported(AfterPersist),
-    /// The run is done and its files are counted for the limits of the bucket.
-    Recount,
+    /// The run ended so, and its files are counted for the limits of the bucket.
+    Recount(JobRunOutcome),
 }
 
 /// Where the run goes on after a persisted checkpoint.
@@ -155,7 +154,7 @@ impl BackendImportOperation {
     fn persist(&mut self, after: AfterPersist) -> Next<JobRunOutcome> {
         let value = match postcard::to_allocvec(&self.checkpoint) {
             Ok(value) => ByteView::from(value),
-            Err(error) => return Next::Done(retryable(error)),
+            Err(error) => return self.end(retryable(error)),
         };
         let row = (JOB_STATE_KEYSPACE, checkpoint_key(self.job.job_id), value);
         self.step = Step::Persist(after);
@@ -168,13 +167,19 @@ impl BackendImportOperation {
         match after {
             AfterPersist::NextObject => self.next_object(),
             AfterPersist::NextPage => self.prepare(),
-            AfterPersist::Finished => match self.shared_run.as_deref().and_then(recount_call) {
-                Some(recount) => {
-                    self.step = Step::Recount;
-                    Next::Call(recount)
-                }
-                None => succeeded(&self.checkpoint),
-            },
+            AfterPersist::Finished => self.end(succeeded(&self.checkpoint)),
+        }
+    }
+
+    /// Ends the run with `outcome`, after a count of the files of a 1:1 link.
+    fn end(&mut self, outcome: JobRunOutcome) -> Next<JobRunOutcome> {
+        let run = self.shared_run.as_deref().or(self.run.as_ref());
+        match run.and_then(recount_call) {
+            Some(recount) => {
+                self.step = Step::Recount(outcome);
+                Next::Call(recount)
+            }
+            None => Next::Done(outcome),
         }
     }
 
@@ -211,7 +216,7 @@ impl Operation for BackendImportOperation {
                         self.last_persist_ms = Some(self.now_ms);
                         Ok(self.prepare())
                     }
-                    Err(error) => Ok(Next::Done(retryable(error))),
+                    Err(error) => Ok(self.end(retryable(error))),
                 }
             }
             Step::Prepare => match result.child::<ImportRun, RunEnd>()? {
@@ -226,7 +231,7 @@ impl Operation for BackendImportOperation {
                     self.step = Step::List;
                     Ok(Next::Call(IoCall::child(BlobRequest::new(list))))
                 }
-                Err(RunEnd(outcome)) => Ok(Next::Done(outcome)),
+                Err(RunEnd(outcome)) => Ok(self.end(outcome)),
             },
             Step::List => {
                 let (objects, next) = match result.child::<BlobEvent, BlobError>()? {
@@ -234,9 +239,9 @@ impl Operation for BackendImportOperation {
                     Ok(other) => {
                         let label = Event::blob(other).label();
                         let error = BlobError::ListError(format!("unexpected answer {label}"));
-                        return Ok(Next::Done(retryable(error)));
+                        return Ok(self.end(retryable(error)));
                     }
-                    Err(error) => return Ok(Next::Done(retryable(error))),
+                    Err(error) => return Ok(self.end(retryable(error))),
                 };
                 self.next_page = next;
                 let import_id = self.run_mut()?.rule.import_id;
@@ -254,7 +259,7 @@ impl Operation for BackendImportOperation {
                     self.step = Step::Reads;
                     Ok(Next::Call(IoCall::child(reads)))
                 }
-                Err(error) => Ok(Next::Done(retryable(error))),
+                Err(error) => Ok(self.end(retryable(error))),
             },
             Step::Reads => match result.child::<PageReads, ItemError>()? {
                 Ok(page) => {
@@ -264,7 +269,7 @@ impl Operation for BackendImportOperation {
                     self.step = Step::Taken;
                     Ok(Next::Call(IoCall::child(taken)))
                 }
-                Err(error) => Ok(Next::Done(retryable(error.reason()))),
+                Err(error) => Ok(self.end(retryable(error.reason()))),
             },
             Step::Taken => match result.child::<HashSet<String>, ItemError>()? {
                 Ok(taken) => {
@@ -274,7 +279,7 @@ impl Operation for BackendImportOperation {
                     self.objects = std::mem::take(&mut self.listed).into();
                     Ok(self.next_object())
                 }
-                Err(error) => Ok(Next::Done(retryable(error.reason()))),
+                Err(error) => Ok(self.end(retryable(error.reason()))),
             },
             Step::Stops => {
                 let event = result.event()?;
@@ -282,7 +287,7 @@ impl Operation for BackendImportOperation {
                     return Err(ImportRunError::UnexpectedAnswer(event.label()));
                 };
                 if stops.cancelled {
-                    return Ok(Next::Done(JobRunOutcome::Cancelled));
+                    return Ok(self.end(JobRunOutcome::Cancelled));
                 }
                 if stops.shutdown {
                     return Ok(Next::Done(JobRunOutcome::Interrupted));
@@ -294,7 +299,7 @@ impl Operation for BackendImportOperation {
                 let key = self.current.take().unwrap_or_default();
                 let counted = match tally(&mut self.checkpoint, &key, outcome) {
                     Ok(counted) => counted,
-                    Err(error) => return Ok(Next::Done(retryable(error))),
+                    Err(error) => return Ok(self.end(retryable(error))),
                 };
                 // Real work is persisted at once; skips only every few seconds, to show progress.
                 let last = self.last_persist_ms.unwrap_or(self.now_ms);
@@ -305,7 +310,7 @@ impl Operation for BackendImportOperation {
             }
             Step::Persist(after) => {
                 if let Err(error) = result.child::<(), JobMutationError>()? {
-                    return Ok(Next::Done(retryable(error)));
+                    return Ok(self.end(retryable(error)));
                 }
                 self.last_persist_ms = Some(self.now_ms);
                 self.step = Step::Reported(after);
@@ -322,12 +327,13 @@ impl Operation for BackendImportOperation {
                 }
                 Ok(self.resume(after))
             }
-            Step::Recount => {
+            Step::Recount(outcome) => {
                 let counted = result.child::<Option<BucketCounters>, ImportRuleError>()?;
-                if let Err(error) = counted {
-                    warn!(%error, "The files of a provider bucket were not counted again");
-                }
-                Ok(succeeded(&self.checkpoint))
+                Ok(Next::Done(match (counted, outcome) {
+                    // Only this run knows its files, so a good one is resumed to count them.
+                    (Err(error), JobRunOutcome::Succeeded(_)) => retryable(error),
+                    (_, outcome) => outcome,
+                }))
             }
         }
     }
@@ -340,10 +346,10 @@ fn recount_call(run: &ImportRun) -> Option<IoCall> {
     link.map(|rule| IoCall::child(RecountOperation::new(rule)))
 }
 
-fn succeeded(checkpoint: &BackendImportCheckpoint) -> Next<JobRunOutcome> {
-    Next::Done(JobRunOutcome::Succeeded(JobResultPayload::BackendImport {
+fn succeeded(checkpoint: &BackendImportCheckpoint) -> JobRunOutcome {
+    JobRunOutcome::Succeeded(JobResultPayload::BackendImport {
         imported: checkpoint.imported,
         skipped: checkpoint.skipped,
         failed: checkpoint.failed,
-    }))
+    })
 }
