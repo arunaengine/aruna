@@ -420,9 +420,10 @@ fn sweep_removes_expired() {
         (cookie, row(&position).unwrap()),
     ];
     assert_eq!(turn, Ok(Next::Call(settle_rows(gone))));
-    // The state pass is done, so the token pass starts in the same run.
+    // One row changed meanwhile and stays. The state pass is done, so the token pass starts in
+    // the same run.
     assert!(matches!(
-        operation.next(rows_settled()),
+        operation.next(rows_settled(1)),
         Ok(Next::Call(IoCall::Page { .. }))
     ));
     let Ok(Next::Done(outcome)) = operation.next(IoResult::Page {
@@ -431,7 +432,7 @@ fn sweep_removes_expired() {
     }) else {
         panic!("expected the sweep outcome");
     };
-    assert_eq!(outcome.removed, 2);
+    assert_eq!(outcome.removed, 1);
     assert_eq!(outcome.due, vec![(scope(), 4)]);
     assert_eq!(outcome.next, None);
 }
@@ -444,11 +445,11 @@ fn settle_rows(rows: Vec<(Key, Value)>) -> IoCall {
         seen,
         write: None,
     });
-    SettleRowsOperation::new(rows.collect()).into_call()
+    SettleRowsOperation::new(rows.collect()).counted()
 }
 
-fn rows_settled() -> IoResult {
-    IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())))
+fn rows_settled(count: usize) -> IoResult {
+    IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(count)))
 }
 
 #[test]
@@ -462,7 +463,7 @@ fn sweep_resumes_cursor() {
         next: Some(last.clone()),
     });
     assert_eq!(turn, Ok(Next::Call(settle_rows(Vec::new()))));
-    let Ok(Next::Done(outcome)) = operation.next(rows_settled()) else {
+    let Ok(Next::Done(outcome)) = operation.next(rows_settled(0)) else {
         panic!("expected the outcome");
     };
     let cursor = outcome.next.unwrap();
@@ -575,7 +576,7 @@ fn retained_stage_expires() {
     let turn = operation.next(vfs(VfsEvent::Done));
     let gone = vec![(old, row(&tombstone(15)).unwrap()), (expired, expired_row)];
     assert_eq!(turn, Ok(Next::Call(settle_rows(gone))));
-    operation.next(rows_settled()).unwrap();
+    operation.next(rows_settled(2)).unwrap();
     let Ok(Next::Done(outcome)) = operation.next(IoResult::Page {
         rows: Vec::new(),
         next: None,
@@ -854,7 +855,7 @@ fn sweep_keeps_pending() {
     assert_eq!(turn, Next::Call(settle_rows(Vec::new())));
     // Token pass: watch token held by the pending close is NOT deleted.
     assert!(matches!(
-        op.next(rows_settled()),
+        op.next(rows_settled(0)),
         Ok(Next::Call(IoCall::Page { .. }))
     ));
     let watch = aruna_core::structs::storage::vfs::VfsWatchKey::new("bucket", "p/pending");

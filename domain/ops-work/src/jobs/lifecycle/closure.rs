@@ -304,7 +304,7 @@ impl Operation for SweepClosuresOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<usize>, IoError> {
         if std::mem::take(&mut self.deleting) {
-            result.child::<(), IoError>()??;
+            self.dropped += result.child::<usize, IoError>()??;
             return Ok(match self.after {
                 Some(_) => self.page(),
                 None => Next::Done(self.dropped),
@@ -327,9 +327,8 @@ impl Operation for SweepClosuresOperation {
                 write: None,
             })
             .collect();
-        self.dropped += expired.len();
         self.deleting = true;
-        Ok(Next::Call(SettleRowsOperation::new(expired).into_call()))
+        Ok(Next::Call(SettleRowsOperation::new(expired).counted()))
     }
 }
 

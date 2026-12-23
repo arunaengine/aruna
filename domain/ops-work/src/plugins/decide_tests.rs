@@ -384,18 +384,18 @@ fn seen_records_expire() {
     let page = vec![(b"old".to_vec(), seen(1)), (b"new".to_vec(), seen(20))];
     let next = plan.next(page_result(page, Some(b"new".to_vec()))).unwrap();
     let old = seen_delete(PLUGIN_SEEN_KEYSPACE, b"old".to_vec(), seen(1));
-    let deleted = SettleRowsOperation::new(vec![old]).into_call();
+    let deleted = SettleRowsOperation::new(vec![old]).counted();
     assert_eq!(next, Next::Call(deleted));
-    let settled = || IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
-    let Next::Call(IoCall::Page { after, .. }) = plan.next(settled()).unwrap() else {
+    let settled = |rows: usize| IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(rows)));
+    let Next::Call(IoCall::Page { after, .. }) = plan.next(settled(1)).unwrap() else {
         panic!("the next page follows");
     };
     assert_eq!(after.map(|key| key.to_vec()), Some(b"new".to_vec()));
     assert_eq!(
         plan.next(page_result(Vec::new(), None)).unwrap(),
-        Next::Call(SettleRowsOperation::new(Vec::new()).into_call())
+        Next::Call(SettleRowsOperation::new(Vec::new()).counted())
     );
-    assert_eq!(plan.next(settled()).unwrap(), Next::Done(1));
+    assert_eq!(plan.next(settled(0)).unwrap(), Next::Done(1));
 }
 
 #[test]

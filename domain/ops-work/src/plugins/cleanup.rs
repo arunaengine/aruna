@@ -78,7 +78,7 @@ impl Operation for SweepEvents {
             SweepPhase::Finished => Err(StoreError::Message("swept twice".into())),
             SweepPhase::Deleting(next) => {
                 match answer {
-                    IoResult::Child(_) => answer.child::<(), IoError>()??,
+                    IoResult::Child(_) => self.dropped += answer.child::<usize, IoError>()??,
                     answer => done(answer)?,
                 }
                 Ok(self.advance(next))
@@ -165,12 +165,9 @@ impl SweepEvents {
                     };
                     expired || self.standing(install_at(key, at)) == Standing::Removing
                 });
-                // A gap counted again since the page was read stays.
-                let gaps: Vec<_> = keys
-                    .map(|(key, seen)| seen_delete(PLUGIN_GAPS_KEYSPACE, key, seen))
-                    .collect();
-                let count = gaps.len();
-                (vec![SettleRowsOperation::new(gaps).into_call()], count)
+                // A gap counted again since the page was read stays, so the delete counts.
+                let gaps = keys.map(|(key, seen)| seen_delete(PLUGIN_GAPS_KEYSPACE, key, seen));
+                (vec![SettleRowsOperation::new(gaps.collect()).counted()], 0)
             }
             Table::Creates => {
                 let keys = (rows.into_iter())

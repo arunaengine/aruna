@@ -105,14 +105,14 @@ fn sweep_by_standing() {
     };
     let changes = child_changes(gone, |_| Some(gap(2).into()));
     assert_eq!(changes, RowChanges::default());
-    let settled = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
+    let settled = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(0usize)));
     assert!(matches!(
         plan.next(settled).unwrap(),
         Next::Call(IoCall::Page { .. })
     ));
     let empty = plan.next(page_result(Vec::new(), None)).unwrap();
     assert_eq!(empty, Next::Call(delete_call(Vec::new())));
-    assert_eq!(plan.next(IoResult::Done).unwrap(), Next::Done(3));
+    assert_eq!(plan.next(IoResult::Done).unwrap(), Next::Done(2));
     assert!(plan.next(IoResult::Done).is_err());
 }
 
