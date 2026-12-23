@@ -10,15 +10,18 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::keyspaces::{
     DOCUMENT_INDEX_KEYSPACE, LINK_CHANGE_KEYSPACE, PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE,
 };
-use aruna_core::metadata::GraphLifecycleRecord;
+use aruna_core::metadata::{GraphLifecycleRecord, MetadataQueryResults};
 use aruna_core::storage_entries::{
     create_projection_entries, graph_lifecycle_entry, metadata_document_key,
 };
+use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::task::{PersistedTaskTimer, TaskKey};
 use aruna_rdf_graph::{GraphHandle, GraphOptions};
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_runner::testing::{run_between, test_context, write_entries, write_value};
+use aruna_runner::testing::{
+    run_between, seed_open_access, test_context, write_entries, write_value,
+};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
 use aruna_test_harness::metadata::export_rocrate_jsonld;
@@ -26,6 +29,7 @@ use aruna_test_harness::metadata::export_rocrate_jsonld;
 use super::tests::{create_event, node};
 use super::*;
 use crate::metadata::after_sync::AfterSyncOperation;
+use crate::metadata::local_query::LocalQueryOperation;
 use crate::metadata::projection::ProjectEventsOperation;
 
 /// Longer than every retry of a failed job.
@@ -106,12 +110,15 @@ impl Node {
         panic!("the queue never empties");
     }
 
+    async fn graph(&self, document_id: Ulid) -> Option<String> {
+        let graph_iri = MetadataRegistryRecord::graph_iri_for(document_id);
+        export_rocrate_jsonld(&self.context, graph_iri).await.ok()
+    }
+
     async fn left(&self, documents: &[Ulid]) -> Left {
         let mut graphs = BTreeMap::new();
         for document_id in documents {
-            let graph_iri = MetadataRegistryRecord::graph_iri_for(*document_id);
-            let export = export_rocrate_jsonld(&self.context, graph_iri).await;
-            graphs.insert(*document_id, export.ok());
+            graphs.insert(*document_id, self.graph(*document_id).await);
         }
         let rows = MemoryStorage::rows(&self.storage).into_iter();
         Left {
@@ -447,6 +454,94 @@ async fn materializing_sees_change() {
                     .collect()
             };
             assert_eq!(statuses(&left), statuses(&expected), "{at}");
+        }
+    }
+}
+
+/// The names an anonymous caller finds.
+async fn open_names(node: &Node, realm_id: RealmId) -> Vec<String> {
+    let names = "SELECT ?name WHERE { ?s <http://schema.org/name> ?name }";
+    let query = LocalQueryOperation::new((realm_id, None), None, names.into());
+    match drive(query, &node.context).await {
+        Ok(MetadataQueryResults::Solutions(rows)) => {
+            rows.into_iter().flat_map(|row| row.into_values()).collect()
+        }
+        other => panic!("the query answers: {other:?}"),
+    }
+}
+
+/// Whether the registry row of document 1 lets everybody read.
+fn is_open(node: &Node) -> bool {
+    let row = (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document(1)));
+    let row = &MemoryStorage::rows(&node.storage)[&row];
+    postcard::from_bytes::<MetadataRegistryRecord>(row)
+        .unwrap()
+        .public
+}
+
+/// The first and a later revision of document 1 with these readers.
+fn two_revisions(readers: [bool; 2]) -> [Change; 2] {
+    let mut turn = 0;
+    readers.map(|public| {
+        turn += 1;
+        let mut event = create_event(document(1), Ulid::from_parts(1_000 + turn, 1), "readers");
+        let name = if public { "open" } else { "secret" };
+        event.payload = crate_payload(document(1), &format!("{name} {turn}"));
+        event.record.public = public;
+        (event.record.updated_at_ms, event.occurred_at_ms) = (turn, turn);
+        Change::Event(event)
+    })
+}
+
+/// A node with a readable realm where the first revision is there and the later one is known.
+async fn revised_node(changes: &[Change; 2]) -> (Node, RealmId) {
+    let node = Node::new();
+    let Change::Event(event) = &changes[0] else {
+        panic!("a revision is an event");
+    };
+    let scope = (
+        event.record.realm_id,
+        event.record.group_id,
+        super::tests::node(9),
+    );
+    seed_open_access(&node.context, scope, "/denied", None, Vec::new()).await;
+    for change in changes {
+        let change = std::slice::from_ref(change);
+        node.receive(change).await;
+        assert!(node.follow_up(change).await);
+        if node.graph(document(1)).await.is_none() {
+            node.materialize(true).await;
+        }
+    }
+    (node, event.record.realm_id)
+}
+
+// The readers of a revision come with its graph: a private one is never shown because the next
+// is public, and a document that becomes private is closed at once. A caller reads between any
+// two calls of the materialization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readers_follow_graph() {
+    for readers in [[false, true], [true, false], [false, false]] {
+        let changes = two_revisions(readers);
+        for at in 0.. {
+            let (node, realm_id) = revised_node(&changes).await;
+            assert!(!is_open(&node), "{readers:?} opened before its graph");
+            let early = open_names(&node, realm_id).await;
+            assert_eq!(early, [""; 0], "{readers:?} was read early");
+            let read = async {
+                let names = open_names(&node, realm_id).await;
+                assert!(!names.iter().any(|name| name.contains("secret")));
+                assert!(names.is_empty() || readers[1], "{readers:?} at call {at}");
+            };
+            let pass = drive(Pass::new(true), &node.context);
+            if run_between(&node.storage, at, pass, read).await.is_none() {
+                assert!(at > 5, "the pass makes too few calls");
+                break;
+            }
+            node.materialize(true).await;
+            assert_eq!(is_open(&node), readers[1]);
+            let shown = open_names(&node, realm_id).await;
+            assert_eq!(shown, vec!["\"open 2\""; usize::from(readers[1])]);
         }
     }
 }
