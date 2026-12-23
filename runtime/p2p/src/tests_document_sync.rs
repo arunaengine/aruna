@@ -23,8 +23,8 @@ use aruna_core::handle::StoragePort;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     APPLIED_OPS_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE,
-    GRAPH_LIFECYCLE_KEYSPACE, METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE,
-    QUARANTINE_USAGE_KEYSPACE, SYNC_QUARANTINE_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    GRAPH_LIFECYCLE_KEYSPACE, METADATA_INDEX_KEYSPACE, QUARANTINE_USAGE_KEYSPACE,
+    SYNC_QUARANTINE_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::{
     GraphLifecycleRecord, MetadataDeleteRecord, MetadataEventPayload, MetadataEventRecord,
@@ -33,7 +33,7 @@ use aruna_core::metadata::{
 use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
 use aruna_core::storage_entries::{
     document_lifecycle_entry, document_lifecycle_key, graph_lifecycle_key, metadata_document_key,
-    metadata_registry_key, registry_write_entries, sync_revision_key,
+    metadata_registry_key, registry_index_entries, registry_write_entries, sync_revision_key,
 };
 use aruna_core::structs::identity::auth::{Actor, Permission, Role};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
@@ -460,18 +460,13 @@ pub(crate) async fn assert_registry_present(
         metadata_document_key(record.document_id),
     )
     .await;
-    let holder_value = read_storage_value(
-        storage,
-        METADATA_HOLDERS_KEYSPACE,
-        metadata_registry_key(record.group_id, record.document_id),
-    )
-    .await
-    .expect("holder index exists");
-    let holders: Vec<NodeId> = postcard::from_bytes(&holder_value).expect("holders decode");
+    for (key_space, key, value) in registry_index_entries(record) {
+        let stored = read_storage_value(storage, key_space, key).await;
+        assert_eq!(stored, Some(value), "{key_space}");
+    }
 
     assert_eq!(primary, *record);
     assert_eq!(document_index, *record);
-    assert_eq!(holders, record.holder_node_ids);
 }
 
 pub(crate) async fn assert_registry_deleted(
@@ -493,15 +488,6 @@ pub(crate) async fn assert_registry_deleted(
             storage,
             DOCUMENT_INDEX_KEYSPACE,
             metadata_document_key(document_id),
-        )
-        .await
-        .is_none()
-    );
-    assert!(
-        read_storage_value(
-            storage,
-            METADATA_HOLDERS_KEYSPACE,
-            metadata_registry_key(group_id, document_id),
         )
         .await
         .is_none()
