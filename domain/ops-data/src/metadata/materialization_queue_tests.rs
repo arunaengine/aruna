@@ -157,10 +157,7 @@ async fn finish_completed_jobs(
 ) -> Result<(), MetadataMaterializationError> {
     let mut finished = finished.into_iter().peekable();
     while finished.peek().is_some() {
-        let chunk = finished
-            .by_ref()
-            .take(MATERIALIZATION_FINISH_CHUNK)
-            .collect();
+        let chunk = finished.by_ref().take(SET_DOCUMENTS).collect();
         finish_chunk(context, chunk).await?;
     }
     Ok(())
@@ -1536,7 +1533,7 @@ async fn finish_commits_chunks() {
     // More jobs than one chunk holds still resolve completely, and they do
     // so in several transactions so a late failure cannot undo early work.
     let storage = MemoryStorage::open();
-    let count = MATERIALIZATION_FINISH_CHUNK + 3;
+    let count = SET_DOCUMENTS + 3;
     let finished = reschedule_batch(&storage, count).await;
 
     let before = storage.snapshot_metrics().requests_total;
@@ -1624,7 +1621,8 @@ async fn finish_keeps_newer() {
             raw_state_write: None,
             validation_write: None,
             merge: false,
-            public: false,
+            opens: false,
+            held: true,
             capture: None,
         },
     )];
@@ -1696,7 +1694,7 @@ async fn finish_not_regress() {
         updated_at_ms: 7,
     };
     let (_, old_job_key, _) = materialization_job_entry(&old_job).unwrap();
-    let stale_index_key = vec![9u8; 16];
+    let index_key = vec![9u8; 16];
     let raw_state_key = raw_revision_key(document_id);
     write_entries(
         &storage,
@@ -1724,7 +1722,7 @@ async fn finish_not_regress() {
                 )),
                 iri_index_writes: vec![(
                     IRI_INDEX_KEYSPACE,
-                    ByteView::from(stale_index_key.clone()),
+                    ByteView::from(index_key.clone()),
                     ByteView::from(vec![1]),
                 )],
                 link_deletes: Vec::new(),
@@ -1735,7 +1733,8 @@ async fn finish_not_regress() {
                 )),
                 validation_write: None,
                 merge: false,
-                public: false,
+                opens: false,
+                held: true,
                 capture: None,
             },
         )],
@@ -1749,8 +1748,9 @@ async fn finish_not_regress() {
             .unwrap(),
         Some(newer_status)
     );
-    assert!(!storage_key_exists(&storage, IRI_INDEX_KEYSPACE, stale_index_key,).await);
-    assert!(!storage_key_exists(&storage, RAW_REVISION_KEYSPACE, raw_state_key.to_vec(),).await);
+    // The graph is the one of the older event until the newer one is there, and so are its rows.
+    assert!(storage_key_exists(&storage, IRI_INDEX_KEYSPACE, index_key).await);
+    assert!(storage_key_exists(&storage, RAW_REVISION_KEYSPACE, raw_state_key.to_vec()).await);
     match storage
         .send_storage_effect(StorageEffect::Read {
             key_space: MATERIALIZATION_JOB_KEYSPACE,
@@ -1822,7 +1822,8 @@ async fn finish_stores_merge() {
         )),
         validation_write: None,
         merge: true,
-        public: false,
+        opens: false,
+        held: true,
         capture: Some(CaptureMark {
             event_id: late_event.event_id,
             jsonld: "{}".to_string(),
@@ -1925,7 +1926,8 @@ async fn late_merges_chain() {
                 raw_state_write: Some(plan.state_write),
                 validation_write: None,
                 merge: true,
-                public: false,
+                opens: false,
+                held: true,
                 capture: None,
             },
         ));
@@ -2113,7 +2115,8 @@ async fn supersedes_prior_rows() {
             )),
             validation_write: None,
             merge: false,
-            public: false,
+            opens: false,
+            held: true,
             capture: None,
         }
     };
