@@ -78,7 +78,7 @@ const SPREAD_DOCS: usize = 16;
 const SAMPLE_DOCS: usize = 100;
 const DRAIN_WRITERS: usize = 32;
 const DRAIN_DOCS: usize = 512;
-const SCALE_DOCS: usize = 1536;
+const SCALE_DOCS: usize = 18_432;
 const SCALE_POLL: Duration = Duration::from_millis(100);
 const SCALE_QUIET: usize = 20;
 const VISIBLE_BATCH: usize = 64;
@@ -110,13 +110,14 @@ fn main() -> Result<(), BoxError> {
 
 /// Workloads in run order; each runs in its own child process, so the nodes, stores and
 /// background tasks of one workload cannot slow down or starve the next one.
-const WORKLOADS: [&str; 13] = [
+const WORKLOADS: [&str; 14] = [
     "create-1",
     "create-8",
     "create-32",
     "create-64",
     "spread",
     "converge",
+    "scale-1",
     "scale-3",
     "scale-6",
     "scale-12",
@@ -373,9 +374,9 @@ async fn converge_all(
     Ok((pairs.len(), create_seconds, seconds))
 }
 
-/// The work of one document in a realm of `count` nodes, each creating as many documents. The
-/// nodes share one machine, so only the processor time and the entries per document tell how the
-/// throughput of separate nodes grows with their number.
+/// The work of one document in a realm of `count` nodes, which create the same documents
+/// together. The nodes share one machine, so only the processor time and the entries per document
+/// tell how the throughput of separate nodes grows with their number.
 async fn measure_scale(count: usize) -> Result<(), BoxError> {
     let realm_id = RealmId([126u8; 32]);
     let nodes = build_realm_nodes(&realm_id, count).await?;
@@ -397,8 +398,10 @@ async fn scale_all(
         period: None,
         payload: mixed_payload,
     };
-    let per_writer = SCALE_DOCS * nodes.len() / DRAIN_WRITERS;
+    let per_writer = SCALE_DOCS / DRAIN_WRITERS;
     let (started, processor) = (Instant::now(), processor_seconds());
+    let stages = std::env::var("MEASURE_STAGES").is_ok();
+    let watch = stages.then(|| tokio::spawn(print_stages(contexts(nodes), started)));
     let created = run_writers(&settings, DRAIN_WRITERS, per_writer, &node_targets(nodes)).await?;
     // All work is done once no queue and no node's documents have changed for a while.
     let (mut seen, mut ended, mut quiet) = ((0, 0), (started.elapsed(), processor), 0);
@@ -434,7 +437,13 @@ async fn scale_all(
             quiet += 1;
         }
     }
+    if let Some(watch) = watch {
+        watch.abort();
+    }
     let documents = created.len();
+    if std::env::var("MEASURE_ROWS").is_ok() {
+        print_rows(&nodes[0].context, documents).await?;
+    }
     let (elapsed, ended) = ended;
     let work = (ended - processor) * 1000.0 / documents as f64;
     let detail = format!(
@@ -444,6 +453,36 @@ async fn scale_all(
         seen.1 as f64 / documents as f64,
     );
     Ok((documents, detail, elapsed.as_secs_f64()))
+}
+
+/// Prints for each keyspace of a node how many rows and bytes one document adds.
+async fn print_rows(context: &DriverContext, documents: usize) -> Result<(), BoxError> {
+    let node = context.storage_handle.database().ok_or("no database")?;
+    let graph = context.graph_handle.as_ref().ok_or("no graph store")?;
+    for (name, database) in [("node", node), ("graph", graph.store_database())] {
+        let counted = tokio::task::spawn_blocking(move || -> Result<Vec<_>, BoxError> {
+            let mut counted = Vec::new();
+            for space in database.keyspace_names()? {
+                let rows = database.keyspace(&space, KeyspaceOptions::default())?;
+                let (mut count, mut bytes) = (0usize, 0usize);
+                for row in rows.iter() {
+                    let (key, value) = row.into_inner()?;
+                    (count, bytes) = (count + 1, bytes + key.len() + value.len());
+                }
+                counted.push((space, count, bytes));
+            }
+            Ok(counted)
+        });
+        for (space, count, bytes) in counted.await?? {
+            let (rows, bytes) = (count as f64 / documents as f64, bytes / documents);
+            if rows >= 0.01 {
+                println!(
+                    "rows database={name} keyspace={space} per_document={rows:.2} bytes={bytes}"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The processor time this process has used so far; zero where the system does not tell it.
