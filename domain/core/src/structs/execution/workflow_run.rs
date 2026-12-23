@@ -44,6 +44,7 @@ pub struct WorkflowRunRecord {
     /// The files the run delivered to its output.
     pub outputs: Vec<RunFile>,
     pub provenance_crate: bool,
+    /// The document of the run's crate, claimed before it is created; see [`Self::crate_document`].
     pub provenance_document_id: Option<Ulid>,
     pub provenance_status: Option<String>,
     /// The sequence of the newest event row; event sequences start at 1.
@@ -118,6 +119,11 @@ impl WorkflowRunRecord {
             )),
             Err(err) => Err(ConversionError::from(err)),
         }
+    }
+
+    /// The document of the run's crate once its publication ended, never one only claimed.
+    pub fn crate_document(&self) -> Option<Ulid> {
+        (self.provenance_document_id).filter(|_| self.provenance_status.is_some())
     }
 
     /// Applet visitor-run index key for this run when an applet visitor triggered it.

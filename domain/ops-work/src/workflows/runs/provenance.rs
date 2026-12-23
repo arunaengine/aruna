@@ -45,6 +45,7 @@ use super::{
     RunAccessOperation, RunChange, RunTasksOperation, access_of, change_call, changed,
     creator_auth, tasks_answer,
 };
+use crate::jobs::metadata_class::metadata_is_transient;
 use crate::workflows::versions::{GetVersionOperation, VersionView};
 use crate::workflows::{CatalogError, Need};
 
@@ -263,9 +264,11 @@ enum WriteStep {
     Run,
     Build(Box<WorkflowRunRecord>),
     Store(Box<WorkflowRunRecord>, Box<Value>),
-    Mint(Box<WorkflowRunRecord>, Box<Value>),
+    Mint(Box<Value>),
+    Claim(Box<Value>),
     Allowed(Box<WorkflowRunRecord>, Box<Value>, Ulid),
-    Create,
+    /// The create of the document, and whether it is made again after an unclear answer.
+    Create(Box<WorkflowRunRecord>, Box<Value>, Ulid, bool),
     Record,
 }
 
@@ -275,7 +278,8 @@ impl Operation for WriteProvenanceOperation {
     type Output = WorkflowRunRecord;
     type Error = CatalogError;
 
-    /// An ended run keeps its record, so each finalize builds the same crate for the row.
+    /// An ended run keeps its record, so each finalize builds the same crate for the row, and all
+    /// publish it under the id the first one claimed.
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Separate
     }
@@ -321,15 +325,18 @@ impl Operation for WriteProvenanceOperation {
                 if record.protected {
                     return self.record(status::PROTECTED, None);
                 }
+                if let Some(document_id) = record.provenance_document_id {
+                    return self.check(record, jsonld, document_id);
+                }
                 let mint = DocumentMintOperation::job(
                     self.actor(&record),
                     record.group_id,
                     self.document_path(),
                 );
-                self.step = WriteStep::Mint(record, jsonld);
+                self.step = WriteStep::Mint(jsonld);
                 Ok(Next::Call(IoCall::child(mint)))
             }
-            WriteStep::Mint(record, jsonld) => {
+            WriteStep::Mint(jsonld) => {
                 let document_id = match result.child::<MetaResourceId, CreateDocumentError>()? {
                     Ok(id) => id.as_ulid(),
                     Err(error) => {
@@ -337,22 +344,22 @@ impl Operation for WriteProvenanceOperation {
                         return self.record(status::FAILED, None);
                     }
                 };
-                let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
-                    auth_context: self.internal(&record),
-                    path: MetadataRegistryRecord::permission_path_for(
-                        &self.node.1,
-                        record.group_id,
-                        &self.document_path(),
-                        document_id,
-                    ),
-                    required_permission: Permission::WRITE,
-                });
-                self.step = WriteStep::Allowed(record, jsonld, document_id);
-                Ok(Next::Call(IoCall::child(check)))
+                self.step = WriteStep::Claim(jsonld);
+                let claim = vec![RunChange::CrateId(document_id)];
+                Ok(Next::Call(change_call(self.run_id, claim)))
+            }
+            WriteStep::Claim(jsonld) => {
+                let record = changed(result)?;
+                match record.provenance_document_id {
+                    Some(document_id) if record.provenance_status.is_none() => {
+                        self.check(Box::new(record), jsonld, document_id)
+                    }
+                    _ => Ok(Next::Done(record)),
+                }
             }
             WriteStep::Allowed(record, jsonld, document_id) => {
                 match result.child::<bool, AuthorizationError>()? {
-                    Ok(true) => self.create(&record, &jsonld, document_id),
+                    Ok(true) => self.create(record, jsonld, document_id, false),
                     Ok(false) => self.record(status::DENIED, None),
                     Err(error) => {
                         warn!(%error, run = %self.run_id, "the run crate was not authorized");
@@ -360,9 +367,17 @@ impl Operation for WriteProvenanceOperation {
                     }
                 }
             }
-            WriteStep::Create => {
+            WriteStep::Create(record, jsonld, document_id, again) => {
                 match result.child::<CreateDocumentResult, MetadataWriteError>()? {
-                    Ok(created) => self.record(status::WRITTEN, Some(created.record.document_id)),
+                    // Only a finalize of this run creates a document of this id.
+                    Ok(_)
+                    | Err(MetadataWriteError::Create(CreateDocumentError::DocumentAlreadyExists)) => {
+                        self.record(status::WRITTEN, Some(document_id))
+                    }
+                    // The id is fixed, so a create that did happen answers itself.
+                    Err(error) if !again && metadata_is_transient(&error) => {
+                        self.create(record, jsonld, document_id, true)
+                    }
                     Err(error) => {
                         warn!(%error, run = %self.run_id, "the run crate was not published");
                         self.record(status::FAILED, None)
@@ -408,13 +423,35 @@ impl WriteProvenanceOperation {
         Ok(Next::Call(change_call(self.run_id, vec![change])))
     }
 
-    fn create(
+    /// Asks whether the run's creator may write the document.
+    fn check(
         &mut self,
-        record: &WorkflowRunRecord,
-        jsonld: &Value,
+        record: Box<WorkflowRunRecord>,
+        jsonld: Box<Value>,
         document_id: Ulid,
     ) -> WriteNext {
-        let mut published = jsonld.clone();
+        let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
+            auth_context: self.internal(&record),
+            path: MetadataRegistryRecord::permission_path_for(
+                &self.node.1,
+                record.group_id,
+                &self.document_path(),
+                document_id,
+            ),
+            required_permission: Permission::WRITE,
+        });
+        self.step = WriteStep::Allowed(record, jsonld, document_id);
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    fn create(
+        &mut self,
+        record: Box<WorkflowRunRecord>,
+        jsonld: Box<Value>,
+        document_id: Ulid,
+        again: bool,
+    ) -> WriteNext {
+        let mut published = (*jsonld).clone();
         if let Some(Value::Array(graph)) = published.get_mut("@graph") {
             rename(
                 graph,
@@ -429,7 +466,7 @@ impl WriteProvenanceOperation {
             .unwrap_or(false);
         let create = RouteCreateOperation::new(
             CreateDocumentOperation::new_generated_id(CreateDocumentConfig {
-                actor: self.actor(record),
+                actor: self.actor(&record),
                 group_id: record.group_id,
                 document_id,
                 document_path: self.document_path(),
@@ -439,9 +476,9 @@ impl WriteProvenanceOperation {
                 },
             }),
             Some(self.node.0),
-            Some(AuthToken::internal(self.internal(record))),
+            Some(AuthToken::internal(self.internal(&record))),
         );
-        self.step = WriteStep::Create;
+        self.step = WriteStep::Create(record, jsonld, document_id, again);
         Ok(Next::Call(IoCall::child(create)))
     }
 }
@@ -1015,3 +1052,7 @@ fn rename_value(value: &mut Value, old: &str, new: &str) {
         _ => {}
     }
 }
+
+#[cfg(test)]
+#[path = "provenance_tests.rs"]
+mod tests;
