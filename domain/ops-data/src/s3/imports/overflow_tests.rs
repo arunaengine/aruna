@@ -511,18 +511,20 @@ async fn recount_keeps_additions() {
     assert!(!world.open_next().await);
     assert_eq!(world.count(FIRST).await, Some(6));
 
-    // Another recount that ended first already took the gone files off and kept two uploads.
-    let (space, key, _) = counts_row(FIRST, 0);
-    let ended = BucketCounters {
-        objects: 6,
-        versions: 1,
-        ..Default::default()
-    };
-    world.write(vec![counts_row(FIRST, 9)]).await;
-    let ended = ended.to_bytes().unwrap().into();
-    world.counting = vec![(space, key, Some(ended))];
-    assert!(!world.open_next().await);
-    assert_eq!(world.count(FIRST).await, Some(6));
+    // Another recount ended first: it kept two uploads, or it missed files that are here now.
+    for (ended, kept) in [(6, 6), (1, 4)] {
+        let (space, key, _) = counts_row(FIRST, 0);
+        let row = BucketCounters {
+            objects: ended,
+            versions: 1,
+            ..Default::default()
+        };
+        world.write(vec![counts_row(FIRST, 9)]).await;
+        let row = row.to_bytes().unwrap().into();
+        world.counting = vec![(space, key, Some(row))];
+        assert!(!world.open_next().await);
+        assert_eq!(world.count(FIRST).await, Some(kept));
+    }
 
     // An import run counts as well, but keeps no count for a bucket without limits.
     let rule = link(FIRST, BUCKET, "lab");
