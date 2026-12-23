@@ -3,12 +3,12 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use crate::backup::open_targets;
-use crate::bundle::{check_target_path, node_id, open_stores};
+use crate::backup::open_target;
+use crate::bundle::{check_target_path, node_id, open_node};
 use crate::error::CliError;
 use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
 use crate::storage::{STAGING_PREFIX, ensure_target_path};
-use aruna_storage::snapshot::{BACKUP_SOCKET, PREFIXES};
+use aruna_storage::snapshot::BACKUP_SOCKET;
 use blake3::Hasher;
 use commonstorage::backup::BackupError;
 use commonstorage::migrate::{KeyspaceRows, check_rows, copy_rows};
@@ -31,7 +31,7 @@ pub struct CopyRequest {
     pub from: PathBuf,
     pub to: PathBuf,
     pub kind: DatabaseKind,
-    /// Craqle store of the source; defaults to `<from>/craqle`.
+    /// Metadata folder of the source with the full text index; defaults to `<from>/craqle`.
     pub craqle_path: Option<PathBuf>,
 }
 
@@ -62,7 +62,7 @@ struct StoreCopy {
 
 /// The rows of one keyspace: their number and one hash over all keys and values in order.
 #[derive(Debug, Serialize)]
-struct KeyspaceCopy {
+pub(crate) struct KeyspaceCopy {
     name: String,
     rows: u64,
     hash: String,
@@ -101,24 +101,20 @@ fn copy_node(request: &CopyRequest) -> Result<CopyOutput, BackupError> {
     let craqle_path = (request.craqle_path.clone()).unwrap_or_else(|| from.join("craqle"));
     ensure_target_path(to)?;
     check_target_path(&[from, &craqle_path], to)?;
-    // The sources stay open, and so locked, until the copy has its place.
-    let sources = open_stores([from, &craqle_path.join("store")])?;
-    refuse_newer(stored_layout(&sources[0])?)?;
-    node_id(&sources[0])?;
-
-    let mut bytes = 0;
-    for source in &sources {
-        bytes += source.disk_bytes()?;
-    }
+    // The source stays open, and so locked, until the copy has its place.
+    let source = open_node(from, &craqle_path)?;
+    refuse_newer(stored_layout(&source)?)?;
+    node_id(&source)?;
+    let bytes = source.disk_bytes()?;
     // Every error drops the staging directory, which removes it.
     let staging = Staging::begin(to, STAGING_PREFIX)?;
     let copy = staging.folder();
     println!(
-        "Copying databases of {bytes} bytes into {}. If this run is killed, delete that folder and \
+        "Copying a database of {bytes} bytes into {}. If this run is killed, delete that folder and \
          start again.",
         copy.display()
     );
-    let stores = copy_stores(&sources, copy, *kind)?;
+    let stores = vec![copy_store(&source, copy, *kind)?];
     let git = copy_folder(&from.join("git"), &copy.join("git"), |name| {
         name.ends_with(".lock")
     })?;
@@ -126,7 +122,7 @@ fn copy_node(request: &CopyRequest) -> Result<CopyOutput, BackupError> {
     let (search, search_error) =
         copy_search(&craqle_path.join("search"), &copy.join("craqle/search"))?;
     let copied = [from.join("git"), from.join("vfs-stage"), craqle_path];
-    let left_behind = left_behind(from, sources[0].kind(), &copied)?;
+    let left_behind = left_behind(from, source.kind(), &copied)?;
     staging.publish()?;
     let mut output = CopyOutput {
         from: from.display().to_string(),
@@ -184,33 +180,28 @@ fn next_steps(request: &CopyRequest, output: &CopyOutput) -> Vec<String> {
     steps
 }
 
-/// Copies the rows of both stores into new databases of `kind` below `target`.
-fn copy_stores(
-    sources: &[Database; 2],
+/// Copies the rows of the node into a new database of `kind` in `target`.
+fn copy_store(
+    source: &Database,
     target: &Path,
     kind: DatabaseKind,
-) -> Result<Vec<StoreCopy>, BackupError> {
+) -> Result<StoreCopy, BackupError> {
     // Closed again, so that the rows are written without the bookkeeping of transactions.
-    drop(open_targets(target, kind)?);
-    let folders = [target.to_path_buf(), target.join("craqle/store")];
-    let mut stores = Vec::new();
-    for ((source, folder), prefix) in sources.iter().zip(&folders).zip(PREFIXES) {
-        let copied = write_rows(source, folder)?;
-        #[cfg(test)]
-        BEFORE_CHECK.with_borrow(|hook| {
-            if let Some(hook) = hook {
-                hook(folder);
-            }
-        });
-        let written = open_stopped(folder, OpenOptions::new().read_only(true))?;
-        check_rows(&written, &copied)?;
-        stores.push(StoreCopy {
-            store: prefix.trim_end_matches('/'),
-            source_database: source.kind().label(),
-            keyspaces: copied.into_iter().map(KeyspaceCopy::from).collect(),
-        });
-    }
-    Ok(stores)
+    drop(open_target(target, kind)?);
+    let copied = write_rows(source, target)?;
+    #[cfg(test)]
+    BEFORE_CHECK.with_borrow(|hook| {
+        if let Some(hook) = hook {
+            hook(target);
+        }
+    });
+    let written = open_stopped(target, OpenOptions::new().read_only(true))?;
+    check_rows(&written, &copied)?;
+    Ok(StoreCopy {
+        store: "main",
+        source_database: source.kind().label(),
+        keyspaces: copied.into_iter().map(KeyspaceCopy::from).collect(),
+    })
 }
 
 /// Replaces all rows of the new database in `folder` by those of `source`, syncs and closes it.
@@ -231,6 +222,9 @@ fn copy_search(
     source: &Path,
     target: &Path,
 ) -> Result<(Option<FileCopy>, Option<String>), BackupError> {
+    if let Some(parent) = target.parent().filter(|_| source.exists()) {
+        std::fs::create_dir_all(parent)?;
+    }
     let error = match copy_folder(source, target, |_| false) {
         Ok(copied) => return Ok((copied, None)),
         Err(error) => error.to_string(),
@@ -347,7 +341,7 @@ type CheckHook = Box<dyn Fn(&Path)>;
 
 #[cfg(test)]
 thread_local! {
-    /// Runs on each copied store after it was closed and before it is compared.
+    /// Runs on the copied database after it was closed and before it is compared.
     static BEFORE_CHECK: std::cell::RefCell<Option<CheckHook>> =
         const { std::cell::RefCell::new(None) };
 }
