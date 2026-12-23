@@ -128,7 +128,7 @@ impl Scenario for CreateDocument {
             files.join("meta"),
             actor().node_id,
             None,
-            None,
+            storage.clone(),
             GraphOptions::default(),
         );
         storage.install_metadata_indexes(files.join("meta"));
