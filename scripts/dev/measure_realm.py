@@ -31,6 +31,9 @@ FOLDER_NAME = re.compile(r"^/[^\s]*/realm-\d{8}-\d{6}-\d+$")
 STEP_SECONDS = 4
 STEP_FACTOR = 1.4
 MOST_RATE = 20_000
+# Until when a document counts: it can be read, or the text search finds it as well.
+AIMS = ("readable", "findable")
+CLOSE_ENOUGH = 1.15
 # A queue that grows by more than one second of load within the steady time is not bounded.
 GROWTH_SECONDS = 1.0
 EDGE_SECONDS = 15
@@ -74,7 +77,7 @@ def read_options():
     run.add_argument("--load", default="create", choices=("create", "mixed"))
     run.add_argument("--rate", type=float, help="writes per second of the realm; without it the rate is searched")
     run.add_argument("--start", type=float, default=400, help="first rate of the search for each node")
-    run.add_argument("--tries", type=int, default=4, help="most runs of one search")
+    run.add_argument("--tries", type=int, default=5, help="most runs of one search")
     run.add_argument("--warm", type=int, default=10, help="seconds of load before the steady time")
     run.add_argument("--seconds", type=int, default=60, help="steady seconds")
     run.add_argument("--writers", type=int, default=64)
@@ -93,7 +96,7 @@ def read_options():
     run.add_argument("--label", help="name of the measured state in the table")
     table = commands.add_parser("table", help="print the table of finished runs")
     table.set_defaults(command=show_results)
-    table.add_argument("--best", action="store_true", help="only the highest bounded rate of each search")
+    table.add_argument("--best", action="store_true", help="only the highest bounded rates of each search")
     table.add_argument("files", nargs="+")
     clean = commands.add_parser("clean", help="delete what a killed leader left on the hosts")
     clean.set_defaults(command=clean_hosts)
@@ -138,7 +141,9 @@ def search_rate(options, hosts, count, database):
         return []
     if options.rate:
         return [measure_run(options, hosts, settings, options.rate)]
-    results, below, above, rate = [], 0.0, None, None
+    results, rate = [], None
+    # The search may fall behind long before the documents do, so both limits are narrowed down.
+    limits = {aim: Limit() for aim in AIMS}
     for _ in range(options.tries):
         try:
             result = measure_run(options, hosts, settings, rate)
@@ -147,20 +152,37 @@ def search_rate(options, hosts, count, database):
             options.failed = True
             break
         results.append(result)
-        rate = result["rate"]
-        if result["bounded"]:
-            below = max(below, rate)
-        else:
-            above = min(above or rate, rate)
-        if below and above and above / below <= 1.12:
+        for aim, limit in limits.items():
+            limit.learn(result["rate"], not result["growing"][aim])
+        open_aims = [aim for aim, limit in limits.items() if not limit.known()]
+        rate = limits[open_aims[0]].next_rate(result["keeps_up"][open_aims[0]]) if open_aims else None
+        if rate is None:
             break
-        if not above:
-            rate = below * 1.25
-        elif not below:
-            rate = min(max(result["keeps_up"], above * 0.65), above * 0.95)
-        else:
-            rate = (below + above) / 2
     return results
+
+
+class Limit:
+    """What the runs tell about the highest bounded rate."""
+
+    def __init__(self):
+        self.below, self.above = 0.0, float("inf")
+
+    def learn(self, rate, bounded):
+        if bounded:
+            self.below = max(self.below, rate)
+        else:
+            self.above = min(self.above, rate)
+
+    def known(self):
+        return self.below > 0 and self.above / self.below <= CLOSE_ENOUGH
+
+    def next_rate(self, managed):
+        """The next rate to try, after a run that managed `managed` documents per second."""
+        if self.above == float("inf"):
+            return self.below * 1.25
+        if not self.below:
+            return min(max(managed, self.above * 0.4), self.above * 0.9)
+        return (self.below * self.above) ** 0.5
 
 
 def measure_run(options, hosts, settings, rate):
@@ -558,12 +580,13 @@ class Realm:
             queues.update(answer["queues"])
             for kind, tally in answer.pop("work", {}).items():
                 merge_tally(self.tallies.setdefault(kind, {"count": 0, "times": {}, "errors": {}}), tally)
-        unseen = sum(answer["unseen"] for answer in answers)
+        arriving = self.options.samples * len(self.nodes) * self.copies
         unstarted = sum(answer.get("unstarted", 0) for answer in answers)
         stats = {
             "at": time.time(),
             # Samples arrive at a known rate, so the waiting ones tell how long a document takes.
-            "lag": unseen / (self.options.samples * len(self.nodes) * self.copies),
+            "lag": sum(answer["unread"] for answer in answers) / arriving,
+            "search_lag": sum(answer["unseen"] for answer in answers) / arriving,
             "late": unstarted / max(self.per_node * len(self.nodes), 1),
             "queues": dict(queues),
             "created": self.tallies.get("create", {"count": 0})["count"],
@@ -576,6 +599,7 @@ class Realm:
                 "per_node": round(self.per_node, 1),
                 "created": stats["created"],
                 "lag": round(stats["lag"], 2),
+                "search_lag": round(stats["search_lag"], 2),
                 "late": round(stats["late"], 2),
                 "queues": stats["queues"],
             }
@@ -668,21 +692,26 @@ class Realm:
         written = documents + last["updated"] - first["updated"]
         per_document = max(written, 1)
         edge = max(1, min(EDGE_SECONDS, len(window) // 3))
-        rates = {"documents": written / seconds}
         stored = written * self.copies / seconds
-        growth = {
-            name: mean(stats["queues"].get(name, 0) for stats in window[-edge:])
-            - mean(stats["queues"].get(name, 0) for stats in window[:edge])
-            for name in sorted(set().union(*(stats["queues"] for stats in window)))
-        }
-        behind = [stats["lag"] + stats["late"] for stats in window]
-        lag_growth = mean(behind[-edge:]) - mean(behind[:edge])
+
+        def grown(value):
+            return mean(map(value, window[-edge:])) - mean(map(value, window[:edge]))
+
+        names = sorted(set().union(*(stats["queues"] for stats in window)))
+        growth = {name: grown(lambda stats, name=name: stats["queues"].get(name, 0)) for name in names}
+        lag_growth = grown(lambda stats: stats["lag"] + stats["late"])
         apart = max(seconds * (1 - edge / len(window)), 1)
         reasons = [name for name, rows in growth.items() if rows > GROWTH_SECONDS * stored]
-        if lag_growth > GROWTH_SECONDS or behind[-1] > STOP_LAG:
-            reasons.append("time until visible")
-        if rates["documents"] < 0.97 * rate:
-            reasons.append("creates behind the rate")
+        growing = {"readable": [name for name in reasons if "search" not in name], "findable": reasons}
+        if lag_growth > GROWTH_SECONDS or last["lag"] + last["late"] > STOP_LAG:
+            for found in growing.values():
+                found.append("time until readable")
+        search_growth = max(grown(lambda stats: stats["search_lag"]), lag_growth)
+        if search_growth > GROWTH_SECONDS:
+            growing["findable"].append("time until findable")
+        if written / seconds < 0.97 * rate:
+            for found in growing.values():
+                found.append("creates behind the rate")
         nodes = [self.describe_node(index, first, last, seconds, per_document) for index in range(len(self.nodes))]
         hosts = {name: self.describe_host(node, first, last, seconds, per_document) for name, node in self.keepers.items()}
         processor = sum(node["processor_seconds"] for node in nodes)
@@ -694,9 +723,11 @@ class Realm:
             "threads": self.options.threads,
             "copies": self.copies,
             "rate": round(rate, 1),
-            "bounded": not reasons,
-            "growing": reasons,
-            "keeps_up": round(written / seconds * max(1 - max(lag_growth, 0) / apart, 0.2), 1),
+            "growing": growing,
+            "keeps_up": {
+                aim: round(written / seconds * max(1 - max(slower, 0) / apart, 0), 1)
+                for aim, slower in zip(AIMS, (lag_growth, search_growth))
+            },
             "steady_seconds": round(seconds, 1),
             "created_per_second": round(documents / seconds, 1),
             "written_per_second": round(written / seconds, 1),
@@ -709,7 +740,10 @@ class Realm:
                 name: max(stats["queues"].get(name, 0) for stats in window) for name in growth
             },
             "queue_growth": {name: round(rows) for name, rows in growth.items()},
-            "lag": [round(first["lag"], 2), round(max(stats["lag"] for stats in window), 2), round(last["lag"], 2)],
+            "lag": {
+                name: [round(value, 2) for value in (first[name], max(stats[name] for stats in window), last[name])]
+                for name in ("lag", "search_lag")
+            },
             "unstarted": left,
             "work": {kind: describe_tally(tally) for kind, tally in self.tallies.items()},
             "errors": sum(sum(tally["errors"].values()) for tally in self.tallies.values()),
@@ -789,15 +823,15 @@ class Realm:
         low, high = window[0]["at"] * 1e9, window[-1]["at"] * 1e9
         steady = [name for name, at in started.items() if low <= at < high]
         complete = [name for name in steady if len(found[name]) == self.copies]
-        visible = sorted((max(found[name]) - started[name]) / 1e6 for name in complete)
+        findable = sorted((max(found[name]) - started[name]) / 1e6 for name in complete)
         readable = sorted((max(read[name]) - started[name]) / 1e6 for name in complete)
         return {
             "samples": len(steady),
             "unseen": sum(len(found[name]) != self.copies for name in started),
             "readable_p50": percentile(readable, 50),
             "readable_p99": percentile(readable, 99),
-            "visible_p50": percentile(visible, 50),
-            "visible_p99": percentile(visible, 99),
+            "findable_p50": percentile(findable, 50),
+            "findable_p99": percentile(findable, 99),
             "clock_error_ms": round(self.error_ms, 1),
         }
 
@@ -879,14 +913,16 @@ def show_results(options):
 
 
 def best_results(results):
-    """The run with the highest bounded rate of each state, load, database and set of hosts."""
+    """The runs with the highest bounded rate of each state, load, database and set of hosts."""
     best = {}
     for result in results:
         places = ",".join(node["host"] for node in result["per_node"])
         key = (result["label"], result["load"], result["database"], result["durability"], result["threads"], places)
-        if result["bounded"] and (key not in best or best[key]["rate"] < result["rate"]):
-            best[key] = result
-    return list(best.values())
+        for aim in AIMS:
+            if not result["growing"][aim] and best.get((key, aim), {"rate": 0})["rate"] < result["rate"]:
+                best[key, aim] = result
+    chosen = set(map(id, best.values()))
+    return [result for result in results if id(result) in chosen]
 
 
 def print_table(results):
@@ -916,7 +952,10 @@ def describe_run(result):
         "threads each": result["threads"],
         "hosts": " ".join(f"{name}:{count}" for name, count in places.items()),
         "rate/s": round(result["rate"]),
-        "bounded": "yes" if result["bounded"] else "no: " + ", ".join(map(short_queue, result["growing"])),
+        **{
+            f"bounded until {aim}": "no: " + ", ".join(map(short_queue, found)) if found else "yes"
+            for aim, found in result["growing"].items()
+        },
         "written/s": round(result["written_per_second"]),
         "written/s per node": round(result["written_per_second"] / result["nodes"]),
         "stored/s per node": round(result["stored_per_node"]),
@@ -930,8 +969,8 @@ def describe_run(result):
         "network bytes per document": result["network_bytes"],
         "disk bytes per document": result["written_bytes"],
         "disk busy %": max(host["disk_busy"] for host in result["hosts"].values()),
-        "visible ms p50": latency["visible_p50"],
-        "p99": latency["visible_p99"],
+        "readable ms p50, p99": f"{latency['readable_p50']}, {latency['readable_p99']}",
+        "findable ms p50, p99": f"{latency['findable_p50']}, {latency['findable_p99']}",
         "largest queues": ", ".join(f"{short_queue(name)} {rows}" for name, rows in queues[:4]),
         "other load in threads": others,
         "errors": result["errors"],
@@ -948,8 +987,9 @@ def summary_line(result):
     latency = result["latency"]
     return (
         f"nodes={result['nodes']} database={result['database']} rate={result['rate']:.0f} "
-        f"bounded={result['bounded']} growing={result['growing']} written={result['written_per_second']:.0f}/s "
-        f"ms={result['processor_ms']} visible_ms={latency['visible_p50']}/{latency['visible_p99']} "
+        f"growing={result['growing']} written={result['written_per_second']:.0f}/s ms={result['processor_ms']} "
+        f"readable_ms={latency['readable_p50']}/{latency['readable_p99']} "
+        f"findable_ms={latency['findable_p50']}/{latency['findable_p99']} "
         f"busy={[node['busy_threads'] for node in result['per_node']]} errors={result['errors']} "
         f"check={'ok' if result['check']['ok'] else 'FAILED'} seconds={result['seconds_in_all']}"
     )
