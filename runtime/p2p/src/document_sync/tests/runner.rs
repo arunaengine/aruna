@@ -36,8 +36,9 @@ use super::super::{DocumentSyncService, FRAME_LEN_LIMIT, node_to_peer};
 use super::*;
 use crate::document_sync::cursor::applied_cursor_value;
 use crate::error::{NetError, Result};
-use ::irokle::Event as _;
 use ::irokle::oplog::Oplog;
+use ::irokle::{Event as _, EventEnvelope};
+use aruna_core::document::DocumentBatch;
 use aruna_core::document::DocumentEvent;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
@@ -507,7 +508,7 @@ impl DocumentSyncService {
             .map_err(|error| NetError::Bootstrap(error.to_string()))?;
         Ok(topics
             .into_iter()
-            .filter(|topic| topic.event_type_id == DocumentEvent::TYPE_ID)
+            .filter(|topic| topic.event_type_id == DocumentBatch::TYPE_ID)
             .map(|topic| topic.topic_id)
             .collect())
     }
@@ -517,9 +518,10 @@ impl DocumentSyncService {
         topic_id: ::irokle::TopicId,
         cursor: &::irokle::ActorClock,
     ) -> Result<Vec<(DocumentEvent, ::irokle::ActorId, u64)>> {
-        Ok(self
-            .document_event_batch(topic_id, cursor, FRAME_LEN_LIMIT)?
-            .events)
+        let batch = self.document_event_batch(topic_id, cursor, FRAME_LEN_LIMIT)?;
+        Ok((batch.events.into_iter())
+            .map(|(event, identity)| (event, identity.actor, identity.actor_seq))
+            .collect())
     }
 
     /// One reconcile pass, holding the reconcile lock as the runner does.
@@ -604,7 +606,7 @@ impl DocumentSyncService {
         let oplog = Oplog::with_storage(self.node.storage().clone());
         let actor_id = ::irokle::actor_id_for(topic_id, self.node.peer_id());
         let envelope = EventEnvelope {
-            type_id: DocumentEvent::TYPE_ID.to_string(),
+            type_id: DocumentBatch::TYPE_ID.to_string(),
             payload: payload.into(),
         };
         let genesis = self.prepare_topic(topic_id, &BTreeSet::new(), ((true, true), None))?;
@@ -616,6 +618,7 @@ impl DocumentSyncService {
             topic: topic_id,
             actor: op.signed.body.actor_id,
             actor_seq: op.signed.body.actor_seq,
+            position: 0,
         })
     }
 

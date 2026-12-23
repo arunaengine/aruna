@@ -5,7 +5,9 @@
 use super::{DocumentSyncService, PendingEviction};
 use crate::error::{NetError, Result};
 use ::irokle::{TopicEviction, TopicPayload};
-use aruna_core::document::{DocumentEvent, DocumentEvictedDocument, DocumentOutboxEvent};
+use aruna_core::document::{
+    DocumentBatch, DocumentEvent, DocumentEvictedDocument, DocumentOutboxEvent,
+};
 use aruna_core::document_apply::topic_cursor_key;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
@@ -40,8 +42,8 @@ impl DocumentSyncService {
                 // Non-event control op (e.g. AddPeer/RemovePeer): nothing to re-emit.
                 continue;
             };
-            let event = match envelope.decode_event::<DocumentEvent>() {
-                Ok(event) => event,
+            let batch = match DocumentBatch::read(&envelope) {
+                Ok(batch) => batch,
                 Err(error) => {
                     warn!(
                         topic_id = %eviction.topic_id,
@@ -52,66 +54,16 @@ impl DocumentSyncService {
                     continue;
                 }
             };
-            match event {
-                DocumentEvent::AdminOperation {
-                    target,
-                    event,
-                    placement,
-                    origin_signature,
-                } => {
-                    documents.push(DocumentEvictedDocument {
-                        event_id: event.event_id,
-                        target,
-                        event: DocumentOutboxEvent::AdminOperation {
-                            event,
-                            origin_signature: Some(origin_signature),
-                        },
-                        placement,
-                        allow_genesis: false,
-                    });
-                }
-                DocumentEvent::Upsert {
-                    event_id,
-                    target,
-                    bytes,
-                    change,
-                } => {
-                    if reduced_admin_target(&target).is_some() {
-                        warn!(
-                            topic_id = %eviction.topic_id,
-                            ?target,
-                            "Dropping evicted whole-document admin upsert"
-                        );
-                        continue;
-                    }
-                    documents.push(DocumentEvictedDocument {
-                        event_id,
-                        target,
-                        placement: change.placement,
-                        event: DocumentOutboxEvent::Upsert { bytes, change },
-                        allow_genesis: false,
-                    });
-                }
-                DocumentEvent::Delete {
-                    event_id,
-                    target,
-                    change,
-                } => {
-                    if reduced_admin_target(&target).is_some() {
-                        warn!(
-                            topic_id = %eviction.topic_id,
-                            ?target,
-                            "Dropping evicted whole-document admin delete"
-                        );
-                        continue;
-                    }
-                    documents.push(DocumentEvictedDocument {
-                        event_id,
-                        target,
-                        placement: change.placement,
-                        event: DocumentOutboxEvent::Delete { change },
-                        allow_genesis: false,
-                    });
+            for (position, payload) in batch.payloads().iter().enumerate() {
+                match DocumentEvent::from_payload(payload) {
+                    Ok(event) => documents.extend(replacement(eviction.topic_id, event)),
+                    Err(error) => warn!(
+                        topic_id = %eviction.topic_id,
+                        op_id = %evicted.op_id,
+                        position,
+                        %error,
+                        "Skipping an unreadable document of an evicted event"
+                    ),
                 }
             }
         }
@@ -197,4 +149,50 @@ impl DocumentSyncService {
             }
         }
     }
+}
+
+/// The outbox event that publishes `event` of a removed chain again, under its own id. Whole
+/// documents of admin targets carry nothing a peer can accept.
+fn replacement(
+    topic_id: ::irokle::TopicId,
+    event: DocumentEvent,
+) -> Option<DocumentEvictedDocument> {
+    let whole_admin = !matches!(event, DocumentEvent::AdminOperation { .. })
+        && reduced_admin_target(event.target()).is_some();
+    if whole_admin {
+        warn!(%topic_id, target = ?event.target(), "Dropping evicted whole-document admin event");
+        return None;
+    }
+    let (event_id, placement) = (event.event_id(), event.placement());
+    let (target, event) = match event {
+        DocumentEvent::AdminOperation {
+            target,
+            event,
+            origin_signature,
+            ..
+        } => {
+            let origin_signature = Some(origin_signature);
+            let event = DocumentOutboxEvent::AdminOperation {
+                event,
+                origin_signature,
+            };
+            (target, event)
+        }
+        DocumentEvent::Upsert {
+            target,
+            bytes,
+            change,
+            ..
+        } => (target, DocumentOutboxEvent::Upsert { bytes, change }),
+        DocumentEvent::Delete { target, change, .. } => {
+            (target, DocumentOutboxEvent::Delete { change })
+        }
+    };
+    Some(DocumentEvictedDocument {
+        event_id,
+        target,
+        event,
+        placement,
+        allow_genesis: false,
+    })
 }

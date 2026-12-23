@@ -39,6 +39,7 @@ fn batch() -> ReconcileBatch {
         cursor_value: value_of(2),
         rejections: Vec::new(),
         events: Vec::new(),
+        more: false,
     }
 }
 
@@ -130,6 +131,7 @@ fn rejection() -> SyncRejection {
         topic: config_topic(),
         actor: actor(),
         actor_seq: 1,
+        position: 0,
     };
     let event = DocumentEvent::Delete {
         event_id: ulid::Ulid::from_parts(1, 1),
@@ -241,6 +243,61 @@ fn full_pass_commits() {
         cursor_read(other_topic())
     );
     assert!(pass.late_events.is_empty() && pass.cursor_writes.is_empty());
+}
+
+/// Ends `pass` after its last commit answered `outcome` and returns the topics it left.
+fn topics_left(
+    pass: &mut ReconcileTopicsOperation,
+    outcome: CreateBatchOutcome,
+) -> Vec<irokle::TopicId> {
+    pass.next(child(outcome)).unwrap();
+    pass.next(child(())).unwrap();
+    let Ok(Next::Done(result)) = pass.next(child(())) else {
+        panic!("the pass should have ended");
+    };
+    result.left
+}
+
+// A bounded pass ends after its first full part. The topics it did not read come before the one
+// that holds more events, so that one cannot keep them waiting.
+#[test]
+fn bounded_pass_ends() {
+    let mut pass = loading(&[config_topic(), other_topic()]).bounded();
+    let unread = ReconcileBatch {
+        more: true,
+        ..batch()
+    };
+    pass.next(batch_answer(Some(unread))).unwrap();
+    let outcome = BatchOutcome {
+        late_events: vec![registry_event(); PASS_EVENT_LIMIT],
+        ..BatchOutcome::default()
+    };
+    pass.next(child(outcome)).unwrap();
+    assert_eq!(pass.stage, Stage::ApplyingPart);
+    let last = pass.next(child(CreateBatchOutcome::default()));
+    assert_eq!(last, creates_plan(Vec::new(), Vec::new()));
+    let left = topics_left(&mut pass, CreateBatchOutcome::default());
+    assert_eq!(left, vec![other_topic(), config_topic()]);
+}
+
+// A topic that holds more events is left for the next pass, unless its cursor stayed: then a
+// pass at once would read the same events again.
+#[test]
+fn unread_events_left() {
+    for (held, expected) in [(false, vec![config_topic()]), (true, Vec::new())] {
+        let mut pass = loading(&[config_topic()]);
+        let unread = ReconcileBatch {
+            more: true,
+            ..batch()
+        };
+        pass.next(batch_answer(Some(unread))).unwrap();
+        pass.next(child(BatchOutcome::default())).unwrap();
+        let outcome = CreateBatchOutcome {
+            held: held.then(config_topic).into_iter().collect(),
+            ..CreateBatchOutcome::default()
+        };
+        assert_eq!(topics_left(&mut pass, outcome), expected);
+    }
 }
 
 // The pass ends with what the other topics brought and with the event that failed, so its caller

@@ -59,11 +59,13 @@ pub struct QuarantineUsageResponse {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct QuarantineRecordResponse {
-    /// Opaque row id: hex of `topic || actor || actor_seq`.
+    /// Opaque row id: hex of `topic || actor || actor_seq || position`.
     pub id: String,
     pub topic: String,
     pub actor: String,
     pub actor_seq: u64,
+    /// The place of the document in the signed event of that sequence.
+    pub position: u32,
     /// Absent when the payload never decoded into an event.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_id: Option<String>,
@@ -139,10 +141,11 @@ because a retained row carries the whole rejected document; a path-restricted to
             example = json!({
                 "records": [
                     {
-                        "id": "a5d03b267c5480c60614edcfc08d83615fd0d6ce38048282ba9a85e8d9d61b64d8d15044cac756439413aaa60e3fa5cf7e7c500a6433f9512c1700b7f7fc0a950000000000000007",
+                        "id": "a5d03b267c5480c60614edcfc08d83615fd0d6ce38048282ba9a85e8d9d61b64d8d15044cac756439413aaa60e3fa5cf7e7c500a6433f9512c1700b7f7fc0a95000000000000000700000000",
                         "topic": "a5d03b267c5480c60614edcfc08d83615fd0d6ce38048282ba9a85e8d9d61b64",
                         "actor": "d8d15044cac756439413aaa60e3fa5cf7e7c500a6433f9512c1700b7f7fc0a95",
                         "actor_seq": 7,
+                        "position": 0,
                         "event_id": "01JMETADATA0123456789ABCDE",
                         "family": "delete",
                         "target": "RealmConfig { realm_id: RealmId(AAECAwQF...) }",
@@ -153,7 +156,7 @@ because a retained row carries the whole rejected document; a path-restricted to
                         "event_bytes": 412
                     }
                 ],
-                "next_cursor": "a5d03b267c5480c60614edcfc08d83615fd0d6ce38048282ba9a85e8d9d61b64d8d15044cac756439413aaa60e3fa5cf7e7c500a6433f9512c1700b7f7fc0a950000000000000007",
+                "next_cursor": "a5d03b267c5480c60614edcfc08d83615fd0d6ce38048282ba9a85e8d9d61b64d8d15044cac756439413aaa60e3fa5cf7e7c500a6433f9512c1700b7f7fc0a95000000000000000700000000",
                 "usage": {
                     "records": 3,
                     "bytes": 2048,
@@ -223,7 +226,7 @@ path-restricted token is refused.
             example = json!({
                 "pruned": 1,
                 "scanned": 50,
-                "next_cursor": "a5d03b267c5480c60614edcfc08d83615fd0d6ce38048282ba9a85e8d9d61b64d8d15044cac756439413aaa60e3fa5cf7e7c500a6433f9512c1700b7f7fc0a950000000000000007",
+                "next_cursor": "a5d03b267c5480c60614edcfc08d83615fd0d6ce38048282ba9a85e8d9d61b64d8d15044cac756439413aaa60e3fa5cf7e7c500a6433f9512c1700b7f7fc0a95000000000000000700000000",
                 "usage": {
                     "records": 2,
                     "bytes": 1536,
@@ -283,10 +286,11 @@ because the row carries the whole rejected document; a path-restricted token is 
             body = QuarantineInspectResponse,
             example = json!({
                 "record": {
-                    "id": "a5d03b267c5480c60614edcfc08d83615fd0d6ce38048282ba9a85e8d9d61b64d8d15044cac756439413aaa60e3fa5cf7e7c500a6433f9512c1700b7f7fc0a950000000000000007",
+                    "id": "a5d03b267c5480c60614edcfc08d83615fd0d6ce38048282ba9a85e8d9d61b64d8d15044cac756439413aaa60e3fa5cf7e7c500a6433f9512c1700b7f7fc0a95000000000000000700000000",
                     "topic": "a5d03b267c5480c60614edcfc08d83615fd0d6ce38048282ba9a85e8d9d61b64",
                     "actor": "d8d15044cac756439413aaa60e3fa5cf7e7c500a6433f9512c1700b7f7fc0a95",
                     "actor_seq": 7,
+                    "position": 0,
                     "event_id": "01JMETADATA0123456789ABCDE",
                     "family": "delete",
                     "target": "RealmConfig { realm_id: RealmId(AAECAwQF...) }",
@@ -348,10 +352,11 @@ path-restricted token is refused.
             description = "The row after acknowledgement; a prune pass may now delete it",
             body = QuarantineRecordResponse,
             example = json!({
-                "id": "a5d03b267c5480c60614edcfc08d83615fd0d6ce38048282ba9a85e8d9d61b64d8d15044cac756439413aaa60e3fa5cf7e7c500a6433f9512c1700b7f7fc0a950000000000000007",
+                "id": "a5d03b267c5480c60614edcfc08d83615fd0d6ce38048282ba9a85e8d9d61b64d8d15044cac756439413aaa60e3fa5cf7e7c500a6433f9512c1700b7f7fc0a95000000000000000700000000",
                 "topic": "a5d03b267c5480c60614edcfc08d83615fd0d6ce38048282ba9a85e8d9d61b64",
                 "actor": "d8d15044cac756439413aaa60e3fa5cf7e7c500a6433f9512c1700b7f7fc0a95",
                 "actor_seq": 7,
+                "position": 0,
                 "event_id": "01JMETADATA0123456789ABCDE",
                 "family": "delete",
                 "target": "RealmConfig { realm_id: RealmId(AAECAwQF...) }",
@@ -413,6 +418,7 @@ fn map_record(record: &SyncQuarantineRecord) -> QuarantineRecordResponse {
         topic: record.identity.topic.to_string(),
         actor: record.identity.actor.to_string(),
         actor_seq: record.identity.actor_seq,
+        position: record.identity.position,
         event_id: record.event_id().map(|event_id| event_id.to_string()),
         family: record.family().map(|family| family.as_str().to_string()),
         target: record.target().map(|target| format!("{target:?}")),

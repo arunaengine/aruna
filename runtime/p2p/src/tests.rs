@@ -233,7 +233,7 @@ fn local_eviction(
                 author,
                 actor_seq: 2,
                 payload: ::irokle::TopicPayload::Event(
-                    ::irokle::EventEnvelope::encode_event(&event).expect("the event encodes"),
+                    aruna_core::document::DocumentBatch::single(&event),
                 ),
             })
             .into_iter()

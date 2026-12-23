@@ -12,7 +12,7 @@ use super::{
 };
 use crate::error::{NetError, Result};
 use ::irokle::{PeerId, TopicControl, TopicPayload};
-use aruna_core::document::{DocumentEvent, DocumentNetEvent};
+use aruna_core::document::{DocumentBatch, DocumentEvent, DocumentNetEvent};
 use aruna_core::document_apply::cursor::AppliedCursor;
 use aruna_core::document_apply::topic_cursor_key;
 use aruna_core::id::NodeId;
@@ -80,11 +80,11 @@ impl DocumentSyncService {
                 .collect();
             match state {
                 Some(state) => {
-                    if state.event_type_id != DocumentEvent::TYPE_ID {
+                    if state.event_type_id != DocumentBatch::TYPE_ID {
                         return Err(NetError::Bootstrap(format!(
                             "Document sync topic {topic_id} has event type {}, expected {}",
                             state.event_type_id,
-                            DocumentEvent::TYPE_ID
+                            DocumentBatch::TYPE_ID
                         )));
                     }
                     let history_cutoff = if verified_topics.contains(&topic_id) {
@@ -272,7 +272,7 @@ impl DocumentSyncService {
         else {
             return Ok(None);
         };
-        if topic.event_type_id != DocumentEvent::TYPE_ID {
+        if topic.event_type_id != DocumentBatch::TYPE_ID {
             return Ok(None);
         }
         let storage = self.node.storage();
@@ -287,11 +287,13 @@ impl DocumentSyncService {
         let policies = self.shard_publishers.read();
         let policy = policies.get(&topic_id);
         let events = (batch.events.into_iter())
-            .map(|(event, actor, actor_seq)| BatchEvent {
-                publisher_allowed: policy.is_none_or(|policy| policy.allows(&actor, actor_seq)),
+            .map(|(event, identity)| BatchEvent {
+                publisher_allowed: policy
+                    .is_none_or(|policy| policy.allows(&identity.actor, identity.actor_seq)),
                 event,
-                actor,
-                actor_seq,
+                actor: identity.actor,
+                actor_seq: identity.actor_seq,
+                position: identity.position,
             })
             .collect();
         drop(policies);
@@ -301,6 +303,7 @@ impl DocumentSyncService {
             cursor_value,
             rejections: batch.rejections,
             events,
+            more: batch.more,
         };
         Ok(Some((genesis, batch)))
     }
@@ -333,14 +336,15 @@ impl DocumentSyncService {
             at: applied_cursor_value(storage, topic_id, genesis, &clock)?,
             next: applied_cursor_value(storage, topic_id, genesis, &batch.cursor)?,
             events: (batch.events.into_iter())
-                .map(|(event, actor, _)| (event, actor))
+                .map(|(event, identity)| (event, identity.actor))
                 .collect(),
         })
     }
 }
 
 impl DocumentSyncService {
-    /// Returns one bounded causal batch above a component-wise cursor.
+    /// Returns one bounded causal batch above a component-wise cursor. It holds whole signed events
+    /// only, so a cursor never stands between two documents of one.
     pub(in crate::document_sync) fn document_event_batch(
         &self,
         topic_id: ::irokle::TopicId,
@@ -367,6 +371,7 @@ impl DocumentSyncService {
         > = BTreeMap::new();
         let mut events = Vec::with_capacity(REPLAY_BATCH_LIMIT);
         let mut rejections = Vec::new();
+        // Each document counts, and a signed event without documents counts as one.
         let mut processed = 0usize;
         let mut batch_bytes = 0usize;
         while processed < REPLAY_BATCH_LIMIT {
@@ -450,33 +455,53 @@ impl DocumentSyncService {
                     "document sync operation exceeds replay frame limit".into(),
                 ));
             }
-            if processed > 0 && batch_bytes.saturating_add(op_bytes) > byte_limit {
+            let envelope = match &op.signed.body.payload {
+                TopicPayload::Event(envelope) => Some((envelope, DocumentBatch::read(envelope))),
+                TopicPayload::Genesis(_) | TopicPayload::Control(_) => None,
+            };
+            let documents = match &envelope {
+                Some((_, Ok(batch))) => batch.payloads().len(),
+                _ => 1,
+            };
+            if processed > 0
+                && (batch_bytes.saturating_add(op_bytes) > byte_limit
+                    || processed + documents > REPLAY_BATCH_LIMIT)
+            {
                 break;
             }
-            let actor_id = op.signed.body.actor_id;
-            let actor_seq = op.signed.body.actor_seq;
-            match op.signed.body.payload {
-                // An undecodable payload is permanent: it becomes raw evidence
-                // and the cursor advances instead of replaying forever.
-                TopicPayload::Event(envelope) => match envelope.decode_event::<DocumentEvent>() {
-                    Ok(event) => events.push((event, actor_id, actor_seq)),
-                    Err(error) => rejections.push(SyncRejection::raw(
-                        SyncQuarantineIdentity {
-                            topic: topic_id,
-                            actor: actor_id,
-                            actor_seq,
-                        },
-                        envelope.payload.to_vec(),
-                        format!(
-                            "undecodable sync payload of type `{}`: {error}",
-                            envelope.type_id
-                        ),
-                    )),
-                },
-                TopicPayload::Genesis(_) | TopicPayload::Control(_) => {}
+            let mut identity = SyncQuarantineIdentity {
+                topic: topic_id,
+                actor: actor_id,
+                actor_seq,
+                position: 0,
+            };
+            // An undecodable payload is permanent: it becomes raw evidence and the cursor advances
+            // instead of replaying forever. The other documents of its event apply.
+            let undecodable = |identity, (type_id, payload): (&str, &[u8]), error: String| {
+                let reason = format!("undecodable sync payload of type `{type_id}`: {error}");
+                SyncRejection::raw(identity, payload.to_vec(), reason)
+            };
+            match envelope {
+                Some((envelope, Ok(batch))) => {
+                    for (position, payload) in (0..).zip(batch.payloads()) {
+                        identity.position = position;
+                        match DocumentEvent::from_payload(payload) {
+                            Ok(event) => events.push((event, identity)),
+                            Err(error) => {
+                                let raw = (envelope.type_id.as_str(), &payload[..]);
+                                rejections.push(undecodable(identity, raw, error.to_string()));
+                            }
+                        }
+                    }
+                }
+                Some((envelope, Err(error))) => {
+                    let raw = (envelope.type_id.as_str(), &envelope.payload[..]);
+                    rejections.push(undecodable(identity, raw, error));
+                }
+                None => {}
             }
             working_cursor.observe(actor_id, actor_seq);
-            processed += 1;
+            processed += documents;
             batch_bytes = batch_bytes.saturating_add(op_bytes);
 
             let mut wake = BTreeSet::new();
@@ -513,13 +538,16 @@ impl DocumentSyncService {
                 cursor: working_cursor,
                 events: Vec::new(),
                 rejections,
+                more: false,
             });
         }
 
+        let more = !working_cursor.dominates(&topic_clock);
         Ok(DocumentEventBatch {
             cursor: working_cursor,
             events,
             rejections,
+            more,
         })
     }
 }

@@ -2,31 +2,35 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::commit::{EventRun, unknown_outcome};
+use super::commit::{EventRun, RunDocument, unknown_outcome};
 use super::published::event_key;
 use super::{DocumentSyncService, PublishEventsOutcome, node_to_peer, persist_mode};
 use crate::error::{NetError, Result};
 use crate::shard_manifest::lineage_root;
 use ::irokle::{
-    BoundEvent, Event as _, EventEnvelope, PeerId, ReplicationPolicy, Storage as _, TopicControl,
-    TopicGenesis,
+    BoundEvent, Event as _, PeerId, ReplicationPolicy, Storage as _, TopicControl, TopicGenesis,
 };
 use aruna_core::admin_documents::AdminDocumentEvent;
 use aruna_core::document::{
-    DocumentEvent, DocumentNetEvent, DocumentSyncPublish, HeldDomains, SettledRow,
+    DocumentBatch, DocumentEvent, DocumentNetEvent, DocumentSyncPublish, HeldDomains, SettledRow,
 };
 use aruna_core::id::NodeId;
 use aruna_core::persistence::FjallPersistPolicy;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::telemetry::duration_ms;
+use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 use tracing::{debug, error, info, warn};
 
-/// Documents one chunk of a publish locks and appends together at most.
-const RUN_DOCUMENTS: usize = 256;
+/// Documents one chunk of a publish locks and appends together at most, and so also the most one
+/// signed event carries.
+const RUN_DOCUMENTS: usize = 512;
 /// Payload bytes after which a run is appended.
 const RUN_BYTES: usize = 8 << 20;
+/// Payload bytes one signed event carries. More documents of the topic go into the next event, so
+/// one that is lost, late or refused stays cheap to send again. A larger document goes alone.
+const PACK_BYTES: usize = 1 << 20;
 
 /// The lineage an appended event may be reported on: the one read after the append, `None` when
 /// the event left it, the read failed, or it differs from the lineage the event was `bound` to.
@@ -243,7 +247,7 @@ impl DocumentSyncService {
         let bootstrap_elapsed = sync_started.elapsed();
         let topic_ids = topic_ids_out;
         let peer_sync_started = Instant::now();
-        if let Err(error) = self.sync_topics(topic_ids.clone(), &peers).await {
+        if let Err(error) = self.sync_topics(topic_ids.clone(), &peers, false).await {
             return DocumentNetEvent::Error {
                 target: None,
                 error: error.to_string(),
@@ -269,6 +273,42 @@ impl DocumentSyncService {
             "Document sync batch summary"
         );
         DocumentNetEvent::DocumentsSynced { topics: topic_ids }
+    }
+
+    /// Brings `peers` what this node published to `topic_ids`, and names the topics whose own
+    /// events still wait for a reconcile. What the peers have beyond that they bring themselves.
+    pub async fn deliver_documents(
+        &self,
+        topic_ids: Vec<::irokle::TopicId>,
+        peers: Vec<NodeId>,
+    ) -> DocumentNetEvent {
+        let started = Instant::now();
+        let targets = topic_ids.len();
+        let topic_ids: BTreeSet<_> = topic_ids.into_iter().collect();
+        let topic_ids: Vec<_> = topic_ids.into_iter().collect();
+        let delivered = async {
+            self.sync_topics(topic_ids.clone(), &peers, true).await?;
+            self.flush_database()?;
+            self.unapplied_topics(topic_ids).await
+        };
+        match delivered.await {
+            Ok(topics) => {
+                let elapsed = duration_ms(started.elapsed());
+                info!(
+                    event = "pipeline.sync.summary",
+                    targets,
+                    unapplied = topics.len(),
+                    peer_sync_ms = elapsed,
+                    total_ms = elapsed,
+                    "Document delivery summary"
+                );
+                DocumentNetEvent::DocumentsSynced { topics }
+            }
+            Err(error) => DocumentNetEvent::Error {
+                target: None,
+                error: error.to_string(),
+            },
+        }
     }
 
     async fn publish_events(
@@ -321,6 +361,7 @@ impl DocumentSyncService {
             }
             // Held from the checks to the records, so no other publish appends an event between.
             let _locks = self.lock_topics(entries.iter().map(|entry| entry.place.topic_id));
+            progress.recorded.clear();
             self.publish_entries(entries, sync_peers, &mut progress);
         }
         let PublishProgress {
@@ -328,6 +369,7 @@ impl DocumentSyncService {
             topics,
             appended,
             joined,
+            signed,
             found,
             ..
         } = progress;
@@ -347,13 +389,14 @@ impl DocumentSyncService {
             existing = published_count.saturating_sub(appended),
             settled = outcome.settled.len(),
             joined,
+            signed,
             total_ms = duration_ms(publish_started.elapsed()),
             "Document sync publish batch breakdown"
         );
         Ok((outcome, found))
     }
 
-    /// The entry of the document at `index`, with its event signed and encoded.
+    /// The entry of the document at `index`, with its event encoded.
     fn publish_entry(
         &self,
         document: DocumentSyncPublish,
@@ -432,9 +475,10 @@ impl DocumentSyncService {
         };
         let topic_id = (event.target()).sync_topic_id(self.realm_id, &event.placement());
         let encoded = event_key(topic_id, &event).and_then(|key| {
-            let envelope = EventEnvelope::encode_event(&event)
+            let payload = event
+                .to_payload()
                 .map_err(|error| NetError::Bootstrap(error.to_string()))?;
-            Ok((key, envelope))
+            Ok((key, payload))
         });
         PublishEntry {
             place: EntryPlace {
@@ -462,8 +506,8 @@ impl DocumentSyncService {
     ) {
         let mut run = PublishRun::default();
         for entry in entries {
-            match self.joining_event(&entry, &mut run, sync_peers, progress) {
-                Some((key, event)) => run.push(entry, key, event),
+            match self.joining_genesis(&entry, &mut run, sync_peers, progress) {
+                Some(genesis) => run.push(entry, genesis),
                 None => {
                     self.append_run(std::mem::take(&mut run), sync_peers, progress);
                     self.publish_alone(entry, sync_peers, progress);
@@ -476,21 +520,22 @@ impl DocumentSyncService {
         self.append_run(run, sync_peers, progress);
     }
 
-    /// The event of `entry` with its key if it can join `run`: its topic stands ready on the lineage
-    /// the entry is bound to, and it is new. What cannot be read is left to the entry's own append.
-    fn joining_event(
+    /// The genesis `entry` is appended on if it can join `run`: its topic stands ready on the
+    /// lineage the entry is bound to, and it is new. What cannot be read is left to the entry's own
+    /// append.
+    fn joining_genesis(
         &self,
         entry: &PublishEntry,
         run: &mut PublishRun,
         sync_peers: &BTreeSet<PeerId>,
-        progress: &PublishProgress,
-    ) -> Option<(Vec<u8>, BoundEvent)> {
-        let (key, envelope) = entry.event.as_ref().ok()?;
+        progress: &mut PublishProgress,
+    ) -> Option<::irokle::OpId> {
+        let (key, _) = entry.event.as_ref().ok()?;
         let EntryPlace {
             topic_id, origin, ..
         } = entry.place;
         // Asked on a copy, since a waiting record holds more domains and the run comes before it.
-        if progress.held.clone().waits(topic_id, origin) || run.events.keys.contains(key) {
+        if progress.held.clone().waits(topic_id, origin) || run.keys.contains(key) {
             return None;
         }
         let ready = run.topics.entry(topic_id);
@@ -499,15 +544,12 @@ impl DocumentSyncService {
         if bound.is_some_and(|bound| bound != lineage_root(&genesis)) {
             return None;
         }
-        let actor_id = ::irokle::actor_id_for(topic_id, self.node.peer_id());
-        let event = BoundEvent {
-            topic_id,
-            actor_id,
-            event: envelope.clone(),
-            genesis,
-        };
-        let published = self.published_op(topic_id, actor_id, key);
-        matches!(published, Ok(None)).then(|| (key.clone(), event))
+        // The publish locks keep every other own document event out until the chunk ends.
+        if !progress.recorded.contains(&topic_id) {
+            self.record_tail(topic_id).ok()?;
+            progress.recorded.insert(topic_id);
+        }
+        matches!(self.published_op(topic_id, key), Ok(None)).then_some(genesis)
     }
 
     /// The genesis of the entry's topic if an append to it needs no change of the topic first.
@@ -522,7 +564,7 @@ impl DocumentSyncService {
             true => self.eligible_peers(sync_peers.iter().copied(), Some(topic_id)),
             false => BTreeSet::new(),
         };
-        (state.event_type_id == DocumentEvent::TYPE_ID && wanted.is_subset(&state.members))
+        (state.event_type_id == DocumentBatch::TYPE_ID && wanted.is_subset(&state.members))
             .then_some(state.genesis)
     }
 
@@ -535,13 +577,15 @@ impl DocumentSyncService {
         progress: &mut PublishProgress,
     ) {
         if run.entries.len() > 1 {
-            match self.commit_run(&run.events) {
+            let appended = self.event_run(&run).and_then(|run| self.commit_run(&run));
+            match appended {
                 Ok(appended) => {
-                    progress.joined += appended.ops.len();
-                    let genesis = run.events.events.iter().map(|event| event.genesis);
-                    let done = appended.settled.into_iter().zip(genesis);
-                    for (entry, (settled, genesis)) in run.entries.iter().zip(done) {
-                        progress.append(entry.place, lineage_root(&genesis), settled);
+                    progress.joined += run.entries.len();
+                    progress.signed += appended.ops.len();
+                    let done = run.places.iter().zip(appended.settled);
+                    for (entry, ((pack, _), settled)) in run.entries.iter().zip(done) {
+                        let lineage = lineage_root(&run.packs[*pack].genesis);
+                        progress.append(entry.place, lineage, settled);
                     }
                     return;
                 }
@@ -556,10 +600,36 @@ impl DocumentSyncService {
                 }
             }
         }
-        for (mut entry, row) in run.entries.into_iter().zip(run.events.rows) {
-            entry.row = row;
+        for entry in run.entries {
             self.publish_alone(entry, sync_peers, progress);
         }
+    }
+
+    /// The signed events of `run`, with what each document puts into their commit.
+    fn event_run(&self, run: &PublishRun) -> Result<EventRun> {
+        let mut events = Vec::with_capacity(run.packs.len());
+        for pack in &run.packs {
+            events.push(BoundEvent {
+                topic_id: pack.topic_id,
+                actor_id: ::irokle::actor_id_for(pack.topic_id, self.node.peer_id()),
+                event: DocumentBatch::envelope(pack.payloads.clone())
+                    .map_err(|error| NetError::Bootstrap(error.to_string()))?,
+                genesis: pack.genesis,
+            });
+        }
+        let documents = run.entries.iter().zip(&run.places);
+        let documents = documents.filter_map(|(entry, place)| {
+            let (key, _) = entry.event.as_ref().ok()?;
+            Some(RunDocument {
+                place: *place,
+                key: key.clone(),
+                row: entry.row.clone(),
+            })
+        });
+        Ok(EventRun {
+            documents: documents.collect(),
+            events,
+        })
     }
 
     /// Publishes one entry, creating or extending its topic where it may. The caller holds the
@@ -586,14 +656,15 @@ impl DocumentSyncService {
         sync_peers: &BTreeSet<PeerId>,
         progress: &mut PublishProgress,
     ) -> Result<()> {
-        let (place, (key, envelope)) = (entry.place, entry.event?);
+        let (key, payload) = entry.event?;
+        let place = entry.place;
         let topic_id = place.topic_id;
-        let actor_id = ::irokle::actor_id_for(topic_id, self.node.peer_id());
         // A successor bound to a lineage appends only while its topic still has it.
         let bound = bound_lineage(entry.expected, &progress.confirmed, topic_id);
         // A repeated publish finds the op it became on the current lineage; a new one appends only
         // on the bound lineage, which Irokle checks inside its turn.
-        if let Some(op) = self.published_op(topic_id, actor_id, &key)? {
+        self.record_tail(topic_id)?;
+        if let Some(op) = self.published_op(topic_id, &key)? {
             progress.found = true;
             let lineage = self.found_lineage(op, bound, &key)?;
             progress.confirm(place, lineage);
@@ -601,18 +672,12 @@ impl DocumentSyncService {
         }
         let may_create = (entry.allow_genesis, entry.may_create_topic);
         let genesis = self.prepare_topic(topic_id, sync_peers, (may_create, bound))?;
-        let run = EventRun {
-            events: vec![BoundEvent {
-                topic_id,
-                actor_id,
-                event: envelope,
-                genesis,
-            }],
-            keys: vec![key],
-            rows: vec![entry.row],
-        };
-        let appended = self.commit_run(&run)?;
+        let mut run = PublishRun::default();
+        let event = Ok((key, payload));
+        run.push(PublishEntry { event, ..entry }, genesis);
+        let appended = self.commit_run(&self.event_run(&run)?)?;
         let settled = appended.settled.first().is_some_and(|settled| *settled);
+        progress.signed += 1;
         progress.append(place, lineage_root(&genesis), settled);
         Ok(())
     }
@@ -717,11 +782,11 @@ impl DocumentSyncService {
                 .topic_state(&topic_id)
                 .map_err(|error| NetError::Bootstrap(error.to_string()))?
             {
-                if state.event_type_id != DocumentEvent::TYPE_ID {
+                if state.event_type_id != DocumentBatch::TYPE_ID {
                     return Err(NetError::Bootstrap(format!(
                         "Document sync topic {topic_id} has event type {}, expected {}",
                         state.event_type_id,
-                        DocumentEvent::TYPE_ID
+                        DocumentBatch::TYPE_ID
                     )));
                 }
                 let missing_peers = self
@@ -755,7 +820,7 @@ impl DocumentSyncService {
 
             let actor_id = ::irokle::actor_id_for(topic_id, self.node.peer_id());
             let genesis = TopicGenesis {
-                event_type_id: DocumentEvent::TYPE_ID.to_string(),
+                event_type_id: DocumentBatch::TYPE_ID.to_string(),
                 initial_peers: self.eligible_peers(peers.iter().copied(), Some(topic_id)),
                 replication_policy: ReplicationPolicy::all(),
             };
@@ -791,7 +856,7 @@ struct PublishEntry {
     /// The outbox row that goes with the commit of the event, and the placement of the event.
     row: Option<(SettledRow, PlacementRef)>,
     /// The key the published op is recorded under, and the encoded event.
-    event: Result<(Vec<u8>, EventEnvelope)>,
+    event: Result<(Vec<u8>, Bytes)>,
 }
 
 /// Where an entry stands in the publish, and the domains whose order it keeps.
@@ -803,22 +868,59 @@ struct EntryPlace {
     origin: Option<NodeId>,
 }
 
-/// Entries that share one append, with what each puts into its commit.
+/// Entries that share one append.
 #[derive(Default)]
 struct PublishRun {
     entries: Vec<PublishEntry>,
-    events: EventRun,
+    /// The pack that carries each entry, and its position there.
+    places: Vec<(usize, u32)>,
+    /// The signed events to append, in their order.
+    packs: Vec<EventPack>,
+    /// The pack that the next document of a topic may join.
+    open: BTreeMap<::irokle::TopicId, usize>,
+    keys: BTreeSet<Vec<u8>>,
     /// The genesis of each topic asked for, `None` where the topic is not ready.
     topics: BTreeMap<::irokle::TopicId, Option<::irokle::OpId>>,
     bytes: usize,
 }
 
+/// Documents of one topic that one signed event carries.
+struct EventPack {
+    topic_id: ::irokle::TopicId,
+    genesis: ::irokle::OpId,
+    payloads: Vec<Bytes>,
+    bytes: usize,
+}
+
 impl PublishRun {
-    fn push(&mut self, mut entry: PublishEntry, key: Vec<u8>, event: BoundEvent) {
-        self.bytes += event.event.payload.len();
-        self.events.rows.push(entry.row.take());
-        self.events.events.push(event);
-        self.events.keys.push(key);
+    /// Takes in an entry. Its document joins the open pack of the topic while that has room, so the
+    /// events of a topic keep the order of the entries. An admin event goes alone and closes the
+    /// pack: each is signed by its origin, judged and synced by itself, and there are only few.
+    fn push(&mut self, entry: PublishEntry, genesis: ::irokle::OpId) {
+        let Ok((key, payload)) = &entry.event else {
+            return;
+        };
+        let (topic_id, alone) = (entry.place.topic_id, entry.place.origin.is_some());
+        let joined = self.open.remove(&topic_id).filter(|_| !alone);
+        let joined = joined.filter(|pack| self.packs[*pack].bytes + payload.len() <= PACK_BYTES);
+        let pack = joined.unwrap_or_else(|| {
+            self.packs.push(EventPack {
+                topic_id,
+                genesis,
+                payloads: Vec::new(),
+                bytes: 0,
+            });
+            self.packs.len() - 1
+        });
+        if !alone {
+            self.open.insert(topic_id, pack);
+        }
+        let position = self.packs[pack].payloads.len() as u32;
+        self.packs[pack].payloads.push(payload.clone());
+        self.packs[pack].bytes += payload.len();
+        self.bytes += payload.len();
+        self.keys.insert(key.clone());
+        self.places.push((pack, position));
         self.entries.push(entry);
     }
 }
@@ -834,9 +936,13 @@ struct PublishProgress {
     confirmed: BTreeMap<::irokle::TopicId, [u8; 32]>,
     /// The topics that events were found or appended on.
     topics: BTreeSet<::irokle::TopicId>,
-    /// Events this publish appended, and those of them that shared a commit.
+    /// Topics whose own ops all have their notes.
+    recorded: BTreeSet<::irokle::TopicId>,
+    /// Documents this publish appended, those of them that shared a commit, and the signed events
+    /// that carry them.
     appended: usize,
     joined: usize,
+    signed: usize,
     /// Whether an event was found that an earlier publish had appended.
     found: bool,
 }

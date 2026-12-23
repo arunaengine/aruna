@@ -67,6 +67,10 @@ pub struct ReconcileTopicsOperation {
     realm_id: RealmId,
     topics: Vec<irokle::TopicId>,
     reload_peers: bool,
+    /// Whether the pass ends after its first full part and leaves the other topics to the caller.
+    bounded: bool,
+    /// Topics whose batch does not reach their end.
+    unfinished: BTreeSet<irokle::TopicId>,
     work: ReconcileWork,
     result: DocumentReconcileResult,
     pending_creates: Vec<PendingCreateApply>,
@@ -181,6 +185,12 @@ impl Operation for ReconcileTopicsOperation {
             Stage::ApplyingPart => {
                 let outcome = result.child::<CreateBatchOutcome, ApplyError>()??;
                 self.on_applied(outcome);
+                if self.bounded {
+                    self.work.queued.clear();
+                    let unfinished = std::mem::take(&mut self.result.left);
+                    self.result.left.extend(self.work.queue.drain(..));
+                    self.result.left.extend(unfinished);
+                }
                 self.next_topic()
             }
             Stage::SavingDeferred => {
@@ -225,6 +235,8 @@ impl ReconcileTopicsOperation {
             realm_id,
             topics,
             reload_peers: false,
+            bounded: false,
+            unfinished: BTreeSet::new(),
             work: ReconcileWork::default(),
             result: DocumentReconcileResult::default(),
             pending_creates: Vec::new(),
@@ -252,6 +264,13 @@ impl ReconcileTopicsOperation {
     /// Also reloads the realm's peers when the pass applied a realm config.
     pub fn reloading_peers(mut self) -> Self {
         self.reload_peers = true;
+        self
+    }
+
+    /// Ends the pass once it applied a full part, so that what it stored is followed up before the
+    /// rest applies. The caller runs the next pass over the topics that are left.
+    pub fn bounded(mut self) -> Self {
+        self.bounded = true;
         self
     }
 
@@ -294,7 +313,11 @@ impl ReconcileTopicsOperation {
             cursor_value,
             rejections,
             events,
+            more,
         } = batch;
+        if more {
+            self.unfinished.insert(topic_id);
+        }
         let apply = ApplyBatchOperation::new(topic_id, self.realm_id, events, rejections)
             .queuing(self.followups);
         let cursor = BatchCursor {
@@ -377,6 +400,9 @@ impl ReconcileTopicsOperation {
         satisfied: BTreeSet<DocumentSyncDependency>,
     ) -> PassNext {
         remove_deferred_topic(&mut self.work.deferred, topic_id);
+        if self.unfinished.remove(&topic_id) {
+            self.result.left.push(topic_id);
+        }
         for dependency in satisfied {
             for topic in self.work.deferred.remove(&dependency).unwrap_or_default() {
                 self.work.push(topic);
@@ -436,6 +462,8 @@ impl ReconcileTopicsOperation {
         for (dependency, topic_id) in outcome.deferred {
             self.defer(dependency, topic_id);
         }
+        // A topic whose cursor stayed waits; another pass at once would only find the same events.
+        (self.result.left).retain(|topic_id| !outcome.held.contains(topic_id));
         self.result.targets.extend(outcome.applied);
         for (target, record) in outcome.accepted {
             self.result.targets.push(target);

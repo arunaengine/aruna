@@ -310,12 +310,14 @@ impl ApplyBatchOperation {
             event,
             actor,
             actor_seq,
+            position,
             publisher_allowed,
         } = self.current.take()?;
         let identity = SyncQuarantineIdentity {
             topic: self.topic_id,
             actor,
             actor_seq,
+            position,
         };
         let target_topic = event
             .target()
@@ -696,6 +698,7 @@ fn kept_event(plan: ApplyEventPlan) -> BatchEvent {
         event: plan.event,
         actor: plan.identity.actor,
         actor_seq: plan.identity.actor_seq,
+        position: plan.identity.position,
         publisher_allowed: true,
     }
 }

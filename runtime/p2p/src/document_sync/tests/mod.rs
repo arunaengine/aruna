@@ -7,8 +7,8 @@ use super::*;
 use crate::test_support::sync_options;
 use crate::test_support::test_endpoint;
 use ::irokle::Storage as _;
+use ::irokle::TopicPayload;
 use ::irokle::sync::SyncData;
-use ::irokle::{EventEnvelope, TopicPayload};
 use aruna_clock::{unix_timestamp_millis, unix_timestamp_secs};
 use aruna_core::admin_checks::{has_write_permission, revocation_origin_known};
 use aruna_core::admin_documents::{
@@ -21,8 +21,8 @@ use aruna_core::deferred_topics::{
     register_deferred_topic,
 };
 use aruna_core::document::{
-    DocumentChange, DocumentChangeKind, DocumentNetEvent, DocumentOutboxEvent, DocumentSyncPublish,
-    DocumentSyncRevision, DocumentTarget,
+    DocumentBatch, DocumentChange, DocumentChangeKind, DocumentNetEvent, DocumentOutboxEvent,
+    DocumentSyncPublish, DocumentSyncRevision, DocumentTarget,
 };
 use aruna_core::document_apply::admin::AdminOperationPlan;
 use aruna_core::document_apply::{deferred_topics_key, topic_cursor_key};
@@ -91,6 +91,7 @@ use tempfile::TempDir;
 use ulid::Ulid;
 
 mod admin_validation;
+mod delivery;
 mod distribution;
 mod fanout;
 mod federated;
@@ -98,6 +99,7 @@ mod git;
 mod group_targets;
 mod lifecycle;
 mod links;
+mod packed_events;
 mod publish_eviction;
 mod publish_runs;
 mod quarantine;
@@ -421,9 +423,7 @@ async fn eviction_preserves_event() {
             actor_id: ::irokle::actor_id_for(topic_id, winner_peer),
             author: winner_peer,
             actor_seq: 2,
-            payload: TopicPayload::Event(
-                EventEnvelope::encode_event(&foreign_payload).expect("event encodes"),
-            ),
+            payload: TopicPayload::Event(DocumentBatch::single(&foreign_payload)),
         }],
     });
     assert_eq!(foreign.len(), 1);

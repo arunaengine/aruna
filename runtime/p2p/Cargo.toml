@@ -23,6 +23,7 @@ test-hooks = []
 aruna-clock = { workspace = true }
 aruna-core = { workspace = true }
 blake3 = { workspace = true }
+bytes = { workspace = true }
 iroh = { workspace = true }
 irokle = { workspace = true }
 lru = { workspace = true }

@@ -40,7 +40,7 @@ use crate::eviction::spawn_eviction_maintenance;
 use crate::streams::{self, InboundAdmission, StreamsService};
 use crate::tasks::{
     BackgroundTasks, MAX_STREAM_HANDLERS, spawn_accept_loop, spawn_dht_forwarder,
-    spawn_effect_dispatch, spawn_stream_dispatch,
+    spawn_effect_dispatch, spawn_fetched_dispatch, spawn_stream_dispatch,
 };
 use crate::{
     EffectHandle, InboundEventHandler, NetHandle, NetInner, unique_endpoint_addrs,
@@ -503,6 +503,12 @@ impl BackgroundRuntime {
             peers.inbound_admission.clone(),
             accept_shutdown.clone(),
             inbound_ready.clone(),
+        ));
+
+        tasks.push(spawn_fetched_dispatch(
+            services.document_sync.clone(),
+            inbound_handler.clone(),
+            accept_shutdown.clone(),
         ));
 
         let eviction_shutdown = CancellationToken::new();
