@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::identity::JobState;
+use super::identity::{JobExecutionClass, JobState};
 use super::key_wait::job_wait_key;
 use super::local::{
     ActiveJobKind, GLOBAL_DEDUP_PREFIX, JobRecord, attempt_control_key, due_index_key,
@@ -97,6 +97,24 @@ pub fn job_schedule_key(record: &JobRecord) -> Option<Key> {
     })
 }
 
+/// The value of a schedule row. It names the class, so a drain without a free slot for the class
+/// passes the job without reading its record.
+pub fn schedule_value(record: &JobRecord) -> Value {
+    ByteView::from(vec![match record.execution_class {
+        JobExecutionClass::InProcess => 1,
+        JobExecutionClass::ExternalAttempt => 2,
+    }])
+}
+
+/// The class a schedule row names; `None` for a row without one.
+pub fn schedule_class(value: &[u8]) -> Option<JobExecutionClass> {
+    match value {
+        [1] => Some(JobExecutionClass::InProcess),
+        [2] => Some(JobExecutionClass::ExternalAttempt),
+        _ => None,
+    }
+}
+
 /// Dedup index path. A user-scoped key is prefixed with the submitting user so a
 /// caller cannot squat another's idempotency key; a `global/` key stays
 /// unprefixed, so different users' submissions resolve to one job identity.
@@ -122,7 +140,7 @@ pub fn job_insert_entries(record: &JobRecord) -> Result<JobWrites, ConversionErr
     )];
     writes.extend(ClaimGuard::write(record)?);
     if let Some(schedule) = job_schedule_key(record) {
-        writes.push((SCHEDULE_INDEX_KEYSPACE, schedule, empty_value()));
+        writes.push((SCHEDULE_INDEX_KEYSPACE, schedule, schedule_value(record)));
     }
     if !record.payload.is_internal() {
         writes.push((
@@ -240,7 +258,7 @@ pub fn index_deltas(
         deletes.push((SCHEDULE_INDEX_KEYSPACE, old_schedule));
     }
     if let Some(new_schedule) = new_schedule {
-        writes.push((SCHEDULE_INDEX_KEYSPACE, new_schedule, empty_value()));
+        writes.push((SCHEDULE_INDEX_KEYSPACE, new_schedule, schedule_value(new)));
     }
     // Leaving the parked state drops its wait list; stale wake rows are skipped on wake.
     if old.state == JobState::AwaitingKey && new.state != JobState::AwaitingKey {

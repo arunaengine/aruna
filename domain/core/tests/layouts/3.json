@@ -185,7 +185,7 @@
       "name": "execution job in job_schedule_index",
       "keyspace": "job_schedule_index",
       "key": "6475652f000001a0c49e3de012121212121212121212121212121212",
-      "value": ""
+      "value": "02"
     },
     {
       "name": "execution job in job_owner_index",

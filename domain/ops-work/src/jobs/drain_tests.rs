@@ -10,6 +10,7 @@ use aruna_core::handle::Handle;
 use aruna_core::structs::execution::job::identity::JobState;
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::local::{AttemptIntent, JobClaim, due_index_key};
+use aruna_core::structs::execution::job::rows::schedule_value;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::task::TaskEvent;
 use aruna_core::time::unix_timestamp_millis;
@@ -106,6 +107,28 @@ fn due_rows_judged() {
     let bad = Key::from(vec![1u8]);
     assert!(is_child(&pass.next(page_of(vec![bad], None))));
     assert!(matches!(pass.step, DrainStep::DueDrop(_)));
+}
+
+// A job whose class has no free slot is passed unread; one of a class with a slot is read.
+#[test]
+fn saturated_class_skipped() {
+    let budget = JobClassBudget {
+        in_process: 0,
+        external: 1,
+    };
+    let mut record = queued_record(job_id(1), 1);
+    let row = |record: &JobRecord| (due_index_key(1, record.job_id), schedule_value(record));
+    let page = |rows| child(Ok::<SchedulePage, JobMutationError>((rows, None)));
+
+    let mut pass = DrainJobsOperation::new(node_id(3), budget, 100);
+    assert!(is_child(&pass.next(page(vec![row(&record)]))));
+    assert_eq!(pass.step, DrainStep::LeasePage);
+    assert!(pass.result.deferred_saturated);
+
+    record.execution_class = JobExecutionClass::ExternalAttempt;
+    let mut pass = DrainJobsOperation::new(node_id(3), budget, 100);
+    assert!(is_child(&pass.next(page(vec![row(&record)]))));
+    assert!(matches!(pass.step, DrainStep::DueRecord { .. }));
 }
 
 // A claim failure stops the batch but keeps what it already claimed.

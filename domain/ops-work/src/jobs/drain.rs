@@ -15,6 +15,7 @@ use aruna_core::structs::execution::job::identity::{
 use aruna_core::structs::execution::job::local::{
     JobError, JobRecord, lease_index_key, parse_schedule_key,
 };
+use aruna_core::structs::execution::job::rows::schedule_class;
 use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{Key, Value};
 use thiserror::Error;
@@ -258,25 +259,30 @@ impl DrainJobsOperation {
     }
 
     fn next_due(&mut self) -> DrainNext {
-        let Some((key, _)) = self.rows.pop() else {
-            return match self.next_page.take() {
-                Some(next) => self.due_page(Some(next)),
-                None => self.sweep(),
+        while let Some((key, value)) = self.rows.pop() {
+            let (ts, job_id) = match parse_schedule_key(key.as_ref()) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    warn!(error = %error, "Deleting malformed job due index row");
+                    return self.drop_due(key, "Failed to drop malformed job due index row");
+                }
             };
-        };
-        let (ts, job_id) = match parse_schedule_key(key.as_ref()) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                warn!(error = %error, "Deleting malformed job due index row");
-                return self.drop_due(key, "Failed to drop malformed job due index row");
+            // The index is timestamp-ordered, so the first future row ends the scan.
+            if ts > self.now_ms {
+                return self.sweep();
             }
-        };
-        // The index is timestamp-ordered, so the first future row ends the scan.
-        if ts > self.now_ms {
-            return self.sweep();
+            if schedule_class(value.as_ref()).is_some_and(|class| self.budget.remaining(class) == 0)
+            {
+                self.result.deferred_saturated = true;
+                continue;
+            }
+            let read = IoCall::child(read_job_record(job_id));
+            return self.call(DrainStep::DueRecord { key, job_id }, read);
         }
-        let read = IoCall::child(read_job_record(job_id));
-        self.call(DrainStep::DueRecord { key, job_id }, read)
+        match self.next_page.take() {
+            Some(next) => self.due_page(Some(next)),
+            None => self.sweep(),
+        }
     }
 
     fn due_record(&mut self, key: Key, job_id: JobId, record: JobRecord) -> DrainNext {
