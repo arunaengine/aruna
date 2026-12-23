@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{ApiQueryMode, AuthToken, MetadataApiError, NodeId};
+use super::{ApiQueryMode, AuthToken, GroupId, MetadataApiError, NodeId};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum MetadataFanoutOperation {
@@ -12,6 +12,10 @@ pub(super) enum MetadataFanoutOperation {
     ObjectSearch,
     ReferencePreflight,
     IdentifierLookup,
+    List,
+    Path,
+    Count,
+    Record,
 }
 
 impl MetadataFanoutOperation {
@@ -23,6 +27,10 @@ impl MetadataFanoutOperation {
             Self::ObjectSearch => "object_search",
             Self::ReferencePreflight => "reference_preflight",
             Self::IdentifierLookup => "identifier_lookup",
+            Self::List => "list",
+            Self::Path => "path",
+            Self::Count => "count",
+            Self::Record => "record",
         }
     }
 }
@@ -52,6 +60,17 @@ pub(super) struct MetadataFanoutScope {
     pub(super) subject: Option<[u8; 32]>,
     /// Discovered nodes not to ask, such as those a cursor says are done.
     pub(super) skip: Vec<NodeId>,
+    /// Asks the holders of these document shards instead of every discovered node.
+    pub(super) by_shard: Option<ShardNeed>,
+}
+
+/// The document shards a request needs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ShardNeed {
+    /// Every shard, or those the documents of one group may live in.
+    All(Option<GroupId>),
+    /// The shard of one document.
+    Document(ulid::Ulid),
 }
 
 impl MetadataFanoutScope {
@@ -67,7 +86,18 @@ impl MetadataFanoutScope {
             discovery_failed: false,
             subject: None,
             skip: Vec::new(),
+            by_shard: None,
         }
+    }
+
+    pub(super) fn over_shards(mut self, group_id: Option<GroupId>) -> Self {
+        self.by_shard = Some(ShardNeed::All(group_id));
+        self
+    }
+
+    pub(super) fn over_document(mut self, document_id: ulid::Ulid) -> Self {
+        self.by_shard = Some(ShardNeed::Document(document_id));
+        self
     }
 
     pub(super) fn with_skip(mut self, skip: Vec<NodeId>) -> Self {
