@@ -12,7 +12,7 @@ use crate::driver::{
     drive_retry_until, drive_until,
 };
 use crate::testing::freeze_clock;
-use aruna_core::calls::{CallRun, IoCall, IoError, IoResult, Next};
+use aruna_core::calls::{CallRun, ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{
     BlobEffect, Effect, EffectGroup, GroupForm, StagingSourceEffect, StorageEffect,
 };
@@ -20,7 +20,9 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::{
     BlobEvent, Event, GroupEvent, GroupResult, StagingSourceEvent, StorageEvent, SubOperationEvent,
 };
-use aruna_core::operation::{AfterConflict, HoldScope, Operation, TransactionMode};
+use aruna_core::operation::{
+    AfterConflict, HoldScope, Operation, TransactionMode, boxed_suboperation,
+};
 use aruna_core::structs::execution::source_access::ResolvedSourceAccess;
 use aruna_core::structs::execution::source_connector::SourceConnectorKind;
 use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
@@ -34,6 +36,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 use tempfile::tempdir;
+use tokio::sync::Notify;
 
 /// Writes one row in a write transaction and reads it back inside it.
 #[derive(Debug, PartialEq)]
@@ -1493,6 +1496,111 @@ async fn window_refills_slots() {
         Ok(vec![(1, Some(1)), (2, Some(1)), (0, Some(4))])
     );
     assert_eq!(flight.peak.load(SeqCst), 2);
+}
+
+/// Tells which task runs it after a wait. `ended` tells when it is gone.
+#[derive(Debug)]
+struct TaskChild {
+    ended: Arc<Notify>,
+    waits: Duration,
+    task: Option<tokio::task::Id>,
+}
+
+impl PartialEq for TaskChild {
+    fn eq(&self, other: &Self) -> bool {
+        self.waits == other.waits
+    }
+}
+
+impl Drop for TaskChild {
+    fn drop(&mut self) {
+        self.ended.notify_one();
+    }
+}
+
+impl Operation for TaskChild {
+    type Output = Option<tokio::task::Id>;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, IoError> {
+        self.task = tokio::task::try_id();
+        Ok(Next::Call(IoCall::Delay(self.waits)))
+    }
+
+    fn next(&mut self, _: IoResult) -> Result<Next<Self::Output>, IoError> {
+        Ok(Next::Done(self.task))
+    }
+}
+
+/// Runs one child on a task of its own and ends with that task.
+#[derive(Debug, PartialEq)]
+struct TaskWindow {
+    child: Option<TaskChild>,
+    task: Option<tokio::task::Id>,
+    scope: Option<HoldScope>,
+}
+
+impl Operation for TaskWindow {
+    type Output = Option<tokio::task::Id>;
+    type Error = IoError;
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        self.scope
+    }
+
+    fn first(&mut self) -> Result<Next<Self::Output>, IoError> {
+        let child = self.child.take().ok_or(IoError::Unfinished)?;
+        let child = boxed_suboperation(child, |task| Event::Child(ChildOutcome::new(task)));
+        Ok(Next::Call(IoCall::Group(EffectGroup {
+            members: vec![Effect::SubOperation(child)],
+            limit: 1,
+            form: GroupForm::Tasks,
+        })))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, IoError> {
+        let IoResult::Group(GroupEvent::Member { result, .. }) = result else {
+            return Ok(Next::Done(self.task));
+        };
+        let GroupResult::Done(event) = result else {
+            panic!("the child ends");
+        };
+        let Event::Child(outcome) = *event else {
+            panic!("a child answers");
+        };
+        self.task = outcome.take::<_, IoError>().expect("its type")?;
+        Ok(Next::Wait)
+    }
+}
+
+// A member has a task of its own, which is gone soon after its caller is. A caller that holds a
+// scope keeps its members on its own task, so none of them outlives the hold.
+#[tokio::test(start_paused = true)]
+async fn members_have_tasks() {
+    let context = bare_context();
+    let ended = Arc::new(Notify::new());
+    let window = |seconds, scope| {
+        let (ended, waits, task) = (ended.clone(), Duration::from_secs(seconds), None);
+        let child = Some(TaskChild { ended, waits, task });
+        TaskWindow { child, task, scope }
+    };
+    let here = tokio::task::try_id();
+    let there = drive(window(1, None), &context).await.unwrap();
+    assert!(there.is_some() && there != here, "{there:?}");
+    ended.notified().await;
+
+    let scope = Some(HoldScope::DocumentReconcile);
+    let held = drive(window(1, scope), &context).await.unwrap();
+    assert_eq!(held, here);
+    ended.notified().await;
+
+    let mut run = Box::pin(drive(window(1_000_000, None), &context));
+    assert!(futures_util::poll!(&mut run).is_pending());
+    tokio::task::yield_now().await;
+    let dropped = Instant::now();
+    drop(run);
+    ended.notified().await;
+    assert_eq!(dropped.elapsed(), Duration::ZERO);
 }
 
 /// Emits one group and keeps its results.

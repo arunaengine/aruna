@@ -214,7 +214,7 @@ pub(super) async fn run_group<'a>(
             .min(),
             protect_managed: true,
         },
-        (false, GroupForm::Window | GroupForm::Set) => MemberStop {
+        (false, GroupForm::Window | GroupForm::Tasks | GroupForm::Set) => MemberStop {
             at: deadline,
             protect_managed: true,
         },
@@ -232,7 +232,7 @@ pub(super) async fn run_group<'a>(
         true => GroupEnd::CleanupExpired,
         false => GroupEnd::Expired,
     };
-    if let GroupForm::Window = form {
+    if let GroupForm::Window | GroupForm::Tasks = form {
         return run_window(executable, &mut run, &mut state.holds, cut_end).await;
     }
     let results = match form {
