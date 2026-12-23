@@ -12,9 +12,9 @@ use aruna_core::document::{DocumentOutboxRecord, DocumentTarget};
 use aruna_core::git::GitNode;
 use aruna_core::handle::Handle;
 use aruna_core::keyspaces::{
-    DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
-    MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE, METADATA_INDEX_KEYSPACE,
-    PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    CAPTURE_SEQUENCE_KEYSPACE, DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
+    MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE, METADATA_AUDIT_KEYSPACE,
+    METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
 use aruna_core::metadata::api::CreateDocumentPayload;
 use aruna_core::metadata::{
@@ -65,11 +65,15 @@ fn actor() -> Actor {
 }
 
 fn create() -> CreateEntryOperation {
+    create_at("datasets/faults")
+}
+
+fn create_at(path: &str) -> CreateEntryOperation {
     let create = CreateDocumentOperation::new(CreateDocumentConfig {
         actor: actor(),
         group_id: Ulid::from_parts(7, 1),
         document_id: Ulid::nil(),
-        document_path: "datasets/faults".to_string(),
+        document_path: path.to_string(),
         public: true,
         payload: CreateDocumentPayload::Scaffold {
             name: "Faults".to_string(),
@@ -249,9 +253,87 @@ impl Scenario for CreateDocument {
     }
 }
 
+/// Works off the queued creates of three documents as one set.
+#[derive(Default)]
+struct WorkSet {
+    node: CreateDocument,
+}
+
+const SET_PATHS: [&str; 3] = ["datasets/one", "datasets/two", "datasets/three"];
+
+impl Scenario for WorkSet {
+    async fn context(&self, storage: StorageHandle, files: &Path) -> DriverContext {
+        self.node.context(storage, files).await
+    }
+
+    async fn seed(&self, context: &DriverContext) {
+        self.node.seed(context).await;
+        for path in SET_PATHS {
+            let created = drive(create_at(path), context).await;
+            created.expect("the document is created");
+        }
+    }
+
+    async fn act(&self, context: &DriverContext) -> Result<(), String> {
+        match drain(context).await {
+            true => Ok(()),
+            false => Err("a drain failed".to_string()),
+        }
+    }
+
+    async fn recover(&self, context: &DriverContext) {
+        self.node.recover(context).await;
+    }
+
+    async fn check(&self, context: &DriverContext, _: &Path, _: bool) -> Vec<String> {
+        let mut problems = Vec::new();
+        for space in [
+            PENDING_PROJECTION_KEYSPACE,
+            MATERIALIZATION_JOB_KEYSPACE,
+            DOCUMENT_JOB_KEYSPACE,
+        ] {
+            if !rows(context, space).await.is_empty() {
+                problems.push(format!("{space} is not worked off"));
+            }
+        }
+        // One audit row and one of each announcement per document: nothing ran twice.
+        let announced: Vec<DocumentTarget> = (rows(context, SYNC_OUTBOX_KEYSPACE).await.iter())
+            .map(|value| postcard::from_bytes(value).unwrap())
+            .map(|record: DocumentOutboxRecord| record.target)
+            .collect();
+        let count = |kind: fn(&DocumentTarget) -> bool| {
+            announced.iter().filter(|target| kind(target)).count()
+        };
+        let counts = [
+            count(|kind| matches!(kind, DocumentTarget::MetadataDocumentLifecycle { .. })),
+            count(|kind| matches!(kind, DocumentTarget::MetadataRegistry { .. })),
+            count(|kind| matches!(kind, DocumentTarget::PersistentIdMapping { .. })),
+            rows(context, METADATA_AUDIT_KEYSPACE).await.len(),
+            rows(context, CAPTURE_SEQUENCE_KEYSPACE).await.len(),
+        ];
+        if counts != [SET_PATHS.len(); 5] {
+            problems.push(format!("not one row per document: {counts:?}"));
+        }
+        for event in rows(context, EVENT_LOG_KEYSPACE).await {
+            let event: MetadataEventRecord = postcard::from_bytes(&event).unwrap();
+            let path = event.record.document_path.clone();
+            let export = export_rocrate_jsonld(context, event.record.graph_iri).await;
+            if !export.is_ok_and(|jsonld| jsonld.contains("Created while storage fails")) {
+                problems.push(format!("the graph of {path} is not built"));
+            }
+        }
+        problems
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn creating_survives_faults() {
     assert_sound(&CreateDocument::default()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sets_survive_faults() {
+    assert_sound(&WorkSet::default()).await;
 }
 
 /// Deletes the document [`CreateDocument`] builds.

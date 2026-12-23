@@ -43,7 +43,6 @@ use tracing::warn;
 use ulid::Ulid;
 
 use crate::metadata::deletion_guard::metadata_call;
-use crate::metadata::graph_deleted::{GraphDeletedError, GraphDeletedOperation};
 use crate::metadata::owned_events::{Owned, OwnedEventsOperation};
 use crate::metadata::record_reads::DocumentRecordOperation;
 use crate::metadata::repository::{
@@ -58,6 +57,8 @@ use aruna_ops_identity::sync::shard_placement::sort_node_ids;
 
 const REPLAY_PAGE_SIZE: usize = 1_024;
 const PROJECTION_PAGE_SIZE: usize = 256;
+/// The events whose rows one read brings.
+const PROJECTION_READ_EVENTS: usize = 256;
 pub const PROJECTION_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// Conflict resolution is last-writer-wins on wall-clock time, so an event stamped far ahead
@@ -72,6 +73,8 @@ const CLOCK_SKEW_KEY: &[u8] = b"max_clock_skew";
 const MAX_REPLANS: u32 = 4;
 
 type ProjectTurn = Result<Next<usize>, MetadataProjectionError>;
+
+type Row = (&'static str, Key);
 
 type LoggedTurn = Result<Next<LoggedProjection>, MetadataProjectionError>;
 
@@ -151,8 +154,8 @@ impl Operation for StoreSkewOperation {
 }
 
 /// Projects logged metadata events into the registry: their registry rows, materialization
-/// jobs, outboxes and audit rows, fenced on the graph lifecycle and the bucket fence. When a
-/// registry, status or journal row it planned from changes before the commit, it plans again.
+/// jobs, outboxes and audit rows, fenced on the graph lifecycle and the bucket fence. It plans
+/// again when a row it planned from changed, and splits its events when one of them fails.
 #[derive(Debug, PartialEq)]
 pub struct ProjectEventsOperation {
     events: VecDeque<MetadataEventRecord>,
@@ -185,6 +188,17 @@ pub struct ProjectEventsOperation {
     fence: WriteFence,
     journaled: BTreeSet<String>,
     current: Option<Current>,
+    /// The rows of the next `loaded_events` events, read in one call; a step that asks for one of
+    /// them is answered from here.
+    loaded: BTreeMap<Row, Option<Value>>,
+    loaded_events: usize,
+    /// The rows a running read brings.
+    loading: Vec<Row>,
+    /// The parts still to project alone after one document failed them all, and the first
+    /// failure of a part.
+    parts: Option<Vec<Vec<MetadataEventRecord>>>,
+    failed: Option<MetadataProjectionError>,
+    committed: bool,
     tail: VecDeque<Tail>,
     finishing: Option<Answer>,
     generation_read: bool,
@@ -312,25 +326,13 @@ impl Operation for ProjectEventsOperation {
     }
 
     fn next(&mut self, result: IoResult) -> ProjectTurn {
-        if self.max_skew_ms.is_none() {
-            // A node that never stored the setting keeps the default.
-            let stored = result
-                .value()?
-                .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_ref()).ok());
-            self.max_skew_ms = Some(stored.map_or(DEFAULT_SKEW_MS, u64::from_be_bytes));
-            return Ok(Next::Call(metadata_call(MetadataEffect::CacheGeneration)));
+        if self.parts.is_some() {
+            return self.part_ended(result);
         }
-        if !self.generation_read {
-            // The answer to the cache generation read; a node without the cache has none.
-            if let Ok(Event::Metadata(MetadataEvent::CacheGeneration { generation })) =
-                result.event()
-            {
-                self.cache_generation = Some(generation);
-            }
-            self.generation_read = true;
-            return self.advance(None);
+        match self.answered(result) {
+            Err(error) if self.splits(&error) => self.split(),
+            turn => turn,
         }
-        self.advance(Some(result))
     }
 }
 
@@ -365,10 +367,38 @@ impl ProjectEventsOperation {
             fence: WriteFence::default(),
             journaled: BTreeSet::new(),
             current: None,
+            loaded: BTreeMap::new(),
+            loaded_events: 0,
+            loading: Vec::new(),
+            parts: None,
+            failed: None,
+            committed: false,
             tail: VecDeque::new(),
             finishing: None,
             generation_read: false,
         }
+    }
+
+    fn answered(&mut self, result: IoResult) -> ProjectTurn {
+        if self.max_skew_ms.is_none() {
+            // A node that never stored the setting keeps the default.
+            let stored = result
+                .value()?
+                .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_ref()).ok());
+            self.max_skew_ms = Some(stored.map_or(DEFAULT_SKEW_MS, u64::from_be_bytes));
+            return Ok(Next::Call(metadata_call(MetadataEffect::CacheGeneration)));
+        }
+        if !self.generation_read {
+            // The answer to the cache generation read; a node without the cache has none.
+            if let Ok(Event::Metadata(MetadataEvent::CacheGeneration { generation })) =
+                result.event()
+            {
+                self.cache_generation = Some(generation);
+            }
+            self.generation_read = true;
+            return self.advance(None);
+        }
+        self.advance(Some(result))
     }
 
     fn authored_here(&self, event: &MetadataEventRecord) -> bool {
@@ -381,6 +411,13 @@ impl ProjectEventsOperation {
 
     /// Runs the events' steps until one needs a call, then the tail.
     fn advance(&mut self, mut answer: Option<IoResult>) -> ProjectTurn {
+        if !self.loading.is_empty() {
+            let values = answer.take().ok_or(IoError::Unfinished)?.values()?;
+            self.loaded = std::mem::take(&mut self.loading)
+                .into_iter()
+                .zip(values)
+                .collect();
+        }
         loop {
             if let Some(finishing) = self.finishing.take() {
                 return match self.tail_answered(finishing, answer.take())? {
@@ -389,6 +426,12 @@ impl ProjectEventsOperation {
                 };
             }
             let Some(mut current) = self.current.take() else {
+                if self.loaded_events == 0
+                    && let Some(load) = self.load()
+                {
+                    return Ok(Next::Call(load));
+                }
+                self.loaded_events = self.loaded_events.saturating_sub(1);
                 let Some(event) = self.events.pop_front() else {
                     self.plan_tail();
                     return self.next_tail();
@@ -398,15 +441,103 @@ impl ProjectEventsOperation {
                 }
                 continue;
             };
-            match self.step(&mut current, answer.take())? {
+            let flow = match self.step(&mut current, answer.take()) {
+                Ok(flow) => flow,
+                Err(error) => {
+                    self.current = Some(current);
+                    return Err(error);
+                }
+            };
+            match flow {
                 Flow::Call(call) => {
                     self.current = Some(current);
-                    return Ok(Next::Call(call));
+                    match self.loaded_answer(&call) {
+                        Some(loaded) => answer = Some(loaded),
+                        None => return Ok(Next::Call(call)),
+                    }
                 }
                 Flow::Continue => self.current = Some(current),
                 Flow::EventDone => self.planned.push(current.event),
             }
         }
+    }
+
+    /// Reads the rows that the next events ask for at most, all in one call.
+    fn load(&mut self) -> Option<IoCall> {
+        self.loaded_events = self.events.len().min(PROJECTION_READ_EVENTS);
+        let max_skew_ms = self.max_skew_ms.unwrap_or(DEFAULT_SKEW_MS);
+        let rows: BTreeSet<Row> = (self.events.iter())
+            .take(self.loaded_events)
+            .filter(|event| !exceeds_clock_skew(event, self.now_ms, max_skew_ms))
+            .flat_map(|event| event_rows(event, self.now_ms))
+            .collect();
+        self.loading = rows.into_iter().collect();
+        (!self.loading.is_empty()).then(|| IoCall::Read(self.loading.clone()))
+    }
+
+    /// The answer to a read of one row that was loaded.
+    fn loaded_answer(&self, call: &IoCall) -> Option<IoResult> {
+        let IoCall::Read(rows) = call else {
+            return None;
+        };
+        let values = rows.iter().map(|row| self.loaded.get(row).cloned());
+        values.collect::<Option<Vec<_>>>().map(IoResult::Values)
+    }
+
+    /// Whether a failure may come from one document alone, so the others can go without it.
+    fn splits(&self, error: &MetadataProjectionError) -> bool {
+        let own = !matches!(error, MetadataProjectionError::Storage(error)
+            if *error != StorageError::TransactionConflict);
+        own && !self.committed && self.open_documents().len() > 1
+    }
+
+    /// The documents of the events that are not projected yet.
+    fn open_documents(&self) -> BTreeSet<Ulid> {
+        let current = self.current.iter().map(|current| &current.event);
+        (self.planned.iter().chain(current).chain(&self.events))
+            .map(|event| event.record.document_id)
+            .collect()
+    }
+
+    /// Projects each half of the open documents alone; a half that fails splits again. The
+    /// events of one document stay together, so none of them passes one that fails.
+    fn split(&mut self) -> ProjectTurn {
+        let documents = self.open_documents();
+        let half = documents.iter().nth(documents.len() / 2).copied();
+        let mut events = std::mem::take(&mut self.planned);
+        events.extend(self.current.take().map(|current| current.event));
+        events.extend(std::mem::take(&mut self.events));
+        let (first, later) = (events.into_iter())
+            .partition(|event| half.is_none_or(|half| event.record.document_id < half));
+        *self = Self {
+            max_skew_ms: self.max_skew_ms,
+            now_ms: self.now_ms,
+            started: true,
+            pending_retries: std::mem::take(&mut self.pending_retries),
+            parts: Some(vec![later, first]),
+            ..Self::new(Vec::new(), self.local_node)
+        };
+        self.next_part()
+    }
+
+    fn next_part(&mut self) -> ProjectTurn {
+        if let Some(events) = self.parts.as_mut().and_then(Vec::pop) {
+            let part = Self::new(events, self.local_node);
+            return Ok(Next::Call(IoCall::child(part)));
+        }
+        self.parts = None;
+        self.plan_tail();
+        self.next_tail()
+    }
+
+    fn part_ended(&mut self, result: IoResult) -> ProjectTurn {
+        match result.child::<usize, MetadataProjectionError>()? {
+            Ok(projected) => self.projected = self.projected.saturating_add(projected),
+            Err(error) => {
+                self.failed.get_or_insert(error);
+            }
+        }
+        self.next_part()
     }
 
     /// Plans every event again from the rows as they are now.
@@ -498,14 +629,16 @@ impl ProjectEventsOperation {
         let deleted = match (self.lifecycle_cache.get(&graph_iri), answer) {
             (Some(deleted), _) => *deleted,
             (None, None) => {
-                return Ok(Flow::Call(IoCall::child(GraphDeletedOperation::new(
-                    &graph_iri,
-                ))));
+                let key = graph_lifecycle_key(&graph_iri);
+                return Ok(Flow::Call(read_row(GRAPH_LIFECYCLE_KEYSPACE, key)));
             }
             (None, Some(result)) => {
-                let deleted = result
-                    .child::<bool, GraphDeletedError>()?
-                    .map_err(GraphDeletedError::into_error::<MetadataProjectionError>)?;
+                let lifecycle = result
+                    .value()?
+                    .map(|bytes| decode::<GraphLifecycleRecord>(&bytes));
+                let deleted = lifecycle
+                    .transpose()?
+                    .is_some_and(|record| record.is_deleted());
                 self.lifecycle_cache.insert(graph_iri, deleted);
                 deleted
             }
@@ -953,6 +1086,9 @@ impl ProjectEventsOperation {
 
     fn next_tail(&mut self) -> ProjectTurn {
         let Some(tail) = self.tail.pop_front() else {
+            if let Some(error) = self.failed.take() {
+                return Err(error);
+            }
             if !self.pending_retries.is_empty() {
                 return Err(MetadataProjectionError::ClockSkewDeferred {
                     deferred: self.pending_retries.len(),
@@ -1036,7 +1172,10 @@ impl ProjectEventsOperation {
                 {
                     return Ok(false);
                 }
-                committed => committed?,
+                committed => {
+                    committed?;
+                    self.committed = true;
+                }
             },
             Answer::Ignored => {
                 let _ = result.event();
@@ -1589,6 +1728,36 @@ impl ProjectionRunOperation {
     pub fn new(local_node: Option<NodeId>) -> Self {
         Self { local_node }
     }
+}
+
+/// The rows the steps of one event may read. A step that needs another one, such as the marker of
+/// an event authored here, still asks for it alone.
+fn event_rows(event: &MetadataEventRecord, now_ms: u64) -> Vec<Row> {
+    let document_id = event.record.document_id;
+    let mut rows = vec![
+        (
+            GRAPH_LIFECYCLE_KEYSPACE,
+            graph_lifecycle_key(&event.record.graph_iri),
+        ),
+        (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id)),
+        (
+            MATERIALIZATION_STATUS_KEYSPACE,
+            materialization_status_key(document_id),
+        ),
+        (
+            COMMIT_MESSAGE_KEYSPACE,
+            event_log_key(document_id, event.event_id),
+        ),
+        (
+            DOCUMENT_LIFECYCLE_KEYSPACE,
+            document_lifecycle_key(document_id),
+        ),
+    ];
+    if let Some(source) = SourceEvent::from_metadata(event, now_ms) {
+        let key = Key::from(source_key(&source.source));
+        rows.push((EVENT_JOURNAL_KEYSPACE, key));
+    }
+    rows
 }
 
 fn exceeds_clock_skew(event: &MetadataEventRecord, now_ms: u64, max_skew_ms: u64) -> bool {

@@ -3569,7 +3569,11 @@ async fn lookup_hides_private() {
     assert_eq!(
         found,
         serde_json::json!({
-            "matches": [{"document_id": document_id.to_string(), "origin": "imported"}],
+            "matches": [{
+                "document_id": document_id.to_string(),
+                "origin": "imported",
+                "pid": format!("https://w3id.org/aruna/{document_id}")
+            }],
             "incomplete": false
         })
     );

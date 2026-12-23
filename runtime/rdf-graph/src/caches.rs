@@ -220,8 +220,8 @@ impl VisibilityCache {
         now: Instant,
     ) {
         lifecycle.retain(|_, entry| entry.expires_at > now);
-        let protected_count = (lifecycle.keys())
-            .filter(|graph_iri| protected.contains(*graph_iri))
+        let protected_count = (protected.iter())
+            .filter(|graph_iri| lifecycle.contains_key(*graph_iri))
             .count();
         let available = REGISTRY_CANDIDATE_LIMIT.saturating_sub(protected.len());
         let remove_count = (lifecycle.len())
