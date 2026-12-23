@@ -253,7 +253,7 @@ mod operations {
     }
 
     fn deleted() -> IoResult {
-        child_result(Ok::<(), StoreError>(()))
+        child_result(Ok::<_, IoError>(true))
     }
 
     fn listed(config: RealmConfigDocument) -> IoResult {
@@ -325,8 +325,17 @@ mod operations {
             key_of(&task),
             task_key(ids.0, ids.1),
         ];
-        let keys = keys.map(|key| (PLUGIN_WORK_KEYSPACE, key));
-        let delete = Next::Call(IoCall::child(delete_rows(keys.into())));
+        let seen = encoded(&task);
+        let delete = HeldChange {
+            held: vec![(
+                PLUGIN_WORK_KEYSPACE,
+                keys[2].clone().into(),
+                Some(seen.into()),
+            )],
+            deletes: keys.map(|key| (PLUGIN_WORK_KEYSPACE, key.into())).into(),
+            writes: Vec::new(),
+        };
+        let delete = Next::Call(delete.into_call());
         let mut config = fixtures::config(&fixtures::install(), json!({}));
         config.installs.clear();
         let mut retire = RetireWork::new(&config, 5);
@@ -365,6 +374,7 @@ mod operations {
         retire.phase = RetirePhase::Cancel(
             Box::new(RetiredRow {
                 key: key_of(&dispatched()),
+                seen: encoded(&dispatched()).to_vec(),
                 install_id: fixtures::install().install_id,
                 row: dispatched(),
             }),

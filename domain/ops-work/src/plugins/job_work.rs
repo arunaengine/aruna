@@ -11,11 +11,13 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::PLUGIN_WORK_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::plugin_installs::{InstallState, PluginInstall};
+use aruna_core::rows::HeldChange;
 use aruna_core::structs::execution::job::family::{JobFamilyId, JobProjection, LogicalJobState};
 use aruna_core::structs::execution::job::identity::{JobId, RETENTION_MS};
 use aruna_core::structs::execution::job::input::{JobPayload, PluginWorkSpec};
 use aruna_core::structs::execution::job::local::{JobRecord, WorkspaceMode};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
+use aruna_core::types::Key;
 use aruna_core::user::id::UserId;
 use aruna_plugin_contract::calls::{ErrorKind, Field, HostError, JobStatus};
 use base64::Engine;
@@ -28,7 +30,7 @@ use super::grants::short_path;
 use super::held::ReplyShown;
 use super::host::steps::AdmitCall;
 use super::install::{config_answer, config_call};
-use super::rows::{Rows, StoreError, decode, delete_rows, read_call, scan_rows, values};
+use super::rows::{Rows, StoreError, decode, read_call, scan_rows, values};
 use super::submit::{PrepareWork, PreparedWork, WORK_ACTIVE, WorkRequest};
 use super::task::cancel::CancelTask;
 use super::unavailable;
@@ -458,6 +460,8 @@ impl Operation for SettleWork {
 #[derive(Debug, PartialEq)]
 struct RetiredRow {
     key: Vec<u8>,
+    /// The row as it is stored; it goes only while it still is.
+    seen: Vec<u8>,
     install_id: Ulid,
     row: WorkRow,
 }
@@ -482,7 +486,7 @@ pub struct RetireWork {
     kept: Vec<Ulid>,
     now_ms: u64,
     rows: VecDeque<(Vec<u8>, Vec<u8>)>,
-    dropped: Vec<[Vec<u8>; 4]>,
+    dropped: HeldChange,
     phase: RetirePhase,
 }
 
@@ -493,14 +497,19 @@ impl RetireWork {
             kept: kept_installs(config),
             now_ms,
             rows: VecDeque::new(),
-            dropped: Vec::new(),
+            dropped: HeldChange::default(),
             phase: RetirePhase::Scan,
         }
     }
 
     fn drop_row(&mut self, item: RetiredRow) {
+        let (key, seen) = (item.key.clone().into(), item.seen.into());
         let keys = work_keys(item.install_id, item.row.work_id, item.key);
-        self.dropped.push(keys);
+        let rows = keys.map(|key| (PLUGIN_WORK_KEYSPACE, Key::from(key)));
+        self.dropped
+            .held
+            .push((PLUGIN_WORK_KEYSPACE, key, Some(seen)));
+        self.dropped.deletes.extend(rows);
     }
 
     /// Reads the job of a row that still names one; a row without a live job goes.
@@ -530,6 +539,7 @@ impl RetireWork {
             }
             let item = RetiredRow {
                 key,
+                seen: value,
                 install_id,
                 row,
             };
@@ -543,9 +553,8 @@ impl RetireWork {
             }
         }
         let dropped = std::mem::take(&mut self.dropped);
-        self.phase = RetirePhase::Delete(dropped.len());
-        let keys = (dropped.into_iter().flatten()).map(|key| (PLUGIN_WORK_KEYSPACE, key));
-        Ok(Next::Call(IoCall::child(delete_rows(keys.collect()))))
+        self.phase = RetirePhase::Delete(dropped.held.len());
+        Ok(Next::Call(dropped.into_call()))
     }
 }
 
@@ -618,9 +627,10 @@ impl Operation for RetireWork {
                 result.child::<Option<WorkRow>, StoreError>()??;
                 self.advance()
             }
+            // After a change by a dispatch the next pass looks at all of them again.
             RetirePhase::Delete(count) => {
-                result.child::<(), StoreError>()??;
-                Ok(Next::Done(count))
+                let dropped = result.child::<bool, IoError>()??;
+                Ok(Next::Done(if dropped { count } else { 0 }))
             }
         }
     }
