@@ -589,6 +589,218 @@ class Realm:
     def forget_work(self):
         self.tallies = {}
 
+    def await_all(self, halted):
+        """Waits until every document reached all its holders; returns how long that took and what
+        still waited at the end of the longest time."""
+        expected = [0] * len(self.holders)
+        for answer in self.ask_all({"do": "created"}):
+            expected = [total + shard[0] for total, shard in zip(expected, answer["shards"])]
+        told, before, changed = time.time(), None, time.time()
+        while True:
+            stats = self.read_stats()
+            held = [answer["shards"] for answer in self.ask_all({"do": "held"})]
+            missing = sum(
+                max(expected[shard] - held[holder][shard], 0)
+                for shard, holders in enumerate(self.holders)
+                for holder in holders
+            )
+            unseen = sum(node["unseen"] for node in stats["nodes"])
+            waiting = {"copies": missing, "samples": unseen, **stats["queues"]}
+            waiting = {name: count for name, count in waiting.items() if count}
+            seconds = round(time.time() - halted, 1)
+            if waiting != before:
+                before, changed = waiting, time.time()
+            if not waiting or seconds > DRAIN_SECONDS or time.time() - changed > STILL_SECONDS:
+                return seconds, waiting
+            if time.time() - told > 5:
+                told = time.time()
+                progress(f"{seconds} s after the load still waiting: {waiting}")
+            time.sleep(0.3)
+
+    def check_copies(self, stands_still):
+        """Compares all copies; a copy that is still on its way gets a few more seconds."""
+        for _ in range(1 if stands_still else 6):
+            check = self.compare_copies(STILL_SECONDS if stands_still else CHECK_SECONDS)
+            if not check["problems"]:
+                break
+            time.sleep(2)
+        return check
+
+    def compare_copies(self, timeout=CHECK_SECONDS):
+        created = [answer["shards"] for answer in self.ask_all({"do": "created"})]
+        copies = self.ask_all({"do": "copies"}, timeout)
+        problems, documents, elsewhere = [], 0, 0
+        for shard, holders in enumerate(self.holders):
+            count = sum(node[shard][0] for node in created)
+            events = sum(int(node[shard][1], 16) for node in created) % (1 << 128)
+            documents += count
+            contents = set()
+            for index, answer in enumerate(copies):
+                full, seen, content, bare = answer["shards"][shard]
+                if index not in holders:
+                    elsewhere += full + bare
+                    continue
+                contents.add(content)
+                if full != count:
+                    problems.append(f"shard {shard}: node {index} has {full} of {count} documents, {bare} without content")
+                elif int(seen, 16) != events:
+                    problems.append(f"shard {shard}: node {index} lacks the last event of some documents")
+            if len(contents) > 1:
+                problems.append(f"shard {shard}: its holders have different content: {self.name_differing(shard, holders)}")
+        for index, answer in enumerate(copies):
+            readable = sum(shard[0] for shard in answer["shards"])
+            if answer["found"] != readable:
+                problems.append(f"node {index} finds {answer['found']} of {readable} documents by text")
+        full = [sum(shard[0] for shard in answer["shards"]) for answer in copies]
+        return {"documents": documents, "full_copies": full, "elsewhere": elsewhere, "problems": problems}
+
+    def name_differing(self, shard, holders):
+        listed = [self.nodes[holder].ask({"do": "shard", "shard": shard})["documents"] for holder in holders]
+        names = set().union(*listed)
+        differing = sorted(name for name in names if len({documents.get(name) for documents in listed}) > 1)
+        return f"{len(differing)} documents, for example {' '.join(differing[:3])}"
+
+    def describe(self, rate, window, left):
+        """What the steady time showed."""
+        first, last = window[0], window[-1]
+        seconds = last["at"] - first["at"]
+        documents = last["created"] - first["created"]
+        written = documents + last["updated"] - first["updated"]
+        per_document = max(written, 1)
+        edge = max(1, min(EDGE_SECONDS, len(window) // 3))
+        rates = {"documents": written / seconds}
+        stored = written * self.copies / seconds
+        growth = {
+            name: mean(stats["queues"].get(name, 0) for stats in window[-edge:])
+            - mean(stats["queues"].get(name, 0) for stats in window[:edge])
+            for name in sorted(set().union(*(stats["queues"] for stats in window)))
+        }
+        behind = [stats["lag"] + stats["late"] for stats in window]
+        lag_growth = mean(behind[-edge:]) - mean(behind[:edge])
+        apart = max(seconds * (1 - edge / len(window)), 1)
+        reasons = [name for name, rows in growth.items() if rows > GROWTH_SECONDS * stored]
+        if lag_growth > GROWTH_SECONDS or behind[-1] > STOP_LAG:
+            reasons.append("time until visible")
+        if rates["documents"] < 0.97 * rate:
+            reasons.append("creates behind the rate")
+        nodes = [self.describe_node(index, first, last, seconds, per_document) for index in range(len(self.nodes))]
+        hosts = {name: self.describe_host(node, first, last, seconds, per_document) for name, node in self.keepers.items()}
+        processor = sum(node["processor_seconds"] for node in nodes)
+        return {
+            "label": self.options.label,
+            "time": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
+            **self.settings,
+            "durability": self.nodes[0].hello["durability"],
+            "threads": self.options.threads,
+            "copies": self.copies,
+            "rate": round(rate, 1),
+            "bounded": not reasons,
+            "growing": reasons,
+            "keeps_up": round(written / seconds * max(1 - max(lag_growth, 0) / apart, 0.2), 1),
+            "steady_seconds": round(seconds, 1),
+            "created_per_second": round(documents / seconds, 1),
+            "written_per_second": round(written / seconds, 1),
+            "stored_per_node": round(stored / len(self.nodes), 1),
+            "processor_ms": round(processor * 1000 / per_document, 3),
+            "processor_ms_copy": round(processor * 1000 / per_document / self.copies, 3),
+            "network_bytes": round(sum(host["sent_bytes"] for host in hosts.values())),
+            "written_bytes": round(sum(node["disk_bytes"] for node in nodes)),
+            "largest_queues": {
+                name: max(stats["queues"].get(name, 0) for stats in window) for name in growth
+            },
+            "queue_growth": {name: round(rows) for name, rows in growth.items()},
+            "lag": [round(first["lag"], 2), round(max(stats["lag"] for stats in window), 2), round(last["lag"], 2)],
+            "unstarted": left,
+            "work": {kind: describe_tally(tally) for kind, tally in self.tallies.items()},
+            "errors": sum(sum(tally["errors"].values()) for tally in self.tallies.values()),
+            "per_node": nodes,
+            "hosts": hosts,
+            "shards_led": [sum(holders[:1] == [index] for holders in self.holders) for index in range(len(self.nodes))],
+            "shards_held": [sum(index in holders for holders in self.holders) for index in range(len(self.nodes))],
+            "series": self.series,
+        }
+
+    def describe_node(self, index, first, last, seconds, documents):
+        node = self.nodes[index]
+        before, after = first["nodes"][index], last["nodes"][index]
+        spent = {
+            name: after["threads"][name] - before["threads"].get(name, 0)
+            for name in after["threads"]
+        }
+        groups = collections.Counter()
+        for name, used in spent.items():
+            groups[thread_group(name)] += used
+        busiest = max(spent, key=spent.get, default=":")
+        written = file_bytes(after["files"]) - file_bytes(before["files"])
+        return {
+            "host": node.host.name,
+            "cpus": ",".join(map(str, node.cpus)),
+            "processor_seconds": round(after["processor"] - before["processor"], 2),
+            "busy_threads": round((after["processor"] - before["processor"]) / seconds, 2),
+            "busiest_thread": [thread_group(busiest), round(spent.get(busiest, 0) / seconds, 2)],
+            "thread_groups": {name: round(used / seconds, 2) for name, used in groups.most_common(12)},
+            "memory_mb": after["memory"] // 1024,
+            "disk_bytes": written / documents,
+        }
+
+    def describe_host(self, keeper, first, last, seconds, documents):
+        index = self.nodes.index(keeper)
+        before, after = first["nodes"][index]["host"], last["nodes"][index]["host"]
+        own = sum(
+            last["nodes"][place]["processor"] - first["nodes"][place]["processor"]
+            for place, node in enumerate(self.nodes)
+            if node.host is keeper.host
+        )
+        busy = (host_busy(after["stat"]) - host_busy(before["stat"])) / 100
+        disk = keeper.host.facts["device"]
+        return {
+            **keeper.host.facts,
+            "other_threads": round(max(busy - own, 0) / seconds, 1),
+            "sent_bytes": (sent_bytes(after["net"]) - sent_bytes(before["net"])) / documents,
+            "disk_busy": round((disk_busy(after["disk"], disk) - disk_busy(before["disk"], disk)) / seconds / 10, 1),
+        }
+
+    def count_rows(self, documents):
+        """Rows and bytes of one copy of a document at rest, from the first node and its copies."""
+        answer = self.nodes[0].ask({"do": "rows"}, timeout=600)
+        spaces = {
+            name: [round(rows / documents, 2), round(size / documents)]
+            for name, (rows, size) in answer["spaces"].items()
+            if rows / documents >= 0.01
+        }
+        node = self.nodes[0]
+        used = int(node.host.output(f"du -sB1 {shlex.quote(node.host.folder)}/{node.name}").split()[0])
+        return {
+            "disk_per_copy": round(used / documents),
+            "rows_per_copy": round(sum(rows for rows, _ in answer["spaces"].values()) / documents, 1),
+            "bytes_per_copy": round(sum(size for _, size in answer["spaces"].values()) / documents),
+            "keyspaces": spaces,
+        }
+
+    def latencies(self, window):
+        """Milliseconds from the start of a create in the steady time until its last holder had it."""
+        started, read, found = {}, collections.defaultdict(list), collections.defaultdict(list)
+        for node, answer in zip(self.nodes, self.ask_all({"do": "seen"})):
+            for name, begun, _ in answer["started"] or []:
+                started[name] = begun - node.offset
+            for name, read_at, found_at in answer["seen"]:
+                read[name].append(read_at - node.offset)
+                found[name].append(found_at - node.offset)
+        low, high = window[0]["at"] * 1e9, window[-1]["at"] * 1e9
+        steady = [name for name, at in started.items() if low <= at < high]
+        complete = [name for name in steady if len(found[name]) == self.copies]
+        visible = sorted((max(found[name]) - started[name]) / 1e6 for name in complete)
+        readable = sorted((max(read[name]) - started[name]) / 1e6 for name in complete)
+        return {
+            "samples": len(steady),
+            "unseen": sum(len(found[name]) != self.copies for name in started),
+            "readable_p50": percentile(readable, 50),
+            "readable_p99": percentile(readable, 99),
+            "visible_p50": percentile(visible, 50),
+            "visible_p99": percentile(visible, 99),
+            "clock_error_ms": round(self.error_ms, 1),
+        }
+
 
 def prepare_binary(options):
     """Builds the node program, or takes the given one, and returns it with its revision."""
