@@ -17,7 +17,7 @@ use super::{
     CommitFinishOperation, CompletedMaterializationJob, FinishedMaterializationJob, GroupJobs,
     GroupJobsOperation, JobGroupOperation, MATERIALIZATION_PAGE_SIZE,
     MaterializationBatchOperation, MaterializationGroupOutcome, MaterializationTurn,
-    MetadataDrainResult, MetadataMaterializationError, NextTimerOperation,
+    MetadataDrainResult, MetadataMaterializationError, NextTimerOperation, Opened,
     ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, event_read, graph_call, sidecar_read,
     status_read,
 };
@@ -421,7 +421,7 @@ fn commit_writes_first() {
         commit.next(IoResult::Done),
         Ok(Next::Call(IoCall::Delete(_)))
     ));
-    assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(())));
+    assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(Vec::new())));
     let conflict = Error::from(IoError::Conflict);
     assert!(CommitFinishOperation::is_conflict(&conflict));
 }
@@ -717,7 +717,7 @@ fn armed(
 #[test]
 fn batch_arms_drains() {
     let mut batch = finishing();
-    let turn = batch.next(child(Ok::<(), Error>(())));
+    let turn = batch.next(child(Ok::<Opened, Error>(Vec::new())));
     let armed = armed(&mut batch, turn);
     let result = drain_result(batch.next(armed));
     assert_eq!(result.processed, 1);

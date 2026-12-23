@@ -12,9 +12,9 @@ use aruna_core::effects::{Effect, EffectGroup, GroupForm};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::{Event, GroupEvent, GroupResult};
 use aruna_core::keyspaces::{
-    CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE,
-    MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
-    MATERIALIZATION_STATUS_KEYSPACE,
+    CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE,
+    DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE,
+    MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
 };
 use aruna_core::metadata::{
     DeadLetterRecord, MaterializationState, MaterializationStatusRecord, MetadataEffect,
@@ -26,8 +26,9 @@ use aruna_core::repository::link::{link_change_entry, schedule_drain};
 use aruna_core::storage_entries::{
     capture_key, dead_letter_entry, dead_letter_key, document_job_entry, document_job_key,
     document_job_prefix, event_log_key, materialization_job_entry, materialization_status_entry,
-    materialization_status_key,
+    materialization_status_key, metadata_document_key, registry_write_entries,
 };
+use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::task::TaskEvent;
 use aruna_core::telemetry::duration_ms;
 use aruna_core::types::{Key, Value};
@@ -218,6 +219,8 @@ enum BatchStage {
     Scan,
     Groups,
     Commit,
+    /// Caches the rows a finish opened to more readers.
+    Cache,
     Timer,
     Captures,
 }
@@ -256,11 +259,22 @@ impl Operation for MaterializationBatchOperation {
                 }
                 self.finish()
             }
-            BatchStage::Commit => match result.child::<(), MetadataMaterializationError>() {
-                Ok(Ok(())) => self.finish(),
+            BatchStage::Commit => match result.child::<Opened, MetadataMaterializationError>() {
+                Ok(Ok(opened)) if opened.is_empty() => self.finish(),
+                Ok(Ok(records)) => {
+                    self.stage = BatchStage::Cache;
+                    let generation = None;
+                    let cache = MetadataEffect::CacheRecords {
+                        records,
+                        generation,
+                    };
+                    Ok(Next::Call(metadata_call(cache)))
+                }
                 Ok(Err(error)) => self.finish_failed(error),
                 Err(error) => self.finish_failed(error.into()),
             },
+            // A cache that missed the rows refills from storage.
+            BatchStage::Cache => self.finish(),
             BatchStage::Timer => {
                 match result.event() {
                     Ok(Event::Task(TaskEvent::Error { message, .. })) => {
@@ -468,6 +482,8 @@ struct CompletedMaterializationJob {
     validation_write: Option<(&'static str, ByteView, ByteView)>,
     /// A merge renders the whole merged graph, so its raw state stays valid under a newer status.
     merge: bool,
+    /// Whether everybody may read the document with this graph.
+    public: bool,
     /// The capture mark the job wrote; the finish that stores the graph marks it ready.
     capture: Option<CaptureMark>,
 }
@@ -484,12 +500,16 @@ impl CompletedMaterializationJob {
             raw_state_write: None,
             validation_write: None,
             merge: false,
+            public: false,
             capture: None,
         }
     }
 }
 
 type Status = MaterializationStatusRecord;
+
+/// The registry rows a finish opened to more readers.
+type Opened = Vec<MetadataRegistryRecord>;
 
 /// The outcome of one job attempt, resolved together in the per-batch finish
 /// transaction so a batch of failures costs one transaction, not one each.
@@ -544,6 +564,7 @@ fn elapsed(started_ms: u64, now_ms: u64) -> Duration {
 struct FinishPlan {
     writes: Vec<(&'static str, ByteView, ByteView)>,
     deletes: Vec<(&'static str, ByteView)>,
+    opened: Opened,
 }
 
 /// The rows a finish chunk writes and deletes, judged against the statuses read before it,
@@ -551,6 +572,7 @@ struct FinishPlan {
 fn plan_rows(
     finished: Vec<FinishedMaterializationJob>,
     snapshot: &HashMap<Ulid, Status>,
+    records: &HashMap<Ulid, MetadataRegistryRecord>,
     parked: &HashMap<(Ulid, Ulid), DeadLetterRecord>,
     (now_ms, mut sequences): (u64, HashMap<Ulid, u64>),
 ) -> Result<(FinishPlan, Vec<Ulid>), MetadataMaterializationError> {
@@ -576,6 +598,21 @@ fn plan_rows(
                     ready = newer.then_some(status.document_id);
                     if should_write_final(current, &status) {
                         ready = Some(status.document_id);
+                        let record = records.get(&status.document_id);
+                        // Only the graph of the newest event lets in the readers it names.
+                        if job.public
+                            && let Some(record) = record.filter(|record| {
+                                !record.public && record.last_event_id == status.event_id
+                            })
+                        {
+                            let public = true;
+                            let record = MetadataRegistryRecord {
+                                public,
+                                ..record.clone()
+                            };
+                            plan.writes.extend(registry_write_entries(&record)?);
+                            plan.opened.push(record);
+                        }
                         superseding.insert(status.document_id, status.event_id);
                         plan.writes.extend(job.iri_index_writes);
                         plan.deletes.extend(job.link_deletes);
@@ -723,6 +760,8 @@ enum CommitStage {
 struct CommitFinishOperation {
     finished: Vec<FinishedMaterializationJob>,
     documents: BTreeSet<Ulid>,
+    /// The documents everybody may read once their graph is there.
+    public: BTreeSet<Ulid>,
     parked: BTreeSet<(Ulid, Ulid)>,
     /// The documents of jobs that hold a capture.
     captures: BTreeSet<Ulid>,
@@ -732,7 +771,7 @@ struct CommitFinishOperation {
 }
 
 impl Operation for CommitFinishOperation {
-    type Output = ();
+    type Output = Opened;
     type Error = MetadataMaterializationError;
 
     fn transaction(&self) -> TransactionMode {
@@ -743,11 +782,13 @@ impl Operation for CommitFinishOperation {
         self.now_ms = now_ms;
     }
 
-    fn first(&mut self) -> MaterializationTurn<()> {
+    fn first(&mut self) -> MaterializationTurn<Opened> {
         let statuses = self
             .documents
             .iter()
             .map(|document_id| status_read(*document_id));
+        let records = (self.public.iter())
+            .map(|document_id| (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(*document_id)));
         let dead_letters = (self.parked.iter()).map(|(document_id, event_id)| {
             let key = dead_letter_key(*document_id, *event_id);
             (DEAD_LETTER_KEYSPACE, key)
@@ -756,14 +797,15 @@ impl Operation for CommitFinishOperation {
             let key = ByteView::from(document_id.to_bytes().to_vec());
             (CAPTURE_SEQUENCE_KEYSPACE, key)
         });
-        let reads: Vec<_> = statuses.chain(dead_letters).chain(sequences).collect();
+        let guards = statuses.chain(records);
+        let reads: Vec<_> = guards.chain(dead_letters).chain(sequences).collect();
         if reads.is_empty() {
             return self.plan(Vec::new());
         }
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
-    fn next(&mut self, result: IoResult) -> MaterializationTurn<()> {
+    fn next(&mut self, result: IoResult) -> MaterializationTurn<Opened> {
         match self.stage {
             CommitStage::Read => self.plan(result.values()?),
             CommitStage::Written => {
@@ -772,7 +814,7 @@ impl Operation for CommitFinishOperation {
             }
             CommitStage::Deleted => {
                 result.done()?;
-                Ok(Next::Done(()))
+                Ok(Next::Done(std::mem::take(&mut self.plan.opened)))
             }
         }
     }
@@ -781,6 +823,12 @@ impl Operation for CommitFinishOperation {
 impl CommitFinishOperation {
     fn new(finished: Vec<FinishedMaterializationJob>) -> Self {
         let documents = finished.iter().map(finished_document_id).collect();
+        let public = (finished.iter())
+            .filter(|finished| {
+                matches!(finished, FinishedMaterializationJob::Completed(job) if job.public)
+            })
+            .map(finished_document_id)
+            .collect();
         let parked = (finished.iter())
             .filter_map(|finished| match finished {
                 FinishedMaterializationJob::Parked { job, .. } => {
@@ -800,6 +848,7 @@ impl CommitFinishOperation {
         Self {
             finished,
             documents,
+            public,
             parked,
             captures,
             now_ms: 0,
@@ -808,12 +857,19 @@ impl CommitFinishOperation {
         }
     }
 
-    fn plan(&mut self, values: Vec<Option<Value>>) -> MaterializationTurn<()> {
+    fn plan(&mut self, values: Vec<Option<Value>>) -> MaterializationTurn<Opened> {
         let mut values = values.into_iter();
         let mut snapshot = HashMap::new();
         for (document_id, value) in self.documents.iter().zip(values.by_ref()) {
             if let Some(status) = decode_status(value)? {
                 snapshot.insert(*document_id, status);
+            }
+        }
+        let mut records = HashMap::new();
+        for (document_id, value) in self.public.iter().zip(values.by_ref()) {
+            let record = value.map(|value| postcard::from_bytes(&value)).transpose();
+            if let Some(record) = record.map_err(ConversionError::from)? {
+                records.insert(*document_id, record);
             }
         }
         let mut parked = HashMap::new();
@@ -830,7 +886,7 @@ impl CommitFinishOperation {
         }
         let finished = std::mem::take(&mut self.finished);
         let counted = (self.now_ms, sequences);
-        let (mut plan, superseding) = plan_rows(finished, &snapshot, &parked, counted)?;
+        let (mut plan, superseding) = plan_rows(finished, &snapshot, &records, &parked, counted)?;
         // Linked repositories learn of the change in the same commit as the new status.
         let changes = superseding
             .into_iter()
@@ -845,10 +901,10 @@ impl CommitFinishOperation {
         Ok(Next::Call(IoCall::Write(writes)))
     }
 
-    fn delete(&mut self) -> MaterializationTurn<()> {
+    fn delete(&mut self) -> MaterializationTurn<Opened> {
         let deletes = std::mem::take(&mut self.plan.deletes);
         if deletes.is_empty() {
-            return Ok(Next::Done(()));
+            return Ok(Next::Done(std::mem::take(&mut self.plan.opened)));
         }
         self.stage = CommitStage::Deleted;
         Ok(Next::Call(IoCall::Delete(deletes)))

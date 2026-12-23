@@ -117,7 +117,8 @@ async fn finish_chunk(
     chunk: Vec<FinishedMaterializationJob>,
 ) -> Result<(), MetadataMaterializationError> {
     let build = move || CommitFinishOperation::new(chunk.clone());
-    drive_retry(build, context, b"materialization-finish").await
+    let finished = drive_retry(build, context, b"materialization-finish").await;
+    finished.map(|_| ())
 }
 
 /// Steps one finish commit against `storage` and writes `racing` inside its transaction,
@@ -140,7 +141,7 @@ async fn finish_racing(
         }
         effects = run.step(storage.send_storage_effect(effect).await);
     }
-    run.finish()
+    run.finish().map(|_| ())
 }
 
 async fn stored_status(storage: &StorageHandle, document_id: Ulid) -> Option<Status> {
@@ -1623,6 +1624,7 @@ async fn finish_keeps_newer() {
             raw_state_write: None,
             validation_write: None,
             merge: false,
+            public: false,
             capture: None,
         },
     )];
@@ -1733,6 +1735,7 @@ async fn finish_not_regress() {
                 )),
                 validation_write: None,
                 merge: false,
+                public: false,
                 capture: None,
             },
         )],
@@ -1819,6 +1822,7 @@ async fn finish_stores_merge() {
         )),
         validation_write: None,
         merge: true,
+        public: false,
         capture: Some(CaptureMark {
             event_id: late_event.event_id,
             jsonld: "{}".to_string(),
@@ -1921,6 +1925,7 @@ async fn late_merges_chain() {
                 raw_state_write: Some(plan.state_write),
                 validation_write: None,
                 merge: true,
+                public: false,
                 capture: None,
             },
         ));
@@ -2108,6 +2113,7 @@ async fn supersedes_prior_rows() {
             )),
             validation_write: None,
             merge: false,
+            public: false,
             capture: None,
         }
     };
