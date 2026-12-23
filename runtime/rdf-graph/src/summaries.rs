@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,8 +20,8 @@ pub(crate) const SUMMARY_CACHE_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const SUMMARY_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// RO-Crate summary cache keyed by `(graph_iri, cursor)`, where the cursor is
-/// the document's `last_event_id`. A replicated cursor can lead the local graph
-/// content, so document sync invalidates and the TTL bounds what it misses.
+/// the document's `last_event_id`. A write may change the content under one
+/// cursor, so it removes the summary and what readers of the old content render.
 pub(crate) struct MetadataSummaryCache {
     state: Mutex<SummaryCacheState>,
     ttl: Duration,
@@ -30,6 +31,18 @@ pub(crate) struct MetadataSummaryCache {
 struct SummaryCacheState {
     entries: LruCache<String, SummaryEntry>,
     bytes: usize,
+    /// The newest render of each graph that its reader has not checked yet.
+    renders: LruCache<String, Render>,
+    /// Counts the renders, so that no two have the same number.
+    rendered: u64,
+}
+
+/// A summary being read since no write changed its graph.
+struct Render {
+    number: u64,
+    cursor: Ulid,
+    /// The digest of the text once it is there.
+    digest: Option<u64>,
 }
 
 struct SummaryEntry {
@@ -45,6 +58,8 @@ impl MetadataSummaryCache {
             state: Mutex::new(SummaryCacheState {
                 entries: LruCache::new(capacity),
                 bytes: 0,
+                renders: LruCache::new(capacity),
+                rendered: 0,
             }),
             ttl,
             max_bytes,
@@ -65,12 +80,51 @@ impl MetadataSummaryCache {
         (entry.cursor == cursor).then(|| entry.summary.clone())
     }
 
-    pub(crate) fn insert(&self, graph_iri: &str, cursor: Ulid, summary: &str, now: Instant) {
+    /// Notes before a summary is read which cursor it is read for, and answers its number.
+    pub(crate) fn begin(&self, graph_iri: &str, cursor: Ulid) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
+        state.rendered += 1;
+        let render = Render {
+            number: state.rendered,
+            cursor,
+            digest: None,
+        };
+        let number = render.number;
+        state.renders.put(graph_iri.to_string(), render);
+        number
+    }
+
+    /// The text that the read `number` answered.
+    pub(crate) fn finish(&self, graph_iri: &str, number: u64, summary: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
+        let render = state.renders.get_mut(graph_iri);
+        if let Some(render) = render.filter(|render| render.number == number) {
+            render.digest = Some(digest_of(summary));
+        }
+    }
+
+    /// Caches a summary its reader checked, unless a write changed the graph since it was read.
+    pub(crate) fn keep(&self, graph_iri: &str, cursor: Ulid, summary: &str, now: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
+        let read = (cursor, Some(digest_of(summary)));
+        let render = state.renders.peek(graph_iri);
+        if render.is_some_and(|render| (render.cursor, render.digest) == read) {
+            state.renders.pop(graph_iri);
+            self.store(&mut state, graph_iri, (cursor, summary), now);
+        }
+    }
+
+    fn store(
+        &self,
+        state: &mut SummaryCacheState,
+        graph_iri: &str,
+        (cursor, summary): (Ulid, &str),
+        now: Instant,
+    ) {
         let size = entry_size(graph_iri, summary);
         if size > self.max_bytes {
             return;
         }
-        let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
         let entry = SummaryEntry {
             cursor,
             summary: Arc::from(summary),
@@ -92,13 +146,31 @@ impl MetadataSummaryCache {
         }
     }
 
+    /// Forgets the summary of a graph a write changed, and any read of it that still runs.
     pub(crate) fn remove(&self, graph_iri: &str) {
         let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
+        state.renders.pop(graph_iri);
         if let Some(removed) = state.entries.pop(graph_iri) {
             state.bytes = state
                 .bytes
                 .saturating_sub(entry_size(graph_iri, &removed.summary));
         }
+    }
+
+    /// Forgets everything after a write that does not tell which graphs it changed.
+    pub(crate) fn clear(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
+        state.renders.clear();
+        state.entries.clear();
+        state.bytes = 0;
+    }
+
+    /// Caches a summary as a read of the graph does.
+    #[cfg(test)]
+    fn insert(&self, graph_iri: &str, cursor: Ulid, summary: &str, now: Instant) {
+        let number = self.begin(graph_iri, cursor);
+        self.finish(graph_iri, number, summary);
+        self.keep(graph_iri, cursor, summary, now);
     }
 
     #[cfg(test)]
@@ -109,6 +181,12 @@ impl MetadataSummaryCache {
             .entries
             .len()
     }
+}
+
+fn digest_of(summary: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    summary.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn entry_size(graph_iri: &str, summary: &str) -> usize {
@@ -221,6 +299,30 @@ mod pure_tests {
         cache.insert("c", cursor, &"z".repeat(20), now);
         assert!(cache.get("c", cursor, now).is_some());
         assert!(cache.get("b", cursor, now).is_some());
+    }
+
+    #[test]
+    fn late_reads_dropped() {
+        // A reader that began before a write, or before another reader, keeps nothing stale.
+        let cache = cache(4, 1024);
+        let cursor = Ulid::from_parts(9, 9);
+        let now = Instant::now();
+        let old = cache.begin("a", cursor);
+        cache.remove("a");
+        cache.finish("a", old, "old");
+        cache.keep("a", cursor, "old", now);
+        assert!(cache.get("a", cursor, now).is_none());
+
+        let old = cache.begin("a", cursor);
+        let new = cache.begin("a", cursor);
+        cache.finish("a", old, "old");
+        cache.finish("a", new, "new");
+        cache.keep("a", cursor, "old", now);
+        assert!(cache.get("a", cursor, now).is_none());
+        cache.keep("a", cursor, "new", now);
+        assert_eq!(cache.get("a", cursor, now).as_deref(), Some("new"));
+        cache.clear();
+        assert!(cache.get("a", cursor, now).is_none());
     }
 
     #[test]
