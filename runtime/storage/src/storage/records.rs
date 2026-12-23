@@ -401,7 +401,7 @@ fn read_row(store: &Store, txn: Option<&Txn>, key_space: &str, key: ByteView) ->
     let value = match txn {
         Some(Txn::Read(snapshot)) => snapshot.get(keyspace, &key),
         Some(Txn::Write(txn)) => txn.get(keyspace, &key),
-        None => return store_read(store, keyspace, key),
+        None => return store_read(keyspace, key),
     };
     match value {
         Ok(value) => StorageEvent::ReadResult { key, value },
