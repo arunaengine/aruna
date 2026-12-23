@@ -362,6 +362,11 @@ impl InboundEventHandler for OperationsInboundHandler {
     async fn handle_evicted_documents(&self, documents: Vec<DocumentEvictedDocument>) -> bool {
         reemit_evicted_documents(self.context.as_ref(), documents).await
     }
+
+    async fn handle_fetched_topics(&self, topics: Vec<irokle::TopicId>) {
+        self.document_sync_reconcile
+            .trigger(self.context.clone(), topics);
+    }
 }
 
 // Coalesces concurrent inbound reconcile triggers: one run in flight, all

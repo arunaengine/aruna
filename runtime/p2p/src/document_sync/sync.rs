@@ -8,7 +8,7 @@ use super::cursor::{
     finish_batch_sync, peer_endpoint_addr, remove_cursor, summary_is_empty,
 };
 use super::{
-    DocumentSyncService, PEER_SYNC_TIMEOUT, PeerSelection, SHARD_PROBE_CONCURRENCY,
+    DocumentSyncService, FetchedTopics, PEER_SYNC_TIMEOUT, PeerSelection, SHARD_PROBE_CONCURRENCY,
     ShardGenesisProbe, node_to_peer, select_sync_peers,
 };
 use crate::error::{NetError, Result};
@@ -29,6 +29,12 @@ use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 impl DocumentSyncService {
+    /// Takes the receiver of the topics that syncs of this node fetched events for. Later calls
+    /// return `None`.
+    pub(crate) fn take_fetched_topics(&self) -> Option<FetchedTopics> {
+        self.fetched_rx.lock().take()
+    }
+
     pub async fn sync_with_peers(
         &self,
         topic_id: ::irokle::TopicId,
