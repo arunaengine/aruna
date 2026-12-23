@@ -64,6 +64,7 @@ use crate::metadata::repository::metadata_audit_key;
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::METADATA_AUDIT_KEYSPACE;
+use aruna_core::metadata::MetadataEventRecord;
 use aruna_core::metadata::protocol::PersistentIdResolution;
 use aruna_core::storage_entries::{
     create_acceptance_entry, delete_projection_entry, pending_projection_entry,
@@ -215,15 +216,18 @@ async fn change_rows(
     }
 }
 
-// A landing read finds no document, then its projection lands and drops its marker: wherever
-// that happens between two reads, the live document is never answered as gone.
-#[tokio::test]
-async fn projection_races_landing() {
-    let id = Ulid::from_bytes([13; 16]);
+const DOCUMENT: Ulid = Ulid::from_bytes([13; 16]);
+
+/// The event of [`DOCUMENT`], and its active mapping with the rows that store it.
+fn minted_document() -> (
+    MetadataEventRecord,
+    PersistentIdMapping,
+    Vec<TransitionEntry>,
+) {
     let mut event = crate::metadata::raw_revision::tests::test_event(Ulid::from_bytes([1; 16]), 1);
-    event.record = record(id);
+    event.record = record(DOCUMENT);
     let mut mapping = PersistentIdMapping::requested(
-        id,
+        DOCUMENT,
         false,
         user(),
         None,
@@ -232,20 +236,27 @@ async fn projection_races_landing() {
         mapping_revision(&None, Ulid::from_bytes([4; 16]), 1),
     );
     mapping.activate(user(), mapping.revision);
-    let mut rows = transition_entries(&None, &mapping, Ulid::from_bytes([5; 16])).unwrap();
-    rows.push(create_acceptance_entry(&event).unwrap());
-    rows.push(pending_projection_entry(&event));
+    let rows = transition_entries(&None, &mapping, Ulid::from_bytes([5; 16])).unwrap();
+    (event, mapping, rows)
+}
+
+/// Lands on `mapping` over `rows` while all of `change` happens between any two of its reads: the
+/// live document is never answered as gone.
+async fn assert_never_gone(
+    mapping: PersistentIdMapping,
+    rows: Vec<TransitionEntry>,
+    change: (
+        Vec<TransitionEntry>,
+        Vec<(&'static str, byteview::ByteView)>,
+    ),
+) {
     for at in 0.. {
         let (ctx, _dir) = context();
         change_rows(&ctx, rows.clone(), Vec::new()).await;
-        let landing = LocalResolveOperation::new(realm(), id, mapping.pid.clone());
-        let projected = async {
-            let registry = registry_write_entries(&event.record).unwrap();
-            let marker = delete_projection_entry(id, event.event_id);
-            change_rows(&ctx, registry, vec![marker]).await;
-        };
+        let landing = LocalResolveOperation::new(realm(), DOCUMENT, mapping.pid.clone());
         let landing = drive(landing, &ctx);
-        let Some(answer) = run_between(&ctx.storage_handle, at, landing, projected).await else {
+        let changed = change_rows(&ctx, change.0.clone(), change.1.clone());
+        let Some(answer) = run_between(&ctx.storage_handle, at, landing, changed).await else {
             assert!(at > 2, "the landing makes too few reads");
             return;
         };
@@ -254,6 +265,28 @@ async fn projection_races_landing() {
             "read {at} answered gone"
         );
     }
+}
+
+// The projection of a new document lands and drops its marker.
+#[tokio::test]
+async fn projection_races_landing() {
+    let (event, mapping, mut rows) = minted_document();
+    rows.push(create_acceptance_entry(&event).unwrap());
+    rows.push(pending_projection_entry(&event));
+    let registry = registry_write_entries(&event.record).unwrap();
+    let marker = delete_projection_entry(DOCUMENT, event.event_id);
+    assert_never_gone(mapping, rows, (registry, vec![marker])).await;
+}
+
+// The mapping came first, as it may on a replica, and now the create itself arrives.
+#[tokio::test]
+async fn create_races_landing() {
+    let (event, mapping, rows) = minted_document();
+    let arrived = vec![
+        create_acceptance_entry(&event).unwrap(),
+        pending_projection_entry(&event),
+    ];
+    assert_never_gone(mapping, rows, (arrived, Vec::new())).await;
 }
 
 #[tokio::test]

@@ -385,53 +385,75 @@ async fn projection_sees_change() {
     }
 }
 
-// The same while the set materializes: a newer event is projected between any two of its calls.
+// The same while the set materializes: a newer event is projected between any two of its calls,
+// also when the older one is broken. The status never goes back to the older one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn materializing_sees_change() {
-    let (changes, newer) = three_documents();
-    let documents = documents_of(&changes);
-    let racing = [Change::Event(newer)];
-    let run = async |at: Option<usize>| {
-        let node = Node::new();
-        node.receive(&changes).await;
-        assert!(node.follow_up(&changes).await);
-        let race = async {
-            node.receive(&racing).await;
-            assert!(node.follow_up(&racing).await);
-        };
-        match at {
-            None => race.await,
-            Some(at) => {
-                let pass = drive(Pass::new(true), &node.context);
-                run_between(&node.storage, at, pass, race).await?.unwrap();
-            }
+    for broken in [false, true] {
+        let (mut changes, newer) = three_documents();
+        if broken && let Change::Event(event) = &mut changes[1] {
+            let jsonld = "{\"@graph\": 7}".to_string();
+            event.payload = MetadataEventPayload::RoCrate { jsonld };
         }
-        node.materialize(true).await;
-        Some(node.left(&documents).await)
-    };
-    let expected = run(None).await.unwrap();
-    for at in 0.. {
-        let Some(left) = run(Some(at)).await else {
-            assert!(at > 10, "the set makes too few calls");
-            break;
+        let documents = documents_of(&changes);
+        let racing_id = newer.event_id;
+        let racing = [Change::Event(newer)];
+        let run = async |at: Option<usize>| {
+            let node = Node::new();
+            node.receive(&changes).await;
+            assert!(node.follow_up(&changes).await);
+            let race = async {
+                node.receive(&racing).await;
+                assert!(node.follow_up(&racing).await);
+            };
+            match at {
+                None => race.await,
+                Some(at) => {
+                    let pass = drive(Pass::new(true), &node.context);
+                    run_between(&node.storage, at, pass, race).await?.unwrap();
+                }
+            }
+            assert_eq!(
+                status_event(&node, document(2)),
+                racing_id,
+                "{at:?}, {broken}"
+            );
+            node.materialize(true).await;
+            Some(node.left(&documents).await)
         };
-        assert_eq!(left.graphs, expected.graphs, "call {at}");
-        let open = |left: &Left| {
-            (left.rows.keys())
-                .filter(|(space, _)| {
-                    [MATERIALIZATION_JOB_KEYSPACE, DOCUMENT_JOB_KEYSPACE].contains(space)
-                })
-                .count()
-        };
-        assert_eq!(open(&left), 0, "call {at}");
-        let statuses = |left: &Left| -> Vec<_> {
-            (left.rows.iter())
-                .filter(|((space, _), _)| *space == MATERIALIZATION_STATUS_KEYSPACE)
-                .map(|(row, value)| (row.clone(), value.clone()))
-                .collect()
-        };
-        assert_eq!(statuses(&left), statuses(&expected), "call {at}");
+        let expected = run(None).await.unwrap();
+        for at in 0.. {
+            let Some(left) = run(Some(at)).await else {
+                assert!(at > 10, "the set makes too few calls");
+                break;
+            };
+            let at = format!("call {at}, broken {broken}");
+            assert_eq!(left.graphs, expected.graphs, "{at}");
+            let open = |left: &Left| {
+                (left.rows.keys())
+                    .filter(|(space, _)| {
+                        [MATERIALIZATION_JOB_KEYSPACE, DOCUMENT_JOB_KEYSPACE].contains(space)
+                    })
+                    .count()
+            };
+            assert_eq!(open(&left), 0, "{at}");
+            let statuses = |left: &Left| -> Vec<_> {
+                (left.rows.iter())
+                    .filter(|((space, _), _)| *space == MATERIALIZATION_STATUS_KEYSPACE)
+                    .map(|(row, value)| (row.clone(), value.clone()))
+                    .collect()
+            };
+            assert_eq!(statuses(&left), statuses(&expected), "{at}");
+        }
     }
+}
+
+/// The event the stored status of a document names.
+fn status_event(node: &Node, document_id: Ulid) -> Ulid {
+    let (space, key) = status_read(document_id);
+    let rows = MemoryStorage::rows(&node.storage);
+    let status: Status = postcard::from_bytes(&rows[&(space, key)]).unwrap();
+    status.event_id
 }
 
 /// The documents whose registry rows are there.
