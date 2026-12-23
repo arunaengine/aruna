@@ -565,7 +565,10 @@ async fn crowded_publishes_agree() {
                     };
                     let documents: Vec<_> = shards.map(|shard| upsert(shard, number)).collect();
                     store_rows(&real, &documents).await;
+                    let mut tries = 0;
                     while rows_left(&real, &documents).await > 0 {
+                        assert!(tries < 100, "the rows of round {round} never leave");
+                        tries += 1;
                         publish_rows(&service, &documents).await;
                     }
                 }
@@ -590,6 +593,35 @@ async fn crowded_publishes_agree() {
         proxy.leave_origin();
         drop(proxy);
         assert_stored(service, real, SHARDS, (kind, dir.path())).await;
+    }
+}
+
+// A refused publish leaves nothing behind, neither on the disk nor in the memory of the sync store.
+// The event goes alone, since a second try would replace what the first one left in memory.
+#[tokio::test]
+async fn refused_publish_forgotten() {
+    for kind in DatabaseKind::DURABLE.iter().copied() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = storage_on(kind, POLICY, dir.path());
+        let service = runs_on(storage.clone(), POLICY).await;
+        create_shards(&service, 1);
+        publish_rows(&service, &[upsert(0, 1)]).await;
+        let documents = [upsert(0, 2)];
+        store_rows(&storage, &documents).await;
+        let error = Error::new(ErrorKind::Io, "failed by the test");
+        service.database().fail_next(Failure::Unapplied, error);
+        let event = publish_rows(&service, &documents).await;
+        assert!(matches!(event, DocumentNetEvent::Error { .. }), "{event:?}");
+        assert_stored(service, storage, 1, (kind, dir.path())).await;
+
+        let storage = storage_on(kind, POLICY, dir.path());
+        let service = runs_on(storage.clone(), POLICY).await;
+        assert_eq!(numbers(&service, 0), [1]);
+        assert_eq!(rows_left(&storage, &documents).await, 1);
+        publish_rows(&service, &documents).await;
+        assert_eq!(numbers(&service, 0), [1, 2]);
+        assert_eq!(rows_left(&storage, &documents).await, 0);
+        stop_node(service, storage).await;
     }
 }
 
