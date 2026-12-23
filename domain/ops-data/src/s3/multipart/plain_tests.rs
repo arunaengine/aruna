@@ -22,7 +22,7 @@ use aruna_core::structs::storage::multipart::{
 };
 use aruna_core::structs::storage::overflow::{BucketLimits, BucketOverflow, count_key};
 use aruna_core::structs::storage::routing::{BackendCatalog, GroupRoutingInputs};
-use aruna_core::structs::storage::usage::{BucketCounters, BucketDelta};
+use aruna_core::structs::storage::usage::BucketCounters;
 use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::user::id::UserId;
 use std::collections::{BTreeSet, HashMap};
@@ -996,9 +996,9 @@ fn counted(objects: u64) -> Option<Value> {
     Some(counts.to_bytes().unwrap().into())
 }
 
-/// Ends the upload with three bytes at `path`; returns what its finalize counted and whether
-/// the next provider bucket is asked for.
-fn ended(operation: &mut CompleteUploadOperation, path: &str) -> (Vec<(Key, BucketDelta)>, bool) {
+/// Ends the upload with three bytes at `path`; returns the files and bytes its finalize counted
+/// and whether the next provider bucket is asked for.
+fn ended(operation: &mut CompleteUploadOperation, path: &str) -> (Vec<(Key, i128, i128)>, bool) {
     let location = BackendLocation {
         backend: BackendRef::Group(backend_id()),
         storage_class: None,
@@ -1023,7 +1023,8 @@ fn ended(operation: &mut CompleteUploadOperation, path: &str) -> (Vec<(Key, Buck
         if let IoCall::AddUsage { space, buckets, .. } = call
             && *space == IMPORT_COUNT_KEYSPACE
         {
-            counts.extend(buckets.iter().cloned());
+            let buckets = buckets.iter();
+            counts.extend(buckets.map(|(key, add)| (key.clone(), add.objects, add.logical_bytes)));
         }
         turn = child.next(IoResult::Done);
     }
@@ -1038,15 +1039,6 @@ fn ended(operation: &mut CompleteUploadOperation, path: &str) -> (Vec<(Key, Buck
         after: std::time::Duration::ZERO,
     });
     (counts, calls.contains(&wake))
-}
-
-fn added(import_id: Ulid, objects: i128) -> (Key, BucketDelta) {
-    let delta = BucketDelta {
-        objects,
-        logical_bytes: 3,
-        ..Default::default()
-    };
-    (count_key(import_id), delta)
 }
 
 #[test]
@@ -1071,7 +1063,7 @@ fn composes_open_bucket() {
         let turn = past_intent(&mut operation, turn);
         assert_eq!(plain_compose(&turn).path, "lab-2/in/object");
         let ended = ended(&mut operation, "lab-2/in/object");
-        assert_eq!(ended, (vec![added(OPEN, 1)], wakes));
+        assert_eq!(ended, (vec![(count_key(OPEN), 1, 3)], wakes));
     }
 }
 
@@ -1091,7 +1083,7 @@ fn composes_older_bucket() {
     let intents = intent_keys(OLDER, "lab/in/object", id, false);
     assert_eq!(operation.written_intent, intents);
     let ended = ended(&mut operation, "lab/in/object");
-    assert_eq!(ended, (vec![added(OLDER, 0)], false));
+    assert_eq!(ended, (vec![(count_key(OLDER), 0, 3)], false));
 }
 
 #[test]
@@ -1141,7 +1133,8 @@ fn ends_where_opened() {
         assert!(provider_condition(&turn));
         ended(&mut operation, "lab/in/object")
     };
-    assert_eq!(opened(OPEN), (vec![added(OLDER, 1)], false));
+    let counts = vec![(count_key(OLDER), 1, 3)];
+    assert_eq!(opened(OPEN), (counts.clone(), false));
     // While it is still the open one, the upload that fills it asks for the next.
-    assert_eq!(opened(OLDER), (vec![added(OLDER, 1)], true));
+    assert_eq!(opened(OLDER), (counts, true));
 }
