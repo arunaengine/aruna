@@ -41,7 +41,7 @@ const FILE_PAGE: usize = 1_000;
 const LIMIT_PAGE: usize = 256;
 
 /// Names the provider may refuse in one try, so a key without any access ends.
-const NAME_TRIES: usize = 5;
+const NAME_TRIES: usize = 20;
 
 /// Why a bucket without a 1:1 link takes no limits.
 const UNLINKED: &str = "The bucket is not linked 1:1 to a provider bucket. Link it to a whole \
@@ -410,7 +410,11 @@ impl Operation for OpenNextOperation {
         match self.step {
             OpenStep::Links => self.links_read(result.child::<BucketLinks, ImportRuleError>()??),
             OpenStep::Storage => self.storage_read(values::<2>(result)?),
-            OpenStep::Count => self.counted(result.child::<BucketCounters, ImportRuleError>()??),
+            OpenStep::Count => match result.child::<Option<BucketCounters>, ImportRuleError>()?? {
+                Some(counts) => self.counted(counts),
+                // The limits were cleared meanwhile.
+                None => Ok(Next::Done(false)),
+            },
             OpenStep::Settle => {
                 result.child::<(), ImportRuleError>()??;
                 Ok(Next::Done(false))
@@ -470,7 +474,7 @@ impl OpenNextOperation {
         match (self.counts, self.links.open()) {
             (Some(counts), _) => self.counted(counts),
             (None, Some(open)) => {
-                let count = CountFiles::new(open.import_id);
+                let count = RecountOperation::new(open);
                 self.call(OpenStep::Count, IoCall::child(count))
             }
             (None, None) => Err(ImportRuleError::Unexpected("OpenNext")),
@@ -482,7 +486,7 @@ impl OpenNextOperation {
         self.counts = Some(counts);
         let limits = self.links.row.as_ref().and_then(|row| row.limits);
         if limits.is_none_or(|limits| limits.has_room(&counts)) {
-            return self.settle(Ok(counts));
+            return self.settle(None);
         }
         self.number = self.links.whole().count();
         self.ensure_next()
@@ -593,17 +597,17 @@ impl OpenNextOperation {
             reason,
             at_ms: at.as_millis() as u64,
         };
-        self.settle(Err(failure))
+        self.settle(Some(failure))
     }
 
-    /// Ends without a new provider bucket: with the new count, or with the failure.
-    fn settle(&mut self, outcome: Result<BucketCounters, OpenFailure>) -> Turn<bool> {
+    /// Ends without a new provider bucket, as there is room or as it failed.
+    fn settle(&mut self, failure: Option<OpenFailure>) -> Turn<bool> {
         let open = self.links.row.as_ref().map(|row| row.open);
         let settle = SettleOpening {
             group_id: self.group_id,
             bucket: self.bucket.clone(),
             open: open.ok_or(ImportRuleError::Unexpected("OpenNext"))?,
-            outcome,
+            failure,
             written: false,
         };
         let settle = IoCall::retry(settle, self.bucket.as_bytes());
@@ -833,6 +837,128 @@ impl CountFiles {
     }
 }
 
+/// Counts the files of a link whose bucket has limits and corrects the stored count by the
+/// difference, so files added meanwhile stay in it. Outputs `None` without limits.
+#[derive(Debug, PartialEq)]
+pub struct RecountOperation {
+    rule: BackendImport,
+    step: RecountStep,
+    /// The stored count before the files were counted.
+    before: BucketCounters,
+    counts: BucketCounters,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecountStep {
+    Read,
+    Count,
+    Correct,
+}
+
+impl Operation for RecountOperation {
+    type Output = Option<BucketCounters>;
+    type Error = ImportRuleError;
+
+    fn first(&mut self) -> Turn<Option<BucketCounters>> {
+        let limits = overflow_key(self.rule.group_id, &self.rule.bucket);
+        Ok(Next::Call(IoCall::Read(vec![
+            (BUCKET_OVERFLOW_KEYSPACE, limits),
+            (IMPORT_COUNT_KEYSPACE, count_key(self.rule.import_id)),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Option<BucketCounters>> {
+        match self.step {
+            RecountStep::Read => {
+                let [row, before] = values::<2>(result)?;
+                if overflow_row(row)?.is_none_or(|row| row.limits.is_none()) {
+                    return Ok(Next::Done(None));
+                }
+                self.before = counters(before)?;
+                self.step = RecountStep::Count;
+                let count = CountFiles::new(self.rule.import_id);
+                Ok(Next::Call(IoCall::child(count)))
+            }
+            RecountStep::Count => {
+                self.counts = result.child::<BucketCounters, ImportRuleError>()??;
+                self.step = RecountStep::Correct;
+                let correct = CorrectCount {
+                    import_id: self.rule.import_id,
+                    before: self.before,
+                    counts: self.counts,
+                    written: false,
+                };
+                let seed = self.rule.import_id.to_bytes();
+                Ok(Next::Call(IoCall::retry(correct, &seed)))
+            }
+            RecountStep::Correct => {
+                result.child::<(), ImportRuleError>()??;
+                Ok(Next::Done(Some(self.counts)))
+            }
+        }
+    }
+}
+
+impl RecountOperation {
+    pub fn new(rule: &BackendImport) -> Self {
+        Self {
+            rule: rule.clone(),
+            step: RecountStep::Read,
+            before: BucketCounters::default(),
+            counts: BucketCounters::default(),
+        }
+    }
+}
+
+/// Moves the stored count from `before` to `counts` in one transaction, on top of what uploads
+/// added since. Another recount may have done so already, so it never ends below `counts`.
+#[derive(Clone, Debug, PartialEq)]
+struct CorrectCount {
+    import_id: Ulid,
+    before: BucketCounters,
+    counts: BucketCounters,
+    written: bool,
+}
+
+impl Operation for CorrectCount {
+    type Output = ();
+    type Error = ImportRuleError;
+
+    fn first(&mut self) -> Turn<()> {
+        let key = count_key(self.import_id);
+        Ok(Next::Call(read_row(IMPORT_COUNT_KEYSPACE, key)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<()> {
+        if self.written {
+            result.done()?;
+            return Ok(Next::Done(()));
+        }
+        self.written = true;
+        let now = counters(result.value()?)?;
+        let moved = |now: u64, before: u64, counted: u64| {
+            let moved = now.saturating_add(counted).saturating_sub(before);
+            moved.max(counted)
+        };
+        let counts = BucketCounters {
+            objects: moved(now.objects, self.before.objects, self.counts.objects),
+            logical_bytes: moved(
+                now.logical_bytes,
+                self.before.logical_bytes,
+                self.counts.logical_bytes,
+            ),
+            ..now
+        };
+        let key = count_key(self.import_id);
+        let write = (IMPORT_COUNT_KEYSPACE, key, counts.to_bytes()?.into());
+        Ok(Next::Call(IoCall::Write(vec![write])))
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+}
+
 /// Stores new limits in one transaction that reads the link, the bucket and the storage again.
 #[derive(Clone, Debug, PartialEq)]
 struct StoreLimits {
@@ -1009,7 +1135,7 @@ struct SettleOpening {
     group_id: GroupId,
     bucket: String,
     open: Ulid,
-    outcome: Result<BucketCounters, OpenFailure>,
+    failure: Option<OpenFailure>,
     written: bool,
 }
 
@@ -1031,14 +1157,9 @@ impl Operation for SettleOpening {
         let Some(mut row) = open_row(result.value()?, self.open)? else {
             return Ok(Next::Done(()));
         };
-        let mut writes = Vec::new();
-        if let Ok(counts) = &self.outcome {
-            let value = counts.to_bytes()?.into();
-            writes.push((IMPORT_COUNT_KEYSPACE, count_key(self.open), value));
-        }
-        row.failure = self.outcome.clone().err();
-        writes.push(overflow_write(self.group_id, &self.bucket, &row)?);
-        Ok(Next::Call(IoCall::Write(writes)))
+        row.failure = self.failure.take();
+        let write = overflow_write(self.group_id, &self.bucket, &row)?;
+        Ok(Next::Call(IoCall::Write(vec![write])))
     }
 
     fn transaction(&self) -> TransactionMode {
@@ -1192,12 +1313,7 @@ impl LinkNext {
             failure: None,
             ..row.ok_or(ImportRuleError::Unexpected("LinkNext"))?
         };
-        let full = count_key(self.next.open.import_id);
-        let counts = self.next.counts.to_bytes()?.into();
-        let mut writes = vec![
-            overflow_write(rule.group_id, &rule.bucket, &row)?,
-            (IMPORT_COUNT_KEYSPACE, full, counts),
-        ];
+        let mut writes = vec![overflow_write(rule.group_id, &rule.bucket, &row)?];
         if let Some(mapping) = self.mapping.take() {
             writes.push((IMPORT_DISCOVERY_KEYSPACE, rule.key(), mapping));
         }

@@ -15,7 +15,9 @@ use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::local::JobResultPayload;
 use aruna_core::structs::storage::backend_import::{BackendImportCheckpoint, ExternalObject};
 use aruna_core::structs::storage::blob::BackendRef;
+use aruna_core::structs::storage::usage::BucketCounters;
 use byteview::ByteView;
+use tracing::warn;
 
 use super::object::ImportObjectOperation;
 use super::prepare::{PrepareRunOperation, RunEnd};
@@ -29,6 +31,8 @@ use crate::jobs::run_rows::{ReadStateOperation, SettledRowsOperation, StateReadE
 use crate::jobs::store::mutation_error::JobMutationError;
 use aruna_core::jobs::JobRunOutcome;
 use aruna_ops_data::blob::request::BlobRequest;
+use aruna_ops_data::s3::imports::ImportRuleError;
+use aruna_ops_data::s3::imports::overflow::RecountOperation;
 
 /// Longest time a run of skips goes without a persisted checkpoint.
 const SKIP_PERSIST_MS: u64 = 2_000;
@@ -45,6 +49,8 @@ enum Step {
     Object,
     Persist(AfterPersist),
     Reported(AfterPersist),
+    /// The run is done and its files are counted for the limits of the bucket.
+    Recount,
 }
 
 /// Where the run goes on after a persisted checkpoint.
@@ -162,14 +168,13 @@ impl BackendImportOperation {
         match after {
             AfterPersist::NextObject => self.next_object(),
             AfterPersist::NextPage => self.prepare(),
-            AfterPersist::Finished => {
-                let checkpoint = &self.checkpoint;
-                Next::Done(JobRunOutcome::Succeeded(JobResultPayload::BackendImport {
-                    imported: checkpoint.imported,
-                    skipped: checkpoint.skipped,
-                    failed: checkpoint.failed,
-                }))
-            }
+            AfterPersist::Finished => match self.shared_run.as_deref().and_then(recount_call) {
+                Some(recount) => {
+                    self.step = Step::Recount;
+                    Next::Call(recount)
+                }
+                None => succeeded(&self.checkpoint),
+            },
         }
     }
 
@@ -317,6 +322,28 @@ impl Operation for BackendImportOperation {
                 }
                 Ok(self.resume(after))
             }
+            Step::Recount => {
+                let counted = result.child::<Option<BucketCounters>, ImportRuleError>()?;
+                if let Err(error) = counted {
+                    warn!(%error, "The files of a provider bucket were not counted again");
+                }
+                Ok(succeeded(&self.checkpoint))
+            }
         }
     }
+}
+
+/// Counts the files of a 1:1 link, whose bucket may have limits: files that other clients
+/// changed or added at the provider are known only once a run saw them all.
+fn recount_call(run: &ImportRun) -> Option<IoCall> {
+    let link = Some(&run.rule).filter(|rule| rule.mapped_bucket().is_some());
+    link.map(|rule| IoCall::child(RecountOperation::new(rule)))
+}
+
+fn succeeded(checkpoint: &BackendImportCheckpoint) -> Next<JobRunOutcome> {
+    Next::Done(JobRunOutcome::Succeeded(JobResultPayload::BackendImport {
+        imported: checkpoint.imported,
+        skipped: checkpoint.skipped,
+        failed: checkpoint.failed,
+    }))
 }

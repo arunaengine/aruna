@@ -1197,11 +1197,7 @@ fn stat_path(turn: &Turn) -> &str {
 
 /// Runs the version transaction of a write whose three bytes reached `path`, with a rule that
 /// keeps a record of it or not; returns what it counted and the calls after its commit.
-fn committed(
-    put: &mut PutObjectOperation,
-    path: &str,
-    known: bool,
-) -> (Vec<(Key, BucketDelta)>, Vec<IoCall>) {
+fn committed(put: &mut PutObjectOperation, path: &str) -> (Vec<(Key, BucketDelta)>, Vec<IoCall>) {
     let id = *put.version_id.get_or_insert(Ulid::from_parts(9, 9));
     let location = written_at(path.to_string(), id);
     put.written_location = Some(location.clone());
@@ -1219,7 +1215,7 @@ fn committed(
                 IoResult::Done
             }
             Ok(Next::Call(IoCall::Read(reads))) => {
-                let found = |space: &str| space == BACKEND_IMPORT_KEYSPACE || known;
+                let found = |space: &str| space == BACKEND_IMPORT_KEYSPACE;
                 let rows = reads.iter();
                 let rows = rows.map(|(space, _)| found(space).then(|| Value::from(vec![1u8])));
                 values(rows.collect())
@@ -1281,7 +1277,7 @@ fn new_key_opens() {
     assert_eq!(put.written_intent, intents);
     // A transaction that runs again after a lost conflict counts the file once as well.
     for _ in 0..2 {
-        let (counts, _) = committed(&mut put, "lab-2/x/a.csv", false);
+        let (counts, _) = committed(&mut put, "lab-2/x/a.csv");
         assert_eq!(counts, [added(OPEN, 1)]);
     }
 
@@ -1309,7 +1305,7 @@ fn overwrite_keeps_bucket() {
     let intents = intent_keys(OLDER, "lab/a.csv", id, false);
     assert_eq!(put.written_intent, intents);
     // It counts bytes but no file, and only for the older one, so the open one is not full.
-    let (counts, calls) = committed(&mut put, "lab/a.csv", false);
+    let (counts, calls) = committed(&mut put, "lab/a.csv");
     assert_eq!(counts, [added(OLDER, 0)]);
     assert!(!wakes(&calls));
 
@@ -1322,7 +1318,7 @@ fn overwrite_keeps_bucket() {
     let path = tagged_path("lab/a.csv", put.version_id.unwrap());
     let turn = past_intent(&mut put);
     assert_eq!(plain_write(&turn).path, path);
-    let (counts, _) = committed(&mut put, &path, false);
+    let (counts, _) = committed(&mut put, &path);
     assert_eq!(counts, [added(OLDER, 1)]);
 }
 
@@ -1358,7 +1354,7 @@ fn folder_key_stays() {
         put.next(values(vec![None, record, None])).unwrap();
         let turn = past_intent(&mut put);
         assert_eq!(plain_write(&turn).path, path);
-        let (counts, _) = committed(&mut put, path, false);
+        let (counts, _) = committed(&mut put, path);
         let import_id = if held { OLDER } else { OPEN };
         assert_eq!(counts, [added(import_id, i128::from(!held))]);
     }
@@ -1395,7 +1391,7 @@ fn after_commit(
     put.next(values(vec![None, None, counts])).unwrap();
     put.next(stat(false, None)).unwrap();
     past_intent(&mut put).unwrap();
-    committed(&mut put, "lab-2/a.csv", false).1
+    committed(&mut put, "lab-2/a.csv").1
 }
 
 #[test]
@@ -1432,30 +1428,13 @@ fn unlimited_calls_stay() {
         assert_eq!(stat_path(&turn), "lab-2/a.csv");
         put.next(stat(false, None)).unwrap();
         past_intent(&mut put).unwrap();
-        let (counts, calls) = committed(&mut put, "lab-2/a.csv", false);
+        let (counts, calls) = committed(&mut put, "lab-2/a.csv");
         assert!(counts.is_empty() && !wakes(&calls));
     }
     // After the limits ended the buckets opened before stay, so both records are read.
     let turn = begin(&mut overflowed("a.csv", None));
     let spaces = [IMPORTED_OBJECT_KEYSPACE; 2];
     assert_eq!(read_spaces(&turn), spaces);
-}
-
-#[test]
-fn imports_count_once() {
-    // An import counts a file at its first record only, and only under limits.
-    let imported = |limits: Option<BucketLimits>, known: bool| {
-        let record = object_key(OLDER, "lab/a.csv");
-        let row = (IMPORTED_OBJECT_KEYSPACE, record, Value::from(vec![2u8]));
-        let mut put = overflowed("a.csv", limits).with_import_rows(OLDER, vec![row]);
-        put.adopted = true;
-        let (counts, calls) = committed(&mut put, "lab/a.csv", known);
-        assert!(!wakes(&calls));
-        counts
-    };
-    assert_eq!(imported(Some(TEN_FILES), false), [added(OLDER, 1)]);
-    assert!(imported(Some(TEN_FILES), true).is_empty());
-    assert!(imported(None, false).is_empty());
 }
 
 #[test]

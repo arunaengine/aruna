@@ -51,6 +51,8 @@ struct World {
     asked: Vec<String>,
     /// What another writer changes while the provider looks for a bucket.
     meanwhile: Vec<Change>,
+    /// What another writer changes once the files are being counted.
+    counting: Vec<Change>,
     runs: u32,
 }
 
@@ -65,6 +67,7 @@ impl World {
             unlisted: None,
             asked: Vec::new(),
             meanwhile: Vec::new(),
+            counting: Vec::new(),
             runs: 0,
         };
         world.add_bucket(FIRST, (BUCKET, "lab"), files).await;
@@ -106,6 +109,13 @@ impl World {
             run.seed(run_entropy(1, self.runs));
             let mut effects: VecDeque<Effect> = run.start().into_iter().collect();
             while let Some(effect) = effects.pop_front() {
+                if matches!(&effect, Effect::Storage(StorageEffect::Iter { key_space, .. })
+                    if *key_space == IMPORTED_OBJECT_KEYSPACE)
+                {
+                    for (key_space, key, value) in std::mem::take(&mut self.counting) {
+                        self.change(key_space, key, value).await;
+                    }
+                }
                 let event = match effect {
                     Effect::Storage(effect) => self.storage.send_storage_effect(effect).await,
                     Effect::Blob(effect) => Event::blob(self.answer(*effect).await),
@@ -522,6 +532,34 @@ async fn recount_finds_room() {
     assert!(world.asked.is_empty());
     assert_eq!(world.count(FIRST).await, Some(1));
     assert_eq!(world.overflow().await.unwrap().failure, None);
+}
+
+#[tokio::test]
+async fn recount_keeps_additions() {
+    // Five of nine counted files are gone, and an upload counts two more during the recount.
+    let mut world = World::new(4).await;
+    let rows = vec![limits_row(BUCKET, files(9), FIRST), counts_row(FIRST, 9)];
+    world.write(rows).await;
+    let (space, key, value) = counts_row(FIRST, 11);
+    world.counting = vec![(space, key, Some(value))];
+    assert!(!world.open_next().await);
+    assert_eq!(world.count(FIRST).await, Some(6));
+
+    // Another recount that ended first already took the gone files off.
+    let (space, key, value) = counts_row(FIRST, 4);
+    world.write(vec![counts_row(FIRST, 9)]).await;
+    world.counting = vec![(space, key, Some(value))];
+    assert!(!world.open_next().await);
+    assert_eq!(world.count(FIRST).await, Some(4));
+
+    // An import run counts as well, but keeps no count for a bucket without limits.
+    let rule = link(FIRST, BUCKET, "lab");
+    let counted = world.run(RecountOperation::new(&rule)).await.unwrap();
+    assert_eq!(counted.map(|counts| counts.objects), Some(4));
+    assert_eq!(world.count(FIRST).await, Some(4));
+    world.set(None).await.unwrap();
+    let counted = world.run(RecountOperation::new(&rule)).await;
+    assert_eq!((counted, world.count(FIRST).await), (Ok(None), None));
 }
 
 #[tokio::test]

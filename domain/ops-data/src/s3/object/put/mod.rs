@@ -162,8 +162,6 @@ pub enum PutObjectState {
     WritePlainRecords,
     /// Reads the import rule in the version transaction.
     ReadImportRule,
-    /// Reads whether the rule records an imported file already, where files are counted.
-    ReadImportRecord,
     /// Records what a plain write will be before its bytes reach the path.
     WriteIntent,
     /// Syncs that record to disk before the write.
@@ -575,7 +573,6 @@ impl Operation for PutObjectOperation {
                 self.finish_publish()
             }
             PutObjectState::ReadImportRule => self.import_rule_read(result.values()?),
-            PutObjectState::ReadImportRecord => self.import_record_read(result.value()?),
             PutObjectState::WriteIntent => self.intent_written(result),
             PutObjectState::SyncIntent => self.intent_synced(result),
             PutObjectState::DropIntent => {

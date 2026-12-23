@@ -636,9 +636,6 @@ impl PutObjectOperation {
     }
 
     pub(super) fn charge_usage(&mut self) -> Turn {
-        if let Some(turn) = self.read_import_record() {
-            return turn;
-        }
         let location = self.get_output().cloned();
         let location = location.ok_or(PutObjectError::MissingOutput)?;
         let size = i128::from(location.blob_size);

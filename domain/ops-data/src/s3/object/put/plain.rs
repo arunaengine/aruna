@@ -16,8 +16,8 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::rows::read_row;
 use aruna_core::structs::storage::backend_import::{
-    BackendImport, ImportedObject, PlainPath, WriteIntent, WritePrecondition, import_key,
-    intent_key, object_key, tagged_path, version_key,
+    ImportedObject, PlainPath, WriteIntent, WritePrecondition, import_key, intent_key, object_key,
+    tagged_path, version_key,
 };
 use aruna_core::structs::storage::blob::{
     BackendLocation, BlobHeadKey, BlobVersion, CurrentVersionPointer, ResolvedBackend,
@@ -57,8 +57,6 @@ pub(super) struct ImportRows {
     guards: Vec<(&'static str, Key, Option<Value>)>,
     /// Write intents the committed version makes obsolete.
     retired: Vec<Key>,
-    /// Whether the rule records the file already, read only where files count against a limit.
-    recorded: Option<bool>,
 }
 
 impl PutObjectOperation {
@@ -428,7 +426,6 @@ impl PutObjectOperation {
             writes,
             guards,
             retired: Vec::new(),
-            recorded: None,
         });
         self
     }
@@ -493,49 +490,10 @@ impl PutObjectOperation {
         guards
     }
 
-    /// The record an import writes for a file in a provider bucket with limits.
-    fn limited_record(&self) -> Option<Key> {
-        let (rows, routing) = (self.import_rows.as_ref()?, &self.config.routing);
-        let overflow = routing.overflows.get(&self.config.request.bucket)?;
-        let linked = |rule: &BackendImport| {
-            rule.import_id == rows.import_id && rule.mapped_bucket().is_some()
-        };
-        if overflow.limits.is_none() || !routing.imports.iter().any(linked) {
-            return None;
-        }
-        let mut records = rows.writes.iter();
-        let record = records.find(|(space, ..)| *space == IMPORTED_OBJECT_KEYSPACE);
-        record.map(|(_, key, _)| key.clone())
-    }
-
-    /// Reads whether the rule records an imported file already, before the file is counted.
-    pub(super) fn read_import_record(&mut self) -> Option<Turn> {
-        let key = self.limited_record()?;
-        if self.import_rows.as_ref()?.recorded.is_some() {
-            return None;
-        }
-        let read = read_row(IMPORTED_OBJECT_KEYSPACE, key);
-        Some(self.call(PutObjectState::ReadImportRecord, read))
-    }
-
-    pub(super) fn import_record_read(&mut self, value: Option<Value>) -> Turn {
-        let rows = self.import_rows.as_mut();
-        let rows = rows.ok_or(PutObjectError::InvalidOperationState)?;
-        rows.recorded = Some(value.is_some());
-        self.charge_usage()
-    }
-
     /// What this write adds to a provider bucket with limits. A file that gives way to the
-    /// current version's is released again, and an imported one counts at its first record.
+    /// current version's is released again, and an import run counts its files at its end.
     pub(super) fn link_delta(&self) -> Option<LinkDelta> {
         let written = self.get_written_location()?;
-        if let Some(rows) = self.import_rows.as_ref() {
-            return (rows.recorded == Some(false)).then_some(LinkDelta {
-                import_id: rows.import_id,
-                objects: 1,
-                bytes: written.blob_size,
-            });
-        }
         let plain = self.plain.as_ref().filter(|_| self.dedup.is_none())?;
         let replaces = plain.owned && written.backend_path == plain.target.path;
         added_file(&plain.target, replaces, written)

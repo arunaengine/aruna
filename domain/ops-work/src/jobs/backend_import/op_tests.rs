@@ -14,8 +14,11 @@ use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::local::JobResultPayload;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::backend_import::PLAIN_PATTERN;
 use aruna_core::structs::storage::cleanup::CleanupStrategy;
 use aruna_core::structs::storage::group_backend::GroupBackendKind;
+use aruna_core::structs::storage::usage::BucketCounters;
+use aruna_ops_data::s3::imports::ImportRuleError;
 use byteview::ByteView;
 
 use super::job::{BackendImportOperation, ImportRunError};
@@ -468,6 +471,24 @@ fn empty_listing_succeeds() {
             }
         )))
     );
+}
+
+// A 1:1 link may have limits, so its run ends with a count of its files, which never fails it.
+#[test]
+fn link_recounts_files() {
+    let mut import = started();
+    let mut linked = run();
+    linked.rule.key_prefix = String::new();
+    linked.rule.write_pattern = PLAIN_PATTERN.to_string();
+    import.next(answer(Ok::<_, RunEnd>(linked))).unwrap();
+    listed(&mut import, Vec::new(), None);
+    page_read(&mut import).unwrap();
+    import.next(written()).unwrap();
+    let recount = import.next(job_event(JobEvent::Reported));
+    assert!(matches!(recount, Ok(Next::Call(IoCall::Child(_)))));
+    let failed = Err::<Option<BucketCounters>, _>(ImportRuleError::NotFound);
+    let ended = import.next(answer(failed));
+    assert!(matches!(ended, Ok(Next::Done(JobRunOutcome::Succeeded(_)))));
 }
 
 // A stop is honored before the next object; another answer fails the run.
