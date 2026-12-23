@@ -884,16 +884,7 @@ async fn metadata_placement_defers() {
         postcard::from_bytes::<MetadataEventRecord>(&acceptance).unwrap(),
         create
     );
-    let cursor = read_test_cursor(&storage, metadata_topic).await.unwrap();
-    assert!(
-        cursor.dominates(
-            &service
-                .node()
-                .storage()
-                .actor_clock(&metadata_topic)
-                .unwrap()
-        )
-    );
+    assert!(cursor_advanced(&service, metadata_topic).await);
 
     service.shutdown().await;
 }

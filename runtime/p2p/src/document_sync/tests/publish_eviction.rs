@@ -5,7 +5,7 @@
 
 use super::super::{DocumentSyncService, node_to_peer};
 use super::*;
-use crate::document_sync::cursor::applied_cursor_clock;
+use crate::document_sync::cursor::applied_cursor_value;
 use crate::error::NetError;
 use crate::test_support::sync_options;
 use aruna_core::document_apply::cursor::AppliedCursor;
@@ -516,20 +516,21 @@ async fn lost_eviction_replays() {
             )
         };
     let loser_actor = ::irokle::actor_id_for(topic_id, loser_peer);
-    let stale = applied_cursor_clock(
-        loser_node.storage(),
-        topic_id,
-        genesis(loser_node),
-        loser
-            .storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id))
-            .await
-            .expect("cursor read"),
-    )
-    .expect("cursor decodes");
+    let stale = loser.applied_test_clock(topic_id).await;
     assert!(
         stale.get(&loser_actor) > 0,
-        "the loser's publish must leave a cursor covering its own chain"
+        "the loser's publish must count as applied"
     );
+    // A pass may have stored what the publish applied in its cursor as well.
+    let stale = applied_cursor_value(loser_node.storage(), topic_id, genesis(loser_node), &stale);
+    let row = (
+        APPLIED_OPS_KEYSPACE,
+        topic_cursor_key(topic_id),
+        stale.expect("the cursor encodes"),
+    );
+    batch_write_to(&loser.storage, vec![row])
+        .await
+        .expect("the cursor is stored");
 
     // The loser's own event reports the lineage it was appended on only while that chain stands.
     let (_, own_id) = (loser_node.storage().actor_tip(&topic_id, &loser_actor))

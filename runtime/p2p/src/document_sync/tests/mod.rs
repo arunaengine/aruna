@@ -348,16 +348,18 @@ async fn eviction_preserves_event() {
         winner_genesis
     );
 
-    // The loser published, so its applied-ops cursor covers the chain the
-    // tie-break just replaced.
-    assert!(
-        loser
-            .storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id),)
-            .await
-            .expect("cursor read")
-            .is_some(),
-        "the publish left an applied-ops cursor to invalidate"
+    // The loser published, which counts as applied only while its chain stands. A pass of it left
+    // a cursor of that chain as well.
+    let applied = loser.own_mark(topic_id).expect("the mark reads");
+    assert_eq!(applied, None, "the mark outlived the replaced chain");
+    let row = (
+        APPLIED_OPS_KEYSPACE,
+        topic_cursor_key(topic_id),
+        vec![1].into(),
     );
+    batch_write_to(&loser.storage, vec![row])
+        .await
+        .expect("the cursor is stored");
 
     // The evicted admin event re-emits with its original event id and
     // placement preserved, and allow_genesis cleared.
@@ -894,7 +896,7 @@ async fn quarantine_malformed_payloads() {
     assert!(quarantine_rows(&storage).await.is_empty());
     // Applies are idempotent and monotone; the cursor is what may not move
     // past evidence that is not durable, so the whole batch redelivers.
-    assert!(!cursor_advanced(&service, &storage, topic_id).await);
+    assert!(!cursor_advanced(&service, topic_id).await);
 
     write_usage(&storage, SyncQuarantineUsage::default()).await;
     let applied = service
@@ -916,7 +918,7 @@ async fn quarantine_malformed_payloads() {
         .is_some(),
         "the valid successor applies"
     );
-    assert!(cursor_advanced(&service, &storage, topic_id).await);
+    assert!(cursor_advanced(&service, topic_id).await);
 
     let records = quarantine_rows(&storage).await;
     assert_eq!(records.len(), 7, "{records:?}");

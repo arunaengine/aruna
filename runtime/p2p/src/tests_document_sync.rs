@@ -53,7 +53,7 @@ use aruna_core::user::id::UserId;
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::worker::FjallStorage;
 use byteview::ByteView;
-use commonstorage::DatabaseKind;
+use commonstorage::{DatabaseKind, KeyspaceOptions};
 use irokle::PeerId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
@@ -230,9 +230,15 @@ pub(crate) async fn read_storage_value(
     }
 }
 
-/// Drops a topic's applied-ops cursor so the next reconcile replays it from
-/// the start, whatever lineage the stored cursor carried.
+/// Drops a topic's applied-ops cursor and its mark of own events so the next reconcile replays it
+/// from the start, whatever lineage the stored cursor carried.
 pub(crate) async fn reset_test_cursor(service: &DocumentSyncService, topic_id: ::irokle::TopicId) {
+    let database = service.storage.database().expect("a local database");
+    let marks = database.keyspace("sync/document-sync-published", KeyspaceOptions::default());
+    let marks = marks.expect("the marks open");
+    marks
+        .remove(topic_id.as_bytes())
+        .expect("the mark is removed");
     match service
         .storage
         .send_storage_effect(StorageEffect::Delete {
@@ -861,12 +867,9 @@ pub(crate) async fn write_usage(storage: &StorageHandle, usage: SyncQuarantineUs
 
 pub(crate) async fn cursor_advanced(
     service: &DocumentSyncService,
-    storage: &StorageHandle,
     topic_id: ::irokle::TopicId,
 ) -> bool {
-    let Some(cursor) = read_test_cursor(storage, topic_id).await else {
-        return false;
-    };
+    let cursor = service.applied_test_clock(topic_id).await;
     let topic_clock = service
         .node()
         .storage()

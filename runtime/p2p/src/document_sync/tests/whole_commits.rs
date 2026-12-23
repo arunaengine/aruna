@@ -12,7 +12,7 @@ use ::irokle::storage::TopicView;
 use aruna_core::document::SettledRow;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
-use aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE;
+use aruna_core::keyspaces::{REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
 use aruna_core::structs::placement::transition::{
     BucketPlan, PlacementTransition, TransitionLimits, TransitionPlan,
 };
@@ -33,7 +33,7 @@ const STOPPED: i32 = 9;
 
 /// Runs what `on_effect` does with each effect that a service sends to `real`, each on its own
 /// task, so that commits still wait together.
-fn proxied<F>(
+pub(super) fn proxied<F>(
     real: &StorageHandle,
     on_effect: impl Fn(StorageHandle, StorageEffect) -> F + Send + 'static,
 ) -> StorageHandle
@@ -205,19 +205,12 @@ async fn rows_left(storage: &StorageHandle, documents: &[DocumentSyncPublish]) -
     left
 }
 
-/// Whether the cursor of the topic of `shard` covers its events. It never covers only some.
-async fn cursor_covers(
-    storage: &StorageHandle,
-    service: &DocumentSyncService,
-    topic_id: ::irokle::TopicId,
-) -> bool {
-    match read_test_cursor(storage, topic_id).await {
-        Some(_) => {
-            assert!(cursor_advanced(service, storage, topic_id).await);
-            true
-        }
-        None => false,
-    }
+/// Whether the events of the topic are applied. They never are only in part.
+async fn cursor_covers(service: &DocumentSyncService, topic_id: ::irokle::TopicId) -> bool {
+    let covers = cursor_advanced(service, topic_id).await;
+    let applied = service.applied_test_clock(topic_id).await;
+    assert!(covers || applied.is_empty(), "applied in part: {applied:?}");
+    covers
 }
 
 // A process may stop at any step of a publish. Each event is there with its cursor and without its
@@ -232,7 +225,7 @@ async fn stopped_publish_whole() {
         let left = rows_left(&storage, &documents).await;
         assert_eq!(left, if published { 0 } else { 3 });
         for shard in [0, 1] {
-            let covers = cursor_covers(&storage, &service, shard_topic(shard)).await;
+            let covers = cursor_covers(&service, shard_topic(shard)).await;
             assert_eq!(covers, published, "the cursor of shard {shard}");
         }
 
@@ -384,7 +377,7 @@ async fn stopped_apply_whole() {
         let topics = documents.each_ref().map(|document| document.topic);
         let mut applied = Vec::new();
         for document in &documents {
-            let covers = cursor_covers(&storage, &service, document.topic).await;
+            let covers = cursor_covers(&service, document.topic).await;
             for (target, ..) in &document.events {
                 let (space, key) = (target.storage_keyspace(), target.storage_key());
                 let row = read_storage_value(&storage, space, key).await;
@@ -400,7 +393,7 @@ async fn stopped_apply_whole() {
             assert_eq!(targets.len(), expected, "{targets:?}");
         }
         for topic_id in topics {
-            assert!(cursor_covers(&storage, &service, topic_id).await);
+            assert!(cursor_covers(&service, topic_id).await);
         }
         applied[0]
     })
@@ -416,7 +409,7 @@ async fn stopped_mixed_whole() {
         let good = [logged(&created(4, 1)), registered(&created(4, 1))];
         let mut before = None;
         for _ in 0..3 {
-            let covers = cursor_covers(&storage, &service, topic_id).await;
+            let covers = cursor_covers(&service, topic_id).await;
             for event in &good {
                 let (space, key) = (
                     event.target().storage_keyspace(),
@@ -433,7 +426,7 @@ async fn stopped_mixed_whole() {
             let pass = service.reconcile_document_topics([topic_id]).await;
             pass.expect("the next pass succeeds");
         }
-        assert!(cursor_covers(&storage, &service, topic_id).await);
+        assert!(cursor_covers(&service, topic_id).await);
         before == Some(true)
     })
     .await;
@@ -491,7 +484,7 @@ async fn moving_row_stays() {
     assert_eq!(settled, [0, 2]);
     assert_eq!(rows_left(&storage, &documents).await, 1);
     assert_eq!(numbers(&service, 1), [1]);
-    assert!(cursor_covers(&storage, &service, shard_topic(1)).await);
+    assert!(cursor_covers(&service, shard_topic(1)).await);
     service.shutdown().await;
 }
 
@@ -522,46 +515,19 @@ fn topic_views(service: &DocumentSyncService, shards: u32) -> Vec<Option<TopicVi
     views.map(|view| view.expect("the topic reads")).collect()
 }
 
-/// Rewrites the cursor of `topic_id` unchanged, so that a commit which read it before conflicts.
-async fn touch_cursor(storage: &StorageHandle, topic_id: ::irokle::TopicId) {
-    let key = topic_cursor_key(topic_id);
-    loop {
-        let start = StorageEffect::StartTransaction { read: false };
-        let Event::Storage(StorageEvent::TransactionStarted { txn_id }) =
-            storage.send_storage_effect(start).await
-        else {
-            panic!("a transaction starts");
-        };
-        let read = StorageEffect::Read {
-            key_space: APPLIED_OPS_KEYSPACE,
-            key: key.clone(),
-            txn_id: Some(txn_id),
-        };
-        let event = storage.send_storage_effect(read).await;
-        let Event::Storage(StorageEvent::ReadResult { value, .. }) = event else {
-            panic!("the cursor reads: {event:?}");
-        };
-        let Some(value) = value else {
-            let abort = StorageEffect::AbortTransaction { txn_id };
-            storage.send_storage_effect(abort).await;
-            return;
-        };
-        let write = StorageEffect::Write {
-            key_space: APPLIED_OPS_KEYSPACE,
-            key: key.clone(),
-            value,
-            txn_id: Some(txn_id),
-        };
-        storage.send_storage_effect(write).await;
-        let commit = StorageEffect::CommitTransaction { txn_id };
-        let event = storage.send_storage_effect(commit).await;
-        if matches!(
-            event,
-            Event::Storage(StorageEvent::TransactionCommitted { .. })
-        ) {
-            return;
-        }
-    }
+/// Rewrites the realm config row, which a publish reads, so that one which read it before
+/// conflicts. The rows of this test have no config, so it stays absent.
+async fn touch_config(storage: &StorageHandle, realm_id: RealmId) {
+    let touch = StorageEffect::Delete {
+        key_space: REALM_CONFIG_KEYSPACE,
+        key: realm_id.as_bytes().to_vec().into(),
+        txn_id: None,
+    };
+    let event = storage.send_storage_effect(touch).await;
+    assert!(
+        matches!(event, Event::Storage(StorageEvent::DeleteResult { .. })),
+        "{event:?}"
+    );
 }
 
 // Many publishers share topics, commits and conflicts. Each event is appended once with its cursor
@@ -582,7 +548,7 @@ async fn crowded_publishes_agree() {
             let conflicts = conflicts.clone();
             async move {
                 if disturbed {
-                    touch_cursor(&real, shard_topic(0)).await;
+                    touch_config(&real, RealmId::from_bytes([42; 32])).await;
                 }
                 let event = real.send_storage_effect(effect).await;
                 let conflict = StorageError::TransactionConflict;
@@ -630,7 +596,7 @@ async fn crowded_publishes_agree() {
             let mut held = numbers(&service, shard);
             held.sort_unstable();
             assert_eq!(held, expected, "{kind} shard {shard}");
-            assert!(cursor_covers(&real, &service, shard_topic(shard)).await);
+            assert!(cursor_covers(&service, shard_topic(shard)).await);
         }
         proxy.leave_origin();
         drop(proxy);
@@ -706,7 +672,7 @@ async fn failed_publish_whole() {
                 let held = numbers(&service, shard).len();
                 let left = rows_left(&storage, documents).await;
                 assert_eq!((held + left, held % 2), (2, 0), "{kind} {failure:?}");
-                let covers = cursor_covers(&storage, &service, shard_topic(shard)).await;
+                let covers = cursor_covers(&service, shard_topic(shard)).await;
                 assert_eq!(covers, held > 0, "{kind} {failure:?}");
                 publish_rows(&service, documents).await;
                 assert_eq!(numbers(&service, shard), [1, 2], "{kind} {failure:?}");
