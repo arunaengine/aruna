@@ -541,6 +541,7 @@ async fn quarantine_batch_accounting() {
         topic: topic_id,
         actor: ::irokle::ActorId::from_bytes([actor; 32]),
         actor_seq,
+        position: 0,
     };
     let commit = |rejections: Vec<SyncRejection>| {
         let service = service.clone();

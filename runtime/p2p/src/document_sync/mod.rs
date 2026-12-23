@@ -16,7 +16,7 @@ use aruna_core::keyspaces::SYNC_SPACE_PREFIX;
 use aruna_core::persistence::FjallPersistPolicy;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
-use aruna_core::structs::sync_quarantine::SyncRejection;
+use aruna_core::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
 use commonstorage::{Database, Durability, Keyspace, KeyspaceOptions};
 use parking_lot::{Mutex, RwLock};
 use tracing::warn;
@@ -269,8 +269,8 @@ pub(crate) fn node_to_peer(node_id: &NodeId) -> PeerId {
 
 struct DocumentEventBatch {
     cursor: ::irokle::ActorClock,
-    events: Vec<(DocumentEvent, ::irokle::ActorId, u64)>,
-    /// Ops whose transport payload never decoded into an event. They are
+    events: Vec<(DocumentEvent, SyncQuarantineIdentity)>,
+    /// Payloads that never decoded into an event. They are
     /// permanent by construction: no redelivery can make the bytes valid.
     rejections: Vec<SyncRejection>,
 }
