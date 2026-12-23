@@ -121,6 +121,7 @@ async fn cancel_stops_job() {
 mod operations {
     use aruna_core::install_work::{index_key, open_key, task_key};
     use aruna_core::structs::execution::job::local::JobRecord;
+    use aruna_ops_identity::document_repository::GetConfigError;
     use serde_json::json;
 
     use super::*;
@@ -255,6 +256,10 @@ mod operations {
         child_result(Ok::<(), StoreError>(()))
     }
 
+    fn listed(config: RealmConfigDocument) -> IoResult {
+        child_result(Ok::<_, GetConfigError>(config))
+    }
+
     fn task_row() -> WorkRow {
         let mut task = dispatched();
         task.kind = WorkKind::Recipe;
@@ -304,6 +309,7 @@ mod operations {
         let mut retire = RetireWork::new(&config, 5);
         retire.first().unwrap();
         assert!(is_child(&retire.next(scanned(&[task]))));
+        assert!(is_child(&retire.next(listed(config))));
         assert_eq!(retire.next(deleted()), Ok(Next::Done(0)));
     }
 
@@ -325,7 +331,8 @@ mod operations {
         config.installs.clear();
         let mut retire = RetireWork::new(&config, 5);
         retire.first().unwrap();
-        assert_eq!(retire.next(scanned(&[task])), Ok(delete));
+        assert!(is_child(&retire.next(scanned(&[task]))));
+        assert_eq!(retire.next(listed(config)), Ok(delete));
         assert_eq!(retire.next(deleted()), Ok(Next::Done(1)));
     }
 
@@ -345,6 +352,7 @@ mod operations {
         let mut retire = RetireWork::new(&config, 5);
         retire.first().unwrap();
         assert!(is_child(&retire.next(scanned(&[dispatched()]))));
+        assert!(is_child(&retire.next(listed(config))));
         assert!(is_child(&retire.next(no_record())));
         assert_eq!(retire.next(deleted()), Ok(Next::Done(1)));
     }

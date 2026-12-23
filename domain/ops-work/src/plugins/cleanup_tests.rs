@@ -54,6 +54,7 @@ async fn expired_gaps() {
 fn sweep_by_standing() {
     let (removing, kept) = (Ulid::from_parts(1, 1), Ulid::from_parts(1, 2));
     let mut plan = SweepEvents {
+        realm_id: RealmId::from_bytes([1; 32]),
         installs: BTreeMap::from([(removing, Standing::Removing), (kept, Standing::Kept)]),
         now_ms: 9,
         phase: SweepPhase::Scanning(Table::Replays, Table::Replays.scan()),
@@ -120,6 +121,7 @@ fn sweep_deletes_paged() {
     // A table read in pages deletes each page's rows before the next page is read.
     let removing = Ulid::from_parts(1, 1);
     let mut plan = SweepEvents {
+        realm_id: RealmId::from_bytes([1; 32]),
         installs: BTreeMap::from([(removing, Standing::Removing)]),
         now_ms: 9,
         phase: SweepPhase::Scanning(Table::Replays, Table::Replays.scan()),

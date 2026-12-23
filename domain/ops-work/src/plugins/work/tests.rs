@@ -564,6 +564,23 @@ async fn reserved_work_settles() {
     assert_eq!(drive(holds_job(&spec), &fixture.ctx).await, Ok(false));
 }
 
+// Work of an install that arrived after the upkeep's list was read is not retired.
+#[tokio::test]
+async fn late_install_works() {
+    let fixture = Fixture::new().await;
+    let install = installed(&fixture).await;
+    let mut listed = read_config(&fixture.ctx, fixture.actor.realm_id)
+        .await
+        .unwrap();
+    listed.installs.clear();
+    let row = proposed(&install, 1);
+    let reserved = reserve((&install, &call(1)), row.clone(), None).unwrap();
+    drive(reserved, &fixture.ctx).await.unwrap();
+    assert_eq!(retire_work(&fixture.ctx, &listed, 5).await, Ok(0));
+    let kept = drive(read_work(install.install_id, row.work_id), &fixture.ctx).await;
+    assert_eq!(kept, Ok(Some(row)));
+}
+
 #[tokio::test]
 async fn removal_keeps_finished() {
     // A removed install's reserved work whose job already finished keeps the job, settles, and

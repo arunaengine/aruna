@@ -15,7 +15,7 @@ use aruna_core::structs::execution::job::family::{JobFamilyId, JobProjection, Lo
 use aruna_core::structs::execution::job::identity::{JobId, RETENTION_MS};
 use aruna_core::structs::execution::job::input::{JobPayload, PluginWorkSpec};
 use aruna_core::structs::execution::job::local::{JobRecord, WorkspaceMode};
-use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::user::id::UserId;
 use aruna_plugin_contract::calls::{ErrorKind, Field, HostError, JobStatus};
 use base64::Engine;
@@ -465,6 +465,8 @@ struct RetiredRow {
 #[derive(Debug, PartialEq)]
 enum RetirePhase {
     Scan,
+    /// Reads the installs again, since the works name one the list lacks.
+    Listing,
     Reconcile(Box<RetiredRow>),
     Record(Box<RetiredRow>, JobId),
     Cancel(Box<RetiredRow>, JobId),
@@ -476,6 +478,7 @@ enum RetirePhase {
 /// and kept; a row stays as long as its cancel was not accepted. Answers how many rows went.
 #[derive(Debug, PartialEq)]
 pub struct RetireWork {
+    realm_id: RealmId,
     kept: Vec<Ulid>,
     now_ms: u64,
     rows: VecDeque<(Vec<u8>, Vec<u8>)>,
@@ -485,12 +488,9 @@ pub struct RetireWork {
 
 impl RetireWork {
     pub fn new(config: &RealmConfigDocument, now_ms: u64) -> Self {
-        let kept = (config.installs.iter())
-            .filter(|install| install.state != InstallState::Removing)
-            .map(|install| install.install_id)
-            .collect();
         Self {
-            kept,
+            realm_id: config.realm_id,
+            kept: kept_installs(config),
             now_ms,
             rows: VecDeque::new(),
             dropped: Vec::new(),
@@ -561,6 +561,18 @@ impl Operation for RetireWork {
         match std::mem::replace(&mut self.phase, RetirePhase::Mark) {
             RetirePhase::Scan => {
                 self.rows = result.child::<Rows, StoreError>()??.into();
+                let mut installs = self.rows.iter().filter_map(|(key, _)| install_at(key));
+                if installs.all(|install| self.kept.contains(&install)) {
+                    return self.advance();
+                }
+                // An install may have come, with its first work, since the list was read.
+                self.phase = RetirePhase::Listing;
+                Ok(Next::Call(config_call(self.realm_id)))
+            }
+            RetirePhase::Listing => {
+                let config = config_answer(result);
+                let config = config.map_err(|error| StoreError::Message(error.to_string()))?;
+                self.kept = kept_installs(&config);
                 self.advance()
             }
             RetirePhase::Reconcile(mut item) => {
@@ -612,6 +624,13 @@ impl Operation for RetireWork {
             }
         }
     }
+}
+
+fn kept_installs(config: &RealmConfigDocument) -> Vec<Ulid> {
+    (config.installs.iter())
+        .filter(|install| install.state != InstallState::Removing)
+        .map(|install| install.install_id)
+        .collect()
 }
 
 fn fill(status: &mut JobStatus, summary: Summary) {
