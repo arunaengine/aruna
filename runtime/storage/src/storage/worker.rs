@@ -1146,6 +1146,7 @@ fn iter_matches_key(prefix: Option<&ByteView>, start: Option<&IterStart>, key: &
     match start {
         Some(IterStart::After(start)) if key <= start.as_ref() => false,
         Some(IterStart::At(start)) if key < start.as_ref() => false,
+        Some(IterStart::Before(start)) if key >= start.as_ref() => false,
         _ => true,
     }
 }
@@ -1499,26 +1500,39 @@ pub(super) fn iterate_page<R: Readable>(
     start: Option<&IterStart>,
     limit: usize,
 ) -> Result<PageResult, StorageError> {
-    match page_bounds(prefix, start) {
-        Some(bounds) => collect_page(reader.range(keyspace, bounds), limit, guard_row),
-        None => Ok((Vec::new(), None)),
+    let Some(bounds) = page_bounds(prefix, start) else {
+        return Ok((Vec::new(), None));
+    };
+    let rows = reader.range(keyspace, bounds);
+    match start {
+        Some(IterStart::Before(_)) => collect_page(rows.rev(), limit, guard_row),
+        _ => collect_page(rows, limit, guard_row),
     }
 }
 
 /// The key bounds of a page under `prefix` from `start`, or `None` when they hold no key; a start
-/// below the prefix begins at it.
+/// outside the prefix begins at its edge. A backward page ends where a forward one begins.
 pub(super) fn page_bounds(
     prefix: Option<&ByteView>,
     start: Option<&IterStart>,
 ) -> Option<KeyBounds> {
-    let start = start.map(|start| match start {
-        IterStart::After(key) => Excluded(key.as_ref().to_vec()),
-        IterStart::At(key) => Included(key.as_ref().to_vec()),
+    let mut before = None;
+    let start = start.and_then(|start| match start {
+        IterStart::After(key) => Some(Excluded(key.as_ref().to_vec())),
+        IterStart::At(key) => Some(Included(key.as_ref().to_vec())),
+        IterStart::Before(key) => {
+            before = Some(key.as_ref().to_vec());
+            None
+        }
     });
     let Some(prefix) = prefix.map(|prefix| prefix.as_ref().to_vec()) else {
-        return Some((start.unwrap_or(Unbounded), Unbounded));
+        return Some((
+            start.unwrap_or(Unbounded),
+            before.map_or(Unbounded, Excluded),
+        ));
     };
-    let end = prefix_upper_bound(&prefix).map_or(Unbounded, Excluded);
+    let ends = prefix_upper_bound(&prefix).into_iter().chain(before);
+    let end = ends.min().map_or(Unbounded, Excluded);
     let start = match start {
         Some(Excluded(key) | Included(key)) if key < prefix => Included(prefix),
         Some(bound) => bound,
@@ -1533,6 +1547,7 @@ pub(super) fn page_bounds(
 pub(super) fn range_bounds(start: &IterStart, end: &IterEnd) -> Option<KeyBounds> {
     let (from, to) = (start.key().as_ref(), end.key().as_ref());
     let empty = match (start, end) {
+        (IterStart::Before(_), _) => true,
         (IterStart::At(_), IterEnd::Through(_)) => from > to,
         _ => from >= to,
     };
@@ -1540,7 +1555,7 @@ pub(super) fn range_bounds(start: &IterStart, end: &IterEnd) -> Option<KeyBounds
         return None;
     }
     let lower = match start {
-        IterStart::After(key) => Excluded(key.as_ref().to_vec()),
+        IterStart::After(key) | IterStart::Before(key) => Excluded(key.as_ref().to_vec()),
         IterStart::At(key) => Included(key.as_ref().to_vec()),
     };
     let upper = match end {

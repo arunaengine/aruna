@@ -176,6 +176,9 @@ impl FjallStorage {
             Some(kept) if is_source(key_space) => kept,
             _ => return Ok((rows, next)),
         };
+        if let Some(IterStart::Before(_)) = start {
+            return Err(StorageError::InvalidEffect);
+        }
         let (kept_prefix, kept_start) = kept_cursor(key_space, prefix, start);
         let kept_page = iterate_page(
             snapshot,
@@ -198,6 +201,7 @@ pub(super) fn kept_cursor(
     let kept_start = start.map(|start| match start {
         IterStart::After(key) => IterStart::After(tagged(key_space, key)),
         IterStart::At(key) => IterStart::At(tagged(key_space, key)),
+        IterStart::Before(key) => IterStart::Before(tagged(key_space, key)),
     });
     (kept_prefix, kept_start)
 }

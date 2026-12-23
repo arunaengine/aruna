@@ -884,19 +884,22 @@ pub enum StoragePriority {
     Bulk,
 }
 
-/// Lower bound for a [`StorageEffect::Iter`] scan.
+/// Where a [`StorageEffect::Iter`] scan begins, and whether it runs backwards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IterStart {
     /// Exclusive cursor: iteration begins at the first key greater than this.
     After(Key),
     /// Inclusive seek: iteration begins at this key if it exists.
     At(Key),
+    /// Exclusive cursor of a backward scan: iteration begins at the last key less than this and
+    /// goes down. An [`StorageEffect::IterRange`] cannot run backwards and finds nothing.
+    Before(Key),
 }
 
 impl IterStart {
     pub fn key(&self) -> &Key {
         match self {
-            IterStart::After(key) | IterStart::At(key) => key,
+            IterStart::After(key) | IterStart::At(key) | IterStart::Before(key) => key,
         }
     }
 }
