@@ -4,6 +4,7 @@
 
 use super::*;
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::{RowChanges, child_changes};
 use std::sync::Arc;
 
 async fn note_membership(
@@ -211,6 +212,15 @@ fn rebases_after_agreement() {
 
 // One lagging node among fresh ones is not the realm disagreeing: the fresh
 // copy is taken and nothing is ever re-based on the lagging one.
+// An install that ended while an attempt asked its peers keeps the marker it stored.
+#[test]
+fn newer_marker_stays() {
+    let seen = Value::from(vec![1]);
+    let mark = marker_write(realm(), Some(seen), &RealmMarker::default()).unwrap();
+    let changes = child_changes(mark, |_| Some(Value::from(vec![2])));
+    assert_eq!(changes, RowChanges::default());
+}
+
 #[test]
 fn prefers_fresh_copy() {
     let installed = clock(&[(1, 5)]);
