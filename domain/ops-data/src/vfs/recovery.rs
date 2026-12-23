@@ -12,13 +12,14 @@ use super::{
     STAGE_RETENTION_MS, STATE_PAGE, TOMBSTONE_RETENTION_MS, VfsError, head_key, head_of, record_of,
     state_delete, state_read, state_row, token_of, unexpected, vfs_call, vfs_event,
 };
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     BLOB_HEAD_KEYSPACE, BUCKET_CREATION_KEYSPACE, NFS_STATE_KEYSPACE, S3_BUCKET_KEYSPACE,
     VFS_WATCH_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BucketInfo, incarnation};
 use aruna_core::structs::storage::vfs::{
@@ -985,10 +986,11 @@ pub struct SweepTombstonesOperation {
     cursor: Option<Vec<u8>>,
     step: SweepStep,
     outcome: SweepOutcome,
-    deletes: Vec<(&'static str, Key)>,
+    /// Expired rows as the page read them; one written again meanwhile stays.
+    deletes: Vec<SettledRow>,
     receipts: VecDeque<VfsReceipt>,
-    /// Expired retained checkpoints: their row key and record.
-    stages: VecDeque<(Key, NfsStageRecord)>,
+    /// Expired retained checkpoints: their row and record.
+    stages: VecDeque<(SettledRow, NfsStageRecord)>,
     scopes: VecDeque<BucketScope>,
     active: BTreeSet<Ulid>,
     close_cursor: Option<Key>,
@@ -1056,15 +1058,15 @@ impl Operation for SweepTombstonesOperation {
                 self.next_receipt()
             }
             SweepStep::Checkpoint => {
-                let (key, _) = self.stages.pop_front().ok_or(VfsError::Conflict)?;
+                let (row, _) = self.stages.pop_front().ok_or(VfsError::Conflict)?;
                 // A checkpoint the adapter could not remove keeps its row for the next sweep.
                 if vfs_event(result).is_ok() {
-                    self.deletes.push((NFS_STATE_KEYSPACE, key));
+                    self.deletes.push(row);
                 }
                 self.next_stage()
             }
             SweepStep::Delete => {
-                result.done()?;
+                result.child::<(), IoError>()??;
                 self.after_state()
             }
             SweepStep::TokenPage => self.tokens_read(result),
@@ -1131,13 +1133,13 @@ impl SweepTombstonesOperation {
                     if let Some(VfsHandleRow::Tombstone { retired_at_ms, .. }) = row
                         && self.expired(retired_at_ms)
                     {
-                        self.deletes.push((NFS_STATE_KEYSPACE, key));
+                        self.deletes.push(state_seen(key, value));
                     }
                 }
                 VfsKey::Cookie(..) => {
                     let position = record_of::<CookiePosition>(Some(&value)).ok().flatten();
                     if position.is_some_and(|position| self.expired(position.retired_at_ms)) {
-                        self.deletes.push((NFS_STATE_KEYSPACE, key));
+                        self.deletes.push(state_seen(key, value));
                     }
                 }
                 VfsKey::Receipt(_) => {
@@ -1161,7 +1163,7 @@ impl SweepTombstonesOperation {
                         && record.updated_at_ms.saturating_add(self.stage_retention_ms)
                             <= self.now_ms
                     {
-                        self.stages.push_back((key, record));
+                        self.stages.push_back((state_seen(key, value), record));
                     }
                 }
                 _ => {}
@@ -1243,7 +1245,8 @@ impl SweepTombstonesOperation {
         }
         let deletes = std::mem::take(&mut self.deletes);
         self.outcome.removed += deletes.len();
-        self.call(SweepStep::Delete, IoCall::Delete(deletes))
+        let settle = SettleRowsOperation::new(deletes);
+        self.call(SweepStep::Delete, settle.into_call())
     }
 
     fn after_state(&mut self) -> SweepTurn {
@@ -1368,5 +1371,15 @@ impl SweepTombstonesOperation {
         let mut outcome = std::mem::take(&mut self.outcome);
         outcome.next = next;
         Ok(Next::Done(outcome))
+    }
+}
+
+/// One file server state row as it was read, to delete while it is unchanged.
+fn state_seen(key: Key, seen: Value) -> SettledRow {
+    SettledRow {
+        space: NFS_STATE_KEYSPACE,
+        key,
+        seen,
+        write: None,
     }
 }
