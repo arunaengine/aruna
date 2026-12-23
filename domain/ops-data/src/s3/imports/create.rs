@@ -82,6 +82,8 @@ pub struct CreateImportOperation {
     moving: Option<CompressionMigration>,
     /// Runs in a caller's transaction, which the caller commits or aborts.
     nested: bool,
+    /// Links a further provider bucket to a bucket that has 1:1 links.
+    further: bool,
     rule: Option<BackendImport>,
 }
 
@@ -156,6 +158,7 @@ impl CreateImportOperation {
             backends: Vec::new(),
             moving: None,
             nested: false,
+            further: false,
             rule: None,
         }
     }
@@ -173,6 +176,13 @@ impl CreateImportOperation {
     /// ensures it again and notes whether Aruna created it.
     pub fn bucket_ready(mut self, backend_id: Ulid, bucket: String, created: bool) -> Self {
         self.checked.push((backend_id, bucket, created));
+        self
+    }
+
+    /// Lets the rule share its bucket with the bucket's other 1:1 links on the same storage. No
+    /// rule of the group may use its provider bucket then.
+    pub fn further_link(mut self) -> Self {
+        self.further = true;
         self
     }
 
@@ -408,6 +418,17 @@ impl CreateImportOperation {
         }
     }
 
+    /// Whether `rule` already uses the provider bucket of a further link.
+    fn takes_bucket(&self, rule: &BackendImport) -> bool {
+        let bucket = path_bucket(&self.input.backend_prefix).filter(|_| self.further);
+        bucket.is_some_and(|bucket| rule.uses_bucket(self.input.backend_id, bucket))
+    }
+
+    /// Whether `rule` is a 1:1 link next to which a further one may stand.
+    fn sibling_link(&self, rule: &BackendImport) -> bool {
+        self.further && rule.backend_id == self.input.backend_id && rule.mapped_bucket().is_some()
+    }
+
     /// Another rule must neither write where this one reads or writes, nor read where it writes,
     /// unless both write inside the folder they read: each then records its own files there.
     fn shares_folder(&self, rule: &BackendImport) -> bool {
@@ -470,13 +491,14 @@ impl CreateImportOperation {
             let rule = BackendImport::from_bytes(&value)?;
             if rule.bucket == self.input.bucket
                 && folders_overlap(&rule.key_prefix, &self.input.key_prefix)
+                && !self.sibling_link(&rule)
             {
                 return Err(ImportRuleError::Conflict(format!(
                     "import {} already imports into this folder",
                     rule.import_id
                 )));
             }
-            if self.shares_folder(&rule) {
+            if self.takes_bucket(&rule) || self.shares_folder(&rule) {
                 return Err(ImportRuleError::Conflict(format!(
                     "import {} reads or writes the same backend folder",
                     rule.import_id

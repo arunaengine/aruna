@@ -6,6 +6,7 @@ pub mod change;
 pub mod create;
 pub mod cron;
 pub mod folders;
+pub mod overflow;
 pub mod remove;
 pub mod shared;
 
@@ -85,12 +86,18 @@ pub fn run_error(state: JobState, error: Option<&JobError>) -> Option<String> {
     if !matches!(state, JobState::Failed | JobState::Indeterminate) {
         return None;
     }
-    let text = error?.message.to_ascii_lowercase();
+    let reason = provider_reason(&error?.message).unwrap_or("The run stopped with an error");
+    Some(reason.to_string())
+}
+
+/// A short fixed reason for an error text of a provider; `None` when it names no known cause.
+fn provider_reason(text: &str) -> Option<&'static str> {
+    let text = text.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
-    let reason = if has(&["permission", "denied", "forbidden", "unauthorized"]) {
-        "No access to the bucket"
+    if has(&["permission", "denied", "forbidden", "unauthorized"]) {
+        Some("No access to the bucket")
     } else if has(&["not found", "nosuchbucket", "does not exist"]) {
-        "Bucket not found"
+        Some("Bucket not found")
     } else if has(&[
         "timed out",
         "timeout",
@@ -99,11 +106,10 @@ pub fn run_error(state: JobState, error: Option<&JobError>) -> Option<String> {
         "dns",
         "unavailable",
     ]) {
-        "Storage could not be reached"
+        Some("Storage could not be reached")
     } else {
-        "The run stopped with an error"
-    };
-    Some(reason.to_string())
+        None
+    }
 }
 
 /// The run a rule last started; `None` before the first run and after its job record was pruned.
