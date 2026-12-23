@@ -17,6 +17,7 @@ pub mod owner;
 pub mod persistence;
 mod policies;
 mod preimage;
+mod queue_fronts;
 mod rebuild;
 mod records;
 pub mod sealing;
@@ -33,6 +34,8 @@ mod tests_commits;
 mod tests_config;
 #[cfg(test)]
 mod tests_counters;
+#[cfg(test)]
+mod tests_fronts;
 #[cfg(test)]
 mod tests_health;
 #[cfg(test)]

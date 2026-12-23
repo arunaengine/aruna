@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use aruna_core::credential_encryption::CredentialEncryptionKey;
-use aruna_core::effects::{Effect, StorageEffect, StoragePriority};
+use aruna_core::effects::{Effect, IterStart, StorageEffect, StoragePriority};
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::{Handle, StoragePort};
@@ -32,6 +32,7 @@ use super::hot_cache::{HotCache, Row, cached_slot};
 use super::metrics::{InFlightGuard, StorageMetrics, StorageMetricsSnapshot};
 use super::owner::TransactionOwner;
 use super::policies::PolicyPrograms;
+use super::queue_fronts::scanned_queue;
 use super::sealing::{open_event, seal_effect};
 use super::staged::{StagedCalls, StagedTxns};
 use super::telemetry::{effect_kind, storage_effect_kind, storage_effect_span, storage_event_kind};
@@ -524,7 +525,18 @@ impl StorageHandle {
             {
                 self.read_batch(cache, reads).await
             }
-            effect => self.dispatch_queued(effect).await,
+            mut effect => {
+                // A queue is scanned from its front, which moves to the first row found.
+                let scan = scanned_queue(&effect).map(|queue| cache.fronts.begin_scan(queue));
+                if let (Some(scan), StorageEffect::Iter { start, .. }) = (&scan, &mut effect) {
+                    *start = scan.first.clone().map(IterStart::At);
+                }
+                let event = self.dispatch_queued(effect).await;
+                if let (Some(scan), StorageEvent::IterResult { values, .. }) = (scan, &event) {
+                    scan.finish(values.first().map(|(key, _)| key));
+                }
+                event
+            }
         }
     }
 
