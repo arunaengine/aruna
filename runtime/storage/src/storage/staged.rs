@@ -62,10 +62,6 @@ impl StagedTxns {
 
     /// Keeps a write or counter change for later and answers it; gives back every other call and
     /// those of a transaction this store did not start here.
-    #[expect(
-        clippy::result_large_err,
-        reason = "the error hands a call for the storage thread back by value"
-    )]
     pub(super) fn stage(
         &self,
         txn_id: Ulid,
