@@ -2411,6 +2411,7 @@ async fn plain_owns_copy() {
             listed: true,
             shared: Vec::new(),
             mapped: false,
+            limits: None,
         };
         op.version_id = Some(Ulid::generate());
         let _ = op.start_plain(target, ResolvedBackend::new(backend.clone(), None));
