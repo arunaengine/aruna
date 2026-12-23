@@ -46,8 +46,85 @@ fn apply_bump_invalidates() {
     let cache = cache();
     let now = Instant::now();
     cache.insert(key(1), rows(1), (cache.stamp(1), 1), now);
-    cache.bump_apply();
+    cache.begin_apply(None);
+    cache.end_apply(None);
     assert_eq!(cache.get(&key(1), cache.stamp(1), now), None);
+}
+
+// Results from before a write are not served while its commit may already be there.
+#[test]
+fn running_write_misses() {
+    let cache = Arc::new(cache());
+    let now = Instant::now();
+    cache.insert(key(1), rows(1), (cache.stamp(1), 1), now);
+    let write = AppliedWrite::new(&cache, Some(vec!["one".to_string()]));
+    assert_eq!(cache.get(&key(1), cache.stamp(1), now), None);
+    drop(write);
+    cache.insert(key(1), rows(1), (cache.stamp(1), 1), now);
+    assert!(cache.get(&key(1), cache.stamp(1), now).is_some());
+}
+
+fn changed(cache: &QueryCache, since: u64) -> (bool, Vec<String>) {
+    let asked = ["one", "two", "three"].map(str::to_string).to_vec();
+    cache.changed(asked, since)
+}
+
+// A read finds each graph that changed since it began or changes still, and no other one. What
+// the log forgot counts as changed.
+#[test]
+fn log_names_changes() {
+    let cache = Arc::new(cache());
+    let now = || cache.stamp(0)[1];
+    let unsure = |since| changed(&cache, since).1;
+    let write = |graph: &str| AppliedWrite::new(&cache, Some(vec![graph.to_string()]));
+    let (start, one) = (now(), write("one"));
+    assert_eq!(unsure(start), ["one"]);
+    drop(one);
+    let after = now();
+    assert_eq!(unsure(start), ["one"]);
+    assert!(unsure(after).is_empty());
+    let (first, second) = (write("two"), write("two"));
+    drop(first);
+    assert_eq!(unsure(now()), ["two"]);
+    drop(second);
+    assert!(unsure(now()).is_empty());
+
+    let unknown = AppliedWrite::new(&cache, None);
+    assert_eq!(unsure(now()).len(), 3);
+    let during = now();
+    drop(unknown);
+    assert_eq!(unsure(during).len(), 3);
+    assert!(unsure(now()).is_empty());
+
+    let start = now();
+    for index in 0..=CHANGES_KEPT {
+        drop(write(&format!("other {index}")));
+    }
+    assert_eq!(unsure(start).len(), 3, "the log may have forgotten them");
+    assert!(unsure(now()).is_empty());
+    assert!(!changed(&cache, 0).0, "nobody else may read any of them");
+}
+
+// A write that is known to keep its readers concerns no read once it ended. One that brought
+// others is told apart, however many graphs were created since.
+#[test]
+fn log_names_readers() {
+    let cache = Arc::new(cache());
+    let write = |graph: &str, readers| {
+        let mut write = AppliedWrite::new(&cache, Some(vec![graph.to_string()]));
+        write.set_readers(|_| readers);
+        drop(write);
+    };
+    let start = cache.stamp(0)[1];
+    write("one", Readers::Same);
+    assert_eq!(changed(&cache, start), (false, Vec::new()));
+    write("two", Readers::Others);
+    let after = cache.stamp(0)[1];
+    for index in 0..=CHANGES_KEPT {
+        write(&format!("other {index}"), Readers::Unknown);
+    }
+    assert!(changed(&cache, start).0);
+    assert!(!changed(&cache, after).0);
 }
 
 #[test]

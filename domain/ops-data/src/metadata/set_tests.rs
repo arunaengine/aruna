@@ -31,10 +31,13 @@ use crate::metadata::projection::ProjectEventsOperation;
 /// Longer than every retry of a failed job.
 const LATER_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// The keyspace and the key of a row.
+type RowKey = (&'static str, Vec<u8>);
+
 /// What a run leaves: its rows without their times, and the graph of each document.
 #[derive(Debug, PartialEq)]
 struct Left {
-    rows: BTreeMap<(&'static str, Vec<u8>), Vec<u8>>,
+    rows: BTreeMap<RowKey, Vec<u8>>,
     graphs: BTreeMap<Ulid, Option<String>>,
 }
 
@@ -55,8 +58,8 @@ impl Node {
     fn new() -> Self {
         let files = tempfile::tempdir().expect("a folder for the graph store");
         let options = GraphOptions::default();
-        let graph = GraphHandle::open(files.path(), node(9), None, None, options);
         let storage = MemoryStorage::open();
+        let graph = GraphHandle::open(files.path(), node(9), None, storage.clone(), options);
         let context = DriverContext {
             graph_handle: Some(graph.expect("the graph store opens")),
             ..test_context(storage.clone())
@@ -121,7 +124,7 @@ impl Node {
 /// A row without the times it carries; a wake-up timer is left out.
 fn untimed(
     ((space, key), value): ((&'static str, ByteView), ByteView),
-) -> Option<((&'static str, Vec<u8>), Vec<u8>)> {
+) -> Option<(RowKey, Vec<u8>)> {
     let (mut key, mut value) = (key.to_vec(), value.to_vec());
     if postcard::from_bytes::<PersistedTaskTimer>(&value).is_ok()
         && postcard::from_bytes::<TaskKey>(&key).is_ok()

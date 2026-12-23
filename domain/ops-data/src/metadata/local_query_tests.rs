@@ -100,9 +100,41 @@ fn filtered_query_caches() {
     let answered = answer(MetadataEvent::QueryResult {
         results: results.clone(),
     });
-    assert_eq!(query.next(answered), Ok(Next::Call(store)));
+    assert!(runs_child(query.next(answered)), "the scope is checked");
+    let stands = child(Ok::<_, MetadataError>(true));
+    assert_eq!(query.next(stands), Ok(Next::Call(store)));
     let stored = answer(MetadataEvent::QueryCacheStored { accepted: true });
     assert_eq!(query.next(stored), Ok(Next::Done(results)));
+}
+
+// A query whose documents changed their readers meanwhile answers nothing it read. It starts
+// again, and gives up once that happened every time.
+#[test]
+fn moved_scope_restarts() {
+    let (mut query, _) = looked_up(None, vec![record(1)]);
+    let stamp = || graph_call(MetadataEffect::QueryCacheStamp);
+    let registry = Arc::new(vec![record(1)]);
+    for tries in 0..=RECHECK_TRIES {
+        query.next(entry(None)).unwrap();
+        let results = MetadataQueryResults::Boolean(true);
+        let answered = answer(MetadataEvent::QueryResult { results });
+        assert!(runs_child(query.next(answered)));
+        let moved = query.next(child(Ok::<_, MetadataError>(false)));
+        if tries == RECHECK_TRIES {
+            assert_eq!(moved, Err(scope_moved()));
+            break;
+        }
+        assert_eq!(moved, Ok(Next::Call(stamp())));
+        assert!(runs_child(query.next(entry(None))));
+        let scoped = query.next(child(Ok::<_, MetadataError>(registry.clone())));
+        assert!(runs_child(scoped));
+        let visible = VisibleRecords {
+            records: vec![record(1)],
+            readable_groups: 0,
+        };
+        let lookup = query.next(child(Ok::<_, MetadataError>(visible)));
+        assert!(matches!(lookup, Ok(Next::Call(IoCall::Effect(_)))));
+    }
 }
 
 #[test]

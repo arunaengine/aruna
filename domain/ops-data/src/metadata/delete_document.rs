@@ -4,15 +4,18 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
+use aruna_core::effects::Effect;
 use aruna_core::errors::{ConversionError, StorageError};
+use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{ID_MAPPING_KEYSPACE, METADATA_INDEX_KEYSPACE, REALM_CONFIG_KEYSPACE};
 use aruna_core::metadata::{
     GraphLifecycleRecord, GraphPruneRecord, MetadataDeleteRecord, MetadataEffect, MetadataError,
-    MetadataLifecycleRecord,
+    MetadataEvent, MetadataLifecycleRecord,
 };
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::rows::{outside_answer, outside_call};
 use aruna_core::storage_entries::{
     graph_lifecycle_entry, graph_prune_entry, graph_revision_change, lifecycle_revision_change,
     metadata_registry_key, registry_delete_entries,
@@ -29,6 +32,7 @@ use aruna_core::structs::storage::metadata_registry::{
 use aruna_core::types::{Key, KeySpace};
 use byteview::ByteView;
 use thiserror::Error;
+use tracing::warn;
 use ulid::Ulid;
 
 use crate::metadata::deletion_guard::metadata_call;
@@ -68,15 +72,17 @@ impl From<IoError> for DeleteDocumentError {
     }
 }
 
-/// Deletes one document in a single write transaction: the registry row and its indexes go,
-/// tombstones, a prune job, an audit row and the outbox records come. After the commit the
-/// prune queue, the local graph prune and the sync drain run as best-effort calls.
+/// Deletes one document in a single write transaction: the local graph, the registry row and its
+/// indexes go, tombstones, a prune job, an audit row and the outbox records come. After the commit
+/// the prune queue and the sync drain run as best-effort calls.
 #[derive(Debug, PartialEq)]
 pub struct DeleteDocumentOperation {
     actor: Actor,
     group_id: Ulid,
     document_id: Ulid,
     record: Option<MetadataRegistryRecord>,
+    /// Whether the transaction deletes the local graph too.
+    graph_staged: bool,
     document_placement_ref: PlacementRef,
     holder_peers: Vec<NodeId>,
     mapping_route: Option<MappingRoute>,
@@ -94,7 +100,11 @@ pub struct DeleteDocumentOperation {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum DeleteStage {
-    /// Reading the registry row.
+    /// Reading the registry row ahead of the transaction, for the graph it names.
+    Find,
+    /// Staging the deletion of the local graph, which begins the transaction.
+    Graph,
+    /// Reading the registry row in the transaction.
     Record,
     /// Reading the realm config and the persistent id mapping.
     Config,
@@ -125,13 +135,13 @@ impl Operation for DeleteDocumentOperation {
     }
 
     fn first(&mut self) -> DeleteTurn {
-        let key = metadata_registry_key(self.group_id, self.document_id);
-        let read = vec![(METADATA_INDEX_KEYSPACE, key)];
-        Ok(Next::Call(IoCall::Read(read)))
+        Ok(Next::Call(outside_call(self.read_record())))
     }
 
     fn next(&mut self, result: IoResult) -> DeleteTurn {
         match self.stage {
+            DeleteStage::Find => self.stage_graph(outside_answer(result)?),
+            DeleteStage::Graph => self.graph_staged(result),
             DeleteStage::Record => self.record_read(result),
             DeleteStage::Config => self.config_read(result),
             DeleteStage::Fence => self.fence_read(result),
@@ -157,6 +167,7 @@ impl DeleteDocumentOperation {
             group_id,
             document_id,
             record: None,
+            graph_staged: false,
             document_placement_ref: PlacementRef::NIL,
             holder_peers: Vec::new(),
             mapping_route: None,
@@ -165,7 +176,7 @@ impl DeleteDocumentOperation {
             deletes: Vec::new(),
             now_ms: 0,
             ids: IdMint::new(0),
-            stage: DeleteStage::Record,
+            stage: DeleteStage::Find,
         }
     }
 
@@ -189,12 +200,60 @@ impl DeleteDocumentOperation {
         }
     }
 
-    fn record_read(&mut self, result: IoResult) -> DeleteTurn {
+    fn read_record(&self) -> IoCall {
+        let key = metadata_registry_key(self.group_id, self.document_id);
+        IoCall::Read(vec![(METADATA_INDEX_KEYSPACE, key)])
+    }
+
+    fn decode_record(result: IoResult) -> Result<MetadataRegistryRecord, DeleteDocumentError> {
         let bytes = result
             .value()?
             .ok_or(DeleteDocumentError::DocumentNotFound)?;
-        let record: MetadataRegistryRecord =
-            postcard::from_bytes(&bytes).map_err(ConversionError::from)?;
+        Ok(postcard::from_bytes(&bytes).map_err(ConversionError::from)?)
+    }
+
+    fn stage_graph(&mut self, result: IoResult) -> DeleteTurn {
+        let record = Self::decode_record(result)?;
+        let graph_iri = record.graph_iri.clone();
+        self.record = Some(record);
+        self.stage = DeleteStage::Graph;
+        let stage = MetadataEffect::StageGraphs {
+            changes: vec![MetadataEffect::DeleteGraph { graph_iri }],
+            records: Vec::new(),
+        };
+        Ok(Next::Call(IoCall::from(Effect::Metadata(stage))))
+    }
+
+    /// A graph that could not be staged, as on a node without a graph store, does not keep the
+    /// document: the prune after the commit deletes it.
+    fn graph_staged(&mut self, result: IoResult) -> DeleteTurn {
+        let refused = match result.event()? {
+            Event::Metadata(MetadataEvent::GraphsStaged { answers, .. }) => {
+                answers.into_iter().find_map(failure)
+            }
+            Event::Metadata(event) => failure(event),
+            other => {
+                return Err(DeleteDocumentError::Io(IoError::Unexpected {
+                    expected: "MetadataEvent::GraphsStaged",
+                    got: other.label(),
+                }));
+            }
+        };
+        self.graph_staged = refused.is_none();
+        if let Some(error) = refused.filter(|error| *error != MetadataError::HandleMissing) {
+            let document_id = self.document_id;
+            warn!(%document_id, %error, "The graph of a deleted document waits for its prune");
+        }
+        self.stage = DeleteStage::Record;
+        Ok(Next::Call(self.read_record()))
+    }
+
+    fn record_read(&mut self, result: IoResult) -> DeleteTurn {
+        let record = Self::decode_record(result)?;
+        // The transaction deletes the graph the row named before.
+        if self.record()?.graph_iri != record.graph_iri {
+            return Err(IoError::Conflict.into());
+        }
         let reads = vec![
             (
                 REALM_CONFIG_KEYSPACE,
@@ -416,21 +475,23 @@ impl DeleteDocumentOperation {
         ))
     }
 
-    /// After the commit: wake the prune queue, prune the local graph and drain the outbox.
-    /// The durable prune job and outbox rows cover any of them that fails.
+    /// After the commit: wake the prune queue and drain the outbox, and prune a local graph the
+    /// transaction left. The durable prune job and outbox rows cover any of them that fails.
     fn committed(&self) -> DeleteTurn {
-        let record = self.record()?;
-        let prune = MetadataEffect::DeleteGraph {
-            graph_iri: record.graph_iri.clone(),
-        };
-        Ok(Next::Then {
-            output: (),
-            calls: vec![
-                IoCall::Effect(Box::new(schedule_prune_drain())),
-                metadata_call(prune),
-                IoCall::Effect(Box::new(schedule_drain_effect())),
-            ],
-        })
+        let mut calls = vec![IoCall::Effect(Box::new(schedule_prune_drain()))];
+        if !self.graph_staged {
+            let graph_iri = self.record()?.graph_iri.clone();
+            calls.push(metadata_call(MetadataEffect::DeleteGraph { graph_iri }));
+        }
+        calls.push(IoCall::Effect(Box::new(schedule_drain_effect())));
+        Ok(Next::Then { output: (), calls })
+    }
+}
+
+fn failure(event: MetadataEvent) -> Option<MetadataError> {
+    match event {
+        MetadataEvent::Error { error, .. } => Some(error),
+        _ => None,
     }
 }
 

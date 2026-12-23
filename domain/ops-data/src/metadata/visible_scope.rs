@@ -7,16 +7,17 @@ use std::collections::HashSet;
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::Effect;
-use aruna_core::keyspaces::GRAPH_LIFECYCLE_KEYSPACE;
+use aruna_core::keyspaces::{GRAPH_LIFECYCLE_KEYSPACE, METADATA_INDEX_KEYSPACE};
 use aruna_core::metadata::{
     GraphLifecycleRecord, MetadataEffect, MetadataError, MetadataEvent, REGISTRY_CANDIDATE_LIMIT,
 };
 use aruna_core::operation::Operation;
 use aruna_core::placement::cover::ShardSet;
+use aruna_core::storage_entries::{graph_lifecycle_key, metadata_registry_key};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
-use aruna_core::types::{GroupId, Key};
+use aruna_core::types::{GroupId, Key, Value};
 use tracing::{debug_span, field};
 
 use crate::metadata::api::MetadataApiError;
@@ -251,6 +252,110 @@ impl Operation for ReadScopeOperation {
             }
         }
     }
+}
+
+/// Tells after a scoped read whether each of its records still shows its graph to the same
+/// callers. A commit since the count `since` of a query cache stamp may have changed a graph
+/// together with who may read it, so the read may have joined both.
+#[derive(Debug, PartialEq)]
+pub struct RecheckScopeOperation {
+    records: Vec<MetadataRegistryRecord>,
+    since: u64,
+    /// The rows of the records were read and still agree.
+    agreed: bool,
+}
+
+impl RecheckScopeOperation {
+    pub fn new(records: Vec<MetadataRegistryRecord>, since: u64) -> Self {
+        Self {
+            records,
+            since,
+            agreed: false,
+        }
+    }
+
+    fn ask_changes(&self) -> Turn<bool> {
+        let graph_iris = (self.records.iter())
+            .map(|record| record.graph_iri.clone())
+            .collect();
+        let since = self.since;
+        let changed = MetadataEffect::ChangedGraphs { graph_iris, since };
+        Ok(Next::Call(IoCall::from(Effect::Metadata(changed))))
+    }
+
+    fn stands(&self, rows: Vec<Option<Value>>) -> Result<bool, MetadataError> {
+        let invalid = |error: postcard::Error| MetadataError::Backend(error.to_string());
+        for (used, row) in self.records.iter().zip(rows.as_chunks::<2>().0) {
+            let [Some(record), lifecycle] = row else {
+                return Ok(false);
+            };
+            let record: MetadataRegistryRecord = postcard::from_bytes(record).map_err(invalid)?;
+            let lifecycle: Option<GraphLifecycleRecord> = (lifecycle.as_ref())
+                .map(|row| postcard::from_bytes(row))
+                .transpose()
+                .map_err(invalid)?;
+            let shown = |record: &MetadataRegistryRecord| {
+                let path = record.permission_path.clone();
+                (record.public, path, record.document_path.clone())
+            };
+            if lifecycle.is_some_and(|lifecycle| lifecycle.is_deleted())
+                || record.graph_iri != used.graph_iri
+                || shown(&record) != shown(used)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Operation for RecheckScopeOperation {
+    type Output = bool;
+    type Error = MetadataError;
+
+    fn first(&mut self) -> Turn<bool> {
+        self.ask_changes()
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<bool> {
+        if let IoResult::Values(rows) = result {
+            self.agreed = self.stands(rows)?;
+            if !self.agreed {
+                return Ok(Next::Done(false));
+            }
+            // A change that ended meanwhile may have been undone in the rows by a later one.
+            return self.ask_changes();
+        }
+        let MetadataEvent::ChangedGraphs { moved, graph_iris } = cache_answer(result)? else {
+            return Err(MetadataError::Backend(
+                "unexpected answer to a check for changed graphs".to_string(),
+            ));
+        };
+        if moved || graph_iris.is_empty() || self.agreed {
+            return Ok(Next::Done(!moved));
+        }
+        let changed: HashSet<String> = graph_iris.into_iter().collect();
+        self.records
+            .retain(|record| changed.contains(&record.graph_iri));
+        let rows = self.records.iter().flat_map(|record| {
+            let key = metadata_registry_key(record.group_id, record.document_id);
+            let lifecycle = graph_lifecycle_key(&record.graph_iri);
+            [
+                (METADATA_INDEX_KEYSPACE, key),
+                (GRAPH_LIFECYCLE_KEYSPACE, lifecycle),
+            ]
+        });
+        Ok(Next::Call(IoCall::Read(rows.collect())))
+    }
+}
+
+/// How often a scoped read starts again after its records changed, before it gives up.
+pub(super) const RECHECK_TRIES: u32 = 4;
+
+/// The failure of a scoped read whose records changed every time.
+pub(super) fn scope_moved() -> MetadataError {
+    let message = "documents of the read kept changing who may read them; try again";
+    MetadataError::LocalUnavailable(message.to_string())
 }
 
 #[cfg(test)]

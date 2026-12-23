@@ -834,7 +834,7 @@ async fn spawn_metadata_node(realm_id: RealmId) -> DistributedMetadataNode {
         node_dir.path().join("metadata"),
         net.node_id(),
         Some(net.document_sync_node()),
-        Some(net.document_sync_database()),
+        storage_handle.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .unwrap();

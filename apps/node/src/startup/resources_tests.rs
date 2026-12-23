@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::shutdown::MIN_SHUTDOWN_GRACE;
-use crate::startup::layout::old_sync_store;
+use crate::startup::layout::{merge_command, old_stores};
 use aruna_core::effects::StorageEffect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
@@ -464,37 +464,34 @@ fn folder_files(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     found
 }
 
-// Each database folder is checked before any is opened, and a refused start writes nothing.
+// The database folder is checked before it is opened, and a refused start writes nothing.
 #[test]
 fn refuses_other_database() {
     let kinds = [DatabaseKind::Fjall, DatabaseKind::Sqlite];
     for (held, named) in [(kinds[0], kinds[1]), (kinds[1], kinds[0])] {
-        for store in ["", "craqle/store"] {
-            let temp = tempdir().expect("temp dir");
-            let folder: PathBuf = temp.path().join(store).components().collect();
-            drop(Database::open(held, &folder, OpenOptions::new()).expect("database opens"));
-            let before = folder_files(temp.path());
-            let mut settings = reopen_settings(temp.path().to_str().expect("utf8 path"));
-            settings.database = named;
+        let temp = tempdir().expect("temp dir");
+        drop(Database::open(held, temp.path(), OpenOptions::new()).expect("database opens"));
+        let before = folder_files(temp.path());
+        let mut settings = reopen_settings(temp.path().to_str().expect("utf8 path"));
+        settings.database = named;
 
-            let refused = super::open_storage(&settings).expect_err("start refused");
+        let refused = super::open_storage(&settings).expect_err("start refused");
 
-            let refused = refused.to_string();
-            let folder = folder.display();
-            for part in [
-                format!("The folder {folder} holds a {held} database"),
-                format!("Set ARUNA_DATABASE={held} to start"),
-                format!("--to <new folder> --database {named}`"),
-            ] {
-                assert!(refused.contains(&part), "{part:?} is missing in {refused}");
-            }
-            let unchanged = folder_files(temp.path()) == before;
-            assert!(unchanged, "the refused start wrote below {folder}");
+        let refused = refused.to_string();
+        let folder = temp.path().display();
+        for part in [
+            format!("The folder {folder} holds a {held} database"),
+            format!("Set ARUNA_DATABASE={held} to start"),
+            format!("--to <new folder> --database {named}`"),
+        ] {
+            assert!(refused.contains(&part), "{part:?} is missing in {refused}");
         }
+        let unchanged = folder_files(temp.path()) == before;
+        assert!(unchanged, "the refused start wrote below {folder}");
     }
 }
 
-// Stores outside the node folder are checked at their own paths, which the copy command names.
+// The copy command names a metadata folder outside the node folder.
 #[test]
 fn refusal_names_paths() {
     let temp = tempdir().expect("temp dir");
@@ -502,7 +499,7 @@ fn refusal_names_paths() {
     let mut settings = reopen_settings(place("node").to_str().expect("utf8 path"));
     settings.metadata_storage_path = place("graph").to_str().expect("utf8 path").to_string();
     settings.database = DatabaseKind::Sqlite;
-    let held = place("graph/store");
+    let held = place("node");
     drop(Database::open(DatabaseKind::Fjall, &held, OpenOptions::new()).expect("database opens"));
 
     let refused = super::open_storage(&settings).expect_err("start refused");
@@ -514,33 +511,48 @@ fn refusal_names_paths() {
     ] {
         assert!(refused.contains(&part), "{part:?} is missing in {refused}");
     }
-    assert!(!place("node").exists(), "the refused start made a folder");
+    assert!(!place("graph").exists(), "the refused start made a folder");
 }
 
-// A sync database of an earlier release is found beside the node database or where the old setting
-// names it. The node then stays up, fails its health check with the reason, and starts nothing.
+// Databases of an earlier release are found beside the node database or where the settings name
+// them. The node then stays up, fails its health check with the reason, and starts nothing.
 #[tokio::test]
-async fn old_sync_holds() {
+async fn old_stores_hold() {
     for kind in [DatabaseKind::Fjall, DatabaseKind::Sqlite] {
         let temp = tempdir().expect("temp dir");
         let mut settings = reopen_settings(temp.path().to_str().expect("utf8 path"));
-        let find = |settings: &Settings| old_sync_store(settings).expect("folders read");
-        assert_eq!(find(&settings), None);
-        for folder in ["document-sync", "moved"] {
+        let find = |settings: &Settings| old_stores(settings).expect("folders read");
+        let place = |folder: &str| {
             let folder = temp.path().join(folder);
             drop(Database::open(kind, &folder, OpenOptions::new()).expect("database opens"));
-            assert_eq!(find(&settings), Some(folder));
-            settings.old_sync_path = Some(temp.path().join("moved"));
-        }
+            folder
+        };
+        assert_eq!(find(&settings), Vec::<PathBuf>::new());
+        let graph = [place("craqle/store")];
+        assert_eq!(find(&settings), graph);
+        let both = [vec![place("document-sync")], graph.to_vec()].concat();
+        assert_eq!(find(&settings), both);
+        let moved = [place("moved"), place("graphs/store")];
+        settings.old_sync_path = Some(moved[0].clone());
+        let graphs = temp.path().join("graphs");
+        settings.metadata_storage_path = graphs.to_str().expect("utf8 path").to_string();
+        assert_eq!(find(&settings), moved);
+        let (root, command) = (temp.path().display(), merge_command(&settings));
+        let named = format!(
+            "aruna-doctor merge-databases --database-path {root} --craqle-path {root}/graphs \
+             --sync-path {root}/moved"
+        );
+        assert_eq!(command, named);
 
         let storage = super::open_storage(&settings).expect("the node database opens");
         let acquired = Acquired::new(storage, TaskHandle::new());
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("port binds");
         let health = format!("http://{}/healthz", listener.local_addr().expect("address"));
         let stop = tokio_util::sync::CancellationToken::new();
-        let (folder, mut drained) = (temp.path().join("moved"), false);
+        let mut drained = false;
         let mut on_drain = || drained = true;
-        let held = hold_start(listener, &folder, acquired, &stop, &mut on_drain);
+        let held = (&moved[..], &*command);
+        let held = hold_start(listener, held, acquired, &stop, &mut on_drain);
         let probe = async {
             let answer = reqwest::get(health).await.expect("the ops server answers");
             let status = answer.status().as_u16();
@@ -550,10 +562,12 @@ async fn old_sync_holds() {
         };
         let (held, (status, reason)) = tokio::join!(held, probe);
         assert_eq!(status, 503);
-        assert!(
-            reason.contains("Start the earlier release again"),
-            "{reason}"
-        );
+        for part in [
+            "Start the earlier release again",
+            "aruna-doctor merge-databases",
+        ] {
+            assert!(reason.contains(part), "{part:?} is missing in {reason}");
+        }
         assert!(matches!(held, Ok(None)) && drained);
     }
 }
@@ -599,7 +613,7 @@ async fn start_stores(kind: DatabaseKind, root: &Path) -> PersistedNodeState {
     assert!(opened.is_err_and(|error| error.to_string() == "every store is open"));
     for (store, held) in [
         ("", Some(kind)),
-        ("craqle/store", Some(kind)),
+        ("craqle/store", None),
         ("document-sync", None),
     ] {
         let found = DatabaseKind::detect(root.join(store)).expect("folder reads");

@@ -23,7 +23,9 @@ use crate::metadata::entities::EntityScope;
 use crate::metadata::query_cache::{LocalScopeKind, ScopeDigest, graphs_digest, local_key};
 use crate::metadata::registry_cache::{Registry, RegistryReadOperation, cache_answer};
 use crate::metadata::span_timing::ReadTiming;
-use crate::metadata::visible_scope::{ReadScopeOperation, VisibleRecords};
+use crate::metadata::visible_scope::{
+    RECHECK_TRIES, ReadScopeOperation, RecheckScopeOperation, VisibleRecords, scope_moved,
+};
 
 /// The longest SPARQL text a metadata query may have.
 pub const QUERY_MAX_BYTES: usize = 64 * 1024;
@@ -71,12 +73,13 @@ enum QueryStage {
     Scope,
     Cached(Vec<String>),
     Query,
+    Recheck(MetadataQueryResults),
     Store(MetadataQueryResults),
 }
 
-/// One SPARQL query over the local graphs a caller may read. A graph filter must name only
-/// readable graphs and is queried exactly; without one, every readable graph the store holds is
-/// queried. Results are shared through the query cache between callers of the same scope.
+/// One SPARQL query over the graphs a caller may read, or exactly over those of a filter, which
+/// names only such ones. Callers of the same scope share results through the query cache. The
+/// query starts again when a document changed who may read it meanwhile.
 #[derive(Debug, PartialEq)]
 pub struct LocalQueryOperation {
     realm_id: RealmId,
@@ -86,6 +89,9 @@ pub struct LocalQueryOperation {
     sparql: String,
     stamp: [u64; 2],
     key: [u8; 32],
+    /// The records the query reads the graphs of.
+    scope: Vec<MetadataRegistryRecord>,
+    tries: u32,
     stage: QueryStage,
     entities: Option<EntityScope>,
     timing: ReadTiming,
@@ -105,6 +111,8 @@ impl LocalQueryOperation {
             sparql,
             stamp: [0; 2],
             key: [0; 32],
+            scope: Vec::new(),
+            tries: 0,
             stage: QueryStage::Stamp,
             entities: None,
             timing: ReadTiming::default(),
@@ -136,9 +144,10 @@ impl LocalQueryOperation {
 
     // Callers whose authorization resolved to the same graphs share one cache entry.
     fn lookup(&mut self, visible: Vec<MetadataRegistryRecord>) -> Turn {
-        let graphs = (visible.into_iter())
-            .map(|record| record.graph_iri)
+        let graphs = (visible.iter())
+            .map(|record| record.graph_iri.clone())
             .collect::<Vec<_>>();
+        self.scope = visible;
         let key = match &self.graph_iris {
             Some(requested) => {
                 if graphs.len() != requested.iter().collect::<HashSet<_>>().len() {
@@ -262,6 +271,15 @@ impl LocalQueryOperation {
             },
             QueryStage::Query => match self.queried(result)? {
                 MetadataEvent::QueryResult { results } => {
+                    self.stage = QueryStage::Recheck(results);
+                    let records = std::mem::take(&mut self.scope);
+                    let recheck = RecheckScopeOperation::new(records, self.stamp[1]);
+                    Ok(Next::Call(IoCall::child(recheck)))
+                }
+                other => Err(unexpected(&other)),
+            },
+            QueryStage::Recheck(results) => match result.child::<bool, MetadataError>()?? {
+                true => {
                     let store = MetadataEffect::QueryCachePut {
                         key: self.key,
                         stamp: self.stamp,
@@ -271,7 +289,12 @@ impl LocalQueryOperation {
                     self.stage = QueryStage::Store(results);
                     Ok(Next::Call(graph_call(store)))
                 }
-                other => Err(unexpected(&other)),
+                false if self.tries < RECHECK_TRIES => {
+                    self.tries += 1;
+                    self.stage = QueryStage::Stamp;
+                    Ok(Next::Call(graph_call(MetadataEffect::QueryCacheStamp)))
+                }
+                false => Err(scope_moved()),
             },
             // A refused store only leaves the result out of the cache.
             QueryStage::Store(results) => {

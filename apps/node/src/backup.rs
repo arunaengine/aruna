@@ -10,8 +10,7 @@ use std::{io::ErrorKind, path::Path};
 
 use aruna_blob::git::GitStore;
 use aruna_storage::snapshot::{
-    BACKUP_SOCKET, GIT_KEYSPACE, PREFIXES, SnapshotError, SnapshotStats, SnapshotWriter,
-    consistent_snapshots,
+    BACKUP_SOCKET, GIT_KEYSPACE, MAIN_PREFIX, SnapshotError, SnapshotStats, SnapshotWriter,
 };
 use commonstorage::Database;
 #[cfg(unix)]
@@ -33,27 +32,22 @@ const BACKUP_STALL: Duration = Duration::from_secs(60);
 /// The stores one backup covers.
 #[derive(Clone)]
 pub struct BackupSources {
-    /// The node database, which holds the document sync rows too.
+    /// The node database, which holds the document sync rows and the metadata graphs too.
     pub main: Database,
-    pub metadata: Database,
     pub git_root: PathBuf,
     /// Holds each repository while it is read, so a backup has its refs with their objects.
     pub git: Option<Arc<GitStore>>,
 }
 
-/// Writes one backup stream. Both stores are read from snapshots of one instant; each Git
-/// repository is read afterwards while no Git effect changes it. Blob contents are left out.
+/// Writes one backup stream. The database is read from one snapshot; each Git repository is
+/// read afterwards while no Git effect changes it. Blob contents are left out.
 pub fn write_backup(
     out: impl Write,
     sources: &BackupSources,
     created_unix_seconds: u64,
 ) -> Result<SnapshotStats, SnapshotError> {
-    let databases = [&sources.main, &sources.metadata];
-    let snapshots = consistent_snapshots(&databases)?;
     let mut writer = SnapshotWriter::new(out, created_unix_seconds)?;
-    for ((db, snapshot), prefix) in databases.into_iter().zip(&snapshots).zip(PREFIXES) {
-        writer.database_at(db, snapshot, prefix)?;
-    }
+    writer.database(&sources.main, MAIN_PREFIX)?;
     writer.begin_keyspace(GIT_KEYSPACE)?;
     let hold = |name: &str| {
         let id = name.strip_suffix(".git")?.parse::<ulid::Ulid>().ok()?;
@@ -151,12 +145,11 @@ fn blocking_stream(
     Ok((stream, closer))
 }
 
-/// The stores of a node with its storage and metadata databases open.
+/// The stores of a node with its database open.
 #[cfg(unix)]
 fn node_sources(storage_path: &Path, ctx: &DriverContext) -> Option<BackupSources> {
     Some(BackupSources {
         main: ctx.storage_handle.database()?,
-        metadata: ctx.graph_handle.as_ref()?.store_database(),
         git_root: storage_path.join("git"),
         git: ctx.blob_handle.as_ref().and_then(|blob| blob.git_store()),
     })
@@ -189,10 +182,8 @@ mod tests {
 
     fn open_sources(root: &Path) -> BackupSources {
         let kind = DatabaseKind::default();
-        let open = |name: &str| Database::open(kind, root.join(name), OpenOptions::new()).unwrap();
         BackupSources {
-            main: open("main"),
-            metadata: open("metadata"),
+            main: Database::open(kind, root.join("main"), OpenOptions::new()).unwrap(),
             git_root: root.join("git"),
             git: Some(Arc::new(GitStore::new(
                 root.join("git"),

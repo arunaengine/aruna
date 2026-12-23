@@ -264,7 +264,7 @@ pub(crate) mod tests {
             dir.path().join("meta"),
             fixture.actor.node_id,
             None,
-            None,
+            storage.clone(),
             aruna_rdf_graph::GraphOptions::default(),
         );
         storage.install_metadata_indexes(dir.path().join("meta"));

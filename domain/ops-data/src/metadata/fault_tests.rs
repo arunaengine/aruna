@@ -1,8 +1,10 @@
-//! Tries every storage fault from the create of a document to its materialized graph.
+//! Tries every storage fault from the create of a document to its materialized graph, and in its
+//! deletion.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use aruna_core::calls::{IoResult, Next};
@@ -10,13 +12,13 @@ use aruna_core::document::{DocumentOutboxRecord, DocumentTarget};
 use aruna_core::git::GitNode;
 use aruna_core::handle::Handle;
 use aruna_core::keyspaces::{
-    CAPTURE_SEQUENCE_KEYSPACE, DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE,
+    CAPTURE_SEQUENCE_KEYSPACE, DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
     MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE, METADATA_AUDIT_KEYSPACE,
-    PENDING_PROJECTION_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
 use aruna_core::metadata::api::CreateDocumentPayload;
 use aruna_core::metadata::{
-    MaterializationState, MaterializationStatusRecord, MetadataEventRecord,
+    GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataEventRecord,
 };
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::Actor;
@@ -25,6 +27,7 @@ use aruna_core::structs::placement::record::{
     DocumentClass, FIRST_GRANTABLE_HANDLE, HANDLE_RANGE_SIZE, HandleRange, PlacementBinding,
     PlacementScope,
 };
+use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structured_id::PlacementHandle;
 use aruna_core::user::id::UserId;
 use aruna_rdf_graph::{GraphHandle, GraphOptions};
@@ -38,6 +41,7 @@ use ulid::Ulid;
 
 use super::create_document::{CreateDocumentConfig, CreateDocumentOperation};
 use super::create_entry::CreateEntryOperation;
+use super::delete_document::DeleteDocumentOperation;
 use super::materialization_queue::MaterializationBatchOperation;
 use super::projection::DrainProjectionOperation;
 
@@ -133,7 +137,7 @@ impl Scenario for CreateDocument {
             files.join("meta"),
             actor().node_id,
             None,
-            None,
+            storage.clone(),
             GraphOptions::default(),
         );
         storage.install_metadata_indexes(files.join("meta"));
@@ -327,4 +331,78 @@ async fn creating_survives_faults() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sets_survive_faults() {
     assert_sound(&WorkSet::default()).await;
+}
+
+/// Deletes the document [`CreateDocument`] builds.
+#[derive(Default)]
+struct DeleteDocument(Mutex<Option<MetadataRegistryRecord>>);
+
+impl DeleteDocument {
+    fn record(&self) -> MetadataRegistryRecord {
+        let record = self.0.lock().unwrap().clone();
+        record.expect("the seed created a document")
+    }
+}
+
+impl Scenario for DeleteDocument {
+    async fn context(&self, storage: StorageHandle, files: &Path) -> DriverContext {
+        CreateDocument::default().context(storage, files).await
+    }
+
+    async fn seed(&self, context: &DriverContext) {
+        let create = CreateDocument::default();
+        create.seed(context).await;
+        create.act(context).await.expect("the document is built");
+        let stored = rows(context, METADATA_INDEX_KEYSPACE).await;
+        let record = postcard::from_bytes(&stored[0]).unwrap();
+        *self.0.lock().unwrap() = Some(record);
+    }
+
+    async fn act(&self, context: &DriverContext) -> Result<(), String> {
+        let record = self.record();
+        let delete = DeleteDocumentOperation::new(actor(), record.group_id, record.document_id);
+        let deleted = drive(delete, context).await;
+        deleted.map_err(|error| error.to_string())
+    }
+
+    // Graph and rows are one commit, so they agree before any repair runs.
+    async fn recover(&self, _context: &DriverContext) {}
+
+    async fn check(
+        &self,
+        context: &DriverContext,
+        _files: &Path,
+        acknowledged: bool,
+    ) -> Vec<String> {
+        let graph = context.graph_handle.as_ref().expect("a graph store");
+        let held = graph.contains_graph(self.record().graph_iri).await;
+        let kept = !rows(context, METADATA_INDEX_KEYSPACE).await.is_empty();
+        let mut problems = Vec::new();
+        if held != Ok(kept) {
+            problems.push(format!(
+                "the registry row is there: {kept}, the graph: {held:?}"
+            ));
+        }
+        if acknowledged && kept {
+            problems.push("the acknowledged deletion is gone".to_string());
+        }
+        let deleted = |value: &Vec<u8>| {
+            let lifecycle: GraphLifecycleRecord = postcard::from_bytes(value).unwrap();
+            lifecycle.is_deleted()
+        };
+        let lifecycles = rows(context, GRAPH_LIFECYCLE_KEYSPACE).await;
+        let marked = lifecycles.iter().any(deleted);
+        let queued = !rows(context, PRUNE_JOB_KEYSPACE).await.is_empty();
+        if marked == kept || queued == kept {
+            problems.push(format!(
+                "the registry row is there: {kept}, a tombstone: {marked}, a prune job: {queued}"
+            ));
+        }
+        problems
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_survives_faults() {
+    assert_sound(&DeleteDocument::default()).await;
 }

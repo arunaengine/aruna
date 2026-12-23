@@ -101,3 +101,71 @@ fn scope_drops_deleted() {
     };
     assert_eq!(visible, Ok(Next::Done(expected)));
 }
+
+// Only graphs that changed since are read again, and only what decides who reads them counts.
+#[test]
+fn recheck_reads_changed() {
+    let changes = |moved, graph_iris| answer(MetadataEvent::ChangedGraphs { moved, graph_iris });
+    let changed = |graph_iris| changes(false, graph_iris);
+    let begun = || {
+        let mut recheck = RecheckScopeOperation::new(vec![record(1), record(2)], 7);
+        let asked = MetadataEffect::ChangedGraphs {
+            graph_iris: vec![record(1).graph_iri, record(2).graph_iri],
+            since: 7,
+        };
+        let asked = IoCall::from(Effect::Metadata(asked));
+        assert_eq!(recheck.first(), Ok(Next::Call(asked)));
+        recheck
+    };
+    assert_eq!(begun().next(changed(Vec::new())), Ok(Next::Done(true)));
+    assert_eq!(
+        begun().next(changes(true, Vec::new())),
+        Ok(Next::Done(false))
+    );
+
+    let row = |record: &MetadataRegistryRecord| Some(postcard::to_allocvec(record).unwrap().into());
+    let tombstone = || {
+        let record = record(2);
+        let ids = (record.realm_id, record.group_id, record.document_id);
+        let deleted = GraphLifecycleRecord::deleted(record.graph_iri, ids.0, ids.1, ids.2, 1);
+        Some(postcard::to_allocvec(&deleted).unwrap().into())
+    };
+    let edited = |change: fn(&mut MetadataRegistryRecord)| {
+        let mut record = record(2);
+        change(&mut record);
+        row(&record)
+    };
+    let cases = [
+        (row(&record(2)), None, true),
+        (edited(|record| record.updated_at_ms += 1), None, true),
+        (edited(|record| record.public = !record.public), None, false),
+        (
+            edited(|record| record.permission_path.push('x')),
+            None,
+            false,
+        ),
+        (edited(|record| record.document_path.push('x')), None, false),
+        (row(&record(2)), tombstone(), false),
+        (None, None, false),
+    ];
+    let lasting = [true, false].into_iter().cycle();
+    for ((stored, lifecycle, stands), lasting) in cases.into_iter().zip(lasting) {
+        let mut recheck = begun();
+        let read = recheck.next(changed(vec![record(2).graph_iri]));
+        assert!(matches!(&read, Ok(Next::Call(IoCall::Read(rows))) if rows.len() == 2));
+        let answered = recheck.next(IoResult::Values(vec![stored, lifecycle]));
+        if !stands {
+            assert_eq!(answered, Ok(Next::Done(false)));
+            continue;
+        }
+        // The rows may show the state after two changes, so the read asks once more.
+        let asked = MetadataEffect::ChangedGraphs {
+            graph_iris: vec![record(2).graph_iri],
+            since: 7,
+        };
+        let asked = IoCall::from(Effect::Metadata(asked));
+        assert_eq!(answered, Ok(Next::Call(asked)));
+        let moved = recheck.next(changes(!lasting, vec![record(2).graph_iri]));
+        assert_eq!(moved, Ok(Next::Done(lasting)));
+    }
+}

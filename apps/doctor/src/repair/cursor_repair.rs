@@ -3,11 +3,11 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::node_layout::open_stopped;
+use super::node_layout::{open_stopped, refuse_newer, stored_layout};
 use super::topic_rows::{self, open_sync};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
-use aruna_core::keyspaces::EVENT_LOG_KEYSPACE;
+use aruna_core::keyspaces::{CRAQLE_GRAPHS_KEYSPACE, CRAQLE_TERMS_KEYSPACE, EVENT_LOG_KEYSPACE};
 use aruna_core::metadata::{
     MetadataActor, MetadataEventRecord, deterministic_materialization_actor,
 };
@@ -21,7 +21,7 @@ use craqle::{
 use irokle::{ActorClock, OpId, Storage, TopicId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use ulid::Ulid;
 
 const CURSOR_VERSION: u8 = 2;
@@ -75,8 +75,6 @@ struct CursorEnvelope {
 pub struct CursorRepair {
     pub database_path: String,
     pub graph: String,
-    /// Craqle store; defaults to `<database_path>/craqle`.
-    pub craqle_path: Option<String>,
     pub apply: bool,
 }
 
@@ -136,27 +134,22 @@ fn repair_output(request: &CursorRepair) -> Result<RepairOutput, ExplorerError> 
             ))
         })?;
     let storage = Path::new(&request.database_path);
-    let craqle_path = request
-        .craqle_path
-        .as_ref()
-        .map_or_else(|| storage.join("craqle"), PathBuf::from);
     // Opening a path that holds no database would create one, and an inspection writes nothing.
-    for path in [storage.to_path_buf(), craqle_path.join("store")] {
-        if DatabaseKind::detect(&path)?.is_none() {
-            return Err(ExplorerError::Refused(format!(
-                "{} is not an existing database",
-                path.display()
-            )));
-        }
+    if DatabaseKind::detect(storage)?.is_none() {
+        return Err(ExplorerError::Refused(format!(
+            "{} is not an existing database",
+            storage.display()
+        )));
     }
     let graph = GraphId::new(&request.graph);
-    let writers = local_writers(storage, document_id)?;
-    // Both stores stay open, and so locked, from validation through the durable write; the
-    // locks also refuse while the node runs.
-    let sync = open_sync(&open_stopped(storage, OpenOptions::new())?)?.ok_or_else(|| {
+    // The database stays open, and so locked, from validation through the durable write; the lock
+    // also refuses while the node runs.
+    let db = open_stopped(storage, OpenOptions::new())?;
+    let writers = local_writers(&db, document_id)?;
+    let sync = open_sync(&db)?.ok_or_else(|| {
         ExplorerError::Refused("the node never stored any document sync rows".to_string())
     })?;
-    let (db, graphs) = open_graphs(&craqle_path)?;
+    let graphs = graph_rows(&db)?;
     let topic = graph_topic(&graph);
     let applied = applied_dots(&db, &graphs, &graph)?;
     let bound = graphs.get(store_key(BINDING_PREFIX, &topic))?;
@@ -263,19 +256,14 @@ fn store_key(prefix: u8, topic: &TopicId) -> [u8; 33] {
     key
 }
 
-fn open_graphs(craqle_path: &Path) -> Result<(Database, Keyspace), ExplorerError> {
-    let store = craqle_path.join("store");
-    let not_craqle =
-        || ExplorerError::Refused(format!("{} is not a Craqle store", store.display()));
-    let db = open_stopped(&store, OpenOptions::new().transactions(false))?;
-    // An inspection must write nothing, so it creates no missing keyspace.
-    match (
-        db.existing_keyspace("graphs")?,
-        db.keyspace_exists("terms")?,
-    ) {
-        (Some(graphs), true) => Ok((db, graphs)),
-        _ => Err(not_craqle()),
-    }
+/// The rows of the metadata graphs in the node database. An inspection writes nothing, so it
+/// creates no missing keyspace.
+fn graph_rows(db: &Database) -> Result<Keyspace, ExplorerError> {
+    let graphs = db.existing_keyspace(CRAQLE_GRAPHS_KEYSPACE)?;
+    let known = db.keyspace_exists(CRAQLE_TERMS_KEYSPACE)?;
+    graphs.filter(|_| known).ok_or_else(|| {
+        ExplorerError::Refused("the node never stored any metadata graph".to_string())
+    })
 }
 
 /// Compare-and-replace with an audit record, as Craqle's authorized cursor repair writes it.
@@ -319,7 +307,7 @@ fn replace_cursor(
 
 /// The graph's applied clock, read from Craqle's keys: a node start would rebuild search,
 /// repair diagnostics and settle validation work in the store.
-fn applied_dots(
+pub(crate) fn applied_dots(
     db: &Database,
     graphs: &Keyspace,
     graph: &GraphId,
@@ -331,7 +319,7 @@ fn applied_dots(
     let hash = hasher.finalize();
     let id = &hash.as_bytes()[..16];
     let graph_key = |prefix: u8| [&[prefix][..], id].concat();
-    let terms = db.keyspace("terms", KeyspaceOptions::default())?;
+    let terms = db.keyspace(CRAQLE_TERMS_KEYSPACE, KeyspaceOptions::default())?;
     let known = terms.get(id)?.as_deref() == Some(term.as_bytes());
     let Some(meta) = graphs.get(graph_key(META_PREFIX))?.filter(|_| known) else {
         return Err(ExplorerError::Refused(format!("graph {graph} not found")));
@@ -408,13 +396,12 @@ fn actor_overlap(
 /// node id, and per logged event its materialization actor and the document actor its node
 /// starts there. These are domain-separated hashes, so none is an Irokle topic actor.
 fn local_writers(
-    database_path: &Path,
+    db: &Database,
     document_id: Ulid,
 ) -> Result<BTreeMap<[u8; 32], String>, ExplorerError> {
-    let db = open_stopped(database_path, OpenOptions::new())?;
     // Runs before the repair writes: a newer release's graph is not this release's to change.
-    super::node_layout::refuse_newer(super::node_layout::stored_layout(&db)?)?;
-    let state = topic_rows::persisted_node_state(&db)?
+    refuse_newer(stored_layout(db)?)?;
+    let state = topic_rows::persisted_node_state(db)?
         .ok_or_else(|| ExplorerError::Refused("node has no stored identity".to_string()))?;
     let node_id = iroh::SecretKey::from_bytes(&state.net_secret_key).public();
     let mut writers = BTreeMap::from([(*node_id.as_bytes(), "this node".to_string())]);
@@ -465,7 +452,7 @@ fn branch_view(epoch: u64, genesis: &OpId, clock: &ActorClock) -> BranchView {
 
 #[cfg(test)]
 thread_local! {
-    /// Runs right before the cursor write, so a test can check that both stores stay locked.
+    /// Runs right before the cursor write, so a test can check that the database stays locked.
     static BEFORE_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }

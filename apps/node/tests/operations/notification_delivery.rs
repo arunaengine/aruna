@@ -537,7 +537,7 @@ async fn build_node(
                 dir.path().join("metadata"),
                 net.node_id(),
                 Some(net.document_sync_node()),
-                Some(net.document_sync_database()),
+                storage.clone(),
                 aruna_rdf_graph::GraphOptions::default(),
             )?;
             let path = dir.path().join("metadata");

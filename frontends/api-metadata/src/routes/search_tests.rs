@@ -193,7 +193,7 @@ async fn setup() -> Fixture {
         metadata_dir.path(),
         node_id,
         None,
-        None,
+        storage_handle.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .unwrap();

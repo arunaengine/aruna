@@ -1058,3 +1058,7 @@ where
 #[cfg(test)]
 #[path = "driver_tests.rs"]
 mod test;
+
+#[cfg(test)]
+#[path = "staged_tests.rs"]
+mod staged_test;

@@ -168,7 +168,7 @@ async fn lifecycle_tombstone_processing() {
         metadata_dir.path(),
         node_id,
         None,
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .expect("metadata handle opens");
@@ -237,7 +237,7 @@ async fn prunes_index_rows() {
         metadata_dir.path(),
         node_id,
         None,
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .expect("metadata handle opens");
@@ -302,7 +302,7 @@ async fn indexed_tombstone(
         metadata_dir,
         node_id,
         None,
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .expect("metadata handle opens");
