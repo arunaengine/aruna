@@ -238,7 +238,7 @@ mod tests {
     fn keys_name_parts() {
         let group_id = Ulid::from_bytes([3u8; 16]);
         let key = overflow_key(group_id, "genes");
-        assert!(key.starts_with(&overflow_prefix(group_id)));
+        assert!(key.starts_with(overflow_prefix(group_id)));
         assert_eq!(overflow_parts(&key), Some((group_id, "genes")));
         assert_eq!(overflow_parts(&key[..15]), None);
         assert_eq!(count_key(group_id), overflow_prefix(group_id));
