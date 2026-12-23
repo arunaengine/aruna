@@ -473,4 +473,466 @@ impl Holder {
         }
         Received::Accepted
     }
+
+    /// Compares what the readers of the document rows say with the histories, and answers how
+    /// many postings the documents list.
+    async fn check(&self) -> usize {
+        let mut objects = BTreeMap::<String, BTreeSet<Ulid>>::new();
+        let mut listed = BTreeSet::new();
+        for (document_id, history) in &self.histories {
+            let document_id = *document_id;
+            self.check_revision(document_id, history).await;
+            self.check_trail(document_id, history).await;
+            let prefix = document_id.to_bytes();
+            let lists = self.rows(DOCUMENT_IRI_KEYSPACE, &prefix).await;
+            let postings = lists.iter();
+            let postings = postings.flat_map(|(_, list)| listed_postings(document_id, list));
+            let postings: BTreeSet<Vec<u8>> = postings.collect();
+            listed.extend(postings.iter().cloned());
+            if let Some((node_id, known)) = history.deleted {
+                self.check_deleted(document_id).await;
+                // The registry row of a change the delete did not know stays.
+                if history.events().iter().all(|event| event.event_id <= known) {
+                    let rows = CreateRowsOperation::new(document_id);
+                    assert_eq!(drive(rows, &self.context).await, Ok(None));
+                }
+                // Only a node a delete reached drops the postings; no reader follows the others.
+                assert!(node_id == self.node_id || postings.is_empty());
+                continue;
+            }
+            self.check_events(document_id, history).await;
+            self.check_revisions(document_id, history).await;
+            let graph_iri = MetadataRegistryRecord::graph_iri_for(document_id);
+            let effect = MetadataEffect::IriReferences { graph_iri };
+            let Event::Metadata(MetadataEvent::IriReferences { references }) =
+                send_metadata_effect(&self.context, effect).await
+            else {
+                panic!("the references of {document_id} are readable");
+            };
+            let mut missing = 0;
+            for (_, predicate, object) in &references {
+                let key = iri_reference_key(predicate, object, document_id);
+                match postings.contains(&key[..]) {
+                    true => {
+                        let documents = objects.entry(object.clone()).or_default();
+                        documents.insert(document_id);
+                    }
+                    false => missing += 1,
+                }
+            }
+            // A change that finishes after a newer one leaves its postings to the next change.
+            assert!(missing == 0 || history.later.len() > 1);
+        }
+        let index = self.rows(IRI_INDEX_KEYSPACE, &[]).await.into_iter();
+        let index: BTreeSet<Vec<u8>> = index.map(|(key, _)| key).collect();
+        assert_eq!(index, listed);
+        for (object, documents) in objects {
+            let budget = super::data_links::LinkBudget {
+                seeks: 100,
+                rows: 1000,
+            };
+            let read = BacklinksOperation::new((&object, None), (None, 100), budget);
+            let (page, _) = drive(read, &self.context).await.expect("backlinks");
+            // Who asks for backlinks drops the deleted documents.
+            let mut found: BTreeSet<Ulid> = page.documents.into_keys().collect();
+            found.retain(|document_id| self.live().contains(document_id));
+            assert_eq!(found, documents, "{object}");
+        }
+        listed.len()
+    }
+
+    /// The event readers: the accepted create, the log in order, the window and the newest event.
+    async fn check_events(&self, document_id: Ulid, history: &History) {
+        let (create, newest) = (history.create.clone(), history.newest());
+        let rows = drive(CreateRowsOperation::new(document_id), &self.context).await;
+        let (record, accepted) = rows.unwrap().expect("a registry row");
+        assert_eq!(accepted, create);
+        assert_eq!(record.last_event_id, newest.event_id);
+        assert_eq!(record.public, newest.record.public);
+        let budget = RawLoadBudget::default();
+        let read = RawEventsOperation::new(document_id, None, None, None, budget);
+        let events = drive(read, &self.context).await.unwrap();
+        assert_eq!(events, history.events());
+
+        let mut used = BTreeMap::<NodeId, (u64, u64)>::new();
+        for event in &events {
+            let used = used.entry(event.node_id).or_default();
+            (used.0, used.1) = (used.0 + 1, used.1 + EventSize::of(event).unwrap().bytes);
+        }
+        let most = used.into_values();
+        let most = most.fold((0, 0), |most, used| {
+            (most.0.max(used.0), most.1.max(used.1))
+        });
+        let window = CheckpointWindowOperation::new(document_id, None);
+        assert_eq!(drive(window, &self.context).await, Ok(most));
+
+        let last = events.last().unwrap().event_id;
+        let ready = drive(ReadyBaseOperation::new(document_id, last), &self.context).await;
+        assert_eq!(ready, Ok(()));
+        let wrong = ReadyBaseOperation::new(document_id, Ulid::nil());
+        let conflict = UpdateDocumentError::RevisionConflict {
+            expected: Ulid::nil(),
+            current: last,
+        };
+        assert_eq!(drive(wrong, &self.context).await, Err(conflict));
+        let live = LiveRecordsOperation::new(vec![record.clone()], None);
+        assert_eq!(drive(live, &self.context).await, Ok(vec![record]));
+    }
+
+    /// The displayed revision, the raw state behind it, the validation status and the snapshots
+    /// queued for Git.
+    async fn check_revisions(&self, document_id: Ulid, history: &History) {
+        let create = history.create.as_ref().unwrap();
+        let merged = !history.later.is_empty();
+        let state = drive(RawStateOperation::new(document_id), &self.context).await;
+        let state = state.unwrap().expect("a raw state");
+        assert_eq!(state.merged, merged);
+        if !merged {
+            assert_eq!(state, created_raw_state(create).unwrap());
+        }
+        let view = drive(RawViewOperation::revision(document_id), &self.context).await;
+        let (_, revision) = view.unwrap();
+        assert_eq!(revision, state.revision);
+
+        let prefix = document_id.to_bytes();
+        let marks = self.rows(MATERIALIZATION_CAPTURE_KEYSPACE, &prefix).await;
+        let last = marks.last().expect("a snapshot is queued");
+        let last = CaptureMark::from_bytes(&last.1).unwrap();
+        if let Some(revision) = &revision {
+            assert_eq!(last.jsonld, revision.jsonld, "{document_id}");
+        }
+
+        let status = ValidationStatusOperation::new(Some(self.node_id), history.newest().record);
+        let status = drive(status, &self.context).await.unwrap();
+        let missing = Some("validation_status_missing".to_string());
+        if merged {
+            assert_ne!(status.stale_reason, missing);
+        } else if create.node_id == self.node_id {
+            assert_eq!(status.state, ProfileValidationState::NotProfiled);
+            assert_eq!(status.dataset_revision, create.event_id);
+            assert_eq!(status.validated_at_ms, Some(create.occurred_at_ms));
+            assert_eq!(status.stale_reason, None);
+        } else {
+            assert_eq!(status.stale_reason, missing);
+        }
+    }
+
+    /// The newest revision, which the shard manifest alone holds.
+    async fn check_revision(&self, document_id: Ulid, history: &History) {
+        let Some(create) = &history.create else {
+            return;
+        };
+        let placement = create.record.placement;
+        let target = DocumentTarget::MetadataDocumentLifecycle { document_id };
+        let (space, key) = shard_revision_read(&target, &placement);
+        assert_eq!(space, SHARD_MANIFEST_KEYSPACE);
+        let rows = self.rows(space, &key).await;
+        let stored = shard_revision_value(space, &rows[0].1).unwrap();
+        assert_eq!(Some(stored), history.revision);
+        assert_eq!(self.rows(SYNC_REVISION_KEYSPACE, &[]).await, []);
+    }
+
+    /// The audit trail names every event it holds once, and each create or change is journaled
+    /// once for plugins.
+    async fn check_trail(&self, document_id: Ulid, history: &History) {
+        let page = LocalPageOperation::new(realm_id(), group_id(), Some(document_id), None, 100);
+        let page = drive(page, &self.context).await.expect("an audit page");
+        let audited: BTreeSet<Vec<u8>> = (page.records.iter())
+            .map(|entry| entry.key[32..].to_vec())
+            .collect();
+        assert_eq!(audited.len(), page.records.len());
+        let deleted_first = history.deleted.is_some();
+        for event in history.events() {
+            let own = event.node_id == self.node_id;
+            if own || (event.is_create() && !deleted_first) {
+                assert!(audited.contains(&event.event_id.to_bytes().to_vec()));
+            }
+        }
+        for kind in [JOURNAL_ROW, PENDING_ROW] {
+            let rows = self.rows(EVENT_JOURNAL_KEYSPACE, &[kind]).await.into_iter();
+            let mut sources: Vec<String> = rows
+                .map(|(_, value)| SourceEvent::from_bytes(&value).unwrap())
+                .filter(|event| event.resource == document_id.to_string())
+                .map(|event| event.source)
+                .collect();
+            sources.sort();
+            let events = history.events().into_iter();
+            let mut expected: Vec<String> = events
+                .filter(|event| event.node_id == self.node_id || !deleted_first)
+                .filter_map(|event| SourceEvent::from_metadata(&event, 0))
+                .map(|event| event.source)
+                .collect();
+            expected.sort();
+            let unique: BTreeSet<_> = sources.iter().collect();
+            assert_eq!(unique.len(), sources.len(), "an event is journaled twice");
+            assert!(expected.iter().all(|source| sources.contains(source)));
+            if !deleted_first {
+                assert_eq!(sources, expected);
+            }
+        }
+    }
+
+    async fn check_deleted(&self, document_id: Ulid) {
+        let view = drive(RawViewOperation::revision(document_id), &self.context).await;
+        assert_eq!(view, Ok((None, None)));
+    }
+}
+
+fn names(target: &DocumentTarget, id: Ulid) -> bool {
+    match target {
+        DocumentTarget::MetadataRegistry { document_id, .. } => *document_id == id,
+        DocumentTarget::MetadataGraphLifecycle { graph_iri } => {
+            *graph_iri == MetadataRegistryRecord::graph_iri_for(id)
+        }
+        _ => false,
+    }
+}
+
+fn crate_json(name: &str) -> String {
+    serde_json::json!({
+        "@context": "https://w3id.org/ro/crate/1.2/context",
+        "@graph": [
+            {
+                "@id": "ro-crate-metadata.json",
+                "@type": "CreativeWork",
+                "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"},
+                "about": {"@id": "./"}
+            },
+            {
+                "@id": "./",
+                "@type": "Dataset",
+                "name": name,
+                "description": "Follows a random history",
+                "datePublished": "2026-01-01",
+                "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"}
+            }
+        ]
+    })
+    .to_string()
+}
+
+/// The next random number below `bound`.
+fn below(random: &mut u64, bound: usize) -> usize {
+    *random = random
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    (*random >> 33) as usize % bound
+}
+
+/// Lets two holders create, change, show, hide and delete documents while their events reach
+/// each other in any order, and checks both once nothing is on its way.
+async fn follow(seed: u64) {
+    let mut random = seed;
+    let mut holders = [Holder::new(1).await, Holder::new(2).await];
+    let mut created = 0;
+    for turn in 0..TURNS {
+        let at = below(&mut random, 2);
+        let live = holders[at].live();
+        let mut picked = (!live.is_empty()).then(|| live[below(&mut random, live.len())]);
+        // A received create is known to callers once it is projected.
+        if let Some(document_id) = picked {
+            let rows = CreateRowsOperation::new(document_id);
+            let known = drive(rows, &holders[at].context).await.unwrap();
+            picked = known.map(|_| document_id);
+        }
+        match (below(&mut random, 12), picked) {
+            (0..=1, _) if created < DOCUMENTS => {
+                holders[at]
+                    .create(created, below(&mut random, 2) == 0)
+                    .await;
+                holders[at].project().await;
+                created += 1;
+            }
+            (0..=4, Some(document_id)) => {
+                let public = below(&mut random, 2) == 0;
+                holders[at].update(document_id, public, turn).await;
+            }
+            (5, Some(document_id)) => holders[at].delete(document_id).await,
+            (6..=8, _) if !holders[at].inbox.is_empty() => {
+                let picked = below(&mut random, holders[at].inbox.len());
+                let message = holders[at].inbox.swap_remove(picked);
+                let follow_up = below(&mut random, 2) == 0;
+                if holders[at].take(&message, follow_up).await {
+                    holders[at].inbox.push(message);
+                }
+            }
+            _ => {
+                holders[at].work().await;
+            }
+        }
+        let messages = holders[at].published().await;
+        holders[1 - at].inbox.extend(messages);
+    }
+    while created < DOCUMENTS {
+        holders[0].create(created, true).await;
+        holders[0].project().await;
+        created += 1;
+    }
+    let listed = settle(&mut holders).await;
+    assert!(listed > 0, "the documents refer to nothing");
+}
+
+/// Delivers every event and empties the queues, then checks both holders and answers how many
+/// postings they list.
+async fn settle(holders: &mut [Holder; 2]) -> usize {
+    for _ in 0..20 {
+        for at in [0, 1] {
+            holders[at].work().await;
+            let messages = holders[at].published().await;
+            holders[1 - at].inbox.extend(messages);
+            for message in std::mem::take(&mut holders[at].inbox) {
+                if holders[at].take(&message, true).await {
+                    holders[at].inbox.push(message);
+                }
+            }
+        }
+        if holders.iter().all(|holder| holder.inbox.is_empty())
+            && holders[0].work().await + holders[1].work().await == 0
+        {
+            break;
+        }
+    }
+    let mut listed = 0;
+    for holder in holders.iter() {
+        assert!(holder.inbox.is_empty(), "an event never arrives");
+        listed += holder.check().await;
+    }
+    // Both know the same events and revision of a document that lives on both.
+    let [one, other] = holders;
+    for document_id in one.live() {
+        let (one, other) = (&one.histories[&document_id], &other.histories[&document_id]);
+        if other.deleted.is_none() {
+            assert_eq!(
+                (one.events(), one.revision),
+                (other.events(), other.revision)
+            );
+        }
+    }
+    listed
+}
+
+/// What a holder does while a change of the other holder arrives.
+#[derive(Clone, Copy, Debug)]
+enum Work {
+    Update,
+    Delete,
+    Project,
+    Build,
+}
+
+/// Lets a change arrive right before storage call `at` of `work`, which writes the same revision,
+/// audit, journal and posting rows. Answers whether `work` has that call.
+async fn meet(work: Work, at: usize) -> bool {
+    let mut holders = [Holder::new(1).await, Holder::new(2).await];
+    holders[0].create(0, true).await;
+    holders[0].work().await;
+    for message in holders[0].published().await {
+        holders[1].take(&message, false).await;
+    }
+    let document_id = holders[0].live()[0];
+    if !matches!(work, Work::Project) {
+        holders[1].work().await;
+    }
+    if matches!(work, Work::Build) {
+        holders[1].update(document_id, false, 2).await;
+    }
+    holders[0].update(document_id, true, 1).await;
+    let change = holders[0].published().await;
+    assert_eq!(change.len(), 1);
+
+    let holder = &holders[1];
+    let one = async {
+        match work {
+            Work::Update => holder.update(document_id, false, 2).await,
+            Work::Delete => holder.delete(document_id).await,
+            Work::Project => holder.project().await,
+            Work::Build => {
+                holder.work().await;
+            }
+        }
+    };
+    let mut received = Received::Early;
+    let two = async { received = holder.receive(&change[0], false).await };
+    let met = run_between(&holder.context.storage_handle, at, one, two).await;
+    if met.is_none() {
+        return false;
+    }
+    if received == Received::Accepted {
+        holders[1].accept(&change[0]);
+    }
+    let messages = holders[1].published().await;
+    holders[0].inbox.extend(messages);
+    settle(&mut holders).await;
+    true
+}
+
+// Two writers of one row, at every storage call: neither loses what the other wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writers_share_rows() {
+    for work in [Work::Update, Work::Delete, Work::Project, Work::Build] {
+        let mut at = 0;
+        while meet(work, at).await {
+            at += 1;
+        }
+        assert!(at > 0, "{work:?} makes no storage call");
+    }
+}
+
+/// Lets another create of the same document arrive right before storage call `at` of the first.
+async fn rival(at: usize) -> bool {
+    let mut holders = [Holder::new(1).await, Holder::new(2).await];
+    holders[0].create(0, true).await;
+    holders[0].project().await;
+    let messages = holders[0].published().await;
+    let mut other = messages[0].clone();
+    let MetadataLifecycleRecord::Upsert { event } = &mut other.record else {
+        panic!("a create is published");
+    };
+    event.event_id = Ulid::from_parts(event.event_id.timestamp_ms(), 1);
+    event.record.establishing_event_id = event.event_id;
+    event.record.last_event_id = event.event_id;
+    other.change.current.event_id = event.event_id;
+    other.events = vec![DocumentEvent::Upsert {
+        event_id: event.event_id,
+        target: messages[0].events[0].target().clone(),
+        bytes: postcard::to_allocvec(&other.record).unwrap(),
+        change: other.change,
+    }];
+
+    let holder = &holders[1];
+    let mut second = Received::Early;
+    let one = holder.receive(&messages[0], false);
+    let two = async { second = holder.receive(&other, false).await };
+    let Some(first) = run_between(&holder.context.storage_handle, at, one, two).await else {
+        return false;
+    };
+    let accepted = match (first, second) {
+        (Received::Accepted, Received::Refused | Received::Early) => &messages[0],
+        (Received::Refused | Received::Early, Received::Accepted) => &other,
+        both => panic!("not one create of the two is accepted: {both:?}"),
+    };
+    holders[1].accept(accepted);
+    while holders[1].work().await > 0 {}
+    holders[1].check().await;
+    true
+}
+
+// A document has one create: of two that meet, one is stored whole and the other refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_create_wins() {
+    let mut at = 0;
+    while rival(at).await {
+        at += 1;
+    }
+    assert!(at > 0, "a received create makes no storage call");
+}
+
+// Random creates, changes, visibility changes and deletes on two holders, whose events arrive in
+// any order, leave every reader with the answer the history gives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readers_follow_history() {
+    for seed in 1..=16 {
+        println!("seed {seed}");
+        follow(seed).await;
+    }
 }
