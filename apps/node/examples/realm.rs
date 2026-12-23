@@ -196,12 +196,19 @@ impl Member {
             "draft" => self.draft(field(order, "nodes")?, field(order, "copies")?),
             "install" => self.install(order).await,
             "settle" => self.settle().await,
+            "plan" => self.plan(field(order, "times")?),
+            "watch" => self.watch(field(order, "samples")?),
             "load" => self.start_load(order),
             "rate" => {
                 *locked(&self.load()?.rate) = field(order, "rate")?;
                 Ok(json!({}))
             }
             "halt" => self.halt(field(order, "at")?).await,
+            "stats" => {
+                self.stats(order["full"] == true, order["host"] == true)
+                    .await
+            }
+            "seen" => Ok(self.seen()),
             other => Err(format!("unknown order {other}").into()),
         }
     }
@@ -298,6 +305,44 @@ impl Member {
         Ok(json!({ "pending": !clean }))
     }
 
+    /// Mints the documents this node creates at `times`, so that their holders can await them.
+    fn plan(&mut self, times: Vec<u64>) -> Answer {
+        let mut ids = IdMint::new(rand::random());
+        for (index, at) in times.into_iter().enumerate() {
+            // From the last group on, which the other documents reach last.
+            let place = self.groups.len() - 1 - index / GROUP_DOCS % self.groups.len();
+            let group_id = self.groups[place];
+            let path = format!("datasets/sample-{}-{index}", self.node.node_id());
+            let (actor, now_ms) = (self.actor(), at / 1_000_000);
+            let id = mint_local_document(&self.config, &actor, group_id, &path, &mut ids, now_ms)?;
+            self.samples.push(Sample {
+                id: id.as_ulid(),
+                group_id,
+                path,
+                at,
+            });
+        }
+        let planned = (self.samples.iter()).map(|sample| (sample.id, sample.group_id, sample.at));
+        Ok(json!({ "samples": planned.collect::<Vec<_>>() }))
+    }
+
+    /// Notes from their time on when this node can read and find those `samples` it holds.
+    fn watch(&mut self, samples: Vec<(Ulid, GroupId, u64)>) -> Answer {
+        let mut held = Vec::new();
+        for sample in samples {
+            let holders = shard_holders(&self.config, shard_of(sample.0)?)?;
+            if holders.contains(&self.node.node_id()) {
+                held.push(sample);
+            }
+        }
+        held.sort_unstable_by_key(|(_, _, at)| *at);
+        let count = held.len();
+        locked(&self.watch).planned = held.into();
+        let watching = watch_samples(self.node.context.clone(), self.watch.clone());
+        self.tasks.spawn(watching);
+        Ok(json!({ "held": count }))
+    }
+
     /// Starts the load at the time `at`: writes at `rate` per second and the planned samples.
     fn start_load(&mut self, order: &Value) -> Answer {
         let (at, writers): (u64, usize) = (field(order, "at")?, field(order, "writers")?);
@@ -345,6 +390,45 @@ impl Member {
         Ok(json!({ "left": left }))
     }
 
+    /// The rows that wait in each queue and what the load did since the last call. `full` adds
+    /// the processor time of each thread, `host` the counters of the machine.
+    async fn stats(&self, full: bool, host: bool) -> Answer {
+        let databases = self.databases();
+        let queues = tokio::task::spawn_blocking(move || queue_rows(&databases)).await??;
+        let mut answer = json!({
+            "now": now_ns(),
+            "queues": queues,
+            "processor": processor_seconds("/proc/self/stat"),
+            "memory": status_kilobytes("VmRSS:"),
+            "unseen": locked(&self.watch).unseen(now_ns()),
+        });
+        if let Some(load) = &self.load {
+            answer["unstarted"] = json!(load.writes.available_permits());
+            answer["work"] = json!(std::mem::take(&mut *locked(&load.tallies)));
+        }
+        if full {
+            answer["threads"] = json!(thread_seconds());
+            answer["files"] = json!(read_text("/proc/self/io"));
+        }
+        if host {
+            answer["host"] = json!({
+                "stat": read_text("/proc/stat").lines().next(),
+                "net": read_text("/proc/net/dev"),
+                "disk": read_text("/proc/diskstats"),
+            });
+        }
+        Ok(answer)
+    }
+
+    /// When this node started its samples and when it could read and find those it holds.
+    fn seen(&self) -> Value {
+        let started = self.load.as_ref().map(|load| {
+            let written = locked(&load.written);
+            written.samples.clone()
+        });
+        json!({ "started": started, "seen": locked(&self.watch).seen })
+    }
+
     /// The databases of this node: one, or three in a revision that keeps the graphs and the
     /// sync log apart.
     fn databases(&self) -> Vec<(&'static str, Database)> {
@@ -372,6 +456,14 @@ impl GraphDatabase for GraphHandle {
     fn store_database(&self) -> Database {
         Database::memory()
     }
+}
+
+/// A document this node creates at a time its holders know.
+struct Sample {
+    id: Ulid,
+    group_id: GroupId,
+    path: String,
+    at: u64,
 }
 
 /// The load of one node. Permits are due writes and reads: the pace adds them, workers take them.
@@ -623,6 +715,95 @@ impl Load {
     }
 }
 
+/// The samples a node holds: those not due yet, those it cannot find yet and those it found.
+#[derive(Default)]
+struct Watch {
+    planned: VecDeque<(Ulid, GroupId, u64)>,
+    open: usize,
+    /// Each sample with the times at which it could be read and found.
+    seen: Vec<(Ulid, u64, u64)>,
+}
+
+impl Watch {
+    fn unseen(&self, now: u64) -> usize {
+        let due = self.planned.iter().take_while(|(_, _, at)| *at <= now);
+        self.open + due.count()
+    }
+}
+
+/// Asks for a few due samples at a time in turn, so that the watch costs little on a slow node.
+async fn watch_samples(context: Arc<DriverContext>, watch: Arc<Mutex<Watch>>) {
+    let mut ticker = interval(WATCH_PERIOD);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut hidden: VecDeque<(Ulid, GroupId)> = VecDeque::new();
+    let mut readable: Vec<(MetadataRegistryRecord, u64)> = Vec::new();
+    let mut searched_at = Instant::now();
+    loop {
+        ticker.tick().await;
+        {
+            let (now, mut watch) = (now_ns(), locked(&watch));
+            while let Some((id, group_id, _)) = watch.planned.pop_front_if(|(_, _, at)| *at <= now)
+            {
+                hidden.push_back((id, group_id));
+            }
+            watch.open = hidden.len() + readable.len();
+        }
+        let asked: Vec<_> = (hidden.drain(..hidden.len().min(WATCH_READS))).collect();
+        let reads = asked.iter().map(|(id, group_id)| {
+            let read = GetDocumentOperation::new(*group_id, *id);
+            drive(read, context.as_ref())
+        });
+        for (sample, read) in asked.iter().zip(join_all(reads).await) {
+            match read {
+                Ok(view) => readable.push((view.record, now_ns())),
+                Err(_) => hidden.push_back(*sample),
+            }
+        }
+        if readable.is_empty() || searched_at.elapsed() < FIND_PERIOD {
+            continue;
+        }
+        searched_at = Instant::now();
+        let searched = readable.iter().take(FIND_DOCS);
+        let words: Vec<String> = (searched.clone())
+            .map(|(record, _)| record.document_id.to_string())
+            .collect();
+        let records = searched.map(|(record, _)| record.clone()).collect();
+        let Ok(found) = find_documents(&context, records, &words.join(" ")).await else {
+            continue;
+        };
+        let (now, mut watch) = (now_ns(), locked(&watch));
+        readable.retain(|(record, read_at)| {
+            let visible = found.contains(&record.document_id);
+            if visible {
+                watch.seen.push((record.document_id, *read_at, now));
+            }
+            !visible
+        });
+    }
+}
+
+/// Which of the documents of `records` a search of this node for any of `words` finds.
+async fn find_documents(
+    context: &DriverContext,
+    records: Vec<MetadataRegistryRecord>,
+    words: &str,
+) -> Result<HashSet<Ulid>, String> {
+    let graph = context.graph_handle.as_ref().ok_or("no graph store")?;
+    let search = MetadataEffect::SearchScope {
+        limit: records.len() * 4,
+        records,
+        exact: true,
+        query: words.to_string(),
+        watermark: None,
+    };
+    match graph.run(search).await {
+        MetadataEvent::SearchResult { hits } => (hits.iter())
+            .map(|hit| Ulid::from_string(&hit.document_id).map_err(|error| error.to_string()))
+            .collect(),
+        other => Err(format!("unexpected search answer {other:?}")),
+    }
+}
+
 fn shard_of(id: Ulid) -> Result<u32, BoxError> {
     let id = MetaResourceId::from_bytes(id.to_bytes())
         .map_err(|error| format!("document {id} has no shard: {error:?}"))?;
@@ -645,6 +826,23 @@ fn shard_holders(config: &RealmConfigDocument, shard: u32) -> Result<Vec<NodeId>
     ))
 }
 
+fn queue_rows(databases: &[(&'static str, Database)]) -> Result<Counts, BoxError> {
+    let mut counts = Counts::new();
+    for (_, database) in databases {
+        for space in database.keyspace_names()? {
+            if !QUEUE_PARTS.iter().any(|part| space.contains(part)) {
+                continue;
+            }
+            let rows = database.existing_keyspace(&space)?;
+            let rows = rows.map_or(0, |rows| rows.iter().count() as u64);
+            if rows > 0 {
+                counts.insert(space, rows);
+            }
+        }
+    }
+    Ok(counts)
+}
+
 fn field<T: DeserializeOwned>(order: &Value, name: &str) -> Result<T, BoxError> {
     serde_json::from_value(order[name].clone())
         .map_err(|error| format!("order field {name}: {error}").into())
@@ -657,4 +855,39 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn now_ns() -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     since.map_or(0, |since| since.as_nanos() as u64)
+}
+
+/// The text of a file of the system; empty where the system has no such file.
+fn read_text(path: &str) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// The processor time of a process or thread; zero where the system does not tell it.
+fn processor_seconds(path: &str) -> f64 {
+    let stat = read_text(path);
+    let fields = stat.rsplit(')').next().unwrap_or_default();
+    let fields = fields.split_whitespace().skip(11).take(2);
+    let ticks: f64 = fields.filter_map(|field| field.parse::<f64>().ok()).sum();
+    // Linux counts these in hundredths of a second on all platforms the nodes run on.
+    ticks / 100.0
+}
+
+/// The processor time of each thread of this process by its name and number.
+fn thread_seconds() -> BTreeMap<String, f64> {
+    let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten();
+    let seconds = threads.flatten().map(|thread| {
+        let folder = thread.path().display().to_string();
+        let name = read_text(&format!("{folder}/comm"));
+        let number = thread.file_name().to_string_lossy().into_owned();
+        let seconds = processor_seconds(&format!("{folder}/stat"));
+        (format!("{}:{number}", name.trim()), seconds)
+    });
+    seconds.collect()
+}
+
+fn status_kilobytes(name: &str) -> u64 {
+    let status = read_text("/proc/self/status");
+    let line = status.lines().find_map(|line| line.strip_prefix(name));
+    let number = line.and_then(|line| line.split_whitespace().next());
+    number.and_then(|number| number.parse().ok()).unwrap_or(0)
 }
