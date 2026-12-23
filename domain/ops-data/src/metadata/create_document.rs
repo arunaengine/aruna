@@ -650,7 +650,8 @@ impl CreateCommitOperation {
         Ok(Next::Call(IoCall::Write(writes)))
     }
 
-    /// The persistent id mint job and the requested mapping of the new document.
+    /// The persistent id mapping of the new document. The document's authority decides mints, so
+    /// a create there stores it as active; elsewhere it is requested, with the job that mints it.
     fn pid_entries(
         &mut self,
         realm_config: &RealmConfigDocument,
@@ -666,6 +667,50 @@ impl CreateCommitOperation {
                 .map_err(aruna_core::errors::ConversionError::FromStrError)?
             }
         };
+        let route = mapping_route_for(
+            realm_config,
+            create_event.record.realm_id,
+            create_event.record.document_id,
+            create_event.node_id,
+        );
+        let authority = (route.as_ref()).and_then(|route| route.peers.first().copied());
+        let (job, mut writes) = match authority == Some(create_event.node_id) {
+            true => (None, Vec::new()),
+            false => {
+                let job = self.mint_job(realm_config, create_event)?;
+                let rows = aruna_core::structs::execution::job::rows::job_insert_entries(&job)?;
+                (Some(job.job_id), rows)
+            }
+        };
+        let revision_id = self.ids.mint(self.now_ms);
+        let revision = mapping_revision(&route, revision_id, create_event.occurred_at_ms);
+        let mut mapping = PersistentIdMapping::requested(
+            create_event.record.document_id,
+            profile,
+            create_event.user_id,
+            job,
+            create_event.record.public,
+            create_event.record.permission_path.clone(),
+            revision,
+        );
+        if job.is_none() {
+            mapping.activate(create_event.user_id, revision);
+        }
+        let outbox_id = self.ids.mint(self.now_ms);
+        writes.extend(
+            transition_entries(&route, &mapping, outbox_id).map_err(|error| {
+                aruna_core::errors::ConversionError::FromStrError(error.to_string())
+            })?,
+        );
+        Ok(writes)
+    }
+
+    /// The job that mints the document's persistent id on its authority.
+    fn mint_job(
+        &mut self,
+        realm_config: &RealmConfigDocument,
+        create_event: &MetadataEventRecord,
+    ) -> Result<JobRecord, aruna_core::errors::ConversionError> {
         let dedup_key = pid_dedup_key(create_event.record.document_id);
         let job_id = aruna_core::job_request::mint_configured_job(
             realm_config,
@@ -689,30 +734,7 @@ impl CreateCommitOperation {
         );
         job.workspace_mode = WorkspaceMode::None;
         job.retention_ms = RETENTION_MS;
-        let mut writes = aruna_core::structs::execution::job::rows::job_insert_entries(&job)?;
-        let route = mapping_route_for(
-            realm_config,
-            create_event.record.realm_id,
-            create_event.record.document_id,
-            create_event.node_id,
-        );
-        let revision_id = self.ids.mint(self.now_ms);
-        let mapping = PersistentIdMapping::requested(
-            create_event.record.document_id,
-            profile,
-            create_event.user_id,
-            job_id,
-            create_event.record.public,
-            create_event.record.permission_path.clone(),
-            mapping_revision(&route, revision_id, create_event.occurred_at_ms),
-        );
-        let outbox_id = self.ids.mint(self.now_ms);
-        writes.extend(
-            transition_entries(&route, &mapping, outbox_id).map_err(|error| {
-                aruna_core::errors::ConversionError::FromStrError(error.to_string())
-            })?,
-        );
-        Ok(writes)
+        Ok(job)
     }
 }
 

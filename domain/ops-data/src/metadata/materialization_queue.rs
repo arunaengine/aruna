@@ -62,6 +62,8 @@ use parked_requeue::requeue_after_ms;
 
 const MATERIALIZATION_PAGE_SIZE: usize = 512;
 const MATERIALIZATION_BATCH_SIZE: usize = 512;
+// The groups of a pass run at once, so the bytes of their events bound what it holds in memory.
+const MATERIALIZATION_BATCH_BYTES: usize = 16 * 1024 * 1024;
 // Only application failures count here: infrastructure errors retry forever with
 // backoff, so an overloaded node never parks work it could still finish.
 const MATERIALIZATION_MAX_FAILURES: u32 = 10;
@@ -181,8 +183,8 @@ impl NextTimerOperation {
     }
 }
 
-/// The graph groups one drain finishes at once on a host with `cores` logical cores: half of
-/// them, so capacity stays for foreground create and validation traffic.
+/// The graph calls one drain runs at once on a host with `cores` logical cores: half of them, so
+/// capacity stays for foreground create and validation traffic.
 pub fn group_concurrency(cores: usize) -> usize {
     cores.div_ceil(2).max(1)
 }
@@ -190,8 +192,8 @@ pub fn group_concurrency(cores: usize) -> usize {
 /// The cores a caller assumes when the host cannot tell how many logical cores it offers.
 pub const UNKNOWN_CORES: usize = 4;
 
-/// One drain pass: materializes the due jobs one document group at a time, `concurrency`
-/// groups at once, then settles them in finish transactions of a bounded size.
+/// One drain pass: materializes the due jobs as one set of document groups with at most
+/// `concurrency` graph calls at once, then settles them in finish transactions of a bounded size.
 #[derive(Debug, PartialEq)]
 pub struct MaterializationBatchOperation {
     node: GitNode,
@@ -339,7 +341,7 @@ impl MaterializationBatchOperation {
         Ok(Next::Call(IoCall::Group(EffectGroup {
             members,
             limit: self.concurrency.max(1),
-            form: GroupForm::All { deadline: None },
+            form: GroupForm::Set,
         })))
     }
 
@@ -1371,3 +1373,7 @@ mod tests;
 #[cfg(test)]
 #[path = "queue_calls.rs"]
 mod call_tests;
+
+#[cfg(test)]
+#[path = "set_tests.rs"]
+mod set_tests;

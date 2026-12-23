@@ -293,6 +293,75 @@ fn shared_origin_waits() {
     assert!(done.outcome.retry_needed);
 }
 
+// A batch whose rows are all gone holds nothing back: the next one publishes beside its sync, also
+// on the same topic. One row that is left makes the next batch wait again.
+#[test]
+fn settled_batch_overlaps() {
+    let two_rows = || {
+        let (mut first, other) = (batch(b"one"), batch(b"two"));
+        first.documents.extend(other.documents);
+        first.topics.extend(other.topics);
+        first.origins.extend(other.origins);
+        first.targets.extend(other.targets);
+        first.record_keys.extend(other.record_keys);
+        first.stamps.extend(other.stamps);
+        first
+    };
+    for (settled, beside) in [(vec![0, 1], true), (vec![0], false), (vec![1], true)] {
+        let batches = vec![two_rows(), batch(b"two")];
+        let mut run = PublishBatchesOperation::new(serving(), batches);
+        run.first().unwrap();
+        let published = net(DocumentNetEvent::DocumentsPublished {
+            targets: Vec::new(),
+            lineages: vec![Some(lineage(b"one")), Some(lineage(b"two"))],
+            settled: settled.clone(),
+        });
+        let turn = run.next(published);
+        match beside {
+            true => assert!(
+                matches!(&turn, Ok(Next::Call(IoCall::Group(group))) if group.members.len() == 2),
+                "{settled:?} left {turn:?}"
+            ),
+            false => assert!(
+                matches!(turn, Ok(Next::Call(IoCall::Child(_)))),
+                "{settled:?} left {turn:?}"
+            ),
+        }
+    }
+}
+
+// The sync of a batch without rows breaks off while the next batch of its topic publishes: the
+// event of that one is in the oplog, and its row stays for a retry that only syncs.
+#[test]
+fn broken_sync_retries() {
+    let batches = vec![batch(b"one"), batch(b"one")];
+    let mut run = PublishBatchesOperation::new(serving(), batches);
+    run.first().unwrap();
+    let published = net(DocumentNetEvent::DocumentsPublished {
+        targets: Vec::new(),
+        lineages: vec![Some(lineage(b"one"))],
+        settled: vec![0],
+    });
+    assert!(matches!(
+        run.next(published),
+        Ok(Next::Call(IoCall::Group(_)))
+    ));
+    let IoResult::Event(event) = appended(b"one") else {
+        panic!("a publish answers with an event");
+    };
+    let members = [GroupResult::Done(event), GroupResult::Unfinished];
+    for (index, result) in members.into_iter().enumerate() {
+        let member = IoResult::Group(GroupEvent::Member { index, result });
+        assert_eq!(run.next(member), Ok(Next::Wait));
+    }
+    let Ok(Next::Done(done)) = run.next(IoResult::Group(GroupEvent::Closed)) else {
+        panic!("the later batch waits for the retry");
+    };
+    assert_eq!(done.deleted, vec![b"one".to_vec()]);
+    assert_eq!(done.published, vec![kept(b"one", b"one")]);
+    assert!(done.outcome.retry_needed);
+}
+
 // A successor on one waiting topic is held while its origin also waits on another topic.
 #[test]
 fn split_waits_held() {

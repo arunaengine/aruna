@@ -22,7 +22,7 @@ use aruna_core::node::state::{DISCARD_KEY, LAST_CONTACT_KEY};
 use aruna_core::plugin_runs::{PluginRun, RUN_ROW};
 use aruna_core::structs::execution::job::family::JobRecordKey;
 use aruna_core::structs::execution::job::identity::{
-    DUE_INDEX_PREFIX, JobId, LEASE_INDEX_PREFIX, PRUNE_INDEX_PREFIX,
+    DUE_INDEX_PREFIX, EXTERNAL_DUE_PREFIX, JobId, LEASE_INDEX_PREFIX, PRUNE_INDEX_PREFIX,
 };
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::local::{
@@ -338,7 +338,8 @@ fn count_schedule(
     now_ms: u64,
     records: &mut JobRecords,
 ) -> Result<(), ExplorerError> {
-    records.schedule.due = snapshot.prefix(schedule, DUE_INDEX_PREFIX).count() as u64;
+    let due = |prefix| snapshot.prefix(schedule, prefix).count() as u64;
+    records.schedule.due = due(DUE_INDEX_PREFIX) + due(EXTERNAL_DUE_PREFIX);
     records.schedule.lease = snapshot.prefix(schedule, LEASE_INDEX_PREFIX).count() as u64;
     for entry in snapshot.prefix(schedule, PRUNE_INDEX_PREFIX) {
         let key = entry.key()?;

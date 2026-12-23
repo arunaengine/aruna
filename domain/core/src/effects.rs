@@ -158,6 +158,10 @@ pub enum GroupForm {
     /// the operation returns while the window is open join it as new members, and
     /// `GroupEvent::Closed` follows once no member runs or waits.
     Window,
+    /// As `All` without a deadline, for members that take the same steps for other rows. What
+    /// they ask of storage at the same time, outside a transaction, goes out as one call, and
+    /// graph calls that run at once end together. All members run; `limit` is for graph calls.
+    Set,
 }
 
 #[derive(Debug, PartialEq)]

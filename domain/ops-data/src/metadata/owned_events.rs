@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{AppliedSync, order_counter_key};
@@ -30,8 +30,8 @@ enum OwnedStage {
 /// those batches carry. A batch whose row is gone owns nothing.
 #[derive(Debug, PartialEq)]
 pub struct OwnedEventsOperation {
-    documents: VecDeque<Ulid>,
-    after: Option<Key>,
+    /// The documents with entries still to read, each with the last entry read of it.
+    documents: Vec<(Ulid, Key)>,
     batches: BTreeSet<Ulid>,
     stage: OwnedStage,
 }
@@ -40,26 +40,30 @@ impl OwnedEventsOperation {
     pub fn new(documents: impl IntoIterator<Item = Ulid>) -> Self {
         let documents: BTreeSet<_> = documents.into_iter().collect();
         Self {
-            documents: documents.into_iter().collect(),
-            after: None,
+            documents: (documents.into_iter())
+                .map(|document_id| (document_id, order_counter_key(document_id)))
+                .collect(),
             batches: BTreeSet::new(),
             stage: OwnedStage::Entries,
         }
     }
 
-    fn next_document(&mut self) -> Turn {
-        let Some(document_id) = self.documents.front().copied() else {
+    /// Reads the next entries of every document that has some left.
+    fn read_entries(&mut self) -> Turn {
+        if self.documents.is_empty() {
             return self.read_batches();
-        };
-        let counter = order_counter_key(document_id);
-        let after = self.after.clone().unwrap_or_else(|| counter.clone());
+        }
         self.stage = OwnedStage::Entries;
-        Ok(Next::Call(IoCall::Page {
-            space: APPLIED_ORDER_KEYSPACE,
-            prefix: counter,
-            after: Some(after),
-            limit: OWNED_PAGE,
-        }))
+        let page = |(document_id, after): &(Ulid, Key)| {
+            let prefix = order_counter_key(*document_id);
+            (
+                APPLIED_ORDER_KEYSPACE,
+                prefix,
+                Some(after.clone()),
+                OWNED_PAGE,
+            )
+        };
+        Ok(Next::Call(IoCall::pages(self.documents.iter().map(page))))
     }
 
     fn read_batches(&mut self) -> Turn {
@@ -78,23 +82,23 @@ impl Operation for OwnedEventsOperation {
     type Error = IoError;
 
     fn first(&mut self) -> Turn {
-        self.next_document()
+        self.read_entries()
     }
 
     fn next(&mut self, result: IoResult) -> Turn {
         match self.stage {
             OwnedStage::Entries => {
-                let (rows, next) = result.page()?;
-                for (_, batch) in rows {
-                    if let Ok(id) = <[u8; 16]>::try_from(batch.as_ref()) {
-                        self.batches.insert(Ulid::from_bytes(id));
+                let read = std::mem::take(&mut self.documents).into_iter();
+                for ((document_id, _), (rows, next)) in read.zip(result.pages()?) {
+                    for (_, batch) in rows {
+                        if let Ok(id) = <[u8; 16]>::try_from(batch.as_ref()) {
+                            self.batches.insert(Ulid::from_bytes(id));
+                        }
                     }
+                    self.documents
+                        .extend(next.map(|after| (document_id, after)));
                 }
-                self.after = next;
-                if self.after.is_none() {
-                    self.documents.pop_front();
-                }
-                self.next_document()
+                self.read_entries()
             }
             OwnedStage::Batches => {
                 let mut owned = Owned::new();
@@ -117,6 +121,7 @@ mod tests {
     use aruna_core::document::{
         AppliedStep, DocumentReconcileResult, applied_sync_entry, order_entry_key,
     };
+    use aruna_core::events::{Event, GroupEvent, GroupResult, StorageEvent};
     use aruna_core::types::Value;
 
     fn batch(id: Ulid, event: Ulid) -> AppliedSync {
@@ -140,23 +145,34 @@ mod tests {
         let document_id = queued.result.metadata_create_events[0].record.document_id;
         let mut owned = OwnedEventsOperation::new([document_id, document_id]);
         let counter = order_counter_key(document_id);
-        let page = IoCall::Page {
-            space: APPLIED_ORDER_KEYSPACE,
-            prefix: counter.clone(),
-            after: Some(counter),
-            limit: OWNED_PAGE,
+        let page = |after: Key| {
+            let asked = (
+                APPLIED_ORDER_KEYSPACE,
+                counter.clone(),
+                Some(after),
+                OWNED_PAGE,
+            );
+            Ok(Next::Call(IoCall::pages([asked])))
         };
-        assert_eq!(owned.first(), Ok(Next::Call(page)));
+        assert_eq!(owned.first(), page(counter.clone()));
         let gone = Ulid::from_parts(6, 1);
         let rows = [(0, queued.id), (1, gone)].map(|(sequence, id)| {
             let entry = order_entry_key(document_id, sequence);
             (entry, Value::from(id.to_bytes().to_vec()))
         });
-        let entries = IoResult::Page {
-            rows: rows.to_vec(),
-            next: None,
+        let last = rows[0].0.clone();
+        let [first, second] = rows.map(|row| vec![row]);
+        let entries = |rows, next| {
+            let read = Event::Storage(StorageEvent::IterResult {
+                values: rows,
+                next_start_after: next,
+            });
+            let results = vec![GroupResult::Done(Box::new(read))];
+            IoResult::Group(GroupEvent::Finished { results })
         };
-        let reads = owned.next(entries);
+        // Only a document with more entries is read on.
+        assert_eq!(owned.next(entries(first, Some(last.clone()))), page(last));
+        let reads = owned.next(entries(second, None));
         assert!(matches!(reads, Ok(Next::Call(IoCall::Read(rows))) if rows.len() == 2));
         let (_, _, stored) = applied_sync_entry(&queued).unwrap();
         let read = IoResult::Values(vec![Some(stored), None]);
