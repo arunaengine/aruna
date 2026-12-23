@@ -327,3 +327,235 @@ fn copy_store(store: &OldStore, main: &Database) -> Result<(), BackupError> {
     Ok(())
 }
 
+fn clear_rows(main: &Database, prefix: &str) -> Result<(), BackupError> {
+    for name in main.keyspace_names()? {
+        if name.starts_with(prefix) {
+            main.keyspace(&name, KeyspaceOptions::default())?.clear()?;
+        }
+    }
+    Ok(())
+}
+
+fn holds_rows(main: &Database, prefix: &str) -> Result<bool, BackupError> {
+    for name in main.keyspace_names()? {
+        let holds = |name| -> Result<bool, BackupError> {
+            Ok(!main
+                .keyspace(name, KeyspaceOptions::default())?
+                .is_empty()?)
+        };
+        if name.starts_with(prefix) && holds(&name)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Counts and hashes the rows of every keyspace that begins with `prefix`, named without it, and
+/// adds up their bytes.
+fn hash_rows(database: &Database, prefix: &str) -> Result<(Vec<KeyspaceRows>, u64), BackupError> {
+    let (snapshot, mut bytes) = (database.snapshot(), 0);
+    let mut keyspaces = Vec::new();
+    for name in database.keyspace_names()? {
+        let Some(short) = name.strip_prefix(prefix) else {
+            continue;
+        };
+        let stored = database.keyspace(&name, KeyspaceOptions::default())?;
+        let (mut rows, mut hasher) = (0, Hasher::new());
+        for row in snapshot.iter(&stored) {
+            let (key, value) = row.into_inner()?;
+            // The lengths tell `ab` with `c` from `a` with `bc`.
+            for part in [&key, &value] {
+                hasher.update(&(part.len() as u64).to_be_bytes());
+                hasher.update(part);
+                bytes += part.len() as u64;
+            }
+            rows += 1;
+        }
+        let hash = *hasher.finalize().as_bytes();
+        let name = short.to_string();
+        keyspaces.push(KeyspaceRows { name, rows, hash });
+    }
+    Ok((keyspaces, bytes))
+}
+
+/// One hash over all rows. Keyspaces without rows do not count, since a release may add some.
+fn digest(keyspaces: &[KeyspaceRows]) -> [u8; 32] {
+    let mut hasher = Hasher::new();
+    for keyspace in keyspaces.iter().filter(|keyspace| keyspace.rows > 0) {
+        hasher.update(&(keyspace.name.len() as u64).to_be_bytes());
+        hasher.update(keyspace.name.as_bytes());
+        hasher.update(&keyspace.rows.to_be_bytes());
+        hasher.update(&keyspace.hash);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn stored_merge(main: &Database, prefix: &str) -> Result<Option<StoreMerge>, BackupError> {
+    let Some(states) = main.existing_keyspace(NODE_STATE_KEYSPACE)? else {
+        return Ok(None);
+    };
+    states
+        .get(merge_row(prefix))?
+        .map(|row| decode(NODE_STATE_KEYSPACE, &row))
+        .transpose()
+}
+
+fn state_bytes(state: StoreMerge) -> Result<Vec<u8>, BackupError> {
+    Ok(postcard::to_allocvec(&state).map_err(std::io::Error::other)?)
+}
+
+/// Compares the cursors, clocks and documents of the node with its sync rows and graphs, and
+/// counts the work that is still open.
+fn check_state(main: &Database) -> Result<MergeChecks, BackupError> {
+    let mut checks = MergeChecks::default();
+    let pressure = StoragePressure::default();
+    let sync = DatabaseStorage::open_shared(
+        main.clone(),
+        SYNC_SPACE_PREFIX,
+        Durability::Buffer,
+        pressure,
+    )
+    .map_err(std::io::Error::other)?;
+    each_row(main, APPLIED_OPS_KEYSPACE, |key, value| {
+        let topic = key.strip_prefix(CURSOR_PREFIX);
+        let Some(topic) = topic.and_then(|topic| <[u8; 32]>::try_from(topic).ok()) else {
+            return Ok(());
+        };
+        let cursor: AppliedCursor = decode(APPLIED_OPS_KEYSPACE, value)?;
+        let view = sync.topic_view(&TopicId::from_bytes(topic), None);
+        checks.cursors += 1;
+        match view.map_err(std::io::Error::other)? {
+            Some(view) if view.state.genesis == cursor.lineage => {
+                let behind = |(actor, seq): (_, &u64)| *seq > cursor.clock.get(actor);
+                checks.cursors_behind += u64::from(view.clock.iter().any(behind));
+            }
+            _ => checks.cursors_unknown += 1,
+        }
+        Ok(())
+    })?;
+    let graphs = main.keyspace(CRAQLE_GRAPHS_KEYSPACE, KeyspaceOptions::default())?;
+    let clock = |document_id| {
+        let graph = GraphId::new(&MetadataRegistryRecord::graph_iri_for(document_id));
+        applied_dots(main, &graphs, &graph).ok()
+    };
+    each_row(main, METADATA_ACTOR_KEYSPACE, |_, value| {
+        let own: MetadataActor = decode(METADATA_ACTOR_KEYSPACE, value)?;
+        let applied = clock(own.document_id);
+        let applied = applied.and_then(|clock| {
+            let actor = craqle::ActorId::from_bytes(own.actor);
+            clock.0.get(&actor).copied()
+        });
+        checks.actors += 1;
+        checks.actors_behind += u64::from(applied.is_some_and(|applied| applied > own.counter));
+        Ok(())
+    })?;
+    each_row(main, MATERIALIZATION_STATUS_KEYSPACE, |_, value| {
+        let status: MaterializationStatusRecord = decode(MATERIALIZATION_STATUS_KEYSPACE, value)?;
+        if status.state == MaterializationState::Materialized {
+            checks.documents += 1;
+            checks.documents_missing += u64::from(clock(status.document_id).is_none());
+        }
+        Ok(())
+    })?;
+    for space in OPEN_WORK {
+        let mut waiting = 0;
+        each_row(main, space, |_, _| {
+            waiting += 1;
+            Ok(())
+        })?;
+        checks.open_work.insert(space, waiting);
+    }
+    Ok(checks)
+}
+
+/// Refuses a database that knows nothing this node refers to: it belongs to another one.
+fn refuse_foreign(checks: &MergeChecks, waiting: &[&OldStore]) -> Result<(), BackupError> {
+    for store in waiting {
+        let (known, unknown) = match store.prefix {
+            SYNC_SPACE_PREFIX => (checks.cursors, checks.cursors_unknown),
+            _ => (checks.documents, checks.documents_missing),
+        };
+        if known > 0 && known == unknown {
+            return Err(refused(format!(
+                "the database in {} holds nothing of the {known} entries this node refers to, so \
+                 it belongs to another node or time. The old databases are unchanged",
+                store.folder.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn each_row(
+    main: &Database,
+    space: &str,
+    mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), BackupError>,
+) -> Result<(), BackupError> {
+    let Some(rows) = main.existing_keyspace(space)? else {
+        return Ok(());
+    };
+    for row in main.snapshot().iter(&rows) {
+        let (key, value) = row.into_inner()?;
+        visit(&key, &value)?;
+    }
+    Ok(())
+}
+
+fn decode<T: DeserializeOwned>(space: &str, bytes: &[u8]) -> Result<T, BackupError> {
+    postcard::from_bytes(bytes).map_err(|error| refused(format!("a row of {space}: {error}")))
+}
+
+/// Moves a merged folder to a name beside it that no release looks for.
+fn move_aside(folder: &Path) -> Result<PathBuf, BackupError> {
+    let name = folder.file_name().unwrap_or_default().to_string_lossy();
+    let named = |suffix: String| folder.with_file_name(format!("{name}.merged-{suffix}"));
+    let now = unix_now()?;
+    let mut target = named(now.to_string());
+    let mut again = 1;
+    while target.symlink_metadata().is_ok() {
+        again += 1;
+        target = named(format!("{now}-{again}"));
+    }
+    std::fs::rename(folder, &target)?;
+    // Windows cannot open a folder to sync it, and needs no sync.
+    #[cfg(unix)]
+    if let Some(parent) = folder
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(target)
+}
+
+/// The free space of the file system that holds `folder`, as Irokle measures it for its writes.
+fn free_space(folder: &Path) -> Result<u64, BackupError> {
+    let scratch = tempfile::tempdir_in(folder)?;
+    let database = Database::open(DatabaseKind::Fjall, scratch.path(), OpenOptions::new())?;
+    let pressure = StoragePressure::default();
+    let measured = DatabaseStorage::open_shared(database, "", Durability::Buffer, pressure)
+        .and_then(|storage| storage.storage_usage())
+        .map_err(std::io::Error::other)?;
+    Ok(measured.filesystem_available)
+}
+
+fn refused(message: String) -> BackupError {
+    std::io::Error::other(message).into()
+}
+
+/// A point where a test may stop the run.
+fn step(_name: &'static str) {
+    #[cfg(test)]
+    tests::AT_STEP.with_borrow_mut(|hook| {
+        if let Some(hook) = hook {
+            hook(_name);
+        }
+    });
+}
+
+#[cfg(test)]
+#[path = "merge_peer_tests.rs"]
+mod peer_tests;
+#[cfg(test)]
+#[path = "merge_tests.rs"]
+mod tests;

@@ -114,7 +114,8 @@ pub enum Commands {
         /// Local blob folder (`CONTENT_DIR`); defaults to `<database_dir>/blobstore`.
         #[arg(long)]
         content_dir: Option<String>,
-        /// Craqle metadata store root (`CRAQLE_STORAGE_PATH`); defaults to `<database_dir>/craqle`.
+        /// Metadata folder (`CRAQLE_STORAGE_PATH`); defaults to `<database_dir>/craqle`. A
+        /// database of an earlier release in it has to be merged first.
         #[arg(long)]
         craqle_path: Option<String>,
     },
@@ -128,9 +129,9 @@ pub enum Commands {
         #[arg(long, default_value_t)]
         database: DatabaseKind,
     },
-    /// Copy a stopped node into a new folder on another database: both its stores, Git
-    /// repositories, open file server writes and full text index. Compares every row and file
-    /// before the new folder appears. Refuses while the node runs.
+    /// Copy a stopped node into a new folder on another database: its rows, Git repositories,
+    /// open file server writes and full text index. Compares every row and file before the new
+    /// folder appears. Refuses while the node runs.
     CopyDatabase {
         /// Folder of the stopped node (`DATABASE_DIR`).
         #[arg(long)]
@@ -141,9 +142,26 @@ pub enum Commands {
         /// Database of the copy: `fjall` or `sqlite`.
         #[arg(long)]
         database: DatabaseKind,
-        /// Craqle metadata store root (`CRAQLE_STORAGE_PATH`); defaults to `<from>/craqle`.
+        /// Metadata folder with the full text index (`CRAQLE_STORAGE_PATH`); defaults to
+        /// `<from>/craqle`.
         #[arg(long)]
         craqle_path: Option<PathBuf>,
+    },
+    /// Bring the databases an earlier release kept beside that of a stopped node, its document
+    /// sync rows and its metadata graphs, into the database of the node. Compares every row, then
+    /// switches in one step and moves the old folders aside. After a stop, run it again. Refuses
+    /// while the node runs.
+    MergeDatabases {
+        /// Folder of the stopped node (`DATABASE_DIR`).
+        #[arg(long)]
+        database_path: PathBuf,
+        /// Metadata folder (`CRAQLE_STORAGE_PATH`); defaults to `<database_path>/craqle`.
+        #[arg(long)]
+        craqle_path: Option<PathBuf>,
+        /// Document sync database (`DOCUMENT_SYNC_STORAGE_PATH`); defaults to
+        /// `<database_path>/document-sync`.
+        #[arg(long)]
+        sync_path: Option<PathBuf>,
     },
     Iroh {
         #[command(subcommand)]
@@ -175,7 +193,7 @@ pub enum Commands {
     /// The file holds every secret of the node, such as its private key: keep it as safe as the
     /// node. On Unix only its owner can read it. Refuses while the node runs.
     ExportRaw {
-        /// Folder of the database: `DATABASE_DIR`, or in it `craqle/store`.
+        /// Folder of the database (`DATABASE_DIR`).
         database_path: PathBuf,
         /// New file, for example `node.sqlite`.
         target_path: PathBuf,
@@ -289,9 +307,6 @@ pub enum MetadataCommands {
         /// Graph IRI of the metadata document.
         #[arg(long)]
         graph: String,
-        /// Craqle store; defaults to `<database_path>/craqle`.
-        #[arg(long)]
-        craqle_path: Option<String>,
         #[arg(long)]
         apply: bool,
     },
