@@ -6,11 +6,14 @@
 use aruna_config::settings::Settings;
 use aruna_core::calls::IoError;
 use aruna_core::errors::StorageError;
-use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, REFUSED_EXIT_CODE};
+use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+use aruna_core::structs::identity::node_layout::{
+    LAYOUT_NUMBER, MERGE_ROWS, REFUSED_EXIT_CODE, StoreMerge,
+};
 use aruna_ops_identity::node_layout::{CheckLayoutOperation, LayoutError, LayoutStart};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::storage::handle::StorageHandle;
-use commonstorage::{DatabaseKind, KeyspaceOptions};
+use commonstorage::{DatabaseKind, KeyspaceOptions, Readable};
 use std::path::{Path, PathBuf};
 use tracing::{error, info};
 
@@ -18,23 +21,20 @@ use tracing::{error, info};
 const NO_UPGRADE: &str = "This build has no upgrade path before the beta: start the release that \
      wrote the data, or start a new node on an empty folder.";
 
-/// Refuses a node whose folders hold another database than `ARUNA_DATABASE` names. It opens and
+/// Refuses a node whose folder holds another database than `ARUNA_DATABASE` names. It opens and
 /// creates nothing, so a refused start leaves every folder as it was.
 pub(crate) fn check_database(settings: &Settings) -> Result<(), DatabaseRefused> {
     let main = Path::new(&settings.storage_path);
-    let graph = Path::new(&settings.metadata_storage_path).join("store");
-    for folder in [main, &graph] {
-        match DatabaseKind::detect(folder)? {
-            Some(held) if held != settings.database => {
-                return Err(DatabaseRefused::Mismatch {
-                    folder: absolute(folder),
-                    held,
-                    named: settings.database,
-                    command: copy_command(settings),
-                });
-            }
-            _ => {}
+    match DatabaseKind::detect(main)? {
+        Some(held) if held != settings.database => {
+            return Err(DatabaseRefused::Mismatch {
+                folder: absolute(main),
+                held,
+                named: settings.database,
+                command: copy_command(settings),
+            });
         }
+        _ => {}
     }
     match &settings.old_sync_path {
         Some(folder) if DatabaseKind::detect(folder)?.is_none() => {
@@ -44,13 +44,51 @@ pub(crate) fn check_database(settings: &Settings) -> Result<(), DatabaseRefused>
     }
 }
 
-/// The document sync database that an earlier release kept beside the node database. This release
-/// keeps those rows in the node database and must not start without them.
-pub(crate) fn old_sync_store(settings: &Settings) -> Result<Option<PathBuf>, DatabaseRefused> {
+/// The databases an earlier release kept beside that of the node: its document sync rows and its
+/// metadata graphs. A node that starts without them would lose both.
+pub(crate) fn old_stores(settings: &Settings) -> Result<Vec<PathBuf>, DatabaseRefused> {
     let beside = || Path::new(&settings.storage_path).join("document-sync");
-    let folder = settings.old_sync_path.clone().unwrap_or_else(beside);
-    let held = DatabaseKind::detect(&folder)?;
-    Ok(held.map(|_| absolute(&folder)))
+    let sync = settings.old_sync_path.clone().unwrap_or_else(beside);
+    let graph = Path::new(&settings.metadata_storage_path).join("store");
+    let mut held = Vec::new();
+    for folder in [sync, graph] {
+        if DatabaseKind::detect(&folder)?.is_some() {
+            held.push(absolute(&folder));
+        }
+    }
+    Ok(held)
+}
+
+/// Whether the doctor began to bring the [`old_stores`] into this database and did not end, so
+/// that rows are missing here even if their old folder is gone.
+pub(crate) fn merge_unfinished(storage: &StorageHandle) -> Result<bool, DatabaseRefused> {
+    let Some(database) = storage.database() else {
+        return Ok(false);
+    };
+    let Some(states) = database.existing_keyspace(NODE_STATE_KEYSPACE)? else {
+        return Ok(false);
+    };
+    for row in database.snapshot().prefix(&states, MERGE_ROWS) {
+        let (_, value) = row.into_inner()?;
+        if !matches!(postcard::from_bytes(&value), Ok(StoreMerge::Done(_))) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The doctor command that brings the [`old_stores`] of a stopped node into its database.
+pub(crate) fn merge_command(settings: &Settings) -> String {
+    let main = Path::new(&settings.storage_path);
+    let mut command = format!(
+        "aruna-doctor merge-databases --database-path {}",
+        word(main)
+    );
+    push_metadata(&mut command, settings);
+    if let Some(folder) = &settings.old_sync_path {
+        command.push_str(&format!(" --sync-path {}", word(folder)));
+    }
+    command
 }
 
 /// Checks the layout number of the store at `database_path` before the node reads its rows
@@ -220,21 +258,29 @@ fn holds_rows(storage: &StorageHandle) -> Result<bool, IoError> {
     Ok(false)
 }
 
-/// The doctor command that copies the node of `settings` to the database they name. It names the
-/// metadata store only where it lies outside the node folder.
+/// The doctor command that copies the node of `settings` to the database they name.
 fn copy_command(settings: &Settings) -> String {
-    let word = |path: &Path| shell_word(&absolute(path).display().to_string());
     let main = Path::new(&settings.storage_path);
     let mut command = format!(
         "aruna-doctor copy-database --from {} --to <new folder> --database {}",
         word(main),
         settings.database
     );
+    push_metadata(&mut command, settings);
+    command
+}
+
+/// Names the metadata folder in `command` where it lies outside the node folder.
+fn push_metadata(command: &mut String, settings: &Settings) {
     let metadata = Path::new(&settings.metadata_storage_path);
-    if metadata != main.join("craqle") {
+    if metadata != Path::new(&settings.storage_path).join("craqle") {
         command.push_str(&format!(" --craqle-path {}", word(metadata)));
     }
-    command
+}
+
+/// The absolute `path` as one word of a shell command.
+fn word(path: &Path) -> String {
+    shell_word(&absolute(path).display().to_string())
 }
 
 /// `path` from the root, since an operator may run the named command in another folder.
@@ -257,7 +303,7 @@ mod tests {
     use super::*;
     use aruna_core::effects::StorageEffect;
     use aruna_core::events::{Event, StorageEvent};
-    use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
+    use aruna_core::keyspaces::NODE_STATE_KEY;
     use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
     use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, encode_layout};
     use aruna_storage::storage::worker::FjallStorage;
@@ -365,6 +411,33 @@ mod tests {
         );
         assert_eq!(refused.exit_code(), 1);
         assert_eq!(layout_row(&storage).await, None);
+    }
+
+    // Rows of a merge that did not end are incomplete, whether or not the old folder is there.
+    #[tokio::test]
+    async fn finds_unfinished_merge() {
+        use aruna_core::structs::identity::node_layout::merge_row;
+        let begun = postcard::to_allocvec(&StoreMerge::Begun).expect("a state encodes");
+        let done = postcard::to_allocvec(&StoreMerge::Done([7; 32])).expect("a state encodes");
+        for (rows, unfinished) in [
+            (vec![], false),
+            (
+                vec![("sync/", done.clone()), ("graph/", done.clone())],
+                false,
+            ),
+            (vec![("sync/", done), ("graph/", begun)], true),
+            (vec![("graph/", b"unreadable".to_vec())], true),
+        ] {
+            let temp = tempdir().expect("temp dir");
+            let rows: Vec<_> = (rows.into_iter())
+                .map(|(prefix, state)| (merge_row(prefix), state))
+                .collect();
+            let rows: Vec<_> = (rows.iter())
+                .map(|(key, state)| (&key[..], state.clone()))
+                .collect();
+            let storage = store_with(&temp, &rows).await;
+            assert_eq!(merge_unfinished(&storage).expect("rows read"), unfinished);
+        }
     }
 
     #[test]

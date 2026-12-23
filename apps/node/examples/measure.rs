@@ -457,29 +457,24 @@ async fn scale_all(
 
 /// Prints for each keyspace of a node how many rows and bytes one document adds.
 async fn print_rows(context: &DriverContext, documents: usize) -> Result<(), BoxError> {
-    let node = context.storage_handle.database().ok_or("no database")?;
-    let graph = context.graph_handle.as_ref().ok_or("no graph store")?;
-    for (name, database) in [("node", node), ("graph", graph.store_database())] {
-        let counted = tokio::task::spawn_blocking(move || -> Result<Vec<_>, BoxError> {
-            let mut counted = Vec::new();
-            for space in database.keyspace_names()? {
-                let rows = database.keyspace(&space, KeyspaceOptions::default())?;
-                let (mut count, mut bytes) = (0usize, 0usize);
-                for row in rows.iter() {
-                    let (key, value) = row.into_inner()?;
-                    (count, bytes) = (count + 1, bytes + key.len() + value.len());
-                }
-                counted.push((space, count, bytes));
+    let database = context.storage_handle.database().ok_or("no database")?;
+    let counted = tokio::task::spawn_blocking(move || -> Result<Vec<_>, BoxError> {
+        let mut counted = Vec::new();
+        for space in database.keyspace_names()? {
+            let rows = database.keyspace(&space, KeyspaceOptions::default())?;
+            let (mut count, mut bytes) = (0usize, 0usize);
+            for row in rows.iter() {
+                let (key, value) = row.into_inner()?;
+                (count, bytes) = (count + 1, bytes + key.len() + value.len());
             }
-            Ok(counted)
-        });
-        for (space, count, bytes) in counted.await?? {
-            let (rows, bytes) = (count as f64 / documents as f64, bytes / documents);
-            if rows >= 0.01 {
-                println!(
-                    "rows database={name} keyspace={space} per_document={rows:.2} bytes={bytes}"
-                );
-            }
+            counted.push((space, count, bytes));
+        }
+        Ok(counted)
+    });
+    for (space, count, bytes) in counted.await?? {
+        let (rows, bytes) = (count as f64 / documents as f64, bytes / documents);
+        if rows >= 0.01 {
+            println!("rows keyspace={space} per_document={rows:.2} bytes={bytes}");
         }
     }
     Ok(())

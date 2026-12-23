@@ -7,7 +7,7 @@ pub(crate) mod fixtures {
     use aruna_blob::blob::{BlobHandle, BlobHandler};
     use aruna_config::settings::read_settings;
     use aruna_config::{Config, resolve_config};
-    use aruna_core::keyspaces::SYNC_SPACE_PREFIX;
+    use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, SYNC_SPACE_PREFIX};
     use aruna_core::stream::BackendStream;
     use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::node_layout::LAYOUT_NUMBER;
@@ -59,6 +59,16 @@ pub(crate) mod fixtures {
         let pressure = irokle::storage::StoragePressure::default();
         let (prefix, durability) = (SYNC_SPACE_PREFIX, Durability::SyncAll);
         irokle::DatabaseStorage::open_shared(main.clone(), prefix, durability, pressure).unwrap()
+    }
+
+    /// The metadata graphs in the node database `main`, with their search files below `craqle`.
+    pub(crate) fn open_graphs(main: &Database, craqle: &Path) -> craqle::CraqleNode {
+        let shared = craqle::SharedStore {
+            database: main.clone(),
+            prefix: GRAPH_SPACE_PREFIX,
+            search_folder: &craqle.join("search"),
+        };
+        craqle::CraqleNode::open_shared(shared, craqle::CraqleOptions::new()).unwrap()
     }
 
     /// The durable databases this build has an adapter for.

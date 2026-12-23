@@ -58,8 +58,8 @@ impl Node {
     fn new() -> Self {
         let files = tempfile::tempdir().expect("a folder for the graph store");
         let options = GraphOptions::default();
-        let graph = GraphHandle::open(files.path(), node(9), None, None, options);
         let storage = MemoryStorage::open();
+        let graph = GraphHandle::open(files.path(), node(9), None, storage.clone(), options);
         let context = DriverContext {
             graph_handle: Some(graph.expect("the graph store opens")),
             ..test_context(storage.clone())

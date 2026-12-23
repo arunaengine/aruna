@@ -69,27 +69,24 @@ mod tests {
     #[test]
     fn exports_stored_rows() {
         let dir = tempfile::tempdir().unwrap();
-        let from = stopped_node(dir.path()).database_dir;
-        for store in ["", "document-sync", "craqle/store"] {
-            let source = from.join(store);
-            let expected = count_rows(&open_database(&source)).unwrap();
-            let folder = tempfile::tempdir_in(dir.path()).unwrap();
-            let file = folder.path().join("database.sqlite");
-            let written = write_export(&request(&source, &file, RawFormat::Sqlite)).unwrap();
-            assert_eq!(written, expected, "{store}");
-            assert_eq!(count_rows(&open_database(folder.path())).unwrap(), expected);
+        let source = stopped_node(dir.path()).database_dir;
+        let expected = count_rows(&open_database(&source)).unwrap();
+        let folder = tempfile::tempdir_in(dir.path()).unwrap();
+        let file = folder.path().join("database.sqlite");
+        let written = write_export(&request(&source, &file, RawFormat::Sqlite)).unwrap();
+        assert_eq!(written, expected);
+        assert_eq!(count_rows(&open_database(folder.path())).unwrap(), expected);
 
-            let file = folder.path().join("node.jsonl");
-            write_export(&request(&source, &file, RawFormat::JsonLines)).unwrap();
-            let lines = std::fs::read_to_string(&file).unwrap().lines().count() as u64;
-            let rows: u64 = expected.iter().map(|keyspace| keyspace.rows + 1).sum();
-            assert_eq!(lines, rows, "{store}");
-            #[cfg(unix)]
-            for name in ["database.sqlite", "node.jsonl"] {
-                use std::os::unix::fs::PermissionsExt;
-                let found = std::fs::metadata(folder.path().join(name)).unwrap();
-                assert_eq!(found.permissions().mode() & 0o777, 0o600, "{name}");
-            }
+        let file = folder.path().join("node.jsonl");
+        write_export(&request(&source, &file, RawFormat::JsonLines)).unwrap();
+        let lines = std::fs::read_to_string(&file).unwrap().lines().count() as u64;
+        let rows: u64 = expected.iter().map(|keyspace| keyspace.rows + 1).sum();
+        assert_eq!(lines, rows);
+        #[cfg(unix)]
+        for name in ["database.sqlite", "node.jsonl"] {
+            use std::os::unix::fs::PermissionsExt;
+            let found = std::fs::metadata(folder.path().join(name)).unwrap();
+            assert_eq!(found.permissions().mode() & 0o777, 0o600, "{name}");
         }
     }
 

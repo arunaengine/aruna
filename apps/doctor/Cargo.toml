@@ -55,6 +55,7 @@ rustix = { workspace = true }
 
 [dev-dependencies]
 aruna = { workspace = true }
+aruna-clock = { workspace = true, features = ["test-hooks"] }
 aruna-core = { workspace = true, features = ["test-hooks"] }
 aruna-runner = { workspace = true, features = ["test-hooks"] }
 aruna-p2p = { workspace = true, features = ["test-hooks"] }

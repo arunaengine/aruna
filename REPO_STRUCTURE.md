@@ -146,9 +146,9 @@ the rule applies to production and build dependencies; tests may still use the
 runner, backends and test harness as dev-dependencies, while higher operations
 crates remain forbidden even as dev-dependencies. The current state:
 
-- `StoragePort` in `domain/core/src/handle.rs` lets `runtime/blob` and `runtime/p2p`
-  use storage without a production dependency on `runtime/storage`; only their tests
-  name it.
+- `StoragePort` in `domain/core/src/handle.rs` lets `runtime/blob`, `runtime/p2p` and
+  `runtime/rdf-graph` use storage without a production dependency on
+  `runtime/storage`; only tests name it.
 - `runtime/config` depends only on `aruna-core`, `aruna-clock` and `aruna-wire`, not
   on storage, p2p or irokle.
 - The `crate_allow` list in `scripts/dev/layers_baseline.json` is empty, so

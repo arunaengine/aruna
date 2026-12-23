@@ -5,28 +5,24 @@
 
 use super::{BEFORE_CHECK, CopyRequest, FileCopy, copy_node};
 use crate::bundle::tests::{check_serves, insert, leftovers, seed_stopped, stopped_node};
-use crate::tests::fixtures::{built_kinds, env_lock, node_env, open_database, open_sync};
+use crate::tests::fixtures::{built_kinds, env_lock, node_env};
+use crate::tests::fixtures::{open_database, open_graphs, open_sync};
 use commonstorage::backup::BackupError;
 use commonstorage::{DatabaseKind, ErrorKind, KeyspaceOptions};
-use craqle::{CraqleNode, CraqleOptions};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Every row of the three stores below a node folder, by store, keyspace and key.
-type NodeRows = BTreeMap<(&'static str, String, Vec<u8>), Vec<u8>>;
-
-const STORES: [&str; 2] = ["", "craqle/store"];
+/// Every row of a node, by keyspace and key.
+type NodeRows = BTreeMap<(String, Vec<u8>), Vec<u8>>;
 
 fn node_rows(root: &Path) -> NodeRows {
     let mut rows = NodeRows::new();
-    for store in STORES {
-        let database = open_database(root.join(store));
-        for name in database.keyspace_names().unwrap() {
-            let keyspace = database.keyspace(&name, KeyspaceOptions::default());
-            for row in keyspace.unwrap().iter() {
-                let (key, value) = row.into_inner().unwrap();
-                rows.insert((store, name.clone(), key.to_vec()), value.to_vec());
-            }
+    let database = open_database(root);
+    for name in database.keyspace_names().unwrap() {
+        let keyspace = database.keyspace(&name, KeyspaceOptions::default());
+        for row in keyspace.unwrap().iter() {
+            let (key, value) = row.into_inner().unwrap();
+            rows.insert((name.clone(), key.to_vec()), value.to_vec());
         }
     }
     rows
@@ -58,11 +54,9 @@ fn copies_every_row() {
     for kind in built_kinds() {
         let there = dir.path().join(kind.label());
         let output = copy_node(&request(&sources.database_dir, there.clone(), kind)).unwrap();
-        assert_eq!(output.stores.len(), STORES.len());
-        for store in STORES {
-            let found = DatabaseKind::detect(there.join(store)).unwrap();
-            assert_eq!(found, Some(kind), "{store}");
-        }
+        assert_eq!(output.stores.len(), 1);
+        assert_eq!(DatabaseKind::detect(&there).unwrap(), Some(kind));
+        assert!(!there.join("craqle/store").exists());
         assert_eq!(node_rows(&there), before, "{kind}");
         assert_eq!(node_rows(&sources.database_dir), before, "the source");
 
@@ -70,35 +64,41 @@ fn copies_every_row() {
         copy_node(&request(&there, back.clone(), DatabaseKind::default())).unwrap();
         assert_eq!(node_rows(&back), before, "{kind} and back");
 
-        open_sync(&open_database(&there));
-        let options = CraqleOptions::new().with_database(kind);
-        CraqleNode::open_with_options(there.join("craqle"), options).unwrap();
+        let main = open_database(&there);
+        open_sync(&main);
+        open_graphs(&main, &there.join("craqle"));
         assert!(!leftovers(dir.path()));
     }
 }
 
-// The first open of a new Craqle store writes marker rows. A source without them keeps the
-// repairs they stand for, so its copy has none. The sequence goes on where the source ended.
+// The first open of new graph rows writes marker rows. A source without them keeps the repairs
+// they stand for, so its copy has none. The sequence goes on where the source ended.
 #[test]
 fn adds_no_marker() {
     let dir = tempfile::tempdir().unwrap();
     let sources = stopped_node(dir.path());
-    let store = open_database(sources.craqle_path.join("store"));
-    for name in store.keyspace_names().unwrap() {
-        let keyspace = store.keyspace(&name, KeyspaceOptions::default());
+    let store = open_database(&sources.database_dir);
+    let graphs = |name: &String| name.starts_with("graph/");
+    for name in store
+        .keyspace_names()
+        .unwrap()
+        .iter()
+        .filter(|name| graphs(name))
+    {
+        let keyspace = store.keyspace(name, KeyspaceOptions::default());
         keyspace.unwrap().clear().unwrap();
     }
     store.raise_sequence(1 << 40).unwrap();
-    insert(&store, "bundle-test", b"key", b"only");
+    insert(&store, "graph/bundle-test", b"key", b"only");
     let sequence = store.sequence().unwrap();
     drop(store);
     for kind in built_kinds() {
         let to = dir.path().join(kind.label());
         copy_node(&request(&sources.database_dir, to.clone(), kind)).unwrap();
         let rows = node_rows(&to);
-        let rows: Vec<_> = (rows.keys().filter(|(store, ..)| *store == STORES[1])).collect();
+        let rows: Vec<_> = rows.keys().filter(|(name, _)| graphs(name)).collect();
         assert_eq!(rows.len(), 1, "{kind}: {rows:?}");
-        let copy = open_database(to.join("craqle/store"));
+        let copy = open_database(&to);
         assert!(copy.sequence().unwrap() >= sequence, "{kind}");
     }
 }
@@ -195,10 +195,10 @@ fn keeps_only_hooks() {
     assert!(!to.exists() && !leftovers(dir.path()));
 }
 
-// Stores outside the node folder are read from there. The copy has the default layout, and the
-// operator is told which setting still names the old place.
+// A full text index outside the node folder is read from there. The copy has the default layout,
+// and the operator is told which setting still names the old place.
 #[test]
-fn copies_moved_stores() {
+fn copies_moved_index() {
     let dir = tempfile::tempdir().unwrap();
     let sources = stopped_node(dir.path());
     let before = node_rows(&sources.database_dir);
@@ -211,39 +211,45 @@ fn copies_moved_stores() {
     };
     let output = copy_node(&moved).unwrap();
     assert_eq!(node_rows(&to), before);
+    assert!(
+        output
+            .search
+            .as_ref()
+            .is_some_and(|search| search.files > 0)
+    );
     assert_eq!(output.left_behind, ["blobstore"]);
     let steps = output.next_steps.join("\n");
     assert!(steps.contains("CRAQLE_STORAGE_PATH"), "{steps}");
 }
 
-// A node of an earlier release keeps its sync rows in a database this release cannot copy.
+// A node of an earlier release has its other databases merged first.
 #[test]
-fn refuses_old_sync() {
-    let dir = tempfile::tempdir().unwrap();
-    let from = stopped_node(dir.path()).database_dir;
-    drop(open_database(from.join("document-sync")));
-    let to = dir.path().join("copy");
-    let refused = copy_node(&request(&from, to.clone(), DatabaseKind::default())).unwrap_err();
-    assert!(refused.to_string().contains("earlier release"), "{refused}");
-    assert!(!to.exists() && !leftovers(dir.path()));
+fn refuses_old_stores() {
+    for store in ["document-sync", "craqle/store"] {
+        let dir = tempfile::tempdir().unwrap();
+        let from = stopped_node(dir.path()).database_dir;
+        drop(open_database(from.join(store)));
+        let to = dir.path().join("copy");
+        let refused = copy_node(&request(&from, to.clone(), DatabaseKind::default()));
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("merge-databases"), "{refused}");
+        assert!(!to.exists() && !leftovers(dir.path()));
+    }
 }
 
-// Each store tells a running node, and a folder without a database is no node.
+// The database tells a running node, and a folder without a database is no node.
 #[test]
 fn refuses_running_node() {
     let dir = tempfile::tempdir().unwrap();
     let from = stopped_node(dir.path()).database_dir;
     let to = dir.path().join("copy");
     let copy = || copy_node(&request(&from, to.clone(), DatabaseKind::default()));
-    for store in STORES {
-        let running = open_database(from.join(store));
-        let refused = copy().unwrap_err();
-        let kind = io_kind(&refused);
-        assert_eq!(kind, Some(std::io::ErrorKind::WouldBlock), "{store}");
-        assert!(refused.to_string().contains("stop the node"), "{refused}");
-        assert!(!to.exists() && !leftovers(dir.path()), "{store}");
-        drop(running);
-    }
+    let running = open_database(&from);
+    let refused = copy().unwrap_err();
+    assert_eq!(io_kind(&refused), Some(std::io::ErrorKind::WouldBlock));
+    assert!(refused.to_string().contains("stop the node"), "{refused}");
+    assert!(!to.exists() && !leftovers(dir.path()));
+    drop(running);
     let empty = dir.path().join("empty");
     std::fs::create_dir(&empty).unwrap();
     let refused = copy_node(&request(&empty, to.clone(), DatabaseKind::default())).unwrap_err();
@@ -308,7 +314,7 @@ const CHILD_TEST: &str = "copy::tests::child_dies_copying";
 /// The exit code that tells that the child got as far as it should.
 const CHILD_CODE: i32 = 77;
 
-/// Ends its process between the write and the check of the first store, as a kill would.
+/// Ends its process between the write and the check, as a kill would.
 #[test]
 #[ignore = "spawned by killed_copy_unpublished"]
 fn child_dies_copying() {

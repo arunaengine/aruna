@@ -20,6 +20,7 @@ use crate::explorer::sql::{export_sql, run_sql};
 use crate::export::export_bucket;
 use crate::info::print_info;
 use crate::iroh_check::print_iroh_check;
+use crate::merge::{MergeRequest, merge_databases};
 use crate::portal::update_portal;
 use crate::raw_export::{RawExport, export_raw};
 use crate::reclaim::{print_status as reclaim_status, seed_backend};
@@ -41,6 +42,7 @@ mod explorer;
 mod export;
 mod info;
 mod iroh_check;
+mod merge;
 mod portal;
 mod raw_export;
 mod reclaim;
@@ -140,13 +142,11 @@ async fn run_command() -> Result<(), CliError> {
             MetadataCommands::RepairCursor {
                 database_path,
                 graph,
-                craqle_path,
                 apply,
             } => {
                 repair_cursor(CursorRepair {
                     database_path,
                     graph,
-                    craqle_path,
                     apply,
                 })
                 .await?
@@ -203,6 +203,18 @@ async fn run_command() -> Result<(), CliError> {
                 to,
                 kind: database,
                 craqle_path,
+            })
+            .await?
+        }
+        Commands::MergeDatabases {
+            database_path,
+            craqle_path,
+            sync_path,
+        } => {
+            merge_databases(MergeRequest {
+                database_path,
+                craqle_path,
+                sync_path,
             })
             .await?
         }

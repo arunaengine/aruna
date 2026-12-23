@@ -1282,6 +1282,8 @@ impl MetadataEvent {
                 SnapshotInstalled,
                 BatchPlanned,
                 BatchMerged,
+                GraphsStaged,
+                ChangedGraphs,
                 CacheGeneration,
                 CachedGroup,
                 QueryCacheEntry,

@@ -142,7 +142,7 @@ async fn policy_mints_nothing() {
         dir.path().join("metadata"),
         node_id_seed(9),
         Some(sync_node),
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default()
             .with_search_storage(aruna_rdf_graph::MetadataSearchStorage::Memory),
     )

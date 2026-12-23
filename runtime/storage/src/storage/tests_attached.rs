@@ -417,6 +417,58 @@ async fn strongest_durability_wins() {
     .await;
 }
 
+// Two backends share one transaction: both parts end in their order with the outcome of its rows,
+// and the commit is as durable as the more demanding one asks.
+#[tokio::test]
+async fn shared_transaction_ends() {
+    every_kind(async |kind| {
+        for (failure, told) in [
+            (None, "published"),
+            (Some(Failure::Unapplied), "refused"),
+            (Some(Failure::AfterChange), "unknown"),
+        ] {
+            let mut node = Node::open(kind);
+            node.storage.persist_policy = FjallPersistPolicy::Buffer;
+            let part = |name, durability| -> Box<dyn CommitPart> {
+                Box::new(Part {
+                    name,
+                    durability,
+                    log: node.log.clone(),
+                    handle: node.handle.clone(),
+                })
+            };
+            let parts = vec![
+                part("graph", Durability::Buffer),
+                part("sync", Durability::SyncAll),
+            ];
+            let rows = node.db().keyspace(BACKEND, KeyspaceOptions::default());
+            let mut txn = node.db().transaction().unwrap();
+            txn.insert(rows.unwrap(), "shared", "backend");
+            let owner = StoragePort::attach(&node.handle, txn, Box::new(parts));
+            let txn_id = finish(&mut owner.unwrap());
+            let answer = node.commit("shared", txn_id).await;
+            if let Some(failure) = failure {
+                let error = Error::new(ErrorKind::Io, "failed by the test");
+                node.db().fail_next(failure, error);
+            }
+            let before = node.db().sync_count();
+            node.serve();
+            let ended = ["graph", "sync"].map(|name| [told, "ended"].map(|end| [name, end]));
+            let ended = ended.concat().into_iter().map(|words| words.join(" "));
+            assert_eq!(node.taken(), ended.collect::<Vec<_>>());
+            assert_eq!(node.holds("shared"), told != "refused");
+            match failure {
+                None => {
+                    committed(answer.await);
+                    assert_eq!(node.db().sync_count() - before, 1);
+                }
+                Some(_) => drop(failed(answer.await)),
+            }
+        }
+    })
+    .await;
+}
+
 // The storage in memory ends attached transactions the same way, and a reopen finds their rows.
 #[tokio::test]
 async fn memory_ends_parts() {

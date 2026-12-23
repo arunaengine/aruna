@@ -113,8 +113,9 @@ impl GraphHandle {
         let blocking_cancellation = cancellation.clone();
         let mut blocking = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            blocking_span
-                .in_scope(|| evaluate_query(&inner.node, scope, &sparql, blocking_cancellation))
+            blocking_span.in_scope(|| {
+                inner.with_node(|node| evaluate_query(node, scope, &sparql, blocking_cancellation))
+            })
         });
         let result = match tokio::time::timeout_at(deadline, &mut blocking).await {
             Ok(Ok(result)) => result,
@@ -145,7 +146,9 @@ impl GraphHandle {
             let blocking_span = span.clone();
             let _permit = self.inner.read_permits.clone().acquire_owned().await.ok();
             tokio::task::spawn_blocking(move || {
-                blocking_span.in_scope(|| search_scope(&inner.node, &task_scope, &query, limit))
+                blocking_span.in_scope(|| {
+                    inner.with_node(|node| search_scope(node, &task_scope, &query, limit))
+                })
             })
             .await
             .map_err(|error| MetadataError::TaskJoin(error.to_string()))?
@@ -197,7 +200,9 @@ impl GraphHandle {
         let inner = self.inner.clone();
         let authorizer = scope.authorizer();
         let describe: Describe = Arc::new(move |graph_iri, subject_iri| {
-            describe_subject(&inner.node, &authorizer, graph_iri, subject_iri)
+            let describe =
+                |node: &_| Ok(describe_subject(node, &authorizer, graph_iri, subject_iri));
+            inner.with_node(describe).unwrap_or_default()
         });
         describe_parallel(&self.inner.read_permits, targets, describe, span).await
     }
@@ -209,7 +214,10 @@ impl GraphHandle {
         let _permit = self.inner.read_permits.clone().acquire_owned().await.ok();
         tokio::task::spawn_blocking(move || {
             let scope = ReadScope::Graphs(vec![graph_iri.clone()]);
-            describe_subject(&inner.node, &scope.authorizer(), &graph_iri, &graph_iri)
+            let authorizer = scope.authorizer();
+            let describe =
+                |node: &_| Ok(describe_subject(node, &authorizer, &graph_iri, &graph_iri));
+            inner.with_node(describe).unwrap_or_default()
         })
         .await
         .unwrap_or_default()
@@ -223,7 +231,7 @@ impl GraphHandle {
         let inner = self.inner.clone();
         let _permit = self.inner.read_permits.clone().acquire_owned().await.ok();
         tokio::task::spawn_blocking(move || {
-            snapshot_iri_references(&inner.node, &GraphId::new(&graph_iri))
+            inner.with_node(|node| snapshot_iri_references(node, &GraphId::new(&graph_iri)))
         })
         .await
         .map_err(|error| MetadataError::TaskJoin(error.to_string()))?

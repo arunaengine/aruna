@@ -15,7 +15,7 @@ use crate::id::NodeId;
 use crate::structs::identity::auth::AuthContext;
 use crate::structs::identity::realm::RealmId;
 use crate::structs::storage::metadata_registry::{MetadataAuditOperation, MetadataRegistryRecord};
-use crate::types::GroupId;
+use crate::types::{GroupId, TxnId};
 use crate::user::id::UserId;
 
 pub mod api;
@@ -1360,6 +1360,15 @@ pub enum MetadataEffect {
         graph_iri: String,
         batch: MetadataBatch,
     },
+    /// Stages `changes`, each an effect that changes one graph, in a new write transaction, which
+    /// the asking run then owns: its later storage calls join it and its outcome commits it. It
+    /// answers `GraphsStaged`. Only the first storage call of a `Write` run may be this one.
+    StageGraphs {
+        changes: Vec<MetadataEffect>,
+        /// Registry rows the run writes in the same transaction. The registry cache takes them
+        /// with the commit, so nobody finds a new graph beside its old record there.
+        records: Vec<MetadataRegistryRecord>,
+    },
     // Profile checks of unsaved candidates; nothing is committed.
     /// Structural RO-Crate findings of a candidate that carries no Profile tag.
     CheckStructure {
@@ -1455,6 +1464,12 @@ pub enum MetadataEffect {
     },
     /// The query cache's current stamp, taken before a read whose result it may keep.
     QueryCacheStamp,
+    /// Whether a write changed who may read one of `graph_iris` after the count `since` of a query
+    /// cache stamp, and of which of them only the registry tells. It may name too many.
+    ChangedGraphs {
+        graph_iris: Vec<String>,
+        since: u64,
+    },
     /// Whether the deletion cache marks `graph_iri` deleted, an expired mark included.
     DeletionMark {
         graph_iri: String,
@@ -1517,6 +1532,7 @@ impl MetadataEffect {
             MetadataEffect::ContainsDot { .. } => "contains_dot",
             MetadataEffect::PlanBatch { .. } => "plan_batch",
             MetadataEffect::MergeBatch { .. } => "merge_batch",
+            MetadataEffect::StageGraphs { .. } => "stage_graphs",
             MetadataEffect::GraphSnapshot { .. } => "graph_snapshot",
             MetadataEffect::ExportVersioned { .. } => "export_versioned",
             MetadataEffect::InstallSnapshot { .. } => "install_snapshot",
@@ -1538,6 +1554,7 @@ impl MetadataEffect {
             MetadataEffect::StoreRegistry { .. } => "store_registry",
             MetadataEffect::RefreshLifecycle { .. } => "refresh_lifecycle",
             MetadataEffect::QueryCacheStamp => "query_cache_stamp",
+            MetadataEffect::ChangedGraphs { .. } => "changed_graphs",
             MetadataEffect::DeletionMark { .. } => "deletion_mark",
             MetadataEffect::MarkDeletion { .. } => "mark_deletion",
             MetadataEffect::ForgetGraph { .. } => "forget_graph",
@@ -1580,6 +1597,8 @@ impl MetadataEffect {
             MetadataEffect::ExportRoCratePage { graph_iri, .. } => Some(graph_iri.clone()),
             MetadataEffect::ListGraphs
             | MetadataEffect::EnsureIndexes
+            | MetadataEffect::StageGraphs { .. }
+            | MetadataEffect::ChangedGraphs { .. }
             | MetadataEffect::CheckStructure { .. }
             | MetadataEffect::CheckProfile { .. }
             | MetadataEffect::CachedShapes { .. }
@@ -1706,7 +1725,18 @@ pub enum MetadataEvent {
         graph_iri: String,
         applied: bool,
     },
-    /// The graph store and its sync journal are on disk.
+    /// The open transaction with the staged changes and the answer to each in their order. A
+    /// change that was refused left nothing in the transaction.
+    GraphsStaged {
+        txn_id: TxnId,
+        answers: Vec<MetadataEvent>,
+    },
+    /// Whether an asked graph got other readers, and those that may have or may get them now.
+    ChangedGraphs {
+        moved: bool,
+        graph_iris: Vec<String>,
+    },
+    /// The graph store is on disk.
     GraphFlushed,
     /// The registry cache generation; a cache change answers with the generation after it.
     CacheGeneration {

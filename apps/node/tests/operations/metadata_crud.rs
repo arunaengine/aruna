@@ -1001,7 +1001,7 @@ async fn build_context() -> Result<TestContext, Box<dyn std::error::Error>> {
         metadata_dir.path(),
         node_id,
         None,
-        None,
+        storage_handle.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )?;
     storage_handle.install_metadata_indexes(metadata_dir.path());
@@ -1040,7 +1040,7 @@ async fn build_offline_context() -> Result<TestContext, Box<dyn std::error::Erro
         metadata_dir.path(),
         node_id,
         None,
-        None,
+        storage_handle.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )?;
     storage_handle.install_metadata_indexes(metadata_dir.path());
