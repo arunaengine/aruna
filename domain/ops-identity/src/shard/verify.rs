@@ -6,12 +6,12 @@ use std::collections::BTreeSet;
 
 use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::document::manifest_entry_digest;
-use aruna_core::document::{ManifestHeader, ShardManifest, shard_topic_id};
+use aruna_core::document::{DocumentTarget, ManifestHeader, ShardManifest, shard_topic_id};
 use aruna_core::effects::{Effect, EffectGroup, GroupForm, ShardNetEffect};
 use aruna_core::events::{Event, GroupEvent, GroupResult, ShardNetEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::SHARD_VERIFICATION_KEYSPACE;
-use aruna_core::operation::{Operation, boxed_suboperation};
+use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
 use aruna_core::placement::resolve_shard_holders;
 use aruna_core::rows::{PrefixPages, encoded_row, read_row};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
@@ -132,7 +132,8 @@ impl VerifyHeldOperation {
         self.verifying = true;
         let members = (shards.into_iter())
             .map(|(placement, co_holders)| {
-                let verify = VerifyShardOperation::new(self.realm_id, placement, co_holders);
+                let ids = (self.node_id, self.realm_id);
+                let verify = VerifyShardOperation::new(ids, placement, co_holders);
                 Effect::SubOperation(boxed_suboperation(verify, |result| {
                     Event::Child(ChildOutcome::new(result))
                 }))
@@ -387,6 +388,7 @@ pub fn forget_verification(realm_id: RealmId, placement: &PlacementRef) -> IoCal
 /// Verifies one shard unless a marker says it already was.
 #[derive(Debug, PartialEq)]
 struct VerifyShardOperation {
+    node_id: NodeId,
     realm_id: RealmId,
     placement: PlacementRef,
     co_holders: Vec<NodeId>,
@@ -469,8 +471,12 @@ impl Operation for VerifyShardOperation {
                 }
             }
             VerifyStage::Mark => {
-                if let Err(error) = result.child::<(), IoError>()? {
-                    warn!(error = %error, "Failed to persist shard verification marker");
+                match result.child::<bool, IoError>()? {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(Next::Done(ShardVerdict::Open)),
+                    Err(error) => {
+                        warn!(error = %error, "Failed to persist shard verification marker");
+                    }
                 }
                 Ok(Next::Done(self.verdict()))
             }
@@ -479,8 +485,13 @@ impl Operation for VerifyShardOperation {
 }
 
 impl VerifyShardOperation {
-    fn new(realm_id: RealmId, placement: PlacementRef, co_holders: Vec<NodeId>) -> Self {
+    fn new(
+        (node_id, realm_id): (NodeId, RealmId),
+        placement: PlacementRef,
+        co_holders: Vec<NodeId>,
+    ) -> Self {
         Self {
+            node_id,
             realm_id,
             placement,
             co_holders,
@@ -503,8 +514,10 @@ impl VerifyShardOperation {
         };
         self.stage = VerifyStage::Mark;
         let mark = MarkVerifiedOperation {
-            key: verification_key(self.realm_id, &self.placement),
+            node_id: self.node_id,
+            realm_id: self.realm_id,
             record,
+            marked: false,
         };
         Ok(Next::Call(IoCall::child(mark)))
     }
@@ -527,26 +540,46 @@ impl VerifyShardOperation {
     }
 }
 
-/// Writes one verification marker.
+/// Writes one verification marker while the stored config still names this node as a holder, so
+/// leaving the shard meanwhile leaves no marker behind. Outputs whether it wrote it.
 #[derive(Debug, PartialEq)]
 struct MarkVerifiedOperation {
-    key: Key,
+    node_id: NodeId,
+    realm_id: RealmId,
     record: ShardVerificationRecord,
+    marked: bool,
 }
 
 impl Operation for MarkVerifiedOperation {
-    type Output = ();
+    type Output = bool;
     type Error = IoError;
 
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        let key = self.key.clone();
-        let row = encoded_row(SHARD_VERIFICATION_KEYSPACE, key, &self.record)?;
-        Ok(Next::Call(IoCall::Write(vec![row])))
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        result.done()?;
-        Ok(Next::Done(()))
+    fn first(&mut self) -> Result<Next<bool>, IoError> {
+        let config = DocumentTarget::RealmConfig {
+            realm_id: self.realm_id,
+        };
+        let (space, key) = (config.storage_keyspace(), config.storage_key());
+        Ok(Next::Call(read_row(space, key)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
+        if self.marked {
+            result.done()?;
+            return Ok(Next::Done(true));
+        }
+        let config = (result.value()?).and_then(|row| RealmConfigDocument::from_bytes(&row).ok());
+        let holders = config.map(|config| resolve_shard_holders(&config, &self.record.placement));
+        if !holders.is_some_and(|holders| holders.contains(&self.node_id)) {
+            return Ok(Next::Done(false));
+        }
+        self.marked = true;
+        let key = verification_key(self.realm_id, &self.record.placement);
+        let row = encoded_row(SHARD_VERIFICATION_KEYSPACE, key, &self.record)?;
+        Ok(Next::Call(IoCall::Write(vec![row])))
     }
 }
 
