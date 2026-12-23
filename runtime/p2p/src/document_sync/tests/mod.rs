@@ -98,6 +98,7 @@ mod git;
 mod group_targets;
 mod lifecycle;
 mod links;
+mod publish_commit;
 mod publish_eviction;
 mod publish_runs;
 mod quarantine;
