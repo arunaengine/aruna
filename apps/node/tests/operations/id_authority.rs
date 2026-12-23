@@ -799,7 +799,7 @@ async fn mapping_withdrawn(node: &TestNode, document_id: Ulid) -> bool {
 }
 
 /// Creates a document on a node that holds its bucket and waits for the registry
-/// row to reach every sync-eligible node, which is what routing runs on.
+/// row to reach every holder.
 async fn seed_document(
     realm: &Topology,
     group_id: Ulid,
@@ -847,11 +847,12 @@ async fn seed_document(
     replay_event_log(authority.context.as_ref()).await?;
 
     wait_for_convergence::<_, _, Box<dyn std::error::Error>>(
-        "the seeded document's registry row never reached every sync-eligible node",
+        "the seeded document's registry row never reached every holder",
         || async {
             let mut pending = 0;
-            for node in realm.nodes.iter().filter(|node| node.is_sync_eligible()) {
-                if !registry_present(node.context.as_ref(), document_id).await {
+            for holder in realm.holders(&placement) {
+                let context = realm.find(holder).context.as_ref();
+                if !registry_present(context, document_id).await {
                     pending += 1;
                 }
             }

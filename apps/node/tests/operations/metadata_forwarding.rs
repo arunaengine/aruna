@@ -41,6 +41,7 @@ use aruna_ops_data::device::inspect_draft::InspectDraftOperation;
 use aruna_ops_data::device::publish_queue::{
     DrainOutcome, PUBLISH_PAGE_SIZE, PublishEntry, PublishState, publish_entry,
 };
+use aruna_ops_data::metadata::api::find_record::FindRecordOperation;
 use aruna_ops_data::metadata::create_document::{
     CreateDocumentConfig, CreateDocumentOperation, mint_forward_document, mint_local_document,
 };
@@ -808,16 +809,13 @@ async fn nonholder_resolves_document() -> Result<(), Box<dyn std::error::Error>>
         .find(|node| !holders.contains(&node.net.node_id()))
         .expect("replica 3 of 5 nodes leaves a non-holder");
 
-    let found = poll_until(CONVERGENCE_TIMEOUT, move || async move {
-        registry_record(outsider, document_id).await.transpose()
-    })
-    .await;
-    let record = found.ok_or("the registry row never reached a non-holder")??;
+    wait_holder_records(&nodes, &holders, document_id).await?;
+    assert!(registry_record(outsider, document_id).await?.is_none());
+    let find = FindRecordOperation::new(document_id);
+    let record = drive(find, outsider.context.as_ref()).await?;
+    let record = record.ok_or("a non-holder finds the document at its holders")?;
     assert_eq!(record.document_id, document_id);
     assert_eq!(record.placement, created.placement);
-    // The point of the row: the non-holder can route to the holders.
-    assert_eq!(resolve_shard_holders(&config, &record.placement), holders);
-    wait_holder_records(&nodes, &holders, document_id).await?;
 
     // Plant a delete for the document's bucket into the non-holder's outbox.
     let forged = new_identified_record(
