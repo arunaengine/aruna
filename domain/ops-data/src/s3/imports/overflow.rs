@@ -22,10 +22,11 @@ use aruna_core::structs::storage::backend_import::{
 use aruna_core::structs::storage::blob::{BackendRef, BucketInfo};
 use aruna_core::structs::storage::group_backend::{BUCKET_DELETING, GroupStorage};
 use aruna_core::structs::storage::overflow::{
-    BucketLimits, BucketOverflow, LimitError, OpenFailure, count_key, overflow_key, overflow_name,
-    overflow_parts,
+    BucketLimits, BucketOverflow, LimitError, OPEN_RETRY_MS, OpenFailure, count_key, overflow_key,
+    overflow_name, overflow_parts,
 };
 use aruna_core::structs::storage::usage::BucketCounters;
+use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_ops_identity::groups::backends::backend_key;
 use aruna_ops_identity::groups::fence::group_fence_key;
@@ -968,7 +969,15 @@ impl Operation for StoreLimits {
     fn next(&mut self, result: IoResult) -> Turn<()> {
         if self.written {
             result.done()?;
-            return Ok(Next::Done(()));
+            // The schedule looks at the limits from now on, also when the opening is cut off.
+            let wake = TaskEffect::ShortenTimer {
+                key: TaskKey::RunBackendImports,
+                after: Duration::from_millis(OPEN_RETRY_MS),
+            };
+            return Ok(Next::Then {
+                output: (),
+                calls: vec![IoCall::task(wake)],
+            });
         }
         self.written = true;
         self.write(values::<5>(result)?)

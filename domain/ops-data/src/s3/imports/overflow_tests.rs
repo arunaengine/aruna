@@ -14,8 +14,8 @@ use aruna_core::structs::storage::backend_import::{DEFAULT_PATTERN, object_key};
 use aruna_core::structs::storage::discovery::{DiscoveryRule, DiscoveryRules};
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::group_backend::GroupBackendKind;
-use aruna_core::structs::storage::overflow::OPEN_RETRY_MS;
 use aruna_core::structs::storage::routing::{RoutingTarget, StorageRoutingRule};
+use aruna_core::task::TaskEvent;
 use aruna_ops_identity::groups::backends::record_writes;
 use aruna_runner::testing::{read_value, write_entries};
 use aruna_storage::storage::handle::StorageHandle;
@@ -45,8 +45,8 @@ struct World {
     refused: Option<String>,
     /// Another account owns the buckets with these numbers.
     foreign: Vec<u32>,
-    /// The provider's error text for each listing.
-    unlisted: Option<String>,
+    /// When the import schedule was last told to look again.
+    woken: Option<Duration>,
     /// The provider buckets asked for, in order.
     asked: Vec<String>,
     /// What another writer changes while the provider looks for a bucket.
@@ -64,7 +64,7 @@ impl World {
             provider: BTreeMap::new(),
             refused: None,
             foreign: Vec::new(),
-            unlisted: None,
+            woken: None,
             asked: Vec::new(),
             meanwhile: Vec::new(),
             counting: Vec::new(),
@@ -121,6 +121,11 @@ impl World {
                     Effect::Blob(effect) => Event::blob(self.answer(*effect).await),
                     Effect::SubOperation(child) => self.finish(child).await,
                     Effect::Delay(_) => Event::Delayed,
+                    Effect::Task(TaskEffect::ShortenTimer { key, after }) => {
+                        assert_eq!(key, TaskKey::RunBackendImports);
+                        self.woken = Some(after);
+                        Event::Task(TaskEvent::TimerScheduled { key, after })
+                    }
                     other => panic!("unexpected effect: {other:?}"),
                 };
                 if !run.is_complete() {
@@ -336,6 +341,9 @@ async fn full_bucket_opens() {
     assert_eq!(shown(&status), [("lab", 3, false), ("lab-2", 0, true)]);
     assert_eq!((status.limits, status.failure), (files(2), None));
     assert_eq!(status.buckets[0].bytes, Some(30));
+    // The schedule looks again even when the request ends before the opening does.
+    let again = Duration::from_millis(OPEN_RETRY_MS);
+    assert_eq!(world.woken, Some(again));
     // The new link stands for the full one: the same bucket, schedule and mapping rules.
     let rules = world.rules().await;
     let [old, new] = rules.as_slice() else {

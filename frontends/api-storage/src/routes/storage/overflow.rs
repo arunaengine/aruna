@@ -12,7 +12,6 @@ use aruna_core::structs::storage::overflow::{BucketLimits, OpenFailure};
 use aruna_ops_data::s3::imports::overflow::{
     OverflowStatus, ProviderBucket, ReadOverflowOperation, SetOverflowOperation,
 };
-use aruna_ops_work::jobs::backend_import::schedule::WakeScheduleOperation;
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -352,7 +351,6 @@ async fn admin_of_bucket(
     Ok(group_id)
 }
 
-/// Stores or clears the limits and wakes the schedule, which opens full buckets later on.
 async fn set_limits(
     state: &ServerState,
     group_id: Ulid,
@@ -362,9 +360,7 @@ async fn set_limits(
     let set = SetOverflowOperation::new(group_id, bucket.to_string(), limits, SystemTime::now());
     drive(set, &state.get_ctx())
         .await
-        .map_err(ServerError::from)?;
-    drive(WakeScheduleOperation, &state.get_ctx()).await.ok();
-    Ok(())
+        .map_err(ServerError::from)
 }
 
 async fn read_status(
