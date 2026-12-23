@@ -77,6 +77,16 @@ fn pending_scan(document_id: Ulid) -> IoCall {
     }
 }
 
+fn create_rows(document_id: Ulid) -> IoCall {
+    IoCall::Read(vec![
+        (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id)),
+        (
+            CREATE_ACCEPTANCE_KEYSPACE,
+            create_acceptance_key(document_id),
+        ),
+    ])
+}
+
 /// The registry record of a document and its create acceptance, from one snapshot.
 pub type CreateRows = (MetadataRegistryRecord, Option<MetadataEventRecord>);
 
@@ -101,16 +111,7 @@ impl Operation for CreateRowsOperation {
     }
 
     fn first(&mut self) -> Result<Next<Option<CreateRows>>, IoError> {
-        Ok(Next::Call(IoCall::Read(vec![
-            (
-                DOCUMENT_INDEX_KEYSPACE,
-                metadata_document_key(self.document_id),
-            ),
-            (
-                CREATE_ACCEPTANCE_KEYSPACE,
-                create_acceptance_key(self.document_id),
-            ),
-        ])))
+        Ok(Next::Call(create_rows(self.document_id)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Option<CreateRows>>, IoError> {
@@ -144,46 +145,60 @@ pub fn replay_answer(
     })
 }
 
-/// Whether this node has evidence that the document was created here and is now
-/// gone, rather than a create whose projection has not landed: the create
-/// acceptance survives the delete, while a queued projection means "not yet".
-#[derive(Debug, PartialEq)]
-pub struct DeletedHereOperation {
-    document_id: Ulid,
-    scanned: bool,
+/// What this node knows of a document whose registry row was not found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UnprojectedDocument {
+    /// The row landed after the read that missed it.
+    Landed(Box<MetadataRegistryRecord>),
+    /// A queued projection still brings the row.
+    Pending,
+    /// The create was accepted here and its row is gone: the acceptance survives the delete.
+    Deleted,
+    Unknown,
 }
 
-impl DeletedHereOperation {
+/// Tells a document created here and deleted from one whose projection has not landed. One
+/// snapshot holds its marker, row and acceptance, so a landing projection never looks deleted.
+#[derive(Debug, PartialEq)]
+pub struct UnprojectedOperation {
+    document_id: Ulid,
+    pending: Option<bool>,
+}
+
+impl UnprojectedOperation {
     pub fn new(document_id: Ulid) -> Self {
         Self {
             document_id,
-            scanned: false,
+            pending: None,
         }
     }
 }
 
-impl Operation for DeletedHereOperation {
-    type Output = bool;
+impl Operation for UnprojectedOperation {
+    type Output = UnprojectedDocument;
     type Error = IoError;
 
-    fn first(&mut self) -> Result<Next<bool>, IoError> {
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
+
+    fn first(&mut self) -> Result<Next<UnprojectedDocument>, IoError> {
         Ok(Next::Call(pending_scan(self.document_id)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
-        if self.scanned {
-            let accepted = result.value()?;
-            let accepted = (accepted.as_deref().map(decode::<MetadataEventRecord>)).transpose()?;
-            return Ok(Next::Done(accepted.is_some()));
-        }
-        if !result.page()?.0.is_empty() {
-            return Ok(Next::Done(false));
-        }
-        self.scanned = true;
-        Ok(Next::Call(read_row(
-            CREATE_ACCEPTANCE_KEYSPACE,
-            create_acceptance_key(self.document_id),
-        )))
+    fn next(&mut self, result: IoResult) -> Result<Next<UnprojectedDocument>, IoError> {
+        let Some(pending) = self.pending else {
+            self.pending = Some(!result.page()?.0.is_empty());
+            return Ok(Next::Call(create_rows(self.document_id)));
+        };
+        let [record, accepted] = values::<2>(result)?;
+        let accepted = accepted.map(|bytes| decode::<MetadataEventRecord>(&bytes));
+        Ok(Next::Done(match (record, accepted.transpose()?) {
+            (Some(record), _) => UnprojectedDocument::Landed(Box::new(decode(&record)?)),
+            (None, _) if pending => UnprojectedDocument::Pending,
+            (None, Some(_)) => UnprojectedDocument::Deleted,
+            (None, None) => UnprojectedDocument::Unknown,
+        }))
     }
 }
 
