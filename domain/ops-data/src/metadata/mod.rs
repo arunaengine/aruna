@@ -23,6 +23,8 @@ pub mod forward;
 pub mod get_document;
 pub mod global_entries;
 pub mod graph_deleted;
+#[cfg(test)]
+mod history_tests;
 pub mod id_mapping;
 pub mod identifier_lookup;
 pub mod iri_index;
