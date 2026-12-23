@@ -265,7 +265,7 @@ async fn read_while_writing(kind: DatabaseKind) {
     // The last revision is private. Once a public one is answered, every read finds it at once.
     let record = &documents[0];
     let steady = format!("\"open {}\"", (REVISIONS - 1) * 8);
-    assert_eq!(names(&context, record).await, [steady.clone()]);
+    assert_eq!(names(&context, record).await, [steady.as_str()]);
     revise(&context, record, REVISIONS).await;
     let mut shown = names(&context, record).await;
     shown.sort();
