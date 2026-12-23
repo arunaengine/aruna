@@ -105,6 +105,16 @@ pub(super) fn wrapped(event: AdminDocumentEvent) -> DocumentEvent {
     }
 }
 
+/// The first document of the actor's first event on the realm config topic.
+pub(super) fn identity() -> crate::structs::sync_quarantine::SyncQuarantineIdentity {
+    crate::structs::sync_quarantine::SyncQuarantineIdentity {
+        topic: config_topic(),
+        actor: actor(),
+        actor_seq: 1,
+        position: 0,
+    }
+}
+
 pub(super) fn batch_event(event: DocumentEvent) -> BatchEvent {
     BatchEvent {
         event,

@@ -5,7 +5,7 @@
 use ulid::Ulid;
 
 use super::super::fixtures::{
-    actor, batch_event, check_plan, checked, child, config_target, config_topic, failed,
+    actor, batch_event, check_plan, checked, child, config_target, config_topic, failed, identity,
     info_target, info_upsert, info_upsert_epoch, node, realm, run_event, signature, single_event,
     snapshot_event, wrapped,
 };
@@ -77,15 +77,6 @@ fn upsert(target: DocumentTarget) -> DocumentEvent {
             kind: DocumentChangeKind::Upsert,
             placement: PlacementRef::NIL,
         },
-    }
-}
-
-fn identity() -> SyncQuarantineIdentity {
-    SyncQuarantineIdentity {
-        topic: config_topic(),
-        actor: actor(),
-        actor_seq: 1,
-        position: 0,
     }
 }
 

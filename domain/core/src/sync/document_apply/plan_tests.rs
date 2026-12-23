@@ -12,8 +12,8 @@ use super::create::{CreateBatchOutcome, CreateBatchPlan, CreateEventPlan, Pendin
 use super::distribution::{DistributionPlan, ReplayForkPlan, RetryParkedPlan};
 use super::events::{ApplyEventPlan, ApplyOutcome, PolicyChangePlan, WatchChangePlan};
 use super::fixtures::{
-    actor, batch_event, check_plan, config_target, config_topic, info_target, info_upsert,
-    info_upsert_epoch, node, realm, signature, single_event, snapshot_event,
+    actor, batch_event, check_plan, config_target, config_topic, identity, info_target,
+    info_upsert, info_upsert_epoch, node, realm, signature, single_event, snapshot_event,
 };
 use super::followups::{FollowUpNode, QueuedApply, followup_id, followup_row};
 use super::links::LinkPlan;
@@ -332,15 +332,6 @@ fn policy_document() -> PlacementPolicyDocument {
     )
     .sign(&secret);
     PlacementPolicyDocument::new(realm(), &policy, publication)
-}
-
-fn identity() -> SyncQuarantineIdentity {
-    SyncQuarantineIdentity {
-        topic: config_topic(),
-        actor: actor(),
-        actor_seq: 1,
-        position: 0,
-    }
 }
 
 fn rejection() -> SyncRejection {
