@@ -681,6 +681,10 @@ pub async fn bucket_content(
     let listed = timeout(limit, list.send().boxed()).await;
     let listed = listed.map_err(|_| unanswered())?;
     let page = listed.map_err(|error| bucket_error(bucket, "list", &error))?;
+    // A page cut short may hide files behind the keys it shows.
+    if page.is_truncated() == Some(true) {
+        return Ok(BucketContent::Files);
+    }
     let mut keys = page.contents().iter().map(|object| object.key());
     Ok(match (keys.next(), keys.next()) {
         (None, _) => BucketContent::Nothing,
@@ -1044,6 +1048,13 @@ mod tests {
             let config = endpoint_config(serving("200 OK", listing(keys)).await);
             let found = bucket_content(&config, ("lab-2", own), &guard, TIMEOUT).await;
             assert_eq!(found, Ok(content), "{keys:?}");
+        }
+        for keys in [&[][..], &[own][..]] {
+            let cut = "<IsTruncated>true</IsTruncated></ListBucketResult>";
+            let body = listing(keys).replace("</ListBucketResult>", cut);
+            let config = endpoint_config(serving("200 OK", body).await);
+            let found = bucket_content(&config, ("lab-2", own), &guard, TIMEOUT).await;
+            assert_eq!(found, Ok(BucketContent::Files), "{keys:?}");
         }
         // Without a listing nobody knows: a refusal names a foreign bucket, trouble is tried again.
         let denied = endpoint_config(answering("403 Forbidden", "AccessDenied").await);
