@@ -29,7 +29,7 @@ use super::shared::{
     EarlierPatternsOperation, MigrationError, encryption_read, is_encrypted, routing_call,
     routing_result,
 };
-use super::{Earlier, place, renames, source_key, stays};
+use super::{Earlier, linked_call, links_version, place, renames, source_key, stays};
 use aruna_ops_identity::auth::request_authorization::BucketAccess;
 use aruna_ops_identity::groups::backends::backend_key;
 
@@ -202,16 +202,10 @@ impl Operation for CountMisplacedOperation {
                 }
             },
             CountStep::Location(row) => self.location_read(row, result.value()?),
-            CountStep::Linked(key) => {
-                let row = result.value()?;
-                let row = (row.as_deref())
-                    .map(ImportedObject::from_bytes)
-                    .transpose()?;
-                match row.is_some_and(|row| row.version_id == key.version_id) {
-                    true => self.next_row(),
-                    false => self.counted(),
-                }
-            }
+            CountStep::Linked(key) => match links_version(&result.values()?, key.version_id)? {
+                true => self.next_row(),
+                false => self.counted(),
+            },
         }
     }
 }
@@ -335,11 +329,8 @@ impl CountMisplacedOperation {
         }
         // A copy in place with its linked file recorded for this version is done.
         match plain.filter(|_| (source.backend.clone(), source.encoding) == target) {
-            Some(plain) => {
-                let read = read_row(
-                    IMPORTED_OBJECT_KEYSPACE,
-                    object_key(plain.import_id, &plain.path),
-                );
+            Some(_) => {
+                let read = linked_call(routing, &key);
                 self.step = CountStep::Linked(key);
                 Ok(Next::Call(read))
             }

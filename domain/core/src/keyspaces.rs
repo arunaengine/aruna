@@ -377,6 +377,11 @@ pub const IMPORT_PATTERN_KEYSPACE: &str = "backend_import_patterns";
 pub const IMPORT_REMOVAL_KEYSPACE: &str = "backend_import_removals";
 /// File name discovery rules of import rules, keyed like the rule.
 pub const IMPORT_DISCOVERY_KEYSPACE: &str = "backend_import_discovery";
+/// The files and bytes in each import rule's folder while its bucket has limits, by import id.
+pub const IMPORT_COUNT_KEYSPACE: &str = "backend_import_counts";
+/// The limits of a bucket's provider buckets and which one takes new files, keyed by
+/// `group id || bucket name`.
+pub const BUCKET_OVERFLOW_KEYSPACE: &str = "bucket_overflow";
 
 /// Device-local registrations of the directories this node offers as read-only
 /// buckets, keyed by bucket name. Never replicated: the root path is the one
@@ -870,6 +875,8 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     IMPORT_PATTERN_KEYSPACE,
     IMPORT_REMOVAL_KEYSPACE,
     IMPORT_DISCOVERY_KEYSPACE,
+    IMPORT_COUNT_KEYSPACE,
+    BUCKET_OVERFLOW_KEYSPACE,
     OFFERED_DIRECTORY_KEYSPACE,
     DEVICE_INTAKE_KEYSPACE,
     DEVICE_FENCE_KEYSPACE,

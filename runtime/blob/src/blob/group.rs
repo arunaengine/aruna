@@ -5,7 +5,7 @@
 use super::BlobHandler;
 use super::registry::NodeBackend;
 use crate::opendal::build_group_service;
-use crate::s3::{self, check_keys};
+use crate::s3::{self, BucketContent, check_keys};
 use aruna_core::effects::{BlobEffect, StorageEffect};
 use aruna_core::errors::BlobError;
 use aruna_core::events::{BlobEvent, Event, StorageEvent};
@@ -14,8 +14,8 @@ use aruna_core::keyspaces::STORAGE_BACKEND_KEYSPACE;
 use aruna_core::structs::storage::backends::ImportRoot;
 use aruna_core::structs::storage::blob::{Backend, BackendConfig, BackendRef};
 use aruna_core::structs::storage::group_backend::{
-    BUCKET_DELETE, BUCKET_STATE, BUCKET_TEMPLATE, GroupBackendKind, GroupStorage,
-    GroupStorageSecret, LAYOUT_BUCKET, PARTS_PREFIX, PROBE_PREFIX,
+    BUCKET_BYTES, BUCKET_DELETE, BUCKET_OBJECTS, BUCKET_STATE, BUCKET_TEMPLATE, GroupBackendKind,
+    GroupStorage, GroupStorageSecret, LAYOUT_BUCKET, PARTS_PREFIX, PROBE_PREFIX,
 };
 use aruna_core::types::Key;
 use futures::TryStreamExt;
@@ -204,15 +204,40 @@ impl BlobHandler {
 
     /// Finds or creates a rule's bucket on a storage without a bucket, then proves that
     /// Aruna may write and delete there.
-    pub(super) async fn ensure_bucket(&self, backend: &BackendRef, bucket: &str) -> BlobEvent {
+    pub(super) async fn ensure_bucket(
+        &self,
+        backend: &BackendRef,
+        bucket: &str,
+        unused: bool,
+    ) -> BlobEvent {
         let (backend_id, config) = match self.split_config(backend) {
             Ok(found) => found,
             Err(error) => return BlobEvent::Error(error),
         };
-        let created = match s3::ensure_bucket(&config.service_config, bucket, &self.egress).await {
+        let (service, limit) = (&config.service_config, self.io_timeout());
+        let created = match s3::ensure_bucket(service, bucket, &self.egress, limit).await {
             Ok(created) => created,
             Err(error) => return BlobEvent::Error(error),
         };
+        let mut content = BucketContent::Nothing;
+        if unused && !created {
+            let own = match config.root.trim_matches('/') {
+                "" => probe_key(backend_id),
+                root => format!("{root}/{}", probe_key(backend_id)),
+            };
+            let found = s3::bucket_content(service, (bucket, &own), &self.egress, limit).await;
+            content = match found {
+                // They belong to somebody else, so not even a test write goes there.
+                Ok(BucketContent::Files) => {
+                    return BlobEvent::BucketReady {
+                        created,
+                        used: true,
+                    };
+                }
+                Ok(content) => content,
+                Err(error) => return BlobEvent::Error(error),
+            };
+        }
         let operator = match self
             .registry
             .operator_for(backend, &config.root, bucket, &self.egress)
@@ -220,8 +245,23 @@ impl BlobHandler {
             Ok(operator) => operator,
             Err(error) => return BlobEvent::Error(error),
         };
-        match probe(&operator, backend_id, "bucket", bucket).await {
-            Ok(()) => BlobEvent::BucketReady { created },
+        // A test object left behind proves that writes work, and another write may add a version.
+        if content == BucketContent::Nothing
+            && let Err(error) = write_probe(&operator, backend_id).await
+        {
+            let reason = probe_message("bucket", bucket, &error, false);
+            // An empty bucket of somebody else may refuse writes where the next name does not.
+            let foreign = unused && !created && error.kind() == ErrorKind::PermissionDenied;
+            return BlobEvent::Error(match foreign {
+                true => BlobError::MakeBucketError(reason),
+                false => BlobError::WriteError(reason),
+            });
+        }
+        match delete_probe(&operator, backend_id, "bucket", bucket).await {
+            Ok(()) => BlobEvent::BucketReady {
+                created,
+                used: false,
+            },
             Err(error) => BlobEvent::Error(error),
         }
     }
@@ -233,7 +273,8 @@ impl BlobHandler {
             Ok(found) => found,
             Err(error) => return BlobEvent::Error(error),
         };
-        match s3::bucket_exists(&config.service_config, bucket, &self.egress).await {
+        let (service, limit) = (&config.service_config, self.io_timeout());
+        match s3::bucket_exists(service, bucket, &self.egress, limit).await {
             Ok(true) => {}
             Ok(false) => return bucket_answer(None),
             Err(error) => return BlobEvent::Error(error),
@@ -254,7 +295,8 @@ impl BlobHandler {
             Ok(found) => found,
             Err(error) => return BlobEvent::Error(error),
         };
-        match s3::delete_empty(&config.service_config, bucket, &self.egress).await {
+        let (service, limit) = (&config.service_config, self.io_timeout());
+        match s3::delete_empty(service, bucket, &self.egress, limit).await {
             Ok(true) => {
                 tracing::info!(%backend_id, bucket, "deleted empty provider bucket");
                 BlobEvent::BucketDeleted { deleted: true }
@@ -292,11 +334,12 @@ pub(super) fn group_entry(
         return folder_entry(record, roots, timeouts);
     }
     let mut service_config: HashMap<String, String> = record.public_config.clone();
+    let own = [BUCKET_TEMPLATE, BUCKET_OBJECTS, BUCKET_BYTES, BUCKET_DELETE];
     // The default bucket stays for bucket selection; `operator_for` drops it.
     service_config.retain(|key, _| {
         !key.starts_with(BUCKET_STATE)
             && !key.starts_with(LAYOUT_BUCKET)
-            && ![BUCKET_TEMPLATE, BUCKET_DELETE].contains(&key.as_str())
+            && !own.contains(&key.as_str())
     });
     service_config.extend(secret.secret_config.clone());
     let root = service_config.remove("root").unwrap_or_default();
@@ -602,14 +645,35 @@ async fn probe(
     label: &str,
     name: &str,
 ) -> Result<(), BlobError> {
-    let probe = format!("{PROBE_PREFIX}/{}", Ulid::generate());
-    if let Err(error) = operator.write(&probe, b"aruna".to_vec()).await {
-        tracing::warn!(%backend_id, kind = ?error.kind(), "group backend test write failed");
+    if let Err(error) = write_probe(operator, backend_id).await {
         return Err(BlobError::WriteError(probe_message(
             label, name, &error, false,
         )));
     }
-    if let Err(error) = operator.delete(&probe).await {
+    delete_probe(operator, backend_id, label, name).await
+}
+
+/// One name per storage, so test objects that cannot be deleted never pile up.
+fn probe_key(backend_id: Ulid) -> String {
+    format!("{PROBE_PREFIX}/{backend_id}")
+}
+
+async fn write_probe(operator: &opendal::Operator, backend_id: Ulid) -> Result<(), opendal::Error> {
+    let probe = probe_key(backend_id);
+    let written = operator.write(&probe, b"aruna".to_vec()).await.map(drop);
+    if let Err(error) = &written {
+        tracing::warn!(%backend_id, kind = ?error.kind(), "group backend test write failed");
+    }
+    written
+}
+
+async fn delete_probe(
+    operator: &opendal::Operator,
+    backend_id: Ulid,
+    label: &str,
+    name: &str,
+) -> Result<(), BlobError> {
+    if let Err(error) = operator.delete(&probe_key(backend_id)).await {
         tracing::warn!(%backend_id, kind = ?error.kind(), "group backend test delete failed");
         return Err(BlobError::DeleteError(probe_message(
             label, name, &error, true,
@@ -781,6 +845,9 @@ mod tests {
         storage
             .public_config
             .insert("layout:lab-old".to_string(), "true".to_string());
+        let limits = [("bucket_max_objects", "10"), ("bucket_max_bytes", "2048")];
+        let limits = limits.map(|(key, value)| (key.to_string(), value.to_string()));
+        storage.public_config.extend(limits);
         let entry = group_entry(
             &storage,
             &secret(),

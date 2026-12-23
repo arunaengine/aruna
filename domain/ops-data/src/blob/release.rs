@@ -11,10 +11,11 @@ use aruna_core::errors::BlobError;
 use aruna_core::events::{BlobEvent, Event, StorageEvent};
 use aruna_core::keyspaces::{
     BACKEND_IMPORT_KEYSPACE, BACKEND_VERSION_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
-    BLOB_VERSIONS_KEYSPACE, CLAIM_INDEX_KEYSPACE, DELETE_CLAIM_KEYSPACE, IMPORTED_OBJECT_KEYSPACE,
+    BLOB_VERSIONS_KEYSPACE, CLAIM_INDEX_KEYSPACE, DELETE_CLAIM_KEYSPACE, IMPORT_COUNT_KEYSPACE,
+    IMPORTED_OBJECT_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::{PrefixPages, read_row};
+use aruna_core::rows::{PrefixPages, read_row, values};
 use aruna_core::structs::storage::backend_import::{
     BackendImport, ImportedObject, claim_key, names_version, object_key, version_key,
 };
@@ -22,12 +23,14 @@ use aruna_core::structs::storage::blob::{
     ArchiveKey, BackendLocation, BackendRef, BlobLocationKey, BlobVersion, HashIndex, VersionKey,
 };
 use aruna_core::structs::storage::cleanup::ReclaimCandidateKey;
+use aruna_core::structs::storage::overflow::count_key;
 use aruna_core::types::{Key, PageRows, Value};
 use tracing::warn;
 use ulid::Ulid;
 
 use crate::blob::migration::shared::MigrationError;
 use crate::blob::reclaim::{ReclaimBlobError, ReclaimBlobOperation, ReclaimVerdict};
+use crate::s3::usage::LinkDelta;
 use aruna_core::blob_records::{iter_index_effect, owners_scan_effect};
 
 const RULE_PAGE: usize = 128;
@@ -63,6 +66,14 @@ impl ReleaseFile {
 
     fn row_key(&self) -> Key {
         object_key(self.import_id, &self.location.backend_path)
+    }
+
+    /// Reads the file's row and the count of its provider bucket, which only one with limits has.
+    fn row_call(&self) -> IoCall {
+        IoCall::Read(vec![
+            (IMPORTED_OBJECT_KEYSPACE, self.row_key()),
+            (IMPORT_COUNT_KEYSPACE, count_key(self.import_id)),
+        ])
     }
 
     fn delete_call(&self, etag: Option<String>) -> IoCall {
@@ -406,7 +417,8 @@ struct ForgetDeletedOperation {
 #[derive(Debug, PartialEq)]
 enum ForgetStep {
     Row,
-    Pinned(Option<Value>),
+    /// The row, and whether the file is counted.
+    Pinned(Option<Value>, bool),
     Dropped,
     Cleared,
 }
@@ -416,20 +428,18 @@ impl Operation for ForgetDeletedOperation {
     type Error = MigrationError;
 
     fn first(&mut self) -> Turn<bool> {
-        Ok(Next::Call(read_row(
-            IMPORTED_OBJECT_KEYSPACE,
-            self.file.row_key(),
-        )))
+        Ok(Next::Call(self.file.row_call()))
     }
 
     fn next(&mut self, result: IoResult) -> Turn<bool> {
         match std::mem::replace(&mut self.step, ForgetStep::Cleared) {
             ForgetStep::Row => {
+                let [row, count] = values::<2>(result)?;
                 let pinned = PinnedOperation::new(&self.file.location, &self.file.version);
-                self.step = ForgetStep::Pinned(result.value()?);
+                self.step = ForgetStep::Pinned(row, count.is_some());
                 Ok(Next::Call(IoCall::child(pinned)))
             }
-            ForgetStep::Pinned(observed) => {
+            ForgetStep::Pinned(observed, counted) => {
                 // Another location of the path at another backend version keeps the row.
                 let pinned = result.child::<Option<bool>, MigrationError>()?;
                 let shared = !matches!(pinned, Ok(Some(false)));
@@ -438,7 +448,7 @@ impl Operation for ForgetDeletedOperation {
                 let named = matches!(row, Some(Ok(row)) if row.version_id == version_id);
                 match observed.filter(|_| named && !shared) {
                     Some(observed) => {
-                        let drop = DropRowOperation::new(self.file.row_key(), observed.to_vec());
+                        let drop = DropRowOperation::new(&self.file, observed.to_vec(), counted);
                         self.step = ForgetStep::Dropped;
                         Ok(Next::Call(IoCall::child(drop)))
                     }
@@ -483,6 +493,8 @@ struct ReleaseClaimedOperation {
     claim: Claim,
     step: ClaimedStep,
     observed: Option<Value>,
+    /// The file is counted for the limits of its provider bucket.
+    counted: bool,
     etag: Option<String>,
     shared: bool,
     now_ms: u64,
@@ -513,15 +525,16 @@ impl Operation for ReleaseClaimedOperation {
     }
 
     fn first(&mut self) -> Turn<Released> {
-        Ok(Next::Call(read_row(
-            IMPORTED_OBJECT_KEYSPACE,
-            self.file.row_key(),
-        )))
+        Ok(Next::Call(self.file.row_call()))
     }
 
     fn next(&mut self, result: IoResult) -> Turn<Released> {
         match self.step {
-            ClaimedStep::Row => self.row_read(result.value()?),
+            ClaimedStep::Row => {
+                let [row, count] = values::<2>(result)?;
+                self.counted = count.is_some();
+                self.row_read(row)
+            }
             ClaimedStep::Referenced => match result.child::<bool, MigrationError>()? {
                 Ok(true) => Ok(Next::Done(Released::Kept)),
                 Ok(false) => {
@@ -595,6 +608,7 @@ impl ReleaseClaimedOperation {
             claim,
             step: ClaimedStep::Row,
             observed: None,
+            counted: false,
             etag: None,
             shared: false,
             now_ms: 0,
@@ -671,7 +685,7 @@ impl ReleaseClaimedOperation {
     fn drop_row(&mut self) -> Turn<Released> {
         match self.observed.take().filter(|_| !self.shared) {
             Some(observed) => {
-                let drop = DropRowOperation::new(self.file.row_key(), observed.to_vec());
+                let drop = DropRowOperation::new(&self.file, observed.to_vec(), self.counted);
                 self.call(ClaimedStep::Dropped, IoCall::child(drop))
             }
             None => self.clear_claim(),
@@ -960,11 +974,13 @@ impl PinnedOperation {
 }
 
 /// Deletes the row only if it is still the one read before the file went; an import may have
-/// committed a replacement meanwhile.
+/// committed a replacement meanwhile. A counted file leaves the count in the same transaction.
 #[derive(Debug, PartialEq)]
 struct DropRowOperation {
+    import_id: Ulid,
     key: Key,
     observed: Vec<u8>,
+    counted: bool,
     deleting: bool,
 }
 
@@ -986,7 +1002,16 @@ impl Operation for DropRowOperation {
     fn next(&mut self, result: IoResult) -> Turn<bool> {
         if self.deleting {
             result.done()?;
-            return Ok(Next::Done(true));
+            if !std::mem::take(&mut self.counted) {
+                return Ok(Next::Done(true));
+            }
+            let row = ImportedObject::from_bytes(&self.observed)?;
+            let removed = LinkDelta {
+                import_id: self.import_id,
+                objects: -1,
+                bytes: -i128::from(row.size),
+            };
+            return Ok(Next::Call(removed.call()));
         }
         if result.value()?.as_deref() != Some(self.observed.as_slice()) {
             return Ok(Next::Done(true));
@@ -998,10 +1023,12 @@ impl Operation for DropRowOperation {
 }
 
 impl DropRowOperation {
-    fn new(key: Key, observed: Vec<u8>) -> Self {
+    fn new(file: &ReleaseFile, observed: Vec<u8>, counted: bool) -> Self {
         Self {
-            key,
+            import_id: file.import_id,
+            key: file.row_key(),
             observed,
+            counted,
             deleting: false,
         }
     }

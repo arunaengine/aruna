@@ -155,7 +155,7 @@ pub enum PutObjectState {
     CheckCreateLiveness,
     /// Reads the head location to verify `If-Match` before writing to a tenant path.
     CheckCreateLocation,
-    /// Reads which key the rule recorded at the path of a same-name write.
+    /// Reads which key the rules recorded at the paths the write may take.
     ReadPlainOwner,
     /// Looks at the path of a same-name write before the bytes go there.
     StatPlain,
@@ -562,7 +562,7 @@ impl Operation for PutObjectOperation {
             PutObjectState::CheckCreateHead => self.create_head_read(result.value()?),
             PutObjectState::CheckCreateLiveness => self.create_liveness_read(result.value()?),
             PutObjectState::CheckCreateLocation => self.create_location_read(result.value()?),
-            PutObjectState::ReadPlainOwner => self.plain_owner(result.value()?),
+            PutObjectState::ReadPlainOwner => self.plain_owner(result.values()?),
             PutObjectState::StatPlain => self.plain_stat(result.event()?),
             PutObjectState::WritePlainRecords => {
                 result.done()?;
@@ -1260,8 +1260,9 @@ impl PutObjectOperation {
             self.written_location = Some(location);
             return self.start_publish();
         }
-        if let Some(target) = self.plain_target(&resolved) {
-            return self.start_plain(target, resolved);
+        let places = self.plain_places(&resolved);
+        if !places.is_empty() {
+            return self.start_plain(places, resolved);
         }
         // A mapped bucket stores every key 1:1 or not at all.
         if self.config.routing.mapped(&self.config.request.bucket) {

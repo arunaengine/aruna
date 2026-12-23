@@ -51,7 +51,9 @@ use aruna_ops_data::blob::unify::{PreviewPageOperation, PreviewQuery};
 use aruna_ops_data::s3::bucket::create::CreateBucketOperation;
 use aruna_ops_data::s3::fence_store::AcquireFenceOperation;
 use aruna_ops_data::s3::imports::create::{CreateImportInput, CreateImportOperation};
-use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectInput, PutObjectOperation};
+use aruna_ops_data::s3::object::put::{
+    PutObjectConfig, PutObjectInput, PutObjectOperation, PutObjectResult,
+};
 use aruna_ops_data::transfer::discovery::{
     AuthorizedPreviewOperation, FileOutcome, SetDiscoveryOperation,
 };
@@ -72,17 +74,17 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
-const BUCKET: &str = "bucket";
+pub(super) const BUCKET: &str = "bucket";
 
-struct TestContext {
+pub(super) struct TestContext {
     _temp_dir: TempDir,
-    driver: Arc<DriverContext>,
-    auth: AuthContext,
-    node_id: NodeId,
-    group_id: GroupId,
-    rule: BackendImport,
+    pub(super) driver: Arc<DriverContext>,
+    pub(super) auth: AuthContext,
+    pub(super) node_id: NodeId,
+    pub(super) group_id: GroupId,
+    pub(super) rule: BackendImport,
     /// The provider bucket of the rule's folder.
-    folder: String,
+    pub(super) folder: String,
 }
 
 fn variable(name: &str) -> String {
@@ -156,6 +158,11 @@ async fn setup_context() -> TestContext {
 
 /// The same with the rule's write pattern `pattern`.
 async fn setup_pattern(pattern: &str) -> TestContext {
+    setup_link("raw/", pattern).await
+}
+
+/// The same with the rule's folder `inside` the provider bucket; an empty one links it whole.
+pub(super) async fn setup_link(inside: &str, pattern: &str) -> TestContext {
     let temp_dir = tempfile::tempdir().unwrap();
     let root = temp_dir.path().to_str().unwrap().to_string();
     let storage_handle = storage::worker::FjallStorage::open(&root).unwrap();
@@ -258,7 +265,7 @@ async fn setup_pattern(pattern: &str) -> TestContext {
         group_id,
         created_by: user_id,
         backend_id: backend.backend_id,
-        backend_prefix: format!("{folder}/raw/"),
+        backend_prefix: format!("{folder}/{inside}"),
         bucket: BUCKET.to_string(),
         key_prefix: String::new(),
         schedule: None,
@@ -289,8 +296,13 @@ async fn setup_pattern(pattern: &str) -> TestContext {
 
 /// Writes a file into the rule's folder the way any other client of the storage would.
 async fn place(context: &TestContext, name: &str, bytes: &[u8]) {
+    place_at(context, format!("{}/raw/{name}", context.folder), bytes).await;
+}
+
+/// The same at `path`, which starts with the provider bucket.
+pub(super) async fn place_at(context: &TestContext, path: String, bytes: &[u8]) {
     let plain = PlainPath {
-        path: format!("{}/raw/{name}", context.folder),
+        path,
         ulid: Ulid::generate(),
         version_id: Ulid::generate(),
         if_not_exists: false,
@@ -321,11 +333,16 @@ fn proteins() -> Vec<DiscoveryRule> {
 }
 
 async fn run_import(context: &TestContext, tag: u8) -> (u64, u64, u64) {
+    run_rule(context, context.rule.import_id, tag).await
+}
+
+/// Runs rule `import_id` as job `tag`; answers the imported, skipped and failed files.
+pub(super) async fn run_rule(context: &TestContext, import_id: Ulid, tag: u8) -> (u64, u64, u64) {
     let spec = BackendImportSpec {
         auth_context: context.auth.clone(),
         node_id: context.node_id,
         group_id: context.group_id,
-        import_id: context.rule.import_id,
+        import_id,
     };
     let job = claimed(context, tag, JobPayload::BackendImport(spec.clone())).await;
     match run_backend_import(&job, &spec).await {
@@ -485,7 +502,7 @@ async fn s3_skips_reservations() {
     assert!(has_key(&context, "a.txt").await);
 }
 
-async fn current(context: &TestContext, key: &str) -> Option<Ulid> {
+pub(super) async fn current(context: &TestContext, key: &str) -> Option<Ulid> {
     let read = StorageEffect::Read {
         key_space: BLOB_HEAD_KEYSPACE,
         key: BlobHeadKey::new(BUCKET, key).to_bytes().unwrap().into(),
@@ -622,8 +639,8 @@ async fn exists(context: &TestContext, name: &str) -> bool {
     }
 }
 
-/// The bytes version `id` of `key` reads.
-async fn content(context: &TestContext, key: &str, id: Ulid) -> Vec<u8> {
+/// Where version `id` of `key` reads its bytes.
+pub(super) async fn location(context: &TestContext, key: &str, id: Ulid) -> BackendLocation {
     let storage = &context.driver.storage_handle;
     let read = |space: &'static str, key: Vec<u8>| StorageEffect::Read {
         key_space: space,
@@ -651,7 +668,12 @@ async fn content(context: &TestContext, key: &str, id: Ulid) -> Vec<u8> {
     else {
         panic!("location read failed: {event:?}")
     };
-    let location = BackendLocation::from_bytes(&value).unwrap();
+    BackendLocation::from_bytes(&value).unwrap()
+}
+
+/// The bytes version `id` of `key` reads.
+pub(super) async fn content(context: &TestContext, key: &str, id: Ulid) -> Vec<u8> {
+    let location = location(context, key, id).await;
     let blob = context.driver.blob_handle.as_ref().unwrap();
     let Ok(BlobEvent::ReadFinished { blob, .. }) =
         (blob.send_blob_effect(BlobEffect::Read { location }).await).into_blob()
@@ -739,13 +761,8 @@ async fn s3_fences_copies() {
     assert_eq!(duplicates(&context).await.keys, 0);
 }
 
-#[tokio::test]
-#[ignore = "requires a real S3 endpoint (ARUNA_TEST_S3_* variables)"]
-async fn s3_unifies_uploads() {
-    // An imported file and an upload of the same bytes to its key end up as one file.
-    let context = setup_context().await;
-    place(&context, "x.txt", b"abc").await;
-    assert_eq!(run_import(&context, 0xC3).await, (1, 0, 0));
+/// Uploads `bytes` as `key`, routed by the rules the group has now.
+pub(super) async fn upload(context: &TestContext, key: &str, bytes: &[u8]) -> PutObjectResult {
     let routing = drive(
         SnapshotOperation::new(
             &node_routing(&context.driver),
@@ -757,7 +774,7 @@ async fn s3_unifies_uploads() {
     .await
     .unwrap();
     let body = BackendStream::new(tokio_util::io::ReaderStream::new(std::io::Cursor::new(
-        b"abc".to_vec(),
+        bytes.to_vec(),
     )));
     let put = PutObjectOperation::new(PutObjectConfig {
         user_id: context.auth.user_id,
@@ -766,19 +783,29 @@ async fn s3_unifies_uploads() {
         node_id: context.node_id,
         request: PutObjectInput {
             bucket: BUCKET.to_string(),
-            key: "x.txt".to_string(),
-            content_length: Some(3),
+            key: key.to_string(),
+            content_length: Some(bytes.len() as u64),
             body: Some(body),
         },
         expected_checksums: Vec::new(),
         checksum_type: None,
-        exists: true,
+        exists: current(context, key).await.is_some(),
         version_source: None,
         preassigned_version_id: None,
         quota_ceiling: None,
         routing,
     });
-    let upload = drive(put, &context.driver).await.unwrap().version_id;
+    drive(put, &context.driver).await.unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires a real S3 endpoint (ARUNA_TEST_S3_* variables)"]
+async fn s3_unifies_uploads() {
+    // An imported file and an upload of the same bytes to its key end up as one file.
+    let context = setup_context().await;
+    place(&context, "x.txt", b"abc").await;
+    assert_eq!(run_import(&context, 0xC3).await, (1, 0, 0));
+    let upload = upload(&context, "x.txt", b"abc").await.version_id;
     // The next run records the upload's ETag, which its delete must find again.
     assert_eq!(run_import(&context, 0xD4).await, (0, 2, 0));
     let page = duplicates(&context).await;

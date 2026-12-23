@@ -636,6 +636,18 @@
       "keyspace": "distribution_capacity_reservations",
       "key": "55e081f4e74ba3899d46e7271f877a970197000000000000000000000000001b",
       "value": "0000000000100000"
+    },
+    {
+      "name": "bucket overflow",
+      "keyspace": "bucket_overflow",
+      "key": "01970000000000000000000000000003757067726164652d636865636b",
+      "value": "0101a08d060180a0e5b9c291011a30314a5730303030303030303030303030303030303030303050011373616d706c65206f70656e206661696c757265808e9ea88c34"
+    },
+    {
+      "name": "import counts",
+      "keyspace": "backend_import_counts",
+      "key": "01970000000000000000000000000016",
+      "value": "a08d06000080180000"
     }
   ]
 }

@@ -53,7 +53,7 @@ use ulid::Ulid;
 
 use crate::s3::object::put::fenced::{Fenced, FencedWrite};
 use crate::s3::object::put::plain::{
-    PlainRecord, intent_rows, owner_call, path_owned, same_name_path,
+    PlainRecord, added_file, intent_rows, owner_call, path_owned, same_name_path,
 };
 use crate::s3::usage::{StoredDelta, UsageCounterUpdate, UsageUpdateError};
 use aruna_core::managed_copy::{ManagedCopyError, check_old_copy};
@@ -174,6 +174,8 @@ pub struct MigrateVersionOperation {
     plain_path: Option<PlainPath>,
     /// The file at the plain path may be replaced: the rule recorded it for this key.
     plain_owned: bool,
+    /// The size of the file the rule records at the written path already, read in the publication.
+    recorded: Option<u64>,
     /// The backend's id of the bytes a plain write stored.
     backend_version: Option<String>,
     /// The ETag the rule recorded for the renamed file; an unversioned copy must find it.
@@ -232,7 +234,7 @@ impl Operation for MigrateVersionOperation {
             MigrateState::CheckTaken => self.handle_taken(result.event()?),
             MigrateState::SettleCopy => self.handle_settled(result.event()?),
             MigrateState::ReadSource => self.handle_source(result.values()?),
-            MigrateState::CheckLinked => self.handle_linked(result.value()?),
+            MigrateState::CheckLinked => self.handle_linked(result.values()?),
             MigrateState::ReadPlainOwner => self.handle_owner(result.value()?),
             MigrateState::StatPlain => self.handle_stat(result.event()?),
             MigrateState::ReadBlob => self.handle_read(result.event()?),
@@ -301,6 +303,7 @@ impl MigrateVersionOperation {
             renaming: false,
             source_version: None,
             plain_owned: false,
+            recorded: None,
             backend_version: None,
             source_etag: None,
             adopt_claim: None,
@@ -451,9 +454,10 @@ impl MigrateVersionOperation {
             return self.call(MigrateState::ReadSource, IoCall::Read(reads));
         }
         // A copy already on the rule's backend only needs its file in the linked folder.
-        if let Some(plain) = self.plain.as_ref().filter(|_| in_place) {
-            let key = object_key(plain.import_id, &plain.path);
-            return self.read(MigrateState::CheckLinked, IMPORTED_OBJECT_KEYSPACE, key);
+        let linked = in_place && self.plain.is_some();
+        if let Some(routing) = self.routing.as_ref().filter(|_| linked) {
+            let read = linked_call(routing, &self.version_key);
+            return self.call(MigrateState::CheckLinked, read);
         }
         self.find_target()
     }
@@ -513,12 +517,10 @@ impl MigrateVersionOperation {
     }
 
     /// A linked-folder file this version already has needs no second one.
-    fn handle_linked(&mut self, value: Option<Value>) -> Turn {
-        let row = value.map(|value| ImportedObject::from_bytes(value.as_ref()));
-        match row.transpose() {
-            Ok(Some(row)) if row.version_id == self.version_key.version_id => self.skip(),
-            Ok(_) => self.find_target(),
-            Err(error) => Err(error.into()),
+    fn handle_linked(&mut self, rows: Vec<Option<Value>>) -> Turn {
+        match links_version(&rows, self.version_key.version_id)? {
+            true => self.skip(),
+            false => self.find_target(),
         }
     }
 
@@ -1244,6 +1246,11 @@ impl MigrateVersionOperation {
         if self.foreign_row(mine.as_ref())? || values.any(|row| row.is_some()) {
             return Err(BlobError::PathTaken.into());
         }
+        let mine = mine
+            .as_deref()
+            .map(ImportedObject::from_bytes)
+            .transpose()?;
+        self.recorded = mine.map(|row| row.size);
         self.target_row = Some(value.map(|value| value.to_vec()));
         self.peers = self.readers();
         self.peer_intents()
@@ -1340,6 +1347,15 @@ impl MigrateVersionOperation {
                 key: &self.version_key.key,
             };
             writes.extend(record.writes(true)?);
+            // The old file of a rename leaves the count once it is deleted.
+            let added = added_file(target, self.recorded, written);
+            if added.is_some() {
+                let stored = StoredDelta::for_location(written, false);
+                let stored = stored.ok_or(MigrateVersionError::NotFinished)?;
+                let usage = self.usage.take();
+                let usage = usage.unwrap_or_else(|| UsageCounterUpdate::for_stored(stored));
+                self.usage = Some(usage.in_link(added));
+            }
         }
         if let Some(copy) = self.copy.as_ref() {
             let copy = ManagedCopyRecord {
@@ -1432,6 +1448,26 @@ pub fn place(
         .plain_target(&key.bucket, &key.key, key.version_id)
         .filter(|plain| plain.backend == resolved.backend);
     Ok((resolved, plain))
+}
+
+/// Reads what every provider bucket of the bucket records at the path of a linked version.
+fn linked_call(routing: &RoutingSnapshot, key: &VersionKey) -> IoCall {
+    let places = routing.plain_targets(&key.bucket, &key.key, key.version_id);
+    let rows = places.iter().map(|place| {
+        let row = object_key(place.import_id, &place.path);
+        (IMPORTED_OBJECT_KEYSPACE, row)
+    });
+    IoCall::Read(rows.collect())
+}
+
+/// Whether one of the rows [`linked_call`] reads records the file of version `id`.
+fn links_version(rows: &[Option<Value>], id: Ulid) -> Result<bool, ConversionError> {
+    for row in rows.iter().flatten() {
+        if ImportedObject::from_bytes(row)?.version_id == id {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a move gives the linked file at `location` the name `plain` of its version: the

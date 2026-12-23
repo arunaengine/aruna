@@ -543,10 +543,12 @@ pub enum BlobEffect {
         etag: Option<String>,
     },
     /// Finds or creates `bucket` on a group storage without a bucket and proves that Aruna
-    /// may write and delete there; answers `BucketReady`.
+    /// may write and delete there; answers `BucketReady`. With `unused` a found bucket that holds
+    /// any object is left alone.
     EnsureBucket {
         backend: BackendRef,
         bucket: String,
+        unused: bool,
     },
     /// Answers `BucketExists` for `bucket` on a group storage without a bucket; an existing
     /// bucket gets a test write and delete. Nothing is created.

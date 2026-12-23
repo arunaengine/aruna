@@ -4,23 +4,25 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::ImportRuleError;
+use super::overflow::{links_whole, rule_pages};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect};
 use aruna_core::events::{BlobEvent, Event};
 use aruna_core::keyspaces::{
     BACKEND_IMPORT_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
-    IMPORT_DISCOVERY_KEYSPACE, IMPORT_INTENT_KEYSPACE, IMPORT_PATTERN_KEYSPACE,
-    IMPORT_REMOVAL_KEYSPACE, IMPORTED_OBJECT_KEYSPACE, RENAMED_ROW_KEYSPACE, S3_BUCKET_KEYSPACE,
-    STORAGE_BACKEND_KEYSPACE,
+    BUCKET_OVERFLOW_KEYSPACE, IMPORT_COUNT_KEYSPACE, IMPORT_DISCOVERY_KEYSPACE,
+    IMPORT_INTENT_KEYSPACE, IMPORT_PATTERN_KEYSPACE, IMPORT_REMOVAL_KEYSPACE,
+    IMPORTED_OBJECT_KEYSPACE, RENAMED_ROW_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::{read_row, values};
+use aruna_core::rows::{PrefixPages, read_row, values};
 use aruna_core::structs::identity::group_delete::check_group_write;
 use aruna_core::structs::storage::backend_import::{
     BackendImport, ProviderCleanup, RemovalMark, WriteIntent, import_key, object_prefix,
 };
 use aruna_core::structs::storage::blob::{BackendRef, BlobCleanupWork, VersionKey};
 use aruna_core::structs::storage::group_backend::{BUCKET_DELETING, BUCKET_STATE, GroupStorage};
+use aruna_core::structs::storage::overflow::{count_key, overflow_key};
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_ops_identity::groups::backends::{backend_key, record_writes};
 use aruna_ops_identity::groups::fence::group_fence_key;
@@ -35,6 +37,10 @@ pub const ONLY_STORAGE: &str =
 /// Why a link of a bucket that still holds files stays.
 pub const LINKED_FILES: &str =
     "the bucket still holds files; delete or empty the bucket to end the link";
+
+/// Why one of several provider buckets of a bucket stays.
+pub const SEVERAL_BUCKETS: &str =
+    "the bucket has several provider buckets, so one alone cannot go; delete the bucket";
 
 type RemoveTurn = Result<Next<()>, ImportRuleError>;
 
@@ -286,12 +292,15 @@ struct DropRule {
     import_id: Ulid,
     step: DropStep,
     bucket: String,
+    /// The group's rules, read only when the bucket has an overflow row.
+    siblings: Option<PrefixPages>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DropStep {
     Rule,
     Storage,
+    Siblings,
     Files,
     Delete,
     Mark,
@@ -313,7 +322,8 @@ impl Operation for DropRule {
     fn next(&mut self, result: IoResult) -> DropTurn {
         match self.step {
             DropStep::Rule => self.rule_read(values::<2>(result)?),
-            DropStep::Storage => self.storage_read(values::<2>(result)?),
+            DropStep::Storage => self.storage_read(values::<3>(result)?),
+            DropStep::Siblings => self.siblings_read(result),
             DropStep::Files => self.files_read(result.page()?.0),
             DropStep::Delete => {
                 result.done()?;
@@ -338,6 +348,7 @@ impl DropRule {
             import_id,
             step: DropStep::Rule,
             bucket: String::new(),
+            siblings: None,
         }
     }
 
@@ -358,11 +369,15 @@ impl DropRule {
         let reads = vec![
             (STORAGE_BACKEND_KEYSPACE, backend_key(rule.backend_id)),
             (S3_BUCKET_KEYSPACE, rule.bucket.as_bytes().to_vec().into()),
+            (
+                BUCKET_OVERFLOW_KEYSPACE,
+                overflow_key(self.group_id, &rule.bucket),
+            ),
         ];
         self.call(DropStep::Storage, IoCall::Read(reads))
     }
 
-    fn storage_read(&mut self, [storage, bucket]: [Option<Value>; 2]) -> DropTurn {
+    fn storage_read(&mut self, [storage, bucket, overflow]: [Option<Value>; 3]) -> DropTurn {
         let storage = storage
             .as_deref()
             .map(GroupStorage::from_bytes)
@@ -372,7 +387,29 @@ impl DropRule {
         if bucket.is_some() && !shared {
             return Err(ImportRuleError::Conflict(ONLY_STORAGE.to_string()));
         }
-        self.check_files()
+        if overflow.is_none() {
+            return self.check_files();
+        }
+        let pages = rule_pages(self.group_id);
+        let page = pages.call();
+        self.siblings = Some(pages);
+        self.call(DropStep::Siblings, page)
+    }
+
+    /// New files go to only one of several provider buckets, so none of them ends alone.
+    fn siblings_read(&mut self, result: IoResult) -> DropTurn {
+        let pages = self.siblings.as_mut();
+        let pages = pages.ok_or(ImportRuleError::Unexpected("Siblings"))?;
+        for (_, value) in pages.take(result)? {
+            let rule = BackendImport::from_bytes(&value)?;
+            if rule.import_id != self.import_id && links_whole(&rule, &self.bucket) {
+                return Err(ImportRuleError::Conflict(SEVERAL_BUCKETS.to_string()));
+            }
+        }
+        match pages.done() {
+            true => self.check_files(),
+            false => Ok(Next::Call(pages.call())),
+        }
     }
 
     /// A link ends with its bucket: one version row is enough to refuse.
@@ -392,9 +429,15 @@ impl DropRule {
         }
         let key = import_key(self.group_id, self.import_id);
         // The discovery rules go with the rule.
-        let deletes = [BACKEND_IMPORT_KEYSPACE, IMPORT_DISCOVERY_KEYSPACE]
+        let mut deletes = [BACKEND_IMPORT_KEYSPACE, IMPORT_DISCOVERY_KEYSPACE]
             .map(|key_space| (key_space, key.clone()))
             .to_vec();
+        // So do the limits of its bucket, with the count of its files.
+        if self.siblings.is_some() {
+            let limits = overflow_key(self.group_id, &self.bucket);
+            deletes.push((BUCKET_OVERFLOW_KEYSPACE, limits));
+            deletes.push((IMPORT_COUNT_KEYSPACE, count_key(self.import_id)));
+        }
         self.call(DropStep::Delete, IoCall::Delete(deletes))
     }
 

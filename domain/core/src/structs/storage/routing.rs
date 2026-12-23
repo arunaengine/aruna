@@ -9,6 +9,7 @@ use crate::structs::storage::cleanup::CleanupStrategy;
 use crate::structs::storage::discovery::{DiscoveryRule, storage_path};
 use crate::structs::storage::format::Compression;
 use crate::structs::storage::group_backend::reserved_path;
+use crate::structs::storage::overflow::{BucketLimits, BucketOverflow};
 use crate::types::GroupId;
 use crate::user::id::UserId;
 use serde::{Deserialize, Serialize};
@@ -103,6 +104,8 @@ pub struct GroupRoutingInputs {
     pub containers: BTreeMap<Ulid, Vec<String>>,
     /// The two-way mapping rules of each import rule, by import id.
     pub mappings: BTreeMap<Ulid, Vec<DiscoveryRule>>,
+    /// The limits and the open rule of each bucket with several provider buckets or limits.
+    pub overflows: BTreeMap<String, BucketOverflow>,
 }
 
 /// Why a write to a bucket linked whole to a provider bucket is refused.
@@ -123,6 +126,8 @@ pub struct PlainTarget {
     pub shared: Vec<Ulid>,
     /// A mapping rule gave the path, so another key's file may hold it without a record.
     pub mapped: bool,
+    /// The limits of the rule's provider bucket; a write under limits is counted.
+    pub limits: Option<BucketLimits>,
 }
 
 /// Operator-authored all-groups rule from the node's backends file. An unset
@@ -430,6 +435,7 @@ pub struct RoutingSnapshot {
     pub imports: Vec<BackendImport>,
     pub containers: BTreeMap<Ulid, Vec<String>>,
     pub mappings: BTreeMap<Ulid, Vec<DiscoveryRule>>,
+    pub overflows: BTreeMap<String, BucketOverflow>,
 }
 
 impl RoutingSnapshot {
@@ -444,6 +450,7 @@ impl RoutingSnapshot {
             imports: Vec::new(),
             containers: BTreeMap::new(),
             mappings: BTreeMap::new(),
+            overflows: BTreeMap::new(),
         }
     }
 
@@ -480,6 +487,7 @@ impl RoutingSnapshot {
         self.imports = inputs.imports;
         self.containers = inputs.containers;
         self.mappings = inputs.mappings;
+        self.overflows = inputs.overflows;
         self
     }
 
@@ -491,16 +499,64 @@ impl RoutingSnapshot {
         imports.any(|rule| rule.bucket == bucket && rule.mapped_bucket().is_some())
     }
 
-    /// The import rule whose folder holds `key`, the one with the longest prefix.
+    /// The rules that link `bucket` whole to a provider bucket.
+    fn links(&self, bucket: &str) -> impl Iterator<Item = &BackendImport> {
+        self.imports
+            .iter()
+            .filter(move |rule| rule.bucket == bucket && rule.mapped_bucket().is_some())
+    }
+
+    /// The rule whose provider bucket takes new files of `bucket`: the one its overflow row
+    /// names, else its only whole-bucket link.
+    pub fn open_rule(&self, bucket: &str) -> Option<&BackendImport> {
+        let open = self.overflows.get(bucket).map(|overflow| overflow.open);
+        let named = self.links(bucket).find(|rule| Some(rule.import_id) == open);
+        let mut links = self.links(bucket);
+        let only = links.next().filter(|_| links.next().is_none());
+        named.or(only)
+    }
+
+    /// The import rule whose folder holds `key`, the one with the longest prefix. Of several
+    /// equal ones the open rule takes it, or the newest while that one is missing.
     fn import_rule(&self, bucket: &str, key: &str) -> Option<&BackendImport> {
+        let open = self.overflows.get(bucket).map(|overflow| overflow.open);
         self.imports
             .iter()
             .filter(|rule| rule.bucket == bucket && key.starts_with(&rule.key_prefix))
+            .max_by_key(|rule| {
+                let id = rule.import_id;
+                (rule.key_prefix.len(), Some(id) == open, id)
+            })
+    }
+
+    /// The rule of a bucket with several provider buckets whose write folder holds `path`.
+    fn holding_rule(
+        &self,
+        bucket: &str,
+        key: &str,
+        backend: &BackendRef,
+        path: &str,
+    ) -> Option<&BackendImport> {
+        self.overflows.get(bucket)?;
+        let holds = |rule: &&BackendImport| {
+            *backend == BackendRef::Group(rule.write_backend())
+                && path.starts_with(rule.write_folder())
+        };
+        self.imports
+            .iter()
+            .filter(|rule| rule.bucket == bucket && key.starts_with(&rule.key_prefix))
+            .filter(holds)
             .max_by_key(|rule| rule.key_prefix.len())
     }
 
+    /// The limits a write under `rule` counts against. Only whole-bucket links have limits.
+    fn limits(&self, rule: &BackendImport) -> Option<BucketLimits> {
+        let overflow = self.overflows.get(&rule.bucket)?;
+        overflow.limits.filter(|_| rule.mapped_bucket().is_some())
+    }
+
     /// The target of a write already placed at `path`, as the rule's current pattern may
-    /// no longer build that path.
+    /// no longer build that path, and a later provider bucket may take new files by now.
     pub fn saved_target(
         &self,
         bucket: &str,
@@ -508,7 +564,9 @@ impl RoutingSnapshot {
         backend: &BackendRef,
         path: &str,
     ) -> Option<PlainTarget> {
-        let rule = self.import_rule(bucket, key)?;
+        let rule = self
+            .holding_rule(bucket, key, backend, path)
+            .or_else(|| self.import_rule(bucket, key))?;
         Some(PlainTarget {
             import_id: rule.import_id,
             backend: backend.clone(),
@@ -518,6 +576,7 @@ impl RoutingSnapshot {
                 && path.starts_with(&rule.backend_prefix),
             shared: self.readers(rule.import_id, backend, path),
             mapped: self.storage_key(rule, key) != key,
+            limits: self.limits(rule),
         })
     }
 
@@ -543,6 +602,29 @@ impl RoutingSnapshot {
             );
             return None;
         }
+        self.rule_target(rule, key, id)
+    }
+
+    /// Every place where a write of `key` may go: first where a new key goes, which is
+    /// [`Self::plain_target`], then the other provider buckets of the bucket, as an overwrite
+    /// stays in the one that holds the key.
+    pub fn plain_targets(&self, bucket: &str, key: &str, id: Ulid) -> Vec<PlainTarget> {
+        let Some(first) = self.plain_target(bucket, key, id) else {
+            return Vec::new();
+        };
+        let first_id = first.import_id;
+        // A key below the folder of a more specific rule has one place, as before.
+        let linked = self.overflows.contains_key(bucket)
+            && self.links(bucket).any(|rule| rule.import_id == first_id);
+        let others = self
+            .links(bucket)
+            .filter(|rule| linked && rule.import_id != first_id)
+            .filter_map(|rule| self.rule_target(rule, key, id));
+        std::iter::once(first).chain(others).collect()
+    }
+
+    /// Where `rule` stores a write of `key` as version `id`.
+    fn rule_target(&self, rule: &BackendImport, key: &str, id: Ulid) -> Option<PlainTarget> {
         let stored = self.storage_key(rule, key);
         let path = rule.plain_path(&stored, id)?;
         let backend = rule.write_backend();
@@ -557,6 +639,7 @@ impl RoutingSnapshot {
             listed: backend == rule.backend_id && path.starts_with(&rule.backend_prefix),
             shared: self.readers(rule.import_id, &BackendRef::Group(backend), &path),
             mapped: stored != key,
+            limits: self.limits(rule),
             path,
         })
     }

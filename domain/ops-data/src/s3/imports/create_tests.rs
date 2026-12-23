@@ -189,7 +189,10 @@ fn notes_rule_bucket() {
     };
     assert_eq!(bucket, "lab-raw");
 
-    let effects = operation.step(Event::blob(BlobEvent::BucketReady { created: false }));
+    let effects = operation.step(Event::blob(BlobEvent::BucketReady {
+        created: false,
+        used: false,
+    }));
     assert!(matches!(
         effects.as_slice(),
         [Effect::Storage(StorageEffect::StartTransaction { .. })]
@@ -239,7 +242,10 @@ fn keeps_created_state() {
         ("bucket:lab-raw", "created"),
     ]);
     let (mut operation, _) = on_split(input("lab-raw/2024/", "imported/"), &record);
-    operation.step(Event::blob(BlobEvent::BucketReady { created: false }));
+    operation.step(Event::blob(BlobEvent::BucketReady {
+        created: false,
+        used: false,
+    }));
     operation.step(Event::Storage(StorageEvent::TransactionStarted {
         txn_id: TxnId::default(),
     }));
@@ -495,6 +501,52 @@ fn refuses_overlapping_import() {
     scan_page(&mut operation, &[other]);
 
     assert!(matches!(failure(operation), ImportRuleError::Conflict(_)));
+}
+
+#[test]
+fn further_link_joins() {
+    // Only a further link stands next to the 1:1 links of its bucket on the same storage, and
+    // only with a provider bucket that no rule uses.
+    let record = storage(&[("endpoint", "https://s3.lab")]);
+    let stored: Option<Value> = Some(record.to_bytes().unwrap().into());
+    let link = |provider: &str| CreateImportInput {
+        write_pattern: "{dir}{name}".to_string(),
+        ..input(provider, "")
+    };
+    let first = CreateImportOperation::new(link("lab/")).record(Ulid::from_bytes([31; 16]));
+    assert!(first.mapped_bucket().is_some());
+    let mut tagged = first.clone();
+    tagged.write_pattern = DEFAULT_PATTERN.to_string();
+    let mut elsewhere = first.clone();
+    elsewhere.backend_id = Ulid::from_bytes([9; 16]);
+    let mut foreign = first.clone();
+    (foreign.bucket, foreign.backend_prefix) = ("other".to_string(), "lab-2/".to_string());
+    for (other, further, joins) in [
+        (&first, true, true),
+        (&first, false, false),
+        (&tagged, true, false),
+        (&elsewhere, true, false),
+        (&foreign, true, false),
+    ] {
+        let create = CreateImportOperation::within(link("lab-2/"));
+        let mut create = create.bucket_ready(backend_id(), "lab-2".to_string(), true);
+        if further {
+            create = create.further_link();
+        }
+        create.first().unwrap();
+        create
+            .next(IoResult::Values(first_reads(stored.clone())))
+            .unwrap();
+        create
+            .next(IoResult::Values(first_reads(stored.clone())))
+            .unwrap();
+        let rows = vec![(other.key(), other.to_bytes().unwrap().into())];
+        let turn = create.next(IoResult::Page { rows, next: None });
+        match joins {
+            true => assert!(matches!(turn, Ok(Next::Call(IoCall::Write(_))))),
+            false => assert!(matches!(turn, Err(ImportRuleError::Conflict(_)))),
+        }
+    }
 }
 
 #[test]

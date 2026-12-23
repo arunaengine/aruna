@@ -14,8 +14,8 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::{BlobEvent, Event};
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
-    BACKEND_IMPORT_KEYSPACE, BUCKET_CREATION_KEYSPACE, GROUP_KEYSPACE, S3_BUCKET_KEYSPACE,
-    STORAGE_BACKEND_KEYSPACE, STORAGE_ROUTING_KEYSPACE, TABLE_BUCKET_KEYSPACE,
+    BACKEND_IMPORT_KEYSPACE, BUCKET_CREATION_KEYSPACE, BUCKET_OVERFLOW_KEYSPACE, GROUP_KEYSPACE,
+    S3_BUCKET_KEYSPACE, STORAGE_BACKEND_KEYSPACE, STORAGE_ROUTING_KEYSPACE, TABLE_BUCKET_KEYSPACE,
     TABLE_GROUP_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
@@ -26,9 +26,11 @@ use aruna_core::structs::storage::backend_import::BackendImport;
 use aruna_core::structs::storage::backend_import::PLAIN_PATTERN;
 use aruna_core::structs::storage::blob::{BackendRef, BucketInfo};
 use aruna_core::structs::storage::group_backend::{GroupStorage, template_bucket, valid_bucket};
+use aruna_core::structs::storage::overflow::{BucketLimits, BucketOverflow, overflow_key};
 use aruna_core::structs::storage::routing::{GroupStorageRouting, RoutingTarget};
 use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key, group_key};
 use aruna_core::structs::storage::usage::UsageDelta;
+use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{Key, Value};
 use aruna_ops_identity::groups::backends::backend_key;
 use aruna_ops_identity::groups::fence::group_fence_key;
@@ -48,6 +50,7 @@ pub enum CreateBucketState {
     CreateBucket,
     UpdateUsage,
     Link,
+    WriteLimits,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -91,6 +94,8 @@ pub struct CreateBucketOperation {
     mapped: bool,
     /// The automatic link, whose calls join this transaction.
     link: Option<CreateImportOperation>,
+    /// The limits the group default gives the provider buckets of the new bucket.
+    limits: Option<BucketLimits>,
     /// The group storage and provider bucket of the automatic link.
     provider: Option<(ulid::Ulid, String)>,
     /// A mapped create checks outside the transaction first, so the ensure runs before it.
@@ -139,6 +144,16 @@ impl Operation for CreateBucketOperation {
                 let turn = link.next(result);
                 self.linked(turn)
             }
+            CreateBucketState::WriteLimits => {
+                result.done()?;
+                // An imported file fills a provider bucket without a wake, so the schedule looks
+                // at the limits from now on.
+                let wake = TaskEffect::ShortenTimer {
+                    key: TaskKey::RunBackendImports,
+                    after: std::time::Duration::ZERO,
+                };
+                self.created(vec![IoCall::task(wake)])
+            }
         }
     }
 
@@ -174,6 +189,7 @@ impl CreateBucketOperation {
             usage_update: None,
             mapped: false,
             link: None,
+            limits: None,
             provider: None,
             preflight: false,
             ensured: None,
@@ -216,6 +232,7 @@ impl CreateBucketOperation {
         Ok(Next::Call(IoCall::blob(BlobEffect::EnsureBucket {
             backend: BackendRef::Group(backend_id),
             bucket,
+            unused: false,
         })))
     }
 
@@ -223,7 +240,7 @@ impl CreateBucketOperation {
         let failed =
             |reason: String| CreateBucketError::ProviderBucket(ImportRuleError::Invalid(reason));
         match event.into_blob() {
-            Ok(BlobEvent::BucketReady { created }) => {
+            Ok(BlobEvent::BucketReady { created, .. }) => {
                 let provider = self.provider.clone();
                 let (backend_id, bucket) = provider.ok_or(CreateBucketError::CreateBucketFailed)?;
                 self.ensured = Some((backend_id, bucket, created));
@@ -333,6 +350,7 @@ impl CreateBucketOperation {
             link.stamp(self.now_ms);
             link.seed(self.entropy.wrapping_add(1));
             self.link = Some(link);
+            self.limits = storage.bucket_limits();
             return self.scan_links(None);
         }
         self.checked()
@@ -442,9 +460,25 @@ impl CreateBucketOperation {
         match turn.map_err(CreateBucketError::ProviderBucket)? {
             Next::Call(call) => Ok(Next::Call(call)),
             Next::Wait => Ok(Next::Wait),
-            Next::Done(_) => self.created(Vec::new()),
-            Next::Then { calls, .. } => self.created(calls),
+            // A rule nested in this transaction has no calls of its own after the commit.
+            Next::Done(rule) | Next::Then { output: rule, .. } => self.write_limits(rule),
         }
+    }
+
+    /// Commits the limits of the group default with the link, which takes the first files.
+    fn write_limits(&mut self, rule: BackendImport) -> Turn {
+        let Some(limits) = self.limits.take() else {
+            return self.created(Vec::new());
+        };
+        let row = BucketOverflow {
+            limits: Some(limits),
+            open: rule.import_id,
+            failure: None,
+        };
+        let key = overflow_key(rule.group_id, &rule.bucket);
+        let row = (BUCKET_OVERFLOW_KEYSPACE, key, row.to_bytes()?.into());
+        self.state = CreateBucketState::WriteLimits;
+        Ok(Next::Call(IoCall::Write(vec![row])))
     }
 
     fn created(&mut self, mut calls: Vec<IoCall>) -> Turn {

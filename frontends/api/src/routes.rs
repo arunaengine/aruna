@@ -102,6 +102,7 @@ fn rest_api() -> OpenApiRouter<Arc<ServerState>> {
         .merge(storage::objects::router())
         .merge(storage::organize::router())
         .merge(storage::origin::router())
+        .merge(storage::overflow::router())
         .merge(storage::source_edit::router())
         .merge(storage::source_health::router())
         .merge(provenance::router())

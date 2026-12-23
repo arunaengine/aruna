@@ -7,6 +7,7 @@ use aruna_core::keyspaces::PATHS_INDEX_KEYSPACE;
 use aruna_core::structs::checksum::HASH_BLAKE3;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::format::{EncodingClass, StoredFormat, StoredLayout};
+use aruna_core::structs::storage::usage::BucketCounters;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::storage::memory::MemoryStorage;
 use std::collections::HashMap;
@@ -81,8 +82,19 @@ async fn pinned(
     drive(PinnedOperation::new(location, version), context).await
 }
 
-async fn drop_row(context: &DriverContext, key: Key, observed: Vec<u8>) -> bool {
-    let drop = DropRowOperation::new(key, observed);
+/// The file `v1` of the old location.
+fn file() -> ReleaseFile {
+    ReleaseFile {
+        location: old(),
+        import_id: IMPORT,
+        version_id: VERSION,
+        version: "v1".to_string(),
+        has_blob: true,
+    }
+}
+
+async fn drop_row(context: &DriverContext, observed: Vec<u8>, counted: bool) -> bool {
+    let drop = DropRowOperation::new(&file(), observed, counted);
     drive(drop, context).await.unwrap_or(false)
 }
 
@@ -125,14 +137,7 @@ fn unnamed_unversioned_stays() {
 
 #[test]
 fn tombstone_ends_release() {
-    let file = ReleaseFile {
-        location: old(),
-        import_id: IMPORT,
-        version_id: VERSION,
-        version: "v1".to_string(),
-        has_blob: true,
-    };
-    let mut release = ReleaseRenamedOperation::new(file);
+    let mut release = ReleaseRenamedOperation::new(file());
     assert!(matches!(release.first(), Ok(Next::Call(IoCall::Read(_)))));
     let answer = IoResult::Values(vec![Some(Value::from(TOMBSTONE.to_vec()))]);
     assert_eq!(release.next(answer), Ok(Next::Done(true)));
@@ -140,7 +145,7 @@ fn tombstone_ends_release() {
 
 #[test]
 fn changed_row_kept() {
-    let mut drop = DropRowOperation::new(Key::from(vec![1]), vec![2]);
+    let mut drop = DropRowOperation::new(&file(), vec![2], true);
     drop.first().unwrap();
     let answer = IoResult::Values(vec![Some(Value::from(vec![3]))]);
     assert_eq!(drop.next(answer), Ok(Next::Done(true)));
@@ -510,11 +515,58 @@ async fn syncs_before_delete() {
 async fn drops_unchanged_row() {
     let (_dir, context) = setup();
     renamed_row(&context, IMPORT).await;
-    let key = object_key(IMPORT, &old().backend_path);
-    // An import replaced the row after it was read, so the new row stays.
-    assert!(drop_row(&context, key.clone(), b"older".to_vec()).await);
+    counts_files(&context, 4, 10).await;
+    // An import replaced the row after it was read, so the new row and its count stay.
+    assert!(drop_row(&context, b"older".to_vec(), true).await);
     assert!(row(&context, IMPORT).await.is_some());
+    assert_eq!(counted(&context).await, Some((4, 10)));
     let observed = row(&context, IMPORT).await.unwrap();
-    assert!(drop_row(&context, key, observed).await);
+    assert!(drop_row(&context, observed.clone(), true).await);
     assert!(row(&context, IMPORT).await.is_none());
+    assert_eq!(counted(&context).await, Some((3, 7)));
+    // A second drop finds no row and takes nothing more.
+    assert!(drop_row(&context, observed, true).await);
+    assert_eq!(counted(&context).await, Some((3, 7)));
+}
+
+#[tokio::test]
+async fn deleted_file_uncounted() {
+    // The file of a finished delete leaves the count of a provider bucket with limits. Without
+    // limits there is no count, and none appears.
+    for before in [Some((4, 10)), None] {
+        let (_dir, context) = setup();
+        let claim = claim_key(&old(), "").unwrap();
+        let index: Key = [&IMPORT.to_bytes()[..], &claim[..]].concat().into();
+        assert!(claimed(&context, (&claim, &index), Some(TOMBSTONE)).await);
+        renamed_row(&context, IMPORT).await;
+        if let Some((objects, bytes)) = before {
+            counts_files(&context, objects, bytes).await;
+        }
+        // The cleanup may run again after a crash; the file leaves the count once.
+        for _ in 0..2 {
+            let released = release_renamed(&context, old(), IMPORT, VERSION, String::new());
+            released.await;
+            assert!(row(&context, IMPORT).await.is_none());
+            let after = before.map(|(objects, bytes)| (objects - 1, bytes - 3));
+            assert_eq!(counted(&context).await, after);
+        }
+    }
+}
+
+/// Stores that the provider bucket of the rule holds `objects` files with `logical_bytes`.
+async fn counts_files(context: &DriverContext, objects: u64, logical_bytes: u64) {
+    let counts = BucketCounters {
+        objects,
+        logical_bytes,
+        ..Default::default()
+    };
+    let (space, value) = (IMPORT_COUNT_KEYSPACE, counts.to_bytes().unwrap());
+    put(context, space, count_key(IMPORT), value).await;
+}
+
+/// The files and bytes counted for the rule's provider bucket.
+async fn counted(context: &DriverContext) -> Option<(u64, u64)> {
+    let row = read_value(context, IMPORT_COUNT_KEYSPACE, count_key(IMPORT)).await;
+    let counts = BucketCounters::from_bytes(&row.unwrap()?).unwrap();
+    Some((counts.objects, counts.logical_bytes))
 }

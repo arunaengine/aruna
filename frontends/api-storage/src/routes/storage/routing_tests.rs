@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::auth::RealmAuth;
+use crate::routes::storage::overflow::tests::register_storage;
 use crate::tests::storage_routing::setup_state;
 use aruna_api::openapi::ApiDoc;
 
@@ -107,6 +108,7 @@ async fn group_default_roundtrip() {
         JsonBody(GroupRoutingRequest {
             bucket: None,
             bucket_template: None,
+            bucket_limits: None,
             default_target: Some(RoutingTargetRequest {
                 backend_id: None,
                 class: Some("cold".to_string()),
@@ -130,6 +132,7 @@ async fn group_default_roundtrip() {
         JsonBody(GroupRoutingRequest {
             bucket: None,
             bucket_template: None,
+            bucket_limits: None,
             default_target: None,
         }),
     )
@@ -149,6 +152,7 @@ async fn rejects_invalid_class() {
         JsonBody(GroupRoutingRequest {
             bucket: None,
             bucket_template: None,
+            bucket_limits: None,
             default_target: Some(RoutingTargetRequest {
                 backend_id: None,
                 class: Some("NOT VALID".to_string()),
@@ -172,6 +176,7 @@ async fn bucket_needs_storage() {
         JsonBody(GroupRoutingRequest {
             bucket: Some("lab-default".to_string()),
             bucket_template: None,
+            bucket_limits: None,
             default_target: Some(RoutingTargetRequest {
                 backend_id: None,
                 class: Some("cold".to_string()),
@@ -190,6 +195,7 @@ async fn bucket_needs_storage() {
         JsonBody(GroupRoutingRequest {
             bucket: None,
             bucket_template: Some("aruna-{bucket}".to_string()),
+            bucket_limits: None,
             default_target: Some(RoutingTargetRequest {
                 backend_id: None,
                 class: Some("cold".to_string()),
@@ -198,6 +204,82 @@ async fn bucket_needs_storage() {
     )
     .await;
     assert!(matches!(result, Err(ServerError::BadRequestMessage(_))));
+
+    // Limits too, an empty object included.
+    let result = put_group_routing(
+        State(test.state.clone()),
+        RealmAuth(test.auth.clone()),
+        Path(test.group_id.to_string()),
+        JsonBody(GroupRoutingRequest {
+            bucket: None,
+            bucket_template: None,
+            bucket_limits: Some(BucketLimitsBody::default()),
+            default_target: None,
+        }),
+    )
+    .await;
+    assert!(matches!(result, Err(ServerError::BadRequestMessage(_))));
+}
+
+#[tokio::test]
+async fn keeps_bucket_limits() {
+    let test = setup_state().await;
+    let config = [
+        ("default_bucket", "lab-default"),
+        ("bucket_template", "lab-{bucket}"),
+    ];
+    let backend_id = register_storage(&test, &config).await;
+    let put = |bucket_limits: Option<BucketLimitsBody>| {
+        put_group_routing(
+            State(test.state.clone()),
+            RealmAuth(test.auth.clone()),
+            Path(test.group_id.to_string()),
+            JsonBody(GroupRoutingRequest {
+                bucket: None,
+                bucket_template: None,
+                bucket_limits,
+                default_target: Some(RoutingTargetRequest {
+                    backend_id: Some(backend_id.to_string()),
+                    class: None,
+                }),
+            }),
+        )
+    };
+    let limits = |max_objects: u64| BucketLimitsBody {
+        max_objects: Some(max_objects),
+        max_bytes: None,
+    };
+    let Json(stored) = put(Some(limits(100))).await.unwrap();
+    assert_eq!(stored.bucket_limits, Some(limits(100)));
+    assert_eq!(stored.bucket_template.as_deref(), Some("lab-{bucket}"));
+    // A request without limits keeps the stored ones, and a read shows them.
+    let Json(kept) = put(None).await.unwrap();
+    assert_eq!(kept.bucket_limits, Some(limits(100)));
+    let Json(read) = get_group_routing(
+        State(test.state.clone()),
+        RealmAuth(test.auth.clone()),
+        Path(test.group_id.to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read.bucket_limits, Some(limits(100)));
+
+    let refused = put(Some(limits(0))).await;
+    assert!(matches!(refused, Err(ServerError::BadRequestMessage(_))));
+    let Json(cleared) = put(Some(BucketLimitsBody::default())).await.unwrap();
+    assert_eq!(cleared.bucket_limits, None);
+}
+
+#[test]
+fn empty_limits_differ() {
+    // An omitted field keeps the stored limits; an empty object clears them.
+    let parsed = |body: serde_json::Value| {
+        let request: GroupRoutingRequest = serde_json::from_value(body).unwrap();
+        request.bucket_limits
+    };
+    assert_eq!(parsed(serde_json::json!({})), None);
+    let empty = serde_json::json!({ "bucket_limits": {} });
+    assert_eq!(parsed(empty), Some(BucketLimitsBody::default()));
 }
 
 #[tokio::test]

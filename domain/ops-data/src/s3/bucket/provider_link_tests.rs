@@ -55,6 +55,7 @@ fn storage(mode: &str) -> Value {
         ("bucket_template", "team-a-{bucket}"),
         ("bucket_delete", mode),
         ("bucket:team-a-x", "created"),
+        ("bucket:team-a-x-2", "created"),
     ];
     let record = GroupStorage {
         backend_id: BACKEND,
@@ -106,6 +107,10 @@ type Deleted = (
 );
 
 fn delete(mode: &str) -> Deleted {
+    delete_links(mode, &[rule()])
+}
+
+fn delete_links(mode: &str, links: &[BackendImport]) -> Deleted {
     let mut operation = DeleteBucketOperation::new("x".to_string());
     operation.first().unwrap();
     let read = IoResult::Values(vec![Some(bucket()), None]);
@@ -114,8 +119,10 @@ fn delete(mode: &str) -> Deleted {
         operation.next(empty()).unwrap();
     }
     operation.next(IoResult::Values(vec![None])).unwrap();
-    let link = (rule().key(), rule().to_bytes().unwrap().into());
-    let rows = vec![link];
+    let rows = links
+        .iter()
+        .map(|link| (link.key(), link.to_bytes().unwrap().into()))
+        .collect();
     operation.next(IoResult::Page { rows, next: None }).unwrap();
     let read = IoResult::Values(vec![Some(storage(mode))]);
     let IoCall::Write(writes) = call(operation.next(read)) else {
@@ -250,6 +257,30 @@ fn deletes_empty_provider() {
     };
     assert_eq!(mark_cleanup(&writes), Some(cleanup));
     assert!(wakes(&calls, TaskKey::RunBackendImports));
+}
+
+#[test]
+fn deletes_every_link() {
+    // A bucket with several provider buckets marks each for removal, and nothing about their
+    // limits is left for a later bucket of the name.
+    let mut second = rule();
+    second.import_id = Ulid::from_parts(4, 4);
+    second.backend_prefix = "team-a-x-2/".to_string();
+    let (writes, deletes, _) = delete_links("delete_empty", &[rule(), second.clone()]);
+    for link in [rule(), second] {
+        assert!(deletes.contains(&(BACKEND_IMPORT_KEYSPACE, link.key())));
+        let count = count_key(link.import_id);
+        assert!(deletes.contains(&(IMPORT_COUNT_KEYSPACE, count)));
+        let mark = Key::from(link.import_id.to_bytes().to_vec());
+        let (_, _, value) = writes
+            .iter()
+            .find(|(space, key, _)| (*space, key) == (IMPORT_REMOVAL_KEYSPACE, &mark))
+            .unwrap();
+        let cleanup = RemovalMark::from_bytes(value).unwrap().cleanup.unwrap();
+        assert_eq!(Some(cleanup.bucket.as_str()), link.mapped_bucket());
+    }
+    let limits = (BUCKET_OVERFLOW_KEYSPACE, overflow_key(GROUP, "x"));
+    assert_eq!(deletes.iter().filter(|row| **row == limits).count(), 1);
 }
 
 #[test]
