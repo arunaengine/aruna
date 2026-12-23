@@ -314,6 +314,53 @@ fn snapshot_reads_only() {
     assert_eq!(operation.finalize(), Err(refused));
 }
 
+// Without a transaction a change after a read rests on rows that may have changed since, so it
+// is refused, also as an effect or in a group; `Separate` allows it.
+#[test]
+fn late_change_refused() {
+    let write = || IoCall::Write(vec![("rows", key("a"), key("1"))]);
+    let effect = || {
+        storage(StorageEffect::Delete {
+            key_space: "rows",
+            key: key("a"),
+            txn_id: None,
+        })
+    };
+    let group = IoCall::Group(EffectGroup {
+        members: vec![effect()],
+        limit: 1,
+        form: GroupForm::Window,
+    });
+    let read = || {
+        Event::Storage(StorageEvent::BatchReadResult {
+            values: vec![(key("a"), None)],
+        })
+    };
+    for change in [write(), IoCall::Effect(Box::new(effect())), group] {
+        let mut refused = run(script(vec![read_a(), change]), false);
+        assert_eq!(refused.start().len(), 1);
+        assert!(refused.step(read()).is_empty());
+        assert!(matches!(
+            refused.finalize(),
+            Err(IoError::Unexpected {
+                got: "a change of rows after a read",
+                ..
+            })
+        ));
+    }
+    let mut separate = script(vec![read_a(), write()]);
+    separate.mode = TransactionMode::Separate;
+    let mut separate = CallRun::new(separate);
+    separate.start();
+    assert_eq!(separate.step(read()).len(), 1);
+    let mut blind = run(script(vec![write(), read_a()]), false);
+    assert_eq!(blind.start().len(), 1);
+    let written = Event::Storage(StorageEvent::BatchWriteResult {
+        entries: Vec::new(),
+    });
+    assert_eq!(blind.step(written).len(), 1);
+}
+
 #[test]
 fn direct_pages_syncs() {
     let page = IoCall::Page {

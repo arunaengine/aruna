@@ -156,7 +156,7 @@ pub enum HoldScope {
 /// How the runner groups an operation's storage calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TransactionMode {
-    /// Each storage call runs on its own.
+    /// Each storage call runs on its own. The runner refuses a change of rows after a read.
     #[default]
     None,
     /// Each storage call runs on its own although rows change after a read. Only for operations
