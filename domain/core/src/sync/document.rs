@@ -930,6 +930,12 @@ pub enum DocumentEffect {
         topics: Vec<irokle::TopicId>,
         peers: Vec<NodeId>,
     },
+    /// Brings `peers` what this node published to `topics` and pulls nothing. The answer names the
+    /// topics whose own events still wait for a reconcile here, normally none.
+    DeliverDocuments {
+        topics: Vec<irokle::TopicId>,
+        peers: Vec<NodeId>,
+    },
     /// Reads the next causal batch of a topic above its stored applied cursor.
     ReconcileBatch {
         topic: irokle::TopicId,

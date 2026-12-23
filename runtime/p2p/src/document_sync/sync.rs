@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::commit::unexpected;
 use super::cursor::{
     PeerTopicProbe, advance_cursor, applied_cursor_clock, classify_probe_responses, current_cursor,
     finish_batch_sync, peer_endpoint_addr, remove_cursor, summary_is_empty,
@@ -346,10 +347,12 @@ impl DocumentSyncService {
         .await
     }
 
+    /// Syncs the topics with their peers. A `push` only brings the peers what this node wrote.
     pub(in crate::document_sync) async fn sync_topics(
         &self,
         topic_ids: Vec<::irokle::TopicId>,
         peers: &[NodeId],
+        push: bool,
     ) -> Result<()> {
         if topic_ids.is_empty() {
             return Ok(());
@@ -379,7 +382,7 @@ impl DocumentSyncService {
                     .iter()
                     .map(|(topic_id, _)| *topic_id)
                     .collect::<Vec<_>>();
-                let result = self.sync_topic_batch(&topic_ids, selection).await;
+                let result = self.sync_topic_batch(&topic_ids, selection, push).await;
                 for (topic_id, round) in topics {
                     self.advance_cursor(topic_id, round)?;
                 }
@@ -389,10 +392,43 @@ impl DocumentSyncService {
         Ok(())
     }
 
+    /// The topics of `topic_ids` in which this node has an own event that it has not applied. A
+    /// publish applies its events at once, unless one below them still waits.
+    pub(in crate::document_sync) async fn unapplied_topics(
+        &self,
+        topic_ids: Vec<::irokle::TopicId>,
+    ) -> Result<Vec<::irokle::TopicId>> {
+        let keys = topic_ids.iter().map(|topic_id| topic_cursor_key(*topic_id));
+        let read = StorageEffect::BatchRead {
+            reads: keys.map(|key| (APPLIED_OPS_KEYSPACE, key)).collect(),
+            txn_id: None,
+        };
+        let values = match self.storage.send_storage_effect(read).await {
+            Event::Storage(StorageEvent::BatchReadResult { values }) => values,
+            other => return Err(unexpected(other)),
+        };
+        let mut unapplied = Vec::new();
+        for (topic_id, (_, stored)) in topic_ids.into_iter().zip(values) {
+            let own = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+            let Some(genesis) = self.topic_genesis(topic_id)? else {
+                continue;
+            };
+            let tip = (self.node.storage().actor_tip(&topic_id, &own))
+                .map_err(|error| NetError::Bootstrap(error.to_string()))?;
+            let applied = AppliedCursor::decode(stored.as_deref(), genesis);
+            let applied = applied.map_or(0, |cursor| cursor.clock.get(&own));
+            if tip.is_some_and(|(seq, _)| seq > applied) {
+                unapplied.push(topic_id);
+            }
+        }
+        Ok(unapplied)
+    }
+
     async fn sync_topic_batch(
         &self,
         topic_ids: &[::irokle::TopicId],
         selection: PeerSelection,
+        push: bool,
     ) -> Result<()> {
         if topic_ids.is_empty() {
             return Ok(());
@@ -405,21 +441,29 @@ impl DocumentSyncService {
             move |peer| {
                 let service = service.clone();
                 let topic_ids = topic_ids.clone();
-                async move { service.sync_batch_with(peer, topic_ids).await }
+                async move { service.sync_batch_with(peer, topic_ids, push).await }
             },
         )
         .await
     }
 
-    async fn sync_batch_with(&self, peer: PeerId, topic_ids: Vec<::irokle::TopicId>) -> Result<()> {
+    async fn sync_batch_with(
+        &self,
+        peer: PeerId,
+        topic_ids: Vec<::irokle::TopicId>,
+        push: bool,
+    ) -> Result<()> {
         let peer_addr = peer_endpoint_addr(peer)?;
+        let exchange = async {
+            match push {
+                true => self.net.push_topics_now(peer_addr, &topic_ids).await,
+                false => self.net.sync_topics_now(peer_addr, &topic_ids).await,
+            }
+        };
         // Irokle bounds each exchange, but not the wait for an outbound slot.
-        let results = timeout(
-            PEER_SYNC_TIMEOUT,
-            self.net.sync_topics_now(peer_addr, &topic_ids),
-        )
-        .await
-        .map_err(|_| NetError::Timeout(PEER_SYNC_TIMEOUT))?;
+        let results = timeout(PEER_SYNC_TIMEOUT, exchange)
+            .await
+            .map_err(|_| NetError::Timeout(PEER_SYNC_TIMEOUT))?;
         finish_batch_sync(peer, &results)
     }
 

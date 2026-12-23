@@ -22,6 +22,7 @@ pub struct SyncTopicsOperation {
     fetched: Option<DocumentNetEvent>,
     /// The node whose drain runs the follow-ups of what is applied, and its first follow-up.
     followups: Option<(NodeId, AppliedStep)>,
+    delivers: bool,
     reconciling: bool,
 }
 
@@ -29,6 +30,12 @@ impl SyncTopicsOperation {
     /// Syncs the topics this node holds or can join; an unknown one without a peer is skipped.
     pub fn new(realm_id: RealmId, topics: Vec<irokle::TopicId>, peers: Vec<NodeId>) -> Self {
         Self::with(realm_id, DocumentEffect::SyncDocuments { topics, peers })
+    }
+
+    /// Only brings the peers what this node published to the topics; nothing is pulled, so a pass
+    /// follows only for a topic whose own events still wait for one.
+    pub fn delivering(realm_id: RealmId, topics: Vec<irokle::TopicId>, peers: Vec<NodeId>) -> Self {
+        Self::with(realm_id, DocumentEffect::DeliverDocuments { topics, peers })
     }
 
     /// Syncs one topic and fails when it cannot be fetched.
@@ -44,6 +51,7 @@ impl SyncTopicsOperation {
             effect: None,
             fetched: Some(fetched),
             followups: Some((node_id, AppliedStep::Usage)),
+            delivers: false,
             reconciling: false,
         }
     }
@@ -56,11 +64,13 @@ impl SyncTopicsOperation {
     }
 
     fn with(realm_id: RealmId, effect: DocumentEffect) -> Self {
+        let delivers = matches!(effect, DocumentEffect::DeliverDocuments { .. });
         Self {
             realm_id,
             effect: Some(effect),
             fetched: None,
             followups: None,
+            delivers,
             reconciling: false,
         }
     }
@@ -70,6 +80,9 @@ impl SyncTopicsOperation {
         fetched: DocumentNetEvent,
     ) -> Result<Next<DocumentReconcileResult>, ApplyError> {
         match fetched {
+            DocumentNetEvent::DocumentsSynced { topics } if self.delivers && topics.is_empty() => {
+                Ok(Next::Done(DocumentReconcileResult::default()))
+            }
             DocumentNetEvent::DocumentsSynced { topics } => {
                 self.reconciling = true;
                 let mut reconcile = ReconcileTopicsOperation::new(self.realm_id, topics);
@@ -160,6 +173,30 @@ mod tests {
         let done = DocumentReconcileResult::default();
         let answer = IoResult::Child(ChildOutcome::new(Ok::<_, ApplyError>(done.clone())));
         assert_eq!(operation.next(answer), Ok(Next::Done(done)));
+    }
+
+    // A delivery pulls nothing, so a pass follows only where an own event still waits for one.
+    #[test]
+    fn delivery_skips_pass() {
+        for waiting in [Vec::new(), vec![topic()]] {
+            let mut operation = SyncTopicsOperation::delivering(realm(), vec![topic()], Vec::new());
+            let effect = Effect::Net(NetEffect::DocumentSync(DocumentEffect::DeliverDocuments {
+                topics: vec![topic()],
+                peers: Vec::new(),
+            }));
+            let first = operation.first();
+            assert_eq!(first, Ok(Next::Call(IoCall::Effect(Box::new(effect)))));
+            let done = Next::Done(DocumentReconcileResult::default());
+            let expected = match waiting.is_empty() {
+                true => done,
+                false => {
+                    let pass = ReconcileTopicsOperation::new(realm(), waiting.clone());
+                    Next::Call(IoCall::child(pass))
+                }
+            };
+            let synced = net(DocumentNetEvent::DocumentsSynced { topics: waiting });
+            assert_eq!(operation.next(synced), Ok(expected));
+        }
     }
 
     #[test]

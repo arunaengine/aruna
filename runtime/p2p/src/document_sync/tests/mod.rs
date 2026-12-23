@@ -91,6 +91,7 @@ use tempfile::TempDir;
 use ulid::Ulid;
 
 mod admin_validation;
+mod delivery;
 mod distribution;
 mod fanout;
 mod federated;

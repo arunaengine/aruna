@@ -247,7 +247,7 @@ impl DocumentSyncService {
         let bootstrap_elapsed = sync_started.elapsed();
         let topic_ids = topic_ids_out;
         let peer_sync_started = Instant::now();
-        if let Err(error) = self.sync_topics(topic_ids.clone(), &peers).await {
+        if let Err(error) = self.sync_topics(topic_ids.clone(), &peers, false).await {
             return DocumentNetEvent::Error {
                 target: None,
                 error: error.to_string(),
@@ -273,6 +273,42 @@ impl DocumentSyncService {
             "Document sync batch summary"
         );
         DocumentNetEvent::DocumentsSynced { topics: topic_ids }
+    }
+
+    /// Brings `peers` what this node published to `topic_ids`, and names the topics whose own
+    /// events still wait for a reconcile. What the peers have beyond that they bring themselves.
+    pub async fn deliver_documents(
+        &self,
+        topic_ids: Vec<::irokle::TopicId>,
+        peers: Vec<NodeId>,
+    ) -> DocumentNetEvent {
+        let started = Instant::now();
+        let targets = topic_ids.len();
+        let topic_ids: BTreeSet<_> = topic_ids.into_iter().collect();
+        let topic_ids: Vec<_> = topic_ids.into_iter().collect();
+        let delivered = async {
+            self.sync_topics(topic_ids.clone(), &peers, true).await?;
+            self.flush_database()?;
+            self.unapplied_topics(topic_ids).await
+        };
+        match delivered.await {
+            Ok(topics) => {
+                let elapsed = duration_ms(started.elapsed());
+                info!(
+                    event = "pipeline.sync.summary",
+                    targets,
+                    unapplied = topics.len(),
+                    peer_sync_ms = elapsed,
+                    total_ms = elapsed,
+                    "Document delivery summary"
+                );
+                DocumentNetEvent::DocumentsSynced { topics }
+            }
+            Err(error) => DocumentNetEvent::Error {
+                target: None,
+                error: error.to_string(),
+            },
+        }
     }
 
     async fn publish_events(
