@@ -27,12 +27,15 @@ pub struct BucketOverflow {
 }
 
 impl BucketOverflow {
-    /// Whether a write that leaves `counts` should wake the opening: a limit is reached and no
-    /// try failed in the last minute.
+    /// Whether the opening should look at `counts`: a limit is reached or the last try failed, and
+    /// no try failed in the last minute.
     pub fn wakes(&self, counts: &BucketCounters, now_ms: u64) -> bool {
         let retry = |failure: &OpenFailure| now_ms >= failure.at_ms.saturating_add(OPEN_RETRY_MS);
         let due = self.failure.as_ref().is_none_or(retry);
-        due && self.limits.is_some_and(|limits| limits.reached(counts))
+        let failed = self.failure.is_some();
+        due && self
+            .limits
+            .is_some_and(|limits| failed || limits.reached(counts))
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
@@ -214,7 +217,8 @@ mod tests {
         assert!(!failed.wakes(&full, 5_000));
         assert!(!failed.wakes(&full, 5_000 + OPEN_RETRY_MS - 1));
         assert!(failed.wakes(&full, 5_000 + OPEN_RETRY_MS));
-        assert!(!failed.wakes(&counts(9, 0), 5_000 + OPEN_RETRY_MS));
+        // A recount may have left the counts just below the limit.
+        assert!(failed.wakes(&counts(9, 0), 5_000 + OPEN_RETRY_MS));
         // Without limits nothing opens, however many files there are.
         let mut ended = overflow(None);
         ended.limits = None;
