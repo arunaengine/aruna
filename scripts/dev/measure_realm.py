@@ -870,5 +870,164 @@ def clean_hosts(options):
     return 0
 
 
+def show_results(options):
+    results = []
+    for path in options.files:
+        with open(path, encoding="utf-8") as file:
+            results.append(json.load(file))
+    return print_table(best_results(results) if options.best else results)
+
+
+def best_results(results):
+    """The run with the highest bounded rate of each state, load, database and set of hosts."""
+    best = {}
+    for result in results:
+        places = ",".join(node["host"] for node in result["per_node"])
+        key = (result["label"], result["load"], result["database"], result["durability"], result["threads"], places)
+        if result["bounded"] and (key not in best or best[key]["rate"] < result["rate"]):
+            best[key] = result
+    return list(best.values())
+
+
+def print_table(results):
+    """One line for each run; the highest bounded rate of a search is the result of its nodes."""
+    rows = [describe_run(result) for result in results]
+    if rows:
+        print("| " + " | ".join(rows[0]) + " |")
+        print("|" + " --- |" * len(rows[0]))
+    for row in rows:
+        print("| " + " | ".join(map(str, row.values())) + " |")
+    return 0
+
+
+def describe_run(result):
+    """The columns of one run."""
+    nodes, latency, problems = result["per_node"], result["latency"], result["check"]["problems"]
+    busy = [node["busy_threads"] for node in nodes]
+    busiest = max(nodes, key=lambda node: node["busiest_thread"][1])["busiest_thread"]
+    queues = sorted(result["largest_queues"].items(), key=lambda item: -item[1])
+    places = {name: sum(node["host"] == name for node in nodes) for name in result["hosts"]}
+    others = max(host["other_threads"] for host in result["hosts"].values())
+    return {
+        "state": result["label"],
+        "load": result["load"],
+        "database": f"{result['database']} {result['durability']}",
+        "nodes": result["nodes"],
+        "threads each": result["threads"],
+        "hosts": " ".join(f"{name}:{count}" for name, count in places.items()),
+        "rate/s": round(result["rate"]),
+        "bounded": "yes" if result["bounded"] else "no: " + ", ".join(map(short_queue, result["growing"])),
+        "written/s": round(result["written_per_second"]),
+        "written/s per node": round(result["written_per_second"] / result["nodes"]),
+        "stored/s per node": round(result["stored_per_node"]),
+        "processor ms per document": f"{result['processor_ms']:.2f}",
+        "per copy": f"{result['processor_ms_copy']:.2f}",
+        "busy threads": f"{min(busy)}-{max(busy)}",
+        "busiest thread": f"{busiest[0]} {busiest[1]:.2f}",
+        "rows per copy": result.get("rows_per_copy"),
+        "bytes per copy": result.get("bytes_per_copy"),
+        "entries on other nodes": round(result["check"]["elsewhere"] / max(result["check"]["documents"], 1), 2),
+        "network bytes per document": result["network_bytes"],
+        "disk bytes per document": result["written_bytes"],
+        "disk busy %": max(host["disk_busy"] for host in result["hosts"].values()),
+        "visible ms p50": latency["visible_p50"],
+        "p99": latency["visible_p99"],
+        "largest queues": ", ".join(f"{short_queue(name)} {rows}" for name, rows in queues[:4]),
+        "other load in threads": others,
+        "errors": result["errors"],
+        "check": "ok" if not problems else f"{len(problems)} problems",
+    }
+
+
+def short_queue(name):
+    """The part of a keyspace name that tells the stage."""
+    return re.sub(r"^graph/|^document_|^metadata_(materialization_)?|_v\d+$", "", name)
+
+
+def summary_line(result):
+    latency = result["latency"]
+    return (
+        f"nodes={result['nodes']} database={result['database']} rate={result['rate']:.0f} "
+        f"bounded={result['bounded']} growing={result['growing']} written={result['written_per_second']:.0f}/s "
+        f"ms={result['processor_ms']} visible_ms={latency['visible_p50']}/{latency['visible_p99']} "
+        f"busy={[node['busy_threads'] for node in result['per_node']]} errors={result['errors']} "
+        f"check={'ok' if result['check']['ok'] else 'FAILED'} seconds={result['seconds_in_all']}"
+    )
+
+
+def merge_tally(total, tally):
+    total["count"] += tally["count"]
+    for part in ("times", "errors"):
+        for name, count in tally[part].items():
+            total[part][name] = total[part].get(name, 0) + count
+
+
+def describe_tally(tally):
+    """Count, errors and the times in ms; a time step is an eighth of a power of two."""
+    values = sorted((int(step), count) for step, count in tally["times"].items())
+    described = {"count": tally["count"], "errors": tally["errors"]}
+    for wanted in (50, 99):
+        rank, seen = tally["count"] * wanted / 100, 0
+        for step, count in values:
+            seen += count
+            if seen >= rank:
+                described[f"p{wanted}_ms"] = round(2 ** ((step + 0.5) / 8) / 1000, 2)
+                break
+    return described
+
+
+def percentile(values, wanted):
+    if not values:
+        return None
+    return round(values[min(int(len(values) * wanted / 100), len(values) - 1)])
+
+
+def mean(values):
+    values = list(values)
+    return sum(values) / max(len(values), 1)
+
+
+def thread_group(name):
+    """The name of a thread without its number, so that the threads of one pool count together."""
+    return re.sub(r"[-_ #]*\d*$", "", name.rpartition(":")[0]) or "unnamed"
+
+
+def file_bytes(text):
+    found = re.search(r"^write_bytes: (\d+)", text, re.MULTILINE)
+    return int(found.group(1)) if found else 0
+
+
+def host_busy(line):
+    """Hundredths of a second all threads of the host worked, from the first line of /proc/stat."""
+    fields = list(map(int, (line or "cpu 0 0 0 0 0 0 0 0").split()[1:9]))
+    return sum(fields) - fields[3] - fields[4]
+
+
+def sent_bytes(text):
+    lines = [line.partition(":")[2].split() for line in text.splitlines() if ":" in line]
+    return sum(int(fields[8]) for fields in lines)
+
+
+def disk_busy(text, device):
+    """Milliseconds the disk worked; an unknown device is an error, not an idle disk."""
+    for line in text.splitlines():
+        fields = line.split()
+        if fields[2] == device:
+            return int(fields[12])
+    raise RunError(f"no counters of the disk {device}")
+
+
+def parse_cpus(text):
+    cpus = []
+    for part in text.replace("+", ",").split(","):
+        first, _, last = part.partition("-")
+        cpus += range(int(first), int(last or first) + 1)
+    return cpus
+
+
+def sleep_until(moment):
+    time.sleep(max(moment - time.time(), 0))
+
+
 if __name__ == "__main__":
     sys.exit(main())
