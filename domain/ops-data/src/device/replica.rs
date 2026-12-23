@@ -80,6 +80,8 @@ pub struct ReplicaRecord {
     pub dataset_digest: Option<[u8; 32]>,
     /// Profile findings the last refresh reported for the merged state.
     pub findings: u32,
+    /// Whether the local graph took an edit that `displayed_jsonld` does not show yet.
+    pub render_behind: bool,
 }
 
 impl ReplicaRecord {
@@ -110,6 +112,7 @@ impl ReplicaRecord {
             displayed_jsonld: String::new(),
             dataset_digest: None,
             findings: 0,
+            render_behind: false,
         }
     }
 
@@ -445,10 +448,11 @@ impl Operation for CacheUsageOperation {
     }
 }
 
-/// Records that this device now holds an edit the realm has not seen.
+/// Records that this device now holds an edit the realm has not seen, merged into its graph.
 pub fn mark_edited(replica: &mut ReplicaRecord) {
     replica.pending_edits = replica.pending_edits.saturating_add(1);
     replica.selected = true;
+    replica.render_behind = true;
 }
 
 /// The bytes one replica record takes, its render included.

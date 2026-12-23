@@ -79,6 +79,7 @@ impl InstallGraphOperation {
         if !local_is_ahead(&replica.local_clock, &clock) {
             replica.displayed_jsonld = graph.displayed_jsonld;
             replica.dataset_digest = graph.dataset_digest;
+            replica.render_behind = false;
         }
         replica.local_clock.merge(&clock);
         replica.realm_clock = clock;

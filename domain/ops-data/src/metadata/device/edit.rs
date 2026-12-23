@@ -269,6 +269,7 @@ impl ApplyEditOperation {
             .ok()
             .map(|canonical| canonical.digest);
         edited.displayed_jsonld = jsonld;
+        edited.render_behind = false;
         self.step = EditStep::Store;
         Ok(Next::Call(IoCall::child(store_replica(&edited))))
     }

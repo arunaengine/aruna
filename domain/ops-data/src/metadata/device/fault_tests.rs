@@ -285,8 +285,7 @@ impl Scenario for DeviceEdit {
         if counter.unwrap_or_default() as usize != entries.len() {
             problems.push(format!("the device's actor stands at {counter:?}"));
         }
-        // A waiting edit is only here. A published one that broke off before it was merged or
-        // shown comes back with the next refresh from the holder, which this node does not run.
+        // A queued edit is merged and shown whether it was published or not.
         let merged = shown(context).await.contains("Ada");
         let displayed = read_document(context, RoCrateExportView::Full).await;
         let edited = read_document(context, RoCrateExportView::Raw).await;
@@ -294,8 +293,8 @@ impl Scenario for DeviceEdit {
             problems.push("the editor opens another document than the owner sees".to_string());
         }
         let displayed = displayed.contains("Ada");
-        let (may, must) = (!entries.is_empty(), waiting > 0);
-        if (merged || displayed) && !may || !(merged && displayed) && must {
+        let queued = !entries.is_empty();
+        if (merged, displayed) != (queued, queued) {
             problems.push(format!(
                 "the graph has the edit: {merged}, the owner sees it: {displayed}"
             ));
