@@ -209,7 +209,8 @@ impl BlobHandler {
             Ok(found) => found,
             Err(error) => return BlobEvent::Error(error),
         };
-        let created = match s3::ensure_bucket(&config.service_config, bucket, &self.egress).await {
+        let (service, limit) = (&config.service_config, self.io_timeout());
+        let created = match s3::ensure_bucket(service, bucket, &self.egress, limit).await {
             Ok(created) => created,
             Err(error) => return BlobEvent::Error(error),
         };
@@ -222,6 +223,10 @@ impl BlobHandler {
         };
         match probe(&operator, backend_id, "bucket", bucket).await {
             Ok(()) => BlobEvent::BucketReady { created },
+            // A found bucket that refuses the test write belongs to somebody else.
+            Err(BlobError::WriteError(reason)) if !created => {
+                BlobEvent::Error(BlobError::MakeBucketError(reason))
+            }
             Err(error) => BlobEvent::Error(error),
         }
     }
