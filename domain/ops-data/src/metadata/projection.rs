@@ -14,7 +14,8 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     COMMIT_MESSAGE_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE,
     EVENT_JOURNAL_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE, ID_MAPPING_KEYSPACE,
-    MATERIALIZATION_STATUS_KEYSPACE, NODE_STATE_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
+    LEFT_RECORD_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE, NODE_STATE_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE,
 };
 use aruna_core::metadata::{
     GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataEffect,
@@ -26,6 +27,7 @@ use aruna_core::placement::fence::WriteFence;
 use aruna_core::placement::resolve_shard_holders;
 use aruna_core::plugin_runs::{DEDUP_RETENTION_MS, SourceEvent, journal_entries, source_key};
 use aruna_core::rows::read_row;
+use aruna_core::shard_records::left_record_key;
 use aruna_core::storage_entries::{
     delete_projection_entry, document_job_entry, document_lifecycle_entry, document_lifecycle_key,
     event_log_key, graph_lifecycle_key, materialization_job_entry, materialization_status_key,
@@ -215,6 +217,8 @@ enum Step {
     /// The realm config of an event authored here.
     Config,
     Registry,
+    /// The entry of a document whose shard this node left before.
+    Moved,
     Status,
     /// The realm config that says whether this node journals.
     JournalConfig,
@@ -240,6 +244,7 @@ struct Current {
     event: MetadataEventRecord,
     step: Step,
     registry: Option<MetadataRegistryRecord>,
+    moved: Option<MetadataRegistryRecord>,
     needs_materialization: bool,
     needs_projection: bool,
     mint_pending: bool,
@@ -599,6 +604,7 @@ impl ProjectEventsOperation {
             event,
             step: Step::Lifecycle,
             registry: None,
+            moved: None,
             needs_materialization: false,
             needs_projection: false,
             mint_pending: false,
@@ -618,6 +624,7 @@ impl ProjectEventsOperation {
             Step::DeletedRegistry => self.deleted_registry_step(current, answer),
             Step::Config => self.config_step(current, answer),
             Step::Registry => self.registry_step(current, answer),
+            Step::Moved => self.moved_step(current, answer),
             Step::Status => self.status_step(current, answer),
             Step::JournalConfig => self.journal_config_step(current, answer),
             Step::Journaled => self.journaled_step(current, answer),
@@ -723,6 +730,28 @@ impl ProjectEventsOperation {
             }
         };
         current.registry = existing;
+        current.step = Step::Moved;
+        Ok(Flow::Continue)
+    }
+
+    /// The entry this node moved aside when it left the shard tells who could read the graph it
+    /// still has, which an update after the return must not show to others.
+    fn moved_step(
+        &mut self,
+        current: &mut Current,
+        answer: Option<IoResult>,
+    ) -> Result<Flow, MetadataProjectionError> {
+        if current.registry.is_none() && !current.event.is_create() {
+            let record = &current.event.record;
+            let key = left_record_key(&record.placement, record.document_id);
+            let row = (LEFT_RECORD_KEYSPACE, key);
+            let Some(result) = answer else {
+                return Ok(Flow::Call(IoCall::Read(vec![row])));
+            };
+            let moved = self.held_value(row, result)?;
+            let moved = moved.map(|bytes| decode::<MetadataRegistryRecord>(&bytes));
+            current.moved = moved.transpose()?;
+        }
         current.step = Step::Status;
         Ok(Flow::Continue)
     }
@@ -1029,7 +1058,10 @@ impl ProjectEventsOperation {
         let audit = audit_record(&event, message.as_deref());
         let record = match self.has_graph(&event) {
             true => event.record.clone(),
-            false => held_record(current.registry.as_ref(), &event.record),
+            false => {
+                let stored = current.registry.as_ref().or(current.moved.as_ref());
+                held_record(stored, &event.record)
+            }
         };
         if current.needs_materialization {
             let status = MaterializationStatusRecord::pending(&event, self.now_ms);

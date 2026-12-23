@@ -7,12 +7,13 @@ use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTa
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::handle::Handle;
-use aruna_core::metadata::{MetadataEventPayload, MetadataLifecycleRecord};
+use aruna_core::metadata::{MetadataBatchSource, MetadataEventPayload, MetadataLifecycleRecord};
 use aruna_core::storage_entries::{create_event_entry, pending_projection_key};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::persistent_id::PersistentIdRevision;
 use aruna_core::structs::placement::record::{PlacementRef, PlacementStrategy};
 use aruna_core::task::TaskKey;
+use aruna_core::testing::batch_payload;
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::{read_value, run_between, test_context, write_entries};
@@ -728,6 +729,42 @@ async fn announced_mapping(
             .is_some_and(MetadataEventRecord::is_create)
     );
     lifecycle.mapping().cloned()
+}
+
+// A node that comes back to a shard still has the graph of the entry it moved aside, so an update
+// that opens the document waits for its own graph; without such an entry there is no old graph.
+#[tokio::test]
+async fn update_minds_aside() {
+    for aside in [true, false] {
+        let storage = MemoryStorage::open();
+        let mut event = create_event();
+        event.record.placement = PlacementRef {
+            strategy_id: Ulid::from_parts(9, 9),
+            shard: 4,
+        };
+        let mut left = event.record.clone();
+        left.public = false;
+        event.event_id = Ulid::generate();
+        event.record.last_event_id = event.event_id;
+        event.record.updated_at_ms += 1;
+        event.payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
+            jsonld: "{}".to_string(),
+        });
+        assert!(!event.is_create());
+        let key = left_record_key(&left.placement, left.document_id);
+        let value = ByteView::from(postcard::to_allocvec(&left).unwrap());
+        if aside {
+            write_entries(&storage, vec![(LEFT_RECORD_KEYSPACE, key, value)]).await;
+        }
+        let context = test_context(storage.clone());
+        project_create_event(&context, event.clone(), Some(node(2)))
+            .await
+            .expect("projection succeeds");
+        let row = metadata_document_key(event.record.document_id).to_vec();
+        let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, row).await;
+        let row: MetadataRegistryRecord = postcard::from_bytes(&row.expect("a row")).unwrap();
+        assert_eq!((row.public, row.last_event_id), (!aside, event.event_id));
+    }
 }
 
 // The holders refuse a create with the persistent id of another author, so only the author's
