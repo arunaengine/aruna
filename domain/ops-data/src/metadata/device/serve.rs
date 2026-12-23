@@ -580,7 +580,7 @@ impl Operation for ReadGraphOperation {
                 MetadataEvent::GraphSnapshotResult { snapshot, .. } => {
                     self.snapshot = Some(*snapshot);
                     self.step = GraphStep::Raw;
-                    let raw = RawDisplayOperation::new(self.document_id);
+                    let raw = RawDisplayOperation::of_record(self.record()?);
                     Ok(Next::Call(IoCall::child(raw)))
                 }
                 other => {
@@ -850,7 +850,7 @@ impl DeviceBatchOperation {
     fn update(&mut self) -> BatchTurn {
         let (node_id, realm_id) = node_ids(self.ids)?;
         let record = self.record()?;
-        let (group_id, public) = (record.group_id, record.public);
+        let group_id = record.group_id;
         let user_id = self.auth.as_ref().ok_or(IoError::Unfinished)?.user_id;
         let placeholder = MetadataTransportMessage::Reject(String::new());
         let MetadataTransportMessage::ForwardApplyBatch {
@@ -870,7 +870,7 @@ impl DeviceBatchOperation {
             },
             group_id,
             document_id,
-            public,
+            public: None,
             mutation: UpdateDocumentMutation::ApplyBatch { batch, authored },
             expected_revision: None,
         });

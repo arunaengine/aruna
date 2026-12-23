@@ -208,7 +208,7 @@ impl RouteUpdateOperation {
             actor: self.actor.clone(),
             group_id: record.group_id,
             document_id: self.document_id,
-            public: update.public.unwrap_or(record.public),
+            public: update.public,
             mutation: update.mutation.clone(),
             expected_revision: update.expected_revision,
         })

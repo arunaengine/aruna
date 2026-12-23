@@ -17,9 +17,9 @@ use aruna_core::keyspaces::{
     MATERIALIZATION_STATUS_KEYSPACE, NODE_STATE_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
 };
 use aruna_core::metadata::{
-    GraphLifecycleRecord, MaterializationStatusRecord, MetadataEffect, MetadataError,
-    MetadataEvent, MetadataEventPayload, MetadataEventRecord, MetadataLifecycleRecord,
-    MetadataMaterializationRecord,
+    GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataEffect,
+    MetadataError, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
+    MetadataLifecycleRecord, MetadataMaterializationRecord,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::fence::WriteFence;
@@ -46,7 +46,7 @@ use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::owned_events::{Owned, OwnedEventsOperation};
 use crate::metadata::record_reads::DocumentRecordOperation;
 use crate::metadata::repository::{
-    create_materialization_entries, create_outbox_entries, create_outbox_record,
+    create_materialization_entries, create_outbox_entries, create_outbox_record, held_record,
     registry_outbox_record, schedule_materialization, schedule_projection,
 };
 use aruna_core::errors::StorageReadError;
@@ -1010,11 +1010,15 @@ impl ProjectEventsOperation {
             })
             .flatten();
         let audit = audit_record(&event, message.as_deref());
+        let record = match self.has_graph(&event) {
+            true => event.record.clone(),
+            false => held_record(current.registry.as_ref(), &event.record),
+        };
         if current.needs_materialization {
             let status = MaterializationStatusRecord::pending(&event, self.now_ms);
             let job = MetadataMaterializationRecord::new(&event, self.now_ms);
             self.writes.extend(create_materialization_entries(
-                &event.record,
+                &record,
                 &audit,
                 event.event_id,
                 outbox.as_ref(),
@@ -1025,7 +1029,7 @@ impl ProjectEventsOperation {
             self.status_cache.insert(document_id, Some(status));
         } else {
             self.writes.extend(create_outbox_entries(
-                &event.record,
+                &record,
                 &audit,
                 event.event_id,
                 outbox.as_ref(),
@@ -1047,10 +1051,18 @@ impl ProjectEventsOperation {
             )?);
         }
         self.registry_cache
-            .insert(document_id, Some(event.record.clone()));
-        self.projected_records.push(event.record);
+            .insert(document_id, Some(record.clone()));
+        self.projected_records.push(record);
         self.projected = self.projected.saturating_add(1);
         Ok(Flow::EventDone)
+    }
+
+    /// Whether the graph shows exactly this event, so its readers need not wait for it.
+    fn has_graph(&self, event: &MetadataEventRecord) -> bool {
+        let status = self.status_cache.get(&event.record.document_id);
+        status.and_then(Option::as_ref).is_some_and(|status| {
+            status.event_id == event.event_id && status.state == MaterializationState::Materialized
+        })
     }
 
     fn plan_tail(&mut self) {

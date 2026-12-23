@@ -5,44 +5,48 @@
 use super::super::raw_events::RawReadError;
 use super::super::raw_revision::{PrepareRawOperation, RawEventPlan, RawStateCache};
 use super::due_scan::{
-    DueJobs, DueJobsOperation, JobsExistOperation, PruneJobsOperation, StaleJob, global_row,
+    DueJobs, DueJobsOperation, JobsExistOperation, PruneJobsOperation, ScannedJobs, StaleJob,
+    global_row,
 };
 use super::job_apply::{
     JobStage, MaterializationJobOperation, MaterializedCreateEvent, OlderJobOperation,
-    graph_materialization_effect, materialization_failure_status, materialization_success_status,
+    StagedAnswer, StagedJob, StagedRaw, graph_materialization_effect,
+    materialization_failure_status, materialization_success_status,
 };
 use super::parked_requeue::{RequeueJobOperation, RequeueParkedOperation};
 use super::tests::create_event;
 use super::{
     CommitFinishOperation, CompletedMaterializationJob, FinishedMaterializationJob, GroupJobs,
-    GroupJobsOperation, JobGroupOperation, MATERIALIZATION_PAGE_SIZE,
-    MaterializationBatchOperation, MaterializationGroupOutcome, MaterializationTurn,
-    MetadataDrainResult, MetadataMaterializationError, NextTimerOperation,
-    ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, event_read, graph_call, sidecar_read,
-    status_read,
+    GroupJobsOperation, JobGroupOperation, JobMode, JobSetOperation, MATERIALIZATION_PAGE_SIZE,
+    MaterializationBatchOperation, MaterializationGroupOutcome, MaterializationTurn, Member,
+    MetadataDrainResult, MetadataMaterializationError, NextTimerOperation, Opened,
+    ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, SetOutcome, SetPart, ask_store, event_read,
+    finished_document_id, graph_call, lifecycle_read, record_read, sidecar_read, status_read,
 };
-use crate::metadata::graph_deleted::GraphDeletedError;
 use crate::metadata::raw_events::RawRevisionState;
 use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
+use aruna_core::effects::{Effect, GroupForm};
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, GroupEvent, GroupResult};
-use aruna_core::git::{CaptureMark, GitNode, schedule_capture_drain};
+use aruna_core::git::{CaptureMark, GitAnswer, GitNode, schedule_capture_drain};
 use aruna_core::keyspaces::{
-    CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
-    MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, RAW_REVISION_KEYSPACE,
+    CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_JOB_KEYSPACE, IRI_INDEX_KEYSPACE,
+    MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, RAW_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::{
-    DeadLetterRecord, MaterializationState, MaterializationStatusRecord, MetadataBatch,
-    MetadataEffect, MetadataEvent, MetadataEventRecord, MetadataMaterializationRecord,
-    MetadataRawRevision,
+    DeadLetterRecord, GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord,
+    MetadataBatch, MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload,
+    MetadataEventRecord, MetadataMaterializationRecord, MetadataRawRevision,
 };
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::repository::link::schedule_drain;
+use aruna_core::repository::link::{link_change_entry, schedule_drain};
 use aruna_core::rows::HeldChange;
 use aruna_core::rows::SettleRowsOperation;
 use aruna_core::storage_entries::{
     capture_key, create_event_entry, dead_letter_entry, dead_letter_key, document_job_entry,
-    document_job_key, document_job_prefix, materialization_job_key, materialization_status_entry,
+    document_job_key, document_job_prefix, graph_lifecycle_entry, materialization_job_key,
+    materialization_status_entry,
 };
 use aruna_core::task::{TaskEvent, TaskKey};
 use aruna_core::types::{Key, Value};
@@ -157,6 +161,19 @@ fn scan_finds_due() {
         done,
         Ok(Next::Done((vec![(job_key(), job(1))], false, None)))
     );
+}
+
+// Documents that a set works on keep their jobs, and the scan reads nothing for them.
+#[test]
+fn scan_skips_documents() {
+    let ((taken_key, taken), (free_key, free)) = (document_job(1, 1), document_job(2, 1));
+    let mut scan = DueJobsOperation::new(10, 4).skipping([taken.document_id].into());
+    scan.first().unwrap();
+    let rows = [taken_key, free_key].map(|key| (Key::from(key), Value::from(Vec::new())));
+    let rows = rows.to_vec();
+    let sidecars = scan.next(IoResult::Page { rows, next: None });
+    let read = vec![sidecar_read(free.document_id, free.event_id)];
+    same_call(sidecars, Ok(Next::Call(IoCall::Read(read))));
 }
 
 #[test]
@@ -275,6 +292,11 @@ fn job_run(status: Option<MaterializationStatusRecord>) -> MaterializationJobOpe
     run
 }
 
+/// The answer to the first read of a job: its event, no registry row and no deletion.
+fn found_event() -> IoResult {
+    IoResult::Values(vec![Some(event_row()), None, None])
+}
+
 fn processed(
     turn: MaterializationTurn<ProcessedMaterializationJob>,
 ) -> ProcessedMaterializationJob {
@@ -288,9 +310,13 @@ fn processed(
 fn missing_event_settles() {
     let (document_id, event_id) = ids();
     let mut run = job_run(None);
-    let read = vec![event_read(document_id, event_id)];
+    let read = vec![
+        event_read(document_id, event_id),
+        record_read(document_id),
+        lifecycle_read(document_id),
+    ];
     assert_eq!(run.first(), Ok(Next::Call(IoCall::Read(read))));
-    let processed = processed(run.next(IoResult::Values(vec![None])));
+    let processed = processed(run.next(IoResult::Values(vec![None, None, None])));
     let settled = CompletedMaterializationJob::without_rows(job_key(), sidecar_key(), None);
     let finished = FinishedMaterializationJob::Completed(settled);
     assert_eq!(processed.finished, Some(finished));
@@ -302,10 +328,17 @@ fn missing_event_settles() {
 fn deleted_graph_fails() {
     let mut run = job_run(None);
     run.first().unwrap();
-    assert!(is_child(
-        &run.next(IoResult::Values(vec![Some(event_row())]))
-    ));
-    let processed = processed(run.next(child(Ok::<bool, GraphDeletedError>(true))));
+    let record = event().record;
+    let deleted = GraphLifecycleRecord::deleted(
+        record.graph_iri,
+        record.realm_id,
+        record.group_id,
+        record.document_id,
+        2,
+    );
+    let deleted = graph_lifecycle_entry(&deleted).unwrap().2;
+    let read = IoResult::Values(vec![Some(event_row()), None, Some(deleted)]);
+    let processed = processed(run.next(read));
     let Some(FinishedMaterializationJob::Completed(completed)) = processed.finished else {
         panic!("expected a completed job");
     };
@@ -318,8 +351,7 @@ fn deleted_graph_fails() {
 fn prepare_failure_reschedules() {
     let mut run = job_run(None);
     run.first().unwrap();
-    run.next(IoResult::Values(vec![Some(event_row())])).unwrap();
-    let prepare = run.next(child(Ok::<bool, GraphDeletedError>(false)));
+    let prepare = run.next(found_event());
     assert!(is_child(&prepare));
     let failure = RawReadError::UnexpectedEvent("raw".to_string());
     let processed = processed(run.next(child(Err::<RawEventPlan, _>(failure))));
@@ -338,7 +370,7 @@ fn advanced_retry_removed() {
     };
     let mut run = job_run(Some(status));
     run.first().unwrap();
-    let removed = run.next(IoResult::Values(vec![Some(event_row())]));
+    let removed = run.next(found_event());
     let delete = vec![global_row(job_key())];
     assert_eq!(removed, Ok(Next::Call(IoCall::Delete(delete))));
     let processed = processed(run.next(IoResult::Done));
@@ -421,7 +453,7 @@ fn commit_writes_first() {
         commit.next(IoResult::Done),
         Ok(Next::Call(IoCall::Delete(_)))
     ));
-    assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(())));
+    assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(Vec::new())));
     let conflict = Error::from(IoError::Conflict);
     assert!(CommitFinishOperation::is_conflict(&conflict));
 }
@@ -568,6 +600,23 @@ fn finish_readies_mark() {
     assert!(deletes.contains(&hold()));
 }
 
+// The new status and the change row for the link queue are one write.
+#[test]
+fn link_learns_change() {
+    let mut done = CompletedMaterializationJob::without_rows(job_key(), sidecar_key(), None);
+    done.status = Some(materialization_success_status(&job(1), &event(), None, 50));
+    let mut commit = CommitFinishOperation::new(vec![FinishedMaterializationJob::Completed(done)]);
+    commit.stamp(7);
+    commit.first().unwrap();
+    let written = commit.next(IoResult::Values(vec![None]));
+    let Ok(Next::Call(IoCall::Write(writes))) = written else {
+        panic!("expected the finish writes, got {written:?}");
+    };
+    assert!(writes.contains(&link_change_entry(ids().0, 7)));
+    let status = |(space, _, _): &(&'static str, _, _)| *space == MATERIALIZATION_STATUS_KEYSPACE;
+    assert!(writes.iter().any(status));
+}
+
 fn hold() -> (&'static str, Key) {
     (MATERIALIZATION_CAPTURE_KEYSPACE, Key::from(sidecar_key()))
 }
@@ -664,32 +713,164 @@ fn batch_empty_queue() {
     assert_eq!(result.next_due_after, Some(Duration::from_millis(300)));
 }
 
-fn group_answer(outcome: MaterializationGroupOutcome) -> IoResult {
+fn document_job(number: u64, due_at_ms: u64) -> (Vec<u8>, MetadataMaterializationRecord) {
+    let job = MetadataMaterializationRecord {
+        document_id: Ulid::from_parts(number, 1),
+        ..job(due_at_ms)
+    };
+    (materialization_job_key(&job).to_vec(), job)
+}
+
+/// A drain of `sets` places whose first scan found the due `jobs`, up to its first sets.
+fn draining(
+    sets: usize,
+    jobs: ScannedJobs,
+) -> (
+    MaterializationBatchOperation,
+    MaterializationTurn<MetadataDrainResult>,
+) {
+    let mut batch = MaterializationBatchOperation::new(GitNode::default(), sets, true);
+    batch.stamp(100);
+    batch.first().unwrap();
+    let document_id = jobs[0].1.document_id;
+    let scanned: DueJobs = (jobs, false, None);
+    let asked = batch.next(child(Ok::<_, Error>(scanned)));
+    assert_eq!(asked, Ok(Next::Call(ask_store(document_id))));
+    let none = GitAnswer::Failed("no store".to_string());
+    let turn = batch.next(IoResult::Event(Box::new(Event::Git(Box::new(none)))));
+    assert!(!batch.mode.captures, "nobody takes captures here");
+    (batch, turn)
+}
+
+/// The effects a turn adds to the window.
+fn added(turn: MaterializationTurn<MetadataDrainResult>) -> Vec<Effect> {
+    match turn {
+        Ok(Next::Call(IoCall::Group(group))) if group.form == GroupForm::Tasks => group.members,
+        other => panic!("expected window members, got {other:?}"),
+    }
+}
+
+fn member<T>(index: usize, outcome: T) -> IoResult
+where
+    T: Send + std::fmt::Debug + PartialEq + 'static,
+{
     let outcome = Event::Child(ChildOutcome::new(Ok::<_, Error>(outcome)));
-    IoResult::Group(GroupEvent::Finished {
-        results: vec![GroupResult::Done(Box::new(outcome))],
+    IoResult::Group(GroupEvent::Member {
+        index,
+        result: GroupResult::Done(Box::new(outcome)),
     })
 }
 
-// Walks a drain of one completed job to its finish commit.
-fn finishing() -> MaterializationBatchOperation {
-    let mut batch = MaterializationBatchOperation::new(GitNode::default(), 2, true);
-    batch.stamp(100);
-    batch.first().unwrap();
-    let scanned: DueJobs = (vec![(job_key(), job(1))], false, None);
-    let groups = batch.next(child(Ok::<_, Error>(scanned)));
-    let Ok(Next::Call(IoCall::Group(group))) = groups else {
-        panic!("expected the job groups, got {groups:?}");
-    };
-    assert_eq!((group.members.len(), group.limit), (1, 2));
-    let completed = CompletedMaterializationJob::without_rows(job_key(), sidecar_key(), None);
-    let outcome = MaterializationGroupOutcome {
-        finished: vec![FinishedMaterializationJob::Completed(completed)],
+fn done_set() -> SetOutcome {
+    SetOutcome {
         processed: 1,
-        ..MaterializationGroupOutcome::default()
-    };
-    assert!(is_child(&batch.next(group_answer(outcome))));
+        ..SetOutcome::default()
+    }
+}
+
+fn nothing_due() -> DueJobs {
+    (Vec::new(), false, None)
+}
+
+// Walks a drain of one due document to the end of its sets.
+fn finishing() -> MaterializationBatchOperation {
+    let (mut batch, turn) = draining(2, vec![(job_key(), job(1))]);
+    // The second member looks for others while the set runs.
+    assert_eq!(added(turn).len(), 2);
+    assert_eq!(added(batch.next(member(0, done_set()))).len(), 0);
+    let pause = IoResult::Group(GroupEvent::Member {
+        index: 1,
+        result: GroupResult::Done(Box::new(Event::Delayed)),
+    });
+    assert_eq!(added(batch.next(pause)).len(), 1);
+    assert_eq!(added(batch.next(member(2, nothing_due()))).len(), 0);
     batch
+}
+
+/// The documents of the open sets, each at most once.
+fn open_documents(batch: &MaterializationBatchOperation) -> Vec<Vec<Ulid>> {
+    let sets = batch
+        .members
+        .iter()
+        .flatten()
+        .filter_map(|open| match open {
+            Member::Set { documents, .. } => Some(documents.clone()),
+            _ => None,
+        });
+    let sets: Vec<_> = sets.collect();
+    let all: Vec<_> = sets.iter().flatten().collect();
+    let distinct: std::collections::BTreeSet<_> = all.iter().collect();
+    assert_eq!(distinct.len(), all.len(), "a document is in two sets");
+    sets
+}
+
+// The waiting documents are shared by the free places, and a set that ends makes room for the
+// next one while the others still run.
+#[test]
+fn sets_run_beside() {
+    let jobs = (1..=5).map(|number| document_job(number, 1)).collect();
+    let (mut batch, turn) = draining(2, jobs);
+    assert_eq!(added(turn).len(), 3);
+    let sizes = |batch: &MaterializationBatchOperation| -> Vec<usize> {
+        open_documents(batch).iter().map(Vec::len).collect()
+    };
+    assert_eq!(sizes(&batch), [3, 2]);
+    assert_eq!(batch.held.len(), 5);
+
+    // The first set takes long. Others arrive, and every scan passes over its documents.
+    added(batch.next(member(1, done_set())));
+    batch.stamp(10_000);
+    let pause = IoResult::Group(GroupEvent::Member {
+        index: 2,
+        result: GroupResult::Done(Box::new(Event::Delayed)),
+    });
+    let scans = added(batch.next(pause));
+    assert_eq!(scans.len(), 1);
+    assert_eq!(batch.members[3], Some(Member::Scan));
+    let arrived: DueJobs = (vec![document_job(4, 2), document_job(9, 2)], false, None);
+    added(batch.next(member(3, arrived)));
+    assert_eq!(sizes(&batch), [3, 2]);
+
+    // Without a slow set the run ends after a while, and says that more is due.
+    batch.next(member(0, done_set())).unwrap();
+    added(batch.next(member(4, done_set())));
+    assert_eq!(sizes(&batch), [0; 0]);
+    assert!(batch.is_ending() && batch.unread);
+}
+
+// The further jobs of a document take the next free place without waiting for a scan.
+#[test]
+fn rest_runs_next() {
+    let further = |event| {
+        let (_, job) = document_job(1, 1);
+        let event_id = Ulid::from_parts(event, 1);
+        let job = MetadataMaterializationRecord { event_id, ..job };
+        (materialization_job_key(&job).to_vec(), job)
+    };
+    let (mut batch, _) = draining(1, vec![further(1), further(2), document_job(2, 1)]);
+    let outcome = SetOutcome {
+        rest: vec![vec![further(2)]],
+        ..done_set()
+    };
+    added(batch.next(member(0, outcome)));
+    assert_eq!(open_documents(&batch), [[Ulid::from_parts(1, 1)]]);
+}
+
+// A document no set could go on with is left alone until the next run.
+#[test]
+fn stuck_document_waits() {
+    let (mut batch, _) = draining(1, vec![document_job(1, 1), document_job(2, 1)]);
+    let outcome = SetOutcome {
+        stuck: vec![Ulid::from_parts(1, 1)],
+        ..done_set()
+    };
+    batch.next(member(0, outcome)).unwrap();
+    assert_eq!(batch.scan().skipped, [Ulid::from_parts(1, 1)].into());
+    batch.unread = false;
+    let turn = batch.next(IoResult::Group(GroupEvent::Closed));
+    let armed = armed(&mut batch, turn);
+    let result = drain_result(batch.next(armed));
+    assert!(result.has_more_due, "the document is still due");
 }
 
 fn scheduled(key: TaskKey) -> IoResult {
@@ -717,7 +898,7 @@ fn armed(
 #[test]
 fn batch_arms_drains() {
     let mut batch = finishing();
-    let turn = batch.next(child(Ok::<(), Error>(())));
+    let turn = batch.next(IoResult::Group(GroupEvent::Closed));
     let armed = armed(&mut batch, turn);
     let result = drain_result(batch.next(armed));
     assert_eq!(result.processed, 1);
@@ -726,17 +907,297 @@ fn batch_arms_drains() {
 
 #[test]
 fn batch_reports_failure() {
-    let mut batch = MaterializationBatchOperation::new(GitNode::default(), 2, true);
-    batch.first().unwrap();
-    let scanned: DueJobs = (vec![(job_key(), job(1))], false, None);
-    batch.next(child(Ok::<_, Error>(scanned))).unwrap();
+    let (mut batch, _) = draining(2, vec![(job_key(), job(1))]);
     let failure = || Error::Storage(StorageError::Timeout);
-    let outcome = MaterializationGroupOutcome {
+    let outcome = SetOutcome {
         error: Some(failure()),
-        ..MaterializationGroupOutcome::default()
+        ..SetOutcome::default()
     };
-    let failed = batch.next(group_answer(outcome));
+    batch.next(member(0, outcome)).unwrap();
+    let failed = batch.next(IoResult::Group(GroupEvent::Closed));
     assert_eq!(failed.map(|_| ()), Err(failure()));
+}
+
+/// A staged job of each document from 1 on.
+fn staged_jobs(count: u64) -> Vec<StagedJob> {
+    let staged = (1..=count).map(|number| {
+        let (job_key, job) = document_job(number, 1);
+        StagedJob {
+            job_key,
+            event: create_event(job.document_id, job.event_id, "staged"),
+            job,
+            raw: StagedRaw::Known {
+                revision: None,
+                rebuild: false,
+                state_write: materialized(None).raw_state_write,
+            },
+            first: true,
+            row: None,
+            opens: false,
+            captures: false,
+        }
+    });
+    staged.collect()
+}
+
+/// A set whose documents are prepared, up to its first commit.
+fn committing_set(jobs: Vec<StagedJob>) -> JobSetOperation {
+    let documents = (jobs.iter()).map(|job| vec![(job.job_key.clone(), job.job.clone())]);
+    let mode = JobMode {
+        captures: false,
+        stages: true,
+    };
+    let mut set = JobSetOperation::new(documents.collect(), GitNode::default(), (mode, 1));
+    set.stamp(5);
+    assert!(matches!(set.first(), Ok(Next::Call(IoCall::Group(_)))));
+    let results = jobs.into_iter().map(|job| {
+        let outcome = MaterializationGroupOutcome {
+            staged: Some(job),
+            processed: 1,
+            ..MaterializationGroupOutcome::default()
+        };
+        GroupResult::Done(Box::new(Event::Child(ChildOutcome::new(Ok::<_, Error>(
+            outcome,
+        )))))
+    });
+    let results = results.collect();
+    let prepared = IoResult::Group(GroupEvent::Finished { results });
+    assert!(is_child(&set.next(prepared)));
+    set
+}
+
+/// The numbers of the documents the running commit stages and of those it only finishes.
+fn part_of(set: &JobSetOperation) -> (Vec<u64>, Vec<u64>) {
+    let staged = (set.committing.staged.iter()).map(|job| job.job.document_id.timestamp_ms());
+    let finished = (set.committing.finished.iter())
+        .map(|finished| finished_document_id(finished).timestamp_ms());
+    (staged.collect(), finished.collect())
+}
+
+fn failed_commit(error: Error) -> IoResult {
+    child(Err::<Opened, _>(error))
+}
+
+// A failure that drops all graphs of a set is pinned on the document it names, or found by
+// halving. Only that document fails, and the others are committed.
+#[test]
+fn refused_set_splits() {
+    let jobs = staged_jobs(4);
+    let refused = |graph_iri: Option<String>| Error::SetRefused {
+        graph_iri,
+        error: MetadataError::Backend("half a change".to_string()),
+    };
+    let blamed = jobs[2].event.record.graph_iri.clone();
+    let mut set = committing_set(jobs);
+    assert_eq!(part_of(&set), (vec![1, 2, 3, 4], vec![]));
+    set.next(failed_commit(refused(Some(blamed.clone()))))
+        .unwrap();
+    assert_eq!(part_of(&set), (vec![1, 2, 4], vec![]));
+    set.next(failed_commit(refused(None))).unwrap();
+    assert_eq!(part_of(&set), (vec![1], vec![]));
+    set.next(child(Ok::<Opened, Error>(Vec::new()))).unwrap();
+    assert_eq!(part_of(&set), (vec![2, 4], vec![]));
+    set.next(child(Ok::<Opened, Error>(Vec::new()))).unwrap();
+    assert_eq!(part_of(&set), (vec![3], vec![]));
+    set.next(failed_commit(refused(Some(blamed)))).unwrap();
+    assert_eq!(part_of(&set), (vec![], vec![3]));
+    assert!(matches!(
+        set.committing.finished[..],
+        [FinishedMaterializationJob::Rescheduled { .. }]
+    ));
+    let Ok(Next::Done(outcome)) = set.next(child(Ok::<Opened, Error>(Vec::new()))) else {
+        panic!("the set ends");
+    };
+    assert_eq!((outcome.processed, outcome.error), (4, None));
+}
+
+// Without a graph store no document is to blame, so all of them wait and none is tried alone.
+#[test]
+fn missing_store_defers() {
+    let mut set = committing_set(staged_jobs(3));
+    let missing = Error::SetRefused {
+        graph_iri: None,
+        error: MetadataError::HandleMissing,
+    };
+    set.next(failed_commit(missing)).unwrap();
+    assert_eq!(part_of(&set), (vec![], vec![1, 2, 3]));
+    let deferred = |job: &FinishedMaterializationJob| matches!(job, FinishedMaterializationJob::Rescheduled { status, .. } if status.failures == 0);
+    assert!(set.committing.finished.iter().all(deferred));
+}
+
+// A document that was deleted leaves the set, one that needs calls outside the commit changes its
+// graph on its own, and a storage failure keeps every job of the part for a later run.
+#[test]
+fn set_leaves_documents() {
+    let document = |number| Ulid::from_parts(number, 1);
+    let mut set = committing_set(staged_jobs(4));
+    let moved = Error::DocumentsMoved(vec![document(2)]);
+    set.next(failed_commit(moved)).unwrap();
+    assert_eq!(part_of(&set), (vec![1, 3, 4], vec![]));
+    let alone = Error::DocumentsAlone(vec![document(4)]);
+    set.next(failed_commit(alone)).unwrap();
+    assert_eq!(part_of(&set), (vec![1, 3], vec![]));
+    let alone = set.next(child(Ok::<Opened, Error>(Vec::new())));
+    let Ok(Next::Call(IoCall::Group(alone))) = alone else {
+        panic!("the document runs again alone, not {alone:?}");
+    };
+    assert_eq!(alone.members.len(), 1);
+    assert!(!set.mode.stages);
+
+    let mut set = committing_set(staged_jobs(2));
+    let failure = || Error::Storage(StorageError::Timeout);
+    let Ok(Next::Done(outcome)) = set.next(failed_commit(failure())) else {
+        panic!("the set ends");
+    };
+    assert_eq!(outcome.stuck, [document(1), document(2)]);
+    assert_eq!(outcome.error, Some(failure()));
+}
+
+// The commit of a set starts with its graphs. A refused one fails with the rows of the others,
+// and a graph that was deleted meanwhile must not come back.
+#[test]
+fn staged_commit_guards() {
+    let staged = staged_jobs(2);
+    let graph_iri = |job: &StagedJob| job.event.record.graph_iri.clone();
+    let created = MetadataEvent::CreateCrateResult {
+        graph_iri: graph_iri(&staged[0]),
+        batch: MetadataBatch {
+            graph_iri: graph_iri(&staged[0]),
+            actor: [1; 32],
+            counter: 1,
+            base_clock: craqle::VectorClock::default(),
+            ops: Vec::new(),
+            timestamp_millis: 1,
+        },
+    };
+    let references = MetadataEvent::IriReferences {
+        references: vec![("s".to_string(), "p".to_string(), "o".to_string())],
+    };
+    let refused = || MetadataEvent::Error {
+        graph_iri: Some(graph_iri(&staged[1])),
+        error: MetadataError::InvalidInput("broken".to_string()),
+    };
+    let documents = [staged[0].job.document_id, staged[1].job.document_id];
+    for deleted in [false, true] {
+        let part = SetPart {
+            finished: Vec::new(),
+            staged: staged.clone(),
+        };
+        let mut commit = CommitFinishOperation::of_part(&part, GitNode::default());
+        let Ok(Next::Call(IoCall::Effect(stage))) = commit.first() else {
+            panic!("the graphs are staged first");
+        };
+        let Effect::Metadata(MetadataEffect::StageGraphs { changes, .. }) = *stage else {
+            panic!("the graphs are staged first");
+        };
+        assert_eq!(changes.len(), 4);
+        let answers = vec![created.clone(), references.clone(), refused(), refused()];
+        let answers = MetadataEvent::GraphsStaged {
+            txn_id: Ulid::from_parts(9, 9),
+            answers,
+        };
+        let read = commit.next(IoResult::Event(Box::new(Event::Metadata(answers))));
+        let reads = vec![
+            lifecycle_read(documents[0]),
+            status_read(documents[0]),
+            status_read(documents[1]),
+        ];
+        assert_eq!(read, Ok(Next::Call(IoCall::Read(reads))));
+        let record = &staged[0].event.record;
+        let tombstone = GraphLifecycleRecord::deleted(
+            record.graph_iri.clone(),
+            record.realm_id,
+            record.group_id,
+            record.document_id,
+            2,
+        );
+        let tombstone = graph_lifecycle_entry(&tombstone).unwrap().2;
+        let turn = commit.next(IoResult::Values(vec![
+            deleted.then_some(tombstone),
+            None,
+            None,
+        ]));
+        if deleted {
+            assert_eq!(turn, Err(Error::DocumentsMoved(vec![documents[0]])));
+            continue;
+        }
+        let Ok(Next::Call(IoCall::Write(writes))) = turn else {
+            panic!("expected the finish writes, got {turn:?}");
+        };
+        let states: Vec<_> = (writes.iter())
+            .filter(|(space, _, _)| *space == MATERIALIZATION_STATUS_KEYSPACE)
+            .map(|(_, _, value)| postcard::from_bytes::<MaterializationStatusRecord>(value))
+            .map(|status| status.unwrap().state)
+            .collect();
+        let failed = MaterializationState::Failed;
+        assert_eq!(states, [failed, MaterializationState::Materialized]);
+        let space = IRI_INDEX_KEYSPACE;
+        assert_eq!(writes.iter().filter(|row| row.0 == space).count(), 1);
+    }
+}
+
+// A merge brings the readers of its event, and the merged graph is its raw revision. A graph
+// without a raw revision is exported only for a Git snapshot.
+#[test]
+fn staged_job_asks() {
+    let mut job = staged_jobs(1).remove(0);
+    let kinds = |job: &StagedJob| -> Vec<&'static str> {
+        let changes = job.changes();
+        assert_eq!(changes.len(), job.asked().0);
+        changes.iter().map(MetadataEffect::kind).collect()
+    };
+    let (create, read) = ("create_crate", "iri_references");
+    assert_eq!(kinds(&job), [create, read]);
+    job.captures = true;
+    assert_eq!(kinds(&job), [create, "export_rocrate", read]);
+    job.captures = false;
+    job.raw = StagedRaw::Merge(RawStateCache::default());
+    job.event.payload = MetadataEventPayload::Checkpoint { snapshot: None };
+    let merge = [
+        "set_graph_policy",
+        "install_snapshot",
+        "export_rocrate",
+        read,
+    ];
+    assert_eq!(kinds(&job), merge);
+}
+
+// A merge whose readers were refused must not leave its quads in the commit that fails the job.
+#[test]
+fn half_refused_alone() {
+    let mut job = staged_jobs(1).remove(0);
+    let document_id = job.job.document_id;
+    job.raw = StagedRaw::Merge(RawStateCache::of(None));
+    let graph_iri = job.event.record.graph_iri.clone();
+    let export = MetadataEvent::RoCrateExportResult {
+        graph_iri: graph_iri.clone(),
+        jsonld: "{\"@context\": \"https://w3id.org/ro/crate/1.2/context\", \"@graph\": []}".into(),
+    };
+    let references = Vec::new();
+    let read = MetadataEvent::IriReferences { references };
+    let answered = |policy: &MetadataEvent, merge: &MetadataEvent| {
+        let answers = [policy, merge, &export, &read].map(MetadataEvent::clone);
+        job.clone()
+            .answered(answers.into(), (&GitNode::default(), 1))
+    };
+    let refused = MetadataEvent::Error {
+        graph_iri: Some(graph_iri.clone()),
+        error: MetadataError::InvalidInput("refused".into()),
+    };
+    let merged = MetadataEvent::BatchMerged {
+        graph_iri: graph_iri.clone(),
+        applied: true,
+    };
+    let policy = MetadataEvent::GraphPolicySet {
+        graph_iri: graph_iri.clone(),
+    };
+    let alone = StagedAnswer::Alone(document_id);
+    assert_eq!(answered(&refused, &merged), alone);
+    assert_eq!(answered(&policy, &refused), alone);
+    let failed = answered(&refused, &refused);
+    assert!(matches!(failed, StagedAnswer::Refused(_)), "{failed:?}");
+    let stored = answered(&policy, &merged);
+    assert!(matches!(stored, StagedAnswer::Graph(_)), "{stored:?}");
 }
 
 fn dead_letter(requeue_at_ms: u64) -> DeadLetterRecord {
