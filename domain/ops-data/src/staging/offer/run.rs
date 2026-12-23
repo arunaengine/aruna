@@ -388,10 +388,17 @@ impl Operation for RegisterBucketOperation {
                     (None, None) => self.create(now),
                 }
             }
-            RegisterStep::Create => {
-                result.child::<BucketInfo, CreateBucketError>()??;
-                self.record(now)
-            }
+            // Another registration may have created the bucket meanwhile.
+            RegisterStep::Create => match result.child::<BucketInfo, CreateBucketError>()? {
+                Err(CreateBucketError::BucketAlreadyExists) => {
+                    self.step = RegisterStep::Rows;
+                    self.first()
+                }
+                created => {
+                    created?;
+                    Ok(Next::Done(()))
+                }
+            },
             // An offer that changed meanwhile, such as a withdrawn one, decides again.
             RegisterStep::Record => match result.child::<bool, IoError>()?? {
                 true => Ok(Next::Done(())),
@@ -446,7 +453,8 @@ impl RegisterBucketOperation {
             distribution: None,
         };
         self.step = RegisterStep::Create;
-        let create = CreateBucketOperation::new(self.input.bucket.clone(), info);
+        let create = CreateBucketOperation::new(self.input.bucket.clone(), info)
+            .offering(self.input.root.clone());
         Ok(Next::Call(IoCall::child(create)))
     }
 }
