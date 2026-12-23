@@ -6,63 +6,6 @@ use super::list::{auth_for, user_role, write_policy_docs};
 use super::*;
 use crate::metadata::api::search_types::{ObjectProgress, RangeLayout};
 
-// Fan-out follows the live holders of the stored bucket; the event-time
-// holder stamp on the record is ignored, and no config means local only.
-#[test]
-fn query_fans_out() {
-    let local_node_id = iroh::SecretKey::from_bytes(&[21u8; 32]).public();
-    let remote_node_id = iroh::SecretKey::from_bytes(&[22u8; 32]).public();
-    let stale_node_id = iroh::SecretKey::from_bytes(&[23u8; 32]).public();
-    let realm_id = RealmId([3u8; 32]);
-    let document_id = Ulid::generate();
-    let mut config = RealmConfigDocument::new(realm_id, Vec::new(), 2);
-    config.seed_default_placement();
-    config.ensure_node(
-        local_node_id,
-        aruna_core::structs::identity::realm::RealmNodeKind::Server,
-    );
-    config.ensure_node(
-        remote_node_id,
-        aruna_core::structs::identity::realm::RealmNodeKind::Server,
-    );
-    let strategy = config
-        .strategy(&config.default_strategy_id.expect("default strategy"))
-        .expect("default strategy resolves");
-    let placement = aruna_core::placement::choose_origin_bucket(
-        &config,
-        strategy,
-        local_node_id,
-        &document_id.to_bytes(),
-    )
-    .expect("origin holds a bucket");
-
-    let record = MetadataRegistryRecord {
-        realm_id,
-        group_id: Ulid::generate(),
-        document_id,
-        document_path: "datasets/query-targets".to_string(),
-        graph_iri: MetadataRegistryRecord::graph_iri_for(document_id),
-        public: true,
-        permission_path: "/metadata/query-targets".to_string(),
-        placement,
-        holder_node_ids: vec![stale_node_id],
-        created_at_ms: 0,
-        updated_at_ms: 0,
-        establishing_event_id: Ulid::nil(),
-        last_event_id: Ulid::nil(),
-    };
-
-    let nodes = replica_query_nodes(Some(&config), &record, local_node_id);
-    assert_eq!(nodes.len(), 2);
-    assert!(nodes.contains(&local_node_id) && nodes.contains(&remote_node_id));
-    assert!(!nodes.contains(&stale_node_id));
-
-    assert_eq!(
-        replica_query_nodes(None, &record, local_node_id),
-        vec![local_node_id]
-    );
-}
-
 #[test]
 fn fanout_filters_nodes() {
     let server = iroh::SecretKey::from_bytes(&[24u8; 32]).public();

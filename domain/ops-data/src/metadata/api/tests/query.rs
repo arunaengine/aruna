@@ -421,13 +421,18 @@ fn run_fetch(
     answer: impl Fn(&str) -> Result<MetadataQueryResults, MetadataError>,
 ) -> (Result<MetadataQueryResults, MetadataReadError>, Vec<String>) {
     let partition = Partition::Local(realm(), None);
-    let mut fetch = TieFetchOperation::new(partition, (None, query.to_string()), limit, u64::MAX);
+    let mut fetch = TieFetchOperation::new(
+        (partition, None),
+        (None, query.to_string()),
+        limit,
+        u64::MAX,
+    );
     let mut runs = Vec::new();
     fetch.stamp(0);
     let mut next = fetch.first();
     loop {
         let call = match next {
-            Ok(Next::Done(results)) => return (Ok(results), runs),
+            Ok(Next::Done((results, _))) => return (Ok(results), runs),
             Ok(Next::Call(call)) => call,
             Err(error) => return (Err(error), runs),
             Ok(_) => panic!("expected one call per step"),
