@@ -893,10 +893,9 @@ struct EventPack {
 }
 
 impl PublishRun {
-    /// Takes in an entry. Its document joins the open pack of the topic while that has room. An
-    /// admin event always goes alone and closes the pack: its origin signed it already, each one
-    /// is judged and synced on its own, and there are too few to gain anything. So the events of
-    /// a topic, and with them those of an origin, keep the order of the entries.
+    /// Takes in an entry. Its document joins the open pack of the topic while that has room, so the
+    /// events of a topic keep the order of the entries. An admin event goes alone and closes the
+    /// pack: each is signed by its origin, judged and synced by itself, and there are only few.
     fn push(&mut self, entry: PublishEntry, genesis: ::irokle::OpId) {
         let Ok((key, payload)) = &entry.event else {
             return;
