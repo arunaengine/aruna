@@ -116,19 +116,29 @@ fn missing_record_scans() {
 
 #[test]
 fn deleted_needs_acceptance() {
-    let id = Ulid::from_bytes([5; 16]);
-    let mut queued = DeletedHereOperation::new(id);
-    assert_eq!(queued.first(), Ok(Next::Call(pending_scan(id))));
-    assert_eq!(queued.next(pending(1)), Ok(Next::Done(false)));
-
-    let mut unknown = DeletedHereOperation::new(id);
-    unknown.first().unwrap();
-    let row = read_row(CREATE_ACCEPTANCE_KEYSPACE, create_acceptance_key(id));
-    assert_eq!(unknown.next(pending(0)), Ok(Next::Call(row)));
-    assert_eq!(
-        unknown.next(IoResult::Values(vec![None])),
-        Ok(Next::Done(false))
-    );
+    let (config, id, holder, _) = fixture();
+    let row = record(&config, id, holder);
+    let accepted = crate::metadata::raw_revision::tests::test_event(Ulid::from_bytes([4; 16]), 1);
+    let accepted: Value = postcard::to_allocvec(&accepted).unwrap().into();
+    let stored: Value = postcard::to_allocvec(&row).unwrap().into();
+    let landed = UnprojectedDocument::Landed(Box::new(row));
+    for (rows, stored, accepted, expected) in [
+        (1, None, Some(&accepted), UnprojectedDocument::Pending),
+        (0, None, Some(&accepted), UnprojectedDocument::Deleted),
+        (0, None, None, UnprojectedDocument::Unknown),
+        (1, Some(&stored), Some(&accepted), landed.clone()),
+        (0, Some(&stored), Some(&accepted), landed),
+    ] {
+        let mut operation = UnprojectedOperation::new(id);
+        assert_eq!(operation.transaction(), TransactionMode::ReadSnapshot);
+        assert_eq!(operation.first(), Ok(Next::Call(pending_scan(id))));
+        assert_eq!(
+            operation.next(pending(rows)),
+            Ok(Next::Call(create_rows(id)))
+        );
+        let read = IoResult::Values(vec![stored.cloned(), accepted.cloned()]);
+        assert_eq!(operation.next(read), Ok(Next::Done(expected)));
+    }
 }
 
 #[test]

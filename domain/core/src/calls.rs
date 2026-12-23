@@ -16,7 +16,9 @@ use crate::effects::{
     StorageEffect, abort_effects,
 };
 use crate::errors::StorageError;
-use crate::events::{BlobEvent, Event, GroupEvent, NetEvent, StagingSourceEvent, StorageEvent};
+use crate::events::{
+    BlobEvent, Event, GroupEvent, GroupResult, NetEvent, StagingSourceEvent, StorageEvent,
+};
 use crate::keyspaces::USAGE_STATS_KEYSPACE;
 use crate::operation::{
     AfterConflict, HoldScope, Operation, SubOperation, TransactionMode, boxed_retry,
@@ -121,6 +123,25 @@ impl IoCall {
     /// Runs `effect` on the task adapter; answered by [`IoResult::task`].
     pub fn task(effect: TaskEffect) -> Self {
         Self::Effect(Box::new(Effect::Task(effect)))
+    }
+
+    /// Reads pages that do not depend on each other as one set: at most `limit` rows of each
+    /// `(space, prefix)` after the key. Answered by [`IoResult::pages`].
+    pub fn pages(asked: impl IntoIterator<Item = (KeySpace, Key, Option<Key>, usize)>) -> Self {
+        let members = asked.into_iter().map(|(key_space, prefix, after, limit)| {
+            Effect::Storage(StorageEffect::Iter {
+                key_space,
+                prefix: Some(prefix),
+                start: after.map(IterStart::After),
+                limit,
+                txn_id: None,
+            })
+        });
+        Self::Group(EffectGroup {
+            members: members.collect(),
+            limit: 1,
+            form: GroupForm::Set,
+        })
     }
 
     /// Runs `operation` as a child; its result comes back as [`IoResult::Child`].
@@ -334,6 +355,19 @@ impl IoResult {
             },
             other => Err(other.other("IoResult::Page")),
         }
+    }
+
+    /// The pages of an [`IoCall::pages`] call, in the order they were asked for.
+    pub fn pages(self) -> Result<Vec<crate::types::PageRows>, IoError> {
+        let results = match self {
+            Self::Group(GroupEvent::Finished { results }) => results,
+            other => return Err(other.other("the pages of a set")),
+        };
+        let page = |result| match result {
+            GroupResult::Done(event) => Self::Event(event).page(),
+            GroupResult::Unfinished | GroupResult::Refused => Err(IoError::Unfinished),
+        };
+        results.into_iter().map(page).collect()
     }
 
     /// The event that answered an effect or a child.
@@ -1151,7 +1185,7 @@ fn call_effect(call: IoCall, txn_id: Option<TxnId>) -> Result<(Wait, Effect), Io
         IoCall::Child(child) => return Ok((Wait::Child, Effect::SubOperation(child))),
         IoCall::Group(group) => {
             let wait = match group.form {
-                GroupForm::All { .. } => Wait::Group,
+                GroupForm::All { .. } | GroupForm::Set => Wait::Group,
                 GroupForm::Window => Wait::Window,
             };
             return Ok((wait, Effect::Group(group)));

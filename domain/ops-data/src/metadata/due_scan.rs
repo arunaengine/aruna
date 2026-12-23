@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{
-    MATERIALIZATION_PAGE_SIZE, MaterializationTurn, MetadataMaterializationError, decode_status,
-    event_read, job_superseded, logged_event, merges, sidecar_read, status_read,
+    MATERIALIZATION_BATCH_BYTES, MATERIALIZATION_PAGE_SIZE, MaterializationTurn,
+    MetadataMaterializationError, decode_status, event_read, job_superseded, logged_event, merges,
+    sidecar_read, status_read,
 };
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageError;
@@ -190,6 +191,8 @@ pub(super) struct DueJobsOperation {
     pub(super) now_ms: u64,
     pub(super) limit: usize,
     pub(super) jobs: ScannedJobs,
+    /// The bytes of the events the jobs materialize.
+    pub(super) bytes: usize,
     pub(super) candidates: VecDeque<DueCandidate>,
     pub(super) stale: Vec<StaleJob>,
     pub(super) next_due_ms: Option<u64>,
@@ -236,6 +239,7 @@ impl DueJobsOperation {
             now_ms,
             limit,
             jobs: Vec::new(),
+            bytes: 0,
             candidates: VecDeque::new(),
             stale: Vec::new(),
             next_due_ms: None,
@@ -354,13 +358,14 @@ impl DueJobsOperation {
                     drop_sidecar: true,
                 });
             } else {
-                live.push(job);
+                live.push((job, event.map_or(0, |event| event.len())));
             }
         }
-        for job in live {
+        for (job, bytes) in live {
             self.jobs
                 .push((materialization_job_key(&job).to_vec(), job));
-            if self.jobs.len() >= self.limit {
+            self.bytes = self.bytes.saturating_add(bytes);
+            if self.jobs.len() >= self.limit || self.bytes >= MATERIALIZATION_BATCH_BYTES {
                 return self.prune(true);
             }
         }

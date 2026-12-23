@@ -141,8 +141,8 @@ impl PublishBatchesOperation {
                     None => Ok(Next::Done(std::mem::take(&mut self.out))),
                 };
             };
-            // A batch sharing a topic or admin origin with the one awaiting its sync waits for that
-            // sync, so a failure there holds the later batch before it goes out.
+            // A batch sharing a topic or admin origin with a row left of the one awaiting its sync
+            // waits for that sync, so a failure there holds the later batch before it goes out.
             if let Some(before) = self
                 .awaiting
                 .take_if(|before| shares_domain(before, &batch))
@@ -469,12 +469,20 @@ fn appended_on(
     batch
 }
 
-/// Whether two sub-batches hold records of one topic or one admin origin, so their order counts.
+/// Whether an entry of `first` whose row is left shares its topic or admin origin with `second`, so
+/// that its sync decides about both. An entry without a row is in the oplog for good: a failed sync
+/// repeats by itself, and a replaced topic journals the event until it is in the outbox again.
 fn shares_domain(first: &DrainSubBatch, second: &DrainSubBatch) -> bool {
-    let (topics, origins) = first.ordering_domains();
     let (later_topics, later_origins) = second.ordering_domains();
-    topics.iter().any(|topic| later_topics.contains(topic))
-        || origins.iter().any(|origin| later_origins.contains(origin))
+    let mut left = (0..first.record_keys.len()).filter(|index| !first.stamp(*index).settled);
+    left.any(|index| {
+        let origin = first.origins.get(index).copied().flatten();
+        first
+            .topics
+            .get(index)
+            .is_some_and(|topic| later_topics.contains(topic))
+            || origin.is_some_and(|origin| later_origins.contains(&origin))
+    })
 }
 
 /// Splits the entries of `batch` at `published` into those that wait behind no entry at `retried`

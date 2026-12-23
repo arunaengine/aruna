@@ -43,8 +43,9 @@ const REPLICATION_FACTOR: u32 = 3;
 /// Plantings of a pending projection marker before a drain race counts as a failure.
 const PLANT_ATTEMPTS: usize = 20;
 
-/// Mint from a node that holds nothing: the mapping must land on the document's
-/// holders and never in the forwarder's own store, and every node must resolve it.
+/// The create stores the identifier as active on the document's authority, and a mint from a node
+/// that holds nothing finds it there: it lands on the holders and never in the forwarder's own
+/// store, and every node resolves it.
 #[tokio::test]
 async fn mint_routes_holder() -> TestResult<()> {
     let realm = Topology::spawn(MANAGEMENT_NODES, USER_NODES, REPLICATION_FACTOR).await?;
@@ -53,10 +54,9 @@ async fn mint_routes_holder() -> TestResult<()> {
     let forwarder = realm.non_holder(&placement);
     let holders = realm.assert_not_holder(forwarder.node_id(), &placement);
 
-    // A retried mint whose first attempt lost its response reports no change, so
-    // the flag is covered without I/O in `persistent_id::tests` instead.
-    let (mapping, _) = mint_routed(&realm, forwarder, document_id).await?;
+    let (mapping, minted) = mint_routed(&realm, forwarder, document_id).await?;
     assert_eq!(mapping.status, PersistentIdStatus::Active);
+    assert_eq!((minted, mapping.job_id), (false, None));
 
     for holder in &holders {
         let node = realm.find(*holder);
@@ -84,9 +84,8 @@ async fn mint_routes_holder() -> TestResult<()> {
     Ok(())
 }
 
-/// POST acceptance, then a DELETE of the PID before the worker runs, then the
-/// worker's mint: the terminal state and every node's landing answer stay
-/// withdrawn. A tombstone is written even though nothing was ever minted.
+/// POST acceptance, then a DELETE of the PID, then a late mint: the terminal state and every
+/// node's landing answer stay withdrawn.
 #[tokio::test]
 async fn withdraw_precedes_mint() -> TestResult<()> {
     let realm = Topology::spawn(MANAGEMENT_NODES, USER_NODES, REPLICATION_FACTOR).await?;
@@ -101,11 +100,8 @@ async fn withdraw_precedes_mint() -> TestResult<()> {
     let (document_id, placement) = seed_document(&realm, group_id, "datasets/raced", true).await?;
     let forwarder = realm.non_holder(&placement);
 
-    // The creation queued the mint job; its worker's mint runs after the
-    // withdrawal below, exactly as the race orders it.
     let withdrawn = withdraw_routed(&realm, forwarder, document_id).await?;
     assert_eq!(withdrawn.status, PersistentIdStatus::AdminWithdrawn);
-    assert_eq!(withdrawn.minted_at_ms, None);
 
     let (mapping, minted) = mint_routed(&realm, forwarder, document_id).await?;
     assert!(!minted, "a mint may never replace a tombstone");
@@ -225,9 +221,6 @@ async fn resolve_gates_visibility() -> TestResult<()> {
 
     let private_holder = realm.holder(&private_placement);
     let public_holder = realm.holder(&public_placement);
-    assert!(mint_routed(&realm, private_holder, private_id).await?.1);
-    assert!(mint_routed(&realm, public_holder, public_id).await?.1);
-
     assert_eq!(
         resolve_until_answer(&realm, private_holder, private_id).await?,
         PersistentIdResolution::Missing,
@@ -335,6 +328,12 @@ async fn replica_mapping_ignored() -> TestResult<()> {
     let (minted_id, minted_placement) =
         seed_document(&realm, group_id, "datasets/minted-live", true).await?;
 
+    // The authority itself has not minted this one, as after a create on another node.
+    write_mapping(
+        realm.holder(&unminted_placement),
+        requested_mapping(unminted_id, realm.user_id),
+    )
+    .await?;
     for node_id in realm.non_holder_ids(&unminted_placement) {
         write_mapping(
             realm.find(node_id),
@@ -342,8 +341,6 @@ async fn replica_mapping_ignored() -> TestResult<()> {
         )
         .await?;
     }
-    let authority = realm.holder(&minted_placement);
-    assert!(mint_routed(&realm, authority, minted_id).await?.1);
     for node_id in realm.non_holder_ids(&minted_placement) {
         write_mapping(
             realm.find(node_id),
@@ -591,11 +588,11 @@ fn revision(occurred_at_ms: u64) -> PersistentIdRevision {
     }
 }
 
-fn active_mapping(
+fn requested_mapping(
     document_id: Ulid,
     minted_by: aruna_core::user::id::UserId,
 ) -> PersistentIdMapping {
-    let mut mapping = PersistentIdMapping::requested(
+    PersistentIdMapping::requested(
         document_id,
         false,
         minted_by,
@@ -603,7 +600,14 @@ fn active_mapping(
         true,
         "/documents/test".to_string(),
         revision(1),
-    );
+    )
+}
+
+fn active_mapping(
+    document_id: Ulid,
+    minted_by: aruna_core::user::id::UserId,
+) -> PersistentIdMapping {
+    let mut mapping = requested_mapping(document_id, minted_by);
     assert!(mapping.activate(minted_by, revision(1)));
     mapping
 }
@@ -612,15 +616,7 @@ fn withdrawn_mapping(
     document_id: Ulid,
     minted_by: aruna_core::user::id::UserId,
 ) -> PersistentIdMapping {
-    let mut mapping = PersistentIdMapping::requested(
-        document_id,
-        false,
-        minted_by,
-        JobId::from_bytes([7; 16]),
-        true,
-        "/documents/test".to_string(),
-        revision(1),
-    );
+    let mut mapping = requested_mapping(document_id, minted_by);
     assert!(mapping.mark_tombstoned(revision(2)));
     mapping
 }

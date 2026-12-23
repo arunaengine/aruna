@@ -7,7 +7,7 @@ use crate::jobs::repository::test_support::{
     NOW_MS, child, job_id, link, link_bytes, local_scope, realm, registry_record, scope,
 };
 use crate::jobs::store::mutation::{Rows, run_in_memory};
-use aruna_core::events::StorageEvent;
+use aruna_core::events::{GroupEvent, GroupResult, StorageEvent};
 use aruna_core::repository::link::{LinkFailure, LinkPush, link_change_entry};
 
 fn entry(due_at_ms: u64) -> LinkQueueEntry {
@@ -60,12 +60,34 @@ fn checked_holder(stored: &RepositoryLink) -> CheckLinkOperation {
     operation
 }
 
+/// The first link row of each document, or none.
+fn linked(pages: Vec<Vec<(Key, Value)>>) -> IoResult {
+    let results = pages.into_iter().map(|values| {
+        let next_start_after = None;
+        GroupResult::Done(Box::new(Event::Storage(StorageEvent::IterResult {
+            values,
+            next_start_after,
+        })))
+    });
+    IoResult::Group(GroupEvent::Finished {
+        results: results.collect(),
+    })
+}
+
 #[test]
 fn deleted_document_queues() {
-    let mut operation = QueueRowsOperation::new([link().document_id]);
+    // One read tells the documents with links from all the others.
+    let other = Ulid::from_bytes([0; 16]);
+    let mut operation = QueueRowsOperation::new([other, link().document_id]);
     operation.stamp(NOW_MS);
+    let first = [other, link().document_id].map(|document_id| {
+        let prefix = ByteView::from(link_prefix(document_id));
+        (REPOSITORY_LINK_KEYSPACE, prefix, None, 1)
+    });
+    assert_eq!(operation.first(), Ok(Next::Call(IoCall::pages(first))));
+    let row = (Key::from(vec![1]), Value::from(link_bytes(&link())));
     assert_eq!(
-        operation.first(),
+        operation.next(linked(vec![Vec::new(), vec![row]])),
         Ok(Next::Call(IoCall::child(DocumentLinksOperation::new(
             link().document_id
         ))))
@@ -90,8 +112,8 @@ fn deleted_document_queues() {
 fn linkless_document_skipped() {
     let mut operation = QueueRowsOperation::new([link().document_id]);
     operation.first().unwrap();
-    let answer = child::<Vec<RepositoryLink>, LinkError>(Ok(Vec::new()));
-    assert_eq!(operation.next(answer), Ok(Next::Done(Vec::new())));
+    let none = linked(vec![Vec::new()]);
+    assert_eq!(operation.next(none), Ok(Next::Done(Vec::new())));
 }
 
 fn queue_page(rows: Vec<(Key, Value)>) -> IoResult {

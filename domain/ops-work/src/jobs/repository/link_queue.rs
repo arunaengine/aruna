@@ -8,12 +8,12 @@ use std::time::Duration;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageError;
 use aruna_core::events::Event;
-use aruna_core::keyspaces::{LINK_CHANGE_KEYSPACE, LINK_QUEUE_KEYSPACE};
+use aruna_core::keyspaces::{LINK_CHANGE_KEYSPACE, LINK_QUEUE_KEYSPACE, REPOSITORY_LINK_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::holds_placement;
 use aruna_core::repository::link::{
     LinkFailure, LinkQueueEntry, LinkReview, LinkStatus, PushOutcome, REVIEW_POLL_MS, RemoteState,
-    RepositoryLink, link_change_document, schedule_drain,
+    RepositoryLink, link_change_document, link_prefix, schedule_drain,
 };
 use aruna_core::repository::remote::NodeScope;
 use aruna_core::rows::{PrefixPages, SettleRowsOperation};
@@ -693,6 +693,8 @@ pub(crate) struct QueueRowsOperation {
 
 #[derive(Debug, PartialEq)]
 enum QueueStep {
+    /// Whether each document has a link at all.
+    Linked,
     Links,
     Registry(Ulid, Vec<RepositoryLink>),
     Queued,
@@ -707,11 +709,28 @@ impl Operation for QueueRowsOperation {
     }
 
     fn first(&mut self) -> Turn<Self::Output> {
-        self.next_document()
+        if self.documents.is_empty() {
+            return self.next_document();
+        }
+        let first = |document_id: &Ulid| {
+            let prefix = ByteView::from(link_prefix(*document_id));
+            (REPOSITORY_LINK_KEYSPACE, prefix, None, 1)
+        };
+        let linked = IoCall::pages(self.documents.iter().map(first));
+        self.step = QueueStep::Linked;
+        Ok(Next::Call(linked))
     }
 
     fn next(&mut self, result: IoResult) -> Turn<Self::Output> {
         match std::mem::replace(&mut self.step, QueueStep::Links) {
+            QueueStep::Linked => {
+                let documents = std::mem::take(&mut self.documents).into_iter();
+                self.documents = (documents.zip(result.pages()?))
+                    .filter(|(_, (rows, _))| !rows.is_empty())
+                    .map(|(document_id, _)| document_id)
+                    .collect();
+                self.next_document()
+            }
             QueueStep::Links => {
                 let links = result.child::<Vec<RepositoryLink>, LinkError>()??;
                 let document_id = self
