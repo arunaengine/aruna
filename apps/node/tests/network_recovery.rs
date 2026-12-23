@@ -137,6 +137,10 @@ async fn rejoin_peer(
         extra_roots: joiner.config.extra_roots.clone(),
     };
     let peer = NetHandle::new(config, context_storage.clone()).await?;
+    // The stopped peer still holds its graphs, which one store at a time serves.
+    if let Some(stopped) = &joiner.context.graph_handle {
+        stopped.close().await?;
+    }
     let graph = match aruna_rdf_graph::GraphHandle::open(
         directory.path().join("metadata"),
         peer.node_id(),
