@@ -97,6 +97,11 @@ impl Operation for ReplicateDocumentsOperation {
     type Output = ();
     type Error = ReplicateDocumentsError;
 
+    /// Publishes in between; a pending record goes only while the config is the one read.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }

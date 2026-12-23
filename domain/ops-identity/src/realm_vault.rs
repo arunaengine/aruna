@@ -13,7 +13,7 @@ use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::NODE_VAULT_KEYSPACE;
 use aruna_core::node::vault::{VaultEntry, VaultPurpose};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::realm_vault::{
     FetchScope, RealmSealed, RealmSecretRef, RealmVaultError, RealmVaultRecord,
 };
@@ -155,6 +155,11 @@ impl ReadSecretOperation {
 impl Operation for ReadSecretOperation {
     type Output = SecretBytes;
     type Error = RealmSecretError;
+
+    /// The cached secret names its revision, so a stale one is never taken for the current.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> SecretTurn {
         let sealed = self.sealed.take().ok_or(RealmSecretError::NotReplicated)?;
@@ -485,6 +490,11 @@ impl PruneCacheOperation {
 impl Operation for PruneCacheOperation {
     type Output = usize;
     type Error = RealmSecretError;
+
+    /// The cache is filled again on use, so losing a secret stored meanwhile costs one fetch.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> PruneTurn {
         Ok(Next::Call(self.pages.call()))

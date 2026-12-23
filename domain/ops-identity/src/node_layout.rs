@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::identity::node_layout::{
     LAYOUT_ROW, UnreadableLayout, decode_layout, encode_layout,
 };
@@ -63,6 +63,11 @@ enum State {
 impl Operation for CheckLayoutOperation {
     type Output = LayoutStart;
     type Error = LayoutError;
+
+    /// Runs alone when the node starts and syncs the number before an identity is written.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<LayoutStart>, LayoutError> {
         self.state = State::Read;

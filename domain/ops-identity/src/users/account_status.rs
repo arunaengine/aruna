@@ -9,7 +9,7 @@ use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::events::{Event, SubOperationEvent};
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::USER_KEYSPACE;
-use aruna_core::operation::{Operation, boxed_suboperation};
+use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
 use aruna_core::structs::identity::admin_audit::{AdminAuditAction, AdminAuditRecord};
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmAuthorizationDocument;
@@ -125,6 +125,11 @@ enum Pending {
 impl Operation for AccountStatusOperation {
     type Output = ();
     type Error = AccountStatusError;
+
+    /// The cutoff must be stored before the mark; the audit row has an id of its own.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
