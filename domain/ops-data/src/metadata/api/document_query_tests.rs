@@ -58,25 +58,74 @@ fn results() -> MetadataQueryResults {
     MetadataQueryResults::Boolean(true)
 }
 
-/// A query answered up to its readable check.
+/// A query of this node's own copy, answered up to its readable check.
 fn readable(request: DocumentQueryRequest) -> (DocumentQueryOperation, QueryTurn) {
     let mut query = DocumentQueryOperation::new(realm(), node(1), request);
     assert!(matches!(query.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let turn = readable_here(&mut query);
+    (query, turn)
+}
+
+/// Answers the record and the readable check of this node's copy.
+fn readable_here(query: &mut DocumentQueryOperation) -> QueryTurn {
     let found = child(Ok::<_, LiveRecordsError>(Some(record())));
     assert!(matches!(
         query.next(found),
         Ok(Next::Call(IoCall::Child(_)))
     ));
-    let turn = query.next(child(Ok::<_, MetadataApiError>(())));
-    (query, turn)
+    query.next(child(Ok::<_, MetadataApiError>(())))
+}
+
+/// A query of the document's replicas, waiting for the realm config.
+fn routed(allow_partial: bool) -> DocumentQueryOperation {
+    let mut query = DocumentQueryOperation::new(realm(), node(1), request(None, allow_partial));
+    assert!(matches!(query.first(), Ok(Next::Call(IoCall::Child(_)))));
+    query
+}
+
+fn no_record() -> IoResult {
+    child(Ok::<Option<MetadataRegistryRecord>, LiveRecordsError>(None))
 }
 
 #[test]
 fn document_not_found() {
-    let mut query = DocumentQueryOperation::new(realm(), node(1), request(None, false));
+    let local = request(Some(ApiQueryMode::Local), false);
+    let mut query = DocumentQueryOperation::new(realm(), node(1), local);
     query.first().unwrap();
-    let missing = child(Ok::<Option<MetadataRegistryRecord>, LiveRecordsError>(None));
-    assert_eq!(query.next(missing), Err(MetadataApiError::NotFound));
+    assert_eq!(query.next(no_record()), Err(MetadataApiError::NotFound));
+}
+
+// A document that is missing here and one the caller may not read take the same way: the other
+// replica is asked, and without it the answer is the same as well.
+#[test]
+fn hidden_reads_missing() {
+    let next_turns = |hidden: bool| {
+        let mut query = routed(false);
+        query.holders = VecDeque::from([node(1), node(2)]);
+        query.next_holder().unwrap();
+        let turn = match hidden {
+            true => {
+                query
+                    .next(child(Ok::<_, LiveRecordsError>(Some(record()))))
+                    .unwrap();
+                query.next(child(Err::<(), _>(MetadataApiError::NotFound)))
+            }
+            false => query.next(no_record()),
+        };
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
+        query.answered(node(2), Err(MetadataReadError::NotFound))
+    };
+    assert_eq!(next_turns(true), Err(MetadataApiError::NotFound));
+    assert_eq!(next_turns(false), Err(MetadataApiError::NotFound));
+    // An unreachable replica may hold the document, so nobody is told that it is missing.
+    let mut query = routed(false);
+    query.holders = VecDeque::from([node(1)]);
+    query.stats.nodes_failed = 1;
+    query.next_holder().unwrap();
+    assert_eq!(
+        query.next(no_record()),
+        Err(MetadataApiError::ServiceUnavailable)
+    );
 }
 
 #[test]
@@ -100,7 +149,7 @@ fn local_queries_here() {
 
 #[test]
 fn unreadable_config_partial() {
-    let (mut strict, _) = readable(request(None, false));
+    let mut strict = routed(false);
     let missing = || {
         child(Err::<RealmConfigDocument, _>(
             GetConfigError::DocumentNotFound,
@@ -111,8 +160,9 @@ fn unreadable_config_partial() {
         Err(MetadataApiError::ServiceUnavailable)
     );
 
-    let (mut partial, _) = readable(request(None, true));
+    let mut partial = routed(true);
     partial.next(missing()).unwrap();
+    readable_here(&mut partial).unwrap();
     partial
         .next(child(Ok::<_, StorageReadError>(true)))
         .unwrap();
@@ -125,7 +175,7 @@ fn unreadable_config_partial() {
 
 #[test]
 fn replicas_tried_ordered() {
-    let (mut query, _) = readable(request(None, false));
+    let mut query = routed(false);
     query.holders = VecDeque::from([node(2), node(1)]);
     let Ok(Next::Call(IoCall::Effect(effect))) = query.next_holder() else {
         panic!("expected the replica request");
@@ -144,6 +194,7 @@ fn replicas_tried_ordered() {
         query.next(refused),
         Ok(Next::Call(IoCall::Child(_)))
     ));
+    readable_here(&mut query).unwrap();
     query.next(child(Ok::<_, StorageReadError>(true))).unwrap();
     let Ok(Next::Done(done)) = query.next(child(Ok::<_, MetadataError>(results()))) else {
         panic!("expected the local results");
@@ -154,7 +205,7 @@ fn replicas_tried_ordered() {
 
 #[test]
 fn refusal_outlasts_misses() {
-    let (mut query, _) = readable(request(None, false));
+    let mut query = routed(false);
     let forbidden = query.answered(node(2), Err(MetadataReadError::Forbidden));
     assert_eq!(forbidden, Err(MetadataApiError::Forbidden));
 }

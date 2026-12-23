@@ -1,4 +1,4 @@
-//! Reads one local page of the documents that name an IRI as an object.
+//! Reads the documents that name an IRI as an object, across the holders of every shard.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -12,15 +12,26 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use ulid::Ulid;
 
+use super::fanout_types::{MetadataFanoutOperation, MetadataFanoutScope, fanout_bearer};
+use super::node_fanout::{
+    FanoutParts, NodeAsk, NodeCalls, NodeFanoutOperation, NodePart, child_part, peer_answer,
+    peer_request,
+};
 use super::read_types::{
     MetadataReferenceEntry, MetadataReferencesExecution, MetadataReferencesRequest,
 };
 use super::readable::RecordReadableOperation;
 use super::title::DocumentTitleOperation;
-use super::{MetadataApiError, REFERENCES_LIMIT, REFERENCES_MAX_LIMIT};
+use super::{
+    AuthToken, MetadataApiError, MetadataReadError, MetadataTransportMessage, NodeId,
+    REFERENCES_LIMIT, REFERENCES_MAX_LIMIT,
+};
 use crate::metadata::data_links::LinkBudget;
 use crate::metadata::iri_index::{BacklinkError, BacklinkPage, BacklinksOperation};
 use crate::metadata::live_records::{LiveRecordOperation, LiveRecordsError};
+use aruna_core::metadata::api::ReferencePageRequest;
+use aruna_core::placement::cover::ShardSet;
+use std::time::Duration;
 
 /// Postings one references page may read, so a page never scans the index.
 const REFERENCE_BUDGET: LinkBudget = LinkBudget {
@@ -60,6 +71,7 @@ pub struct ReferenceEntriesOperation {
     /// The IRI the document's graph must have, for the graph summary.
     graph_iri: Option<String>,
     postings: Vec<IriIndexRecord>,
+    shards: Option<ShardSet>,
     stage: EntryStage,
 }
 
@@ -75,6 +87,7 @@ impl ReferenceEntriesOperation {
             document_id: Some(document_id),
             graph_iri: None,
             postings,
+            shards: None,
             stage: EntryStage::Record,
         }
     }
@@ -88,8 +101,15 @@ impl ReferenceEntriesOperation {
             document_id: MetadataRegistryRecord::graph_document(iri),
             graph_iri: Some(iri.to_string()),
             postings: Vec::new(),
+            shards: None,
             stage: EntryStage::Record,
         }
+    }
+
+    /// Lists the document only when it lies in `shards`.
+    fn within(mut self, shards: Option<ShardSet>) -> Self {
+        self.shards = shards;
+        self
     }
 
     fn entries(
@@ -132,7 +152,10 @@ impl Operation for ReferenceEntriesOperation {
             EntryStage::Record => {
                 let record =
                     result.child::<Option<MetadataRegistryRecord>, LiveRecordsError>()??;
-                let Some(record) = record else {
+                let asked = |record: &MetadataRegistryRecord| {
+                    (self.shards.as_ref()).is_none_or(|shards| shards.contains(&record.placement))
+                };
+                let Some(record) = record.filter(asked) else {
                     return Ok(Next::Done(Vec::new()));
                 };
                 let matches = match &self.graph_iri {
@@ -175,35 +198,37 @@ enum ReferencesStage {
     Graph(Option<Ulid>),
 }
 
-/// Reads one local page of the documents naming the request's IRI as an object, by document id
+/// Reads this node's page of the documents naming the request's IRI as an object, by document id
 /// after `after`; each must be live at the posting's cursor and readable. An empty first page
 /// for a known graph IRI, or `resolve`, returns one predicate-less summary.
 #[derive(Debug, PartialEq)]
 pub struct ReferencesOperation {
     realm_id: RealmId,
-    request: MetadataReferencesRequest,
-    limit: usize,
+    auth: Option<AuthContext>,
+    request: ReferencePageRequest,
+    shards: Option<ShardSet>,
     references: Vec<MetadataReferenceEntry>,
     stage: ReferencesStage,
 }
 
 impl ReferencesOperation {
-    pub fn new(realm_id: RealmId, request: MetadataReferencesRequest) -> Self {
-        let limit = request
-            .limit
-            .unwrap_or(REFERENCES_LIMIT)
-            .clamp(1, REFERENCES_MAX_LIMIT);
+    pub fn new(
+        (realm_id, auth): (RealmId, Option<AuthContext>),
+        request: ReferencePageRequest,
+        shards: Option<ShardSet>,
+    ) -> Self {
         Self {
             realm_id,
+            auth,
             request,
-            limit,
+            shards,
             references: Vec::new(),
             stage: ReferencesStage::Backlinks,
         }
     }
 
     fn caller(&self) -> (RealmId, Option<AuthContext>) {
-        (self.realm_id, self.request.auth.clone())
+        (self.realm_id, self.auth.clone())
     }
 
     fn graph(
@@ -212,6 +237,7 @@ impl ReferencesOperation {
     ) -> Result<Next<MetadataReferencesExecution>, MetadataApiError> {
         self.stage = ReferencesStage::Graph(next_after);
         let graph = ReferenceEntriesOperation::graph(self.caller(), &self.request.iri);
+        let graph = graph.within(self.shards.clone());
         Ok(Next::Call(IoCall::child(graph)))
     }
 
@@ -223,7 +249,8 @@ impl ReferencesOperation {
         let members: Vec<_> = (page.documents.into_iter())
             .map(|(document_id, postings)| {
                 let check =
-                    ReferenceEntriesOperation::document(caller.clone(), document_id, postings);
+                    ReferenceEntriesOperation::document(caller.clone(), document_id, postings)
+                        .within(self.shards.clone());
                 Effect::SubOperation(boxed_suboperation(check, |result| {
                     Event::Child(ChildOutcome::new(result))
                 }))
@@ -281,7 +308,7 @@ impl Operation for ReferencesOperation {
         let request = &self.request;
         let read = BacklinksOperation::new(
             (&request.iri, request.predicate.as_deref()),
-            (request.after, self.limit),
+            (request.after, request.limit.clamp(1, REFERENCES_MAX_LIMIT)),
             REFERENCE_BUDGET,
         );
         Ok(Next::Call(IoCall::child(read)))
@@ -319,6 +346,144 @@ impl Operation for ReferencesOperation {
                 self.references.extend(entries);
                 Ok(Next::Done(self.done(next_after)))
             }
+        }
+    }
+}
+
+/// One page of the references to an IRI over every document shard. A shard no holder answered for
+/// makes it unavailable, since the page has no way to say that documents are missing.
+#[derive(Debug, PartialEq)]
+pub struct ListReferencesOperation {
+    realm_id: RealmId,
+    /// This node on the network; without one the node lists what it has itself.
+    local_node: Option<NodeId>,
+    calls: Option<ReferenceCalls>,
+}
+
+impl ListReferencesOperation {
+    pub fn new(
+        (realm_id, local_node): (RealmId, Option<NodeId>),
+        request: MetadataReferencesRequest,
+    ) -> Self {
+        let auth_token = fanout_bearer(request.bearer_token.as_deref())
+            .or_else(|| request.auth.clone().map(AuthToken::internal));
+        let limit = request.limit.unwrap_or(REFERENCES_LIMIT);
+        let calls = ReferenceCalls {
+            caller: (realm_id, request.auth),
+            auth_token,
+            request: ReferencePageRequest {
+                iri: request.iri,
+                predicate: request.predicate,
+                limit: limit.clamp(1, REFERENCES_MAX_LIMIT),
+                resolve: request.resolve,
+                after: request.after,
+            },
+        };
+        Self {
+            realm_id,
+            local_node,
+            calls: Some(calls),
+        }
+    }
+
+    /// The parts up to the document every node read to. The summary of the graph the IRI names
+    /// only stands when no document references it.
+    fn merged(pages: Vec<MetadataReferencesExecution>) -> MetadataReferencesExecution {
+        let next_after = pages.iter().filter_map(|page| page.next_after).min();
+        let end = next_after.map(|end| end.to_string());
+        let mut references: Vec<_> = (pages.into_iter())
+            .flat_map(|page| page.references)
+            .filter(|entry| end.as_ref().is_none_or(|end| entry.document_id <= *end))
+            .collect();
+        if next_after.is_some() || references.iter().any(|entry| entry.predicate.is_some()) {
+            references.retain(|entry| entry.predicate.is_some());
+        }
+        references.sort_by(|left, right| left.document_id.cmp(&right.document_id));
+        MetadataReferencesExecution {
+            references,
+            next_after,
+        }
+    }
+}
+
+impl Operation for ListReferencesOperation {
+    type Output = MetadataReferencesExecution;
+    type Error = MetadataApiError;
+
+    fn first(&mut self) -> Result<Next<MetadataReferencesExecution>, MetadataApiError> {
+        let calls = (self.calls.take())
+            .ok_or_else(|| MetadataApiError::Internal("references already started".to_string()))?;
+        let request = &calls.request;
+        let named = |iri: &str| oxrdf::NamedNode::new(iri).is_ok();
+        if !named(&request.iri) || (request.predicate.as_deref()).is_some_and(|iri| !named(iri)) {
+            return Err(MetadataApiError::BadRequest);
+        }
+        let Some(local_node) = self.local_node else {
+            let own = ReferencesOperation::new(calls.caller, calls.request, None);
+            return Ok(Next::Call(IoCall::child(own)));
+        };
+        let scope = MetadataFanoutScope::new(None, None, false).over_shards(None);
+        let node = (self.realm_id, local_node);
+        let fanout = NodeFanoutOperation::new(node, scope, MetadataFanoutOperation::List, calls);
+        Ok(Next::Call(IoCall::child(fanout)))
+    }
+
+    fn next(
+        &mut self,
+        result: IoResult,
+    ) -> Result<Next<MetadataReferencesExecution>, MetadataApiError> {
+        if self.local_node.is_none() {
+            let page = result.child::<MetadataReferencesExecution, MetadataApiError>()??;
+            return Ok(Next::Done(page));
+        }
+        type Parts = FanoutParts<MetadataReferencesExecution>;
+        let (parts, _) = result.child::<Parts, MetadataApiError>()??;
+        let pages = parts.into_iter().map(|(_, page)| page).collect();
+        Ok(Next::Done(Self::merged(pages)))
+    }
+}
+
+/// How the references are asked of each node.
+#[derive(Debug, PartialEq)]
+struct ReferenceCalls {
+    caller: (RealmId, Option<AuthContext>),
+    auth_token: Option<AuthToken>,
+    request: ReferencePageRequest,
+}
+
+impl NodeCalls for ReferenceCalls {
+    type Part = MetadataReferencesExecution;
+
+    fn local(&self, ask: &NodeAsk) -> Effect {
+        let (caller, request) = (self.caller.clone(), self.request.clone());
+        let page = ReferencesOperation::new(caller, request, ask.shards.clone());
+        Effect::SubOperation(boxed_suboperation(page, |result| {
+            Event::Child(ChildOutcome::new(result))
+        }))
+    }
+
+    fn remote(&self, ask: &NodeAsk, timeout: Duration) -> Effect {
+        let message = MetadataTransportMessage::ListReferences {
+            auth_token: self.auth_token.clone(),
+            request: Box::new(self.request.clone()),
+        };
+        peer_request(ask, &message, timeout)
+    }
+
+    fn read(
+        &self,
+        node: NodeId,
+        local: bool,
+        event: Event,
+    ) -> Result<NodePart<MetadataReferencesExecution>, MetadataReadError> {
+        if local {
+            return child_part::<MetadataReferencesExecution, MetadataApiError>(event);
+        }
+        match peer_answer(node, event)? {
+            (MetadataTransportMessage::ListedReferences { result }, refused) => {
+                Ok((*result?, refused))
+            }
+            _ => Err(MetadataReadError::Unavailable),
         }
     }
 }
