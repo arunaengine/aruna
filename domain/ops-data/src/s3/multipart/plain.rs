@@ -106,7 +106,7 @@ impl CompleteUploadOperation {
         let placed = placed.ok_or(CompleteUploadError::InvalidOperationState)?;
         let target = placed.target;
         self.plain_stat_at = Some((target.backend.clone(), target.path.clone()));
-        (self.plain, self.plain_owned) = (Some(target), placed.recorded.is_some());
+        (self.plain, self.plain_owned) = (Some(target), placed.owned);
         (self.plain_recorded, self.plain_counts) = (placed.recorded, placed.counts);
         self.stat_plain()
     }

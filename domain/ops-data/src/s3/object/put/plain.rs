@@ -44,7 +44,7 @@ pub(super) struct PlainWrite {
     pub(super) etag: Option<String>,
     /// The file at the path may be replaced: the rule recorded it for this key.
     owned: bool,
-    /// The size of the file the rule recorded at the path for this key.
+    /// The size of the file the rule recorded at the path, for any key.
     recorded: Option<u64>,
     /// What the provider bucket for new files counted before this write, if it has limits.
     counts: Option<BucketCounters>,
@@ -209,7 +209,7 @@ impl PutObjectOperation {
         let placed = pick_place(&places, &values, &self.config.request.key);
         let placed = placed.map_err(PutObjectError::BlobWriteFailed)?;
         let placed = placed.ok_or(PutObjectError::InvalidOperationState)?;
-        (plain.owned, plain.recorded) = (placed.recorded.is_some(), placed.recorded);
+        (plain.owned, plain.recorded) = (placed.owned, placed.recorded);
         (plain.target, plain.counts) = (placed.target, placed.counts);
         self.approach_path()
     }
@@ -687,7 +687,9 @@ pub fn places_call(places: &[PlainTarget]) -> Option<IoCall> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
     pub target: PlainTarget,
-    /// The size of the file the rule recorded at the path for this key, which may be replaced.
+    /// The rule recorded the file at the path for this key, so it may be replaced.
+    pub owned: bool,
+    /// The size of the file the rule recorded at the path, for any key.
     pub recorded: Option<u64>,
     /// What the provider bucket for new files counted before this write, if it has limits.
     pub counts: Option<BucketCounters>,
@@ -707,16 +709,17 @@ pub fn pick_place(
     if counts.len() != usize::from(limited) {
         return Ok(None);
     }
-    let mut picked = places.first().map(|first| (first, None));
+    let mut picked = None;
     for (place, record) in places.iter().zip(records) {
-        let Some(record) = record.as_deref() else {
-            continue;
-        };
-        let record = ImportedObject::from_bytes(record)?;
-        let named = record.key.as_deref();
+        let record = record.as_deref().map(ImportedObject::from_bytes);
+        let record = record.transpose()?;
+        let named = record.as_ref().map(|record| record.key.as_deref());
         // An older record without a key keeps the key of its path, unless rules map it.
-        if named.map_or(!place.mapped, |named| named == key) {
-            picked = Some((place, named.map(|_| record.size)));
+        let holds = named.is_some_and(|named| named.map_or(!place.mapped, |named| named == key));
+        if holds || picked.is_none() {
+            picked = Some((place, record));
+        }
+        if holds {
             break;
         }
     }
@@ -726,9 +729,10 @@ pub fn pick_place(
         Some(None) => Some(BucketCounters::default()),
         None => None,
     };
-    Ok(picked.map(|(target, recorded)| Placed {
+    Ok(picked.map(|(target, record)| Placed {
         target: target.clone(),
-        recorded,
+        owned: (record.as_ref()).is_some_and(|record| record.key.as_deref() == Some(key)),
+        recorded: record.as_ref().map(|record| record.size),
         counts,
     }))
 }

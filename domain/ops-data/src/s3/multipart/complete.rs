@@ -411,7 +411,7 @@ pub struct CompleteUploadOperation {
     /// The path a same-name object looks at, and whether the file there may be replaced.
     plain_stat_at: Option<(BackendRef, String)>,
     plain_owned: bool,
-    /// The size of the file the rule recorded at the path for this key.
+    /// The size of the file the rule recorded at the path, for any key.
     plain_recorded: Option<u64>,
     /// What the provider bucket counted before this object, if it has limits.
     plain_counts: Option<BucketCounters>,

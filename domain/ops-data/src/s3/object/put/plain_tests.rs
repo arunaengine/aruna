@@ -1362,6 +1362,16 @@ fn folder_key_stays() {
         let import_id = if held { OLDER } else { OPEN };
         assert_eq!(counts, [added(import_id, !held)]);
     }
+    // The folder was renamed, which keeps its file, so a new one of the name takes that file's
+    // record over and adds none.
+    let mut put = overflowed("reports/", Some(TEN_FILES));
+    begin(&mut put).unwrap();
+    put.next(values(vec![recorded_for("archive/"), None, None]))
+        .unwrap();
+    let turn = past_intent(&mut put);
+    assert_eq!(plain_write(&turn).path, "lab-2/reports/");
+    let (counts, _) = committed(&mut put, "lab-2/reports/");
+    assert_eq!(counts, [added(OPEN, false)]);
 }
 
 #[test]
