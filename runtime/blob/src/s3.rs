@@ -6,7 +6,6 @@ use crate::egress::EgressGuard;
 use crate::opendal::{environment_variable, s3_region};
 use aruna_core::errors::BlobError;
 use aruna_core::stream::{BackendStream, BoxStream, StreamError};
-use aruna_core::structs::storage::group_backend::PROBE_PREFIX;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{
     BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation,
@@ -660,23 +659,34 @@ async fn find_or_create(
     }
 }
 
-/// Whether `bucket` holds any object but Aruna's test objects, also outside the root of the
-/// storage. It fails after `limit` and refuses like [`ensure_bucket`].
-pub async fn is_used(
+/// What a found bucket holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BucketContent {
+    Nothing,
+    /// Only the test object of this storage, which an earlier check could not delete.
+    TestObject,
+    Files,
+}
+
+/// What `bucket` holds, also outside the root of the storage; `own` is the whole key of the
+/// storage's test object. It fails after `limit` and refuses like [`ensure_bucket`].
+pub async fn bucket_content(
     config: &HashMap<String, String>,
-    bucket: &str,
+    (bucket, own): (&str, &str),
     guard: &EgressGuard,
     limit: Duration,
-) -> Result<bool, BlobError> {
+) -> Result<BucketContent, BlobError> {
     let client = config_client(config, Transport::Screened(guard))?;
-    let list = client.list_objects_v2().bucket(bucket);
+    let list = client.list_objects_v2().bucket(bucket).max_keys(2);
     let listed = timeout(limit, list.send().boxed()).await;
     let listed = listed.map_err(|_| unanswered())?;
     let page = listed.map_err(|error| bucket_error(bucket, "list", &error))?;
-    // A test object that could not be deleted must not send the next try to another bucket.
-    let probe = |key: &str| key.contains(PROBE_PREFIX);
-    let mut objects = page.contents().iter();
-    Ok(objects.any(|object| !object.key().is_some_and(probe)))
+    let mut keys = page.contents().iter().map(|object| object.key());
+    Ok(match (keys.next(), keys.next()) {
+        (None, _) => BucketContent::Nothing,
+        (Some(key), None) if key == Some(own) => BucketContent::TestObject,
+        _ => BucketContent::Files,
+    })
 }
 
 fn unanswered() -> BlobError {
@@ -1012,28 +1022,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finds_used_buckets() {
-        // Files anywhere in a found bucket count, a test object left behind does not.
+    async fn tells_bucket_content() {
         let guard = EgressGuard::new(aruna_core::egress::EgressPolicy::loopback()).unwrap();
-        let listing = |files: &str| format!("<ListBucketResult>{files}</ListBucketResult>");
-        let file = "<Contents><Key>backups/data</Key><Size>1</Size></Contents>";
-        let probe = "<Contents><Key>lab/_aruna_backend_probe/01J</Key><Size>5</Size></Contents>";
-        for (body, used) in [
-            (listing(""), false),
-            (listing(file), true),
-            (listing(probe), false),
-            (listing(&format!("{probe}{file}")), true),
+        let own = "aruna/_aruna_backend_probe/01J";
+        let listing = |keys: &[&str]| {
+            let file = |key: &&str| format!("<Contents><Key>{key}</Key><Size>1</Size></Contents>");
+            let files: String = keys.iter().map(file).collect();
+            format!("<ListBucketResult>{files}</ListBucketResult>")
+        };
+        for (keys, content) in [
+            (&[][..], BucketContent::Nothing),
+            (&[own][..], BucketContent::TestObject),
+            // Files count wherever they lie, also ones named like a test object.
+            (&["backups/data"][..], BucketContent::Files),
+            (
+                &["aruna/_aruna_backend_probe.json"][..],
+                BucketContent::Files,
+            ),
+            (&[own, "z"][..], BucketContent::Files),
         ] {
-            let config = endpoint_config(serving("200 OK", body.clone()).await);
-            let found = is_used(&config, "lab-2", &guard, TIMEOUT).await;
-            assert_eq!(found, Ok(used), "{body}");
+            let config = endpoint_config(serving("200 OK", listing(keys)).await);
+            let found = bucket_content(&config, ("lab-2", own), &guard, TIMEOUT).await;
+            assert_eq!(found, Ok(content), "{keys:?}");
         }
         // Without a listing nobody knows: a refusal names a foreign bucket, trouble is tried again.
         let denied = endpoint_config(answering("403 Forbidden", "AccessDenied").await);
-        let found = is_used(&denied, "lab-2", &guard, TIMEOUT).await;
+        let found = bucket_content(&denied, ("lab-2", own), &guard, TIMEOUT).await;
         assert!(matches!(found, Err(BlobError::MakeBucketError(_))));
         let broken = endpoint_config(serving("200 OK", "no listing".to_string()).await);
-        let found = is_used(&broken, "lab-2", &guard, TIMEOUT).await;
+        let found = bucket_content(&broken, ("lab-2", own), &guard, TIMEOUT).await;
         assert!(matches!(found, Err(BlobError::WriteError(_))));
     }
 

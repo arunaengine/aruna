@@ -185,6 +185,41 @@ async fn s3_imports_overflow() {
 
 #[tokio::test]
 #[ignore = "requires a real S3 endpoint (ARUNA_TEST_S3_* variables)"]
+async fn s3_skips_used() {
+    // The second name holds files of somebody else, the third only a test object left behind.
+    let context = linked().await;
+    upload(&context, "a.txt", b"one").await;
+    let name = |number| format!("{}-{number}", context.folder);
+    let probe = format!("_aruna_backend_probe/{}", context.rule.backend_id);
+    for (number, path) in [(2, "backups/data"), (3, probe.as_str())] {
+        let ensure = BlobEffect::EnsureBucket {
+            backend: BackendRef::Group(context.rule.backend_id),
+            bucket: name(number),
+            unused: false,
+        };
+        let ready = ask(&context, ensure).await;
+        assert!(matches!(
+            ready,
+            BlobEvent::BucketReady { created: true, .. }
+        ));
+        place_at(&context, format!("{}/{path}", name(number)), b"kept").await;
+    }
+
+    limit(&context, 1).await;
+
+    let (first, third) = (&context.folder, name(3));
+    let expected = [(first.as_str(), 1, false), (third.as_str(), 0, true)];
+    assert_eq!(shown(&status(&context).await), expected);
+    // Nothing was written to the used one, and the test object is gone.
+    assert_eq!(
+        keys(&context, &name(2)).await,
+        [format!("{}/backups/data", name(2))]
+    );
+    assert!(keys(&context, &third).await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires a real S3 endpoint (ARUNA_TEST_S3_* variables)"]
 async fn s3_deletes_buckets() {
     // Deleting the emptied bucket on a `delete_empty` storage removes both provider buckets.
     let context = linked().await;
@@ -272,6 +307,20 @@ async fn empty(context: &TestContext, bucket: &str, like: &BackendLocation) {
         matches!(deleted, BlobEvent::DeleteFinished),
         "{bucket}: {deleted:?}"
     );
+}
+
+/// The paths of the files in provider bucket `bucket`.
+async fn keys(context: &TestContext, bucket: &str) -> Vec<String> {
+    let list = BlobEffect::ListExternal {
+        backend: BackendRef::Group(context.rule.backend_id),
+        prefix: format!("{bucket}/"),
+        start_after: None,
+        limit: 10,
+    };
+    let BlobEvent::ExternalListed { objects, .. } = ask(context, list).await else {
+        panic!("{bucket} could not be listed")
+    };
+    objects.into_iter().map(|object| object.key).collect()
 }
 
 /// Whether the storage has provider bucket `bucket`.

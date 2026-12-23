@@ -5,7 +5,7 @@
 use super::BlobHandler;
 use super::registry::NodeBackend;
 use crate::opendal::build_group_service;
-use crate::s3::{self, check_keys};
+use crate::s3::{self, BucketContent, check_keys};
 use aruna_core::effects::{BlobEffect, StorageEffect};
 use aruna_core::errors::BlobError;
 use aruna_core::events::{BlobEvent, Event, StorageEvent};
@@ -219,13 +219,24 @@ impl BlobHandler {
             Ok(created) => created,
             Err(error) => return BlobEvent::Error(error),
         };
-        // Files in it belong to somebody else, so not even a test write goes there.
+        let mut content = BucketContent::Nothing;
         if unused && !created {
-            match s3::is_used(service, bucket, &self.egress, limit).await {
-                Ok(false) => {}
-                Ok(used) => return BlobEvent::BucketReady { created, used },
+            let own = match config.root.trim_matches('/') {
+                "" => probe_key(backend_id),
+                root => format!("{root}/{}", probe_key(backend_id)),
+            };
+            let found = s3::bucket_content(service, (bucket, &own), &self.egress, limit).await;
+            content = match found {
+                // They belong to somebody else, so not even a test write goes there.
+                Ok(BucketContent::Files) => {
+                    return BlobEvent::BucketReady {
+                        created,
+                        used: true,
+                    };
+                }
+                Ok(content) => content,
                 Err(error) => return BlobEvent::Error(error),
-            }
+            };
         }
         let operator = match self
             .registry
@@ -234,7 +245,19 @@ impl BlobHandler {
             Ok(operator) => operator,
             Err(error) => return BlobEvent::Error(error),
         };
-        match probe(&operator, backend_id, "bucket", bucket).await {
+        // A test object left behind proves that writes work, and another write may add a version.
+        if content == BucketContent::Nothing
+            && let Err(error) = write_probe(&operator, backend_id).await
+        {
+            let reason = probe_message("bucket", bucket, &error, false);
+            // An empty bucket of somebody else may refuse writes where the next name does not.
+            let foreign = unused && !created && error.kind() == ErrorKind::PermissionDenied;
+            return BlobEvent::Error(match foreign {
+                true => BlobError::MakeBucketError(reason),
+                false => BlobError::WriteError(reason),
+            });
+        }
+        match delete_probe(&operator, backend_id, "bucket", bucket).await {
             Ok(()) => BlobEvent::BucketReady {
                 created,
                 used: false,
@@ -620,15 +643,35 @@ async fn probe(
     label: &str,
     name: &str,
 ) -> Result<(), BlobError> {
-    // One name per storage, so test objects that cannot be deleted never pile up.
-    let probe = format!("{PROBE_PREFIX}/{backend_id}");
-    if let Err(error) = operator.write(&probe, b"aruna".to_vec()).await {
-        tracing::warn!(%backend_id, kind = ?error.kind(), "group backend test write failed");
+    if let Err(error) = write_probe(operator, backend_id).await {
         return Err(BlobError::WriteError(probe_message(
             label, name, &error, false,
         )));
     }
-    if let Err(error) = operator.delete(&probe).await {
+    delete_probe(operator, backend_id, label, name).await
+}
+
+/// One name per storage, so test objects that cannot be deleted never pile up.
+fn probe_key(backend_id: Ulid) -> String {
+    format!("{PROBE_PREFIX}/{backend_id}")
+}
+
+async fn write_probe(operator: &opendal::Operator, backend_id: Ulid) -> Result<(), opendal::Error> {
+    let probe = probe_key(backend_id);
+    let written = operator.write(&probe, b"aruna".to_vec()).await.map(drop);
+    if let Err(error) = &written {
+        tracing::warn!(%backend_id, kind = ?error.kind(), "group backend test write failed");
+    }
+    written
+}
+
+async fn delete_probe(
+    operator: &opendal::Operator,
+    backend_id: Ulid,
+    label: &str,
+    name: &str,
+) -> Result<(), BlobError> {
+    if let Err(error) = operator.delete(&probe_key(backend_id)).await {
         tracing::warn!(%backend_id, kind = ?error.kind(), "group backend test delete failed");
         return Err(BlobError::DeleteError(probe_message(
             label, name, &error, true,
