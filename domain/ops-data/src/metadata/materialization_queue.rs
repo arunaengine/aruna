@@ -1282,7 +1282,7 @@ fn waiting_delay_ms(attempts: u32) -> u64 {
 struct JobMode {
     /// Whether this node has a Git store that takes a snapshot of each graph.
     captures: bool,
-    /// Whether the finish stages the graphs the jobs create.
+    /// Whether the finish stages the graphs of the jobs.
     stages: bool,
 }
 
