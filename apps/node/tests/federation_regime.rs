@@ -12,6 +12,8 @@ mod device_documents;
 mod disjoint_turnover;
 #[path = "operations/genesis_confirmation.rs"]
 mod genesis_confirmation;
+#[path = "operations/held_reads.rs"]
+mod held_reads;
 #[path = "operations/holder_outage.rs"]
 mod holder_outage;
 #[path = "operations/manifest_convergence.rs"]
