@@ -11,6 +11,7 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::protocol::{MetadataReadError, MetadataTransportMessage, decode_message};
 use aruna_core::operation::Operation;
+use aruna_core::row_plan::{PlanRows, Planned, RowPlan};
 use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use aruna_core::structs::execution::workflow::{
     StoredWorkflowLanguage, ToolRecord, WorkflowRecord, WorkflowVersionRecord, tool_key,
@@ -31,7 +32,7 @@ use ulid::Ulid;
 
 use super::super::control::{Follow, FollowRunOperation};
 use super::super::log::{LineageLogOperation, LoadLogOperation};
-use super::super::run::FinalizeRunOperation;
+use super::super::run::{FinalizeRunOperation, OwePlan};
 use super::super::tests::runs;
 use super::write::WriteStep;
 use super::*;
@@ -1236,12 +1237,29 @@ fn finalize_owes_copy() {
             ),
             Some(missed) if missed.is_empty() => assert_eq!(owed.unwrap(), Next::Done(())),
             Some(_) => {
-                let value = ByteView::from(encode_owed(&away));
-                let row = (RUN_DELIVERY_KEYSPACE, run_key(record.run_id), value);
-                assert_eq!(owed.unwrap(), Next::Call(IoCall::Write(vec![row])));
-                assert_eq!(finalize.next(IoResult::Done).unwrap(), Next::Done(()));
+                assert!(matches!(owed, Ok(Next::Call(IoCall::Child(_)))), "{owed:?}");
+                let owed = IoResult::Child(ChildOutcome::new(Ok::<(), CatalogError>(())));
+                assert_eq!(finalize.next(owed).unwrap(), Next::Done(()));
             }
         }
+    }
+}
+
+// A second finalize that misses another holder keeps the one the first missed.
+#[test]
+fn owed_holders_join() {
+    let run_id = Ulid::from_parts(4, 4);
+    let [first, second] = [7, 8].map(aruna_ops_identity::testing::node);
+    let row = |peers| ByteView::from(encode_owed(&peers));
+    let place = (RUN_DELIVERY_KEYSPACE, run_key(run_id));
+    for (stored, owed) in [
+        (None, BTreeSet::from([second])),
+        (Some(row([first].into())), BTreeSet::from([first, second])),
+    ] {
+        let mut rows = PlanRows::with_rows([(place.clone(), stored)], 1);
+        let planned = OwePlan(run_id, [second].into()).plan(&mut rows).unwrap();
+        let write = (place.0, place.1.clone(), row(owed));
+        assert_eq!(planned, Planned::changes((), Vec::new(), vec![write]));
     }
 }
 
