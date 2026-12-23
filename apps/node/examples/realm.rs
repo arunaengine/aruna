@@ -209,6 +209,11 @@ impl Member {
                     .await
             }
             "seen" => Ok(self.seen()),
+            "created" => self.created(),
+            "held" => self.held().await,
+            "copies" => self.copies().await,
+            "shard" => self.shard_documents(field(order, "shard")?).await,
+            "rows" => self.rows().await,
             other => Err(format!("unknown order {other}").into()),
         }
     }
@@ -427,6 +432,124 @@ impl Member {
             written.samples.clone()
         });
         json!({ "started": started, "seen": locked(&self.watch).seen })
+    }
+
+    /// The number and the sum of the documents this node created, by shard.
+    fn created(&self) -> Answer {
+        let written = locked(&self.load()?.written);
+        let mut shards = vec![ShardSum::default(); shard_count(&self.config)? as usize];
+        for (id, event_id) in &written.newest {
+            shards[shard_of(*id)? as usize].add_document(*id, *event_id);
+        }
+        Ok(json!({ "shards": shards.iter().map(ShardSum::answer).collect::<Vec<_>>() }))
+    }
+
+    /// The documents with a registry entry on this node.
+    async fn entries(&self) -> Result<Vec<(GroupId, Ulid)>, BoxError> {
+        let database = (self.node.context.storage_handle.database()).ok_or("no database")?;
+        tokio::task::spawn_blocking(move || {
+            // Its rows have the group and the document as their key.
+            let space = database.existing_keyspace("metadata_index")?;
+            let rows = space.ok_or("no keyspace of the registry")?;
+            let entry = |row: commonstorage::Row| -> Result<_, BoxError> {
+                let key: [u8; 32] = row.key()?.as_ref().try_into()?;
+                let (group_id, id) = key.split_at(16);
+                let ulid = |half: &[u8]| Ok::<_, BoxError>(Ulid::from_bytes(half.try_into()?));
+                Ok((ulid(group_id)?, ulid(id)?))
+            };
+            rows.iter().map(entry).collect()
+        })
+        .await?
+    }
+
+    async fn held(&self) -> Answer {
+        let mut shards = vec![0u64; shard_count(&self.config)? as usize];
+        for (_, id) in self.entries().await? {
+            shards[shard_of(id)? as usize] += 1;
+        }
+        Ok(json!({ "shards": shards }))
+    }
+
+    /// Reads and searches every document of this node: number and sums of the full copies by
+    /// shard, entries without content, and how many documents the search found.
+    async fn copies(&self) -> Answer {
+        let mut shards = vec![ShardSum::default(); shard_count(&self.config)? as usize];
+        let mut found = 0;
+        for (id, copy) in self.read_copies(self.entries().await?).await? {
+            let sum = &mut shards[shard_of(id)? as usize];
+            match copy {
+                Some(copy) => {
+                    sum.add_document(id, copy.event_id);
+                    sum.content = sum.content.wrapping_add(copy.content);
+                    found += usize::from(copy.found);
+                }
+                None => sum.bare += 1,
+            }
+        }
+        let shards: Vec<Value> = shards.iter().map(ShardSum::answer).collect();
+        Ok(json!({ "shards": shards, "found": found }))
+    }
+
+    /// Each document of one shard with the hash of its content, to name what differs.
+    async fn shard_documents(&self, shard: u32) -> Answer {
+        let mut entries = self.entries().await?;
+        entries.retain(|(_, id)| shard_of(*id).is_ok_and(|own| own == shard));
+        let copies = self.read_copies(entries).await?;
+        let named = copies.into_iter().map(|(id, copy)| {
+            let content = copy.map(|copy| format!("{} {:032x}", copy.event_id, copy.content));
+            (id.to_string(), content)
+        });
+        Ok(json!({ "documents": named.collect::<BTreeMap<_, _>>() }))
+    }
+
+    async fn read_copies(
+        &self,
+        entries: Vec<(GroupId, Ulid)>,
+    ) -> Result<Vec<(Ulid, Option<Copy>)>, BoxError> {
+        let threads = std::thread::available_parallelism()?.get();
+        let mut reads = JoinSet::new();
+        for part in entries.chunks(entries.len().div_ceil(threads * 2).max(1)) {
+            let (part, context) = (part.to_vec(), self.node.context.clone());
+            reads.spawn(async move {
+                let mut copies = Vec::with_capacity(part.len());
+                for batch in part.chunks(CHECK_DOCS) {
+                    copies.extend(read_batch(&context, batch).await?);
+                }
+                Ok::<_, String>(copies)
+            });
+        }
+        let mut copies = Vec::with_capacity(entries.len());
+        while let Some(read) = reads.join_next().await {
+            copies.extend(read??);
+        }
+        Ok(copies)
+    }
+
+    /// Rows and bytes of every keyspace of this node, and its number of registry entries.
+    async fn rows(&self) -> Answer {
+        let mut counts = JoinSet::new();
+        for (name, database) in self.databases() {
+            for space in database.keyspace_names()? {
+                let database = database.clone();
+                counts.spawn_blocking(move || -> Result<_, BoxError> {
+                    let (mut rows, mut bytes) = (0u64, 0u64);
+                    if let Some(keyspace) = database.existing_keyspace(&space)? {
+                        for row in keyspace.iter() {
+                            let (key, value) = row.into_inner()?;
+                            (rows, bytes) = (rows + 1, bytes + (key.len() + value.len()) as u64);
+                        }
+                    }
+                    Ok((format!("{name}:{space}"), (rows, bytes)))
+                });
+            }
+        }
+        let mut spaces = BTreeMap::new();
+        while let Some(counted) = counts.join_next().await {
+            let (space, count) = counted??;
+            spaces.insert(space, count);
+        }
+        spaces.retain(|_, (rows, _)| *rows > 0);
+        Ok(json!({ "spaces": spaces, "documents": self.entries().await?.len() }))
     }
 
     /// The databases of this node: one, or three in a revision that keeps the graphs and the
@@ -802,6 +925,84 @@ async fn find_documents(
             .collect(),
         other => Err(format!("unexpected search answer {other:?}")),
     }
+}
+
+/// A full copy of one document: its last event, the hash of record and content, and whether the
+/// search finds it.
+struct Copy {
+    event_id: Ulid,
+    content: u128,
+    found: bool,
+}
+
+async fn read_batch(
+    context: &DriverContext,
+    batch: &[(GroupId, Ulid)],
+) -> Result<Vec<(Ulid, Option<Copy>)>, String> {
+    let mut views = Vec::with_capacity(batch.len());
+    for few in batch.chunks(FIND_DOCS) {
+        let reads = (few.iter())
+            .map(|(group_id, id)| drive(GetDocumentOperation::new(*group_id, *id), context));
+        let read = join_all(reads).await;
+        views.extend((few.iter().zip(read)).map(|((_, id), view)| (*id, view.ok())));
+    }
+    let read: Vec<_> = (views.iter())
+        .filter_map(|(_, view)| view.as_ref().map(|view| view.record.clone()))
+        .collect();
+    let found = match read.is_empty() {
+        true => HashSet::new(),
+        false => find_documents(context, read, COMMON_WORD).await?,
+    };
+    let copied = views.into_iter().map(|(id, view)| {
+        let copy = view.map(|view| {
+            let record = postcard::to_allocvec(&view.record).map_err(|error| error.to_string())?;
+            Ok::<_, String>(Copy {
+                event_id: view.record.last_event_id,
+                content: short_hash(&[&record, view.jsonld.as_bytes()]),
+                found: found.contains(&id),
+            })
+        });
+        Ok((id, copy.transpose()?))
+    });
+    copied.collect()
+}
+
+/// Sums over the documents of a shard that do not depend on their order.
+#[derive(Clone, Default)]
+struct ShardSum {
+    count: u64,
+    events: u128,
+    content: u128,
+    bare: u64,
+}
+
+impl ShardSum {
+    fn add_document(&mut self, id: Ulid, event_id: Ulid) {
+        self.count += 1;
+        let hash = short_hash(&[&id.to_bytes(), &event_id.to_bytes()]);
+        self.events = self.events.wrapping_add(hash);
+    }
+
+    fn answer(&self) -> Value {
+        let (events, content) = (self.events, self.content);
+        json!([
+            self.count,
+            format!("{events:032x}"),
+            format!("{content:032x}"),
+            self.bare
+        ])
+    }
+}
+
+fn short_hash(parts: &[&[u8]]) -> u128 {
+    let mut hasher = blake3::Hasher::new();
+    for part in parts {
+        hasher.update(&(part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    let mut short = [0; 16];
+    short.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    u128::from_be_bytes(short)
 }
 
 fn shard_of(id: Ulid) -> Result<u32, BoxError> {
