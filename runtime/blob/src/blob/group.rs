@@ -239,10 +239,6 @@ impl BlobHandler {
                 created,
                 used: false,
             },
-            // A found bucket that refuses the test write belongs to somebody else.
-            Err(BlobError::WriteError(reason)) if !created => {
-                BlobEvent::Error(BlobError::MakeBucketError(reason))
-            }
             Err(error) => BlobEvent::Error(error),
         }
     }
@@ -624,7 +620,8 @@ async fn probe(
     label: &str,
     name: &str,
 ) -> Result<(), BlobError> {
-    let probe = format!("{PROBE_PREFIX}/{}", Ulid::generate());
+    // One name per storage, so test objects that cannot be deleted never pile up.
+    let probe = format!("{PROBE_PREFIX}/{backend_id}");
     if let Err(error) = operator.write(&probe, b"aruna".to_vec()).await {
         tracing::warn!(%backend_id, kind = ?error.kind(), "group backend test write failed");
         return Err(BlobError::WriteError(probe_message(

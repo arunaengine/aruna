@@ -6,6 +6,7 @@ use crate::egress::EgressGuard;
 use crate::opendal::{environment_variable, s3_region};
 use aruna_core::errors::BlobError;
 use aruna_core::stream::{BackendStream, BoxStream, StreamError};
+use aruna_core::structs::storage::group_backend::PROBE_PREFIX;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{
     BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation,
@@ -627,10 +628,7 @@ pub async fn ensure_bucket(
 ) -> Result<bool, BlobError> {
     let client = config_client(config, Transport::Screened(guard))?;
     let ensured = timeout(limit, find_or_create(&client, config, bucket)).await;
-    ensured.unwrap_or_else(|_| {
-        let reason = "The storage did not answer in time.";
-        Err(BlobError::WriteError(reason.to_string()))
-    })
+    ensured.map_err(|_| unanswered())?
 }
 
 async fn find_or_create(
@@ -662,8 +660,8 @@ async fn find_or_create(
     }
 }
 
-/// Whether `bucket` holds any object, also outside the root of the storage. One that does not
-/// answer the listing within `limit`, or refuses it, counts as used.
+/// Whether `bucket` holds any object but Aruna's test objects, also outside the root of the
+/// storage. It fails after `limit` and refuses like [`ensure_bucket`].
 pub async fn is_used(
     config: &HashMap<String, String>,
     bucket: &str,
@@ -671,10 +669,18 @@ pub async fn is_used(
     limit: Duration,
 ) -> Result<bool, BlobError> {
     let client = config_client(config, Transport::Screened(guard))?;
-    let list = client.list_objects_v2().bucket(bucket).max_keys(1);
+    let list = client.list_objects_v2().bucket(bucket);
     let listed = timeout(limit, list.send().boxed()).await;
-    let empty = listed.is_ok_and(|listed| listed.is_ok_and(|page| page.contents().is_empty()));
-    Ok(!empty)
+    let listed = listed.map_err(|_| unanswered())?;
+    let page = listed.map_err(|error| bucket_error(bucket, "list", &error))?;
+    // A test object that could not be deleted must not send the next try to another bucket.
+    let probe = |key: &str| key.contains(PROBE_PREFIX);
+    let mut objects = page.contents().iter();
+    Ok(objects.any(|object| !object.key().is_some_and(probe)))
+}
+
+fn unanswered() -> BlobError {
+    BlobError::WriteError("The storage did not answer in time.".to_string())
 }
 
 /// Whether `bucket` exists; nothing is created.
@@ -1007,19 +1013,28 @@ mod tests {
 
     #[tokio::test]
     async fn finds_used_buckets() {
-        // Files anywhere in a found bucket count, and one the key may not list counts as used.
+        // Files anywhere in a found bucket count, a test object left behind does not.
         let guard = EgressGuard::new(aruna_core::egress::EgressPolicy::loopback()).unwrap();
         let listing = |files: &str| format!("<ListBucketResult>{files}</ListBucketResult>");
         let file = "<Contents><Key>backups/data</Key><Size>1</Size></Contents>";
+        let probe = "<Contents><Key>lab/_aruna_backend_probe/01J</Key><Size>5</Size></Contents>";
         for (body, used) in [
             (listing(""), false),
             (listing(file), true),
-            ("no listing".to_string(), true),
+            (listing(probe), false),
+            (listing(&format!("{probe}{file}")), true),
         ] {
             let config = endpoint_config(serving("200 OK", body.clone()).await);
             let found = is_used(&config, "lab-2", &guard, TIMEOUT).await;
             assert_eq!(found, Ok(used), "{body}");
         }
+        // Without a listing nobody knows: a refusal names a foreign bucket, trouble is tried again.
+        let denied = endpoint_config(answering("403 Forbidden", "AccessDenied").await);
+        let found = is_used(&denied, "lab-2", &guard, TIMEOUT).await;
+        assert!(matches!(found, Err(BlobError::MakeBucketError(_))));
+        let broken = endpoint_config(serving("200 OK", "no listing".to_string()).await);
+        let found = is_used(&broken, "lab-2", &guard, TIMEOUT).await;
+        assert!(matches!(found, Err(BlobError::WriteError(_))));
     }
 
     #[tokio::test]
