@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use aruna_core::keyspaces::{CREATE_ACCEPTANCE_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
+use aruna_core::keyspaces::{EVENT_LOG_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
 use aruna_core::structs::execution::workflow_run::RunState;
 use aruna_rdf_graph::{GraphHandle, GraphOptions, MetadataSearchStorage};
 use aruna_runner::driver::{DriverContext, drive};
@@ -43,10 +43,11 @@ async fn publish(context: &DriverContext) -> Result<WorkflowRunRecord, CatalogEr
     drive(write, context).await
 }
 
-/// The documents this node accepted a create for.
+/// The documents this node accepted a create for. Its row has the id of the document as its key,
+/// and the rows of later events have a longer one.
 fn documents(context: &DriverContext) -> Vec<Vec<u8>> {
     let rows = MemoryStorage::rows(&context.storage_handle).into_keys();
-    rows.filter(|(space, _)| *space == CREATE_ACCEPTANCE_KEYSPACE)
+    rows.filter(|(space, key)| *space == EVENT_LOG_KEYSPACE && key.len() == 16)
         .map(|(_, key)| key.to_vec())
         .collect()
 }
