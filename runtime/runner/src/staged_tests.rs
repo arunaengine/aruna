@@ -3,10 +3,13 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::future::poll_fn;
 use std::path::Path;
+use std::pin::pin;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -340,26 +343,47 @@ async fn failed_commits_whole() {
     }
 }
 
+/// Polls `run` until it ends or its caller leaves: after `polls` polls, while the run waits for an
+/// answer or once that is `answered`. Tells whether the run ended.
+async fn leave_after(run: impl Future, polls: usize, answered: bool) -> bool {
+    let (mut run, mut polled) = (pin!(run), 0);
+    poll_fn(|cx| {
+        if answered && polled == polls {
+            return Poll::Ready(false);
+        }
+        polled += 1;
+        match run.as_mut().poll(cx) {
+            Poll::Ready(_) => Poll::Ready(true),
+            Poll::Pending if !answered && polled == polls => Poll::Ready(false),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
 // A caller that leaves takes its graph changes and rows along at any point before the commit, and
 // neither its graphs nor its place among the staged transactions stay taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gone_callers_free() {
     every_node(async |_dir, context| {
-        for polls in 0..60 {
-            let left = context.clone();
-            let run = tokio::spawn(async move {
-                let mut run = Box::pin(drive(StoreNames::new(&[(0, Some("left"))]), &left));
-                for _ in 0..polls {
-                    if futures_util::poll!(&mut run).is_ready() {
-                        return true;
-                    }
-                    tokio::time::sleep(Duration::from_micros(300)).await;
+        let mut gone = 0;
+        // Quick answers end a run within few polls, so each round leaves at other points.
+        for round in 0..12 {
+            for polls in 1.. {
+                let name = format!("{round} {polls}");
+                let run = drive(StoreNames::new(&[(0, Some(&name))]), &context);
+                let ended = leave_after(run, polls, round % 2 == 0).await;
+                while context.storage_handle.pending_transactions() > 0 {
+                    tokio::task::yield_now().await;
                 }
-                false
-            });
-            run.await.expect("the caller leaves");
-            name_of(&context, 0).await;
+                name_of(&context, 0).await;
+                if ended {
+                    break;
+                }
+                gone += 1;
+            }
         }
+        assert!(gone > 0, "no caller left");
         assert_free(&context, 0).await;
     })
     .await;
