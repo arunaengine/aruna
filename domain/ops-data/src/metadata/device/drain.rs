@@ -225,6 +225,11 @@ impl Operation for ForwardEntryOperation {
     type Output = ();
     type Error = IoError;
 
+    /// Its claim keeps others from the entry until it stores the next state.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }

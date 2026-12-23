@@ -42,9 +42,17 @@ enum UpkeepPhase {
     Seen(Option<Key>),
     Kept(Option<Key>),
     Replay(Option<Key>),
-    DeleteBatch(Box<UpkeepPhase>),
+    /// The deletes of one page, counted as this kind; the phase goes on after them.
+    DeleteBatch(Pruned, Box<UpkeepPhase>),
     Records(Option<Key>),
     Sync,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pruned {
+    Counters,
+    Seen,
+    Kept,
 }
 
 /// Sweeps expired automation rows and repairs any drifted automation service accounts.
@@ -135,9 +143,8 @@ impl Operation for AutoUpkeepOperation {
                     None => UpkeepPhase::Seen(None),
                 };
                 if !dead.is_empty() {
-                    self.report.pruned_counters += dead.len();
-                    self.phase = UpkeepPhase::DeleteBatch(Box::new(follow));
-                    return Ok(Next::Call(SettleRowsOperation::new(dead).into_call()));
+                    self.phase = UpkeepPhase::DeleteBatch(Pruned::Counters, Box::new(follow));
+                    return Ok(Next::Call(SettleRowsOperation::new(dead).counted()));
                 }
                 Ok(self.continue_phase(follow))
             }
@@ -153,9 +160,8 @@ impl Operation for AutoUpkeepOperation {
                     None => UpkeepPhase::Kept(None),
                 };
                 if !dead.is_empty() {
-                    self.report.pruned_seen += dead.len();
-                    self.phase = UpkeepPhase::DeleteBatch(Box::new(follow));
-                    return Ok(Next::Call(SettleRowsOperation::new(dead).into_call()));
+                    self.phase = UpkeepPhase::DeleteBatch(Pruned::Seen, Box::new(follow));
+                    return Ok(Next::Call(SettleRowsOperation::new(dead).counted()));
                 }
                 Ok(self.continue_phase(follow))
             }
@@ -173,9 +179,8 @@ impl Operation for AutoUpkeepOperation {
                     None => UpkeepPhase::Replay(None),
                 };
                 if !dead.is_empty() {
-                    self.report.pruned_kept += dead.len();
-                    self.phase = UpkeepPhase::DeleteBatch(Box::new(follow));
-                    return Ok(Next::Call(SettleRowsOperation::new(dead).into_call()));
+                    self.phase = UpkeepPhase::DeleteBatch(Pruned::Kept, Box::new(follow));
+                    return Ok(Next::Call(SettleRowsOperation::new(dead).counted()));
                 }
                 Ok(self.continue_phase(follow))
             }
@@ -191,14 +196,18 @@ impl Operation for AutoUpkeepOperation {
                     None => UpkeepPhase::Records(None),
                 };
                 if !dead.is_empty() {
-                    self.report.pruned_seen += dead.len();
-                    self.phase = UpkeepPhase::DeleteBatch(Box::new(follow));
-                    return Ok(Next::Call(SettleRowsOperation::new(dead).into_call()));
+                    self.phase = UpkeepPhase::DeleteBatch(Pruned::Seen, Box::new(follow));
+                    return Ok(Next::Call(SettleRowsOperation::new(dead).counted()));
                 }
                 Ok(self.continue_phase(follow))
             }
-            UpkeepPhase::DeleteBatch(follow) => {
-                result.child::<(), IoError>()??;
+            UpkeepPhase::DeleteBatch(kind, follow) => {
+                let count = result.child::<usize, IoError>()??;
+                match kind {
+                    Pruned::Counters => self.report.pruned_counters += count,
+                    Pruned::Seen => self.report.pruned_seen += count,
+                    Pruned::Kept => self.report.pruned_kept += count,
+                }
                 Ok(self.continue_phase(*follow))
             }
             UpkeepPhase::Records(_) => {

@@ -109,6 +109,11 @@ impl Operation for KeepResumeOperation {
     type Output = ();
     type Error = ImportError;
 
+    /// No import starts in an open transfer, and an older checkpoint only repeats a part.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, ImportError> {
         let open = OpenImportsOperation::new(&self.bucket);
         Ok(Next::Call(IoCall::child(open)))

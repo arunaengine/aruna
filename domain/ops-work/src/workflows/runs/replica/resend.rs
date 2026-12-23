@@ -29,7 +29,7 @@ const ROWS: usize = 256;
 pub struct ResendOwedOperation {
     local: (NodeId, RealmId),
     after: Option<Key>,
-    rows: VecDeque<(Ulid, BTreeSet<NodeId>, Value)>,
+    rows: VecDeque<(Ulid, Owed, Value)>,
     away: BTreeSet<NodeId>,
     step: ResendStep,
 }
@@ -38,9 +38,12 @@ pub struct ResendOwedOperation {
 enum ResendStep {
     Page,
     /// The run, its replicas still owed the entry, and the stored row.
-    Send(Ulid, BTreeSet<NodeId>, Value),
+    Send(Ulid, Owed, Value),
     Settle,
 }
+
+/// What a delivery row holds: its count of misses and the holders.
+type Owed = (u64, BTreeSet<NodeId>);
 
 impl Operation for ResendOwedOperation {
     type Output = ();
@@ -67,7 +70,7 @@ impl Operation for ResendOwedOperation {
                 self.rows.extend(readable);
                 self.next_row()
             }
-            ResendStep::Send(run_id, owed, seen) => {
+            ResendStep::Send(run_id, (misses, owed), seen) => {
                 let left: BTreeSet<NodeId> = match result.child::<SendReport, CatalogError>()? {
                     Ok(sent) => {
                         let skipped = owed.intersection(&self.away).copied();
@@ -90,7 +93,7 @@ impl Operation for ResendOwedOperation {
                     true => None,
                     false if left == owed => return self.next_row(),
                     false => {
-                        let left = encode_owed(&left).into();
+                        let left = encode_owed(misses, &left).into();
                         Some((RUN_DELIVERY_KEYSPACE, key.clone(), left))
                     }
                 };
@@ -125,7 +128,7 @@ impl ResendOwedOperation {
     /// page once every row of this one is done.
     fn next_row(&mut self) -> Result<Next<()>, CatalogError> {
         while let Some((run_id, owed, seen)) = self.rows.pop_front() {
-            let targets: BTreeSet<NodeId> = owed.difference(&self.away).copied().collect();
+            let targets: BTreeSet<NodeId> = owed.1.difference(&self.away).copied().collect();
             if targets.is_empty() {
                 continue;
             }

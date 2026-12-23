@@ -160,6 +160,11 @@ impl Operation for FinishUnbindOperation {
     type Output = ();
     type Error = FolderError;
 
+    /// A folder being deleted never comes back, and its pass scope keeps others out.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn hold_scope(&self) -> Option<HoldScope> {
         Some(super::super::folder_scope(self.folder_id))
     }

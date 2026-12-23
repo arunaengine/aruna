@@ -356,6 +356,11 @@ impl Operation for RetireObligationsOperation {
     type Output = ();
     type Error = BlobQueueError;
 
+    /// Only the one queue pass of this node moves the cursor.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Turn<()> {
         if self.obligations.is_empty() && self.jobs.is_empty() {
             if self.cursor.0 == self.cursor.1 {

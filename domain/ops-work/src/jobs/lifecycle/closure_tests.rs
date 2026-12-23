@@ -255,7 +255,7 @@ fn sweep_drops_expired() {
     let swept = sweep.next(page(vec![old.clone(), open], None));
     // A launch closed again meanwhile under a later deadline keeps its row.
     let settle = SettleRowsOperation::delete(SUBMISSION_CLOSURE_KEYSPACE, old.0, old.1);
-    assert_eq!(swept, Ok(Next::Call(settle.into_call())));
-    let settled = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
+    assert_eq!(swept, Ok(Next::Call(settle.counted())));
+    let settled = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(1usize)));
     assert_eq!(sweep.next(settled), Ok(Next::Done(1)));
 }

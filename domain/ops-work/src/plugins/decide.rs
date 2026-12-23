@@ -312,7 +312,7 @@ impl Operation for PruneSeen {
 
     fn next(&mut self, answer: IoResult) -> Result<Next<usize>, StoreError> {
         if let Some(next) = self.deleting.take() {
-            answer.child::<(), IoError>()??;
+            self.pruned += answer.child::<usize, IoError>()??;
             return Ok(match next {
                 Some(key) => {
                     self.after = Some(key);
@@ -330,9 +330,8 @@ impl Operation for PruneSeen {
             })
             .map(|(key, seen)| seen_delete(PLUGIN_SEEN_KEYSPACE, key, seen))
             .collect();
-        self.pruned += old.len();
         self.deleting = Some(next);
-        Ok(Next::Call(SettleRowsOperation::new(old).into_call()))
+        Ok(Next::Call(SettleRowsOperation::new(old).counted()))
     }
 }
 

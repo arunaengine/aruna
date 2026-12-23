@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::WORKFLOW_TOOL_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::workflow::{
     StoredFile, StoredWorkflowLanguage, ToolCuration, ToolRecord, WorkflowFiles, tool_key,
     tool_version_prefix,
@@ -251,6 +251,11 @@ impl DeleteToolOperation {
 impl Operation for DeleteToolOperation {
     type Output = ();
     type Error = CatalogError;
+
+    /// The listed copies go whatever they hold by now.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, CatalogError> {
         let copies = self.copies.take().ok_or(IoError::Unfinished)?;

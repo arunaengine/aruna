@@ -96,6 +96,11 @@ impl Operation for AuditWrite {
     type Output = ();
     type Error = StorageError;
 
+    /// Only new audit rows are written here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, StorageError> {
         Ok(Next::Call(IoCall::Write(self.rows.clone())))
     }

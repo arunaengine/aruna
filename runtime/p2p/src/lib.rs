@@ -68,6 +68,7 @@ use ulid::Ulid;
 use config::{DiscoveryMethod, RelayMethod};
 use connection_pool::{Monitor, PoolCounts};
 use dht::handle::DhtHandle;
+use document_sync::undelivered::DeliveryLag;
 use document_sync::{DocumentSyncService, PendingEviction, ShardGenesisProbe};
 use error::{NetError, Result};
 use heartbeat::HeartbeatSlot;
@@ -356,6 +357,12 @@ impl NetHandle {
     pub async fn ensure_local_topics(&self, topics: &[::irokle::TopicId]) -> Result<()> {
         let (sync, topics) = (Arc::clone(&self.inner.document_sync), topics.to_vec());
         run_blocking(move || sync.ensure_local_topics(&topics)).await
+    }
+
+    /// What peers have not confirmed yet of the events of this node.
+    pub async fn delivery_lag(&self, now_ms: u64) -> Result<DeliveryLag> {
+        let sync = Arc::clone(&self.inner.document_sync);
+        run_blocking(move || sync.delivery_lag(now_ms)).await
     }
 
     /// Whether a document sync topic's genesis is known locally.

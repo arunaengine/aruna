@@ -59,7 +59,7 @@ fn operation(spec: SubmitJobSpec) -> SubmitJobOperation {
 #[test]
 fn plain_job_writes() {
     let mut operation = operation(spec(None));
-    assert_eq!(operation.transaction(), TransactionMode::None);
+    assert_eq!(operation.transaction(), TransactionMode::Separate);
     assert!(matches!(
         operation.first(),
         Ok(Next::Call(IoCall::Write(_)))

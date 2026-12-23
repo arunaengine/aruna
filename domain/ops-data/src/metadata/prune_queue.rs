@@ -235,6 +235,11 @@ impl Operation for EnqueuePruneOperation {
     type Output = ();
     type Error = MetadataGraphError;
 
+    /// Every prune job of a graph asks for the same.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         if !self.written {
             self.now_ms = now_ms;
@@ -295,6 +300,11 @@ enum TombstoneStage {
 impl Operation for TombstonesOperation {
     type Output = TombstoneProcessingResult;
     type Error = MetadataGraphError;
+
+    /// A deleted graph never comes back, so its leftovers go whatever they hold by now.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<TombstoneProcessingResult>, MetadataGraphError> {
         self.next_tombstone()
@@ -424,6 +434,11 @@ enum BatchStage {
 impl Operation for PruneBatchOperation {
     type Output = GraphDrainResult;
     type Error = MetadataGraphError;
+
+    /// Only a new queue entry is written here; the job rows settle as they were read.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         if self.stage == BatchStage::Due {

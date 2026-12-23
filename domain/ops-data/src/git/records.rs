@@ -58,6 +58,11 @@ impl Operation for SaveRowOperation {
     type Output = ();
     type Error = GitError;
 
+    /// The row belongs to a repository, and the caller runs under its hold.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, GitError> {
         let row = std::mem::replace(&mut self.row, Err(GitError::Unavailable))?;
         Ok(Next::Call(IoCall::Write(vec![row])))
@@ -338,6 +343,11 @@ pub(super) struct RemoveRowOperation {
 impl Operation for RemoveRowOperation {
     type Output = ();
     type Error = GitError;
+
+    /// A pending merge is stored once, so its row goes whatever it holds.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, GitError> {
         Ok(Next::Call(IoCall::Delete(vec![self.row.clone()])))

@@ -9,7 +9,7 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{NODE_STATS_KEYSPACE, REALM_CONFIG_KEYSPACE, USAGE_STATS_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
@@ -748,6 +748,11 @@ pub struct MarkDirtyOperation {
 impl Operation for MarkDirtyOperation {
     type Output = ();
     type Error = MarkDirtyError;
+
+    /// Only a new marker that asks for a publish is written here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, MarkDirtyError> {
         let Some(writes) = self.writes.take() else {

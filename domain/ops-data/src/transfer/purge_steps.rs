@@ -135,6 +135,11 @@ impl Operation for DeleteRowsOperation {
     type Output = ();
     type Error = PurgeError;
 
+    /// Only a marker under a malformed key goes here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, PurgeError> {
         Ok(Next::Call(delete_call(std::mem::take(&mut self.deletes))))
     }

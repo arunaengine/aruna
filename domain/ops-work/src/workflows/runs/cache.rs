@@ -5,7 +5,7 @@
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::keyspaces::WORKFLOW_CACHE_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::workflow_run::{
     CacheScope, RunFile, WorkflowCacheRecord, WorkflowRunRecord, cache_row,
 };
@@ -308,6 +308,11 @@ impl StoreCacheOperation {
 impl Operation for StoreCacheOperation {
     type Output = Vec<RunFile>;
     type Error = CatalogError;
+
+    /// A row holds one whole result of its task, and any of two such results is right.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

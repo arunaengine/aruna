@@ -15,6 +15,10 @@ use lru::LruCache;
 use tracing::warn;
 use ulid::Ulid;
 
+use crate::summaries::{
+    MetadataSummaryCache, SUMMARY_CACHE_BYTES, SUMMARY_CACHE_ENTRIES, SUMMARY_CACHE_TTL,
+};
+
 /// How long a registry snapshot or deletion state counts as fresh.
 const VISIBILITY_CACHE_TTL: Duration = Duration::from_secs(30);
 /// Backstop staleness of a cached result; matches the visibility TTL so a query never promises
@@ -467,6 +471,8 @@ struct QueryState {
 /// same scope. An entry holds only while its stamp, the visibility generation and the count of
 /// applied graph writes, is the current one.
 pub(crate) struct QueryCache {
+    /// RO-Crate summaries by graph and document cursor; a write forgets those of its graphs.
+    pub(crate) summaries: MetadataSummaryCache,
     state: Mutex<QueryState>,
     applies: AtomicU64,
     changes: Mutex<ChangeLog>,
@@ -482,6 +488,11 @@ impl QueryCache {
     fn with_limits(max_entries: usize, max_bytes: usize, ttl: Duration) -> Self {
         let capacity = NonZeroUsize::new(max_entries).unwrap_or(NonZeroUsize::MIN);
         Self {
+            summaries: MetadataSummaryCache::new(
+                SUMMARY_CACHE_ENTRIES,
+                SUMMARY_CACHE_BYTES,
+                SUMMARY_CACHE_TTL,
+            ),
             state: Mutex::new(QueryState {
                 entries: LruCache::new(capacity),
                 bytes: 0,
@@ -507,6 +518,9 @@ impl QueryCache {
 
     /// Marks every cached result stale after a write that may have changed `graphs`.
     fn end_apply(&self, graphs: Option<Vec<(String, Readers)>>) {
+        for (graph_iri, _) in graphs.iter().flatten() {
+            self.summaries.remove(graph_iri);
+        }
         let mut changes = locked(&self.changes);
         let count = self.applies.fetch_add(1, Ordering::AcqRel) + 1;
         changes.end(graphs, count);

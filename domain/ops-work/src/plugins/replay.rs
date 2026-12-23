@@ -460,6 +460,11 @@ impl Operation for PlanReplay {
     type Output = ReplayPlan;
     type Error = StoreError;
 
+    /// Only the one plugin worker of this node writes the row.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<ReplayPlan>, StoreError> {
         Ok(Next::Call(IoCall::child(replay_rows(
             self.install.install_id,

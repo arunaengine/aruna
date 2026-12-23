@@ -124,6 +124,11 @@ impl Operation for CreateShareOperation {
     type Output = ShareLink;
     type Error = ShareError;
 
+    /// The link is new, and each use of it checks the rights of its creator again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<ShareLink>, ShareError> {
         let config = &self.config;
         if config.link.created_by != config.auth.user_id {

@@ -12,7 +12,9 @@ use byteview::ByteView;
 
 use super::*;
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_runner::testing::assert_serial;
+use aruna_runner::explore::{Scenario, assert_sound};
+use aruna_runner::testing::{assert_serial, read_value, test_context};
+use aruna_storage::storage::handle::StorageHandle;
 
 /// The row of an offer of `group`.
 fn offered(group: u8) -> (&'static str, Key, Value) {
@@ -258,4 +260,52 @@ fn replaced_offer_reread() {
         .unwrap();
     withdraw.next(child(Ok::<_, IoError>(true))).unwrap();
     assert_eq!(withdraw.group_id, Some(Ulid::from_bytes([8; 16])));
+}
+
+/// Claims the bucket of an offer.
+struct Register;
+
+impl Scenario for Register {
+    async fn context(&self, storage: StorageHandle, _files: &std::path::Path) -> DriverContext {
+        test_context(storage)
+    }
+
+    async fn seed(&self, _context: &DriverContext) {}
+
+    async fn act(&self, context: &DriverContext) -> Result<(), String> {
+        let registered = drive(RegisterBucketOperation::new(input()), context).await;
+        registered.map_err(|error| error.to_string())
+    }
+
+    async fn recover(&self, _context: &DriverContext) {}
+
+    async fn check(
+        &self,
+        context: &DriverContext,
+        _files: &std::path::Path,
+        acknowledged: bool,
+    ) -> Vec<String> {
+        let stored = async |space| {
+            let key = offer_key("offer").to_vec();
+            read_value(&context.storage_handle, space, key)
+                .await
+                .is_some()
+        };
+        let bucket = stored(S3_BUCKET_KEYSPACE).await;
+        let offer = stored(OFFERED_DIRECTORY_KEYSPACE).await;
+        let mut problems = Vec::new();
+        if bucket != offer || (acknowledged && !offer) {
+            problems.push(format!("bucket stored: {bucket}, its offer: {offer}"));
+        }
+        if let Err(error) = self.act(context).await {
+            problems.push(format!("the next offer is refused: {error}"));
+        }
+        problems
+    }
+}
+
+// The bucket and its offer are stored together, so a broken off offer can be made again.
+#[tokio::test]
+async fn registering_survives_faults() {
+    assert_sound(&Register).await;
 }

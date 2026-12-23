@@ -111,6 +111,11 @@ impl Operation for NoteMembershipOperation {
     type Output = ();
     type Error = IoError;
 
+    /// A lost count only shows the removal one refresh later.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, IoError> {
         let key = realm_key(self.realm_id);
         self.writing = self.installed;

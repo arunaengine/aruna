@@ -60,6 +60,8 @@ pub enum SyncNote {
     Contact,
     /// The realm did not answer the last contact attempt.
     Failure,
+    /// A run of all sync passes started.
+    Started,
     /// A sync pass finished, which also ends the run it belonged to.
     Finished,
 }
@@ -95,6 +97,7 @@ impl NoteSyncOperation {
             SyncNote::Failure => {
                 state.last_contact_ms.take()?;
             }
+            SyncNote::Started => state.run_started_ms = Some(self.now_ms),
             SyncNote::Finished => {
                 state.last_contact_ms = Some(self.now_ms);
                 state.last_sync_ms = Some(self.now_ms);

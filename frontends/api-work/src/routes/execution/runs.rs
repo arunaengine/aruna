@@ -116,15 +116,15 @@ async fn workflow_run(
     let status = (record.provenance_status.clone()).map(|status| {
         serde_json::json!({
             "status": status,
-            "resource": record.provenance_document_id.map(|id| id.to_string()),
+            "resource": record.crate_document().map(|id| id.to_string()),
         })
     });
     Ok(Some(RunResponse {
         run_id: record.run_id.to_string(),
         logical_job_id: (record.parent_job_id.filter(|_| creator)).map(|id| id.to_string()),
-        run_crate: record.provenance_document_id.map(|id| id.to_string()),
+        run_crate: record.crate_document().map(|id| id.to_string()),
         run_crate_iri: record
-            .provenance_document_id
+            .crate_document()
             .map(MetadataRegistryRecord::graph_iri_for),
         run_crate_status: status.filter(|_| creator),
     }))

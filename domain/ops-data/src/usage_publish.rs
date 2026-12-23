@@ -478,6 +478,11 @@ impl Operation for RetrySignalOperation {
     type Output = ();
     type Error = IoError;
 
+    /// Only markers that ask for another publish are written here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, IoError> {
         if self.markers.is_empty() {
             return self.schedule();

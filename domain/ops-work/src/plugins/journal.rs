@@ -155,16 +155,15 @@ impl Operation for PruneJournal {
                     })
                     .map(|(key, seen)| seen_delete(EVENT_JOURNAL_KEYSPACE, key, seen))
                     .collect();
-                self.pruned += old.len();
                 let scan = more.then_some(scan);
                 if old.is_empty() {
                     return Ok(self.sources_next(scan));
                 }
                 self.phase = JournalPhase::DeletingSources(scan);
-                Ok(Next::Call(SettleRowsOperation::new(old).into_call()))
+                Ok(Next::Call(SettleRowsOperation::new(old).counted()))
             }
             JournalPhase::DeletingSources(scan) => {
-                answer.child::<(), IoError>()??;
+                self.pruned += answer.child::<usize, IoError>()??;
                 Ok(self.sources_next(scan))
             }
         }
@@ -209,7 +208,7 @@ pub(crate) mod tests {
             prune.next(first).unwrap(),
             Next::Call(IoCall::Child(_))
         ));
-        let settled = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
+        let settled = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(1usize)));
         let next = prune.next(settled).unwrap();
         assert!(
             matches!(next, Next::Call(IoCall::Page { .. })),

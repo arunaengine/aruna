@@ -6,7 +6,7 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
 use aruna_core::metadata::{AuthToken, MetadataError};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmId;
@@ -118,6 +118,11 @@ impl EnsureMirrorOperation {
 impl Operation for EnsureMirrorOperation {
     type Output = ();
     type Error = SyncMirrorError;
+
+    /// A removal leaves its own repair, which runs later and takes the mirror away again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, SyncMirrorError> {
         self.relationship.validate()?;

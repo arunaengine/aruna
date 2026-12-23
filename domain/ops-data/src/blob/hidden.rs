@@ -313,6 +313,11 @@ impl Operation for DeleteRowOperation {
     type Output = ();
     type Error = MigrationError;
 
+    /// An upload id is never used again, so its row goes whatever it holds.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Turn<()> {
         let key = self.key.take().ok_or_else(|| failed("no cleanup row"))?;
         let row = (UPLOAD_CLEANUP_KEYSPACE, key);

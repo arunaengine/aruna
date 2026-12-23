@@ -11,16 +11,18 @@ use aruna_core::keyspaces::{
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_installs::InstallState;
 use aruna_core::plugin_runs::{DEDUP_RETENTION_MS, GapRow, RECEIVER_GAP};
-use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use std::collections::BTreeMap;
 
 use ulid::Ulid;
 
+use super::install::{config_answer, config_call};
 use super::rows::{Rows, Scan, StoreError, decode, delete_call, done, seen_delete};
 use aruna_core::rows::SettleRowsOperation;
 
 #[derive(Debug, PartialEq)]
 pub struct SweepEvents {
+    realm_id: RealmId,
     installs: BTreeMap<Ulid, Standing>,
     now_ms: u64,
     phase: SweepPhase,
@@ -40,6 +42,8 @@ enum Standing {
 #[derive(Debug, PartialEq)]
 enum SweepPhase {
     Scanning(Table, Scan),
+    /// Reads the installs again for a page with rows of one the list lacks.
+    Listing(Table, Rows, SweepNext),
     /// Sends the deletes of one page; the same table goes on, or the next table follows.
     Deleting(SweepNext),
     /// The sweep ended; another answer is refused.
@@ -65,9 +69,7 @@ impl Operation for SweepEvents {
     fn first(&mut self) -> Result<Next<usize>, StoreError> {
         match &self.phase {
             SweepPhase::Scanning(_, scan) => Ok(Next::Call(scan.ask())),
-            SweepPhase::Deleting(_) | SweepPhase::Finished => {
-                Err(StoreError::Message("swept twice".into()))
-            }
+            _ => Err(StoreError::Message("swept twice".into())),
         }
     }
 
@@ -76,7 +78,7 @@ impl Operation for SweepEvents {
             SweepPhase::Finished => Err(StoreError::Message("swept twice".into())),
             SweepPhase::Deleting(next) => {
                 match answer {
-                    IoResult::Child(_) => answer.child::<(), IoError>()??,
+                    IoResult::Child(_) => self.dropped += answer.child::<usize, IoError>()??,
                     answer => done(answer)?,
                 }
                 Ok(self.advance(next))
@@ -84,15 +86,23 @@ impl Operation for SweepEvents {
             SweepPhase::Scanning(table, mut scan) => {
                 // Each page is reduced and deleted before the next one is read.
                 let (rows, more) = scan.page(answer)?;
-                let (mut deletes, dropped) = self.dropped(table, rows);
-                self.dropped += dropped;
-                deletes.reverse();
-                self.deletes = deletes;
                 let next = match more {
                     true => SweepNext::Page(table, scan),
                     false => SweepNext::Table(table.after()),
                 };
-                Ok(self.advance(next))
+                if self.lists_again(table, &rows) {
+                    self.phase = SweepPhase::Listing(table, rows, next);
+                    return Ok(Next::Call(config_call(self.realm_id)));
+                }
+                Ok(self.reduce(table, rows, next))
+            }
+            // An install is listed before its first row is written, so a list read after the rows
+            // names every install that still has a use for them.
+            SweepPhase::Listing(table, rows, next) => {
+                let config = config_answer(answer);
+                let config = config.map_err(|error| StoreError::Message(error.to_string()))?;
+                self.installs = standings(&config);
+                Ok(self.reduce(table, rows, next))
             }
         }
     }
@@ -103,7 +113,27 @@ impl SweepEvents {
         (self.installs.get(&install_id).copied()).unwrap_or(Standing::Absent)
     }
 
-    /// The deletes of one table's rows, in order, and how many rows go.
+    /// Whether rows of `table` that go with an absent install name one.
+    fn lists_again(&self, table: Table, rows: &Rows) -> bool {
+        let at = match table {
+            Table::Replays => 1,
+            Table::Creates => 0,
+            Table::Waiting | Table::Gaps => return false,
+        };
+        let absent = |key: &[u8]| self.standing(install_at(key, at)) == Standing::Absent;
+        rows.iter().any(|(key, _)| absent(key))
+    }
+
+    /// Starts the deletes of one page, then goes on with `next`.
+    fn reduce(&mut self, table: Table, rows: Rows, next: SweepNext) -> Next<usize> {
+        let (mut deletes, dropped) = self.dropped(table, rows);
+        self.dropped += dropped;
+        deletes.reverse();
+        self.deletes = deletes;
+        self.advance(next)
+    }
+
+    /// The deletes of one table's rows, in order, and how many rows go as far as it is known now.
     fn dropped(&self, table: Table, rows: Rows) -> (Vec<IoCall>, usize) {
         match table {
             Table::Replays => {
@@ -135,12 +165,9 @@ impl SweepEvents {
                     };
                     expired || self.standing(install_at(key, at)) == Standing::Removing
                 });
-                // A gap counted again since the page was read stays.
-                let gaps: Vec<_> = keys
-                    .map(|(key, seen)| seen_delete(PLUGIN_GAPS_KEYSPACE, key, seen))
-                    .collect();
-                let count = gaps.len();
-                (vec![SettleRowsOperation::new(gaps).into_call()], count)
+                // A gap counted again since the page was read stays, so the delete counts.
+                let gaps = keys.map(|(key, seen)| seen_delete(PLUGIN_GAPS_KEYSPACE, key, seen));
+                (vec![SettleRowsOperation::new(gaps.collect()).counted()], 0)
             }
             Table::Creates => {
                 let keys = (rows.into_iter())
@@ -172,7 +199,18 @@ impl SweepEvents {
 /// once their install is absent or removing, as only this node wrote them; waiting and reported
 /// rows go only while it is removing, as a receiver may not have the install record yet.
 pub fn sweep_events(config: &RealmConfigDocument, now_ms: u64) -> SweepEvents {
-    let installs = (config.installs.iter())
+    SweepEvents {
+        realm_id: config.realm_id,
+        installs: standings(config),
+        now_ms,
+        phase: SweepPhase::Scanning(Table::Replays, Table::Replays.scan()),
+        deletes: Vec::new(),
+        dropped: 0,
+    }
+}
+
+fn standings(config: &RealmConfigDocument) -> BTreeMap<Ulid, Standing> {
+    (config.installs.iter())
         .map(|install| {
             let standing = match install.state == InstallState::Removing {
                 true => Standing::Removing,
@@ -180,14 +218,7 @@ pub fn sweep_events(config: &RealmConfigDocument, now_ms: u64) -> SweepEvents {
             };
             (install.install_id, standing)
         })
-        .collect();
-    SweepEvents {
-        installs,
-        now_ms,
-        phase: SweepPhase::Scanning(Table::Replays, Table::Replays.scan()),
-        deletes: Vec::new(),
-        dropped: 0,
-    }
+        .collect()
 }
 
 /// The tables a sweep reads, in order.
