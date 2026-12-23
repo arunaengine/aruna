@@ -47,7 +47,7 @@ pub struct BatchOutcome {
     pub cross_topic: BTreeSet<DocumentSyncDependency>,
     pub satisfied: BTreeSet<DocumentSyncDependency>,
     pub deferred_creates: bool,
-    /// Registry events nothing later in the batch depends on; the pass applies them in one commit.
+    /// Events nothing later in the batch depends on; the pass applies them in one commit.
     pub late_events: Vec<ApplyEventPlan>,
     /// A distribution snapshot could not be parked because the bound was reached.
     pub overflowed: bool,
@@ -67,7 +67,7 @@ pub struct ApplyBatchOperation {
     /// The node whose drain runs the follow-ups, stored with each apply when set.
     followups: Option<FollowUpNode>,
     snapshot: Option<Arc<ConfigSnapshot>>,
-    /// Registry events since the last event of another kind, kept for the end of the pass.
+    /// Events since the last one that must observe them, kept for the end of the pass.
     late: Vec<ApplyEventPlan>,
     /// How many of the next events apply at once, because a later event must observe them.
     direct: usize,
@@ -295,7 +295,8 @@ impl ApplyBatchOperation {
                 None => self.start_retry(),
             });
         };
-        if !self.late.is_empty() && !registry_upsert(&batch_event.event) {
+        let waits = joins_pass(&batch_event.event) || creates_document(&batch_event.event);
+        if !self.late.is_empty() && !waits {
             self.apply_late();
             return None;
         }
@@ -375,7 +376,7 @@ impl ApplyBatchOperation {
                     identity,
                     event,
                 };
-                if registry_upsert(&plan.event) && !direct {
+                if joins_pass(&plan.event) && !direct {
                     self.late.push(plan);
                     return None;
                 }
@@ -387,28 +388,23 @@ impl ApplyBatchOperation {
                     self.on_event(planned.output);
                     return None;
                 }
+                if !self.late.is_empty() {
+                    self.current = Some(kept_event(plan));
+                    self.apply_late();
+                    return None;
+                }
                 let call = self.apply_call(plan, identity);
                 Some(self.call(Wait::Applied(cleanup), call))
             }
         }
     }
 
-    /// Puts the kept registry events back in front, so they apply one by one before the current
-    /// event, which must observe them.
+    /// Puts the kept events back in front, so they apply one by one before the current event, which
+    /// must observe them.
     fn apply_late(&mut self) {
         let current = self.current.take();
         self.direct = self.late.len();
-        let late = std::mem::take(&mut self.late).into_iter().map(|plan| {
-            let ApplyEventPlan {
-                event, identity, ..
-            } = plan;
-            BatchEvent {
-                event,
-                actor: identity.actor,
-                actor_seq: identity.actor_seq,
-                publisher_allowed: true,
-            }
-        });
+        let late = std::mem::take(&mut self.late).into_iter().map(kept_event);
         for event in late.chain(current).rev() {
             self.events.push_front(event);
         }
@@ -681,14 +677,27 @@ struct DeferredAdmin {
     reason: String,
 }
 
-fn registry_upsert(event: &DocumentEvent) -> bool {
+/// Whether an event waits for the end of the pass, where many apply in one commit. Such an event
+/// reads single rows only, so each sees what those before it changed.
+fn joins_pass(event: &DocumentEvent) -> bool {
     matches!(
         event,
         DocumentEvent::Upsert {
-            target: DocumentTarget::MetadataRegistry { .. },
+            target: DocumentTarget::MetadataRegistry { .. }
+                | DocumentTarget::PersistentIdMapping { .. },
             ..
         }
     )
+}
+
+/// The batch event a screened `plan` came from.
+fn kept_event(plan: ApplyEventPlan) -> BatchEvent {
+    BatchEvent {
+        event: plan.event,
+        actor: plan.identity.actor,
+        actor_seq: plan.identity.actor_seq,
+        publisher_allowed: true,
+    }
 }
 
 /// Whether an event may hold a metadata create or update, which waits for the end of the pass.

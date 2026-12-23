@@ -13,6 +13,9 @@ use super::*;
 use crate::calls::IoError;
 use crate::document::{AppliedStep, DocumentChange, DocumentChangeKind, DocumentSyncRevision};
 use crate::events::{Event, NetEvent};
+use crate::metadata::{MetadataEventPayload, MetadataEventRecord};
+use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
+use crate::user::id::UserId;
 
 type Answer = Result<Next<BatchOutcome>, ApplyError>;
 
@@ -156,6 +159,46 @@ fn registry_target(document: u64) -> DocumentTarget {
     }
 }
 
+/// The create event of a document on the shard topic of `placed`.
+fn create_event(document: u64, actor_seq: u64) -> BatchEvent {
+    let (document_id, event_id) = (Ulid::from_parts(document, 6), Ulid::from_parts(document, 7));
+    let path = "datasets/registry";
+    let record = MetadataRegistryRecord {
+        realm_id: realm(),
+        group_id: Ulid::from_parts(5, 5),
+        document_id,
+        document_path: path.to_string(),
+        graph_iri: MetadataRegistryRecord::graph_iri_for(document_id),
+        public: true,
+        permission_path: path.to_string(),
+        placement: placed(),
+        holder_node_ids: vec![node()],
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        establishing_event_id: event_id,
+        last_event_id: event_id,
+    };
+    let record = MetadataEventRecord {
+        event_id,
+        record,
+        user_id: UserId::nil(realm()),
+        node_id: node(),
+        payload: MetadataEventPayload::RoCrate {
+            jsonld: "{}".to_string(),
+        },
+        occurred_at_ms: 1,
+    };
+    let target = DocumentTarget::MetadataCreateEvent {
+        document_id,
+        event_id,
+    };
+    let mut created = shard_event(target, actor_seq);
+    if let DocumentEvent::Upsert { bytes, .. } = &mut created.event {
+        *bytes = postcard::to_allocvec(&record).unwrap();
+    }
+    created
+}
+
 fn shard_batch(events: Vec<BatchEvent>) -> ApplyBatchOperation {
     let topic = registry_target(1).sync_topic_id(realm(), &placed());
     ApplyBatchOperation::new(topic, realm(), events, Vec::new())
@@ -189,6 +232,44 @@ fn keeps_trailing_registry() {
     let expected = events.map(|event| (event.actor_seq, event.event));
     assert_eq!(kept, expected);
     assert!(outcome.applied_targets.is_empty());
+}
+
+// Registry rows, persistent ids and new documents of a topic mix freely, as a node that catches up
+// receives them, and still take no commit of their own.
+#[test]
+fn keeps_mixed_events() {
+    let mapping = |document| DocumentTarget::PersistentIdMapping {
+        document_id: Ulid::from_parts(document, 6),
+    };
+    let events = [
+        shard_event(registry_target(1), 1),
+        shard_event(mapping(1), 2),
+        create_event(2, 3),
+        shard_event(registry_target(2), 4),
+        shard_event(mapping(2), 5),
+    ];
+    let outcome = done(shard_batch(events.to_vec()).first());
+    let kept: Vec<_> = (outcome.late_events.iter())
+        .map(|plan| plan.identity.actor_seq)
+        .collect();
+    assert_eq!(kept, [1, 2, 4, 5]);
+    assert_eq!(outcome.pending_creates.len(), 1);
+}
+
+// A create that cannot wait, here for its broken payload, observes the events before it.
+#[test]
+fn broken_create_flushes() {
+    let target = DocumentTarget::MetadataCreateEvent {
+        document_id: Ulid::from_parts(2, 6),
+        event_id: Ulid::from_parts(2, 7),
+    };
+    let events = [shard_event(registry_target(1), 1), shard_event(target, 2)];
+    let mut batch = shard_batch(events.to_vec());
+    assert!(applies(batch.first(), &events[0]));
+    assert!(applies(
+        batch.next(child(ApplyOutcome::Skipped)),
+        &events[1]
+    ));
 }
 
 // Thousands of events that need no call run in a loop, so a long catch-up needs no deep stack.
