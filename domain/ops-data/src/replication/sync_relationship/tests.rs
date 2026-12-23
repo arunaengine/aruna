@@ -10,6 +10,7 @@ use super::remove::RemoveOutgoingOperation;
 use super::store::StoreRelationshipOperation;
 use super::*;
 use crate::replication::mirror_repair::record::MirrorRecordOperation;
+use crate::replication::mirror_repair::status::StoreStatusOperation;
 use aruna_core::calls::{ChildOutcome, IoResult, Next};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
@@ -23,6 +24,7 @@ use aruna_core::structs::sync_relationship::{
 };
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive, drive_retry};
+use aruna_runner::testing::run_between;
 use aruna_storage::storage::memory::MemoryStorage;
 use byteview::ByteView;
 use std::time::SystemTime;
@@ -297,6 +299,68 @@ async fn removal_clears_fingerprints() {
     let get = GetRelationshipOperation::new(first.id, outgoing);
     assert_eq!(
         drive(get, &context).await,
+        Err(SyncRelationshipError::NotFound)
+    );
+}
+
+// Whatever changes a serving relationship before its record goes, the stub keeps the change.
+#[tokio::test]
+async fn detaching_keeps_changes() {
+    let outgoing = SyncRelationshipDirection::Outgoing;
+    let read = SyncRelationship {
+        reference_serving: true,
+        ..relationship(1, "source-a", "target-a")
+    };
+    let mut changed = read.clone();
+    changed.status.last_error = Some("the target was full".to_string());
+    for at in 0.. {
+        let (_tempdir, context) = test_context();
+        let store = StoreRelationshipOperation::new(read.clone(), outgoing);
+        drive(store, &context).await.unwrap();
+        let noted = std::cell::Cell::new(false);
+        let change = async {
+            let status = StoreStatusOperation::new(changed.clone());
+            noted.set(drive(status, &context).await.unwrap());
+        };
+        let remove = drive(RemoveOutgoingOperation::new(read.clone()), &context);
+        let Some(removed) = run_between(&context.storage_handle, at, remove, change).await else {
+            assert!(at > 1, "the removal reads and writes");
+            return;
+        };
+        removed.unwrap();
+        let get = GetRelationshipOperation::new(read.id, outgoing);
+        let stub = drive(get, &context).await.unwrap();
+        assert_eq!(stub.state, SyncState::Detached);
+        let kept = if noted.get() { &changed } else { &read };
+        assert_eq!(stub.status, kept.status, "changed at call {at}");
+    }
+}
+
+// A relationship that began to serve references after it was read is detached, and one whose
+// record is gone gets no stub.
+#[tokio::test]
+async fn removal_follows_record() {
+    let outgoing = SyncRelationshipDirection::Outgoing;
+    let read = relationship(1, "source-a", "target-a");
+    let serving = SyncRelationship {
+        reference_serving: true,
+        ..read.clone()
+    };
+    let (_tempdir, context) = test_context();
+    let store = StoreRelationshipOperation::new(serving.clone(), outgoing);
+    drive(store, &context).await.unwrap();
+    let remove = RemoveOutgoingOperation::new(read.clone());
+    drive(remove, &context).await.unwrap();
+    let get = GetRelationshipOperation::new(read.id, outgoing);
+    let stub = drive(get, &context).await.unwrap();
+    assert_eq!(stub.state, SyncState::Detached);
+
+    let (_tempdir, empty) = test_context();
+    let remove = RemoveOutgoingOperation::new(serving);
+    drive(remove, &empty).await.unwrap();
+    let get = GetRelationshipOperation::new(read.id, outgoing);
+    assert_eq!(
+        drive(get, &empty).await,
         Err(SyncRelationshipError::NotFound)
     );
 }
