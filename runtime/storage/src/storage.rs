@@ -40,6 +40,8 @@ mod tests_fronts;
 #[cfg(test)]
 mod tests_health;
 #[cfg(test)]
+mod tests_joined;
+#[cfg(test)]
 mod tests_memory;
 #[cfg(test)]
 mod tests_persistence;
