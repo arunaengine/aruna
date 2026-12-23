@@ -124,15 +124,17 @@ pub struct DocumentPageRequest {
     pub limit: usize,
     /// Whether creates that are not entered yet are listed too.
     pub pending: bool,
-    /// Whether the answer counts every matching readable record of the shards.
+    /// Whether the answer counts the readable records of the shards.
     pub count: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentNodePage {
     pub records: Vec<MetadataRegistryRecord>,
-    /// Whether readable records follow the last one.
-    pub more: bool,
+    /// The place the page got to while records may follow. A page may show none of those it
+    /// looked at and still not be the last.
+    pub end: Option<ListPosition>,
+    /// The readable records, unless only a look at each could tell.
     pub count: Option<usize>,
 }
 

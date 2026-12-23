@@ -135,8 +135,8 @@ pub enum HoldScope {
     GitRepository(ulid::Ulid),
     /// Publishing local runs on this node, so a repeated request cannot mint a second crate.
     RunPublish,
-    /// Filling this node's registry cache, so two fills never read the registry at once.
-    RegistryFill,
+    /// Counting this node's registry records, so two scans never go through them at once.
+    RecordCounts,
     /// Changes to the metadata graphs of one of 32 shards, so a graph's deletion check and its
     /// change never interleave with a prune of that graph.
     GraphFence(u8),

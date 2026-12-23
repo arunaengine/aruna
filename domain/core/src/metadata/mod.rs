@@ -20,8 +20,10 @@ use crate::types::{GroupId, TxnId};
 use crate::user::id::UserId;
 
 pub mod api;
+pub mod graph_scope;
 pub mod protocol;
 pub mod rank;
+pub mod record_counts;
 
 pub const MAX_TOKEN_LEN: usize = 4096;
 
@@ -292,8 +294,8 @@ pub struct MetadataMergedRevision {
     pub findings: u32,
 }
 
-/// Most registry records one metadata read may take as candidates.
-pub const REGISTRY_CANDIDATE_LIMIT: usize = 1024;
+/// Most graphs a query or search may name in its filter.
+pub const GRAPH_FILTER_LIMIT: usize = 1024;
 /// Most solution rows one metadata query returns.
 pub const QUERY_MAX_ROWS: usize = 10_000;
 /// Most serialized bytes of one metadata query result.
@@ -1386,8 +1388,8 @@ pub enum MetadataEffect {
     /// commits it. Only its first storage call may be this one, answered with `GraphsStaged`.
     StageGraphs {
         changes: Vec<MetadataEffect>,
-        /// Registry rows the run writes in the same transaction. The registry cache takes them
-        /// with the commit, so nobody finds a new graph beside its old record there.
+        /// Registry rows the run writes in the same transaction. They tell who may read the graphs
+        /// from then on, so a read that runs meanwhile knows which it has to check again.
         records: Vec<MetadataRegistryRecord>,
     },
     // Profile checks of unsaved candidates; nothing is committed.
@@ -1439,15 +1441,15 @@ pub enum MetadataEffect {
     },
     /// Writes the graph store and its sync journal to disk.
     FlushGraph,
-    // This node's registry cache.
-    /// The generation of the registry cache, read before a write whose row it caches later.
+    // This node's caches.
+    /// The generation of the registry records, read before a write whose row is told later.
     CacheGeneration,
-    /// Caches registry rows; with a generation, only when no fill or removal happened since.
+    /// Tells of changed registry rows, so no kept query result from before them is used again.
     CacheRecords {
         records: Vec<MetadataRegistryRecord>,
         generation: Option<u64>,
     },
-    /// Drops one document's row from the registry cache.
+    /// Tells of a removed registry row, like `CacheRecords`.
     UncacheRecord {
         document_id: Ulid,
     },
@@ -1464,24 +1466,12 @@ pub enum MetadataEffect {
         results: MetadataQueryResults,
         nodes_queried: usize,
     },
-    /// The live registry rows of one group, when the registry cache holds a fresh copy.
-    CachedGroup {
-        group_id: GroupId,
-    },
-    /// The registry cache's snapshot, an expired one included, with its generation.
-    RegistrySnapshot,
-    /// Stores a registry fill and the deletion state of its graphs, unless the registry cache
-    /// changed since `generation`.
-    StoreRegistry {
-        records: Vec<MetadataRegistryRecord>,
-        lifecycle: Vec<(String, bool)>,
-        generation: u64,
-    },
-    /// Re-stamps the deletion states a read resolved, unless the registry cache changed since
-    /// `generation`.
-    RefreshLifecycle {
-        lifecycle: Vec<(String, bool)>,
-        generation: u64,
+    /// The kept counts of the registry records, an old table included.
+    RecordCounts,
+    /// Keeps the counts of a scan of all registry records that took `took_ms`.
+    KeepCounts {
+        counts: std::sync::Arc<record_counts::RecordCounts>,
+        took_ms: u64,
     },
     /// The query cache's current stamp, taken before a read whose result it may keep.
     QueryCacheStamp,
@@ -1505,18 +1495,14 @@ pub enum MetadataEffect {
         graph_iri: String,
     },
     // Reads within a scope an operation decided.
-    /// One SPARQL query over exactly `graph_iris`, failing on a missing one, or, when not
-    /// `exact`, over those of them the store holds.
+    /// One SPARQL query over the graphs of `scope`.
     QueryScope {
-        graph_iris: Vec<String>,
-        exact: bool,
+        scope: graph_scope::GraphScope,
         sparql: String,
     },
-    /// A text search over the graphs of `records`, each hit named and described by its record;
-    /// `exact` as for a query.
+    /// A text search over the graphs of `scope`, each hit named and described by its record.
     SearchScope {
-        records: Vec<MetadataRegistryRecord>,
-        exact: bool,
+        scope: graph_scope::GraphScope,
         query: String,
         limit: usize,
         watermark: Option<rank::SearchWatermark>,
@@ -1570,10 +1556,8 @@ impl MetadataEffect {
             MetadataEffect::CacheGeneration => "cache_generation",
             MetadataEffect::CacheRecords { .. } => "cache_records",
             MetadataEffect::UncacheRecord { .. } => "uncache_record",
-            MetadataEffect::CachedGroup { .. } => "cached_group",
-            MetadataEffect::RegistrySnapshot => "registry_snapshot",
-            MetadataEffect::StoreRegistry { .. } => "store_registry",
-            MetadataEffect::RefreshLifecycle { .. } => "refresh_lifecycle",
+            MetadataEffect::RecordCounts => "record_counts",
+            MetadataEffect::KeepCounts { .. } => "keep_counts",
             MetadataEffect::QueryCacheStamp => "query_cache_stamp",
             MetadataEffect::ChangedGraphs { .. } => "changed_graphs",
             MetadataEffect::DeletionMark { .. } => "deletion_mark",
@@ -1629,12 +1613,10 @@ impl MetadataEffect {
             | MetadataEffect::CacheGeneration
             | MetadataEffect::CacheRecords { .. }
             | MetadataEffect::UncacheRecord { .. }
-            | MetadataEffect::CachedGroup { .. }
             | MetadataEffect::QueryCacheGet { .. }
             | MetadataEffect::QueryCachePut { .. }
-            | MetadataEffect::RegistrySnapshot
-            | MetadataEffect::StoreRegistry { .. }
-            | MetadataEffect::RefreshLifecycle { .. }
+            | MetadataEffect::RecordCounts
+            | MetadataEffect::KeepCounts { .. }
             | MetadataEffect::QueryCacheStamp
             | MetadataEffect::DeletionMark { .. }
             | MetadataEffect::MarkDeletion { .. }
@@ -1752,6 +1734,9 @@ pub enum MetadataEvent {
         txn_id: TxnId,
         answers: Vec<MetadataEvent>,
     },
+    /// A record that a read within a checked scope rested on changed its readers meanwhile, so
+    /// the read answers nothing.
+    ScopeMoved,
     /// Whether an asked graph got other readers, and those that may have or may get them now.
     ChangedGraphs {
         moved: bool,
@@ -1759,7 +1744,7 @@ pub enum MetadataEvent {
     },
     /// The graph store is on disk.
     GraphFlushed,
-    /// The registry cache generation; a cache change answers with the generation after it.
+    /// The generation of the registry records; a change answers with the one after it.
     CacheGeneration {
         generation: u64,
     },
@@ -1781,22 +1766,13 @@ pub enum MetadataEvent {
         stamp: [u64; 2],
         entry: Option<Box<(MetadataQueryResults, usize)>>,
     },
-    /// The cached registry rows of one group, or `None` without a fresh copy.
-    CachedGroup {
-        records: Option<Vec<MetadataRegistryRecord>>,
+    /// The kept counts of the registry records, if any, and whether they are still fresh.
+    RecordCounts {
+        counts: Option<(std::sync::Arc<record_counts::RecordCounts>, bool)>,
     },
-    /// The registry cache's snapshot, whether it is still fresh, and the cache generation.
-    RegistrySnapshot {
-        records: Option<std::sync::Arc<Vec<MetadataRegistryRecord>>>,
-        fresh: bool,
-        generation: u64,
-    },
-    /// Whether a registry fill or deletion refresh was kept.
+    CountsKept,
     /// Whether the query cache kept a result.
     QueryCacheStored {
-        accepted: bool,
-    },
-    RegistryStored {
         accepted: bool,
     },
     /// Whether the deletion cache marks the graph deleted.
