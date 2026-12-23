@@ -5,12 +5,18 @@
 use crate::structs::identity::realm::RealmId;
 use crate::types::GroupId;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
+use std::str::FromStr;
 use ulid::Ulid;
 
 pub type NodeId = iroh::PublicKey;
 /// An Ed25519 signature by a node key.
 pub type Signature = iroh::Signature;
+
+/// Node ids one thread remembers as checked.
+const CHECKED_NODES: usize = 4096;
 
 pub const DISPLAY_ID_CHARS: usize = 8;
 pub const HEX_PREFIX_BYTES: usize = 8;
@@ -20,6 +26,25 @@ const PREFIX_NODE: u8 = b'n';
 const PREFIX_GROUP: u8 = b'g';
 const PREFIX_METADATA: u8 = b'm';
 const PREFIX_USERS: u8 = b'u';
+
+/// Parses a node id; `None` when it is no valid key. Checking a key costs far more than comparing
+/// it, so each thread remembers the ids it has checked.
+pub fn parse_node(text: &str) -> Option<NodeId> {
+    thread_local! {
+        static CHECKED: RefCell<HashMap<String, NodeId>> = RefCell::default();
+    }
+    CHECKED.with_borrow_mut(|checked| {
+        if let Some(node_id) = checked.get(text) {
+            return Some(*node_id);
+        }
+        let node_id = NodeId::from_str(text).ok()?;
+        if checked.len() >= CHECKED_NODES {
+            checked.clear();
+        }
+        checked.insert(text.to_string(), node_id);
+        Some(node_id)
+    })
+}
 
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 pub enum TopicId {
@@ -293,6 +318,16 @@ mod tests {
         assert_eq!(hex_prefix(&[0xab; 16]), "abababababababab");
         assert_eq!(hex_prefix_bytes(&[0xab; 2], 8), "abab");
         assert_eq!(short_display_id("abcdef123456"), "abcdef12");
+    }
+
+    // A remembered id parses to the same key, and a text that is no key is refused every time.
+    #[test]
+    fn parses_known_nodes() {
+        let node_id = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
+        for _ in 0..2 {
+            assert_eq!(parse_node(&node_id.to_string()), Some(node_id));
+            assert_eq!(parse_node("no key"), None);
+        }
     }
 
     #[test]

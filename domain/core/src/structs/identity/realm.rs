@@ -6,7 +6,7 @@ use crate::auth::{
     REVOCATION_GRACE_SECS, cutoff_of, revocation_live, revocation_retained, user_cutoff_hash,
 };
 use crate::errors::ConversionError;
-use crate::id::NodeId;
+use crate::id::{NodeId, parse_node};
 use crate::id_mint::named_id;
 use crate::reducer::{AdminDocumentState, RevocationIndex};
 use crate::structs::execution::job::family::SubmissionId;
@@ -35,6 +35,7 @@ use ed25519_dalek::VerifyingKey;
 use ed25519_dalek::pkcs8::EncodePublicKey;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 use thiserror::Error;
@@ -522,7 +523,7 @@ impl RealmConfigDocument {
     pub fn candidate_nodes(&self) -> Vec<CandidateMapNode> {
         let mut nodes = Vec::with_capacity(self.nodes.len());
         for realm_node in &self.nodes {
-            let Ok(node_id) = NodeId::from_str(&realm_node.node_id) else {
+            let Some(node_id) = parse_node(&realm_node.node_id) else {
                 continue;
             };
             let entry = self.placement_entry(node_id);
@@ -700,8 +701,22 @@ impl RealmConfigDocument {
         self.reconcile_bytes(None, actor)
     }
 
+    /// Decodes a stored config. Decoding checks the key of every node, and nearly every operation
+    /// reads the same config, so each thread keeps the last one it decoded.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
-        Ok(postcard::from_bytes(bytes)?)
+        thread_local! {
+            static LAST: RefCell<Option<(Vec<u8>, RealmConfigDocument)>> = RefCell::default();
+        }
+        LAST.with_borrow_mut(|last| {
+            if let Some((known, config)) = last
+                && known == bytes
+            {
+                return Ok(config.clone());
+            }
+            let config: Self = postcard::from_bytes(bytes)?;
+            *last = Some((bytes.to_vec(), config.clone()));
+            Ok(config)
+        })
     }
 
     pub fn reconcile_bytes(
