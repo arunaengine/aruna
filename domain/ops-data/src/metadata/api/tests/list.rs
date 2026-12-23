@@ -233,8 +233,9 @@ async fn estimate_beyond_page() {
 
     let page = drive(
         ListVisibleOperation::new(
-            TEST_REALM_ID,
+            (TEST_REALM_ID, None),
             ListVisibleRequest {
+                bearer_token: None,
                 limit: Some(ESTIMATE_MIN_LIMIT),
                 ..summary_request(group_id, false)
             },
@@ -249,8 +250,9 @@ async fn estimate_beyond_page() {
 
     let tail = drive(
         ListVisibleOperation::new(
-            TEST_REALM_ID,
+            (TEST_REALM_ID, None),
             ListVisibleRequest {
+                bearer_token: None,
                 limit: Some(ESTIMATE_MIN_LIMIT),
                 offset: Some(seeded - 1),
                 ..summary_request(group_id, false)
@@ -276,8 +278,9 @@ async fn lookup_omits_estimate() {
 
     let lookup = drive(
         ListVisibleOperation::new(
-            TEST_REALM_ID,
+            (TEST_REALM_ID, None),
             ListVisibleRequest {
+                bearer_token: None,
                 limit: Some(ESTIMATE_MIN_LIMIT - 1),
                 ..summary_request(group_id, false)
             },
@@ -291,8 +294,9 @@ async fn lookup_omits_estimate() {
 
     let browse = drive(
         ListVisibleOperation::new(
-            TEST_REALM_ID,
+            (TEST_REALM_ID, None),
             ListVisibleRequest {
+                bearer_token: None,
                 limit: Some(ESTIMATE_MIN_LIMIT),
                 ..summary_request(group_id, false)
             },
@@ -316,7 +320,7 @@ async fn estimate_skips_private() {
     seed_registry_cache(&test, &private).await;
 
     let result = drive(
-        ListVisibleOperation::new(TEST_REALM_ID, summary_request(group_id, false)),
+        ListVisibleOperation::new((TEST_REALM_ID, None), summary_request(group_id, false)),
         &test.context,
     )
     .await
@@ -329,19 +333,11 @@ async fn estimate_skips_private() {
 
 #[tokio::test]
 async fn cross_shard_unknown() {
-    // Local listings cannot resolve claims that may live on another registry shard.
+    // Local listings cannot resolve claims that may live on another shard.
     let test = metadata_test();
     let group_id = Ulid::generate();
-    let mut config = RealmConfigDocument::new(TEST_REALM_ID, Vec::new(), 3);
-    config.seed_default_placement();
     let mut first = public_record(group_id, Ulid::generate());
-    let first_shard = registry_placement(&config, &first).shard;
-    let mut second = loop {
-        let candidate = public_record(group_id, Ulid::generate());
-        if registry_placement(&config, &candidate).shard != first_shard {
-            break candidate;
-        }
-    };
+    let mut second = public_record(group_id, Ulid::generate());
     second.document_path = first.document_path.clone();
     second.permission_path = MetadataRegistryRecord::permission_path_for(
         &TEST_REALM_ID,
@@ -366,7 +362,7 @@ async fn cross_shard_unknown() {
     seed_registry_cache(&test, &second).await;
 
     let listed = drive(
-        ListVisibleOperation::new(TEST_REALM_ID, summary_request(group_id, false)),
+        ListVisibleOperation::new((TEST_REALM_ID, None), summary_request(group_id, false)),
         &test.context,
     )
     .await
@@ -392,6 +388,31 @@ fn anonymous_limit_clamped() {
         MAX_METADATA_LIMIT
     );
     assert_eq!(effective_list_limit(Some(0), true), 1);
+}
+
+// An update that is not in the registry yet changes a listed document as its row will do: it
+// closes the document at once, opens it only with its graph, and lists none without a row.
+#[test]
+fn pending_holds_readers() {
+    let group_id = Ulid::generate();
+    let mut row = public_record(group_id, Ulid::generate());
+    row.establishing_event_id = row.last_event_id;
+    let mut update = row.clone();
+    update.updated_at_ms += 1;
+    update.last_event_id = Ulid::generate();
+    for (before, after) in [(true, false), (false, true), (true, true)] {
+        (row.public, update.public) = (before, after);
+        let mut records = vec![row.clone()];
+        merge_pending_records(&mut records, vec![update.clone()]);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].last_event_id, update.last_event_id);
+        assert_eq!(records[0].public, before && after);
+    }
+    let mut records = Vec::new();
+    merge_pending_records(&mut records, vec![update.clone()]);
+    assert!(records.is_empty());
+    merge_pending_records(&mut records, vec![row.clone(), update]);
+    assert_eq!(records.len(), 1);
 }
 
 #[test]
@@ -423,48 +444,6 @@ fn config_filters_cached() {
         authorized_realm_nodes(&config, HashSet::from([kept, removed])).expect("node ids parse");
 
     assert_eq!(authorized, HashSet::from([kept]));
-}
-
-#[test]
-fn peers_are_bounded() {
-    let local = iroh::SecretKey::from_bytes(&[255u8; 32]).public();
-    let mut config = RealmConfigDocument::new(TEST_REALM_ID, Vec::new(), 2);
-    config.ensure_node(
-        local,
-        aruna_core::structs::identity::realm::RealmNodeKind::Server,
-    );
-    for seed in 1u8..=40 {
-        config.ensure_node(
-            iroh::SecretKey::from_bytes(&[seed; 32]).public(),
-            aruna_core::structs::identity::realm::RealmNodeKind::Server,
-        );
-    }
-    config
-        .nodes
-        .push(aruna_core::structs::identity::realm::RealmNode {
-            node_id: "invalid-node".to_string(),
-            kind: aruna_core::structs::identity::realm::RealmNodeKind::Server,
-        });
-    let mut reversed = config.clone();
-    reversed.nodes.reverse();
-    let first = select_forward_peers(
-        &config,
-        TEST_REALM_ID,
-        Ulid::from_parts(0, 1),
-        "datasets/lookup",
-        local,
-    )
-    .expect("peer selection succeeds");
-    let second = select_forward_peers(
-        &reversed,
-        TEST_REALM_ID,
-        Ulid::from_parts(0, 1),
-        "datasets/lookup",
-        local,
-    )
-    .expect("peer selection succeeds");
-    assert_eq!(first.len(), QUERY_MAX_NODES);
-    assert_eq!(first, second);
 }
 
 #[test]
@@ -564,8 +543,9 @@ async fn policy_hides_record() {
 
     let page = drive(
         ListVisibleOperation::new(
-            TEST_REALM_ID,
+            (TEST_REALM_ID, None),
             ListVisibleRequest {
+                bearer_token: None,
                 auth: Some(auth_for(stranger)),
                 ..summary_request(group_id, false)
             },
@@ -607,8 +587,9 @@ async fn stranger_sees_public() {
 
     let page = drive(
         ListVisibleOperation::new(
-            TEST_REALM_ID,
+            (TEST_REALM_ID, None),
             ListVisibleRequest {
+                bearer_token: None,
                 auth: Some(auth_for(stranger)),
                 ..summary_request(group_id, false)
             },
@@ -623,8 +604,9 @@ async fn stranger_sees_public() {
 
     let beyond = drive(
         ListVisibleOperation::new(
-            TEST_REALM_ID,
+            (TEST_REALM_ID, None),
             ListVisibleRequest {
+                bearer_token: None,
                 offset: Some(1),
                 auth: Some(auth_for(stranger)),
                 ..summary_request(group_id, false)
@@ -664,7 +646,7 @@ async fn anonymous_sees_public() {
     seed_registry_cache(&test, &hidden).await;
 
     let anonymous = drive(
-        ListVisibleOperation::new(TEST_REALM_ID, summary_request(group_id, false)),
+        ListVisibleOperation::new((TEST_REALM_ID, None), summary_request(group_id, false)),
         &test.context,
     )
     .await
@@ -674,8 +656,9 @@ async fn anonymous_sees_public() {
 
     let signed = drive(
         ListVisibleOperation::new(
-            TEST_REALM_ID,
+            (TEST_REALM_ID, None),
             ListVisibleRequest {
+                bearer_token: None,
                 auth: Some(auth_for(member)),
                 ..summary_request(group_id, false)
             },
@@ -719,8 +702,9 @@ async fn foreign_policy_identity() {
 
     let listed = drive(
         ListVisibleOperation::new(
-            TEST_REALM_ID,
+            (TEST_REALM_ID, None),
             ListVisibleRequest {
+                bearer_token: None,
                 auth: Some(auth.clone()),
                 ..summary_request(group_id, false)
             },
@@ -771,8 +755,9 @@ async fn estimate_counts_exact() {
 
     let page = drive(
         ListVisibleOperation::new(
-            TEST_REALM_ID,
+            (TEST_REALM_ID, None),
             ListVisibleRequest {
+                bearer_token: None,
                 auth: Some(auth_for(member)),
                 ..summary_request(group_id, false)
             },
@@ -787,8 +772,9 @@ async fn estimate_counts_exact() {
     // A targeted lookup still reports no estimate for the same caller.
     let lookup = drive(
         ListVisibleOperation::new(
-            TEST_REALM_ID,
+            (TEST_REALM_ID, None),
             ListVisibleRequest {
+                bearer_token: None,
                 limit: Some(ESTIMATE_MIN_LIMIT - 1),
                 auth: Some(auth_for(member)),
                 ..summary_request(group_id, false)
@@ -816,8 +802,9 @@ async fn estimate_honours_prefix() {
 
     let result = drive(
         ListVisibleOperation::new(
-            TEST_REALM_ID,
+            (TEST_REALM_ID, None),
             ListVisibleRequest {
+                bearer_token: None,
                 path_prefix: Some("datasets".to_string()),
                 ..summary_request(group_id, false)
             },
@@ -860,8 +847,9 @@ async fn orders_recent_first() {
 
     let page = drive(
         ListVisibleOperation::new(
-            TEST_REALM_ID,
+            (TEST_REALM_ID, None),
             ListVisibleRequest {
+                bearer_token: None,
                 order: MetadataListOrder::Recent,
                 ..summary_request(group_id, false)
             },
@@ -881,8 +869,9 @@ async fn orders_recent_first() {
 
     let second = drive(
         ListVisibleOperation::new(
-            TEST_REALM_ID,
+            (TEST_REALM_ID, None),
             ListVisibleRequest {
+                bearer_token: None,
                 limit: Some(1),
                 offset: Some(1),
                 order: MetadataListOrder::Recent,
@@ -904,7 +893,7 @@ async fn default_keeps_created() {
     let records = seed_timed_records(&test, group_id).await;
 
     let page = drive(
-        ListVisibleOperation::new(TEST_REALM_ID, summary_request(group_id, false)),
+        ListVisibleOperation::new((TEST_REALM_ID, None), summary_request(group_id, false)),
         &test.context,
     )
     .await
@@ -1023,6 +1012,7 @@ pub(super) async fn write_policy_docs(
 
 pub(super) fn summary_request(group_id: GroupId, include_summary: bool) -> ListVisibleRequest {
     ListVisibleRequest {
+        bearer_token: None,
         group_id: Some(group_id),
         path_prefix: None,
         include_summary,

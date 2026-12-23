@@ -63,8 +63,12 @@ fn sweep_collects_deleted() {
 fn scope_drops_deleted() {
     let records = [record(1), record(2), record(3)];
     let filter = [records[0].graph_iri.clone(), records[1].graph_iri.clone()];
-    let mut scope =
-        ReadScopeOperation::new((realm(), None), &records, (Some(filter.as_slice()), None));
+    let mut scope = ReadScopeOperation::new(
+        (realm(), None),
+        &records,
+        (Some(filter.as_slice()), None),
+        None,
+    );
     let generation = Effect::Metadata(MetadataEffect::CacheGeneration);
     assert_eq!(
         scope.first(),

@@ -12,6 +12,7 @@ use aruna_core::metadata::{
     GraphLifecycleRecord, MetadataEffect, MetadataError, MetadataEvent, REGISTRY_CANDIDATE_LIMIT,
 };
 use aruna_core::operation::Operation;
+use aruna_core::placement::cover::ShardSet;
 use aruna_core::storage_entries::{graph_lifecycle_key, metadata_registry_key};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
@@ -96,8 +97,8 @@ enum ScopeStage {
     Access,
 }
 
-/// The records of `records` a caller may read here, in their registry order: a graph filter or
-/// group narrows the candidates first, the lifecycle sweep removes deleted graphs and refreshes
+/// The records of `records` a caller may read here, in their registry order: a graph filter,
+/// group or set of shards narrows the candidates first, the lifecycle sweep removes deleted graphs and refreshes
 /// their cached deletion state, and the caller's read access decides the rest.
 #[derive(Debug, PartialEq)]
 pub struct ReadScopeOperation {
@@ -116,6 +117,7 @@ impl ReadScopeOperation {
         (realm_id, auth): (RealmId, Option<AuthContext>),
         records: &[MetadataRegistryRecord],
         (graph_iris, group_id): (Option<&[String]>, Option<GroupId>),
+        shards: Option<&ShardSet>,
     ) -> Self {
         let graphs = graph_iris.map(|graphs| graphs.iter().collect::<HashSet<_>>());
         let candidates = (records.iter())
@@ -124,6 +126,7 @@ impl ReadScopeOperation {
                     .as_ref()
                     .is_none_or(|graphs| graphs.contains(&record.graph_iri))
                     && group_id.is_none_or(|group_id| record.group_id == group_id)
+                    && shards.is_none_or(|shards| shards.contains(&record.placement))
             })
             .cloned()
             .collect();

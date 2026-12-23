@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::packed_events::{
-    append_pack, created, logged, mixed_payloads, packed_topic, refused, registered, row_of,
+    append_pack, created, logged, minted, mixed_payloads, packed_topic, refused, row_of,
 };
 use super::publish_runs::{create_shards, numbers, runs_on, shard_topic, upsert};
 use super::*;
@@ -251,11 +251,10 @@ async fn stopped_publish_whole() {
     .await;
 }
 
-/// A metadata document with its create event and its registry event, on the topic of its shard.
+/// A metadata document with its create event and its mapping event, on the topic of its shard.
 struct PlacedDocument {
     topic: ::irokle::TopicId,
-    events: [(DocumentTarget, Vec<u8>, Ulid); 2],
-    placement: PlacementRef,
+    events: [(DocumentTarget, Vec<u8>, DocumentChange); 2],
 }
 
 const STRATEGY: Ulid = Ulid::from_parts(2_151, 1);
@@ -271,32 +270,38 @@ fn placed_documents() -> [PlacedDocument; 2] {
             strategy_id: STRATEGY,
             shard,
         };
-        let [created, registered] = [1, 2].map(|part| Ulid::from_parts(2_156 + part, shard.into()));
+        let [created, minted] = [1, 2].map(|part| Ulid::from_parts(2_156 + part, shard.into()));
         let mut create = metadata_create_event(group_id, document_id, 100, created, 91);
         create.record.placement = placement;
-        let registry = DocumentTarget::MetadataRegistry {
-            group_id,
-            document_id,
-        };
+        let mapping = pid_mapping(document_id, node(91), minted);
         let event = DocumentTarget::MetadataCreateEvent {
             document_id,
             event_id: created,
         };
         PlacedDocument {
-            topic: registry.sync_topic_id(create.record.realm_id, &placement),
+            topic: event.sync_topic_id(create.record.realm_id, &placement),
             events: [
                 (
                     event,
                     postcard::to_allocvec(&create).expect("the event encodes"),
-                    created,
+                    DocumentChange {
+                        base: None,
+                        current: DocumentSyncRevision {
+                            generation: 1,
+                            event_id: created,
+                            actor: node(91),
+                            updated_at_ms: 100,
+                        },
+                        kind: DocumentChangeKind::Upsert,
+                        placement,
+                    },
                 ),
                 (
-                    registry,
-                    postcard::to_allocvec(&create.record).expect("the record encodes"),
-                    registered,
+                    persistent_id_target(document_id),
+                    mapping.to_bytes().expect("the mapping encodes"),
+                    persistent_id_change(&mapping, placement),
                 ),
             ],
-            placement,
         }
     })
 }
@@ -342,20 +347,9 @@ async fn receive_documents(service: &DocumentSyncService, storage: &StorageHandl
         .ensure_sync_topics(&topics, Vec::new())
         .expect("shard topic geneses");
     let published = documents.iter().flat_map(|document| {
-        let event = |(target, bytes, event_id): (DocumentTarget, Vec<u8>, Ulid)| {
-            let change = DocumentChange {
-                base: None,
-                current: DocumentSyncRevision {
-                    generation: 1,
-                    event_id,
-                    actor,
-                    updated_at_ms: 100,
-                },
-                kind: DocumentChangeKind::Upsert,
-                placement: document.placement,
-            };
+        let event = |(target, bytes, change): (DocumentTarget, Vec<u8>, DocumentChange)| {
             DocumentSyncPublish::Upsert {
-                event_id,
+                event_id: change.current.event_id,
                 target,
                 bytes,
                 change,
@@ -418,7 +412,7 @@ async fn stopped_apply_whole() {
 async fn stopped_mixed_whole() {
     stop_everywhere("mixed", async |storage, service| {
         let topic_id = packed_topic(4);
-        let good = [logged(&created(4, 1)), registered(&created(4, 1))];
+        let good = [logged(&created(4, 1)), minted(&created(4, 1))];
         let mut before = None;
         for _ in 0..3 {
             let covers = cursor_covers(&storage, &service, topic_id).await;

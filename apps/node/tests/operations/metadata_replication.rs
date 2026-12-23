@@ -297,8 +297,6 @@ async fn replan_reaches_replacement() -> Result<(), Box<dyn std::error::Error>> 
     )
     .await?;
     assert_eq!(registry.last_event_id, latest_update_id);
-    // The registry row rides the everywhere-bound registry class, so it can land on the
-    // replacement before the document's own bucket topic delivers the event.
     let refreshed_event =
         wait_event_value(replacement_node, document_id, latest_update_id, None).await?;
     let refreshed_event: MetadataEventRecord = postcard::from_bytes(&refreshed_event)?;
@@ -338,13 +336,9 @@ async fn flush_after_drain() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
 
-    // The update's two records sit undrained on the hand-driven origin.
+    // The update's one event sits undrained on the hand-driven origin.
     let pending = read_outbox_records(&nodes[0].context.storage_handle, &[], None, 16).await?;
-    assert_eq!(
-        pending.records.len(),
-        2,
-        "update enqueues two outbox records"
-    );
+    assert_eq!(pending.records.len(), 1, "an update is one event");
 
     // Drain the origin first, then release its outbox drain into that config.
     let replacement = drain_origin(&nodes, realm_id, &placement, &initial_holders).await?;

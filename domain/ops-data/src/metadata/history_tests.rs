@@ -103,7 +103,7 @@ impl History {
 struct Message {
     record: MetadataLifecycleRecord,
     change: DocumentChange,
-    /// The lifecycle event, and with a delete its graph and registry events.
+    /// The lifecycle event, and with a delete its graph event.
     events: Vec<DocumentEvent>,
 }
 
@@ -437,9 +437,7 @@ impl Holder {
     async fn receive(&self, message: &Message, follow_up: bool) -> Received {
         let mut received = Received::Refused;
         for (index, event) in message.events.iter().enumerate() {
-            let outcome = self
-                .apply(message.record.document_id(), event, follow_up)
-                .await;
+            let outcome = self.apply(message, event, follow_up).await;
             if index == 0 {
                 received = outcome;
             }
@@ -447,11 +445,13 @@ impl Holder {
         received
     }
 
-    async fn apply(&self, document_id: Ulid, event: &DocumentEvent, follow_up: bool) -> Received {
+    async fn apply(&self, message: &Message, event: &DocumentEvent, follow_up: bool) -> Received {
+        let document_id = message.record.document_id();
         let identity = SyncQuarantineIdentity::from_parts([1; 32], [2; 32], 1);
+        let publisher = irokle::PeerId::from_bytes(*message.change.current.actor.as_bytes());
         let plan = ApplyEventPlan {
             topic_id: identity.topic,
-            actor_id: identity.actor,
+            actor_id: irokle::actor_id_for(identity.topic, publisher),
             realm_id: realm_id(),
             identity,
             event: event.clone(),
@@ -699,13 +699,8 @@ impl Holder {
 }
 
 fn names(target: &DocumentTarget, id: Ulid) -> bool {
-    match target {
-        DocumentTarget::MetadataRegistry { document_id, .. } => *document_id == id,
-        DocumentTarget::MetadataGraphLifecycle { graph_iri } => {
-            *graph_iri == MetadataRegistryRecord::graph_iri_for(id)
-        }
-        _ => false,
-    }
+    let graph = MetadataRegistryRecord::graph_iri_for(id);
+    matches!(target, DocumentTarget::MetadataGraphLifecycle { graph_iri } if *graph_iri == graph)
 }
 
 /// A whole crate under a license of Creative Commons.
@@ -906,7 +901,7 @@ async fn rival(at: usize) -> bool {
     holders[0].project().await;
     let messages = holders[0].published().await;
     let mut other = messages[0].clone();
-    let MetadataLifecycleRecord::Upsert { event } = &mut other.record else {
+    let MetadataLifecycleRecord::Create { event, .. } = &mut other.record else {
         panic!("a create is published");
     };
     event.event_id = Ulid::from_parts(event.event_id.timestamp_ms(), 1);

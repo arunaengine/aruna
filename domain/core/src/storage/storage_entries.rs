@@ -612,7 +612,8 @@ pub fn lifecycle_revision_change(
 ) -> DocumentChange {
     match record {
         MetadataLifecycleRecord::Upsert { event }
-        | MetadataLifecycleRecord::UpsertWithMessage { event, .. } => DocumentChange {
+        | MetadataLifecycleRecord::UpsertWithMessage { event, .. }
+        | MetadataLifecycleRecord::Create { event, .. } => DocumentChange {
             base: None,
             current: DocumentSyncRevision {
                 generation: event.record.updated_at_ms,

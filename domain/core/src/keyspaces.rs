@@ -25,6 +25,9 @@ pub const IRI_INDEX_KEYSPACE: &str = "metadata_iri_reference_index";
 pub const DATA_LINK_KEYSPACE: &str = "metadata_data_links";
 /// The same postings by document first, so a materialization replaces exactly its own rows.
 pub const DOCUMENT_LINK_KEYSPACE: &str = "metadata_document_links";
+/// Registry records of documents whose shard this node left, by shard and document. They are
+/// entered again when the node holds the shard once more.
+pub const LEFT_RECORD_KEYSPACE: &str = "metadata_left_records";
 pub const METADATA_HOLDERS_KEYSPACE: &str = "metadata_holders";
 /// Time-ordered index of registry records by `updated_at_ms`, for OAI-PMH
 /// datestamp enumeration (#320). Written atomically with each registry record.
@@ -700,6 +703,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     IRI_INDEX_KEYSPACE,
     DATA_LINK_KEYSPACE,
     DOCUMENT_LINK_KEYSPACE,
+    LEFT_RECORD_KEYSPACE,
     METADATA_HOLDERS_KEYSPACE,
     UPDATED_INDEX_KEYSPACE,
     VISIBILITY_INDEX_KEYSPACE,

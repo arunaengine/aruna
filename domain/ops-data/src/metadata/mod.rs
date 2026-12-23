@@ -58,6 +58,7 @@ pub mod revision_read;
 mod search_cursor;
 pub mod secondary_ids;
 pub mod serve;
+pub mod shard_sweep;
 pub mod span_timing;
 pub mod stats;
 pub mod text_search;

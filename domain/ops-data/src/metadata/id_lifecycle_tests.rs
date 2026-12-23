@@ -148,7 +148,7 @@ async fn seed_intent(ctx: &DriverContext, document_id: Ulid, profile: bool) {
     match ctx
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::BatchWrite {
-            writes: transition_entries(&None, &mapping, Ulid::generate()).unwrap(),
+            writes: transition_entries(&None, &mapping, Some(Ulid::generate())).unwrap(),
             txn_id: None,
         }))
         .await
@@ -235,7 +235,7 @@ fn minted_document() -> (
         mapping_revision(&None, Ulid::from_bytes([4; 16]), 1),
     );
     mapping.activate(user(), mapping.revision);
-    let rows = transition_entries(&None, &mapping, Ulid::from_bytes([5; 16])).unwrap();
+    let rows = transition_entries(&None, &mapping, Some(Ulid::from_bytes([5; 16]))).unwrap();
     (event, mapping, rows)
 }
 
@@ -482,7 +482,7 @@ async fn fence_rejects_mint() {
         mapping_revision(&Some(route.clone()), Ulid::generate(), 1),
     );
     let outbox_id = Ulid::generate();
-    let writes = transition_entries(&Some(route.clone()), &mapping, outbox_id);
+    let writes = transition_entries(&Some(route.clone()), &mapping, Some(outbox_id));
     let writes = writes.expect("entries build");
     assert_eq!(outbox_row(&writes).generation, 1);
 

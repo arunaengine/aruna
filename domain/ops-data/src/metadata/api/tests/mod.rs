@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::list::{GroupRecordsOperation, ListVisibleOperation, PendingRecordsOperation};
-use super::list_types::check_policy_limit;
+use super::list_types::{check_policy_limit, merge_pending_records};
 use super::*;
 use crate::metadata::local_query::QUERY_MAX_BYTES;
 use aruna_runner::driver::DriverContext;
@@ -17,8 +17,7 @@ use super::fanout::ensure_query_form;
 use super::fanout_types::{forwarded_bearer, query_union_safe};
 use super::list_types::{ListVisibleRequest, ListVisibleResult, MetadataListOrder};
 use super::path::LocalPathOperation;
-use super::path::{reduce_path_response, select_forward_peers, validate_path_resolution};
-use super::path_types::MetadataLookupResult;
+use super::path::validate_path_resolution;
 use super::path_types::deduplicate_fanout_nodes;
 use super::path_types::sanitize_path_winner;
 use super::preflight_types::{MetadataStorageOperation, ReferenceRequest, ReferenceTarget};

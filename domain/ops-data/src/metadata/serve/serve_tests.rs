@@ -3,12 +3,12 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::metadata::api::MetadataApiError;
 use crate::tests::calls::{caller_of, child, node, runs_child};
 use aruna_core::bucket_read::GetBucketError;
 use aruna_core::metadata::api::{ExportMetadataResult, MetadataRawView};
-use aruna_core::metadata::protocol::MetadataPathCandidate;
+use aruna_core::metadata::protocol::{encode_message, shard_answer};
 use aruna_core::metadata::{MaterializationState, MetadataRawRevision};
+use aruna_core::placement::cover::metadata_shards;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::placement::record::{METADATA_HANDLE, PlacementRef};
@@ -297,8 +297,9 @@ fn query_needs_holder() {
     let ask = PathAsk::Query {
         document_id: ulid::Ulid::from_bytes([5u8; 16]),
         sparql: "ASK {}".to_string(),
+        digest: digest(1),
     };
-    let mut query = PathReadOperation::new((node(2), local()), None, digest(1), ask);
+    let mut query = PathReadOperation::new((node(2), local()), None, ask);
     assert!(runs_child(query.first()));
     assert_eq!(
         query.next(child(config(1))),
@@ -308,26 +309,72 @@ fn query_needs_holder() {
     );
 }
 
+/// A realm of six nodes, of which this one holds only some of the shards.
+fn six_nodes() -> RealmConfigDocument {
+    let mut config = RealmConfigDocument::default_for_realm(RealmId([1u8; 32]), Vec::new());
+    config.seed_default_placement();
+    for seed in 1..=6 {
+        config.ensure_node(node(seed), RealmNodeKind::Server);
+    }
+    config
+}
+
+fn shard_read(peer: u8, request: &MetadataTransportMessage) -> ShardReadOperation {
+    let shards = metadata_shards(&six_nodes(), None);
+    let request = encode_message(request).unwrap();
+    ShardReadOperation::new(node(peer), local(), shards, request)
+}
+
+fn rejected(turn: Result<Next<MetadataTransportMessage>, IoError>) -> bool {
+    matches!(turn, Ok(Next::Done(MetadataTransportMessage::Reject(_))))
+}
+
+// A node answers for the shards it holds and names every other one, so the sender asks on.
 #[test]
-fn lookup_rechecks_config() {
-    // A path lookup only stands while the config still matches after the read.
-    let ask = PathAsk::Lookup {
+fn names_unheld_shards() {
+    let config = six_nodes();
+    let asked = metadata_shards(&config, None);
+    let path = MetadataTransportMessage::ForwardPathLookup {
+        auth_token: None,
         group_id: ulid::Ulid::from_bytes([5u8; 16]),
-        path: "a/b".to_string(),
+        document_path: "a/b".to_string(),
     };
-    let mut lookup = PathReadOperation::new((node(2), local()), None, digest(1), ask);
-    assert!(runs_child(lookup.first()));
-    let caller: Result<Option<AuthContext>, MetadataReadError> = Ok(None);
-    assert!(runs_child(lookup.next(child(caller))));
-    assert!(runs_child(lookup.next(child(config(1)))));
-    let found: Result<Vec<MetadataPathCandidate>, MetadataApiError> = Ok(Vec::new());
-    assert!(runs_child(lookup.next(child(found))));
-    assert_eq!(
-        lookup.next(child(config(2))),
-        Ok(Next::Done(MetadataTransportMessage::ForwardedPathLookup {
-            result: Err(MetadataReadError::Unavailable)
-        }))
-    );
+    let mut read = shard_read(2, &path);
+    assert!(runs_child(read.first()));
+    assert!(runs_child(
+        read.next(child(Ok::<_, GetConfigError>(config.clone())))
+    ));
+    let found = MetadataTransportMessage::ForwardedPathLookup {
+        result: Ok(Vec::new()),
+    };
+    let answer = read.next(child(Ok::<_, IoError>(found.clone())));
+    let Ok(Next::Done(reply)) = answer else {
+        panic!("expected the answer, got {answer:?}");
+    };
+    let (answer, refused) = shard_answer(reply).unwrap();
+    assert_eq!(answer, found);
+    let (served, unheld) = asked.split_served(&config, node(1));
+    assert!(!served.is_empty() && !unheld.is_empty());
+    assert_eq!(refused, unheld);
+}
+
+// Only reads that go by shard are run, and only for a node of this realm.
+#[test]
+fn refuses_other_reads() {
+    let config = || child(Ok::<_, GetConfigError>(six_nodes()));
+    let nested = MetadataTransportMessage::ReadShards {
+        shards: Default::default(),
+        request: Vec::new(),
+    };
+    for request in [MetadataTransportMessage::PromotionCheck, nested] {
+        let mut read = shard_read(2, &request);
+        read.first().unwrap();
+        assert!(rejected(read.next(config())));
+    }
+    let count = MetadataTransportMessage::CountDocuments { group_id: None };
+    let mut stranger = shard_read(9, &count);
+    stranger.first().unwrap();
+    assert!(rejected(stranger.next(config())));
 }
 
 fn relationship(source_bucket: &str) -> aruna_core::structs::sync_relationship::SyncRelationship {

@@ -202,7 +202,7 @@ fn moves_cursors_together() {
     );
 }
 
-fn registry_event() -> ApplyEventPlan {
+fn late_event() -> ApplyEventPlan {
     let SyncRejection { identity, .. } = rejection();
     ApplyEventPlan {
         topic_id: config_topic(),
@@ -217,13 +217,13 @@ fn registry_event() -> ApplyEventPlan {
 fn keeps_late_events() {
     let mut pass = applying();
     let outcome = BatchOutcome {
-        late_events: vec![registry_event()],
+        late_events: vec![late_event()],
         rejections: vec![rejection()],
         ..BatchOutcome::default()
     };
     let cursors = vec![(config_topic(), cursor_row())];
     let plan = CreateBatchPlan::new(Vec::new(), cursors, vec![rejection()]).unwrap();
-    let plan = plan.applying(vec![registry_event()]);
+    let plan = plan.applying(vec![late_event()]);
     assert_eq!(pass.next(child(outcome)), Ok(Next::Call(plan_call(plan))));
 }
 
@@ -233,7 +233,7 @@ fn full_pass_commits() {
     let mut pass = loading(&[config_topic(), other_topic()]);
     pass.next(batch_answer(Some(batch()))).unwrap();
     let outcome = BatchOutcome {
-        late_events: vec![registry_event(); PASS_EVENT_LIMIT],
+        late_events: vec![late_event(); PASS_EVENT_LIMIT],
         ..BatchOutcome::default()
     };
     pass.next(child(outcome)).unwrap();
@@ -269,7 +269,7 @@ fn bounded_pass_ends() {
     };
     pass.next(batch_answer(Some(unread))).unwrap();
     let outcome = BatchOutcome {
-        late_events: vec![registry_event(); PASS_EVENT_LIMIT],
+        late_events: vec![late_event(); PASS_EVENT_LIMIT],
         ..BatchOutcome::default()
     };
     pass.next(child(outcome)).unwrap();

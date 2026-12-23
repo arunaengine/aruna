@@ -243,7 +243,6 @@ impl RealmConfigDocument {
         self.default_strategy_id = Some(default_strategy.strategy_id);
         self.family_strategy_id = job_family_strategy.strategy_id;
         self.strategy_bindings = [
-            DocumentClass::MetadataRegistry,
             DocumentClass::Admin,
             DocumentClass::Group,
             DocumentClass::User,

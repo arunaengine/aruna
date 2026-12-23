@@ -144,9 +144,8 @@ fn placed() -> PlacementRef {
     }
 }
 
-fn registry_target(document: u64) -> DocumentTarget {
-    DocumentTarget::MetadataRegistry {
-        group_id: Ulid::from_parts(5, 5),
+fn mapping_target(document: u64) -> DocumentTarget {
+    DocumentTarget::PersistentIdMapping {
         document_id: Ulid::from_parts(document, 6),
     }
 }
@@ -192,13 +191,13 @@ fn create_event(document: u64, actor_seq: u64) -> BatchEvent {
 }
 
 fn shard_batch(events: Vec<BatchEvent>) -> ApplyBatchOperation {
-    let topic = registry_target(1).sync_topic_id(realm(), &placed());
+    let topic = mapping_target(1).sync_topic_id(realm(), &placed());
     ApplyBatchOperation::new(topic, realm(), events, Vec::new())
 }
 
 /// The single apply `next` asks for, compared by the event it carries.
 fn applies(next: Answer, event: &BatchEvent) -> bool {
-    let topic_id = registry_target(1).sync_topic_id(realm(), &placed());
+    let topic_id = mapping_target(1).sync_topic_id(realm(), &placed());
     let plan = ApplyEventPlan {
         topic_id,
         actor_id: event.actor,
@@ -214,10 +213,10 @@ fn applies(next: Answer, event: &BatchEvent) -> bool {
     next == Ok(Next::Call(plan_call(plan)))
 }
 
-// Registry events that end a batch take no commit of their own.
+// Mapping events that end a batch take no commit of their own.
 #[test]
-fn keeps_trailing_registry() {
-    let events = [1, 2].map(|seq| shard_event(registry_target(seq), seq));
+fn keeps_trailing_mappings() {
+    let events = [1, 2].map(|seq| shard_event(mapping_target(seq), seq));
     let outcome = done(shard_batch(events.to_vec()).first());
     let kept: Vec<_> = (outcome.late_events.iter())
         .map(|plan| (plan.identity.actor_seq, plan.event.clone()))
@@ -227,25 +226,20 @@ fn keeps_trailing_registry() {
     assert!(outcome.applied_targets.is_empty());
 }
 
-// Registry rows, persistent ids and new documents of a topic mix freely, as a node that catches up
-// receives them, and still take no commit of their own.
+// Persistent ids and new documents of a topic mix freely, as a node that catches up receives them,
+// and still take no commit of their own.
 #[test]
 fn keeps_mixed_events() {
-    let mapping = |document| DocumentTarget::PersistentIdMapping {
-        document_id: Ulid::from_parts(document, 6),
-    };
     let events = [
-        shard_event(registry_target(1), 1),
-        shard_event(mapping(1), 2),
-        create_event(2, 3),
-        shard_event(registry_target(2), 4),
-        shard_event(mapping(2), 5),
+        shard_event(mapping_target(1), 1),
+        create_event(2, 2),
+        shard_event(mapping_target(2), 3),
     ];
     let outcome = done(shard_batch(events.to_vec()).first());
     let kept: Vec<_> = (outcome.late_events.iter())
         .map(|plan| plan.identity.actor_seq)
         .collect();
-    assert_eq!(kept, [1, 2, 4, 5]);
+    assert_eq!(kept, [1, 3]);
     assert_eq!(outcome.pending_creates.len(), 1);
 }
 
@@ -256,7 +250,7 @@ fn broken_create_flushes() {
         document_id: Ulid::from_parts(2, 6),
         event_id: Ulid::from_parts(2, 7),
     };
-    let events = [shard_event(registry_target(1), 1), shard_event(target, 2)];
+    let events = [shard_event(mapping_target(1), 1), shard_event(target, 2)];
     let mut batch = shard_batch(events.to_vec());
     assert!(applies(batch.first(), &events[0]));
     assert!(applies(
@@ -269,7 +263,7 @@ fn broken_create_flushes() {
 #[test]
 fn long_batch_loops() {
     let run = || {
-        let events = (1..=5_000).map(|seq| shard_event(registry_target(seq), seq));
+        let events = (1..=5_000).map(|seq| shard_event(mapping_target(seq), seq));
         done(shard_batch(events.collect()).first())
             .late_events
             .len()
@@ -278,18 +272,18 @@ fn long_batch_loops() {
     assert_eq!(small.spawn(run).unwrap().join().unwrap(), 5_000);
 }
 
-// An event of another kind observes the registry events before it, so they apply first and in
+// An event of another kind observes the mapping events before it, so they apply first and in
 // order; the ones after it are kept again.
 #[test]
-fn registry_precedes_others() {
+fn mappings_precede_others() {
     let graph = DocumentTarget::MetadataGraphLifecycle {
         graph_iri: "urn:graph:one".to_string(),
     };
     let events = [
-        shard_event(registry_target(1), 1),
-        shard_event(registry_target(2), 2),
+        shard_event(mapping_target(1), 1),
+        shard_event(mapping_target(2), 2),
         shard_event(graph, 3),
-        shard_event(registry_target(3), 4),
+        shard_event(mapping_target(3), 4),
     ];
     let mut batch = shard_batch(events.to_vec());
     assert!(applies(batch.first(), &events[0]));
