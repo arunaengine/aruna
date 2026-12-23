@@ -101,6 +101,7 @@ async fn capacity_retains_cursors() {
     .expect("realm config writes");
 
     assert!(config.strategy(&strategy_id).is_none());
+    let mapping_placement = PlacementRef {
         strategy_id,
         shard: 4,
     };
@@ -108,12 +109,17 @@ async fn capacity_retains_cursors() {
         strategy_id,
         shard: 5,
     };
+    let mapped_document_id = MetaResourceId::from_parts(
         2_123,
         handle,
+        BucketId::new(mapping_placement.shard as u16).unwrap(),
         1,
     )
     .unwrap()
     .as_ulid();
+    let mapping_event_id = Ulid::from_parts(2_124, 1);
+    let mapping = pid_mapping(mapped_document_id, local_node, mapping_event_id);
+    let mapping_target = persistent_id_target(mapped_document_id);
 
     let create_group_id = Ulid::from_parts(2_125, 1);
     let create_document_id = MetaResourceId::from_parts(
@@ -137,8 +143,10 @@ async fn capacity_retains_cursors() {
         document_id: create_document_id,
         event_id: create_event_id,
     };
+    let mapping_topic = mapping_target.sync_topic_id(realm_id, &mapping_placement);
     let create_topic = create_target.sync_topic_id(realm_id, &create_placement);
     service
+        .ensure_sync_topics(&[mapping_topic, create_topic], Vec::new())
         .expect("metadata shard topic genesis");
     let change = |event_id, placement| DocumentChange {
         base: None,
@@ -155,6 +163,10 @@ async fn capacity_retains_cursors() {
         .publish_documents(
             vec![
                 DocumentSyncPublish::Upsert {
+                    event_id: mapping_event_id,
+                    target: mapping_target,
+                    bytes: mapping.to_bytes().expect("mapping serializes"),
+                    change: persistent_id_change(&mapping, mapping_placement),
                     allow_genesis: true,
                 },
                 DocumentSyncPublish::Upsert {
@@ -172,6 +184,7 @@ async fn capacity_retains_cursors() {
         matches!(published, DocumentNetEvent::DocumentsPublished { .. }),
         "metadata publish failed: {published:?}"
     );
+    for topic_id in [mapping_topic, create_topic] {
         assert_ne!(
             service
                 .node()
@@ -206,6 +219,7 @@ async fn capacity_retains_cursors() {
         );
     }
     assert_eq!(filler_topics.len(), TOPICS_PER_DEPENDENCY);
+    assert!(!filler_topics.contains(&mapping_topic));
     assert!(!filler_topics.contains(&create_topic));
     let deferred_topics = BTreeMap::from([(dependency, filler_topics)]);
     let mut capacity_probe = deferred_topics.clone();
@@ -218,6 +232,7 @@ async fn capacity_retains_cursors() {
         DeferredRegistrationOutcome::AlreadyRegistered
     );
     assert_eq!(
+        register_deferred_topic(&mut capacity_probe, dependency, mapping_topic),
         DeferredRegistrationOutcome::CapacityExceeded
     );
     service
@@ -232,6 +247,7 @@ async fn capacity_retains_cursors() {
         .expect("full deferred topic registry writes");
 
     service
+        .reconcile_document_topics([mapping_topic, create_topic])
         .await
         .expect("metadata reconciliation remains retryable at capacity");
     let deferred_topics: BTreeMap<DocumentSyncDependency, BTreeSet<::irokle::TopicId>> =
@@ -247,12 +263,14 @@ async fn capacity_retains_cursors() {
     );
     let registered_dependencies = deferred_topics
         .iter()
+        .filter(|(_, topics)| topics.contains(&mapping_topic) || topics.contains(&create_topic))
         .map(|(dependency, _)| *dependency)
         .collect::<Vec<_>>();
     assert!(
         registered_dependencies.is_empty(),
         "expected full {dependency:?}; topics registered under {registered_dependencies:?}"
     );
+    for topic_id in [mapping_topic, create_topic] {
         let cursor = read_test_cursor(&storage, topic_id)
             .await
             .unwrap_or_default();
@@ -353,6 +371,9 @@ async fn metadata_placement_defers() {
     );
     record.placement = placement;
     let mut create = metadata_create_event(group_id, document_id, 100, create_event_id, 76);
+    create.record = record;
+    let mapping = pid_mapping(document_id, local_node, Ulid::from_parts(2_115, 1));
+    let mapping_target = persistent_id_target(document_id);
     let create_target = DocumentTarget::MetadataCreateEvent {
         document_id,
         event_id: create_event_id,
@@ -370,6 +391,7 @@ async fn metadata_placement_defers() {
         document_id,
         event_id: update_event_id,
     };
+    let metadata_topic = mapping_target.sync_topic_id(realm_id, &placement);
     service
         .ensure_sync_topics(&[metadata_topic], Vec::new())
         .expect("metadata shard topic genesis");
@@ -389,6 +411,9 @@ async fn metadata_placement_defers() {
             vec![
                 DocumentSyncPublish::Upsert {
                     event_id: Ulid::from_parts(2_115, 1),
+                    target: mapping_target.clone(),
+                    bytes: mapping.to_bytes().expect("mapping serializes"),
+                    change: persistent_id_change(&mapping, placement),
                     allow_genesis: true,
                 },
                 DocumentSyncPublish::Upsert {
@@ -423,6 +448,8 @@ async fn metadata_placement_defers() {
     assert!(
         read_storage_value(
             &storage,
+            ID_MAPPING_KEYSPACE,
+            persistent_id_key(document_id).into(),
         )
         .await
         .is_none()
@@ -494,8 +521,12 @@ async fn metadata_placement_defers() {
         .reconcile_document_topics([config_topic])
         .await
         .expect("strategy reconciliation retries metadata");
+    assert!(applied.targets.contains(&mapping_target));
     assert!(applied.targets.contains(&create_target));
     assert_eq!(applied.metadata_create_events, vec![create.clone()]);
+    let mapped = persistent_id_key(document_id).into();
+    let mapped = read_storage_value(&storage, ID_MAPPING_KEYSPACE, mapped).await;
+    assert_eq!(mapped.as_deref(), mapping.to_bytes().ok().as_deref());
     let stored_create = read_storage_value(
         &storage,
         EVENT_LOG_KEYSPACE,
