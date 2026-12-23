@@ -15,7 +15,7 @@ use aruna_core::keyspaces::{
     CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE,
     DOCUMENT_IRI_KEYSPACE, DOCUMENT_JOB_KEYSPACE, DOCUMENT_LINK_KEYSPACE, EVENT_LOG_KEYSPACE,
     GRAPH_LIFECYCLE_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
-    MATERIALIZATION_STATUS_KEYSPACE, REPOSITORY_LINK_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE,
 };
 use aruna_core::metadata::{
     DeadLetterRecord, GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord,
@@ -910,8 +910,6 @@ enum CommitStage {
     OldLinks(Box<StagedGraph>),
     OldReferences(Box<StagedGraph>),
     Read,
-    /// Whether this node has a repository link at all.
-    Linked,
     Written,
     Deleted,
 }
@@ -929,8 +927,6 @@ struct CommitFinishOperation {
     /// The documents of the staged graphs, which must not be deleted.
     created: BTreeSet<Ulid>,
     documents: BTreeSet<Ulid>,
-    /// The documents whose new status a repository link may wait for.
-    changed: Vec<Ulid>,
     /// The documents everybody may read once their graph is there.
     public: BTreeSet<Ulid>,
     parked: BTreeSet<(Ulid, Ulid)>,
@@ -992,17 +988,6 @@ impl Operation for CommitFinishOperation {
                 }
             }
             CommitStage::Read => self.plan(result.values()?),
-            CommitStage::Linked => {
-                let (links, _) = result.page()?;
-                let changed = std::mem::take(&mut self.changed);
-                if !links.is_empty() {
-                    // Linked repositories learn of the change in the commit of the new status.
-                    let changes = changed.into_iter();
-                    let changes = changes.map(|id| link_change_entry(id, self.now_ms));
-                    self.plan.writes.extend(changes);
-                }
-                self.write()
-            }
             CommitStage::Written => {
                 result.done()?;
                 self.delete()
@@ -1030,7 +1015,6 @@ impl CommitFinishOperation {
             graphs: VecDeque::new(),
             created: BTreeSet::new(),
             documents: BTreeSet::new(),
-            changed: Vec::new(),
             public: BTreeSet::new(),
             parked: BTreeSet::new(),
             captures: BTreeSet::new(),
@@ -1191,19 +1175,12 @@ impl CommitFinishOperation {
         }
         let finished = std::mem::take(&mut self.finished);
         let counted = (self.now_ms, sequences);
-        (self.plan, self.changed) = plan_rows(finished, &snapshot, &records, &parked, counted)?;
-        if self.changed.is_empty() {
-            return self.write();
-        }
-        // A link made meanwhile makes the commit lose its conflict, and one made later starts
-        // from the graphs of this commit.
-        self.stage = CommitStage::Linked;
-        Ok(Next::Call(IoCall::Page {
-            space: REPOSITORY_LINK_KEYSPACE,
-            prefix: Key::from(Vec::new()),
-            after: None,
-            limit: 1,
-        }))
+        let (mut plan, changed) = plan_rows(finished, &snapshot, &records, &parked, counted)?;
+        // Linked repositories learn of the change in the same commit as the new status.
+        let changes = changed.into_iter();
+        (plan.writes).extend(changes.map(|id| link_change_entry(id, self.now_ms)));
+        self.plan = plan;
+        self.write()
     }
 
     fn write(&mut self) -> MaterializationTurn<Opened> {

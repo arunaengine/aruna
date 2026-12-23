@@ -31,8 +31,8 @@ use aruna_core::events::{Event, GroupEvent, GroupResult};
 use aruna_core::git::{CaptureMark, GitAnswer, GitNode, schedule_capture_drain};
 use aruna_core::keyspaces::{
     CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_JOB_KEYSPACE, IRI_INDEX_KEYSPACE,
-    LINK_CHANGE_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
-    MATERIALIZATION_STATUS_KEYSPACE, RAW_REVISION_KEYSPACE, REPOSITORY_LINK_KEYSPACE,
+    MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, RAW_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::{
     DeadLetterRecord, GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord,
@@ -576,16 +576,10 @@ fn finish_readies_mark() {
     let mut commit =
         CommitFinishOperation::new(vec![FinishedMaterializationJob::Completed(stored)]);
     commit.first().unwrap();
-    let asked = commit.next(IoResult::Values(vec![None, None]));
-    let written = unlinked(&mut commit, asked);
+    let written = commit.next(IoResult::Values(vec![None, None]));
     let Ok(Next::Call(IoCall::Write(writes))) = written else {
         panic!("expected the finish writes, got {written:?}");
     };
-    assert!(
-        !writes
-            .iter()
-            .any(|(space, _, _)| *space == LINK_CHANGE_KEYSPACE)
-    );
     assert!(writes.contains(&queued(0, &capture)));
     assert!(writes.contains(&counter(1)));
     let deleted = commit.next(IoResult::Done);
@@ -606,8 +600,7 @@ fn finish_readies_mark() {
     assert!(deletes.contains(&hold()));
 }
 
-// On a node with a repository link the new status and the change row for the link queue are one
-// write. A job that leaves the status alone asks for no link.
+// The new status and the change row for the link queue are one write.
 #[test]
 fn link_learns_change() {
     let mut done = CompletedMaterializationJob::without_rows(job_key(), sidecar_key(), None);
@@ -615,28 +608,13 @@ fn link_learns_change() {
     let mut commit = CommitFinishOperation::new(vec![FinishedMaterializationJob::Completed(done)]);
     commit.stamp(7);
     commit.first().unwrap();
-    let asked = commit.next(IoResult::Values(vec![None]));
-    same_call(asked, page(REPOSITORY_LINK_KEYSPACE, 1));
-    let rows = vec![(Key::from(vec![1]), Value::from(vec![2]))];
-    let written = commit.next(IoResult::Page { rows, next: None });
+    let written = commit.next(IoResult::Values(vec![None]));
     let Ok(Next::Call(IoCall::Write(writes))) = written else {
         panic!("expected the finish writes, got {written:?}");
     };
     assert!(writes.contains(&link_change_entry(ids().0, 7)));
     let status = |(space, _, _): &(&'static str, _, _)| *space == MATERIALIZATION_STATUS_KEYSPACE;
     assert!(writes.iter().any(status));
-}
-
-/// Answers the question of a finish for repository links on a node without one.
-fn unlinked(
-    commit: &mut CommitFinishOperation,
-    asked: MaterializationTurn<Opened>,
-) -> MaterializationTurn<Opened> {
-    same_call(asked, page(REPOSITORY_LINK_KEYSPACE, 1));
-    commit.next(IoResult::Page {
-        rows: Vec::new(),
-        next: None,
-    })
 }
 
 fn hold() -> (&'static str, Key) {
@@ -707,8 +685,7 @@ fn finish_orders_captures() {
     let mut commit = CommitFinishOperation::new(vec![newer, late]);
     commit.first().unwrap();
     let counted = Value::from(5u64.to_be_bytes().to_vec());
-    let asked = commit.next(IoResult::Values(vec![None, Some(counted)]));
-    let written = unlinked(&mut commit, asked);
+    let written = commit.next(IoResult::Values(vec![None, Some(counted)]));
     let Ok(Next::Call(IoCall::Write(writes))) = written else {
         panic!("expected the finish writes, got {written:?}");
     };
@@ -1144,7 +1121,6 @@ fn staged_commit_guards() {
             assert_eq!(turn, Err(Error::DocumentsMoved(vec![documents[0]])));
             continue;
         }
-        let turn = unlinked(&mut commit, turn);
         let Ok(Next::Call(IoCall::Write(writes))) = turn else {
             panic!("expected the finish writes, got {turn:?}");
         };
