@@ -5,7 +5,7 @@
 use ulid::Ulid;
 
 use super::super::fixtures::{
-    actor, batch_event, check_plan, checked, child, config_target, config_topic, failed,
+    actor, batch_event, check_plan, checked, child, config_target, config_topic, failed, identity,
     info_target, info_upsert, info_upsert_epoch, node, realm, run_event, signature, single_event,
     snapshot_event, wrapped,
 };
@@ -77,14 +77,6 @@ fn upsert(target: DocumentTarget) -> DocumentEvent {
             kind: DocumentChangeKind::Upsert,
             placement: PlacementRef::NIL,
         },
-    }
-}
-
-fn identity() -> SyncQuarantineIdentity {
-    SyncQuarantineIdentity {
-        topic: config_topic(),
-        actor: actor(),
-        actor_seq: 1,
     }
 }
 
@@ -215,6 +207,7 @@ fn applies(next: Answer, event: &BatchEvent) -> bool {
             topic: topic_id,
             actor: event.actor,
             actor_seq: event.actor_seq,
+            position: 0,
         },
         event: event.event.clone(),
     };
@@ -426,6 +419,7 @@ fn drops_obsolete_rejections() {
         event,
         actor: identity.actor,
         actor_seq: identity.actor_seq,
+        position: 0,
         publisher_allowed: true,
     };
     for (applied, kept) in [(true, 1), (false, 2)] {
@@ -460,6 +454,7 @@ fn drops_obsolete_rejections() {
         event: replay_event,
         actor: replay_id.actor,
         actor_seq: replay_id.actor_seq,
+        position: 0,
         publisher_allowed: true,
     };
     let mut batch = ApplyBatchOperation::new(
@@ -505,6 +500,7 @@ fn routes_family_admin() {
             topic,
             actor: actor(),
             actor_seq: 1,
+            position: 0,
         },
         event,
     };

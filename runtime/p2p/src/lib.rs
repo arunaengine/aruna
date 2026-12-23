@@ -105,6 +105,10 @@ pub trait InboundEventHandler: Send + Sync {
     async fn handle_evicted_documents(&self, _documents: Vec<DocumentEvictedDocument>) -> bool {
         false
     }
+
+    /// Applies what syncs of this node fetched into `topics`. Without a handler the events wait
+    /// for the next pass over their topics.
+    async fn handle_fetched_topics(&self, _topics: Vec<::irokle::TopicId>) {}
 }
 
 #[derive(Clone)]

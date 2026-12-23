@@ -16,7 +16,7 @@ use aruna_core::keyspaces::SYNC_SPACE_PREFIX;
 use aruna_core::persistence::FjallPersistPolicy;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
-use aruna_core::structs::sync_quarantine::SyncRejection;
+use aruna_core::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
 use commonstorage::{Database, Durability, Keyspace, KeyspaceOptions};
 use parking_lot::{Mutex, RwLock};
 use tracing::warn;
@@ -63,6 +63,9 @@ const REPLAY_BATCH_LIMIT: usize = 1_024;
 /// an unbounded number of simultaneous sync streams.
 const SHARD_PROBE_CONCURRENCY: usize = 8;
 
+/// Sets of topics that got events from a peer this node asked.
+pub(crate) type FetchedTopics = tokio::sync::mpsc::UnboundedReceiver<BTreeSet<::irokle::TopicId>>;
+
 #[derive(Clone)]
 pub struct DocumentSyncService {
     node: ::irokle::Irokle<::irokle::DatabaseStorage>,
@@ -80,6 +83,8 @@ pub struct DocumentSyncService {
     /// Runs what follows a commit off the storage thread.
     runtime: tokio::runtime::Handle,
     eviction_rx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<TopicEviction>>>>,
+    /// The topics whose events a sync of this node fetched, also one that runs in the background.
+    fetched_rx: Arc<Mutex<Option<FetchedTopics>>>,
     // Buckets each unreleased journal entry may re-emit onto, so a bucket's
     // drain need not rescan the journal; `None` marks an undecoded recovery.
     eviction_buckets: Arc<RwLock<BTreeMap<::irokle::EvictionKey, Option<Vec<PlacementRef>>>>>,
@@ -159,6 +164,7 @@ impl DocumentSyncService {
             .build()
             .map_err(|error| NetError::Bootstrap(error.to_string()))?;
         let (eviction_tx, eviction_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (fetched_tx, fetched_rx) = tokio::sync::mpsc::unbounded_channel();
         let net = Arc::new(
             ::irokle::net::IrohNet::new_with_alpns_config_and_sink(
                 endpoint,
@@ -167,6 +173,7 @@ impl DocumentSyncService {
                 runtime,
                 Some(eviction_tx),
             )
+            .and_then(|net| net.with_received_sink(fetched_tx))
             .map_err(|error| NetError::Bootstrap(error.to_string()))?,
         );
         net.start_configured_resync_loop()
@@ -194,6 +201,7 @@ impl DocumentSyncService {
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
             runtime: handle,
             eviction_rx: Arc::new(Mutex::new(Some(eviction_rx))),
+            fetched_rx: Arc::new(Mutex::new(Some(fetched_rx))),
             eviction_buckets: Arc::new(RwLock::new(eviction_buckets)),
             realm_id,
             inbound_budget: Arc::new(InboundSyncBudget::default()),
@@ -269,10 +277,12 @@ pub(crate) fn node_to_peer(node_id: &NodeId) -> PeerId {
 
 struct DocumentEventBatch {
     cursor: ::irokle::ActorClock,
-    events: Vec<(DocumentEvent, ::irokle::ActorId, u64)>,
-    /// Ops whose transport payload never decoded into an event. They are
+    events: Vec<(DocumentEvent, SyncQuarantineIdentity)>,
+    /// Payloads that never decoded into an event. They are
     /// permanent by construction: no redelivery can make the bytes valid.
     rejections: Vec<SyncRejection>,
+    /// Whether the topic holds more events behind the batch.
+    more: bool,
 }
 
 #[derive(Default)]

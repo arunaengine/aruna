@@ -6,6 +6,7 @@
 use super::*;
 use crate::shard_manifest::lineage_root;
 use ::irokle::{BoundEvent, TopicControl, actor_id_for};
+use aruna_core::document::DocumentBatch;
 use commonstorage::DatabaseKind;
 use std::path::Path;
 
@@ -85,11 +86,12 @@ pub(super) fn numbers(service: &DocumentSyncService, shard: u32) -> Vec<u64> {
         .expect("ops read")
         .into_iter()
         .filter_map(|op| match op.signed.body.payload {
-            TopicPayload::Event(event) => event.decode_event::<DocumentEvent>().ok(),
+            TopicPayload::Event(event) => DocumentBatch::read(&event).ok(),
             _ => None,
         });
     events
-        .map(|event| event.event_id().timestamp_ms())
+        .flat_map(|batch| batch.events().collect::<Vec<_>>())
+        .map(|(_, event)| event.event_id().timestamp_ms())
         .collect()
 }
 
@@ -207,7 +209,7 @@ async fn unrecorded_run_found() {
             BoundEvent {
                 topic_id,
                 actor_id: actor_id_for(topic_id, node.peer_id()),
-                event: EventEnvelope::encode_event(&event).expect("event encodes"),
+                event: DocumentBatch::single(&event),
                 genesis: state.expect("topic exists").genesis,
             }
         });
@@ -390,14 +392,18 @@ async fn long_publish_splits() {
     )
     .await;
     create_shards(&service, 3);
-    let documents: Vec<_> = (1..=100)
+    let documents: Vec<_> = (1..=200)
         .flat_map(|number| [2, 0, 1].map(|shard| upsert(shard, number)))
         .collect();
     let before = syncs(&service);
     published(&service, &documents).await;
     assert_eq!(syncs(&service) - before, 2);
     for shard in 0..3 {
-        assert_eq!(numbers(&service, shard), (1..=100).collect::<Vec<u64>>());
+        assert_eq!(numbers(&service, shard), (1..=200).collect::<Vec<u64>>());
+        let own = actor_id_for(shard_topic(shard), service.node().peer_id());
+        let clock = service.node().storage().actor_clock(&shard_topic(shard));
+        // The genesis and one signed event for each run.
+        assert_eq!(clock.expect("clock reads").get(&own), 3);
     }
     service.shutdown().await;
 }

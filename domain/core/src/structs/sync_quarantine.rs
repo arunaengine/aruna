@@ -1,4 +1,4 @@
-//! Retains sync operations a node rejected, keyed by topic, publisher actor and sequence.
+//! Retains document events a node rejected, keyed by topic, publisher, sequence and position.
 //! Tracks the quarantine's record and byte usage against its capacity limits.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
@@ -17,7 +17,7 @@ use thiserror::Error;
 use ulid::Ulid;
 
 /// Single row of the usage keyspace; the quarantine keyspace itself stays a pure
-/// `topic || actor || actor_seq` prefix scan.
+/// `topic || actor || actor_seq || position` prefix scan.
 pub const QUARANTINE_USAGE_KEY: &[u8] = b"usage";
 
 /// Hard defaults for [`SyncQuarantineCapacity`].
@@ -162,22 +162,26 @@ impl SyncQuarantineFamily {
     }
 }
 
-/// Immutable transport identity of a rejected operation: the topic it arrived on, the signed publisher
-/// actor, and that actor's sequence. No payload field takes part, so two publishers reusing one
-/// `event_id` keep distinct rows and a redelivery replaces exactly its own row.
+/// Immutable transport identity of a document event: its topic, the signed publisher actor, that
+/// actor's sequence, and the position in the signed event. No payload field takes part, so publishers
+/// reusing one `event_id` keep distinct rows and a redelivery replaces exactly its own row.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct SyncQuarantineIdentity {
     pub topic: TopicId,
     pub actor: ActorId,
     pub actor_seq: u64,
+    /// Zero also for a signed event that cannot be read at all.
+    pub position: u32,
 }
 
 impl SyncQuarantineIdentity {
+    /// The first document event of the actor's event at `actor_seq`.
     pub fn from_parts(topic: [u8; 32], actor: [u8; 32], actor_seq: u64) -> Self {
         Self {
             topic: TopicId::from_bytes(topic),
             actor: ActorId::from_bytes(actor),
             actor_seq,
+            position: 0,
         }
     }
 
@@ -304,14 +308,15 @@ pub struct SyncQuarantineWrite {
     pub row: (KeySpace, Key, Value),
 }
 
-/// Key: `topic || actor || actor_seq`, all immutable transport identity. The
-/// sequence is big-endian so a topic's rows sort by publisher and delivery
-/// order, and a redelivery of the same op overwrites exactly its own row.
+/// Key: `topic || actor || actor_seq || position`, all immutable transport identity. The numbers
+/// are big-endian so a topic's rows sort by publisher and delivery order, and a redelivery of the
+/// same event overwrites exactly its own rows.
 pub fn sync_quarantine_key(identity: &SyncQuarantineIdentity) -> Vec<u8> {
-    let mut key = Vec::with_capacity(TopicId::LEN + ActorId::LEN + 8);
+    let mut key = Vec::with_capacity(TopicId::LEN + ActorId::LEN + 12);
     key.extend_from_slice(identity.topic.as_bytes());
     key.extend_from_slice(identity.actor.as_bytes());
     key.extend_from_slice(&identity.actor_seq.to_be_bytes());
+    key.extend_from_slice(&identity.position.to_be_bytes());
     key
 }
 
@@ -481,6 +486,7 @@ mod tests {
             topic: TopicId::from_bytes([7; 32]),
             actor: ActorId::from_bytes([8; 32]),
             actor_seq,
+            position: 0,
         }
     }
 
@@ -523,13 +529,18 @@ mod tests {
     #[test]
     fn key_is_identity() {
         let key = identity(5).storage_key();
-        assert_eq!(key.len(), 72);
+        assert_eq!(key.len(), 76);
         assert!(key.starts_with(&[7u8; 32]));
         assert_eq!(&key[32..64], &[8u8; 32]);
-        assert_eq!(&key[64..], &5u64.to_be_bytes());
-        // The payload never enters the key, and the sequence orders the rows.
-        assert_ne!(identity(5).storage_key(), identity(6).storage_key());
-        assert!(identity(5).storage_key() < identity(6).storage_key());
+        assert_eq!(&key[64..72], &5u64.to_be_bytes());
+        assert_eq!(&key[72..], &0u32.to_be_bytes());
+        // The payload never enters the key. The sequence orders the rows, then the position.
+        let second = SyncQuarantineIdentity {
+            position: 1,
+            ..identity(5)
+        };
+        assert!(identity(5).storage_key() < second.storage_key());
+        assert!(second.storage_key() < identity(6).storage_key());
     }
 
     #[test]
