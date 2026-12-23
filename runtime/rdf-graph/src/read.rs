@@ -13,8 +13,8 @@ use aruna_core::metadata::{
 use craqle::{
     Action as CraqleAction, AuthorizationError as CraqleAuthError, Authorizer as CraqleAuthorizer,
     CraqleError, CraqleErrorKind, CraqleNode, DescribeRequest, EncodedTerm, GraphId, GraphPolicy,
-    GraphSearchRequest, QueryCancellation, QueryOptions, QueryRequest, QueryResults, SearchHit,
-    SearchRequest,
+    GraphReplicaSnapshot, GraphSearchRequest, QueryCancellation, QueryOptions, QueryRequest,
+    QueryResults, SearchHit, SearchRequest,
 };
 use oxrdf::{NamedNode, Term};
 use tokio::sync::Semaphore;
@@ -434,21 +434,24 @@ fn snapshot_iri_references(
     let snapshot = node
         .graph_snapshot(graph)
         .map_err(|error| MetadataError::Backend(error.to_string()))?;
-    let orphaned = node
-        .graph_diagnostics(graph)
-        .map_err(|error| MetadataError::Backend(error.to_string()))?
-        .orphaned_entities
-        .into_iter()
+    let diagnostics = node.graph_diagnostics(graph);
+    let diagnostics = diagnostics.map_err(|error| MetadataError::Backend(error.to_string()))?;
+    Ok(visible_references(snapshot, diagnostics.orphaned_entities))
+}
+
+/// The IRI references of `snapshot` without its orphaned entities, which nobody finds.
+pub(crate) fn visible_references(
+    snapshot: GraphReplicaSnapshot,
+    orphaned: Vec<String>,
+) -> Vec<(String, String, String)> {
+    let orphaned = (orphaned.into_iter())
         .map(|entity| EncodedTerm::from_named_node(&NamedNode::new_unchecked(entity)))
         .collect::<HashSet<_>>();
-    let mut references = Vec::new();
-    for quad in snapshot.quads {
-        if orphaned.contains(&quad.subject) || orphaned.contains(&quad.object) {
-            continue;
-        }
-        references.extend(iri_reference(&quad.subject, &quad.predicate, &quad.object));
-    }
-    Ok(references)
+    let visible = (snapshot.quads.iter())
+        .filter(|quad| !orphaned.contains(&quad.subject) && !orphaned.contains(&quad.object));
+    visible
+        .filter_map(|quad| iri_reference(&quad.subject, &quad.predicate, &quad.object))
+        .collect()
 }
 
 /// The reference a triple makes, if it makes one.
