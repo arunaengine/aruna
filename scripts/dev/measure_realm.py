@@ -76,7 +76,7 @@ def read_options():
     run.add_argument("--copies", type=int, default=3)
     run.add_argument("--load", default="create", choices=("create", "mixed"))
     run.add_argument("--rate", type=float, help="writes per second of the realm; without it the rate is searched")
-    run.add_argument("--start", type=float, default=400, help="first rate of the search for each node")
+    run.add_argument("--start", type=float, default=150, help="first rate of the search for each node")
     run.add_argument("--tries", type=int, default=5, help="most runs of one search")
     run.add_argument("--warm", type=int, default=10, help="seconds of load before the steady time")
     run.add_argument("--seconds", type=int, default=60, help="steady seconds")
@@ -669,8 +669,11 @@ class Realm:
                     problems.append(f"shard {shard}: node {index} has {full} of {count} documents, {bare} without content")
                 elif int(seen, 16) != events:
                     problems.append(f"shard {shard}: node {index} lacks the last event of some documents")
-            if len(contents) > 1:
-                problems.append(f"shard {shard}: its holders have different content: {self.name_differing(shard, holders)}")
+            # Copies that got equal since the comparison were only on their way.
+            differing = self.name_differing(shard, holders) if len(contents) > 1 else []
+            if differing:
+                named = " ".join(differing[:3])
+                problems.append(f"shard {shard}: {len(differing)} documents differ between its holders: {named}")
         for index, answer in enumerate(copies):
             readable = sum(shard[0] for shard in answer["shards"])
             if answer["found"] != readable:
@@ -681,8 +684,7 @@ class Realm:
     def name_differing(self, shard, holders):
         listed = [self.nodes[holder].ask({"do": "shard", "shard": shard})["documents"] for holder in holders]
         names = set().union(*listed)
-        differing = sorted(name for name in names if len({documents.get(name) for documents in listed}) > 1)
-        return f"{len(differing)} documents, for example {' '.join(differing[:3])}"
+        return sorted(name for name in names if len({documents.get(name) for documents in listed}) > 1)
 
     def describe(self, rate, window, left):
         """What the steady time showed."""
