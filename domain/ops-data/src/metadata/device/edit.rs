@@ -97,8 +97,6 @@ enum EditStep {
     Actor,
     Plan,
     Queue,
-    Merge,
-    Flush,
     Current,
     Render,
     Store,
@@ -142,7 +140,9 @@ impl Operation for ApplyEditOperation {
             EditStep::Queue => match result.child::<PublishEntry, EnqueueDraftError>()? {
                 Ok(_) => {
                     mark_edited(&mut self.replica);
-                    self.merge()
+                    self.step = EditStep::Current;
+                    let current = read_replica(self.record()?.document_id);
+                    Ok(Next::Call(IoCall::child(current)))
                 }
                 Err(EnqueueDraftError::QueueFull { limit }) => {
                     Err(DeviceEditError::QueueFull { limit })
@@ -152,23 +152,6 @@ impl Operation for ApplyEditOperation {
                     Err(DeviceEditError::Unavailable)
                 }
             },
-            EditStep::Merge => match metadata_event(result)? {
-                MetadataEvent::BatchMerged { .. } => {
-                    self.step = EditStep::Flush;
-                    Ok(Next::Call(metadata_call(MetadataEffect::FlushGraph)))
-                }
-                other => {
-                    warn!(event = ?other, "A queued offline edit did not apply");
-                    Err(DeviceEditError::Unavailable)
-                }
-            },
-            // Best effort: a failure leaves exactly the queued work the replay covers.
-            EditStep::Flush => {
-                warn_unflushed(&metadata_event(result)?);
-                self.step = EditStep::Current;
-                let current = read_replica(self.record()?.document_id);
-                Ok(Next::Call(IoCall::child(current)))
-            }
             // The caller read the replica before this hold; a discard may have changed it since.
             EditStep::Current => {
                 if let Ok(Some(current)) = result.child::<Option<ReplicaRecord>, IoError>()? {
@@ -232,8 +215,8 @@ impl ApplyEditOperation {
         Ok(Next::Call(metadata_call(plan)))
     }
 
-    /// Queues the planned batch durably; holders never get refused dots, so a new edit must
-    /// not wait for them.
+    /// Queues the planned batch durably and merges it into the graph with the same commit; holders
+    /// never get refused dots, so a new edit must not wait for them.
     fn queue(&mut self, event: MetadataEvent) -> EditTurn {
         let mut batch = match event {
             MetadataEvent::BatchPlanned { batch, .. } => batch,
@@ -265,20 +248,11 @@ impl ApplyEditOperation {
         let enqueue = EnqueueDraftOperation::new(EnqueueDraftInput { entry })
             .with_actor(actor)
             .with_replica(self.replica.clone())
+            .with_batch(batch.clone())
             .with_fence(self.issued_at);
         self.batch = Some(batch);
         self.step = EditStep::Queue;
         Ok(Next::Call(IoCall::retry(enqueue, &draft_id.to_bytes())))
-    }
-
-    fn merge(&mut self) -> EditTurn {
-        let batch = self.batch.as_ref().ok_or(IoError::Unfinished)?;
-        let merge = MetadataEffect::MergeBatch {
-            graph_iri: batch.graph_iri.clone(),
-            batch: batch.clone(),
-        };
-        self.step = EditStep::Merge;
-        Ok(Next::Call(metadata_call(merge)))
     }
 
     /// Stores the replica with the merged graph this device displays from now on. The edit was
@@ -408,8 +382,9 @@ impl Operation for RenderGraphOperation {
     }
 }
 
-/// Re-merges every queued edit into this device's replicas, outputting how many applied. A crash
-/// between the WAL write and persist can leave the graph behind; merging is idempotent by dot.
+/// Re-merges every queued edit into this device's replicas, outputting how many applied. An edit
+/// merges with the commit that queues it, but releases before that could queue it alone, and their
+/// converted or restored data may hold one. Merging is idempotent by dot.
 pub fn replay_queued_edits() -> ReplayEditsOperation {
     ReplayEditsOperation {
         step: ReplayStep::Entries,
