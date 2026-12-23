@@ -32,7 +32,9 @@ use super::metrics::{InFlightGuard, StorageMetrics, StorageMetricsSnapshot};
 use super::owner::TransactionOwner;
 use super::policies::PolicyPrograms;
 use super::sealing::{open_event, seal_effect};
+use super::staged::{StagedCalls, StagedTxns};
 use super::telemetry::{effect_kind, storage_effect_kind, storage_effect_span, storage_event_kind};
+use super::transactions::reserve_txn;
 use super::vault::{vault_effect, vault_event};
 
 pub type EffectHandle = (StorageEffect, ResponseSender, Span, Instant, InFlightGuard);
@@ -108,6 +110,9 @@ pub struct StorageHandle {
     pub(super) policies: Arc<PolicyPrograms>,
     /// Point reads of read-mostly keyspaces; only a handle with its own worker keeps one.
     pub(super) cache: Option<Arc<HotCache>>,
+    /// Calls that wait for the next read or commit of their transaction; only a handle with its own
+    /// worker keeps any.
+    pub(super) staged: Option<Arc<StagedTxns>>,
     /// The in-memory store that answers effects in place of the worker, in tests.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(super) memory: Option<Arc<super::memory::MemoryStore>>,
@@ -142,11 +147,17 @@ pub(super) struct ResponseToken {
 pub struct ResponseSender {
     sender: oneshot::Sender<StorageReply>,
     token: ResponseToken,
+    /// Earlier calls of the same transaction, which run first and were answered already.
+    pub(super) staged: Option<StagedCalls>,
 }
 
 impl ResponseSender {
     pub(super) fn new(sender: oneshot::Sender<StorageReply>, token: ResponseToken) -> Self {
-        Self { sender, token }
+        Self {
+            sender,
+            token,
+            staged: None,
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -183,6 +194,7 @@ impl StorageHandle {
                 range_indexes: Arc::new(OnceLock::new()),
                 policies: Arc::new(PolicyPrograms::default()),
                 cache: None,
+                staged: None,
                 #[cfg(any(test, feature = "test-hooks"))]
                 memory: None,
             },
@@ -578,7 +590,80 @@ impl StorageHandle {
         StorageEvent::BatchReadResult { values }
     }
 
+    /// Answers a call that only opens, changes or drops a transaction the storage thread need not
+    /// know of yet; its next read or its commit carries the call on. Gives back every other call.
+    fn stage_call(&self, effect: StorageEffect) -> Result<StorageEvent, StorageEffect> {
+        let Some(staged) = self.staged.as_deref() else {
+            return Err(effect);
+        };
+        let guard = storage_effect_mutates(&effect).then(|| self.metrics.close_lock.read());
+        let fenced = self.metrics.mutations_fenced.load(Ordering::SeqCst);
+        // The usual way refuses a late change and ends its transaction.
+        if guard.is_some() && (fenced || self.writes_closed()) {
+            return Err(effect);
+        }
+        // A transaction that only reads starts at once, since it shows the state of its start.
+        if let StorageEffect::StartTransaction { read: false } = effect {
+            return Ok(match reserve_txn(&self.transaction_cleanup) {
+                Ok(txn_id) => {
+                    staged.start(txn_id);
+                    StorageEvent::TransactionStarted { txn_id }
+                }
+                Err(error) => StorageEvent::Error { error },
+            });
+        }
+        let Some(txn_id) = effect_txn_id(&effect).filter(|txn_id| self.txn_open(*txn_id)) else {
+            return Err(effect);
+        };
+        if matches!(effect, StorageEffect::AbortTransaction { .. }) && staged.unsent(txn_id) {
+            self.drop_unsent(txn_id);
+            return Ok(StorageEvent::TransactionAborted { txn_id });
+        }
+        staged.stage(txn_id, effect)
+    }
+
+    fn txn_open(&self, txn_id: Ulid) -> bool {
+        let pending = self.transaction_cleanup.lock();
+        (pending.get(&txn_id)).is_some_and(|entry| matches!(entry.kind, CleanupKind::Open))
+    }
+
+    /// Ends a transaction the storage thread never heard of; false for every other one.
+    fn drop_unsent(&self, txn_id: Ulid) -> bool {
+        let unsent = (self.staged.as_ref()).is_some_and(|staged| staged.end(txn_id));
+        if unsent {
+            finish_cleanup(&self.transaction_cleanup, txn_id);
+        }
+        unsent
+    }
+
+    /// The sender of an answer, with the calls of the transaction that wait for this one.
+    fn carrying(
+        &self,
+        sender: oneshot::Sender<StorageReply>,
+        effect: &StorageEffect,
+    ) -> ResponseSender {
+        let mut response_tx = ResponseSender::new(sender, ResponseToken::new(self, effect));
+        let ends = matches!(effect, StorageEffect::AbortTransaction { .. });
+        if let (Some(staged), Some(txn_id), false) = (&self.staged, effect_txn_id(effect), ends) {
+            response_tx.staged = staged.take(txn_id);
+        }
+        response_tx
+    }
+
+    /// Keeps the calls a refused request carried for the next one.
+    fn keep_staged(&self, (effect, response_tx, ..): &mut EffectHandle) {
+        if let (Some(staged), Some(txn_id)) = (&self.staged, effect_txn_id(effect))
+            && let Some(calls) = response_tx.staged.take()
+        {
+            staged.restore(txn_id, calls);
+        }
+    }
+
     async fn dispatch_queued(&self, effect: StorageEffect) -> StorageEvent {
+        let effect = match self.stage_call(effect) {
+            Ok(event) => return self.observe_storage_event(event),
+            Err(effect) => effect,
+        };
         let (sender, response_rx) = oneshot::channel();
         let operation = storage_effect_kind(&effect);
         let active_txn_id = effect_txn_id(&effect);
@@ -631,7 +716,7 @@ impl StorageHandle {
                         return self.observe_storage_event(StorageEvent::Error { error });
                     }
                 };
-                let response_tx = ResponseSender::new(sender, ResponseToken::new(self, &effect));
+                let response_tx = self.carrying(sender, &effect);
                 let span = storage_effect_span(&effect);
                 let in_flight = InFlightGuard::acquire(&self.metrics);
                 match self.channel_for(&effect).try_send((
@@ -645,9 +730,13 @@ impl StorageHandle {
                         if let Some(entry) = pending.get_mut(&txn_id) {
                             entry.queued = true;
                         }
+                        if let Some(staged) = &self.staged {
+                            staged.end(txn_id);
+                        }
                         Ok(())
                     }
-                    Err(TrySendError::Full(item)) => {
+                    Err(TrySendError::Full(mut item)) => {
+                        self.keep_staged(&mut item);
                         rollback_cleanup(&mut pending, admission);
                         // The item's ResponseToken re-locks the cleanup mutex on drop.
                         drop(pending);
@@ -662,7 +751,7 @@ impl StorageHandle {
                     }
                 }
             } else {
-                let response_tx = ResponseSender::new(sender, ResponseToken::new(self, &effect));
+                let response_tx = self.carrying(sender, &effect);
                 let span = storage_effect_span(&effect);
                 let in_flight = InFlightGuard::acquire(&self.metrics);
                 let item = (effect, response_tx, span, Instant::now(), in_flight);
@@ -673,7 +762,10 @@ impl StorageHandle {
                         deferred = Some(item);
                         Ok(())
                     }
-                    Err(TrySendError::Full(_)) => Err(StorageError::QueueFull),
+                    Err(TrySendError::Full(mut item)) => {
+                        self.keep_staged(&mut item);
+                        Err(StorageError::QueueFull)
+                    }
                     Err(TrySendError::Disconnected(_)) => Err(StorageError::ChannelClosed),
                 }
             }
@@ -788,6 +880,9 @@ impl StorageHandle {
     }
 
     fn send_abort(&self, txn_id: Ulid, reason: &'static str) {
+        if self.drop_unsent(txn_id) {
+            return;
+        }
         let effect = StorageEffect::AbortTransaction { txn_id };
         let (response_tx, _response_rx) = response_channel(ResponseToken::abort(self, txn_id));
         let span = storage_effect_span(&effect);

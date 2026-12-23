@@ -65,6 +65,7 @@ fn small_handle(capacity: usize) -> (StorageHandle, super::handle::StorageReceiv
         range_indexes: std::sync::Arc::new(std::sync::OnceLock::new()),
         policies: std::sync::Arc::new(super::policies::PolicyPrograms::default()),
         cache: None,
+        staged: None,
         memory: None,
     };
     (handle, super::handle::StorageReceivers { foreground, bulk })
@@ -366,11 +367,11 @@ fn bulk_full_rejects() {
         commits: 0,
         txn_deletes: std::collections::HashMap::new(),
         txn_usage: std::collections::HashMap::new(),
+        failed_txns: std::collections::HashMap::new(),
         config_txns: std::collections::HashSet::new(),
         usage_shadow: std::collections::HashSet::new(),
         usage_views: std::collections::HashSet::new(),
         txn_rows: std::collections::HashMap::new(),
-        unsynced: None,
         cache: Default::default(),
     };
     let metrics = std::sync::Arc::new(super::metrics::StorageMetrics::default());
@@ -596,6 +597,7 @@ fn worker_exit_latches() {
         range_indexes: _,
         policies: _,
         cache: _,
+        staged: _,
         memory: _,
     } = handle;
 
@@ -1375,11 +1377,11 @@ fn unknown_commit_runs() {
         commits: 0,
         txn_deletes: std::collections::HashMap::new(),
         txn_usage: std::collections::HashMap::new(),
+        failed_txns: std::collections::HashMap::new(),
         config_txns: std::collections::HashSet::new(),
         usage_shadow: std::collections::HashSet::new(),
         usage_views: std::collections::HashSet::new(),
         txn_rows: std::collections::HashMap::new(),
-        unsynced: None,
         cache: Default::default(),
     };
 
@@ -1433,11 +1435,11 @@ fn unknown_commit_retires() {
         commits: 0,
         txn_deletes: std::collections::HashMap::new(),
         txn_usage: std::collections::HashMap::new(),
+        failed_txns: std::collections::HashMap::new(),
         config_txns: std::collections::HashSet::new(),
         usage_shadow: std::collections::HashSet::new(),
         usage_views: std::collections::HashSet::new(),
         txn_rows: std::collections::HashMap::new(),
-        unsynced: None,
         cache: Default::default(),
     };
 
@@ -1485,11 +1487,11 @@ fn retry_skips_queued() {
         commits: 0,
         txn_deletes: std::collections::HashMap::new(),
         txn_usage: std::collections::HashMap::new(),
+        failed_txns: std::collections::HashMap::new(),
         config_txns: std::collections::HashSet::new(),
         usage_shadow: std::collections::HashSet::new(),
         usage_views: std::collections::HashSet::new(),
         txn_rows: std::collections::HashMap::new(),
-        unsynced: None,
         cache: Default::default(),
     };
 

@@ -84,19 +84,28 @@ impl FjallStorage {
         if self.usage_shadow.is_empty() {
             return Ok(());
         }
+        self.keep_values(&self.store.db.snapshot(), tx, rows)
+    }
+
+    /// Stages in `tx` the value each source row has in `state`, unless one is kept there already.
+    pub(super) fn keep_values<'a>(
+        &self,
+        state: &impl Readable,
+        tx: &mut WriteTransaction,
+        rows: impl IntoIterator<Item = (&'a str, &'a ByteView)>,
+    ) -> Result<(), StorageError> {
         let mut rows = rows.into_iter().filter(|(space, _)| is_source(space));
-        let Some(first) = rows.next() else {
+        let Some(first) = rows.next().filter(|_| !self.usage_shadow.is_empty()) else {
             return Ok(());
         };
-        let snapshot = self.store.db.snapshot();
         let kept = self.store.resolve_keyspace(USAGE_PREIMAGE_KEYSPACE)?;
         for (key_space, key) in std::iter::once(first).chain(rows) {
             let row = tagged(key_space, key);
-            if snapshot.get(&kept, &row).map_err(read_error)?.is_some() {
+            if state.get(&kept, &row).map_err(read_error)?.is_some() {
                 continue;
             }
             let keyspace = self.store.resolve_keyspace(key_space)?;
-            let value = snapshot.get(&keyspace, key).map_err(read_error)?;
+            let value = state.get(&keyspace, key).map_err(read_error)?;
             tx.insert(kept.clone(), row, kept_row(value.as_deref()));
         }
         Ok(())

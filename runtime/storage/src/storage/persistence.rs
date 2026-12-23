@@ -30,10 +30,6 @@ impl FjallStorage {
         }
     }
 
-    pub(super) fn persist_journal(&self) -> Result<(), StorageError> {
-        self.persist_with_mode(persist_mode(self.persist_policy))
-    }
-
     fn persist_with_mode(&self, mode: Durability) -> Result<(), StorageError> {
         #[cfg(test)]
         probe::meet()?;

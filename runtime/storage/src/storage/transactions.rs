@@ -15,7 +15,7 @@ use aruna_core::structs::storage::usage::{
     BucketCounters, BucketDelta, CounterShortfall, USAGE_SHADOW_PREFIX, UsageCounters, UsageDelta,
 };
 use byteview::ByteView;
-use commonstorage::{Durability, Error, Readable, WriteTransaction};
+use commonstorage::{Readable, WriteTransaction};
 use tracing::warn;
 use ulid::Ulid;
 
@@ -107,21 +107,18 @@ impl FjallStorage {
         )
     }
 
-    /// Writes the transaction's usage deltas on top of the latest committed counters. Only
-    /// this worker commits, so no other commit can land between this read and the commit.
-    fn stage_usage(
-        &mut self,
-        txn_id: Ulid,
+    /// Writes a transaction's usage deltas on top of the counters in `state`: the last committed
+    /// ones and what earlier transactions of the same commit made of them.
+    pub(super) fn stage_usage(
+        &self,
+        state: &WriteTransaction,
+        mut pending: PendingChanges,
         txn: &mut WriteTransaction,
     ) -> Result<(), StorageError> {
-        let Some(mut pending) = self.txn_usage.remove(&txn_id) else {
-            return Ok(());
-        };
         shadow_copies(&self.usage_shadow, &mut pending)?;
-        let snapshot = self.store.db.snapshot();
         for ((key_space, key), change) in pending {
             let keyspace = self.store.resolve_keyspace(key_space)?;
-            let stored = snapshot
+            let stored = state
                 .get(&keyspace, &key)
                 .map_err(|error| StorageError::ReadError(error.to_string()))?;
             let value = counter_row(&key, stored.as_deref(), change)?;
@@ -142,23 +139,32 @@ impl FjallStorage {
             Err(error) => return StorageEvent::Error { error },
         };
 
+        match self.open_transaction(txn_id, read) {
+            Ok(()) => StorageEvent::TransactionStarted { txn_id },
+            Err(error) => {
+                self.transaction_cleanup.lock().remove(&txn_id);
+                StorageEvent::Error { error }
+            }
+        }
+    }
+
+    /// Opens the transaction under an id that has its cleanup slot.
+    pub(super) fn open_transaction(
+        &mut self,
+        txn_id: Ulid,
+        read: bool,
+    ) -> Result<(), StorageError> {
         let txn = if read {
             Txn::Read(self.store.db.snapshot())
         } else {
-            match self.store.db.transaction() {
-                Ok(txn) => Txn::Write(Arc::new(txn.durability(persist_mode(self.persist_policy)))),
-                Err(error) => {
-                    self.metrics.refuse_writes(&self.store.db, &error);
-                    self.transaction_cleanup.lock().remove(&txn_id);
-                    return StorageEvent::Error {
-                        error: StorageError::TransactionConflict,
-                    };
-                }
-            }
+            let txn = self.store.db.transaction().map_err(|error| {
+                self.metrics.refuse_writes(&self.store.db, &error);
+                StorageError::TransactionConflict
+            })?;
+            Txn::Write(Arc::new(txn.durability(persist_mode(self.persist_policy))))
         };
-
         self.txns.insert(txn_id, txn);
-        StorageEvent::TransactionStarted { txn_id }
+        Ok(())
     }
 
     #[tracing::instrument(name = "storage.abort_transaction", level = "debug", skip(self), fields(txn_id = %txn_id))]
@@ -168,15 +174,12 @@ impl FjallStorage {
                 error: StorageError::TransactionConflict,
             };
         }
-        self.take_txn_deletes(txn_id, false);
-        self.txn_usage.remove(&txn_id);
-        self.txn_rows.remove(&txn_id);
-        self.usage_views.remove(&txn_id);
-        self.config_txns.remove(&txn_id);
-        self.cache.take(txn_id);
+        let failed = self.failed_txns.contains_key(&txn_id);
         // A read still running in the transaction drops the last handle, which rolls it back.
-        match self.txns.remove(&txn_id) {
+        match self.forget_txn(txn_id) {
             Some(Txn::Write(_) | Txn::Read(_)) => StorageEvent::TransactionAborted { txn_id },
+            // It never opened, which only its failure tells.
+            None if failed => StorageEvent::TransactionAborted { txn_id },
             None => StorageEvent::Error {
                 error: StorageError::TransactionNotFound,
             },
@@ -185,90 +188,26 @@ impl FjallStorage {
 
     #[tracing::instrument(name = "storage.commit_transaction", level = "debug", skip(self), fields(txn_id = %txn_id))]
     pub(super) fn commit_transaction(&mut self, txn_id: Ulid) -> StorageEvent {
-        let open = self.txns.contains_key(&txn_id);
-        if let Some(event) = commit_gate(&self.transaction_cleanup, txn_id, open) {
-            return event;
-        }
-
-        let config_txn = self.config_txns.remove(&txn_id);
-        let cached = self.cache.take(txn_id);
-        self.usage_views.remove(&txn_id);
-        let rows = self.txn_rows.remove(&txn_id).unwrap_or_default();
-        match self.txns.remove(&txn_id) {
-            Some(Txn::Read(_)) => StorageEvent::TransactionCommitted {
-                txn_id,
-                sequence: self.commits,
-            },
-            Some(Txn::Write(txn)) => {
-                // A commit never waits for a read still running in the transaction.
-                let Ok(mut txn) = Arc::try_unwrap(txn) else {
-                    self.take_txn_deletes(txn_id, false);
-                    self.txn_usage.remove(&txn_id);
-                    return StorageEvent::Error {
-                        error: StorageError::TransactionConflict,
-                    };
-                };
-                let rows = rows.iter().map(|(space, key)| (*space, key));
-                let staged = self.keep_preimages(&mut txn, rows);
-                if let Err(error) = staged.and_then(|()| self.stage_usage(txn_id, &mut txn)) {
-                    self.take_txn_deletes(txn_id, false);
-                    txn.rollback();
-                    // Unlike an unknown commit, a confirmed rollback lets the caller undo work.
-                    let error = StorageError::RolledBack(Box::new(error));
-                    return StorageEvent::Error { error };
-                }
-                if self.unsynced.is_some() {
-                    txn = txn.durability(Durability::Buffer);
-                }
-                self.cache.begin(&cached);
-                let committed = txn.commit();
-                match &mut self.unsynced {
-                    Some(unsynced) => unsynced.rows.push(cached),
-                    None => self.cache.finish(&cached),
-                }
-                self.take_txn_deletes(txn_id, committed.is_ok());
-                // An unknown outcome may still have committed.
-                if config_txn && !committed.as_ref().is_err_and(Error::is_unapplied) {
-                    match &mut self.unsynced {
-                        Some(unsynced) => unsynced.config = true,
-                        None => self.note_config_change(),
-                    }
-                }
-                match committed {
-                    Ok(()) => {
-                        self.commits += 1;
-                        StorageEvent::TransactionCommitted {
-                            txn_id,
-                            sequence: self.commits,
-                        }
-                    }
-                    Err(error) if error.is_conflict() => StorageEvent::Error {
-                        error: StorageError::TransactionConflict,
-                    },
-                    Err(error) if error.is_unapplied() => {
-                        self.metrics.refuse_writes(&self.store.db, &error);
-                        let error = StorageError::WriteError(error.to_string());
-                        let error = StorageError::RolledBack(Box::new(error));
-                        StorageEvent::Error { error }
-                    }
-                    Err(error) => {
-                        self.metrics.refuse_writes(&self.store.db, &error);
-                        warn!(
-                            event = "storage.transaction.commit_failed",
-                            txn_id = %txn_id,
-                            error = %error,
-                            "Storage transaction commit failed with an unknown outcome"
-                        );
-                        StorageEvent::Error {
-                            error: StorageError::CommitFailed,
-                        }
-                    }
-                }
+        match self.close_txn(txn_id) {
+            Ok(closing) => {
+                (self.commit_closing(vec![closing]).pop()).unwrap_or(StorageEvent::Error {
+                    error: StorageError::CommitFailed,
+                })
             }
-            None => StorageEvent::Error {
-                error: StorageError::TransactionNotFound,
-            },
+            Err(event) => event,
         }
+    }
+
+    /// Drops everything kept for a transaction that ends without a commit, and gives it back.
+    pub(super) fn forget_txn(&mut self, txn_id: Ulid) -> Option<Txn> {
+        self.take_txn_deletes(txn_id, false);
+        self.txn_usage.remove(&txn_id);
+        self.failed_txns.remove(&txn_id);
+        self.txn_rows.remove(&txn_id);
+        self.usage_views.remove(&txn_id);
+        self.config_txns.remove(&txn_id);
+        self.cache.take(txn_id);
+        self.txns.remove(&txn_id)
     }
 
     /// Asks for a sweep once write log files pile up.
