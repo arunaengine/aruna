@@ -1,5 +1,5 @@
 //! Groups the storage routes: blobs, bucket usage, compression, connectors, backends, imports,
-//! routing, deletion and NFS administration.
+//! provider bucket limits, routing, deletion and NFS administration.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -21,6 +21,7 @@ pub mod nfs;
 pub mod objects;
 pub mod organize;
 pub mod origin;
+pub mod overflow;
 pub mod query;
 pub mod releases;
 pub mod rename;
