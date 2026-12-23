@@ -25,6 +25,7 @@ use super::rebuild::{shadow_copies, shadow_row};
 
 use super::handle::{CleanupEntry, CleanupKind, MAX_TRANSACTION_CLEANUP};
 use super::persistence::persist_mode;
+use super::staged::Attached;
 use super::worker::{FjallStorage, Txn};
 
 /// A transaction's pending counter changes, keyed by key space and key in sorted order.
@@ -167,6 +168,15 @@ impl FjallStorage {
         Ok(())
     }
 
+    /// Takes over a transaction its backend opened, under an id that has its cleanup slot.
+    pub(super) fn adopt_transaction(&mut self, txn_id: Ulid, attached: Attached) {
+        let (txn, part) = attached.open();
+        let durability = persist_mode(self.persist_policy).max(part.durability());
+        let txn = Txn::Write(Arc::new(txn.durability(durability)));
+        self.txns.insert(txn_id, txn);
+        self.txn_parts.insert(txn_id, part);
+    }
+
     #[tracing::instrument(name = "storage.abort_transaction", level = "debug", skip(self), fields(txn_id = %txn_id))]
     pub(super) fn abort_transaction(&mut self, txn_id: Ulid) -> StorageEvent {
         if abort_blocked(&self.transaction_cleanup, txn_id) {
@@ -207,6 +217,7 @@ impl FjallStorage {
         self.usage_views.remove(&txn_id);
         self.config_txns.remove(&txn_id);
         self.cache.take(txn_id);
+        self.txn_parts.remove(&txn_id);
         self.txns.remove(&txn_id)
     }
 

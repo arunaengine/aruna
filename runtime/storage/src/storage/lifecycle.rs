@@ -172,6 +172,7 @@ impl FjallStorage {
             commits: 0,
             txn_deletes: HashMap::new(),
             txn_usage: HashMap::new(),
+            txn_parts: HashMap::new(),
             failed_txns: HashMap::new(),
             config_txns: HashSet::new(),
             usage_shadow,

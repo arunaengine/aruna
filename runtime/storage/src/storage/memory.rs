@@ -15,11 +15,13 @@ use std::sync::atomic::Ordering;
 use aruna_core::effects::{IterEnd, IterStart, StorageEffect};
 use aruna_core::errors::StorageError;
 use aruna_core::events::StorageEvent;
+use aruna_core::handle::CommitPart;
 use aruna_core::keyspaces::{NODE_STATS_KEYSPACE, USAGE_PREIMAGE_KEYSPACE};
 use aruna_core::structs::storage::usage::{
     USAGE_COMPLETE_KEY, USAGE_SHADOW_PREFIX, dirty_share_key, usage_shadow_key,
 };
 use byteview::ByteView;
+use commonstorage::{Database, Error, ErrorKind, WriteTransaction};
 use tracing::warn;
 use ulid::Ulid;
 
@@ -60,8 +62,10 @@ impl MemoryStorage {
     pub fn reopen(ended: &StorageHandle) -> StorageHandle {
         let handle = Self::open();
         if let (Some(ended), Some(opened)) = (&ended.memory, &handle.memory) {
-            let rows = std::mem::take(&mut ended.0.lock().rows);
-            opened.0.lock().rows = rows;
+            let mut ended = ended.0.lock();
+            let rows = std::mem::take(&mut ended.rows);
+            let mut opened = opened.0.lock();
+            (opened.rows, opened.database) = (rows, ended.database.clone());
         }
         handle
     }
@@ -136,6 +140,8 @@ impl MemoryStore {
         Self(Mutex::new(State {
             rows: Committed::default(),
             txns: HashMap::new(),
+            database: Database::memory(),
+            attached: HashMap::new(),
             commits: 0,
             usage: HashMap::new(),
             config_txns: HashSet::new(),
@@ -147,6 +153,27 @@ impl MemoryStore {
             metrics: handle.metrics.clone(),
             faults: FaultPlan::default(),
         }))
+    }
+
+    pub(super) fn database(&self) -> Database {
+        self.0.lock().database.clone()
+    }
+
+    /// Opens a write transaction that commits together with `txn` and ends `part`.
+    pub(super) fn attach(
+        &self,
+        txn: WriteTransaction,
+        part: Box<dyn CommitPart>,
+    ) -> Result<Ulid, StorageError> {
+        let mut state = self.0.lock();
+        match state.start(false) {
+            StorageEvent::TransactionStarted { txn_id } => {
+                state.attached.insert(txn_id, (txn, part));
+                Ok(txn_id)
+            }
+            StorageEvent::Error { error } => Err(error),
+            _ => Err(StorageError::InvalidEffect),
+        }
     }
 
     /// Whether a fault ended the node, so nobody hears an answer any more.
@@ -207,6 +234,9 @@ impl Txn {
 struct State {
     rows: Committed,
     txns: HashMap<Ulid, Txn>,
+    /// Where backends keep rows of their own, and their transactions that are open.
+    database: Database,
+    attached: HashMap<Ulid, (WriteTransaction, Box<dyn CommitPart>)>,
     /// Write commits applied so far, the sequence a commit answers.
     commits: u64,
     usage: HashMap<Ulid, PendingChanges>,
@@ -594,6 +624,7 @@ impl State {
             return StorageEvent::Error { error };
         }
         self.usage.remove(&txn_id);
+        self.attached.remove(&txn_id);
         self.txn_rows.remove(&txn_id);
         self.usage_views.remove(&txn_id);
         self.config_txns.remove(&txn_id);
@@ -613,6 +644,7 @@ impl State {
         }
         let config_txn = self.config_txns.remove(&txn_id);
         let cached = self.cache.take(txn_id);
+        let attached = self.attached.remove(&txn_id);
         self.usage_views.remove(&txn_id);
         let rows = self.txn_rows.remove(&txn_id).unwrap_or_default();
         let mut txn = match self.txns.remove(&txn_id) {
@@ -638,16 +670,19 @@ impl State {
         let conflict = !txn.changes.is_empty()
             && (txn.reads.iter())
                 .any(|(key_space, bounds)| self.rows.changed(key_space, bounds, txn.snapshot));
-        if !conflict {
+        // The rows of a backend go first, since only their commit may still fail.
+        let attached = commit_attached(attached, conflict);
+        if attached.is_ok() {
             self.commit_rows(txn.changes);
         }
         self.cache.finish(&cached);
-        if config_txn && !conflict {
+        if config_txn && attached.is_ok() {
             self.note_config();
         }
-        if conflict {
-            let error = StorageError::TransactionConflict;
-            return StorageEvent::Error { error };
+        match attached {
+            Ok(Some(part)) => part.publish(),
+            Ok(None) => {}
+            Err(error) => return StorageEvent::Error { error },
         }
         self.commits += 1;
         let sequence = self.commits;
@@ -862,6 +897,7 @@ impl State {
     /// Rolls a fenced transaction back and retires its cleanup entry through `Aborted`.
     fn retire(&mut self, txn_id: Ulid) {
         self.usage.remove(&txn_id);
+        self.attached.remove(&txn_id);
         self.txn_rows.remove(&txn_id);
         self.config_txns.remove(&txn_id);
         self.cache.take(txn_id);
@@ -1064,6 +1100,33 @@ impl Iterator for Merge<'_> {
             }
         }
     }
+}
+
+/// Commits the rows of a backend unless the rows beside them already lost a `conflict`, and
+/// answers the part to publish.
+fn commit_attached(
+    attached: Option<(WriteTransaction, Box<dyn CommitPart>)>,
+    conflict: bool,
+) -> Result<Option<Box<dyn CommitPart>>, StorageError> {
+    let Some((txn, part)) = attached else {
+        return match conflict {
+            true => Err(StorageError::TransactionConflict),
+            false => Ok(None),
+        };
+    };
+    let outcome = match conflict {
+        true => Err(Error::new(ErrorKind::Conflict, "a later commit won")),
+        false => txn.commit(),
+    };
+    let Err(error) = outcome else {
+        return Ok(Some(part));
+    };
+    part.refuse(&error);
+    Err(match error.is_unapplied() {
+        true if error.is_conflict() => StorageError::TransactionConflict,
+        true => StorageError::RolledBack(Box::new(StorageError::WriteError(error.to_string()))),
+        false => StorageError::CommitFailed,
+    })
 }
 
 fn sided<'a>(

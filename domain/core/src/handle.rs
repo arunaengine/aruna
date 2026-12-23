@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use craqle::commonstorage::{self, Database, Durability, WriteTransaction};
 use tracing::warn;
 use ulid::Ulid;
 
@@ -27,6 +28,21 @@ pub trait StoragePort: std::fmt::Debug + Send + Sync {
 
     async fn start_transaction(&self, read: bool) -> Result<TransactionOwner, StorageError>;
 
+    /// The node database, for a backend that keeps rows of its own there; `None` without one.
+    fn database(&self) -> Option<Database> {
+        None
+    }
+
+    /// Takes over `txn`, a transaction of [`Self::database`], with what its commit publishes. Its
+    /// owner's id then names it in storage effects like any other write transaction.
+    fn attach(
+        &self,
+        _txn: WriteTransaction,
+        _part: Box<dyn CommitPart>,
+    ) -> Result<TransactionOwner, StorageError> {
+        Err(StorageError::InvalidEffect)
+    }
+
     /// Count of commit attempts that may have changed a realm config row. A reader that sees a
     /// new count also sees the committed row.
     fn config_changes(&self) -> u64;
@@ -40,6 +56,18 @@ impl StoragePort for Arc<dyn StoragePort> {
 
     async fn start_transaction(&self, read: bool) -> Result<TransactionOwner, StorageError> {
         self.as_ref().start_transaction(read).await
+    }
+
+    fn database(&self) -> Option<Database> {
+        self.as_ref().database()
+    }
+
+    fn attach(
+        &self,
+        txn: WriteTransaction,
+        part: Box<dyn CommitPart>,
+    ) -> Result<TransactionOwner, StorageError> {
+        self.as_ref().attach(txn, part)
     }
 
     fn config_changes(&self) -> u64 {
@@ -57,6 +85,20 @@ impl Handle for Arc<dyn StoragePort> {
             }),
         }
     }
+}
+
+/// What a backend staged beside its rows in an attached transaction. The storage thread publishes
+/// or refuses it once; a transaction that ends without a commit only drops it.
+pub trait CommitPart: Send {
+    /// How durable the commit has to be at least.
+    fn durability(&self) -> Durability;
+
+    /// Publishes the rows after their commit, in commit order and before anyone is answered. It
+    /// runs on the storage thread, so it reads no database and waits for nothing.
+    fn publish(self: Box<Self>);
+
+    /// The commit failed. Only an error that is unapplied proves that the rows are not there.
+    fn refuse(self: Box<Self>, error: &commonstorage::Error);
 }
 
 /// Takes over a transaction its owner gave up, so the storage node ends it once.
