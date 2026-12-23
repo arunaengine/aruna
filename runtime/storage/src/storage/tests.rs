@@ -372,7 +372,6 @@ fn bulk_full_rejects() {
         usage_shadow: std::collections::HashSet::new(),
         usage_views: std::collections::HashSet::new(),
         txn_rows: std::collections::HashMap::new(),
-        unsynced: None,
         cache: Default::default(),
     };
     let metrics = std::sync::Arc::new(super::metrics::StorageMetrics::default());
@@ -1383,7 +1382,6 @@ fn unknown_commit_runs() {
         usage_shadow: std::collections::HashSet::new(),
         usage_views: std::collections::HashSet::new(),
         txn_rows: std::collections::HashMap::new(),
-        unsynced: None,
         cache: Default::default(),
     };
 
@@ -1442,7 +1440,6 @@ fn unknown_commit_retires() {
         usage_shadow: std::collections::HashSet::new(),
         usage_views: std::collections::HashSet::new(),
         txn_rows: std::collections::HashMap::new(),
-        unsynced: None,
         cache: Default::default(),
     };
 
@@ -1495,7 +1492,6 @@ fn retry_skips_queued() {
         usage_shadow: std::collections::HashSet::new(),
         usage_views: std::collections::HashSet::new(),
         txn_rows: std::collections::HashMap::new(),
-        unsynced: None,
         cache: Default::default(),
     };
 
