@@ -488,6 +488,8 @@ fn commit_runs_ordered() {
     let rows = written(commit.next(sizes(&record)));
     let event = update_event(&rows, is_replace);
     assert_eq!(event.record.last_event_id, event.event_id);
+    let stale = commit.next(IoResult::Done);
+    assert!(matches!(stale, Ok(Next::Call(IoCall::Delete(_)))));
     assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(event.record)));
 }
 
@@ -737,6 +739,20 @@ fn checks_expected_revision() {
         guarded(Ulid::from_parts(1, 1)),
         Ok(Next::Call(IoCall::Write(_)))
     ));
+}
+
+// The entry keeps one row in each index: that of the time before goes in the same commit.
+#[test]
+fn update_moves_rows() {
+    let record = record(&actor());
+    let mut commit = commit(&record, upsert());
+    let rows = written(commit_rows(&mut commit, &record, None));
+    let event = update_event(&rows, is_data_upsert);
+    let [(space, key, _), _] = aruna_core::storage_entries::registry_index_entries(&record);
+    assert!(!rows.iter().any(|(_, written, _)| *written == key));
+    let stale = commit.next(IoResult::Done);
+    assert_eq!(stale, Ok(Next::Call(IoCall::Delete(vec![(space, key)]))));
+    assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(event.record)));
 }
 
 #[test]
