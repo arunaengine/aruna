@@ -5,7 +5,8 @@
 use super::{BundleSources, CONFIG_KEYSPACE, CONTENT_KEYSPACE, MANIFEST_KEYSPACE, write_bundle};
 use crate::backup::restore_backup;
 use crate::tests::fixtures::{BUCKET, OBJECT_DATA, OBJECT_KEY};
-use crate::tests::fixtures::{env_lock, node_env, open_database, open_sync, seed_node, start_node};
+use crate::tests::fixtures::{env_lock, node_env, open_database, open_graphs, open_sync};
+use crate::tests::fixtures::{seed_node, start_node};
 use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
 use aruna_core::structs::identity::node_state::{
     BootOrigin, PersistedNodeIdentity, PersistedNodeState, PersistedNodeStatus,
@@ -16,8 +17,7 @@ use aruna_ops_data::s3::access::get::GetAccessOperation;
 use aruna_ops_data::s3::object::get::{GetObjectInput, GetObjectOperation};
 use aruna_runner::driver::drive;
 use commonstorage::backup::{BackupError, BackupReader, BackupRecord, BackupWriter};
-use commonstorage::{Database, DatabaseKind, Durability, KeyspaceOptions, Readable};
-use craqle::CraqleNode;
+use commonstorage::{Database, DatabaseKind, KeyspaceOptions, Readable};
 use futures_util::StreamExt;
 use std::path::Path;
 
@@ -35,7 +35,7 @@ fn read_value(db: &Database, keyspace: &str, key: &[u8]) -> Option<Vec<u8>> {
     value.map(|value| value.to_vec())
 }
 
-fn identity() -> Vec<u8> {
+pub(crate) fn identity() -> Vec<u8> {
     let realm_id = RealmId([3; 32]);
     let state = PersistedNodeState {
         boot_origin: BootOrigin::InitializedRealm,
@@ -51,7 +51,7 @@ fn identity() -> Vec<u8> {
     postcard::to_allocvec(&state).unwrap()
 }
 
-/// A stopped node below `root`: its three stores with an identity record, a Git repository,
+/// A stopped node below `root`: its database with an identity record, a Git repository,
 /// local blobs, `.env` and `backends.toml`.
 pub(crate) fn stopped_node(root: &Path) -> BundleSources {
     let data = root.join("data");
@@ -60,13 +60,8 @@ pub(crate) fn stopped_node(root: &Path) -> BundleSources {
     insert(&main, "bundle-test", b"key", b"main");
     open_sync(&main);
     insert(&main, "sync/bundle-test", b"key", b"sync");
-    let metadata = CraqleNode::open(data.join("craqle")).unwrap();
-    insert(
-        &metadata.store_database(),
-        "bundle-test",
-        b"key",
-        b"metadata",
-    );
+    drop(open_graphs(&main, &data.join("craqle")));
+    insert(&main, "graph/bundle-test", b"key", b"metadata");
     let repo = data.join("git/one.git");
     std::fs::create_dir_all(repo.join("refs/heads")).unwrap();
     std::fs::write(repo.join("refs/heads/main"), "abc\n").unwrap();
@@ -113,8 +108,8 @@ fn restores_whole_node() {
     assert_eq!(read_value(&main, "bundle-test", b"key").unwrap(), b"main");
     let sync = read_value(&main, "sync/bundle-test", b"key");
     assert_eq!(sync.unwrap(), b"sync");
-    let metadata = CraqleNode::open(target.join("craqle")).unwrap();
-    let value = read_value(&metadata.store_database(), "bundle-test", b"key");
+    let graphs = open_graphs(&main, &target.join("craqle"));
+    let value = read_value(&graphs.store_database(), "graph/bundle-test", b"key");
     assert_eq!(value.unwrap(), b"metadata");
 
     let repo = target.join("git/one.git");
@@ -255,13 +250,12 @@ async fn child_seeds_node() {
         blake3::hash(seeded.secret.as_bytes()).to_hex(),
         node.config.node_id,
     );
+    let main = node.context.storage_handle.database().unwrap();
+    drop(open_graphs(&main, Path::new(&craqle)));
+    insert(&main, "graph/bundle-test", b"key", b"metadata");
     // The process ends without dropping the store worker, so its writes are synced first.
     node.context.storage_handle.sync_all().await.unwrap();
     node.stop().await;
-    let metadata = CraqleNode::open(craqle).unwrap();
-    let store = metadata.store_database();
-    insert(&store, "bundle-test", b"key", b"metadata");
-    store.sync(Durability::SyncAll).unwrap();
     std::fs::write(Path::new(&dir).join("seeded"), facts).unwrap();
 }
 
@@ -354,24 +348,25 @@ async fn restored_node_serves() {
     // Stored blob locations name the blob folder, so the blobs return to `CONTENT_DIR`.
     std::fs::rename(target.join("blobstore"), &blobs).unwrap();
 
-    check_serves(&node_env(&target, &blobs), &facts).await;
-    let metadata = CraqleNode::open(target.join("craqle")).unwrap();
-    let value = read_value(&metadata.store_database(), "bundle-test", b"key");
+    let main = open_database(&target);
+    let value = read_value(&main, "graph/bundle-test", b"key");
     assert_eq!(value.unwrap(), b"metadata");
+    drop(main);
+    check_serves(&node_env(&target, &blobs), &facts).await;
 }
 
+// A database an earlier release kept beside that of the node is never left out silently.
 #[test]
-fn rejects_empty_mount() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut sources = stopped_node(dir.path());
-    let empty = dir.path().join("empty");
-    std::fs::create_dir_all(empty.join("store")).unwrap();
-    sources.craqle_path = empty.clone();
-
-    let file = dir.path().join("node.bundle");
-    assert!(write_bundle(&sources, &file).is_err());
-    assert_eq!(DatabaseKind::detect(empty.join("store")).unwrap(), None);
-    assert!(!file.exists());
+fn refuses_old_stores() {
+    for store in ["document-sync", "craqle/store"] {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = stopped_node(dir.path());
+        drop(open_database(sources.database_dir.join(store)));
+        let file = dir.path().join("node.bundle");
+        let refused = write_bundle(&sources, &file).unwrap_err().to_string();
+        assert!(refused.contains("merge-databases"), "{refused}");
+        assert!(!file.exists());
+    }
 }
 
 #[test]
@@ -388,35 +383,16 @@ fn rejects_nested_target() {
     assert!(!leftovers(&sources.content_dir));
 }
 
+// A database that an earlier release kept outside the node folder is found where it is named.
 #[test]
-fn bundles_moved_stores() {
+fn refuses_moved_store() {
     let dir = tempfile::tempdir().unwrap();
     let mut sources = stopped_node(dir.path());
-    let moved_craqle = dir.path().join("moved-craqle");
-    let metadata = CraqleNode::open(&moved_craqle).unwrap();
-    insert(
-        &metadata.store_database(),
-        "bundle-test",
-        b"state",
-        b"fresh-meta",
-    );
-    drop(metadata);
-
-    sources.craqle_path = moved_craqle;
+    sources.craqle_path = dir.path().join("moved-craqle");
+    drop(open_database(sources.craqle_path.join("store")));
     let file = dir.path().join("moved.bundle");
-    write_bundle(&sources, &file).unwrap();
-
-    let target = dir.path().join("restored");
-    assert!(
-        restore_backup(&file, &target, DatabaseKind::default())
-            .unwrap()
-            .bundle
-    );
-    let metadata = CraqleNode::open(target.join("craqle")).unwrap();
-    assert_eq!(
-        read_value(&metadata.store_database(), "bundle-test", b"state").unwrap(),
-        b"fresh-meta"
-    );
+    let refused = write_bundle(&sources, &file).unwrap_err().to_string();
+    assert!(refused.contains("moved-craqle"), "{refused}");
 }
 
 #[cfg(unix)]
