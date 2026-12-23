@@ -46,6 +46,9 @@ DRAIN_SECONDS = 45
 STILL_SECONDS = 15
 CHECK_SECONDS = 60
 MEMORY_KINDS = ("tmpfs", "ramfs")
+# Tells the free megabytes of the disk of a folder every second until its input ends.
+GUARD = """echo ready
+while df --output=avail -B1M "$1" | tail -1; read -t 1 line; [ $? -gt 128 ]; do :; done"""
 
 
 class RunError(Exception):
@@ -84,7 +87,8 @@ def read_options():
     run.add_argument("--writers", type=int, default=64)
     run.add_argument("--samples", type=int, default=5, help="documents a node creates per second to time them")
     run.add_argument("--memory", default="8G", help="most memory of each node")
-    run.add_argument("--space", type=int, default=10, help="GB each host must have free before a run")
+    run.add_argument("--space", type=int, default=12, help="GB each host must have free before a run")
+    run.add_argument("--reserve", type=int, default=8, help="GB a run leaves free on each host, or it ends")
     run.add_argument("--folder", default=".cache/aruna-measure", help="folder below the home of each host")
     run.add_argument("--memory-disk", action="store_true", help="allow a folder in memory")
     run.add_argument("--no-lock", action="store_true", help="do not wait for other measurements")
@@ -141,16 +145,14 @@ def search_rate(options, hosts, count, database):
         print(f"skipped: the hosts have no room for {count} nodes of {options.threads} threads")
         return []
     if options.rate:
-        return [measure_run(options, hosts, settings, float(rate)) for rate in options.rate.split(",")]
+        runs = [try_run(options, hosts, settings, float(rate)) for rate in options.rate.split(",")]
+        return [result for result in runs if result]
     results, rate = [], None
     # The search may fall behind long before the documents do, so both limits are narrowed down.
     limits = {aim: Limit() for aim in AIMS}
     for _ in range(options.tries):
-        try:
-            result = measure_run(options, hosts, settings, rate)
-        except RunError as error:
-            print(f"failed: {settings['nodes']} nodes on {settings['database']}: {error}", flush=True)
-            options.failed = True
+        result = try_run(options, hosts, settings, rate)
+        if not result:
             break
         results.append(result)
         for aim, limit in limits.items():
@@ -160,6 +162,16 @@ def search_rate(options, hosts, count, database):
         if rate is None:
             break
     return results
+
+
+def try_run(options, hosts, settings, rate):
+    """The result of one run, or nothing if it could not go on; the next setup still runs."""
+    try:
+        return measure_run(options, hosts, settings, rate)
+    except RunError as error:
+        print(f"failed: {settings['nodes']} nodes on {settings['database']}: {error}", flush=True)
+        options.failed = True
+        return None
 
 
 class Limit:
@@ -188,13 +200,11 @@ class Limit:
 
 def measure_run(options, hosts, settings, rate):
     """One run of a fresh realm: with no `rate` a short ramp finds one for the steady time."""
-    locks = []
+    guards = []
     nodes = []
     try:
-        if not options.no_lock:
-            for host in sorted(hosts, key=lambda host: host.name):
-                locks.append(host.take_lock())
-        for host in hosts:
+        for host in sorted(hosts, key=lambda host: host.name):
+            guards.append(host.start_guard(not options.no_lock))
             host.check_space(options.space)
         started = time.time()
         progress(f"{settings['nodes']} nodes on {settings['database']} start")
@@ -205,9 +215,9 @@ def measure_run(options, hosts, settings, rate):
     finally:
         for node in nodes:
             node.close()
-        for lock in locks:
-            lock.stdin.close()
-            lock.wait()
+        for guard in guards:
+            guard.stdin.close()
+            guard.wait()
     result["seconds_in_all"] = round(time.time() - started, 1)
     name = "-".join(
         [time.strftime("%Y%m%d-%H%M%S"), options.label, settings["load"], settings["database"], str(settings["nodes"])]
@@ -230,6 +240,7 @@ class Host:
         self.folder = None
         self.facts = {}
         self.address = "127.0.0.1"
+        self.free_mb = 0
         self.slots = 0
         self.shares = []
 
@@ -296,19 +307,27 @@ class Host:
             "disk": " ".join(disk[1:-1]) or "virtual disk",
         }
 
-    def take_lock(self):
-        """Waits for the lock of all measurements on this host; it ends with the returned process."""
-        words = ["flock", self.lock_file, "sh", "-c", "echo held; exec cat"]
-        lock = subprocess.Popen(self.command(words), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        if lock.stdout.readline().strip() != "held":
+    def start_guard(self, locked):
+        """Tells the free space of the disk once a second until the returned process ends, and waits
+        for the lock of all measurements on this host before, if `locked`."""
+        words = ["bash", "-c", GUARD, "guard", self.folder]
+        words = ["flock", self.lock_file, *words] if locked else words
+        guard = subprocess.Popen(self.command(words), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        if guard.stdout.readline().strip() != "ready":
             raise RunError(f"{self.name}: no lock on {self.lock_file}")
-        return lock
+        self.free_mb = int(guard.stdout.readline())
+
+        def follow():
+            for line in guard.stdout:
+                self.free_mb = int(line)
+
+        threading.Thread(target=follow, daemon=True).start()
+        return guard
 
     def check_space(self, wanted):
-        """Refuses to start when the disk that others use too has less than `wanted` GB left."""
-        free = int(self.output(f"df --output=avail -B1G {shlex.quote(self.folder)} | tail -1"))
-        if free < wanted:
-            raise RunError(f"{self.name}: only {free} GB are free, a run needs {wanted}; see --space")
+        """Others use the disk too: a run neither starts nor goes on with less than `wanted` GB."""
+        if self.free_mb < wanted * 1024:
+            raise RunError(f"{self.name}: only {self.free_mb / 1024:.1f} GB are free, not {wanted}")
 
     def clean(self):
         """Deletes the folder of this series, and only a folder this program named."""
@@ -574,6 +593,8 @@ class Realm:
         return read
 
     def read_stats(self, full=False):
+        for node in self.keepers.values():
+            node.host.check_space(self.options.reserve)
         keepers = set(map(id, self.keepers.values()))
         answers = self.ask_all(lambda _, node: {"do": "stats", "full": full, "host": id(node) in keepers})
         queues = collections.Counter()
