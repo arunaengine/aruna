@@ -55,6 +55,7 @@ use aruna_core::structs::storage::multipart::{
 use aruna_core::structs::storage::origin::VersionOrigin;
 use aruna_core::structs::storage::routing::{PlainTarget, RoutingSnapshot};
 use aruna_core::structs::storage::table_bucket::TableWrite;
+use aruna_core::structs::storage::usage::BucketCounters;
 use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{Key, Value};
 use aruna_core::user::id::UserId;
@@ -405,9 +406,13 @@ pub struct CompleteUploadOperation {
     recheck_pending: bool,
     routing: Option<RoutingSnapshot>,
     plain: Option<PlainTarget>,
+    /// The provider buckets that may hold the key, until their records pick the plain target.
+    plain_places: Vec<PlainTarget>,
     /// The path a same-name object looks at, and whether the file there may be replaced.
     plain_stat_at: Option<(BackendRef, String)>,
     plain_owned: bool,
+    /// What the provider bucket counted before this object, if it has limits.
+    plain_counts: Option<BucketCounters>,
     /// The path composed last and the backend version the compose reported.
     plain_path: Option<PlainPath>,
     plain_version: Option<String>,
@@ -458,7 +463,7 @@ impl Operation for CompleteUploadOperation {
             CompleteUploadState::Init => self.first(),
             CompleteUploadState::ReadReceipt => self.receipt_read(result.value()?),
             CompleteUploadState::MarkUpload => self.upload_marked(result),
-            CompleteUploadState::ReadPlainOwner => self.plain_owner(result.value()?),
+            CompleteUploadState::ReadPlainOwner => self.plain_owner(result.values()?),
             CompleteUploadState::StatPlain => self.plain_stat(result.event()?),
             CompleteUploadState::ReserveCompose => self.compose_reserved(result.event()?),
             CompleteUploadState::ReadUploadParts => self.upload_parts_read(result),
@@ -733,8 +738,10 @@ impl CompleteUploadOperation {
             recheck_pending: false,
             routing: None,
             plain: None,
+            plain_places: Vec::new(),
             plain_stat_at: None,
             plain_owned: false,
+            plain_counts: None,
             plain_path: None,
             plain_version: None,
             plain_etag: None,
@@ -1456,6 +1463,7 @@ impl CompleteUploadOperation {
         child.version_epoch = self.version_epoch;
         child.authority = self.authority.clone();
         child.plain = self.plain.clone();
+        child.plain_owned = self.plain_owned;
         child.plain_path = self.plain_path.clone();
         child.plain_version = self.plain_version.clone();
         child.plain_etag = self.plain_etag.clone();
@@ -1537,6 +1545,7 @@ impl CompleteUploadOperation {
     fn finished(&mut self, result: CompleteUploadResult) -> Next<CompleteUploadResult> {
         // The finalize deleted the record, so nothing is left to reopen.
         self.reset_done = true;
+        let opening = self.opening_call();
         let mut calls = Vec::new();
         if let Some(location) = self.composed_location.take() {
             let release = BlobEffect::ReleaseReservation { id: location.ulid };
@@ -1556,6 +1565,7 @@ impl CompleteUploadOperation {
             };
             calls.push(Effect::Task(wake).into());
         }
+        calls.extend(opening);
         Next::Then {
             output: result,
             calls,
