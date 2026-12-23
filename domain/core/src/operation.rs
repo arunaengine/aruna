@@ -149,6 +149,8 @@ pub enum HoldScope {
     /// The admissions and reclaims of one distributed set on this node, so a range is never
     /// purged while the member takes it back.
     DistributionSet(ulid::Ulid),
+    /// Publishing this node's usage snapshots, so an older reading never replaces a newer one.
+    UsagePublish,
 }
 
 /// How the runner groups an operation's storage calls.
