@@ -941,6 +941,207 @@ fn batch_reports_failure() {
     assert_eq!(failed.map(|_| ()), Err(failure()));
 }
 
+/// A staged job of each document from 1 on.
+fn staged_jobs(count: u64) -> Vec<StagedJob> {
+    let staged = (1..=count).map(|number| {
+        let (job_key, job) = document_job(number, 1);
+        StagedJob {
+            job_key,
+            event: create_event(job.document_id, job.event_id, "staged"),
+            job,
+            revision: None,
+            state_write: materialized(None).raw_state_write,
+            row: None,
+            opens: false,
+            captures: false,
+        }
+    });
+    staged.collect()
+}
+
+/// A set whose documents are prepared, up to its first commit.
+fn committing_set(jobs: Vec<StagedJob>) -> JobSetOperation {
+    let documents = (jobs.iter()).map(|job| vec![(job.job_key.clone(), job.job.clone())]);
+    let mode = JobMode {
+        captures: false,
+        stages: true,
+    };
+    let mut set = JobSetOperation::new(documents.collect(), GitNode::default(), (mode, 1));
+    set.stamp(5);
+    assert!(matches!(set.first(), Ok(Next::Call(IoCall::Group(_)))));
+    let results = jobs.into_iter().map(|job| {
+        let outcome = MaterializationGroupOutcome {
+            staged: Some(job),
+            processed: 1,
+            ..MaterializationGroupOutcome::default()
+        };
+        GroupResult::Done(Box::new(Event::Child(ChildOutcome::new(Ok::<_, Error>(
+            outcome,
+        )))))
+    });
+    let results = results.collect();
+    let prepared = IoResult::Group(GroupEvent::Finished { results });
+    assert!(is_child(&set.next(prepared)));
+    set
+}
+
+/// The numbers of the documents the running commit stages and of those it only finishes.
+fn part_of(set: &JobSetOperation) -> (Vec<u64>, Vec<u64>) {
+    let staged = (set.committing.staged.iter()).map(|job| job.job.document_id.timestamp_ms());
+    let finished = (set.committing.finished.iter())
+        .map(|finished| finished_document_id(finished).timestamp_ms());
+    (staged.collect(), finished.collect())
+}
+
+fn failed_commit(error: Error) -> IoResult {
+    child(Err::<Opened, _>(error))
+}
+
+// A failure that drops all graphs of a set is pinned on the document it names, or found by
+// halving. Only that document fails, and the others are committed.
+#[test]
+fn refused_set_splits() {
+    let jobs = staged_jobs(4);
+    let refused = |graph_iri: Option<String>| Error::SetRefused {
+        graph_iri,
+        error: MetadataError::Backend("half a change".to_string()),
+    };
+    let blamed = jobs[2].event.record.graph_iri.clone();
+    let mut set = committing_set(jobs);
+    assert_eq!(part_of(&set), (vec![1, 2, 3, 4], vec![]));
+    set.next(failed_commit(refused(Some(blamed.clone()))))
+        .unwrap();
+    assert_eq!(part_of(&set), (vec![1, 2, 4], vec![]));
+    set.next(failed_commit(refused(None))).unwrap();
+    assert_eq!(part_of(&set), (vec![1], vec![]));
+    set.next(child(Ok::<Opened, Error>(Vec::new()))).unwrap();
+    assert_eq!(part_of(&set), (vec![2, 4], vec![]));
+    set.next(child(Ok::<Opened, Error>(Vec::new()))).unwrap();
+    assert_eq!(part_of(&set), (vec![3], vec![]));
+    set.next(failed_commit(refused(Some(blamed)))).unwrap();
+    assert_eq!(part_of(&set), (vec![], vec![3]));
+    assert!(matches!(
+        set.committing.finished[..],
+        [FinishedMaterializationJob::Rescheduled { .. }]
+    ));
+    let Ok(Next::Done(outcome)) = set.next(child(Ok::<Opened, Error>(Vec::new()))) else {
+        panic!("the set ends");
+    };
+    assert_eq!((outcome.processed, outcome.error), (4, None));
+}
+
+// A document that was deleted leaves the set, one whose staged graph nobody can read changes it
+// on its own, and a storage failure keeps every job of the part for a later run.
+#[test]
+fn set_leaves_documents() {
+    let document = |number| Ulid::from_parts(number, 1);
+    let mut set = committing_set(staged_jobs(4));
+    let moved = Error::DocumentsMoved(vec![document(2)]);
+    set.next(failed_commit(moved)).unwrap();
+    assert_eq!(part_of(&set), (vec![1, 3, 4], vec![]));
+    let unread = Error::GraphsUnread(vec![document(4)]);
+    set.next(failed_commit(unread)).unwrap();
+    assert_eq!(part_of(&set), (vec![1, 3], vec![]));
+    let alone = set.next(child(Ok::<Opened, Error>(Vec::new())));
+    let Ok(Next::Call(IoCall::Group(alone))) = alone else {
+        panic!("the unread document runs again, not {alone:?}");
+    };
+    assert_eq!(alone.members.len(), 1);
+    assert!(!set.mode.stages);
+
+    let mut set = committing_set(staged_jobs(2));
+    let failure = || Error::Storage(StorageError::Timeout);
+    let Ok(Next::Done(outcome)) = set.next(failed_commit(failure())) else {
+        panic!("the set ends");
+    };
+    assert_eq!(outcome.stuck, [document(1), document(2)]);
+    assert_eq!(outcome.error, Some(failure()));
+}
+
+// The commit of a set starts with its graphs. A refused one fails with the rows of the others,
+// and a graph that was deleted meanwhile must not come back.
+#[test]
+fn staged_commit_guards() {
+    let staged = staged_jobs(2);
+    let graph_iri = |job: &StagedJob| job.event.record.graph_iri.clone();
+    let created = MetadataEvent::CreateCrateResult {
+        graph_iri: graph_iri(&staged[0]),
+        batch: MetadataBatch {
+            graph_iri: graph_iri(&staged[0]),
+            actor: [1; 32],
+            counter: 1,
+            base_clock: craqle::VectorClock::default(),
+            ops: Vec::new(),
+            timestamp_millis: 1,
+        },
+    };
+    let references = MetadataEvent::IriReferences {
+        references: vec![("s".to_string(), "p".to_string(), "o".to_string())],
+    };
+    let refused = || MetadataEvent::Error {
+        graph_iri: Some(graph_iri(&staged[1])),
+        error: MetadataError::InvalidInput("broken".to_string()),
+    };
+    let documents = [staged[0].job.document_id, staged[1].job.document_id];
+    for deleted in [false, true] {
+        let part = SetPart {
+            finished: Vec::new(),
+            staged: staged.clone(),
+        };
+        let mut commit = CommitFinishOperation::of_part(&part);
+        let Ok(Next::Call(IoCall::Effect(stage))) = commit.first() else {
+            panic!("the graphs are staged first");
+        };
+        let Effect::Metadata(MetadataEffect::StageGraphs { changes, .. }) = *stage else {
+            panic!("the graphs are staged first");
+        };
+        assert_eq!(changes.len(), 4);
+        let answers = vec![created.clone(), references.clone(), refused(), refused()];
+        let answers = MetadataEvent::GraphsStaged {
+            txn_id: Ulid::from_parts(9, 9),
+            answers,
+        };
+        let read = commit.next(IoResult::Event(Box::new(Event::Metadata(answers))));
+        let reads = vec![
+            lifecycle_read(documents[0]),
+            status_read(documents[0]),
+            status_read(documents[1]),
+        ];
+        assert_eq!(read, Ok(Next::Call(IoCall::Read(reads))));
+        let record = &staged[0].event.record;
+        let tombstone = GraphLifecycleRecord::deleted(
+            record.graph_iri.clone(),
+            record.realm_id,
+            record.group_id,
+            record.document_id,
+            2,
+        );
+        let tombstone = graph_lifecycle_entry(&tombstone).unwrap().2;
+        let turn = commit.next(IoResult::Values(vec![
+            deleted.then_some(tombstone),
+            None,
+            None,
+        ]));
+        if deleted {
+            assert_eq!(turn, Err(Error::DocumentsMoved(vec![documents[0]])));
+            continue;
+        }
+        let turn = unlinked(&mut commit, turn);
+        let Ok(Next::Call(IoCall::Write(writes))) = turn else {
+            panic!("expected the finish writes, got {turn:?}");
+        };
+        let states: Vec<_> = (writes.iter())
+            .filter(|(space, _, _)| *space == MATERIALIZATION_STATUS_KEYSPACE)
+            .map(|(_, _, value)| postcard::from_bytes::<MaterializationStatusRecord>(value))
+            .map(|status| status.unwrap().state)
+            .collect();
+        let failed = MaterializationState::Failed;
+        assert_eq!(states, [failed, MaterializationState::Materialized]);
+        let space = IRI_INDEX_KEYSPACE;
+        assert_eq!(writes.iter().filter(|row| row.0 == space).count(), 1);
+    }
+}
+
 fn dead_letter(requeue_at_ms: u64) -> DeadLetterRecord {
     DeadLetterRecord {
         job: job(1),
