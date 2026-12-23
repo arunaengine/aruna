@@ -754,28 +754,27 @@ pub fn choose_origin_bucket(
     origin: NodeId,
     subject: &[u8],
 ) -> Option<PlacementRef> {
-    let held = held_buckets(config, strategy, origin);
-    // Buckets this node leads keep the create local: the leading holder is
-    // also the persistent-id authority, so no forward is needed.
-    let led: Vec<u32> = held
-        .iter()
-        .copied()
-        .filter(|shard| {
-            let placement = PlacementRef {
-                strategy_id: strategy.strategy_id,
-                shard: *shard,
-            };
-            resolve_shard_holders(config, &placement).first() == Some(&origin)
-        })
+    let shards: Vec<_> = (0..strategy.shard_count)
+        .map(|shard| (shard.to_be_bytes(), 1))
         .collect();
-    let pool = if led.is_empty() { &held } else { &led };
-    let candidates: Vec<([u8; 4], u64)> =
-        pool.iter().map(|shard| (shard.to_be_bytes(), 1)).collect();
-    let best = *rank_weighted(ROLE_SHARD, subject, &candidates).first()?;
-    Some(PlacementRef {
-        strategy_id: strategy.strategy_id,
-        shard: pool[best],
-    })
+    let mut held = None;
+    // In ranked order, so only as many shards are resolved as it takes to find a fitting one.
+    for index in rank_weighted(ROLE_SHARD, subject, &shards) {
+        let placement = PlacementRef {
+            strategy_id: strategy.strategy_id,
+            shard: u32::from_be_bytes(shards[index].0),
+        };
+        let holders = resolve_shard_holders(config, &placement);
+        // A bucket this node leads keeps the create local: the leading holder is also the
+        // persistent-id authority, so no forward is needed.
+        if holders.first() == Some(&origin) {
+            return Some(placement);
+        }
+        if held.is_none() && holders.contains(&origin) {
+            held = Some(placement);
+        }
+    }
+    held
 }
 
 #[cfg(test)]

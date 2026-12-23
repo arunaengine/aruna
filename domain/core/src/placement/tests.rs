@@ -85,6 +85,39 @@ fn origin_holds_bucket() {
     }
 }
 
+// The choice is the best-ranked bucket among those the origin leads, or else among those it holds.
+#[test]
+fn origin_choice_ranked() {
+    for nodes in [1, 3, 6, 12] {
+        let mut config =
+            RealmConfigDocument::default_for_realm(RealmId::from_bytes([3u8; 32]), Vec::new());
+        config.seed_default_placement();
+        for seed in 1..=nodes {
+            config.ensure_node(node(seed), RealmNodeKind::Server);
+        }
+        let strategy = strategy_of(&config);
+        for origin in 1..=nodes + 1 {
+            let held = held_buckets(&config, strategy, node(origin));
+            let leads = |shard: &u32| {
+                let placement = PlacementRef {
+                    strategy_id: strategy.strategy_id,
+                    shard: *shard,
+                };
+                resolve_shard_holders(&config, &placement).first() == Some(&node(origin))
+            };
+            let led: Vec<u32> = held.iter().copied().filter(leads).collect();
+            let pool = if led.is_empty() { held } else { led };
+            let ids: Vec<_> = pool.iter().map(|shard| (shard.to_be_bytes(), 1)).collect();
+            for seed in 0..32 {
+                let best = rank_weighted(ROLE_SHARD, &subject(seed), &ids);
+                let expected = best.first().map(|best| pool[*best]);
+                let chosen = choose_origin_bucket(&config, strategy, node(origin), &subject(seed));
+                assert_eq!(chosen.map(|placement| placement.shard), expected);
+            }
+        }
+    }
+}
+
 #[test]
 fn origin_buckets_spread() {
     // Creates spread across the buckets the origin leads, never landing
