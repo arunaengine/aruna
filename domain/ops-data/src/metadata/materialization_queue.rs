@@ -12,7 +12,7 @@ use aruna_core::effects::{Effect, EffectGroup, GroupForm};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::{Event, GroupEvent, GroupResult};
 use aruna_core::keyspaces::{
-    CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE,
+    CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
     MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
     MATERIALIZATION_STATUS_KEYSPACE,
 };
@@ -25,7 +25,7 @@ use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
 use aruna_core::repository::link::{link_change_entry, schedule_drain};
 use aruna_core::storage_entries::{
     capture_key, dead_letter_entry, dead_letter_key, document_job_entry, document_job_key,
-    document_job_prefix, event_log_key, materialization_job_entry, materialization_status_entry,
+    document_job_prefix, materialization_job_entry, materialization_status_entry,
     materialization_status_key,
 };
 use aruna_core::task::TaskEvent;
@@ -552,7 +552,7 @@ fn plan_rows(
     finished: Vec<FinishedMaterializationJob>,
     snapshot: &HashMap<Ulid, Status>,
     parked: &HashMap<(Ulid, Ulid), DeadLetterRecord>,
-    (now_ms, mut sequences): (u64, HashMap<Ulid, u64>),
+    (now_ms, mut sequences): (u64, HashMap<Ulid, Option<u64>>),
 ) -> Result<(FinishPlan, Vec<Ulid>), MetadataMaterializationError> {
     let mut plan = FinishPlan {
         deletes: Vec::with_capacity(finished.len().saturating_mul(2)),
@@ -605,12 +605,18 @@ fn plan_rows(
                     // The finish that stores the graph, or keeps it the newest made, queues its
                     // capture under the document's next sequence, so the drain takes finish order.
                     if let (Some(capture), Some(document_id)) = (job.capture, ready) {
-                        let sequence = sequences.entry(document_id).or_default();
-                        let key = capture_key(document_id, *sequence);
-                        *sequence = sequence.saturating_add(1);
+                        // Without a counter a create takes 0 and stores none, so that the next
+                        // capture, which finds none either, is a merge and takes 1.
+                        let next = sequences.entry(document_id).or_default();
+                        let sequence = next.unwrap_or(u64::from(job.merge));
+                        if job.merge || next.is_some() {
+                            let following = sequence.saturating_add(1);
+                            *next = Some(following);
+                            counted.insert(document_id, following);
+                        }
+                        let key = capture_key(document_id, sequence);
                         plan.writes
                             .push((space, key, ByteView::from(capture.to_bytes()?)));
-                        counted.insert(document_id, *sequence);
                     }
                     plan.deletes
                         .push((DOCUMENT_JOB_KEYSPACE, ByteView::from(document_job_key)));
@@ -826,7 +832,7 @@ impl CommitFinishOperation {
         for (document_id, value) in self.captures.iter().zip(values) {
             let next = value.map(|value| <[u8; 8]>::try_from(&value[..]));
             let next = next.transpose().map_err(ConversionError::from)?;
-            sequences.insert(*document_id, next.map_or(0, u64::from_be_bytes));
+            sequences.insert(*document_id, next.map(u64::from_be_bytes));
         }
         let finished = std::mem::take(&mut self.finished);
         let counted = (self.now_ms, sequences);
@@ -1238,11 +1244,6 @@ fn event_policy(event: &MetadataEventRecord) -> MetadataGraphPolicy {
 fn status_read(document_id: Ulid) -> (&'static str, Key) {
     let key = materialization_status_key(document_id);
     (MATERIALIZATION_STATUS_KEYSPACE, key)
-}
-
-fn event_read(document_id: Ulid, event_id: Ulid) -> (&'static str, Key) {
-    let key = event_log_key(document_id, event_id);
-    (EVENT_LOG_KEYSPACE, key)
 }
 
 fn sidecar_read(document_id: Ulid, event_id: Ulid) -> (&'static str, Key) {

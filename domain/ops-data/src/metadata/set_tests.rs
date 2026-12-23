@@ -8,11 +8,14 @@ use std::collections::BTreeMap;
 use aruna_core::document::DocumentReconcileResult;
 use aruna_core::effects::StorageEffect;
 use aruna_core::keyspaces::{
-    DOCUMENT_INDEX_KEYSPACE, LINK_CHANGE_KEYSPACE, PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE,
+    DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, LINK_CHANGE_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
+    PRUNE_JOB_KEYSPACE,
 };
-use aruna_core::metadata::GraphLifecycleRecord;
+use aruna_core::metadata::{
+    GraphLifecycleRecord, MetadataBatch, MetadataBatchSource, MetadataDot, MetadataQuadOp,
+};
 use aruna_core::storage_entries::{
-    create_projection_entries, graph_lifecycle_entry, metadata_document_key,
+    create_event_key, create_projection_entries, graph_lifecycle_entry, metadata_document_key,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::task::{PersistedTaskTimer, TaskKey};
@@ -22,6 +25,8 @@ use aruna_runner::testing::{run_between, test_context, write_entries, write_valu
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
 use aruna_test_harness::metadata::export_rocrate_jsonld;
+
+use craqle::VectorClock;
 
 use super::tests::{create_event, node};
 use super::*;
@@ -97,7 +102,7 @@ impl Node {
     /// Materializes until nothing is due: the documents of a pass as a set, or one after
     /// another.
     async fn materialize(&self, as_set: bool) {
-        for _ in 0..20 {
+        for _ in 0..200 {
             let pass = drive(Pass::new(as_set), &self.context).await;
             if pass.expect("the pass ends") == 0 {
                 return;
@@ -236,11 +241,35 @@ fn crate_payload(document_id: Ulid, name: &str) -> MetadataEventPayload {
     }
 }
 
-/// Random creates, replacements, broken crates, checkpoints and deletions of ten documents.
+/// A change of a document that names it once more. The batches of different events commute.
+fn rename_payload(document_id: Ulid, event_id: Ulid, name: &str) -> MetadataEventPayload {
+    let graph_iri = MetadataRegistryRecord::graph_iri_for(document_id);
+    let actor = *blake3::hash(&event_id.to_bytes()).as_bytes();
+    MetadataEventPayload::ApplyBatch {
+        batch: MetadataBatch {
+            graph_iri: graph_iri.clone(),
+            actor,
+            counter: 1,
+            base_clock: VectorClock::default(),
+            ops: vec![MetadataQuadOp::Add {
+                subject: format!("<{graph_iri}>"),
+                predicate: "<http://schema.org/alternateName>".to_string(),
+                object: format!("\"{name}\""),
+                dot: MetadataDot { actor, counter: 1 },
+            }],
+            timestamp_millis: 1,
+        },
+        authored: MetadataBatchSource::UpsertDataEntity {
+            jsonld: format!(r#"{{"@id":"{graph_iri}","@type":"Dataset","name":"{name}"}}"#),
+        },
+    }
+}
+
+/// Random creates, also broken ones, changes, checkpoints and deletions of ten documents.
 fn random_changes(seed: u64) -> Vec<Change> {
     let mut random = seed;
     let mut changes = Vec::new();
-    let mut created = BTreeSet::new();
+    let mut created = BTreeMap::<Ulid, (Ulid, bool)>::new();
     for turn in 1..=30u64 {
         let document_id = document(below(&mut random, 10));
         let event_id = Ulid::from_parts(1_000 + turn, 1);
@@ -262,16 +291,25 @@ fn random_changes(seed: u64) -> Vec<Change> {
                 )));
                 continue;
             }
-            1 => {
+            // A document has one create, which any later event names. Nobody changes one whose
+            // create is broken, as no node accepts such a create of its own.
+            kind if created.contains_key(&document_id) => {
+                let (create_id, broken) = created[&document_id];
+                event.record.establishing_event_id = create_id;
+                event.payload = match kind {
+                    4.. if !broken => rename_payload(document_id, event_id, &name),
+                    _ => MetadataEventPayload::Checkpoint { snapshot: None },
+                };
+            }
+            1..=2 => {
                 let jsonld = "{\"@graph\": 7}".to_string();
                 event.payload = MetadataEventPayload::RoCrate { jsonld };
+                created.insert(document_id, (event_id, true));
             }
-            2 => event.payload = MetadataEventPayload::Checkpoint { snapshot: None },
-            // Only a create scaffolds a document.
-            3..=6 if !created.contains(&document_id) => {}
+            3..=6 => {}
             _ => event.payload = crate_payload(document_id, &name),
         }
-        created.insert(document_id);
+        created.entry(document_id).or_insert((event_id, false));
         changes.push(Change::Event(event));
     }
     changes
@@ -328,8 +366,10 @@ fn three_documents() -> (Vec<Change>, MetadataEventRecord) {
         event.payload = crate_payload(document(number), "first");
         Change::Event(event)
     });
-    let mut newer = create_event(document(2), Ulid::from_parts(2_000, 1), "set");
-    newer.payload = crate_payload(document(2), "newer");
+    let newer_id = Ulid::from_parts(2_000, 1);
+    let mut newer = create_event(document(2), newer_id, "set");
+    newer.record.establishing_event_id = Ulid::from_parts(1_002, 1);
+    newer.payload = rename_payload(document(2), newer_id, "newer");
     (newer.record.updated_at_ms, newer.occurred_at_ms) = (9, 9);
     (events.collect(), newer)
 }
@@ -527,8 +567,8 @@ async fn broken_event_waits() {
         };
         drive(project(event), &node.context).await.unwrap();
     }
-    let (space, key) = event_read(document(2), Ulid::from_parts(1_002, 1));
-    write_value(&node.storage, space, key, vec![0xff]).await;
+    let key = create_event_key(document(2));
+    write_value(&node.storage, EVENT_LOG_KEYSPACE, key, vec![0xff]).await;
     let pass = drive(Pass::new(true), &node.context).await;
     assert!(matches!(
         pass,
