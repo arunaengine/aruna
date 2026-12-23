@@ -7,16 +7,16 @@ use super::node_layout::{open_stopped, refuse_newer, stored_layout};
 use super::topic_rows::{self, open_sync};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
-use aruna_core::keyspaces::{CRAQLE_GRAPHS_KEYSPACE, CRAQLE_TERMS_KEYSPACE, EVENT_LOG_KEYSPACE};
+use aruna_core::keyspaces::{CRAQLE_GRAPHS_KEYSPACE, CRAQLE_ROWS_KEYSPACE, EVENT_LOG_KEYSPACE};
 use aruna_core::metadata::{
     MetadataActor, MetadataEventRecord, deterministic_materialization_actor,
 };
 use aruna_core::storage_entries::{event_log_key, event_log_prefix};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use commonstorage::{Database, DatabaseKind, Durability, Keyspace};
-use commonstorage::{KeyspaceOptions, OpenOptions, Readable};
+use commonstorage::{OpenOptions, Readable};
 use craqle::{
-    GraphId, GraphPolicy, PolicyTag, TopicCursorRepairAudit, VectorClock, topic_cursor_digest,
+    Dot, GraphId, GraphPolicy, PolicyTag, TopicCursorRepairAudit, VectorClock, topic_cursor_digest,
 };
 use irokle::{ActorClock, OpId, Storage, TopicId};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,8 @@ const TOPIC_DOMAIN: &str = "craqle-graph-topic-v1";
 const META_PREFIX: u8 = b'M';
 const CLOCK_PREFIX: u8 = b'K';
 const TERM_DOMAIN: &[u8] = b"craqle-term/v1\0";
+/// The first byte of a graph in one row.
+const ROW_FORMAT: u8 = 1;
 
 /// Craqle's version 2 applied topic cursor, checked by version, topic and checksum.
 #[derive(Serialize, Deserialize)]
@@ -46,10 +48,10 @@ struct CursorPayload {
 
 /// Craqle's stored graph metadata, field for field; its clock is the fallback clock.
 #[derive(Serialize, Deserialize)]
-struct GraphMeta {
-    policy: GraphPolicy,
+pub(crate) struct GraphMeta {
+    pub(crate) policy: GraphPolicy,
     policy_tag: PolicyTag,
-    clock: VectorClock,
+    pub(crate) clock: VectorClock,
     irokle_topic: Option<[u8; 32]>,
     rocrate_context: Option<String>,
     rocrate_license: Option<String>,
@@ -151,7 +153,8 @@ fn repair_output(request: &CursorRepair) -> Result<RepairOutput, ExplorerError> 
     })?;
     let graphs = graph_rows(&db)?;
     let topic = graph_topic(&graph);
-    let applied = applied_dots(&db, &graphs, &graph)?;
+    let applied = applied_dots(&db, &graph)?
+        .ok_or_else(|| ExplorerError::Refused(format!("graph {graph} not found")))?;
     let bound = graphs.get(store_key(BINDING_PREFIX, &topic))?;
     if bound.as_deref() != Some(request.graph.as_bytes()) {
         return Err(ExplorerError::Refused(format!(
@@ -259,11 +262,10 @@ fn store_key(prefix: u8, topic: &TopicId) -> [u8; 33] {
 /// The rows of the metadata graphs in the node database. An inspection writes nothing, so it
 /// creates no missing keyspace.
 fn graph_rows(db: &Database) -> Result<Keyspace, ExplorerError> {
-    let graphs = db.existing_keyspace(CRAQLE_GRAPHS_KEYSPACE)?;
-    let known = db.keyspace_exists(CRAQLE_TERMS_KEYSPACE)?;
-    graphs.filter(|_| known).ok_or_else(|| {
-        ExplorerError::Refused("the node never stored any metadata graph".to_string())
-    })
+    db.existing_keyspace(CRAQLE_GRAPHS_KEYSPACE)?
+        .ok_or_else(|| {
+            ExplorerError::Refused("the node never stored any metadata graph".to_string())
+        })
 }
 
 /// Compare-and-replace with an audit record, as Craqle's authorized cursor repair writes it.
@@ -305,42 +307,133 @@ fn replace_cursor(
     Ok(audit)
 }
 
-/// The graph's applied clock, read from Craqle's keys: a node start would rebuild search,
-/// repair diagnostics and settle validation work in the store.
+/// The graph's applied clock, or `None` without the graph. It is read from Craqle's rows: a node
+/// start would convert the store, rebuild search and repair diagnostics in it.
 pub(crate) fn applied_dots(
     db: &Database,
-    graphs: &Keyspace,
     graph: &GraphId,
-) -> Result<VectorClock, ExplorerError> {
-    let term = format!("<{}>", graph.as_str());
+) -> Result<Option<VectorClock>, ExplorerError> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(TERM_DOMAIN);
-    hasher.update(term.as_bytes());
+    hasher.update(format!("<{}>", graph.as_str()).as_bytes());
     let hash = hasher.finalize();
     let id = &hash.as_bytes()[..16];
-    let graph_key = |prefix: u8| [&[prefix][..], id].concat();
-    let terms = db.keyspace(CRAQLE_TERMS_KEYSPACE, KeyspaceOptions::default())?;
-    let known = terms.get(id)?.as_deref() == Some(term.as_bytes());
-    let Some(meta) = graphs.get(graph_key(META_PREFIX))?.filter(|_| known) else {
-        return Err(ExplorerError::Refused(format!("graph {graph} not found")));
+    let stored = |space: &str, key: &[u8]| match db.existing_keyspace(space)? {
+        Some(rows) => rows.get(key),
+        None => Ok(None),
     };
-    match graphs.get(graph_key(CLOCK_PREFIX))? {
-        Some(clock) => postcard::from_bytes(&clock)
-            .map_err(|error| ExplorerError::Decode(format!("graph clock: {error}"))),
+    if let Some(row) = stored(CRAQLE_ROWS_KEYSPACE, id)? {
+        return Ok(GraphRow::decode(&row)?.meta.map(|meta| meta.clock));
+    }
+    // A larger graph, and any graph of format 1.0, has a row for each part.
+    let part = |prefix: u8| stored(CRAQLE_GRAPHS_KEYSPACE, &[&[prefix][..], id].concat());
+    let Some(meta) = part(META_PREFIX)? else {
+        return Ok(None);
+    };
+    match part(CLOCK_PREFIX)? {
+        Some(clock) => graph_clock(&clock).map(Some),
         // Craqle reads this fallback until a data mutation writes the separate clock key.
-        None => metadata_clock(&meta),
+        None => Ok(Some(graph_meta(&meta)?.clock)),
     }
 }
 
-/// The clock inside Craqle's stored graph metadata; any other length is malformed.
-fn metadata_clock(bytes: &[u8]) -> Result<VectorClock, ExplorerError> {
+/// A small graph, which Craqle keeps in one row since its format 1.1.
+pub(crate) struct GraphRow {
+    pub(crate) meta: Option<GraphMeta>,
+    /// The last counter of each actor in the log.
+    pub(crate) heads: Vec<Dot>,
+    /// The term ids of subject, predicate and object of each quad, with its dots.
+    pub(crate) quads: Vec<([u128; 3], Vec<Dot>)>,
+}
+
+impl GraphRow {
+    /// Reads the whole row, so that a damaged one never passes. The clock of the metadata is the
+    /// applied one here.
+    pub(crate) fn decode(row: &[u8]) -> Result<Self, ExplorerError> {
+        let (parts, heads, quads) = split_row(row).ok_or_else(|| {
+            ExplorerError::Decode("graph row: damaged or of a later release".to_string())
+        })?;
+        let [clock, meta] = parts;
+        let mut meta = meta.map(graph_meta).transpose()?;
+        if let (Some(meta), Some(clock)) = (&mut meta, clock) {
+            meta.clock = graph_clock(clock)?;
+        }
+        Ok(Self { meta, heads, quads })
+    }
+}
+
+type RowParts<'a> = ([Option<&'a [u8]>; 2], Vec<Dot>, Vec<([u128; 3], Vec<Dot>)>);
+
+/// Splits a graph in one row into its clock and metadata, its heads and its quads. Craqle writes
+/// numbers as postcard does: four counts, three sizes, actors, terms, and then the parts.
+fn split_row(row: &[u8]) -> Option<RowParts<'_>> {
+    let ((format, counts, sizes), mut rest) =
+        postcard::take_from_bytes::<(u8, [u64; 4], [u64; 3])>(row).ok()?;
+    let [actors, terms, heads, quads] = counts;
+    let mut take = |size: u64| {
+        let (taken, left) = rest.split_at_checked(usize::try_from(size).ok()?)?;
+        rest = left;
+        Some(taken)
+    };
+    let actors = take(actors.checked_mul(32)?)?.as_chunks::<32>().0;
+    let terms = take(terms.checked_mul(16)?)?.as_chunks::<16>().0;
+    // A size is one more than the length, and zero without the part.
+    let mut part = |size: u64| match size.checked_sub(1) {
+        Some(size) => take(size).map(Some),
+        None => Some(None),
+    };
+    let parts = [part(sizes[0])?, part(sizes[1])?];
+    // The lowest bit of this length tells whether the diagnostics share the bytes of the clock.
+    take(sizes[2].saturating_sub(1) / 2)?;
+    let heads = take_dots(&mut rest, actors, heads)?;
+    let (mut found, mut dots) = (Vec::new(), Vec::new());
+    for _ in 0..quads {
+        let mut ids = [0; 3];
+        for id in &mut ids {
+            let place = usize::try_from(take_number(&mut rest)?).ok()?;
+            *id = u128::from_be_bytes(*terms.get(place)?);
+        }
+        // Without dots of its own a quad has those of the one before it.
+        let count = take_number(&mut rest)?;
+        if count > 0 {
+            dots = take_dots(&mut rest, actors, count)?;
+        }
+        found.push((ids, dots.clone()));
+    }
+    (format == ROW_FORMAT && rest.is_empty()).then_some((parts, heads, found))
+}
+
+fn take_dots(rest: &mut &[u8], actors: &[[u8; 32]], count: u64) -> Option<Vec<Dot>> {
+    let dot = |_| {
+        let actor = usize::try_from(take_number(rest)?).ok()?;
+        Some(Dot {
+            actor: craqle::ActorId::from_bytes(*actors.get(actor)?),
+            counter: take_number(rest)?,
+        })
+    };
+    (0..count).map(dot).collect()
+}
+
+fn take_number(rest: &mut &[u8]) -> Option<u64> {
+    let (number, left) = postcard::take_from_bytes(rest).ok()?;
+    *rest = left;
+    Some(number)
+}
+
+pub(crate) fn graph_clock(bytes: &[u8]) -> Result<VectorClock, ExplorerError> {
+    postcard::from_bytes(bytes)
+        .map_err(|error| ExplorerError::Decode(format!("graph clock: {error}")))
+}
+
+/// Craqle's stored graph metadata; any other length is malformed.
+pub(crate) fn graph_meta(bytes: &[u8]) -> Result<GraphMeta, ExplorerError> {
     let malformed = |reason: String| ExplorerError::Decode(format!("graph metadata: {reason}"));
     let (meta, rest) = postcard::take_from_bytes::<GraphMeta>(bytes)
         .map_err(|error| malformed(error.to_string()))?;
     if !rest.is_empty() {
         return Err(malformed(format!("{} trailing bytes", rest.len())));
     }
-    Ok(meta.clock)
+    Ok(meta)
 }
 
 fn encode_cursor(payload: CursorPayload) -> Result<Vec<u8>, ExplorerError> {

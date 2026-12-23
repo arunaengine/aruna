@@ -3,14 +3,16 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::tests::fixtures::{open_database, open_graphs, open_sync};
+use crate::merge::tests::merge;
+use crate::tests::fixtures::{built_kinds, open_database, open_graphs, open_sync, write_old_node};
 use aruna_core::keyspaces::GRAPH_SPACE_PREFIX;
 use aruna_core::metadata::{MetadataBatch, MetadataBatchSource, MetadataEventPayload};
 use aruna_core::testing::batch_payload;
-use commonstorage::ErrorKind;
+use commonstorage::{ErrorKind, KeyspaceOptions};
 use craqle::{
     AllowAllAuthorizer, CraqleIrokleOptions, CraqleNode, CraqleOptions, CraqleRequestDurability,
-    CreateCrateRequest, GraphPolicy, SearchStorage, SharedStore,
+    CreateCrateRequest, EncodedTerm, GraphPolicy, MaterializedQuadChange, SearchStorage,
+    SharedStore,
 };
 use irokle::{DatabaseStorage, Ed25519Signer, Irokle, PeerId};
 use std::collections::BTreeSet;
@@ -559,10 +561,79 @@ fn rejects_malformed_metadata() {
         },
     };
     let bytes = postcard::to_allocvec(&meta).unwrap();
-    assert_eq!(metadata_clock(&bytes).unwrap(), clock);
+    assert_eq!(graph_meta(&bytes).unwrap().clock, clock);
     let longer = [bytes.as_slice(), &[0]].concat();
     for malformed in [&bytes[..bytes.len() - 1], longer.as_slice()] {
-        let error = metadata_clock(malformed).unwrap_err();
+        let error = graph_meta(malformed).err().unwrap();
+        assert!(matches!(error, ExplorerError::Decode(_)), "{error}");
+    }
+}
+
+/// Adds or deletes one quad for each of `places` in one change.
+fn change_quads(node: &CraqleNode, places: std::ops::Range<u32>, adds: bool) {
+    let graph = GraphId::new(GRAPH);
+    let term = |text: String| EncodedTerm(format!("<urn:{text}>"));
+    let changes = places.map(|place| {
+        let graph = graph.clone();
+        let (subject, predicate) = (term("s".to_string()), term("p".to_string()));
+        let object = term(place.to_string());
+        match adds {
+            true => MaterializedQuadChange::Insert {
+                graph,
+                subject,
+                predicate,
+                object,
+            },
+            false => MaterializedQuadChange::Delete {
+                graph,
+                subject,
+                predicate,
+                object,
+            },
+        }
+    });
+    let changes = changes.collect();
+    node.apply_changes(&AllowAllAuthorizer, &graph, changes)
+        .unwrap();
+}
+
+/// The clock is the one Craqle reads while a graph grows out of its one row and back into it.
+#[test]
+fn reads_both_forms() {
+    let temp = tempdir().unwrap();
+    let db = open_database(temp.path());
+    let node = open_graphs(&db, &temp.path().join("craqle"));
+    let graph = GraphId::new(GRAPH);
+    assert!(applied_dots(&db, &graph).unwrap().is_none());
+    let rows = db.keyspace(CRAQLE_ROWS_KEYSPACE, KeyspaceOptions::default());
+    let rows = rows.unwrap();
+    for (places, adds, in_row) in [
+        (0..3, true, true),
+        (3..200, true, false),
+        (1..200, false, true),
+    ] {
+        change_quads(&node, places, adds);
+        assert_eq!(!rows.is_empty().unwrap(), in_row);
+        let clock = node.vector_clock(&graph).unwrap();
+        assert!(!clock.0.is_empty());
+        assert_eq!(applied_dots(&db, &graph).unwrap(), Some(clock));
+    }
+}
+
+/// A graph row that was cut, has more bytes or comes from a later release is no graph.
+#[test]
+fn rejects_damaged_rows() {
+    let temp = tempdir().unwrap();
+    let db = open_database(temp.path());
+    change_quads(&open_graphs(&db, &temp.path().join("craqle")), 0..3, true);
+    let rows = db.keyspace(CRAQLE_ROWS_KEYSPACE, KeyspaceOptions::default());
+    let (_, row) = rows.unwrap().iter().next().unwrap().into_inner().unwrap();
+    assert_eq!(GraphRow::decode(&row).unwrap().quads.len(), 3);
+    let longer = [&row[..], &[0]].concat();
+    let later = [&[ROW_FORMAT + 1], &row[1..]].concat();
+    let cut = (0..row.len()).map(|length| &row[..length]);
+    for damaged in cut.chain([longer.as_slice(), later.as_slice()]) {
+        let error = GraphRow::decode(damaged).err().unwrap();
         assert!(matches!(error, ExplorerError::Decode(_)), "{error}");
     }
 }
@@ -681,7 +752,12 @@ fn apply_repairs_cursor() {
         "a repeat changes nothing"
     );
 
-    let replica_sync = replica_irokle(temp.path());
+    assert_reconciles(temp.path());
+}
+
+/// Craqle opens the node at `path` with sync, and its graph has the content of both geneses.
+fn assert_reconciles(path: &Path) {
+    let replica_sync = replica_irokle(path);
     let replica = member(replica_sync.storage().database(), &replica_sync, &[]);
     replica.reconcile_irokle().unwrap();
     let graph = GraphId::new(GRAPH);
@@ -690,6 +766,36 @@ fn apply_repairs_cursor() {
         export.contains("first") && export.contains("on second"),
         "{export}"
     );
+}
+
+/// A node of an earlier release that was merged and not started since has Craqle's rows of format
+/// 1.0. The dry run changes none of them, and the repair only the cursor.
+#[test]
+fn repairs_old_rows() {
+    for kind in built_kinds() {
+        let temp = tempdir().unwrap();
+        write_old_node(temp.path(), kind);
+        merge(temp.path()).unwrap();
+        let before = store_state(temp.path());
+        let mut request = dry_request(temp.path());
+        let output = repair_output(&request).unwrap();
+        let own = &output.applied_actors[&hex::encode(node_writer().as_bytes())];
+        assert_eq!((own.sequence, own.origin.as_str()), (1, "this node"));
+        assert!(output.applied_actors.len() == 1 && output.overlap.is_empty());
+        assert_eq!(store_state(temp.path()), before);
+
+        request.apply = true;
+        assert!(repair_output(&request).unwrap().applied);
+        let mut after = store_state(temp.path());
+        after.retain(|key, value| before.get(key) != Some(value));
+        let kinds: Vec<_> = after
+            .keys()
+            .map(|(name, key)| (name.as_str(), key[0]))
+            .collect();
+        let changed = [AUDIT_PREFIX, CURSOR_PREFIX].map(|kind| (CRAQLE_GRAPHS_KEYSPACE, kind));
+        assert_eq!(kinds, changed);
+        assert_reconciles(temp.path());
+    }
 }
 
 #[test]
