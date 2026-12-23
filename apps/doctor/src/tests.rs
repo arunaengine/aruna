@@ -56,9 +56,17 @@ pub(crate) mod fixtures {
         LOCK.get_or_init(|| Mutex::new(()))
     }
 
+    /// The database that `ARUNA_DATABASE` names, or the default one.
+    pub(crate) fn named_kind() -> DatabaseKind {
+        let name = std::env::var("ARUNA_DATABASE");
+        name.map_or(DatabaseKind::default(), |name| name.parse().unwrap())
+    }
+
     /// Opens the database `folder` holds, or creates the default one.
     pub(crate) fn open_database(folder: impl AsRef<Path>) -> Database {
-        let kind = DatabaseKind::detect(&folder).unwrap().unwrap_or_default();
+        let kind = DatabaseKind::detect(&folder)
+            .unwrap()
+            .unwrap_or_else(named_kind);
         Database::open(kind, folder, OpenOptions::new()).unwrap()
     }
 
@@ -130,10 +138,7 @@ pub(crate) mod fixtures {
         let path = |path: &Path| path.to_str().expect("a UTF-8 test path").to_string();
         vec![
             ("DATABASE_DIR", path(database)),
-            (
-                "ARUNA_DATABASE",
-                DatabaseKind::default().label().to_string(),
-            ),
+            ("ARUNA_DATABASE", named_kind().label().to_string()),
             ("CRAQLE_STORAGE_PATH", path(&database.join("craqle"))),
             (
                 "DOCUMENT_SYNC_STORAGE_PATH",

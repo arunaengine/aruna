@@ -7,7 +7,7 @@ use super::{GraphId, node_id};
 use super::{MergeChecks, MergeOutput, MergeRequest, free_space, merge_node, stored_merge};
 use crate::bundle::tests::{check_serves, insert, seed_stopped, stopped_node};
 use crate::tests::fixtures::{built_kinds, env_lock, node_env, open_database};
-use crate::tests::fixtures::{open_graphs, write_old_node};
+use crate::tests::fixtures::{named_kind, open_graphs, write_old_node};
 use aruna_core::keyspaces::{
     CRAQLE_GRAPHS_KEYSPACE, GRAPH_SPACE_PREFIX, MATERIALIZATION_JOB_KEYSPACE,
     MATERIALIZATION_STATUS_KEYSPACE, METADATA_ACTOR_KEYSPACE, SYNC_SPACE_PREFIX,
@@ -117,7 +117,7 @@ fn write_node(root: &Path, kind: DatabaseKind, rows: &Rows) {
 
 /// [`old_node`] with every database of the default kind.
 fn default_node(dir: &Path) -> (PathBuf, Rows) {
-    let kind = DatabaseKind::default();
+    let kind = named_kind();
     old_node(dir, kind, kind)
 }
 
@@ -432,7 +432,7 @@ fn checks_name_gaps() {
     }
     insert(&main, MATERIALIZATION_JOB_KEYSPACE, b"job", b"open");
     drop(main);
-    split_node(&root, DatabaseKind::default());
+    split_node(&root, named_kind());
     let checks = merge(&root).unwrap().checks;
     let expected = MergeChecks {
         actors: 2,
@@ -546,7 +546,7 @@ fn unreadable_graphs_named() {
     };
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    write_old_node(root, DatabaseKind::default());
+    write_old_node(root, named_kind());
     for document_id in OLD_DOCUMENTS {
         insert_document(root, document_id, 0);
     }
@@ -563,7 +563,7 @@ fn unreadable_graphs_named() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    write_old_node(root, DatabaseKind::default());
+    write_old_node(root, named_kind());
     for document_id in OLD_DOCUMENTS {
         insert_document(root, document_id, 0);
     }

@@ -10,7 +10,7 @@ use super::{
     GRAPH_META_PREFIX, LOG_BATCH_PREFIX, decode_entry, json_craqle_dot, json_vector_clock,
     raw_field,
 };
-use crate::tests::fixtures::{open_database, write_old_node};
+use crate::tests::fixtures::{named_kind, open_database, write_old_node};
 use aruna_core::compute::quota::{ComputeDepartureReport, JobReservationRecord};
 use aruna_core::dht_protocol::StoredEntry;
 use aruna_core::id::DhtKeyId;
@@ -60,7 +60,6 @@ use aruna_core::structs::storage::multipart::{
 use aruna_ops_identity::placement::policy::cache::PolicyCacheEntry;
 use aruna_ops_work::jobs::lifecycle::witness::arm::{WitnessDeadline, WitnessExplain};
 use chrono::{DateTime, Utc};
-use commonstorage::DatabaseKind;
 use craqle::{
     ActorId as CraqleActorId, Dot as CraqleDot, GraphPolicy as CraqleGraphPolicy,
     VectorClock as CraqleVectorClock,
@@ -1066,7 +1065,7 @@ fn decoded_rows(rows: &commonstorage::Keyspace, name: &str) -> Vec<EntryOutput> 
 #[test]
 fn decodes_old_graphs() {
     let dir = tempfile::tempdir().unwrap();
-    write_old_node(dir.path(), DatabaseKind::default());
+    write_old_node(dir.path(), named_kind());
     let store = open_database(dir.path().join("craqle/store"));
     let decoded = |name: &str| {
         let rows = store.existing_keyspace(name.strip_prefix(GRAPH_SPACE_PREFIX).unwrap());
