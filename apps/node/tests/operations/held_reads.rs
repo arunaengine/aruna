@@ -420,3 +420,275 @@ async fn random_changes_match() -> TestResult<()> {
     realm.shutdown().await;
     Ok(())
 }
+
+/// Creates one document in every shard some node leads, and waits until all holders have it.
+async fn seed_documents(realm: &Topology, group_id: Ulid) -> TestResult<Model> {
+    let mut model = Model::default();
+    model
+        .readable
+        .insert(realm.user_id, BTreeSet::from([group_id]));
+    for index in 0..NODES * 6 {
+        let path = format!("datasets/seed-{index}");
+        let origin = realm.node(index % NODES);
+        model.learn(create(realm, origin, group_id, &path).await?);
+    }
+    let nodes = node_targets(&realm.nodes);
+    settle(realm, &nodes, &[Some(realm.user_id)], &model).await?;
+    for known in model.documents.values() {
+        for holder in realm.holders(&known.record.placement) {
+            let node = realm.find(holder);
+            wait_until("a document reaches its holder", holder, || {
+                entered(&node.context, known.record.document_id)
+            })
+            .await?;
+        }
+    }
+    Ok(model)
+}
+
+async fn entered(context: &DriverContext, document_id: Ulid) -> bool {
+    let read = DocumentRecordOperation::new(document_id);
+    drive(read, context)
+        .await
+        .is_ok_and(|record| record.is_some())
+}
+
+// Two of three holders may be gone and every answer stays whole. Without the last holder of a
+// shard the answers say that something is missing and never call a lost document unknown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn holders_down_answered() -> TestResult<()> {
+    let realm = Topology::spawn_sharded(NODES, 0, COPIES, SHARDS).await?;
+    let group_id = realm.seed_group().await?;
+    let model = seed_documents(&realm, group_id).await?;
+    let user = Some(realm.user_id);
+    let lost = (model.alive().next())
+        .map(|record| record.placement)
+        .expect("a document");
+    let doomed = realm.holders(&lost);
+    let nodes = node_targets(&realm.nodes);
+    for (down, stopped) in doomed.iter().enumerate() {
+        stop_node(realm.find(*stopped)).await;
+        let running: Vec<_> = (nodes.iter())
+            .filter(|(node, _)| !doomed[..=down].contains(node))
+            .cloned()
+            .collect();
+        let gone = |placement: &PlacementRef| {
+            let holders = realm.holders(placement);
+            holders
+                .iter()
+                .all(|holder| doomed[..=down].contains(holder))
+        };
+        for node in &running {
+            let auth = caller(&realm, user);
+            let page = list(
+                node,
+                realm.realm_id,
+                auth.clone(),
+                MetadataListOrder::Created,
+            );
+            let page = page.await?;
+            let expected: Vec<_> = (model.listed(user, MetadataListOrder::Created).into_iter())
+                .filter(|id| !gone(&model.documents[id].record.placement))
+                .collect();
+            assert_eq!(ids(&page), expected, "{down} more holders are down");
+            assert_eq!(page.complete, down + 1 < COPIES as usize);
+
+            let known = model.alive().next().expect("a document");
+            let path = (group_id, known.document_path.as_str());
+            let found = lookup(node, realm.realm_id, auth.clone(), path).await;
+            let by_id = read(node, realm.realm_id, auth, known.document_id).await;
+            match page.complete {
+                true => {
+                    assert_eq!(found, Ok(known.document_id));
+                    assert_eq!(
+                        by_id.map(|record| record.document_id),
+                        Ok(known.document_id)
+                    );
+                }
+                false => {
+                    assert_eq!(found, Err(MetadataApiError::ServiceUnavailable));
+                    assert_eq!(by_id, Err(MetadataApiError::ServiceUnavailable));
+                }
+            }
+        }
+    }
+    realm.shutdown().await;
+    Ok(())
+}
+
+/// Lists on every node until `stop` is set and checks that no list ever misses or repeats one of
+/// the documents that existed before the shard moved. Answers how many lists ran.
+async fn watch_lists(
+    nodes: Vec<Node>,
+    (realm_id, auth): (RealmId, AuthContext),
+    before: BTreeSet<Ulid>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> usize {
+    let mut runs = 0;
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        for node in &nodes {
+            let order = MetadataListOrder::Created;
+            let page = list(node, realm_id, Some(auth.clone()), order).await;
+            let page = page.expect("a list answers while a shard moves");
+            let listed = ids(&page);
+            let unique: BTreeSet<_> = listed.iter().copied().collect();
+            assert_eq!(unique.len(), listed.len(), "a document is listed twice");
+            if page.complete {
+                let missing: Vec<_> = before.difference(&unique).collect();
+                assert!(missing.is_empty(), "a complete list misses {missing:?}");
+            }
+            runs += 1;
+        }
+    }
+    runs
+}
+
+// One holder of a shard leaves and later returns while lists and creates go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moving_shard_listed() -> TestResult<()> {
+    let mut realm = Topology::spawn_sharded(NODES, 0, COPIES, SHARDS).await?;
+    let group_id = realm.seed_group().await?;
+    let mut model = seed_documents(&realm, group_id).await?;
+    let user = Some(realm.user_id);
+    let moved = (model.alive().next())
+        .map(|record| record.placement)
+        .expect("a document");
+    let changed = (model.alive().next().map(|record| record.document_id)).expect("a document");
+    let leaver = realm.holders(&moved)[0];
+    let nodes = node_targets(&realm.nodes);
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let before = model.alive().map(|record| record.document_id).collect();
+    let caller = (realm.realm_id, realm.auth_context());
+    let watcher = tokio::spawn(watch_lists(nodes.clone(), caller, before, stop.clone()));
+
+    for full in [true, false] {
+        let mut entry = (realm.config.placement_entry(leaver).cloned()).expect("a mapped node");
+        entry.full = full;
+        realm
+            .mutate(0, RealmPlacementMutation::UpsertNode(entry))
+            .await?;
+        let epoch = realm.publish_map(0).await?;
+        let limits = TransitionLimits {
+            max_incomplete_buckets: 1,
+            grace_ms: 0,
+        };
+        let (strategy, shard) = (moved.strategy_id, vec![moved.shard]);
+        let transition = realm
+            .start_transition(1, strategy, shard, epoch, limits)
+            .await?;
+        let stays = realm.holders(&moved)[1];
+        let origin = realm.find(stays);
+        let path = format!("datasets/while-moving-{full}");
+        model.learn(create(&realm, origin, group_id, &path).await?);
+        realm.await_transition(transition).await?;
+        assert_eq!(realm.is_holder(leaver, &moved), !full);
+        realm.await_release(transition).await?;
+        // The leaver must not come back with what it knew of this document before it left.
+        let origin = realm.find(stays);
+        let entity = format!(r#"{{"@id":"./{full}.txt","@type":"File","name":"moved"}}"#);
+        let updated = route_metadata_update(
+            &origin.context,
+            realm.actor(origin),
+            None,
+            changed,
+            Some(true),
+            UpdateDocumentMutation::UpsertDataEntity { jsonld: entity },
+            None,
+            Some(realm.bearer_token()),
+            None,
+        );
+        model.learn(updated.await?);
+
+        // Two sweeps, as the node's own timer runs them, bring the registry in line.
+        let context = &realm.find(leaver).context;
+        let node = (leaver, realm.realm_id);
+        let mut state = ShardSweep::default();
+        for _ in 0..2 {
+            let sweep = ShardSweepOperation::new(node, state);
+            state = drive(sweep, context.as_ref()).await?;
+        }
+        settle(&realm, &nodes, &[user], &model).await?;
+        for record in model.alive().filter(|record| record.placement == moved) {
+            let read = DocumentRecordOperation::new(record.document_id);
+            let found = drive(read, context.as_ref()).await?;
+            let expected = (!full).then_some(record.last_event_id);
+            assert_eq!(found.map(|record| record.last_event_id), expected);
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(watcher.await? > 0);
+    realm.shutdown().await;
+    Ok(())
+}
+
+// Two nodes create the same path at once in different shards; all nodes agree on the winner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_path_agreed() -> TestResult<()> {
+    let realm = Topology::spawn_sharded(NODES, 0, COPIES, SHARDS).await?;
+    let group_id = realm.seed_group().await?;
+    let mut model = Model::default();
+    model
+        .readable
+        .insert(realm.user_id, BTreeSet::from([group_id]));
+    let path = "datasets/contested";
+    let (left, right) = tokio::join!(
+        create(&realm, realm.node(0), group_id, path),
+        create(&realm, realm.node(NODES - 1), group_id, path),
+    );
+    let (left, right) = (left?, right?);
+    assert_ne!(left.document_id, right.document_id);
+    model.learn(left);
+    model.learn(right);
+    let nodes = node_targets(&realm.nodes);
+    settle(&realm, &nodes, &[Some(realm.user_id)], &model).await?;
+    realm.shutdown().await;
+    Ok(())
+}
+
+// To a caller without rights a hidden document and one that never existed give the same answer
+// on every node, also on those that hold the hidden one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hidden_reveals_nothing() -> TestResult<()> {
+    let realm = Topology::spawn_sharded(NODES, 0, COPIES, SHARDS).await?;
+    let group_id = realm.seed_group().await?;
+    let hidden = create(&realm, realm.node(0), group_id, "datasets/hidden").await?;
+    let mut model = Model::default();
+    model
+        .readable
+        .insert(realm.user_id, BTreeSet::from([group_id]));
+    model.learn(hidden.clone());
+    let nodes = node_targets(&realm.nodes);
+    settle(&realm, &nodes, &[Some(realm.user_id)], &model).await?;
+
+    // An id in the same shard that no document has.
+    let unknown = Ulid(u128::from(hidden.document_id) ^ 1);
+    assert_eq!(
+        document_shard(&realm.config, unknown),
+        Some(hidden.placement)
+    );
+    for user in [Some(new_user(&realm)), None] {
+        let auth = caller(&realm, user);
+        for node in &nodes {
+            let page = list(
+                node,
+                realm.realm_id,
+                auth.clone(),
+                MetadataListOrder::Created,
+            )
+            .await?;
+            assert_eq!((page.total_returned, page.total_estimate), (0, Some(0)));
+            assert!(search(node, &realm, user).await?.is_empty());
+            for path in ["datasets/hidden", "datasets/never"] {
+                let found = lookup(node, realm.realm_id, auth.clone(), (group_id, path)).await;
+                assert_eq!(found, Err(MetadataApiError::NotFound), "{path}");
+            }
+            for document_id in [hidden.document_id, unknown] {
+                let found = read(node, realm.realm_id, auth.clone(), document_id).await;
+                assert_eq!(found, Err(MetadataApiError::NotFound), "{document_id}");
+            }
+        }
+    }
+    realm.shutdown().await;
+    Ok(())
+}
