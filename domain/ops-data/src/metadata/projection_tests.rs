@@ -15,7 +15,7 @@ use aruna_core::structs::placement::record::{PlacementRef, PlacementStrategy};
 use aruna_core::task::TaskKey;
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_runner::testing::write_entries;
+use aruna_runner::testing::{read_value, run_between, test_context, write_entries};
 use aruna_scheduler::{InboundTaskHandler, TaskHandle};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
@@ -48,6 +48,7 @@ async fn transactional_projection_write(
     let commit = ProjectionCommitOperation {
         writes,
         graph_iris,
+        held: Vec::new(),
         fence: fence.clone(),
     };
     drive(commit, context).await
@@ -191,6 +192,40 @@ async fn outbox_rows(storage: &StorageHandle) -> Vec<DocumentOutboxRecord> {
             .map(|(_, value)| postcard::from_bytes(&value).expect("outbox row decodes"))
             .collect(),
         other => panic!("unexpected storage event: {other:?}"),
+    }
+}
+
+// A projection that read the registry before a newer event was projected never puts the older
+// record or its status back.
+#[tokio::test]
+async fn newer_event_stays() {
+    let created = create_event();
+    let mut updated = created.clone();
+    updated.event_id = Ulid::from_parts(created.event_id.timestamp_ms() + 1, 7);
+    updated.record.last_event_id = updated.event_id;
+    updated.record.updated_at_ms = 2_000;
+    let document_id = created.record.document_id;
+    for at in 0.. {
+        let storage = MemoryStorage::open();
+        let context = test_context(storage.clone());
+        let older = project_create_event(&context, created.clone(), None);
+        let newer = async {
+            let newer = project_create_event(&context, updated.clone(), None).await;
+            newer.expect("the newer event is projected");
+        };
+        let Some(older) = run_between(&storage, at, older, newer).await else {
+            assert!(at > 0, "the projection reads rows");
+            return;
+        };
+        older.expect("the older event is projected or skipped");
+        let key = metadata_document_key(document_id).to_vec();
+        let stored = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key).await;
+        let record: MetadataRegistryRecord = decode(&stored.expect("the record")).unwrap();
+        assert_eq!(record.last_event_id, updated.event_id, "at call {at}");
+        let key = materialization_status_key(document_id).to_vec();
+        let status = read_value(&storage, MATERIALIZATION_STATUS_KEYSPACE, key).await;
+        let status: MaterializationStatusRecord = decode(&status.expect("a status")).unwrap();
+        assert_eq!(status.event_id, updated.event_id, "at call {at}");
     }
 }
 
@@ -1300,11 +1335,11 @@ fn received_create_projects() {
     // The graph lives, the registry holds no row yet.
     assert!(matches!(
         project.next(child(Ok::<_, GraphDeletedError>(false))),
-        Ok(Next::Call(IoCall::Child(_)))
+        Ok(Next::Call(IoCall::Read(_)))
     ));
     let message = author_message_read(&event);
-    let unregistered = Ok::<Option<MetadataRegistryRecord>, StorageReadError>(None);
-    assert_eq!(project.next(child(unregistered)), Ok(Next::Call(message)));
+    let unregistered = IoResult::Values(vec![None]);
+    assert_eq!(project.next(unregistered), Ok(Next::Call(message)));
     let lifecycle = read_row(
         DOCUMENT_LIFECYCLE_KEYSPACE,
         document_lifecycle_key(event.record.document_id),
@@ -1377,6 +1412,7 @@ fn deleted_graph_conflicts() {
     let mut commit = ProjectionCommitOperation {
         writes: aruna_core::storage_entries::registry_write_entries(&event.record).unwrap(),
         graph_iris: BTreeSet::from([event.record.graph_iri.clone()]),
+        held: Vec::new(),
         fence: WriteFence::default(),
     };
     assert_eq!(commit.transaction(), TransactionMode::Write);
