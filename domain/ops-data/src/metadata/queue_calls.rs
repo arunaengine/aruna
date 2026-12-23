@@ -9,8 +9,9 @@ use super::due_scan::{
     global_row,
 };
 use super::job_apply::{
-    JobStage, MaterializationJobOperation, MaterializedCreateEvent, OlderJobOperation, StagedJob,
-    graph_materialization_effect, materialization_failure_status, materialization_success_status,
+    JobStage, MaterializationJobOperation, MaterializedCreateEvent, OlderJobOperation,
+    StagedAnswer, StagedJob, StagedRaw, graph_materialization_effect,
+    materialization_failure_status, materialization_success_status,
 };
 use super::parked_requeue::{RequeueJobOperation, RequeueParkedOperation};
 use super::tests::create_event;
@@ -35,8 +36,8 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::{
     DeadLetterRecord, GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord,
-    MetadataBatch, MetadataEffect, MetadataError, MetadataEvent, MetadataEventRecord,
-    MetadataMaterializationRecord, MetadataRawRevision,
+    MetadataBatch, MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload,
+    MetadataEventRecord, MetadataMaterializationRecord, MetadataRawRevision,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::repository::link::{link_change_entry, schedule_drain};
@@ -948,8 +949,12 @@ fn staged_jobs(count: u64) -> Vec<StagedJob> {
             job_key,
             event: create_event(job.document_id, job.event_id, "staged"),
             job,
-            revision: None,
-            state_write: materialized(None).raw_state_write,
+            raw: StagedRaw::Known {
+                revision: None,
+                rebuild: false,
+                state_write: materialized(None).raw_state_write,
+            },
+            first: true,
             row: None,
             opens: false,
             captures: false,
@@ -1052,12 +1057,12 @@ fn set_leaves_documents() {
     let moved = Error::DocumentsMoved(vec![document(2)]);
     set.next(failed_commit(moved)).unwrap();
     assert_eq!(part_of(&set), (vec![1, 3, 4], vec![]));
-    let unread = Error::GraphsUnread(vec![document(4)]);
-    set.next(failed_commit(unread)).unwrap();
+    let alone = Error::DocumentsAlone(vec![document(4)]);
+    set.next(failed_commit(alone)).unwrap();
     assert_eq!(part_of(&set), (vec![1, 3], vec![]));
     let alone = set.next(child(Ok::<Opened, Error>(Vec::new())));
     let Ok(Next::Call(IoCall::Group(alone))) = alone else {
-        panic!("the unread document runs again, not {alone:?}");
+        panic!("the document runs again alone, not {alone:?}");
     };
     assert_eq!(alone.members.len(), 1);
     assert!(!set.mode.stages);
@@ -1101,7 +1106,7 @@ fn staged_commit_guards() {
             finished: Vec::new(),
             staged: staged.clone(),
         };
-        let mut commit = CommitFinishOperation::of_part(&part);
+        let mut commit = CommitFinishOperation::of_part(&part, GitNode::default());
         let Ok(Next::Call(IoCall::Effect(stage))) = commit.first() else {
             panic!("the graphs are staged first");
         };
@@ -1153,6 +1158,70 @@ fn staged_commit_guards() {
         let space = IRI_INDEX_KEYSPACE;
         assert_eq!(writes.iter().filter(|row| row.0 == space).count(), 1);
     }
+}
+
+// A merge brings the readers of its event, and the merged graph is its raw revision. A graph
+// without a raw revision is exported only for a Git snapshot.
+#[test]
+fn staged_job_asks() {
+    let mut job = staged_jobs(1).remove(0);
+    let kinds = |job: &StagedJob| -> Vec<&'static str> {
+        let changes = job.changes();
+        assert_eq!(changes.len(), job.asked().0);
+        changes.iter().map(MetadataEffect::kind).collect()
+    };
+    let (create, read) = ("create_crate", "iri_references");
+    assert_eq!(kinds(&job), [create, read]);
+    job.captures = true;
+    assert_eq!(kinds(&job), [create, "export_rocrate", read]);
+    job.captures = false;
+    job.raw = StagedRaw::Merge(RawStateCache::default());
+    job.event.payload = MetadataEventPayload::Checkpoint { snapshot: None };
+    let merge = [
+        "set_graph_policy",
+        "install_snapshot",
+        "export_rocrate",
+        read,
+    ];
+    assert_eq!(kinds(&job), merge);
+}
+
+// A merge whose readers were refused must not leave its quads in the commit that fails the job.
+#[test]
+fn half_refused_alone() {
+    let mut job = staged_jobs(1).remove(0);
+    let document_id = job.job.document_id;
+    job.raw = StagedRaw::Merge(RawStateCache::of(None));
+    let graph_iri = job.event.record.graph_iri.clone();
+    let export = MetadataEvent::RoCrateExportResult {
+        graph_iri: graph_iri.clone(),
+        jsonld: "{\"@context\": \"https://w3id.org/ro/crate/1.2/context\", \"@graph\": []}".into(),
+    };
+    let references = Vec::new();
+    let read = MetadataEvent::IriReferences { references };
+    let answered = |policy: &MetadataEvent, merge: &MetadataEvent| {
+        let answers = [policy, merge, &export, &read].map(MetadataEvent::clone);
+        job.clone()
+            .answered(answers.into(), (&GitNode::default(), 1))
+    };
+    let refused = MetadataEvent::Error {
+        graph_iri: Some(graph_iri.clone()),
+        error: MetadataError::InvalidInput("refused".into()),
+    };
+    let merged = MetadataEvent::BatchMerged {
+        graph_iri: graph_iri.clone(),
+        applied: true,
+    };
+    let policy = MetadataEvent::GraphPolicySet {
+        graph_iri: graph_iri.clone(),
+    };
+    let alone = StagedAnswer::Alone(document_id);
+    assert_eq!(answered(&refused, &merged), alone);
+    assert_eq!(answered(&policy, &refused), alone);
+    let failed = answered(&refused, &refused);
+    assert!(matches!(failed, StagedAnswer::Refused(_)), "{failed:?}");
+    let stored = answered(&policy, &merged);
+    assert!(matches!(stored, StagedAnswer::Graph(_)), "{stored:?}");
 }
 
 fn dead_letter(requeue_at_ms: u64) -> DeadLetterRecord {

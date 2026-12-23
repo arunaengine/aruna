@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::task::Poll;
 
 use aruna_core::document::DocumentReconcileResult;
 use aruna_core::effects::StorageEffect;
@@ -12,7 +13,10 @@ use aruna_core::keyspaces::{
     DOCUMENT_INDEX_KEYSPACE, LINK_CHANGE_KEYSPACE, PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE,
 };
 use aruna_core::metadata::api::{ExportMetadataResult, RoCrateExportView};
-use aruna_core::metadata::{GraphLifecycleRecord, MetadataQueryResults};
+use aruna_core::metadata::{
+    GraphLifecycleRecord, MetadataBatch, MetadataBatchSource, MetadataDot, MetadataQuadOp,
+    MetadataQueryResults,
+};
 use aruna_core::storage_entries::{
     create_projection_entries, graph_lifecycle_entry, metadata_document_key,
 };
@@ -23,7 +27,7 @@ use aruna_rdf_graph::{GraphHandle, GraphOptions};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::explore::{Scenario, assert_sound};
 use aruna_runner::testing::{
-    run_between, seed_open_access, test_context, write_entries, write_value,
+    run_between, seed_open_access, send_metadata_effect, test_context, write_entries, write_value,
 };
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
@@ -123,11 +127,16 @@ impl Node {
     }
 
     async fn work_off(&self, pass: impl Fn() -> Pass) {
-        for _ in 0..20 {
-            let pass = drive(pass(), &self.context).await;
-            if pass.expect("the pass ends") == 0 {
+        // A retry waits for its time, so the time passes only once nothing else is due.
+        let mut waited = false;
+        for _ in 0..40 {
+            let mut pass = pass();
+            pass.ahead_ms = if waited { LATER_MS } else { 0 };
+            let done = drive(pass, &self.context).await.expect("the pass ends");
+            if waited && done == 0 {
                 return;
             }
+            waited = done == 0;
         }
         panic!("the queue never empties");
     }
@@ -183,10 +192,11 @@ fn untimed(
     Some(((space, key), value))
 }
 
-/// One materialization run, as if every retry were due.
+/// One materialization run at a later time, when every retry is due.
 #[derive(Debug, PartialEq)]
 struct Pass {
     batch: MaterializationBatchOperation,
+    ahead_ms: u64,
 }
 
 impl Pass {
@@ -199,7 +209,8 @@ impl Pass {
             documents,
             ..batch.limits
         };
-        Self { batch }
+        let ahead_ms = LATER_MS;
+        Self { batch, ahead_ms }
     }
 
     /// Works off one set after another, so that every run makes the same calls.
@@ -224,7 +235,7 @@ impl Operation for Pass {
     type Error = MetadataMaterializationError;
 
     fn stamp(&mut self, now_ms: u64) {
-        self.batch.stamp(now_ms + LATER_MS);
+        self.batch.stamp(now_ms + self.ahead_ms);
     }
 
     fn first(&mut self) -> MaterializationTurn<usize> {
@@ -274,7 +285,32 @@ fn crate_payload(document_id: Ulid, name: &str) -> MetadataEventPayload {
     }
 }
 
-/// Random creates, replacements, broken crates, checkpoints and deletions of ten documents.
+/// A merge that lets the root of a document mention one thing more.
+fn mention(document_id: Ulid, turn: u64) -> MetadataEventPayload {
+    let graph_iri = MetadataRegistryRecord::graph_iri_for(document_id);
+    let (actor, counter) = ([turn as u8; 32], 1);
+    MetadataEventPayload::ApplyBatch {
+        batch: MetadataBatch {
+            ops: vec![MetadataQuadOp::Add {
+                subject: format!("<{graph_iri}>"),
+                predicate: "<http://schema.org/mentions>".to_string(),
+                object: format!("<https://example.org/{turn}>"),
+                dot: MetadataDot { actor, counter },
+            }],
+            graph_iri,
+            actor,
+            counter,
+            base_clock: craqle::VectorClock::default(),
+            timestamp_millis: 1,
+        },
+        authored: MetadataBatchSource::UpsertContextualEntity {
+            jsonld: "{}".to_string(),
+        },
+    }
+}
+
+/// Random creates, replacements, merges, broken crates, checkpoints and deletions of ten
+/// documents.
 fn random_changes(seed: u64) -> Vec<Change> {
     let mut random = seed;
     let mut changes = Vec::new();
@@ -306,6 +342,7 @@ fn random_changes(seed: u64) -> Vec<Change> {
                 event.payload = MetadataEventPayload::RoCrate { jsonld };
             }
             2 => event.payload = MetadataEventPayload::Checkpoint { snapshot: None },
+            3 | 4 if created.contains(&document_id) => event.payload = mention(document_id, turn),
             // Only a create scaffolds a document.
             3..=6 if !created.contains(&document_id) => {}
             _ => event.payload = crate_payload(document_id, &name),
@@ -331,7 +368,7 @@ fn documents_of(changes: &[Change]) -> Vec<Ulid> {
 // staged with its rows or changed ahead of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sets_match_single() {
-    let (mut deleted, mut failed) = (0, 0);
+    let (mut deleted, mut failed, mut merged) = (0, 0, 0);
     for seed in 1..=12 {
         let changes = random_changes(seed);
         let documents = documents_of(&changes);
@@ -359,6 +396,8 @@ async fn sets_match_single() {
         let ahead = ahead.left(&documents).await;
         set.assert_same(&ahead, &format!("seed {seed}, graphs ahead"));
         deleted += set.graphs.values().filter(|graph| graph.is_none()).count();
+        let mentions = |graph: &&String| graph.contains("https://example.org/");
+        merged += set.graphs.values().flatten().filter(mentions).count();
         failed += (set.rows.iter())
             .filter(|((space, _), _)| *space == MATERIALIZATION_STATUS_KEYSPACE)
             .map(|(_, value)| postcard::from_bytes::<Status>(value).unwrap())
@@ -366,8 +405,8 @@ async fn sets_match_single() {
             .count();
     }
     assert!(
-        deleted > 5 && failed > 5,
-        "{deleted} deleted, {failed} failed"
+        deleted > 5 && failed > 5 && merged > 5,
+        "{deleted} deleted, {failed} failed, {merged} merged"
     );
 }
 
@@ -460,6 +499,9 @@ async fn materializing_sees_deletion() {
         let race = async {
             node.receive(&racing).await;
             assert!(node.follow_up(&racing).await);
+            // Nobody prunes the graph again, so a commit after this must not bring it.
+            let pruned = drive(PruneGraphsOperation::new(), &node.context).await;
+            pruned.expect("the prune ends");
         };
         let pass = drive(Pass::new(true), &node.context);
         if run_between(&node.storage, at, pass, race).await.is_none() {
@@ -467,10 +509,6 @@ async fn materializing_sees_deletion() {
             break;
         }
         node.materialize(true).await;
-        // What a set committed before the deletion is left to the prune.
-        drive(PruneGraphsOperation::new(), &node.context)
-            .await
-            .expect("the prune");
         let left = node.left(&documents_of(&changes)).await;
         let built: Vec<_> = left.graphs.values().map(Option::is_some).collect();
         assert_eq!(built, [true, false, true], "call {at}");
@@ -636,6 +674,21 @@ async fn readers_follow_graph() {
     }
 }
 
+// The newest row by time may belong to an event with a lower id, as when the clocks of two holders
+// differ. The graph of the higher id must not open the document that this row closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn newest_row_decides() {
+    let mut changes = revisions(&[false, true, false]);
+    if let Change::Event(event) = &mut changes[1] {
+        event.event_id = Ulid::from_parts(2_000, 1);
+        event.record.last_event_id = event.event_id;
+    }
+    let (node, realm_id) = revised_node(&changes).await;
+    node.materialize(true).await;
+    assert!(!is_open(&node), "the newest row is private");
+    assert_eq!(open_names(&node, realm_id).await, [""; 0]);
+}
+
 // The row of a revision is stored, but the cache does not have it when the graph follows, as
 // when the projection stops in between. Nobody reads the new content under the old readers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -770,6 +823,44 @@ async fn faults_leave_sets() {
     assert_sound(&DocumentSet::new()).await;
 }
 
+/// Polls `run` at most `polls` times and drops it then; whether it ended before.
+async fn ends_within(run: impl Future, polls: usize) -> bool {
+    let mut run = std::pin::pin!(run);
+    let mut left = polls;
+    std::future::poll_fn(|cx| {
+        let Some(fewer) = left.checked_sub(1) else {
+            return Poll::Ready(false);
+        };
+        left = fewer;
+        run.as_mut().poll(cx).map(|_| true)
+    })
+    .await
+}
+
+// The run is gone after any of its polls, perhaps while its graphs are being staged on another
+// thread. Nothing of the set stays held, and the next runs leave what one run leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_run_resumes() {
+    let set = DocumentSet::new();
+    let documents = documents_of(&set.changes);
+    let run = async |polls: usize| {
+        let node = Node::new();
+        set.seed(&node.context).await;
+        let ended = ends_within(drive(Pass::new(true), &node.context), polls).await;
+        node.materialize(true).await;
+        (ended, node.left(&documents).await)
+    };
+    let (_, whole) = run(usize::MAX).await;
+    for polls in 0.. {
+        let (ended, left) = run(polls).await;
+        left.assert_same(&whole, &format!("{polls} polls"));
+        if ended {
+            assert!(polls > 10, "the run takes too few polls");
+            break;
+        }
+    }
+}
+
 /// The event the stored status of a document names.
 fn status_event(node: &Node, document_id: Ulid) -> Ulid {
     let (space, key) = status_read(document_id);
@@ -828,6 +919,35 @@ async fn broken_document_waits() {
     let documents = documents_of(&changes);
     let (healed, healthy) = (node.left(&documents).await, healthy.left(&documents).await);
     assert_eq!(healed.graphs, healthy.graphs);
+}
+
+// A graph is there although nothing of its document was finished, as after a run that changed the
+// graph ahead of its rows and stopped. The set leaves it out, and the document goes alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leftover_graph_replaced() {
+    let (changes, _) = three_documents();
+    let (node, healthy) = (Node::new(), Node::new());
+    for node in [&node, &healthy] {
+        node.receive(&changes).await;
+        assert!(node.follow_up(&changes).await);
+    }
+    let Change::Event(event) = &changes[1] else {
+        panic!("a revision is an event");
+    };
+    let mut leftover = event.clone();
+    leftover.payload = crate_payload(document(2), "leftover");
+    let apply = graph_materialization_effect(&leftover, None, false);
+    let applied = send_metadata_effect(&node.context, apply).await;
+    let applied_event = matches!(
+        applied,
+        Event::Metadata(MetadataEvent::ApplyRoCrateResult { .. })
+    );
+    assert!(applied_event, "{applied:?}");
+    node.materialize(true).await;
+    healthy.materialize(true).await;
+    let documents = documents_of(&changes);
+    let (left, healthy) = (node.left(&documents).await, healthy.left(&documents).await);
+    left.assert_same(&healthy, "with a leftover graph");
 }
 
 // The logged event of the document in the middle does not decode: the set finishes the other
