@@ -158,9 +158,10 @@ fn invalid(error: ConversionError) -> ApplyError {
 mod tests {
     use super::*;
     use crate::keyspaces::{DOCUMENT_LIFECYCLE_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE};
-    use crate::metadata::GraphLifecycleRecord;
-    use crate::storage_entries::graph_lifecycle_entry;
+    use crate::metadata::{GraphLifecycleRecord, MetadataBatchSource, MetadataEventPayload};
+    use crate::storage_entries::{create_event_entry, graph_lifecycle_entry};
     use crate::structs::identity::realm::RealmId;
+    use crate::testing::batch_payload;
 
     fn record(updated_at_ms: u64) -> MetadataRegistryRecord {
         let document_id = Ulid::from_parts(3, 3);
@@ -216,8 +217,25 @@ mod tests {
     }
 
     /// The entered record that was moved aside as private while `state` of its graph is stored
-    /// for `graph_event`, though its newest event opens the document to everybody.
+    /// for `graph_event`, though its newest event, a create or a change, opens the document.
     fn returned(graph_event: Ulid, state: MaterializationState) -> MetadataRegistryRecord {
+        let create = MetadataEventPayload::RoCrate {
+            jsonld: "{}".to_string(),
+        };
+        let change = batch_payload(MetadataBatchSource::ReplaceRoCrate {
+            jsonld: "{}".to_string(),
+        });
+        let [create, change] =
+            [create, change].map(|payload| returned_after(payload, graph_event, state));
+        assert_eq!(create, change);
+        create
+    }
+
+    fn returned_after(
+        payload: MetadataEventPayload,
+        graph_event: Ulid,
+        state: MaterializationState,
+    ) -> MetadataRegistryRecord {
         let open = record(7);
         let aside = MetadataRegistryRecord {
             public: false,
@@ -227,9 +245,7 @@ mod tests {
             event_id: open.last_event_id,
             user_id: crate::user::id::UserId::nil(open.realm_id),
             node_id: iroh::SecretKey::from_bytes(&[7; 32]).public(),
-            payload: crate::metadata::MetadataEventPayload::RoCrate {
-                jsonld: "{}".to_string(),
-            },
+            payload,
             occurred_at_ms: 1,
             record: open.clone(),
         };
@@ -241,8 +257,8 @@ mod tests {
         let lifecycle = crate::storage_entries::document_lifecycle_key(open.document_id);
         let graph = crate::storage_entries::graph_lifecycle_key(&open.graph_iri);
         let encoded = |bytes: Vec<u8>| Some(Value::from(bytes));
-        let [later, create] = logged_event_reads(open.document_id, open.last_event_id);
-        let rows = vec![
+        let (_, logged, value) = create_event_entry(&event).unwrap();
+        let mut rows = vec![
             (
                 (
                     DOCUMENT_INDEX_KEYSPACE,
@@ -259,9 +275,11 @@ mod tests {
                 ),
                 encoded(postcard::to_allocvec(&status).unwrap()),
             ),
-            (later, encoded(postcard::to_allocvec(&event).unwrap())),
-            (create, None),
         ];
+        for (space, key) in logged_event_reads(open.document_id, open.last_event_id) {
+            let value = (key == logged).then(|| value.clone());
+            rows.push(((space, key), value));
+        }
         let plan = EnterRecordsPlan {
             records: vec![aside],
         };
