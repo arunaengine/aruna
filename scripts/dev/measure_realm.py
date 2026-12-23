@@ -44,7 +44,7 @@ STOP_LAG = 12.0
 DRAIN_SECONDS = 45
 # Work that waits this long without any change stands still.
 STILL_SECONDS = 15
-CHECK_SECONDS = 60
+CHECK_SECONDS = 300
 MEMORY_KINDS = ("tmpfs", "ramfs")
 # Tells the free megabytes of the disk of a folder every second until its input ends.
 GUARD = """echo ready
