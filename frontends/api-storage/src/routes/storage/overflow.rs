@@ -71,7 +71,7 @@ pub struct BucketOverflowResponse {
     /// The last try to open a provider bucket, if it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<OpenFailureResponse>,
-    /// The provider buckets linked whole to the bucket.
+    /// The provider buckets linked whole to the bucket, oldest first.
     pub provider_buckets: Vec<ProviderBucketResponse>,
 }
 
@@ -89,9 +89,9 @@ pub struct ProviderBucketResponse {
     pub backend_id: String,
     /// Name of the bucket at the provider.
     pub bucket: String,
-    /// Files counted in it; deletes do not lower the number.
+    /// Files in it. While the bucket has limits, deletes do not lower the number.
     pub objects: u64,
-    /// Bytes of the counted files.
+    /// Bytes of these files.
     pub bytes: u64,
     /// New files go to this provider bucket.
     pub open: bool,
@@ -141,10 +141,12 @@ impl From<ProviderBucket> for ProviderBucketResponse {
 
 **Behavior**
 - `limits` is absent while the bucket has none; no further provider bucket opens then.
-- `provider_buckets` lists every provider bucket linked whole to the bucket. New files go to the
-  one with `open`; an overwrite stays in the provider bucket that holds the file.
-- `objects` and `bytes` are counted while the bucket has limits. Deletes do not lower them, so
-  they can be too high; the files are counted again before the next provider bucket opens.
+- `provider_buckets` lists every provider bucket linked whole to the bucket, oldest first, and is
+  empty without one. New files go to the one with `open`; an overwrite stays in the provider bucket
+  that holds the file.
+- While the bucket has limits, deletes do not lower `objects` and `bytes`, so they can be too high;
+  the files are counted again before the next provider bucket opens. Without limits this request
+  counts the files, which takes longer for a large bucket.
 - `failure` is present when the last try to open a provider bucket failed. New files go to the
   current one meanwhile, and the next try follows by itself.
 
@@ -200,16 +202,18 @@ pub async fn get_bucket_overflow(
 
 **Behavior**
 - When the provider bucket that takes new files reaches a limit, Aruna creates the next one and
-  new files go there. After `aruna-data` come `aruna-data-2`, `aruna-data-3` and so on.
+  new files go there. After `aruna-data` come `aruna-data-2`, `aruna-data-3` and so on; a name in
+  use is skipped.
 - Existing files stay where they are. An overwrite of a key stays in the provider bucket that
   holds its file. The bucket keeps its name, keys and versions on every interface.
-- Limits can be set on an existing bucket at any time and replace the stored ones whole. A bucket
-  that is already full gets its next provider bucket at once, and the answer names it.
+- Limits can be set on an existing bucket at any time and replace the stored ones whole. The first
+  ones count the files the bucket has, which takes longer for a large bucket. A bucket that is
+  already full gets its next provider bucket at once, and the answer names it.
 - If the provider refuses the next bucket, the limits are stored anyway and `failure` says why.
   Uploads never wait or fail for it: new files go to the current provider bucket and the next
   try follows by itself.
 - Deletes do not lower the counts, so they can be too high. The files are counted again before a
-  provider bucket opens, and none opens while enough room is left.
+  provider bucket opens, and none opens while a tenth of each limit is free.
 
 **Limits**
 - The limits are soft: files written while the next provider bucket opens still go to the current
@@ -252,10 +256,10 @@ pub async fn get_bucket_overflow(
                 ]
             })
         ),
-        (status = 400, description = "Malformed body, no limit or a limit of zero, or a bucket without a whole provider bucket on an enabled S3 storage without a fixed bucket", body = ErrorResponse),
+        (status = 400, description = "Malformed body, no limit or a limit of zero, or a bucket that is not linked whole to a provider bucket on an enabled S3 storage without a fixed bucket", body = ErrorResponse),
         (status = 403, description = "Token from another realm, or no WRITE on the group admin path", body = ErrorResponse),
-        (status = 404, description = "Bucket not found on this node, or no longer owned by the authorized group", body = ErrorResponse),
-        (status = 409, description = "`table_bucket`: the bucket is a table bucket; or the bucket's links changed during the save, or the group is being deleted", body = ErrorResponse)
+        (status = 404, description = "Bucket not found on this node", body = ErrorResponse),
+        (status = 409, description = "`table_bucket`: the bucket is a table bucket; or its provider buckets changed during the save, or the group is being deleted", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -293,7 +297,7 @@ pub async fn put_bucket_overflow(
     responses(
         (status = 204, description = "The bucket has no limits"),
         (status = 403, description = "Token from another realm, or no WRITE on the group admin path", body = ErrorResponse),
-        (status = 404, description = "Bucket not found on this node, or no longer owned by the authorized group", body = ErrorResponse),
+        (status = 404, description = "Bucket not found on this node", body = ErrorResponse),
         (status = 409, description = "`table_bucket`: the bucket is a table bucket; or the group is being deleted", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
