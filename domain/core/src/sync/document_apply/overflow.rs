@@ -21,7 +21,7 @@ use crate::document::{
 use crate::effects::{Effect, NetEffect};
 use crate::events::{Event, NetEvent};
 use crate::keyspaces::APPLIED_OPS_KEYSPACE;
-use crate::operation::Operation;
+use crate::operation::{Operation, TransactionMode};
 use crate::rows::values;
 use crate::structs::identity::realm::RealmId;
 use crate::structs::placement::record::PlacementRef;
@@ -69,6 +69,11 @@ enum Phase {
 impl Operation for ReplayOverflowOperation {
     type Output = ();
     type Error = ApplyError;
+
+    /// Runs only in a pass that holds the reconcile scope, which owns the sweep rows.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> ReplayNext {
         Ok(Next::Call(IoCall::Page {

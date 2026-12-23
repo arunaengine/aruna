@@ -1003,7 +1003,7 @@ fn forbidden_in_txn(call: &IoCall, mode: TransactionMode) -> Option<&'static str
 /// effect that takes a transaction id and names none; a snapshot takes only reads.
 fn in_mode(call: &mut IoCall, mode: TransactionMode) -> bool {
     let snapshot = match mode {
-        TransactionMode::None => return false,
+        TransactionMode::None | TransactionMode::Separate => return false,
         TransactionMode::Write => false,
         TransactionMode::ReadSnapshot | TransactionMode::UsageRebuild => true,
     };

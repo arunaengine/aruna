@@ -102,6 +102,11 @@ impl Operation for ReconcileTopicsOperation {
     type Output = DocumentReconcileResult;
     type Error = ApplyError;
 
+    /// The held scope owns the cursor and registry rows; every apply is a child transaction.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> PassNext {
         let plan = PendingWorkPlan {
             topics: std::mem::take(&mut self.topics),
