@@ -201,6 +201,7 @@ impl PutDefaultOperation {
                 let effect = BlobEffect::EnsureBucket {
                     backend: BackendRef::Group(self.backend_id),
                     bucket: bucket.clone(),
+                    unused: false,
                 };
                 self.checked = Some((bucket, None));
                 Ok(Next::Call(IoCall::blob(effect)))
@@ -652,7 +653,7 @@ mod tests {
 
         let write = operation.next(event(Event::blob(BlobEvent::BucketReady {
             created: true,
-            empty: true,
+            used: false,
         })));
         assert!(matches!(write, Ok(Next::Call(IoCall::Child(_)))));
         let (mut write, turn) = verified(&operation, &record);
@@ -685,7 +686,7 @@ mod tests {
         operation
             .next(event(Event::blob(BlobEvent::BucketReady {
                 created: false,
-                empty: true,
+                used: false,
             })))
             .unwrap();
         let (mut write, _) = verified(&operation, &record);

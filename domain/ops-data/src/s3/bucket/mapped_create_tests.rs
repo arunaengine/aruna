@@ -158,7 +158,7 @@ fn until_ensure_on(storage: Value) -> (Stepper, Effects) {
 fn rechecked(operation: &mut Stepper, txn_id: TxnId, storage: Value) -> Effects {
     let effects = operation.step(Event::blob(BlobEvent::BucketReady {
         created: true,
-        empty: true,
+        used: false,
     }));
     assert_eq!(
         effects.as_slice(),
@@ -181,6 +181,7 @@ fn links_provider_bucket() {
         [Effect::blob(BlobEffect::EnsureBucket {
             backend: BackendRef::Group(BACKEND),
             bucket: "team-a-x".to_string(),
+            unused: false,
         })]
     );
     rechecked(&mut operation, txn_id, storage());
@@ -316,6 +317,7 @@ fn fills_bucket_template() {
         [Effect::blob(BlobEffect::EnsureBucket {
             backend: BackendRef::Group(BACKEND),
             bucket: "aruna-spire-x".to_string(),
+            unused: false,
         })]
     );
 }

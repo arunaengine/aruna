@@ -514,6 +514,7 @@ impl OpenNextOperation {
         let ensure = BlobEffect::EnsureBucket {
             backend: BackendRef::Group(backend_id),
             bucket: name.clone(),
+            unused: true,
         };
         (self.number, self.name) = (number, name);
         self.call(OpenStep::Ensure, IoCall::blob(ensure))
@@ -523,7 +524,7 @@ impl OpenNextOperation {
         match event {
             BlobEvent::BucketReady {
                 created,
-                empty: true,
+                used: false,
             } => self.link(created),
             // Files in it belong to somebody else; an empty one may be left by a crash.
             BlobEvent::BucketReady { .. } => self.ensure_next(),

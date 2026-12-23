@@ -232,6 +232,7 @@ impl CreateBucketOperation {
         Ok(Next::Call(IoCall::blob(BlobEffect::EnsureBucket {
             backend: BackendRef::Group(backend_id),
             bucket,
+            unused: false,
         })))
     }
 

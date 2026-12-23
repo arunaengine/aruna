@@ -204,17 +204,29 @@ impl BlobHandler {
 
     /// Finds or creates a rule's bucket on a storage without a bucket, then proves that
     /// Aruna may write and delete there.
-    pub(super) async fn ensure_bucket(&self, backend: &BackendRef, bucket: &str) -> BlobEvent {
+    pub(super) async fn ensure_bucket(
+        &self,
+        backend: &BackendRef,
+        bucket: &str,
+        unused: bool,
+    ) -> BlobEvent {
         let (backend_id, config) = match self.split_config(backend) {
             Ok(found) => found,
             Err(error) => return BlobEvent::Error(error),
         };
         let (service, limit) = (&config.service_config, self.io_timeout());
-        let ensured = s3::ensure_bucket(service, bucket, &self.egress, limit).await;
-        let (created, empty) = match ensured {
-            Ok(found) => found,
+        let created = match s3::ensure_bucket(service, bucket, &self.egress, limit).await {
+            Ok(created) => created,
             Err(error) => return BlobEvent::Error(error),
         };
+        // Files in it belong to somebody else, so not even a test write goes there.
+        if unused && !created {
+            match s3::is_used(service, bucket, &self.egress, limit).await {
+                Ok(false) => {}
+                Ok(used) => return BlobEvent::BucketReady { created, used },
+                Err(error) => return BlobEvent::Error(error),
+            }
+        }
         let operator = match self
             .registry
             .operator_for(backend, &config.root, bucket, &self.egress)
@@ -223,7 +235,10 @@ impl BlobHandler {
             Err(error) => return BlobEvent::Error(error),
         };
         match probe(&operator, backend_id, "bucket", bucket).await {
-            Ok(()) => BlobEvent::BucketReady { created, empty },
+            Ok(()) => BlobEvent::BucketReady {
+                created,
+                used: false,
+            },
             // A found bucket that refuses the test write belongs to somebody else.
             Err(BlobError::WriteError(reason)) if !created => {
                 BlobEvent::Error(BlobError::MakeBucketError(reason))

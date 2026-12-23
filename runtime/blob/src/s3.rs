@@ -616,15 +616,15 @@ pub fn multipart_etag(etags: &[(u16, String)]) -> Option<String> {
     Some(format!("{}-{}", hex::encode(digest.0), etags.len()))
 }
 
-/// Finds `bucket` on a tenant S3 storage or creates it in the storage's region; answers whether
-/// Aruna created it and whether the whole bucket is empty. A storage that never answers fails after `limit`, since a schedule waits.
+/// Finds `bucket` on a tenant S3 storage or creates it in the storage's region; `true` when
+/// Aruna created it. A storage that never answers fails after `limit`, since a schedule waits.
 /// A name the storage refuses, as one of another account, answers `MakeBucketError`.
 pub async fn ensure_bucket(
     config: &HashMap<String, String>,
     bucket: &str,
     guard: &EgressGuard,
     limit: Duration,
-) -> Result<(bool, bool), BlobError> {
+) -> Result<bool, BlobError> {
     let client = config_client(config, Transport::Screened(guard))?;
     let ensured = timeout(limit, find_or_create(&client, config, bucket)).await;
     ensured.unwrap_or_else(|_| {
@@ -637,9 +637,9 @@ async fn find_or_create(
     client: &Client,
     config: &HashMap<String, String>,
     bucket: &str,
-) -> Result<(bool, bool), BlobError> {
+) -> Result<bool, BlobError> {
     if head_bucket(client, bucket).await? {
-        return Ok((false, is_empty(client, bucket).await));
+        return Ok(false);
     }
     let region = s3_region(config, environment_variable).unwrap_or_default();
     let mut request = client.create_bucket().bucket(bucket);
@@ -651,11 +651,9 @@ async fn find_or_create(
         );
     }
     match request.send().boxed().await {
-        Ok(_) => Ok((true, true)),
+        Ok(_) => Ok(true),
         Err(error) => match error.as_service_error() {
-            Some(service) if service.is_bucket_already_owned_by_you() => {
-                Ok((false, is_empty(client, bucket).await))
-            }
+            Some(service) if service.is_bucket_already_owned_by_you() => Ok(false),
             Some(service) if service.is_bucket_already_exists() => Err(BlobError::MakeBucketError(
                 format!("The bucket name `{bucket}` is taken by another account."),
             )),
@@ -664,11 +662,19 @@ async fn find_or_create(
     }
 }
 
-/// Whether the whole bucket holds no object; one the key may not list counts as used.
-async fn is_empty(client: &Client, bucket: &str) -> bool {
+/// Whether `bucket` holds any object, also outside the root of the storage. One that does not
+/// answer the listing within `limit`, or refuses it, counts as used.
+pub async fn is_used(
+    config: &HashMap<String, String>,
+    bucket: &str,
+    guard: &EgressGuard,
+    limit: Duration,
+) -> Result<bool, BlobError> {
+    let client = config_client(config, Transport::Screened(guard))?;
     let list = client.list_objects_v2().bucket(bucket).max_keys(1);
-    let listed = list.send().boxed().await;
-    listed.is_ok_and(|listed| listed.contents().is_empty())
+    let listed = timeout(limit, list.send().boxed()).await;
+    let empty = listed.is_ok_and(|listed| listed.is_ok_and(|page| page.contents().is_empty()));
+    Ok(!empty)
 }
 
 /// Whether `bucket` exists; nothing is created.
@@ -1005,14 +1011,14 @@ mod tests {
         let guard = EgressGuard::new(aruna_core::egress::EgressPolicy::loopback()).unwrap();
         let listing = |files: &str| format!("<ListBucketResult>{files}</ListBucketResult>");
         let file = "<Contents><Key>backups/data</Key><Size>1</Size></Contents>";
-        for (body, empty) in [
-            (listing(""), true),
-            (listing(file), false),
-            ("no listing".to_string(), false),
+        for (body, used) in [
+            (listing(""), false),
+            (listing(file), true),
+            ("no listing".to_string(), true),
         ] {
             let config = endpoint_config(serving("200 OK", body.clone()).await);
-            let ensured = ensure_bucket(&config, "lab-2", &guard, TIMEOUT).await;
-            assert_eq!(ensured, Ok((false, empty)), "{body}");
+            let found = is_used(&config, "lab-2", &guard, TIMEOUT).await;
+            assert_eq!(found, Ok(used), "{body}");
         }
     }
 

@@ -191,7 +191,7 @@ fn notes_rule_bucket() {
 
     let effects = operation.step(Event::blob(BlobEvent::BucketReady {
         created: false,
-        empty: true,
+        used: false,
     }));
     assert!(matches!(
         effects.as_slice(),
@@ -244,7 +244,7 @@ fn keeps_created_state() {
     let (mut operation, _) = on_split(input("lab-raw/2024/", "imported/"), &record);
     operation.step(Event::blob(BlobEvent::BucketReady {
         created: false,
-        empty: true,
+        used: false,
     }));
     operation.step(Event::Storage(StorageEvent::TransactionStarted {
         txn_id: TxnId::default(),

@@ -280,6 +280,7 @@ impl CreateImportOperation {
         let ensure = Effect::blob(BlobEffect::EnsureBucket {
             backend: BackendRef::Group(backend_id),
             bucket,
+            unused: false,
         });
         Ok(Next::Call(ensure.into()))
     }

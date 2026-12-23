@@ -138,7 +138,11 @@ impl World {
 
     async fn answer(&mut self, effect: BlobEffect) -> BlobEvent {
         match effect {
-            BlobEffect::EnsureBucket { bucket, .. } => {
+            BlobEffect::EnsureBucket {
+                bucket,
+                unused: true,
+                ..
+            } => {
                 self.asked.push(bucket.clone());
                 for (key_space, key, value) in std::mem::take(&mut self.meanwhile) {
                     self.change(key_space, key, value).await;
@@ -154,8 +158,8 @@ impl World {
                 }
                 let created = !self.provider.contains_key(&bucket);
                 self.provider.entry(bucket.clone()).or_default();
-                let empty = self.provider.get(&bucket) == Some(&0);
-                BlobEvent::BucketReady { created, empty }
+                let used = self.provider.get(&bucket) != Some(&0);
+                BlobEvent::BucketReady { created, used }
             }
             other => panic!("unexpected blob effect: {other:?}"),
         }
