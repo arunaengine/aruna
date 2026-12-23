@@ -46,9 +46,6 @@ impl GraphHandle {
         if let MetadataEffect::DeleteGraph { graph_iri } = &effect {
             self.inner.visibility.remove_graph(graph_iri);
         }
-        if let MetadataEffect::StoreRegistry { records, .. } = &effect {
-            self.warn_unprojected(records).await;
-        }
         self.run_store(effect).await
     }
 
@@ -979,16 +976,14 @@ fn handle_effect(
         | MetadataEffect::CacheGeneration
         | MetadataEffect::CacheRecords { .. }
         | MetadataEffect::UncacheRecord { .. }
-        | MetadataEffect::CachedGroup { .. }
         | MetadataEffect::QueryCacheGet { .. }
         | MetadataEffect::QueryCachePut { .. }
         | MetadataEffect::QueryCacheStamp
         | MetadataEffect::DeletionMark { .. }
         | MetadataEffect::MarkDeletion { .. }
         | MetadataEffect::ForgetGraph { .. }
-        | MetadataEffect::RegistrySnapshot
-        | MetadataEffect::StoreRegistry { .. }
-        | MetadataEffect::RefreshLifecycle { .. }
+        | MetadataEffect::RecordCounts
+        | MetadataEffect::KeepCounts { .. }
         | MetadataEffect::QueryScope { .. }
         | MetadataEffect::SearchScope { .. }
         | MetadataEffect::DescribeHits { .. }
