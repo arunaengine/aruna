@@ -2,6 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeMap;
+
 use super::*;
 
 const TTL: Duration = Duration::from_secs(30);
@@ -182,286 +184,59 @@ fn ttl_expires_entry() {
     assert_eq!(cache.get(&key(1), stamp, now + TTL), None);
 }
 
-fn record(document_path: &str) -> MetadataRegistryRecord {
-    aruna_core::testing::registry_record(document_path)
-}
-
-fn filled(records: Vec<MetadataRegistryRecord>) -> VisibilityCache {
-    let cache = VisibilityCache::new();
-    assert!(cache.store_fill(records, Vec::new(), cache.current_generation()));
-    cache
-}
-
-// The registry snapshot while it is fresh.
-fn fresh(cache: &VisibilityCache) -> Option<Arc<Vec<MetadataRegistryRecord>>> {
-    let (records, fresh) = cache.registry_records_any()?;
-    fresh.then_some(records)
-}
-
 // The deletion state of a graph while it is fresh.
 fn deleted(cache: &VisibilityCache, graph_iri: &str) -> Option<bool> {
     let (deleted, fresh) = cache.lifecycle_deleted_any(graph_iri)?;
     fresh.then_some(deleted)
 }
 
+// Every change of a record or a deletion state ends the query results from before it.
 #[test]
-fn upsert_replaces_existing() {
-    let mut existing = record("datasets/a");
-    let cache = filled(vec![existing.clone()]);
-    existing.public = false;
-    existing.updated_at_ms = 42;
-    let added = record("datasets/b");
-    cache.upsert_at(&[existing.clone(), added.clone()], None);
-
-    let records = fresh(&cache).expect("cache entry");
-    assert_eq!(records.len(), 2);
-    let updated = (records.iter())
-        .find(|record| record.document_id == existing.document_id)
-        .expect("updated record");
-    assert!(!updated.public);
-    assert_eq!(updated.updated_at_ms, 42);
-    assert!(
-        records
-            .iter()
-            .any(|record| record.document_id == added.document_id)
-    );
-}
-
-#[test]
-fn upsert_discards_cache() {
-    let records = (0..REGISTRY_CANDIDATE_LIMIT)
-        .map(|index| record(&format!("datasets/{index}")))
-        .collect();
-    let cache = filled(records);
-    cache.upsert_at(&[record("datasets/overflow")], None);
-    assert!(fresh(&cache).is_none());
-}
-
-#[test]
-fn upsert_filled_cache() {
+fn changes_advance_generation() {
     let cache = VisibilityCache::new();
-    cache.upsert_at(&[record("datasets/a")], None);
-    assert!(fresh(&cache).is_none());
-}
-
-#[test]
-fn stale_cache_callback() {
-    let raced = record("datasets/race");
-    let cache = filled(vec![raced.clone()]);
-    let generation = cache.current_generation();
-    cache.remove_registry_record(raced.document_id);
-    cache.upsert_at(std::slice::from_ref(&raced), Some(generation));
-    assert!(fresh(&cache).is_some_and(|records| records.is_empty()));
-}
-
-// A change of another document moves the generation. The document that became private meanwhile
-// must still lose its readers in the cache, and an equally old row must not take new ones away.
-#[test]
-fn late_row_counts() {
-    let open = record("datasets/late");
-    let cache = filled(vec![open.clone()]);
-    let generation = cache.current_generation();
-    cache.upsert_at(&[record("datasets/other")], None);
-    let closed = MetadataRegistryRecord {
-        public: !open.public,
-        updated_at_ms: open.updated_at_ms + 1,
-        ..open.clone()
+    let mut last = cache.current_generation();
+    let mut advanced = |cache: &VisibilityCache| {
+        let now = cache.current_generation();
+        std::mem::replace(&mut last, now) < now
     };
-    cache.upsert_at(std::slice::from_ref(&closed), Some(generation));
-    let stored = |cache: &VisibilityCache| {
-        let records = fresh(cache).expect("cache entry");
-        let document_id = open.document_id;
-        let record = records
-            .iter()
-            .find(|record| record.document_id == document_id);
-        record.expect("the document").public
-    };
-    assert_eq!(stored(&cache), closed.public);
-    let held = MetadataRegistryRecord {
-        public: open.public,
-        ..closed.clone()
-    };
-    cache.upsert_at(&[held], Some(generation));
-    assert_eq!(stored(&cache), closed.public);
+    cache.records_changed();
+    assert!(advanced(&cache));
+    cache.store_lifecycle_deleted("graph".to_string(), true);
+    assert!(advanced(&cache));
+    cache.remove_graph("graph");
+    assert!(advanced(&cache));
+    assert_eq!(deleted(&cache, "graph"), None);
 }
 
 #[test]
-fn remove_drop_records() {
-    let by_document = record("datasets/a");
-    let by_graph = record("datasets/b");
-    let kept = record("datasets/c");
-    let cache = filled(vec![by_document.clone(), by_graph.clone(), kept.clone()]);
-    cache.remove_registry_record(by_document.document_id);
-    cache.remove_graph(&by_graph.graph_iri);
-
-    let records = fresh(&cache).expect("cache entry");
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].document_id, kept.document_id);
-}
-
-#[test]
-fn group_snapshots_scoped() {
-    let (group_a, group_b) = (Ulid::generate(), Ulid::generate());
-    let mut record_a = record("datasets/a");
-    record_a.group_id = group_a;
-    let mut record_b = record("datasets/b");
-    record_b.group_id = group_b;
-    let cache = filled(vec![record_a.clone(), record_b.clone()]);
-
-    let (listed_a, fresh) = cache.records_group_any(group_a).expect("group A snapshot");
-    assert!(fresh);
-    assert_eq!(listed_a.as_ref(), &vec![record_a.clone()]);
-
-    let mut added_b = record("datasets/b2");
-    added_b.group_id = group_b;
-    cache.upsert_at(std::slice::from_ref(&added_b), None);
-    let (listed_again, _) = cache.records_group_any(group_a).expect("group A snapshot");
-    assert!(Arc::ptr_eq(&listed_a, &listed_again));
-
-    let mut added_a = record("datasets/a2");
-    added_a.group_id = group_a;
-    cache.upsert_at(std::slice::from_ref(&added_a), None);
-    let (listed_after, _) = cache.records_group_any(group_a).expect("group A snapshot");
-    assert_eq!(listed_after.len(), 2);
-    assert!(!Arc::ptr_eq(&listed_a, &listed_after));
-}
-
-#[test]
-fn upsert_not_extend() {
-    let cache = filled(vec![record("datasets/a")]);
+fn deletion_states_expire() {
+    let cache = VisibilityCache::new();
+    cache.store_lifecycle_deleted("graph".to_string(), true);
+    assert_eq!(deleted(&cache, "graph"), Some(true));
     cache.expire_now();
-    cache.upsert_at(&[record("datasets/b")], None);
-    assert!(fresh(&cache).is_none());
+    assert_eq!(deleted(&cache, "graph"), None);
+    let stale = cache.lifecycle_deleted_any("graph");
+    assert_eq!(stale, Some((true, false)), "an old mark still tells");
+    for index in 0..=DELETED_KEPT {
+        cache.store_lifecycle_deleted(format!("graph {index}"), false);
+    }
+    assert_eq!(locked(&cache.lifecycle_deleted).len(), DELETED_KEPT);
 }
 
+// The counts of a long scan are kept longer than those of a short one.
 #[test]
-fn lifecycle_entry_removal() {
+fn counts_rest_longer() {
     let cache = VisibilityCache::new();
-    cache.store_lifecycle_deleted("urn:graph:a".to_string(), false);
-    assert_eq!(deleted(&cache, "urn:graph:a"), Some(false));
-    cache.remove_graph("urn:graph:a");
-    assert_eq!(deleted(&cache, "urn:graph:a"), None);
-}
-
-#[test]
-fn store_prunes_expired() {
-    let cache = VisibilityCache::new();
-    cache.store_lifecycle_deleted("urn:graph:old".to_string(), false);
+    assert_eq!(cache.kept_counts(), None);
+    let counts = Arc::new(RecordCounts::default());
+    let rests = [Duration::ZERO, Duration::from_secs(60)].map(|took| {
+        cache.keep_counts(counts.clone(), took);
+        assert_eq!(cache.kept_counts(), Some((counts.clone(), true)));
+        let kept = locked(&cache.counts);
+        kept.as_ref()
+            .map(|(_, expires_at)| expires_at.duration_since(Instant::now()))
+    });
+    assert!(rests[0] < rests[1]);
     cache.expire_now();
-    cache.store_lifecycle_deleted("urn:graph:new".to_string(), false);
-    assert_eq!(cache.lifecycle_deleted_any("urn:graph:old"), None);
-    assert_eq!(deleted(&cache, "urn:graph:new"), Some(false));
-}
-
-#[test]
-fn refresh_keeps_tombstone() {
-    let cache = VisibilityCache::new();
-    let old = (0..REGISTRY_CANDIDATE_LIMIT)
-        .map(|index| (format!("urn:graph:old:{index}"), false))
-        .collect();
-    assert!(cache.refresh_if_current(old, cache.current_generation()));
-    let tombstone = vec![("urn:graph:deleted".to_string(), true)];
-    assert!(cache.refresh_if_current(tombstone, cache.current_generation()));
-    assert_eq!(deleted(&cache, "urn:graph:deleted"), Some(true));
-    assert_eq!(
-        locked(&cache.lifecycle_deleted).len(),
-        REGISTRY_CANDIDATE_LIMIT
-    );
-}
-
-#[test]
-fn eviction_keeps_tombstone() {
-    let gone = record("datasets/deleted");
-    let cache = VisibilityCache::new();
-    cache.store_lifecycle_deleted(gone.graph_iri.clone(), true);
-    let current = (0..REGISTRY_CANDIDATE_LIMIT)
-        .map(|index| (format!("urn:graph:current:{index}"), false))
-        .collect();
-    assert!(cache.refresh_if_current(current, cache.current_generation()));
-    assert!(cache.lifecycle_deleted_any(&gone.graph_iri).is_none());
-}
-
-#[test]
-fn expired_entry_served() {
-    let kept = record("datasets/a");
-    let cache = filled(vec![kept.clone()]);
-    cache.expire_now();
-    assert!(fresh(&cache).is_none());
-    let (records, is_fresh) = cache.registry_records_any().expect("stale entry kept");
-    assert!(!is_fresh);
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].document_id, kept.document_id);
-    assert!(cache.store_fill(vec![kept], Vec::new(), cache.current_generation()));
-    assert!(fresh(&cache).is_some());
-}
-
-#[test]
-fn fill_preserves_upsert() {
-    let mut stale = record("datasets/a");
-    let cache = filled(vec![stale.clone()]);
-    let fill_generation = cache.current_generation();
-    let mut updated = stale.clone();
-    updated.public = false;
-    updated.updated_at_ms = 42;
-    cache.upsert_at(std::slice::from_ref(&updated), None);
-
-    stale.updated_at_ms = 1;
-    assert!(!cache.store_fill(vec![stale], Vec::new(), fill_generation));
-    let records = fresh(&cache).expect("cache entry");
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].document_id, updated.document_id);
-    assert!(!records[0].public);
-    assert_eq!(records[0].updated_at_ms, 42);
-}
-
-#[test]
-fn fill_preserves_removal() {
-    let removed = record("datasets/removed");
-    let kept = record("datasets/kept");
-    let cache = filled(vec![removed.clone(), kept.clone()]);
-    let fill_generation = cache.current_generation();
-    cache.remove_registry_record(removed.document_id);
-
-    let refill = vec![removed.clone(), kept.clone()];
-    assert!(!cache.store_fill(refill, Vec::new(), fill_generation));
-    let records = fresh(&cache).expect("cache entry");
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].document_id, kept.document_id);
-}
-
-#[test]
-fn fill_preserves_tombstone() {
-    let gone = record("datasets/deleted");
-    let cache = filled(vec![gone.clone()]);
-    let fill_generation = cache.current_generation();
-    cache.store_lifecycle_deleted(gone.graph_iri.clone(), true);
-
-    let states = vec![(gone.graph_iri.clone(), false)];
-    assert!(!cache.store_fill(vec![gone.clone()], states, fill_generation));
-    assert_eq!(deleted(&cache, &gone.graph_iri), Some(true));
-}
-
-#[test]
-fn rejected_cold_group() {
-    let group_a = Ulid::generate();
-    let mut record_a = record("datasets/a");
-    record_a.group_id = group_a;
-    let cache = VisibilityCache::new();
-    let fill_generation = cache.current_generation();
-    cache.advance_generation();
-    let records = vec![record_a, record("datasets/b")];
-    assert!(!cache.store_fill(records, Vec::new(), fill_generation));
-    assert!(cache.records_group_any(group_a).is_none());
-}
-
-#[test]
-fn expired_lifecycle_entry() {
-    let cache = VisibilityCache::new();
-    cache.store_lifecycle_deleted("urn:graph:a".to_string(), true);
-    cache.expire_now();
-    assert_eq!(deleted(&cache, "urn:graph:a"), None);
-    assert_eq!(
-        cache.lifecycle_deleted_any("urn:graph:a"),
-        Some((true, false))
-    );
+    assert_eq!(cache.kept_counts(), Some((counts, false)));
 }

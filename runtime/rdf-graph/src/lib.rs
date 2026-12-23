@@ -29,6 +29,7 @@ pub mod merge;
 mod persist;
 mod profiles;
 pub mod read;
+mod record_gate;
 mod run;
 mod scope_reads;
 pub mod shacl;
@@ -106,7 +107,7 @@ struct GraphInner {
     profiles: crate::profiles::ProfileCache,
     /// Striped holds that serialize this node's writes to one document.
     document_holds: [Arc<tokio::sync::Mutex<()>>; DOCUMENT_HOLDS],
-    /// The registry snapshot and graph deletion states the read paths decide visibility from.
+    /// The graph deletion states, the kept counts and the generation of the registry records.
     visibility: Arc<crate::caches::VisibilityCache>,
     /// SPARQL results by caller scope.
     queries: Arc<crate::caches::QueryCache>,
@@ -412,17 +413,9 @@ mod tests {
     use aruna_core::errors::StorageError;
     use aruna_core::events::Event;
     use aruna_core::handle::TransactionOwner;
-    use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
     use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
     use craqle::CraqlePersistMode;
     use std::pin::Pin;
-
-    const CRATE: &str = r#"{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
-        {"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
-         "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"}, "about": {"@id": "ROOT"}},
-        {"@id": "ROOT", "@type": "Dataset", "name": "A", "description": "B",
-         "datePublished": "2026-12-23",
-         "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"}}]}"#;
 
     fn node_id(seed: u8) -> NodeId {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
@@ -430,7 +423,7 @@ mod tests {
 
     /// The storage of a node that has only its database.
     #[derive(Debug)]
-    struct Port(Database);
+    pub(crate) struct Port(pub(crate) Database);
 
     type Answer<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -567,48 +560,6 @@ mod tests {
             .flush_persistence()
             .await
             .expect("graph persistence flushes");
-    }
-
-    // The rows a set announces are in the cache once it is published. When one of its documents was
-    // refused, only the database knows which rows came with it.
-    #[tokio::test]
-    async fn refusal_drops_registry() {
-        use aruna_core::metadata::{
-            ApplyRoCrateRequest, MetadataEffect, MetadataEvent, MetadataRequestDurability,
-        };
-        let dir = tempfile::tempdir().expect("node dir");
-        let graph = GraphHandle::open(dir.path(), node_id(2), None, port(), memory_options())
-            .expect("graph store opens");
-        let old = aruna_core::testing::registry_record("datasets/a");
-        let new = MetadataRegistryRecord {
-            public: !old.public,
-            updated_at_ms: old.updated_at_ms + 1,
-            ..old.clone()
-        };
-        let visibility = &graph.inner.visibility;
-        for (jsonld, shown) in [("{}", None), (CRATE, Some(new.public))] {
-            let generation = visibility.current_generation();
-            assert!(visibility.store_fill(vec![old.clone()], Vec::new(), generation));
-            let request = ApplyRoCrateRequest {
-                graph_iri: new.graph_iri.clone(),
-                jsonld: jsonld.replace("ROOT", &new.graph_iri),
-                policy: MetadataGraphPolicy {
-                    public: new.public,
-                    permission_paths: vec![new.permission_path.clone()],
-                },
-                durability: MetadataRequestDurability::WalAlreadyDurable,
-                deterministic_actor: None,
-            };
-            let change = MetadataEffect::ApplyRoCrate { request };
-            let staged = graph.stage(vec![change], vec![new.clone()]).await;
-            let staged = staged.map_err(|(_, error)| error).expect("the set stages");
-            let refused = matches!(staged.answers[..], [MetadataEvent::Error { .. }]);
-            assert_eq!(refused, shown.is_none(), "{:?}", staged.answers);
-            staged.txn.commit().expect("the set commits");
-            staged.part.publish();
-            let records = visibility.registry_records_any();
-            assert_eq!(records.map(|(records, _)| records[0].public), shown);
-        }
     }
 
     fn persist_mode_of(graph: &GraphHandle) -> CraqlePersistMode {
