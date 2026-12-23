@@ -7,6 +7,7 @@ use serde::de::DeserializeOwned;
 
 use crate::calls::{IoCall, IoError, IoResult, Next};
 use crate::operation::{Operation, TransactionMode};
+use crate::row_plan::{PlanOperation, PlanRows, PlanStop, Planned, RowPlan};
 use crate::types::{Key, KeySpace, Value};
 
 /// Settles rows a worker read, in one write transaction: each goes, or its replacement is
@@ -106,6 +107,47 @@ impl SettleRowsOperation {
         }
         self.step = SettleStep::Delete(writes);
         Next::Call(IoCall::Delete(deletes))
+    }
+}
+
+/// One change that rests on rows read before: in one write transaction it makes all its deletes
+/// and writes, only while every `held` row still holds the value that was read. Answers whether
+/// it made them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HeldChange {
+    pub held: Vec<(KeySpace, Key, Option<Value>)>,
+    pub deletes: Vec<(KeySpace, Key)>,
+    pub writes: Vec<(KeySpace, Key, Value)>,
+}
+
+impl RowPlan for HeldChange {
+    type Output = bool;
+    type Error = IoError;
+
+    fn plan(&self, rows: &mut PlanRows) -> Result<Planned<bool>, PlanStop<IoError>> {
+        for (space, key, _) in &self.held {
+            rows.want(space, key.clone());
+        }
+        for (space, key, value) in &self.held {
+            if rows.read(space, key.clone())? != *value {
+                return Ok(Planned::output(false));
+            }
+        }
+        let (deletes, writes) = (self.deletes.clone(), self.writes.clone());
+        Ok(Planned::changes(true, deletes, writes))
+    }
+
+    fn conflict_retries() -> u32 {
+        3
+    }
+}
+
+impl HeldChange {
+    /// Runs as a child that reruns after a lost conflict; answered by `child::<bool, IoError>`.
+    pub fn into_call(self) -> IoCall {
+        let seed = self.held.first().map(|(_, key, _)| key.to_vec());
+        let build = move || PlanOperation::new(self.clone());
+        IoCall::retry_with(build, &seed.unwrap_or_default())
     }
 }
 
@@ -347,5 +389,25 @@ mod tests {
             Ok(Next::Call(IoCall::Write(writes)))
         );
         assert_eq!(settle.next(IoResult::Done), Ok(Next::Done(())));
+    }
+
+    // The change is made whole while every row it rests on is unchanged, and not at all after.
+    #[test]
+    fn held_change_whole() {
+        let change = HeldChange {
+            held: vec![("rows", key("a"), Some(key("1"))), ("rows", key("b"), None)],
+            deletes: vec![("rows", key("a"))],
+            writes: vec![("rows", key("c"), key("2"))],
+        };
+        let plan = |b: Option<Value>| {
+            let known = [
+                (("rows", key("a")), Some(key("1"))),
+                (("rows", key("b")), b),
+            ];
+            change.plan(&mut PlanRows::with_rows(known, 0))
+        };
+        let (deletes, writes) = (change.deletes.clone(), change.writes.clone());
+        assert_eq!(plan(None), Ok(Planned::changes(true, deletes, writes)));
+        assert_eq!(plan(Some(key("new"))), Ok(Planned::output(false)));
     }
 }
