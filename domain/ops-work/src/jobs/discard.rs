@@ -12,7 +12,7 @@ use aruna_core::keyspaces::{
     WITNESS_DEADLINE_KEYSPACE,
 };
 use aruna_core::node::state::{DISCARD_KEY, LAST_CONTACT_KEY};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::identity::RETENTION_MS;
 use aruna_core::structs::execution::job::local::{JobError, JobRecord};
 use aruna_core::types::{Key, KeySpace, Value};
@@ -214,6 +214,11 @@ fn failed(error: impl std::fmt::Display) -> DiscardError {
 impl Operation for DiscardOperation {
     type Output = Option<DiscardReason>;
     type Error = DiscardError;
+
+    /// Runs alone when the node starts, under the start fence and before any job work.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

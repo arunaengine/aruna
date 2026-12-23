@@ -111,6 +111,11 @@ impl Operation for PruneJournal {
     type Output = usize;
     type Error = StoreError;
 
+    /// A kept row goes by its time alone, and no event gets a time that old again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<usize>, StoreError> {
         Ok(Next::Call(Self::kept_page()))
     }

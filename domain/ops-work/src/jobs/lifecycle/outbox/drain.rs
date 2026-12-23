@@ -101,6 +101,11 @@ impl Operation for DrainOutboxOperation {
     type Output = bool;
     type Error = LifecycleError;
 
+    /// Only the drain moves the cursor; an entry changes only while it is the one read.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }

@@ -9,7 +9,7 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::WORKFLOW_CRATE_KEYSPACE;
 use aruna_core::metadata::AuthToken;
 use aruna_core::metadata::api::CreateDocumentPayload;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::workflow_run::{
     RunFile, RunState, WorkflowRunRecord, WorkflowTaskRecord, run_key,
 };
@@ -274,6 +274,11 @@ type WriteNext = Result<Next<WorkflowRunRecord>, CatalogError>;
 impl Operation for WriteProvenanceOperation {
     type Output = WorkflowRunRecord;
     type Error = CatalogError;
+
+    /// An ended run keeps its record, so each finalize builds the same crate for the row.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> WriteNext {
         Ok(Next::Call(super::read_run(self.run_id)))

@@ -427,6 +427,11 @@ impl Operation for DepartureStateOperation {
     type Output = bool;
     type Error = InfoFlowError;
 
+    /// The report is only a note for people; the revision checks the stored flags again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<bool>, InfoFlowError> {
         Ok(Next::Call(row_call(self.node_id)))
     }

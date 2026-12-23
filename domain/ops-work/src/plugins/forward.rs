@@ -821,6 +821,11 @@ impl Operation for DropRows {
     type Output = ();
     type Error = StoreError;
 
+    /// A page is read again until none is left, so rows written meanwhile go too.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, StoreError> {
         Ok(Next::Call(self.page()))
     }

@@ -178,6 +178,11 @@ impl Operation for HarvestJobOperation {
     type Output = HarvestCounts;
     type Error = HarvestFailure;
 
+    /// Only harvests change the source row, and an earlier cursor just lists records again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
         self.started_ms.get_or_insert(now_ms);

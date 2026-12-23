@@ -11,7 +11,7 @@ use aruna_core::document::{AppliedStep, AppliedSync, applied_sync_entry, order_c
 use aruna_core::effects::Effect;
 use aruna_core::events::Event;
 use aruna_core::keyspaces::{APPLIED_ORDER_KEYSPACE, APPLIED_SYNC_KEYSPACE};
-use aruna_core::operation::{HoldScope, Operation};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::task::{NO_TASK_HANDLE, TaskEffect, TaskEvent, TaskKey};
 use aruna_core::types::Key;
 use tracing::{debug, warn};
@@ -67,6 +67,11 @@ enum DrainStep {
 impl Operation for AppliedDrainOperation {
     type Output = Option<Duration>;
     type Error = IoError;
+
+    /// The held scope owns queued rows, which are written once; follow-ups run in between.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     /// Every entry point runs this operation, so one hold keeps two runs off the same rows.
     fn hold_scope(&self) -> Option<HoldScope> {

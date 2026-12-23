@@ -80,6 +80,11 @@ impl Operation for QueueChangesOperation {
     type Output = ();
     type Error = LinkError;
 
+    /// A queued check reads its link again, and a later change of a document has its own mark.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Turn<()> {
         Ok(Next::Call(self.pages.call()))
     }

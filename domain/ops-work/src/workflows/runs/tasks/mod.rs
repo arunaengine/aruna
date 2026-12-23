@@ -41,7 +41,7 @@ use aruna_core::heartbeat::{HeartbeatEffect, HeartbeatEvent, MAX_HEARTBEAT_AGE};
 use aruna_core::id::NodeId;
 use aruna_core::job_request::{SubmissionScope, SubmitJobError, SubmitJobResult};
 use aruna_core::keyspaces::{BUCKET_ENCRYPTION_KEYSPACE, RUN_LOG_KEYSPACE, WORKFLOW_TASK_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::family::{
     JobFamilyId, JobProjection, LogicalJobSpec, LogicalJobState,
 };
@@ -137,6 +137,11 @@ type ManifestWrites = Vec<(&'static str, Key, ByteView)>;
 impl Operation for RunTaskOperation {
     type Output = HostRpcResult;
     type Error = CatalogError;
+
+    /// Only the attempt that runs the task writes its rows.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

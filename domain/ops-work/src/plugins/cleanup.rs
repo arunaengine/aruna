@@ -57,6 +57,11 @@ impl Operation for SweepEvents {
     type Output = usize;
     type Error = StoreError;
 
+    /// A removed install never comes back, and gap rows go only as they were read.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<usize>, StoreError> {
         match &self.phase {
             SweepPhase::Scanning(_, scan) => Ok(Next::Call(scan.ask())),
