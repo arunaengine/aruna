@@ -7,7 +7,7 @@ use crate::error::{ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::realm::QuotaConfig;
 use aruna_core::structs::storage::usage::{USAGE_GLOBAL_KEY, UsageCounters};
-use aruna_ops_data::metadata::realm_counts::RealmDocumentsOperation;
+use aruna_ops_data::metadata::api::shard_count::CountDocumentsOperation;
 use aruna_ops_data::s3::realm_usage::{RealmUsage, RealmUsageOperation, RealmUsageScope};
 use aruna_ops_data::s3::usage::LoadCountersOperation;
 use aruna_ops_work::federation::totals::DataTotalsOperation;
@@ -289,13 +289,10 @@ pub async fn get_usage(
     response.realm.distinct_buckets = distinct_buckets(&state, None, response.realm.buckets).await;
     // Best effort: storage counters stay reportable when the metadata
     // subsystem cannot answer, and the omitted field never reads as zero.
-    response.metadata_documents = match drive(
-        RealmDocumentsOperation::new(state.get_realm_id()),
-        &state.get_ctx(),
-    )
-    .await
-    {
-        Ok(count) => count,
+    let ctx = state.get_ctx();
+    let count = CountDocumentsOperation::new((state.get_realm_id(), ctx.node_id()), None);
+    response.metadata_documents = match drive(count, &ctx).await {
+        Ok(counts) => Some(counts.documents),
         Err(error) => {
             warn!(error = %error, "metadata document count unavailable for usage response");
             None

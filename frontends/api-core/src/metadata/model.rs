@@ -274,6 +274,9 @@ pub struct ListMetadataResponse {
     /// on targeted lookups, whose limit is too small to be worth the scan.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_estimate: Option<usize>,
+    /// Whether every part of the realm answered. When false, documents may be missing from the
+    /// page and the total until the nodes that hold them can be reached again.
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
