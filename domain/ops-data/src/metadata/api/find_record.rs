@@ -181,7 +181,7 @@ impl NodeCalls for RecordCalls {
 #[cfg(test)]
 mod call_tests {
     use super::*;
-    use crate::metadata::timestamp_sweep::state_machine_tests::{document, record_bytes};
+    use crate::tests::metadata::{document, record_bytes};
 
     fn child(found: Found) -> IoResult {
         IoResult::Child(ChildOutcome::new(Ok::<_, StorageReadError>(found)))
