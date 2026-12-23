@@ -10,15 +10,15 @@ use aruna_core::id::DhtKeyId;
 use aruna_core::keyspaces::{
     API_STATE_KEYSPACE, APPLIED_OPS_KEYSPACE, AUTH_KEYSPACE, BLOB_HEAD_KEYSPACE,
     BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, COMPUTE_DEPARTURE_KEYSPACE,
-    CRAQLE_GRAPHS_KEYSPACE, CRAQLE_LOG_KEYSPACE, CRAQLE_QUADS_KEYSPACE, CRAQLE_TERMS_KEYSPACE,
-    DEADLINE_INDEX_KEYSPACE, DHT_KEYSPACE, FAMILY_ALIAS_KEYSPACE, FAMILY_CONFLICT_KEYSPACE,
-    FAMILY_OUTBOX_KEYSPACE, FAMILY_PENDING_KEYSPACE, FAMILY_PROJECTION_KEYSPACE,
-    FAMILY_RECORD_KEYSPACE, GROUP_KEYSPACE, JOB_RESERVATION_KEYSPACE, MANAGED_COPY_KEYSPACE,
-    NODE_STATE_KEYSPACE, NODE_SUBJECT_KEYSPACE, OBJECT_METADATA_KEYSPACE, ONBOARDING_KEYSPACE,
-    OUTPUT_RECORD_KEYSPACE, PATHS_INDEX_KEYSPACE, PLACEMENT_POLICY_KEYSPACE, PLAN_EXPLAIN_KEYSPACE,
-    POLICY_CACHE_KEYSPACE, REALM_CONFIG_KEYSPACE, S3_BUCKET_KEYSPACE, SYNC_PLACEMENT_KEYSPACE,
-    UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE, USER_ACCESS_KEYSPACE, VFS_WATCH_KEYSPACE,
-    WITNESS_DEADLINE_KEYSPACE,
+    CRAQLE_GRAPHS_KEYSPACE, CRAQLE_LOG_KEYSPACE, CRAQLE_QUADS_KEYSPACE, CRAQLE_ROWS_KEYSPACE,
+    CRAQLE_TERMS_KEYSPACE, DEADLINE_INDEX_KEYSPACE, DHT_KEYSPACE, FAMILY_ALIAS_KEYSPACE,
+    FAMILY_CONFLICT_KEYSPACE, FAMILY_OUTBOX_KEYSPACE, FAMILY_PENDING_KEYSPACE,
+    FAMILY_PROJECTION_KEYSPACE, FAMILY_RECORD_KEYSPACE, GROUP_KEYSPACE, JOB_RESERVATION_KEYSPACE,
+    MANAGED_COPY_KEYSPACE, NODE_STATE_KEYSPACE, NODE_SUBJECT_KEYSPACE, OBJECT_METADATA_KEYSPACE,
+    ONBOARDING_KEYSPACE, OUTPUT_RECORD_KEYSPACE, PATHS_INDEX_KEYSPACE, PLACEMENT_POLICY_KEYSPACE,
+    PLAN_EXPLAIN_KEYSPACE, POLICY_CACHE_KEYSPACE, REALM_CONFIG_KEYSPACE, S3_BUCKET_KEYSPACE,
+    SYNC_PLACEMENT_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE, USER_ACCESS_KEYSPACE,
+    VFS_WATCH_KEYSPACE, WITNESS_DEADLINE_KEYSPACE,
 };
 use aruna_core::node::state::{DEPARTURE_KEY, HEARTBEAT_FLOOR_KEY, decode_floor};
 use aruna_core::onboarding::OnboardingSecretRecord;
@@ -59,29 +59,29 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use ulid::Ulid;
 
+use crate::repair::cursor_repair::{GraphMeta, GraphRow, graph_clock, graph_meta};
+
 use super::present::{
     DecodedField, DecodedValue, EntryOutput, JsonAuthorizationDocument, JsonCacheEntry,
     JsonClockEntry, JsonConfigDocument, JsonCraqleDot, JsonGraphKey, JsonGraphMeta,
-    JsonGraphPolicy, JsonGroup, JsonJobReservation, JsonLogKey, JsonPendingPlacement,
+    JsonGraphPolicy, JsonGraphRow, JsonGroup, JsonJobReservation, JsonLogKey, JsonPendingPlacement,
     JsonPersistedState, JsonPlacementDocument, JsonQuadKey, JsonRecordEnvelope, JsonRecordKey,
-    JsonStored, JsonStoredEntry, JsonStoredOp, JsonUserAccess, JsonVectorClock, family_id_string,
+    JsonRowQuad, JsonStored, JsonStoredEntry, JsonStoredOp, JsonUserAccess, JsonVectorClock,
+    family_id_string,
 };
 
 const DOT_ENCODING_TAG: u8 = b'D';
 const BATCH_ENCODING_TAG: u8 = b'B';
+/// The first byte of a term with ids before its text. In format 1.0 a row is only the text.
+const TERM_MARK: u8 = 1;
 const GRAPH_META_PREFIX: u8 = b'M';
+const GRAPH_CLOCK_PREFIX: u8 = b'K';
 const GRAPH_DIRTY_PREFIX: u8 = b'D';
 const GRAPH_REINDEX_PREFIX: u8 = b'R';
 const LOG_HEAD_PREFIX: u8 = b'H';
 const LOG_BATCH_PREFIX: u8 = b'B';
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct CraqleTermId(pub(super) u128);
-
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(super) struct CraqleStoredMeta {
-    pub(super) policy: CraqleGraphPolicy,
-    pub(super) clock: CraqleVectorClock,
-}
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) enum CraqleQuadOp {
@@ -121,6 +121,9 @@ pub(super) enum CraqleGraphParts {
     Meta {
         graph: CraqleTermId,
     },
+    Clock {
+        graph: CraqleTermId,
+    },
     Dirty {
         graph: CraqleTermId,
         subject: CraqleTermId,
@@ -153,7 +156,7 @@ fn decode_key(keyspace_name: &str, key: &[u8]) -> DecodedField {
     match keyspace_name {
         GROUP_KEYSPACE | AUTH_KEYSPACE => decode_ulid_key(key),
         REALM_CONFIG_KEYSPACE => decode_realm_id(key),
-        CRAQLE_TERMS_KEYSPACE => decode_term_id(key, "craqle term key")
+        CRAQLE_TERMS_KEYSPACE | CRAQLE_ROWS_KEYSPACE => decode_term_id(key, "craqle term key")
             .map(|value| DecodedField::CraqleTermId {
                 value: term_id_string(value),
             })
@@ -424,15 +427,18 @@ fn decode_value(keyspace_name: &str, key: &[u8], value: &[u8]) -> DecodedValue {
             |bytes| postcard::from_bytes::<OnboardingSecretRecord>(bytes),
             |data| DecodedValue::OnboardingSecretRecord { data },
         ),
-        CRAQLE_TERMS_KEYSPACE => decode_value_with(
-            value,
-            |bytes| String::from_utf8(bytes.to_vec()),
-            |data| DecodedValue::CraqleTerm { data },
-        ),
+        CRAQLE_TERMS_KEYSPACE => decode_value_with(value, decode_term_text, |data| {
+            DecodedValue::CraqleTerm { data }
+        }),
         CRAQLE_QUADS_KEYSPACE => decode_value_with(value, decode_craqle_dots, |data| {
             DecodedValue::CraqleQuadDots { data }
         }),
         CRAQLE_GRAPHS_KEYSPACE => decode_graph_value(key, value),
+        CRAQLE_ROWS_KEYSPACE => decode_value_with(
+            value,
+            |bytes| decode_graph_row(key, bytes),
+            |data| DecodedValue::CraqleGraphRow { data },
+        ),
         CRAQLE_LOG_KEYSPACE => decode_log_value(key, value),
         DHT_KEYSPACE => decode_value_with(value, decode_dht_entries, |data| {
             DecodedValue::DhtEntries { data }
@@ -725,6 +731,15 @@ fn decode_term_id(bytes: &[u8], context: &'static str) -> Result<CraqleTermId, S
     Ok(CraqleTermId(u128::from_be_bytes(raw)))
 }
 
+fn decode_term_text(value: &[u8]) -> Result<String, String> {
+    let text = match value.strip_prefix(&[TERM_MARK]) {
+        Some(ids) => postcard::take_from_bytes::<[u64; 2]>(ids).map(|(_, text)| text),
+        None => Ok(value),
+    };
+    let text = text.map_err(|error| error.to_string())?;
+    String::from_utf8(text.to_vec()).map_err(|error| error.to_string())
+}
+
 fn decode_craqle_u64(bytes: &[u8], context: &'static str) -> Result<u64, String> {
     let raw: [u8; 8] = bytes
         .try_into()
@@ -751,6 +766,9 @@ fn decode_graph_key(key: &[u8]) -> Result<CraqleGraphParts, String> {
     match key.first().copied() {
         Some(GRAPH_META_PREFIX) if key.len() == 17 => Ok(CraqleGraphParts::Meta {
             graph: decode_term_id(&key[1..17], "craqle graph meta graph")?,
+        }),
+        Some(GRAPH_CLOCK_PREFIX) if key.len() == 17 => Ok(CraqleGraphParts::Clock {
+            graph: decode_term_id(&key[1..17], "craqle graph clock graph")?,
         }),
         Some(GRAPH_DIRTY_PREFIX) if key.len() == 33 => Ok(CraqleGraphParts::Dirty {
             graph: decode_term_id(&key[1..17], "craqle graph dirty graph")?,
@@ -817,13 +835,16 @@ fn decode_craqle_dots(value: &[u8]) -> Result<Vec<JsonCraqleDot>, String> {
 
 fn decode_graph_value(key: &[u8], value: &[u8]) -> DecodedValue {
     match decode_graph_key(key) {
-        Ok(CraqleGraphParts::Meta { graph }) => decode_value_with(
-            value,
-            |bytes| postcard::from_bytes::<CraqleStoredMeta>(bytes),
-            |data| DecodedValue::CraqleGraphMeta {
+        Ok(CraqleGraphParts::Meta { graph }) => {
+            decode_value_with(value, graph_meta, |data| DecodedValue::CraqleGraphMeta {
                 data: json_graph_meta(graph, data),
-            },
-        ),
+            })
+        }
+        Ok(CraqleGraphParts::Clock { .. }) => {
+            decode_value_with(value, graph_clock, |data| DecodedValue::CraqleGraphClock {
+                data: json_vector_clock(data),
+            })
+        }
         Ok(CraqleGraphParts::Dirty { .. }) => decode_value_with(
             value,
             |bytes| decode_craqle_u64(bytes, "craqle graph dirty token"),
@@ -836,6 +857,25 @@ fn decode_graph_value(key: &[u8], value: &[u8]) -> DecodedValue {
         ),
         Err(error) => raw_value(value, Some(error)),
     }
+}
+
+fn decode_graph_row(key: &[u8], value: &[u8]) -> Result<JsonGraphRow, String> {
+    let graph = decode_term_id(key, "craqle graph row graph")?;
+    let row = GraphRow::decode(value).map_err(|error| error.to_string())?;
+    let quads = row
+        .quads
+        .into_iter()
+        .map(|([subject, predicate, object], dots)| JsonRowQuad {
+            subject: term_id_string(CraqleTermId(subject)),
+            predicate: term_id_string(CraqleTermId(predicate)),
+            object: term_id_string(CraqleTermId(object)),
+            dots: dots.into_iter().map(json_craqle_dot).collect(),
+        });
+    Ok(JsonGraphRow {
+        meta: row.meta.map(|meta| json_graph_meta(graph, meta)),
+        heads: row.heads.into_iter().map(json_craqle_dot).collect(),
+        quads: quads.collect(),
+    })
 }
 
 fn decode_log_batch(key: &[u8], value: &[u8]) -> Result<JsonStored, String> {
@@ -882,6 +922,9 @@ fn json_quad_key(parts: CraqleQuadParts) -> JsonQuadKey {
 fn json_graph_key(parts: CraqleGraphParts) -> JsonGraphKey {
     match parts {
         CraqleGraphParts::Meta { graph } => JsonGraphKey::Meta {
+            graph: term_id_string(graph),
+        },
+        CraqleGraphParts::Clock { graph } => JsonGraphKey::Clock {
             graph: term_id_string(graph),
         },
         CraqleGraphParts::Dirty { graph, subject } => JsonGraphKey::Dirty {
@@ -942,7 +985,7 @@ fn json_graph_policy(policy: CraqleGraphPolicy) -> JsonGraphPolicy {
     }
 }
 
-fn json_graph_meta(graph: CraqleTermId, meta: CraqleStoredMeta) -> JsonGraphMeta {
+fn json_graph_meta(graph: CraqleTermId, meta: GraphMeta) -> JsonGraphMeta {
     JsonGraphMeta {
         graph: term_id_string(graph),
         policy: json_graph_policy(meta.policy),

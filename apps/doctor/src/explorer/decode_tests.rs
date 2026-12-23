@@ -2,25 +2,28 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::present::{DecodedField, DecodedValue, JsonCacheEntry, JsonPlacementDocument};
+use super::super::present::{DecodedField, DecodedValue, EntryOutput};
+use super::super::present::{JsonCacheEntry, JsonPlacementDocument};
 use super::super::present::{JsonGraphKey, JsonLogKey, JsonQuadKey, JsonStoredOp};
 use super::{
-    BATCH_ENCODING_TAG, CraqleQuadOp, CraqleStoredBatch, CraqleStoredMeta, CraqleTermId,
-    DOT_ENCODING_TAG, GRAPH_META_PREFIX, LOG_BATCH_PREFIX, decode_entry, raw_field,
+    BATCH_ENCODING_TAG, CraqleQuadOp, CraqleStoredBatch, CraqleTermId, DOT_ENCODING_TAG,
+    GRAPH_META_PREFIX, LOG_BATCH_PREFIX, decode_entry, json_craqle_dot, json_vector_clock,
+    raw_field,
 };
+use crate::tests::fixtures::{open_database, write_old_node};
 use aruna_core::compute::quota::{ComputeDepartureReport, JobReservationRecord};
 use aruna_core::dht_protocol::StoredEntry;
 use aruna_core::id::DhtKeyId;
 use aruna_core::keyspaces::{
     BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
     COMPUTE_DEPARTURE_KEYSPACE, CRAQLE_GRAPHS_KEYSPACE, CRAQLE_LOG_KEYSPACE, CRAQLE_QUADS_KEYSPACE,
-    CRAQLE_TERMS_KEYSPACE, DHT_KEYSPACE, FAMILY_ALIAS_KEYSPACE, FAMILY_CONFLICT_KEYSPACE,
-    FAMILY_OUTBOX_KEYSPACE, FAMILY_PENDING_KEYSPACE, FAMILY_PROJECTION_KEYSPACE,
-    FAMILY_RECORD_KEYSPACE, JOB_RESERVATION_KEYSPACE, NODE_STATE_KEYSPACE,
-    OBJECT_METADATA_KEYSPACE, ONBOARDING_KEYSPACE, OUTPUT_RECORD_KEYSPACE, PATHS_INDEX_KEYSPACE,
-    PLACEMENT_POLICY_KEYSPACE, PLAN_EXPLAIN_KEYSPACE, POLICY_CACHE_KEYSPACE, REALM_CONFIG_KEYSPACE,
-    S3_BUCKET_KEYSPACE, SYNC_PLACEMENT_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE,
-    WITNESS_DEADLINE_KEYSPACE,
+    CRAQLE_ROWS_KEYSPACE, CRAQLE_TERMS_KEYSPACE, DHT_KEYSPACE, FAMILY_ALIAS_KEYSPACE,
+    FAMILY_CONFLICT_KEYSPACE, FAMILY_OUTBOX_KEYSPACE, FAMILY_PENDING_KEYSPACE,
+    FAMILY_PROJECTION_KEYSPACE, FAMILY_RECORD_KEYSPACE, GRAPH_SPACE_PREFIX,
+    JOB_RESERVATION_KEYSPACE, NODE_STATE_KEYSPACE, OBJECT_METADATA_KEYSPACE, ONBOARDING_KEYSPACE,
+    OUTPUT_RECORD_KEYSPACE, PATHS_INDEX_KEYSPACE, PLACEMENT_POLICY_KEYSPACE, PLAN_EXPLAIN_KEYSPACE,
+    POLICY_CACHE_KEYSPACE, REALM_CONFIG_KEYSPACE, S3_BUCKET_KEYSPACE, SYNC_PLACEMENT_KEYSPACE,
+    UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE, WITNESS_DEADLINE_KEYSPACE,
 };
 use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, START_FENCE_KEY, encode_floor};
 use aruna_core::onboarding::{OnboardingMode, OnboardingPurpose, OnboardingSecretRecord};
@@ -57,6 +60,7 @@ use aruna_core::structs::storage::multipart::{
 use aruna_ops_identity::placement::policy::cache::PolicyCacheEntry;
 use aruna_ops_work::jobs::lifecycle::witness::arm::{WitnessDeadline, WitnessExplain};
 use chrono::{DateTime, Utc};
+use commonstorage::DatabaseKind;
 use craqle::{
     ActorId as CraqleActorId, Dot as CraqleDot, GraphPolicy as CraqleGraphPolicy,
     VectorClock as CraqleVectorClock,
@@ -1016,14 +1020,15 @@ fn decodes_graph_meta() {
     let mut key = vec![GRAPH_META_PREFIX];
     key.extend_from_slice(&graph.to_be_bytes());
 
-    let value = postcard::to_allocvec(&CraqleStoredMeta {
-        policy: CraqleGraphPolicy {
-            public: true,
-            permission_paths: vec!["/b".to_string(), "/a".to_string(), "/a".to_string()],
-        },
-        clock: CraqleVectorClock(BTreeMap::from([(actor, 11_u64)])),
-    })
-    .unwrap();
+    let policy = CraqleGraphPolicy {
+        public: true,
+        permission_paths: vec!["/b".to_string(), "/a".to_string(), "/a".to_string()],
+    };
+    let clock = CraqleVectorClock(BTreeMap::from([(actor, 11_u64)]));
+    // The policy tag, the clock, the topic, the context, the license, its digest, the context tag.
+    let texts = (None::<String>, None::<String>);
+    let rest = (None::<[u8; 32]>, texts, None::<[u8; 32]>, (0_u64, actor));
+    let value = postcard::to_allocvec(&(policy, (2_u64, actor), clock, rest)).unwrap();
 
     let decoded = decode_entry(CRAQLE_GRAPHS_KEYSPACE, &key, &value);
     match decoded.key {
@@ -1046,6 +1051,117 @@ fn decodes_graph_meta() {
         }
         other => panic!("expected craqle graph meta, got {other:?}"),
     }
+}
+
+/// Decodes every row of a keyspace, whose name in the node database is `name`.
+fn decoded_rows(rows: &commonstorage::Keyspace, name: &str) -> Vec<EntryOutput> {
+    let stored = rows.iter().map(|row| row.into_inner().unwrap());
+    stored
+        .map(|(key, value)| decode_entry(name, &key, &value))
+        .collect()
+}
+
+/// The rows of format 1.0 that the last release wrote: terms are only a text, and each part of a
+/// graph is a row.
+#[test]
+fn decodes_old_graphs() {
+    let dir = tempfile::tempdir().unwrap();
+    write_old_node(dir.path(), DatabaseKind::default());
+    let store = open_database(dir.path().join("craqle/store"));
+    let decoded = |name: &str| {
+        let rows = store.existing_keyspace(name.strip_prefix(GRAPH_SPACE_PREFIX).unwrap());
+        decoded_rows(&rows.unwrap().unwrap(), name)
+    };
+    let (mut policies, mut clocks) = (Vec::new(), Vec::new());
+    for row in decoded(CRAQLE_GRAPHS_KEYSPACE) {
+        match row.value {
+            DecodedValue::CraqleGraphMeta { data } => {
+                assert!(
+                    data.clock.entries.is_empty(),
+                    "the clock has a row of its own"
+                );
+                policies.push(data.policy.permission_paths);
+            }
+            DecodedValue::CraqleGraphClock { data } => clocks.push(data.entries),
+            _ => {}
+        }
+    }
+    assert_eq!(policies, [["/t/x"], ["/t/x"]]);
+    assert_eq!(
+        (clocks.len(), clocks[0].len(), clocks[0][0].counter),
+        (1, 1, 1)
+    );
+    let quads = decoded(CRAQLE_QUADS_KEYSPACE);
+    let has_dot = |row: &EntryOutput| matches!(&row.value, DecodedValue::CraqleQuadDots { data } if data.len() == 1);
+    assert!(quads.len() == 7 && quads.iter().all(has_dot));
+    let named = |row: &EntryOutput| matches!(&row.value, DecodedValue::CraqleTerm { data } if data.starts_with(['<', '"']));
+    assert!(decoded(CRAQLE_TERMS_KEYSPACE).iter().all(named));
+}
+
+/// A small graph in one row, and terms with ids before their text, decode to what Craqle reads.
+#[test]
+fn decodes_graph_row() {
+    let database = commonstorage::Database::memory();
+    let shared = craqle::SharedStore {
+        database: database.clone(),
+        prefix: GRAPH_SPACE_PREFIX,
+        search_folder: std::path::Path::new(""),
+    };
+    let options = craqle::CraqleOptions::new().with_search_storage(craqle::SearchStorage::Memory);
+    let node = craqle::CraqleNode::open_shared(shared, options).unwrap();
+    let graph = craqle::GraphId::new("urn:graph");
+    // The second change gives its quad other dots than the first one has.
+    for objects in [&["<urn:a>", "\"b\""][..], &["<urn:c>"]] {
+        let term = |text: &str| craqle::EncodedTerm(text.to_string());
+        let insert = |object: &&str| craqle::MaterializedQuadChange::Insert {
+            graph: graph.clone(),
+            subject: term("<urn:s>"),
+            predicate: term("<urn:p>"),
+            object: term(object),
+        };
+        let changes = objects.iter().map(insert).collect();
+        node.apply_changes(&craqle::AllowAllAuthorizer, &graph, changes)
+            .unwrap();
+    }
+    node.wait_query_index().unwrap();
+    let decoded = |name: &str| {
+        let rows = database.existing_keyspace(name).unwrap();
+        decoded_rows(&rows.unwrap(), name)
+    };
+    let terms = decoded(CRAQLE_TERMS_KEYSPACE).into_iter();
+    let terms: HashMap<_, _> = terms
+        .map(|row| match (row.key, row.value) {
+            (DecodedField::CraqleTermId { value }, DecodedValue::CraqleTerm { data }) => {
+                (value, data)
+            }
+            other => panic!("expected a term, got {other:?}"),
+        })
+        .collect();
+    let mut rows = decoded(CRAQLE_ROWS_KEYSPACE);
+    let DecodedValue::CraqleGraphRow { data } = rows.remove(0).value else {
+        panic!("expected a graph row");
+    };
+    assert!(rows.is_empty());
+    let snapshot = node.graph_snapshot(&graph).unwrap();
+    let meta = data.meta.unwrap();
+    assert_eq!(terms[&meta.graph], "<urn:graph>");
+    assert_eq!(meta.clock, json_vector_clock(snapshot.clock));
+    assert_eq!((data.heads.len(), data.heads[0].counter), (1, 2));
+    let mut found: Vec<_> = (data.quads.into_iter())
+        .map(|quad| {
+            let ids = [quad.subject, quad.predicate, quad.object];
+            (ids.map(|id| terms[&id].clone()), quad.dots)
+        })
+        .collect();
+    let mut expected: Vec<_> = (snapshot.quads.into_iter())
+        .map(|quad| {
+            let names = [quad.subject.0, quad.predicate.0, quad.object.0];
+            (names, quad.dots.into_iter().map(json_craqle_dot).collect())
+        })
+        .collect();
+    found.sort_by(|left, right| left.0.cmp(&right.0));
+    expected.sort_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(found, expected);
 }
 
 #[test]
