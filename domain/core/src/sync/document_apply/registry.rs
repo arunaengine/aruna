@@ -22,7 +22,7 @@ use crate::storage_entries::{
     commit_message_entry, create_acceptance_entry, create_acceptance_key,
     create_projection_entries, document_lifecycle_entry, document_lifecycle_key, event_log_key,
     graph_lifecycle_entry, graph_lifecycle_key, graph_prune_entry, registry_delete_entries,
-    registry_write_entries, shard_manifest_entry, sync_revision_entry, sync_revision_key,
+    shard_manifest_entry, sync_revision_entry, sync_revision_key,
 };
 use crate::structs::identity::group_delete::{GroupWriteError, check_group_write};
 use crate::structs::identity::realm::RealmId;
@@ -70,75 +70,6 @@ pub fn group_fence(rows: &mut PlanRows, group_id: Ulid) -> Step<bool> {
             error.to_string(),
         ))
         .into()),
-    }
-}
-
-/// Stores one replicated registry record, or repairs its sidecars when the stored row wins.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RegistryUpsertPlan {
-    pub record: MetadataRegistryRecord,
-    pub primary_bytes: Vec<u8>,
-}
-
-impl RowPlan for RegistryUpsertPlan {
-    type Output = PlacementOutcome<()>;
-    type Error = ApplyError;
-
-    fn plan(&self, rows: &mut PlanRows) -> Step<Planned<PlacementOutcome<()>>> {
-        let record = &self.record;
-        if !record.identity_valid() {
-            return Ok(Planned::output(PlacementOutcome::Rejected));
-        }
-        let mut entries = registry_write_entries(record).map_err(invalid)?;
-        if let Some((_, _, value)) = entries.first_mut() {
-            *value = self.primary_bytes.clone().into();
-        }
-        let target = DocumentTarget::MetadataRegistry {
-            group_id: record.group_id,
-            document_id: record.document_id,
-        };
-        let accepted = PlacementOutcome::Accepted(());
-        want_fences(rows, record);
-        rows.want(target.storage_keyspace(), target.storage_key());
-        let delete_present = delete_record(rows, record.document_id)?.is_some();
-        if record_fenced(rows, record)? {
-            // The stale local row carries the timestamp half of its index key; the fenced
-            // incoming record may be stamped differently.
-            let stale = rows
-                .read(target.storage_keyspace(), target.storage_key())?
-                .and_then(|value| postcard::from_bytes::<MetadataRegistryRecord>(&value).ok());
-            let deletes = registry_delete_entries(stale.as_ref().unwrap_or(record));
-            return Ok(Planned::changes(accepted, deletes, Vec::new()));
-        }
-        if group_fence(rows, record.group_id)? {
-            return Ok(Planned::output(accepted));
-        }
-        match placement_fence(rows, record)? {
-            PlacementOutcome::Accepted(()) => {}
-            PlacementOutcome::Deferred(dependency) => {
-                return Ok(Planned::output(PlacementOutcome::Deferred(dependency)));
-            }
-            PlacementOutcome::Rejected => return Ok(Planned::output(PlacementOutcome::Rejected)),
-        }
-        let existing = rows
-            .read(target.storage_keyspace(), target.storage_key())?
-            .map(|bytes| postcard::from_bytes::<MetadataRegistryRecord>(&bytes))
-            .transpose()
-            .map_err(invalid)?;
-        if existing
-            .as_ref()
-            .is_some_and(|existing| !existing.same_identity(record))
-        {
-            return Ok(Planned::output(PlacementOutcome::Rejected));
-        }
-        if let Some(existing) = existing
-            .as_ref()
-            .filter(|existing| delete_present || record.freshness() <= existing.freshness())
-        {
-            let repairs = sidecar_repairs(rows, existing)?;
-            return Ok(Planned::changes(accepted, Vec::new(), repairs));
-        }
-        Ok(Planned::changes(accepted, Vec::new(), entries))
     }
 }
 
@@ -314,26 +245,6 @@ impl RowPlan for PolicyDocumentPlan {
             Vec::new(),
             writes,
         ))
-    }
-}
-
-/// Removes the registry row of a document whose stored delete covers it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DeleteRegistryPlan {
-    pub group_id: Ulid,
-    pub document_id: Ulid,
-}
-
-impl RowPlan for DeleteRegistryPlan {
-    type Output = ();
-    type Error = ApplyError;
-
-    fn plan(&self, rows: &mut PlanRows) -> Step<Planned<()>> {
-        let Some(delete) = delete_record(rows, self.document_id)? else {
-            return Ok(Planned::output(()));
-        };
-        let deletes = registry_cleanup(rows, self.group_id, self.document_id, &delete)?;
-        Ok(Planned::changes((), deletes, Vec::new()))
     }
 }
 
@@ -533,17 +444,6 @@ pub fn same_create_event(accepted: &MetadataEventRecord, incoming: &MetadataEven
         && accepted.node_id == incoming.node_id
         && accepted.payload == incoming.payload
         && accepted.occurred_at_ms == incoming.occurred_at_ms
-}
-
-fn sidecar_repairs(rows: &mut PlanRows, record: &MetadataRegistryRecord) -> Step<Vec<Row>> {
-    let entries = registry_write_entries(record).map_err(invalid)?;
-    let mut repairs = Vec::new();
-    for (space, key, value) in entries.into_iter().skip(1) {
-        if rows.read(space, key.clone())?.as_ref() != Some(&value) {
-            repairs.push((space, key, value));
-        }
-    }
-    Ok(repairs)
 }
 
 fn graph_record(rows: &mut PlanRows, graph_iri: &str) -> Step<Option<GraphLifecycleRecord>> {

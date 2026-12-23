@@ -20,7 +20,6 @@ use aruna_core::structs::placement::policy::document::{
     PlacementPolicyDocument, placement_policy_change,
 };
 use aruna_core::structs::placement::record::PlacementRef;
-use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::task::TaskEvent;
 use aruna_core::types::Value;
 use thiserror::Error;
@@ -219,30 +218,9 @@ impl WriteAnnounceOperation {
             DocumentTarget::OwnerSecret { .. } => Err(AnnounceTopicError::DocumentSync(
                 "owner secrets sync only through their register outbox records".to_string(),
             )),
-            DocumentTarget::MetadataRegistry {
-                group_id,
-                document_id,
-            } => {
-                let record: MetadataRegistryRecord = postcard::from_bytes(bytes)
-                    .map_err(|error| AnnounceTopicError::ConversionError(error.into()))?;
-                if record.group_id != *group_id || record.document_id != *document_id {
-                    return Err(AnnounceTopicError::DocumentSync(format!(
-                        "metadata registry target {group_id}/{document_id} does not match payload {}/{}",
-                        record.group_id, record.document_id
-                    )));
-                }
-                Ok(DocumentChange {
-                    base: None,
-                    current: DocumentSyncRevision {
-                        generation: record.updated_at_ms,
-                        event_id: record.last_event_id,
-                        actor: self.local_node_id,
-                        updated_at_ms: record.updated_at_ms,
-                    },
-                    kind: DocumentChangeKind::Upsert,
-                    placement: self.placement,
-                })
-            }
+            DocumentTarget::MetadataRegistry { .. } => Err(AnnounceTopicError::DocumentSync(
+                "registry entries come from the events of their documents".to_string(),
+            )),
             DocumentTarget::MetadataCreateEvent {
                 document_id,
                 event_id,

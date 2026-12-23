@@ -1,4 +1,4 @@
-//! Admits replicated metadata create, update and registry events of a reconcile pass as one batch.
+//! Admits replicated metadata create, update and mapping events of a reconcile pass as one batch.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -22,7 +22,7 @@ use crate::document::{
     order_counter_key,
 };
 use crate::keyspaces::{
-    APPLIED_ORDER_KEYSPACE, CREATE_ACCEPTANCE_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    APPLIED_ORDER_KEYSPACE, CREATE_ACCEPTANCE_KEYSPACE, ID_MAPPING_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use crate::metadata::MetadataEventRecord;
 use crate::row_plan::{NeedsRows, PlanRows, PlanStop, Planned, RowPlan};
@@ -30,7 +30,7 @@ use crate::storage_entries::{
     commit_message_entry, create_acceptance_entry, create_acceptance_key,
     create_projection_entries, sync_revision_key,
 };
-use crate::structs::persistent_id::PersistentIdMapping;
+use crate::structs::persistent_id::{PersistentIdMapping, persistent_id_key};
 use crate::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
 
 /// One replicated create or update waiting for the batch's single transaction.
@@ -86,7 +86,7 @@ pub struct CreateNote {
 #[derive(Debug, Default, PartialEq)]
 pub struct CreateBatchOutcome {
     pub accepted: Vec<(DocumentTarget, MetadataEventRecord)>,
-    /// Targets of the registry events that applied.
+    /// Targets of the mapping events that applied.
     pub applied: Vec<DocumentTarget>,
     /// Topics whose events wait for a dependency to replicate.
     pub deferred: Vec<(DocumentSyncDependency, irokle::TopicId)>,
@@ -97,7 +97,7 @@ pub struct CreateBatchOutcome {
     pub held: BTreeSet<irokle::TopicId>,
 }
 
-/// Applies the registry events a reconcile pass kept for its end, admits its pending creates and
+/// Applies the mapping events a reconcile pass kept for its end, admits its pending creates and
 /// writes the cursors that waited, with the evidence of everything rejected, in one transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateBatchPlan {
@@ -221,7 +221,7 @@ impl RowPlan for CreateBatchPlan {
                 ApplyOutcome::Rejected(rejection) => rejections.push(*rejection),
                 ApplyOutcome::Skipped => {}
                 ApplyOutcome::Pending(_) => {
-                    let reason = "a create cannot join the registry events of a pass".to_string();
+                    let reason = "a create cannot join the mapping events of a pass".to_string();
                     return Err(ApplyError::Invalid(reason).into());
                 }
             }
@@ -378,6 +378,9 @@ impl BatchRun {
             create_acceptance_key(document_id),
         );
         rows.want(SYNC_REVISION_KEYSPACE, sync_revision_key(&apply.target));
+        if let Some(mapping) = &apply.mapping {
+            rows.want(ID_MAPPING_KEYSPACE, persistent_id_key(mapping.target));
+        }
         if create_fence(rows, &apply.record)? {
             return Ok(Verdict::Skip);
         }

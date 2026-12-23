@@ -685,8 +685,7 @@ fn joins_pass(event: &DocumentEvent) -> bool {
     matches!(
         event,
         DocumentEvent::Upsert {
-            target: DocumentTarget::MetadataRegistry { .. }
-                | DocumentTarget::PersistentIdMapping { .. },
+            target: DocumentTarget::PersistentIdMapping { .. },
             ..
         }
     )

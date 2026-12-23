@@ -9,8 +9,8 @@ use super::create::{CreateEventPlan, PendingCreateApply};
 use super::links::LinkPlan;
 use super::reads::{group_authorization, realm_authorization, realm_config, relay_allowed};
 use super::registry::{
-    DeleteRegistryPlan, DocumentLifecyclePlan, GraphLifecyclePlan, PidMappingPlan,
-    PolicyDocumentPlan, RegistryUpsertPlan, Row, revision_entries, validate_metadata_event,
+    DocumentLifecyclePlan, GraphLifecyclePlan, PidMappingPlan, PolicyDocumentPlan, Row,
+    revision_entries, validate_metadata_event,
 };
 use super::{ApplyError, PlacementOutcome, Step, invalid};
 use crate::deferred_topics::DocumentSyncDependency;
@@ -204,57 +204,6 @@ impl ApplyEventPlan {
             Vec::new(),
             writes,
         ))
-    }
-
-    fn registry(&self, rows: &mut PlanRows) -> EventStep {
-        let DocumentEvent::Upsert {
-            target:
-                target @ DocumentTarget::MetadataRegistry {
-                    group_id,
-                    document_id,
-                },
-            bytes,
-            ..
-        } = &self.event
-        else {
-            return Err(ApplyError::Invalid(
-                "metadata registry handler received a non-upsert event".to_string(),
-            )
-            .into());
-        };
-        let record = match postcard::from_bytes::<MetadataRegistryRecord>(bytes) {
-            Ok(record) => record,
-            Err(error) => {
-                return self.reject(format!("undecodable metadata registry record: {error}"));
-            }
-        };
-        if record.group_id != *group_id || record.document_id != *document_id {
-            return self.reject(format!(
-                "metadata registry target {group_id}/{document_id} does not match payload {}/{}",
-                record.group_id, record.document_id
-            ));
-        }
-        let plan = RegistryUpsertPlan {
-            record,
-            primary_bytes: bytes.clone(),
-        };
-        let Planned {
-            output,
-            deletes,
-            writes,
-        } = plan.plan(rows)?;
-        Ok(match output {
-            PlacementOutcome::Accepted(()) => {
-                Planned::changes(ApplyOutcome::applied(target.clone()), deletes, writes)
-            }
-            PlacementOutcome::Deferred(dependency) => {
-                Planned::output(ApplyOutcome::Deferred(dependency))
-            }
-            PlacementOutcome::Rejected => {
-                return self
-                    .reject("metadata registry record has a mismatched placement configuration");
-            }
-        })
     }
 
     fn create_event(&self) -> EventStep {
@@ -760,7 +709,9 @@ impl RowPlan for ApplyEventPlan {
             DocumentTarget::NodeUsage { .. }
             | DocumentTarget::WatchInterest { .. }
             | DocumentTarget::NodeInfo { .. } => self.shared(rows),
-            DocumentTarget::MetadataRegistry { .. } if upsert(event) => self.registry(rows),
+            // Earlier builds sent the registry entry of a document apart from its own events, which
+            // enter it on the holders.
+            DocumentTarget::MetadataRegistry { .. } => Ok(Planned::output(ApplyOutcome::Skipped)),
             DocumentTarget::MetadataCreateEvent { .. } if upsert(event) => self.create_event(),
             DocumentTarget::MetadataDocumentLifecycle { .. } if upsert(event) => {
                 self.lifecycle(rows)
@@ -1033,24 +984,6 @@ fn upsert_changes(
             };
             Ok(unit(plan.plan(rows)?))
         }
-        DocumentTarget::MetadataRegistry {
-            group_id,
-            document_id,
-        } => {
-            let record: MetadataRegistryRecord = postcard::from_bytes(bytes).map_err(invalid)?;
-            if record.group_id != *group_id || record.document_id != *document_id {
-                return Err(wrong(format!(
-                    "replicated metadata registry target {group_id}/{document_id} does not match payload {}/{}",
-                    record.group_id, record.document_id
-                ))
-                .into());
-            }
-            let plan = RegistryUpsertPlan {
-                record,
-                primary_bytes: bytes.to_vec(),
-            };
-            Ok(unit(plan.plan(rows)?))
-        }
         DocumentTarget::PersistentIdMapping { document_id } => {
             let mapping = PersistentIdMapping::from_bytes(bytes).map_err(invalid)?;
             validate_pid_mapping(*document_id, &mapping, change).map_err(ApplyError::Invalid)?;
@@ -1172,14 +1105,6 @@ fn delete_changes(
             validate_link(target, None, change).map_err(ApplyError::Invalid)?;
             link_changes(rows, realm_id, target, None, change)
         }
-        DocumentTarget::MetadataRegistry {
-            group_id,
-            document_id,
-        } => DeleteRegistryPlan {
-            group_id: *group_id,
-            document_id: *document_id,
-        }
-        .plan(rows),
         _ if reduced_admin_target(target).is_some() => Err(ApplyError::Invalid(
             "whole-document admin sync is unsupported; admin documents must sync as operations"
                 .to_string(),
