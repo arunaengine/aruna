@@ -7,13 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aruna_core::metadata::{
-    MAX_RESULT_BYTES, MetadataError, MetadataQueryResults, QUERY_MAX_ROWS, QUERY_PREFIXES,
+    MAX_RESULT_BYTES, MetadataBatch, MetadataError, MetadataQuadOp, MetadataQueryResults,
+    QUERY_MAX_ROWS, QUERY_PREFIXES,
 };
 use craqle::{
     Action as CraqleAction, AuthorizationError as CraqleAuthError, Authorizer as CraqleAuthorizer,
-    CraqleError, CraqleErrorKind, CraqleNode, DescribeRequest, GraphId, GraphPolicy,
-    GraphSearchRequest, QueryCancellation, QueryOptions, QueryRequest, QueryResults, SearchHit,
-    SearchRequest,
+    CraqleError, CraqleErrorKind, CraqleNode, DescribeRequest, EncodedTerm, GraphId, GraphPolicy,
+    GraphReplicaSnapshot, GraphSearchRequest, QueryCancellation, QueryOptions, QueryRequest,
+    QueryResults, SearchHit, SearchRequest,
 };
 use oxrdf::{NamedNode, Term};
 use tokio::sync::Semaphore;
@@ -402,6 +403,30 @@ fn query_error(error: CraqleError) -> MetadataError {
     }
 }
 
+/// The IRI references of a graph that `batch` created, or `None` when it was there before. An
+/// RO-Crate with unreachable data entities is refused, so such a graph hides nothing.
+pub(crate) fn created_references(batch: &MetadataBatch) -> Option<Vec<(String, String, String)>> {
+    if !batch.base_clock.0.is_empty() {
+        return None;
+    }
+    let mut references = Vec::new();
+    for op in &batch.ops {
+        let MetadataQuadOp::Add {
+            subject,
+            predicate,
+            object,
+            ..
+        } = op
+        else {
+            return None;
+        };
+        let [subject, predicate, object] =
+            [subject, predicate, object].map(|term| EncodedTerm(term.clone()));
+        references.extend(iri_reference(&subject, &predicate, &object));
+    }
+    Some(references)
+}
+
 fn snapshot_iri_references(
     node: &CraqleNode,
     graph: &GraphId,
@@ -409,40 +434,50 @@ fn snapshot_iri_references(
     let snapshot = node
         .graph_snapshot(graph)
         .map_err(|error| MetadataError::Backend(error.to_string()))?;
-    let orphaned = node
-        .graph_diagnostics(graph)
-        .map_err(|error| MetadataError::Backend(error.to_string()))?
-        .orphaned_entities
-        .into_iter()
-        .map(|entity| craqle::EncodedTerm::from_named_node(&NamedNode::new_unchecked(entity)))
+    let diagnostics = node.graph_diagnostics(graph);
+    let diagnostics = diagnostics.map_err(|error| MetadataError::Backend(error.to_string()))?;
+    Ok(visible_references(snapshot, diagnostics.orphaned_entities))
+}
+
+/// The IRI references of `snapshot` without its orphaned entities, which nobody finds.
+pub(crate) fn visible_references(
+    snapshot: GraphReplicaSnapshot,
+    orphaned: Vec<String>,
+) -> Vec<(String, String, String)> {
+    let orphaned = (orphaned.into_iter())
+        .map(|entity| EncodedTerm::from_named_node(&NamedNode::new_unchecked(entity)))
         .collect::<HashSet<_>>();
-    let mut references = Vec::new();
-    for quad in snapshot.quads {
-        if orphaned.contains(&quad.subject) || orphaned.contains(&quad.object) {
-            continue;
+    let visible = (snapshot.quads.iter())
+        .filter(|quad| !orphaned.contains(&quad.subject) && !orphaned.contains(&quad.object));
+    visible
+        .filter_map(|quad| iri_reference(&quad.subject, &quad.predicate, &quad.object))
+        .collect()
+}
+
+/// The reference a triple makes, if it makes one.
+fn iri_reference(
+    subject: &EncodedTerm,
+    predicate: &EncodedTerm,
+    object: &EncodedTerm,
+) -> Option<(String, String, String)> {
+    let subject = match subject.to_term() {
+        Some(Term::NamedNode(node)) => node.as_str().to_string(),
+        Some(Term::BlankNode(node)) => format!("_:{}", node.as_str()),
+        _ => return None,
+    };
+    let predicate = predicate.to_named_node()?;
+    let object = match object.to_term() {
+        Some(Term::NamedNode(object)) => object.as_str().to_string(),
+        // A literal `contentUrl` that names Aruna data is indexed like an IRI.
+        Some(Term::Literal(literal))
+            if CONTENT_URL_IRIS.contains(&predicate.as_str())
+                && names_aruna_data(literal.value()) =>
+        {
+            literal.value().to_string()
         }
-        let subject = match quad.subject.to_term() {
-            Some(Term::NamedNode(node)) => node.as_str().to_string(),
-            Some(Term::BlankNode(node)) => format!("_:{}", node.as_str()),
-            _ => continue,
-        };
-        let Some(predicate) = quad.predicate.to_named_node() else {
-            continue;
-        };
-        let object = match quad.object.to_term() {
-            Some(Term::NamedNode(object)) => object.as_str().to_string(),
-            // A literal `contentUrl` that names Aruna data is indexed like an IRI.
-            Some(Term::Literal(literal))
-                if CONTENT_URL_IRIS.contains(&predicate.as_str())
-                    && names_aruna_data(literal.value()) =>
-            {
-                literal.value().to_string()
-            }
-            _ => continue,
-        };
-        references.push((subject, predicate.as_str().to_string(), object));
-    }
-    Ok(references)
+        _ => return None,
+    };
+    Some((subject, predicate.as_str().to_string(), object))
 }
 
 const CONTENT_URL_IRIS: [&str; 2] = [

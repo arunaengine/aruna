@@ -52,6 +52,11 @@ pub(super) async fn holding<F: Future>(scope: Option<HoldScope>, effects: F) -> 
     }
 }
 
+/// Whether the runs of this task hold no scope.
+pub(super) fn holds_nothing() -> bool {
+    HELD.try_with(Vec::is_empty).unwrap_or(true)
+}
+
 /// The lock of a scope no backend owns, for each node of the process. A lock only the table still
 /// references guards nothing, so a new scope first drops those, which keeps them from piling up.
 pub(super) fn local_hold(

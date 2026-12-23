@@ -259,7 +259,7 @@ async fn metadata_roundtrip_works() -> Result<(), Box<dyn std::error::Error>> {
             actor: test.actor.clone(),
             group_id,
             document_id,
-            public: true,
+            public: Some(true),
             mutation: UpdateDocumentMutation::ReplaceRoCrate {
                 jsonld: updated_jsonld,
             },

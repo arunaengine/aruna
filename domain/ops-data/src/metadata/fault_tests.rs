@@ -12,7 +12,7 @@ use aruna_core::document::{DocumentOutboxRecord, DocumentTarget};
 use aruna_core::git::GitNode;
 use aruna_core::handle::Handle;
 use aruna_core::keyspaces::{
-    CAPTURE_SEQUENCE_KEYSPACE, DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
+    DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
     MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE, METADATA_AUDIT_KEYSPACE,
     METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
@@ -306,9 +306,8 @@ impl Scenario for WorkSet {
             count(|kind| matches!(kind, DocumentTarget::MetadataDocumentLifecycle { .. })),
             announced.len(),
             rows(context, METADATA_AUDIT_KEYSPACE).await.len(),
-            rows(context, CAPTURE_SEQUENCE_KEYSPACE).await.len(),
         ];
-        if counts != [SET_PATHS.len(); 4] {
+        if counts != [SET_PATHS.len(); 3] {
             problems.push(format!("not one row per document: {counts:?}"));
         }
         for event in rows(context, EVENT_LOG_KEYSPACE).await {

@@ -375,28 +375,37 @@ impl Operation for IriRowsOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<LinkRows>, MetadataIriError> {
         let existing = result.child::<Vec<Vec<u8>>, DataLinkError>()??;
-        let document_id = self.document_id;
-        let mut rows = LinkRows::default();
-        let mut written = HashSet::new();
-        for record in &self.records {
-            let (key_space, key, value) = iri_reference_entry(record)?;
-            rows.writes.push((
-                DOCUMENT_IRI_KEYSPACE,
-                document_key(document_id, &key).into(),
-                ByteView::from(Vec::new()),
-            ));
-            written.insert(key.to_vec());
-            rows.writes.push((key_space, key, value));
-        }
-        for key in existing {
-            if !written.contains(&key) {
-                let document_row = document_key(document_id, &key).into();
-                rows.deletes.push((IRI_INDEX_KEYSPACE, key.into()));
-                rows.deletes.push((DOCUMENT_IRI_KEYSPACE, document_row));
-            }
-        }
+        let rows = iri_rows(self.document_id, &self.records, existing)?;
         Ok(Next::Done(rows))
     }
+}
+
+/// The rows that replace the postings under the `existing` keys of a document by `records`.
+pub(super) fn iri_rows(
+    document_id: Ulid,
+    records: &[IriIndexRecord],
+    existing: Vec<Vec<u8>>,
+) -> Result<LinkRows, ConversionError> {
+    let mut rows = LinkRows::default();
+    let mut written = HashSet::new();
+    for record in records {
+        let (key_space, key, value) = iri_reference_entry(record)?;
+        rows.writes.push((
+            DOCUMENT_IRI_KEYSPACE,
+            document_key(document_id, &key).into(),
+            ByteView::from(Vec::new()),
+        ));
+        written.insert(key.to_vec());
+        rows.writes.push((key_space, key, value));
+    }
+    for key in existing {
+        if !written.contains(&key) {
+            let document_row = document_key(document_id, &key).into();
+            rows.deletes.push((IRI_INDEX_KEYSPACE, key.into()));
+            rows.deletes.push((DOCUMENT_IRI_KEYSPACE, document_row));
+        }
+    }
+    Ok(rows)
 }
 
 impl IriRowsOperation {

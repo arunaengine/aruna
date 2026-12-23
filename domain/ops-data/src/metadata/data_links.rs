@@ -208,34 +208,43 @@ impl Operation for LinkRowsOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<LinkRows>, DataLinkError> {
         let existing = result.child::<Vec<Vec<u8>>, DataLinkError>()??;
-        let document_id = self.document_id;
-        let mut rows = LinkRows::default();
-        let mut written = HashSet::new();
-        for (link, posting) in &self.links {
-            let key = posting_key(&link.key(), document_id);
-            rows.writes.push((
-                DATA_LINK_KEYSPACE,
-                key.clone().into(),
-                posting.to_bytes()?.into(),
-            ));
-            rows.writes.push((
-                DOCUMENT_LINK_KEYSPACE,
-                document_key(document_id, &key).into(),
-                ByteView::from(Vec::new()),
-            ));
-            written.insert(key);
-        }
-        for key in existing {
-            if !written.contains(&key) {
-                rows.deletes.push((
-                    DOCUMENT_LINK_KEYSPACE,
-                    document_key(document_id, &key).into(),
-                ));
-                rows.deletes.push((DATA_LINK_KEYSPACE, key.into()));
-            }
-        }
+        let rows = link_rows(self.document_id, &self.links, existing)?;
         Ok(Next::Done(rows))
     }
+}
+
+/// The rows that replace the postings under the `existing` keys of a document by `links`.
+pub(super) fn link_rows(
+    document_id: Ulid,
+    links: &BTreeMap<DataLink, LinkPosting>,
+    existing: Vec<Vec<u8>>,
+) -> Result<LinkRows, DataLinkError> {
+    let mut rows = LinkRows::default();
+    let mut written = HashSet::new();
+    for (link, posting) in links {
+        let key = posting_key(&link.key(), document_id);
+        rows.writes.push((
+            DATA_LINK_KEYSPACE,
+            key.clone().into(),
+            posting.to_bytes()?.into(),
+        ));
+        rows.writes.push((
+            DOCUMENT_LINK_KEYSPACE,
+            document_key(document_id, &key).into(),
+            ByteView::from(Vec::new()),
+        ));
+        written.insert(key);
+    }
+    for key in existing {
+        if !written.contains(&key) {
+            rows.deletes.push((
+                DOCUMENT_LINK_KEYSPACE,
+                document_key(document_id, &key).into(),
+            ));
+            rows.deletes.push((DATA_LINK_KEYSPACE, key.into()));
+        }
+    }
+    Ok(rows)
 }
 
 impl LinkRowsOperation {
@@ -335,7 +344,12 @@ pub struct AssociateVersionsOperation {
     candidates: Vec<(RealmId, Ulid, Ulid)>,
 }
 
-type Links = BTreeMap<DataLink, LinkPosting>;
+pub(super) type Links = BTreeMap<DataLink, LinkPosting>;
+
+/// Whether `links` name object versions, which [`AssociateVersionsOperation`] then looks up.
+pub(super) fn names_versions(links: &Links) -> bool {
+    (links.keys()).any(|link| matches!(link, DataLink::Version { .. }))
+}
 
 impl Operation for AssociateVersionsOperation {
     type Output = Links;

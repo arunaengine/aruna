@@ -234,7 +234,7 @@ async fn replan_reaches_replacement() -> Result<(), Box<dyn std::error::Error>> 
             },
             group_id,
             document_id,
-            public: true,
+            public: Some(true),
             mutation: UpdateDocumentMutation::UpsertDataEntity {
                 jsonld: r#"{"@id":"./latest.txt","@type":"File","name":"latest.txt"}"#.to_string(),
             },
@@ -485,7 +485,7 @@ async fn seed_and_update(
             },
             group_id,
             document_id,
-            public: true,
+            public: Some(true),
             mutation: UpdateDocumentMutation::UpsertDataEntity {
                 jsonld: r#"{"@id":"./latest.txt","@type":"File","name":"latest.txt"}"#.to_string(),
             },
@@ -738,7 +738,7 @@ async fn updates_apply_locally() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 group_id,
                 document_id,
-                public: true,
+                public: Some(true),
                 mutation: UpdateDocumentMutation::ReplaceRoCrate {
                     jsonld: jsonld.clone(),
                 },
@@ -866,7 +866,7 @@ async fn long_history() -> Result<(), Box<dyn std::error::Error>> {
                 actor: actor(node),
                 group_id,
                 document_id,
-                public: false,
+                public: Some(false),
                 mutation: UpdateDocumentMutation::ReplaceRoCrate {
                     jsonld: jsonld.clone(),
                 },
