@@ -1958,11 +1958,24 @@ async fn child_hold_capped() {
 fn unused_holds_dropped() {
     // An install scope nobody holds leaves the table once another scope is taken.
     let first = HoldScope::PluginInstall(ulid::Ulid::from_bytes([41u8; 16]));
-    let released = std::sync::Arc::downgrade(&super::holds::local_hold(first));
-    let other =
-        super::holds::local_hold(HoldScope::PluginInstall(ulid::Ulid::from_bytes([42u8; 16])));
+    let released = std::sync::Arc::downgrade(&super::holds::local_hold(None, first));
+    let second = HoldScope::PluginInstall(ulid::Ulid::from_bytes([42u8; 16]));
+    let other = super::holds::local_hold(None, second);
     assert!(released.upgrade().is_none());
     drop(other);
+}
+
+// Two nodes of one process, as in tests, never wait for a hold of each other.
+#[test]
+fn nodes_hold_apart() {
+    let node = |seed| Some(iroh::SecretKey::from_bytes(&[seed; 32]).public());
+    let first = super::holds::local_hold(node(1), HoldScope::AppliedDrain);
+    let held = first.try_lock().unwrap();
+    let same = super::holds::local_hold(node(1), HoldScope::AppliedDrain);
+    assert!(same.try_lock().is_err());
+    let other = super::holds::local_hold(node(2), HoldScope::AppliedDrain);
+    assert!(other.try_lock().is_ok());
+    drop(held);
 }
 
 #[tokio::test]
