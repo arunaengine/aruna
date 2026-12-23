@@ -10,7 +10,7 @@ use crate::repair::node_state;
 use crate::storage::unix_now;
 use aruna_storage::snapshot::{GIT_KEYSPACE, PREFIXES};
 use commonstorage::backup::{BackupError, BackupStats, BackupWriter};
-use commonstorage::{Database, OpenOptions};
+use commonstorage::{Database, DatabaseKind, ErrorKind, OpenOptions};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::BufWriter;
@@ -30,8 +30,6 @@ pub(crate) const CONFIG_FILES: [&[u8]; 2] = [ENV_FILE.as_bytes(), BACKENDS_FILE.
 /// The files of one stopped node that a bundle covers.
 pub struct BundleSources {
     pub database_dir: PathBuf,
-    /// The document sync store (`DOCUMENT_SYNC_STORAGE_PATH`).
-    pub sync_path: PathBuf,
     /// The Craqle metadata store root (`CRAQLE_STORAGE_PATH`).
     pub craqle_path: PathBuf,
     /// The local blob folder (`CONTENT_DIR`).
@@ -58,7 +56,7 @@ pub fn write_bundle(
     target: &Path,
 ) -> Result<(u64, BackupStats), BackupError> {
     let metadata = sources.craqle_path.join("store");
-    let stores = open_stores([&sources.database_dir, &sources.sync_path, &metadata])?;
+    let stores = open_stores([&sources.database_dir, &metadata])?;
     let node = node_id(&stores[0])?;
     if !sources.content_dir.is_dir() {
         let missing = format!(
@@ -67,9 +65,8 @@ pub fn write_bundle(
         );
         return Err(std::io::Error::new(std::io::ErrorKind::NotFound, missing).into());
     }
-    let roots: [&Path; 4] = [
+    let roots: [&Path; 3] = [
         &sources.database_dir,
-        &sources.sync_path,
         &sources.craqle_path,
         &sources.content_dir,
     ];
@@ -146,9 +143,10 @@ pub(crate) fn check_target_path(roots: &[&Path], target: &Path) -> Result<(), Ba
     Ok(())
 }
 
-/// Opens the node, document sync and metadata stores in `PREFIXES` order, only for reads. Each is
-/// locked while it is open, so this fails on a running node and keeps the node from starting.
-pub(crate) fn open_stores(folders: [&Path; 3]) -> Result<[Database; 3], BackupError> {
+/// Opens the node and metadata stores in `PREFIXES` order, only for reads. Each is locked while it
+/// is open, so this fails on a running node and keeps the node from starting.
+pub(crate) fn open_stores(folders: [&Path; 2]) -> Result<[Database; 2], BackupError> {
+    refuse_old_sync(folders[0])?;
     let open = |path: &Path| {
         let store = open_stopped(path, OpenOptions::new().read_only(true))?;
         if store.keyspace_names()?.is_empty() {
@@ -156,8 +154,23 @@ pub(crate) fn open_stores(folders: [&Path; 3]) -> Result<[Database; 3], BackupEr
         }
         Ok(store)
     };
-    let [main, sync, metadata] = folders;
-    Ok([open(main)?, open(sync)?, open(metadata)?])
+    let [main, metadata] = folders;
+    Ok([open(main)?, open(metadata)?])
+}
+
+/// Refuses a node folder with the separate document sync database of an earlier release, whose
+/// rows a command on the node database would miss.
+pub(crate) fn refuse_old_sync(database_dir: &Path) -> Result<(), commonstorage::Error> {
+    let folder = database_dir.join("document-sync");
+    if DatabaseKind::detect(&folder)?.is_none() {
+        return Ok(());
+    }
+    let message = format!(
+        "{} holds the document sync database of an earlier release, which this command cannot \
+         read; use aruna-doctor of that release",
+        folder.display()
+    );
+    Err(commonstorage::Error::new(ErrorKind::Unsupported, message))
 }
 
 /// The node id of the identity record in the node store `main`.

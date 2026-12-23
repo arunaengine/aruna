@@ -5,7 +5,7 @@
 
 use super::{BEFORE_CHECK, CopyRequest, FileCopy, copy_node};
 use crate::bundle::tests::{check_serves, insert, leftovers, seed_stopped, stopped_node};
-use crate::tests::fixtures::{built_kinds, env_lock, node_env, open_database};
+use crate::tests::fixtures::{built_kinds, env_lock, node_env, open_database, open_sync};
 use commonstorage::backup::BackupError;
 use commonstorage::{DatabaseKind, ErrorKind, KeyspaceOptions};
 use craqle::{CraqleNode, CraqleOptions};
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 /// Every row of the three stores below a node folder, by store, keyspace and key.
 type NodeRows = BTreeMap<(&'static str, String, Vec<u8>), Vec<u8>>;
 
-const STORES: [&str; 3] = ["", "document-sync", "craqle/store"];
+const STORES: [&str; 2] = ["", "craqle/store"];
 
 fn node_rows(root: &Path) -> NodeRows {
     let mut rows = NodeRows::new();
@@ -37,7 +37,6 @@ fn request(from: &Path, to: PathBuf, kind: DatabaseKind) -> CopyRequest {
         from: from.to_path_buf(),
         to,
         kind,
-        sync_path: None,
         craqle_path: None,
     }
 }
@@ -71,8 +70,7 @@ fn copies_every_row() {
         copy_node(&request(&there, back.clone(), DatabaseKind::default())).unwrap();
         assert_eq!(node_rows(&back), before, "{kind} and back");
 
-        let sync = open_database(there.join("document-sync"));
-        irokle::DatabaseStorage::from_database(sync).unwrap();
+        open_sync(&open_database(&there));
         let options = CraqleOptions::new().with_database(kind);
         CraqleNode::open_with_options(there.join("craqle"), options).unwrap();
         assert!(!leftovers(dir.path()));
@@ -98,7 +96,7 @@ fn adds_no_marker() {
         let to = dir.path().join(kind.label());
         copy_node(&request(&sources.database_dir, to.clone(), kind)).unwrap();
         let rows = node_rows(&to);
-        let rows: Vec<_> = (rows.keys().filter(|(store, ..)| *store == STORES[2])).collect();
+        let rows: Vec<_> = (rows.keys().filter(|(store, ..)| *store == STORES[1])).collect();
         assert_eq!(rows.len(), 1, "{kind}: {rows:?}");
         let copy = open_database(to.join("craqle/store"));
         assert!(copy.sequence().unwrap() >= sequence, "{kind}");
@@ -204,12 +202,10 @@ fn copies_moved_stores() {
     let dir = tempfile::tempdir().unwrap();
     let sources = stopped_node(dir.path());
     let before = node_rows(&sources.database_dir);
-    let (sync, craqle) = (dir.path().join("moved-sync"), dir.path().join("moved-meta"));
-    std::fs::rename(&sources.sync_path, &sync).unwrap();
+    let craqle = dir.path().join("moved-meta");
     std::fs::rename(&sources.craqle_path, &craqle).unwrap();
     let to = dir.path().join("copy");
     let moved = CopyRequest {
-        sync_path: Some(sync),
         craqle_path: Some(craqle),
         ..request(&sources.database_dir, to.clone(), DatabaseKind::default())
     };
@@ -217,12 +213,22 @@ fn copies_moved_stores() {
     assert_eq!(node_rows(&to), before);
     assert_eq!(output.left_behind, ["blobstore"]);
     let steps = output.next_steps.join("\n");
-    for setting in ["DOCUMENT_SYNC_STORAGE_PATH", "CRAQLE_STORAGE_PATH"] {
-        assert!(steps.contains(setting), "{steps}");
-    }
+    assert!(steps.contains("CRAQLE_STORAGE_PATH"), "{steps}");
 }
 
-// Each of the three stores tells a running node, and a folder without a database is no node.
+// A node of an earlier release keeps its sync rows in a database this release cannot copy.
+#[test]
+fn refuses_old_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = stopped_node(dir.path()).database_dir;
+    drop(open_database(from.join("document-sync")));
+    let to = dir.path().join("copy");
+    let refused = copy_node(&request(&from, to.clone(), DatabaseKind::default())).unwrap_err();
+    assert!(refused.to_string().contains("earlier release"), "{refused}");
+    assert!(!to.exists() && !leftovers(dir.path()));
+}
+
+// Each store tells a running node, and a folder without a database is no node.
 #[test]
 fn refuses_running_node() {
     let dir = tempfile::tempdir().unwrap();

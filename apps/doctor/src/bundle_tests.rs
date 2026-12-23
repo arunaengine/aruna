@@ -5,7 +5,7 @@
 use super::{BundleSources, CONFIG_KEYSPACE, CONTENT_KEYSPACE, MANIFEST_KEYSPACE, write_bundle};
 use crate::backup::restore_backup;
 use crate::tests::fixtures::{BUCKET, OBJECT_DATA, OBJECT_KEY};
-use crate::tests::fixtures::{env_lock, node_env, open_database, seed_node, start_node};
+use crate::tests::fixtures::{env_lock, node_env, open_database, open_sync, seed_node, start_node};
 use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
 use aruna_core::structs::identity::node_state::{
     BootOrigin, PersistedNodeIdentity, PersistedNodeState, PersistedNodeStatus,
@@ -58,9 +58,8 @@ pub(crate) fn stopped_node(root: &Path) -> BundleSources {
     let main = open_database(&data);
     insert(&main, NODE_STATE_KEYSPACE, NODE_STATE_KEY, &identity());
     insert(&main, "bundle-test", b"key", b"main");
-    let sync = open_database(data.join("document-sync"));
-    irokle::DatabaseStorage::from_database(sync.clone()).unwrap();
-    insert(&sync, "bundle-test", b"key", b"sync");
+    open_sync(&main);
+    insert(&main, "sync/bundle-test", b"key", b"sync");
     let metadata = CraqleNode::open(data.join("craqle")).unwrap();
     insert(
         &metadata.store_database(),
@@ -79,7 +78,6 @@ pub(crate) fn stopped_node(root: &Path) -> BundleSources {
     std::fs::write(root.join("backends.toml"), "[backend.default]\n").unwrap();
     BundleSources {
         content_dir: data.join("blobstore"),
-        sync_path: data.join("document-sync"),
         craqle_path: data.join("craqle"),
         database_dir: data,
         env_file: root.join(".env"),
@@ -113,8 +111,8 @@ fn restores_whole_node() {
     let state = read_value(&main, NODE_STATE_KEYSPACE, NODE_STATE_KEY);
     assert_eq!(state, Some(identity()), "the identity record and its keys");
     assert_eq!(read_value(&main, "bundle-test", b"key").unwrap(), b"main");
-    let sync = open_database(target.join("document-sync"));
-    assert_eq!(read_value(&sync, "bundle-test", b"key").unwrap(), b"sync");
+    let sync = read_value(&main, "sync/bundle-test", b"key");
+    assert_eq!(sync.unwrap(), b"sync");
     let metadata = CraqleNode::open(target.join("craqle")).unwrap();
     let value = read_value(&metadata.store_database(), "bundle-test", b"key");
     assert_eq!(value.unwrap(), b"metadata");
@@ -338,7 +336,6 @@ async fn restored_node_serves() {
     std::fs::write(dir.path().join(".env"), "DATABASE_DIR=/data\n").unwrap();
     let sources = BundleSources {
         database_dir: source.clone(),
-        sync_path: source.join("document-sync"),
         craqle_path: source.join("craqle"),
         content_dir: blobs.clone(),
         env_file: dir.path().join(".env"),
@@ -367,13 +364,13 @@ async fn restored_node_serves() {
 fn rejects_empty_mount() {
     let dir = tempfile::tempdir().unwrap();
     let mut sources = stopped_node(dir.path());
-    let empty_sync = dir.path().join("empty-sync");
-    std::fs::create_dir_all(&empty_sync).unwrap();
-    sources.sync_path = empty_sync.clone();
+    let empty = dir.path().join("empty");
+    std::fs::create_dir_all(empty.join("store")).unwrap();
+    sources.craqle_path = empty.clone();
 
     let file = dir.path().join("node.bundle");
     assert!(write_bundle(&sources, &file).is_err());
-    assert_eq!(DatabaseKind::detect(&empty_sync).unwrap(), None);
+    assert_eq!(DatabaseKind::detect(empty.join("store")).unwrap(), None);
     assert!(!file.exists());
 }
 
@@ -395,16 +392,6 @@ fn rejects_nested_target() {
 fn bundles_moved_stores() {
     let dir = tempfile::tempdir().unwrap();
     let mut sources = stopped_node(dir.path());
-    insert(
-        &open_database(&sources.sync_path),
-        "bundle-test",
-        b"state",
-        b"stale",
-    );
-    let moved_sync = dir.path().join("moved-sync");
-    let sync = open_database(&moved_sync);
-    insert(&sync, "bundle-test", b"state", b"fresh-sync");
-    drop(sync);
     let moved_craqle = dir.path().join("moved-craqle");
     let metadata = CraqleNode::open(&moved_craqle).unwrap();
     insert(
@@ -415,7 +402,6 @@ fn bundles_moved_stores() {
     );
     drop(metadata);
 
-    sources.sync_path = moved_sync;
     sources.craqle_path = moved_craqle;
     let file = dir.path().join("moved.bundle");
     write_bundle(&sources, &file).unwrap();
@@ -425,11 +411,6 @@ fn bundles_moved_stores() {
         restore_backup(&file, &target, DatabaseKind::default())
             .unwrap()
             .bundle
-    );
-    let sync = open_database(target.join("document-sync"));
-    assert_eq!(
-        read_value(&sync, "bundle-test", b"state").unwrap(),
-        b"fresh-sync"
     );
     let metadata = CraqleNode::open(target.join("craqle")).unwrap();
     assert_eq!(
