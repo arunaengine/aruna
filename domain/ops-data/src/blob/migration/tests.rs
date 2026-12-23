@@ -1231,16 +1231,21 @@ fn rejects_wrong_event() {
 
 mod moving {
     use super::*;
-    use aruna_core::keyspaces::IMPORTED_OBJECT_KEYSPACE;
-    use aruna_core::structs::storage::backend_import::{DEFAULT_PATTERN, tagged_path};
+    use aruna_core::keyspaces::{IMPORT_COUNT_KEYSPACE, IMPORTED_OBJECT_KEYSPACE};
+    use aruna_core::structs::storage::backend_import::{
+        DEFAULT_PATTERN, PLAIN_PATTERN, tagged_path,
+    };
+    use aruna_core::structs::storage::overflow::{BucketLimits, BucketOverflow, count_key};
     use aruna_core::structs::storage::routing::{
         BackendCatalog, GroupRoutingInputs, RoutingTarget,
     };
+    use aruna_core::structs::storage::usage::BucketDelta;
     use std::collections::BTreeSet;
 
     const GROUP: Ulid = Ulid::from_parts(1, 1);
     const STORAGE: Ulid = Ulid::from_parts(5, 5);
     const IMPORT: Ulid = Ulid::from_parts(4, 4);
+    const OPEN: Ulid = Ulid::from_parts(6, 6);
 
     fn storage() -> BackendRef {
         BackendRef::Group(STORAGE)
@@ -1847,6 +1852,105 @@ mod moving {
         let effects = operation.next(read_result(Some(row.to_bytes().unwrap())));
 
         assert_eq!(effects, Ok(Next::Done(MigrateOutcome::Skipped)));
+    }
+
+    /// Links the whole bucket to the provider buckets `lab` and `lab-2`; the second one takes
+    /// new files and may hold ten.
+    fn linked_twice(operation: &mut MigrateVersionOperation) -> [BackendImport; 2] {
+        let link = |import_id: Ulid, folder: &str| BackendImport {
+            import_id,
+            backend_prefix: folder.to_string(),
+            key_prefix: String::new(),
+            write_pattern: PLAIN_PATTERN.to_string(),
+            ..rule()
+        };
+        let links = [link(IMPORT, "lab/"), link(OPEN, "lab-2/")];
+        let overflow = BucketOverflow {
+            limits: Some(BucketLimits {
+                max_objects: Some(10),
+                max_bytes: None,
+            }),
+            open: OPEN,
+            failure: None,
+        };
+        let mut routing = routing(links.to_vec());
+        routing.overflows.insert("b".to_string(), overflow);
+        operation.routing = Some(routing);
+        links
+    }
+
+    #[test]
+    fn counts_moved_file() {
+        // A move writes to the open provider bucket and counts there; a path the rule records
+        // already adds only its bytes.
+        for known in [false, true] {
+            let mut moved = operation("one.csv", Vec::new());
+            let links = linked_twice(&mut moved);
+            let version = raw_version();
+            copied(&mut moved, &version, false).unwrap();
+            assert_eq!(moved.plain_path.as_ref().unwrap().path, "lab-2/one.csv");
+            let default = Some(RoutingTarget::Backend(storage()));
+            rules_read(&mut moved, default, links).unwrap();
+            moved.next(storage_record(false)).unwrap();
+            moved
+                .next(read_result(Some(version.to_bytes().unwrap())))
+                .unwrap();
+            let row = ImportedObject::written(Ulid::from_parts(8, 8), "one.csv".into(), 40, None);
+            let row = known.then(|| row.to_bytes().unwrap().into());
+            let mut turn = moved.next(IoResult::Values(vec![None, row]));
+            let mut counts = Vec::new();
+            while let Ok(Next::Call(call)) = &turn {
+                if let IoCall::AddUsage { space, buckets, .. } = call
+                    && *space == IMPORT_COUNT_KEYSPACE
+                {
+                    counts.extend(buckets.iter().cloned());
+                }
+                turn = moved.next(IoResult::Done);
+            }
+            assert!(matches!(turn, Ok(Next::Then { .. })), "{turn:?}");
+            let delta = BucketDelta {
+                objects: i128::from(!known),
+                logical_bytes: 40,
+                ..Default::default()
+            };
+            assert_eq!(counts, [(count_key(OPEN), delta)]);
+        }
+    }
+
+    #[test]
+    fn older_link_stays() {
+        // A version with a linked file in an older provider bucket gets no second one.
+        let (version, old) = in_place();
+        let located = |old: &BackendLocation| {
+            let mut moved = operation("one.csv", Vec::new());
+            linked_twice(&mut moved);
+            moved.first().unwrap();
+            moved
+                .next(read_result(Some(version.to_bytes().unwrap())))
+                .unwrap();
+            let turn = moved.next(read_result(Some(old.to_bytes().unwrap())));
+            (moved, turn)
+        };
+        let (mut moved, turn) = located(&old);
+        let Ok(Next::Call(IoCall::Read(reads))) = &turn else {
+            panic!("expected the records of the paths, got {turn:?}")
+        };
+        let keys: Vec<Key> = reads.iter().map(|(_, key)| key.clone()).collect();
+        let expected = [
+            object_key(OPEN, "lab-2/one.csv"),
+            object_key(IMPORT, "lab/one.csv"),
+        ];
+        assert_eq!(keys, expected);
+        let row = ImportedObject::written(Ulid::from_bytes([2; 16]), "one.csv".into(), 40, None);
+        let rows = vec![None, Some(row.to_bytes().unwrap().into())];
+        let turn = moved.next(IoResult::Values(rows));
+        assert_eq!(turn, Ok(Next::Done(MigrateOutcome::Skipped)));
+
+        // A version that reads its file there stays as well.
+        let mut linked = old;
+        (linked.storage_bucket, linked.backend_path) = (String::new(), "lab/one.csv".to_string());
+        let (_, turn) = located(&linked);
+        assert_eq!(turn, Ok(Next::Done(MigrateOutcome::Skipped)));
     }
 
     #[test]
