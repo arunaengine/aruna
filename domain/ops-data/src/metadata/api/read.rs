@@ -32,9 +32,6 @@ pub fn query_metadata(
 
 impl From<LiveRecordsError> for MetadataApiError {
     fn from(error: LiveRecordsError) -> Self {
-        match error {
-            LiveRecordsError::TooMany => Self::ServiceUnavailable,
-            other => Self::Internal(other.to_string()),
-        }
+        Self::Internal(error.to_string())
     }
 }
