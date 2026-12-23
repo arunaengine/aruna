@@ -21,7 +21,7 @@ use crate::convert::{
     to_craqle_batch,
 };
 use crate::persist::{
-    effect_defers_persist, effect_persists_sync, flush_sync_journal, schedule_deferred_persist,
+    effect_defers_persist, effect_needs_flush, flush_node, schedule_deferred_persist,
 };
 use crate::{CRAQLE_LATENCY, GraphHandle, GraphInner, SLOW_CALL};
 
@@ -64,6 +64,9 @@ impl GraphHandle {
             Err(effect) => effect,
         };
         let effect = match effect {
+            MetadataEffect::StageGraphs { changes, records } => {
+                return Box::pin(self.run_stage(changes, records)).await;
+            }
             MetadataEffect::CheckStructure { jsonld } => {
                 let report = self.run_profile_shacl(move |engine| {
                     let structural = engine.structural(&jsonld)?;
@@ -214,10 +217,14 @@ impl GraphHandle {
             self.inner.read_permits.clone()
         };
         let _permit = permits.acquire_owned().await.ok();
-        let applied = mutates_graph.then(|| AppliedWrite::new(&inner));
+        let changed = || graph_iri.clone().map(|graph_iri| vec![graph_iri]);
+        let applied = mutates_graph.then(|| AppliedWrite::new(&inner.queries, changed()));
         let event = match tokio::task::spawn_blocking(move || {
             let _applied = applied;
-            blocking_span.in_scope(|| handle_effect(inner, effect))
+            let graph_iri = effect.graph_iri();
+            let run = |node: &_| Ok(handle_effect((&inner, node), effect));
+            let event = blocking_span.in_scope(|| inner.with_node(run));
+            event.unwrap_or_else(|error| MetadataEvent::Error { graph_iri, error })
         })
         .await
         {
@@ -921,7 +928,10 @@ fn sync_effect(
     }
 }
 
-fn handle_effect(inner: Arc<GraphInner>, effect: MetadataEffect) -> MetadataEvent {
+fn handle_effect(
+    (inner, node): (&Arc<GraphInner>, &CraqleNode),
+    effect: MetadataEffect,
+) -> MetadataEvent {
     let effect_name = effect.kind();
     let auth = AllowAllAuthorizer;
     let graph_iri = effect.graph_iri();
@@ -932,9 +942,8 @@ fn handle_effect(inner: Arc<GraphInner>, effect: MetadataEffect) -> MetadataEven
             | MetadataEffect::ExportRoCratePage { .. }
             | MetadataEffect::PlanBatch { .. }
     );
-    let persist_sync_success = effect_persists_sync(&effect);
+    let flush_success = effect_needs_flush(&effect);
     let deferred_persist_success = effect_defers_persist(&effect);
-    let node = &inner.node;
     let effect_span = debug_span!(
         "metadata.backend.effect",
         effect = effect_name,
@@ -961,6 +970,8 @@ fn handle_effect(inner: Arc<GraphInner>, effect: MetadataEffect) -> MetadataEven
         | MetadataEffect::BindTopic { .. }
         | MetadataEffect::MintTopic { .. }
         | MetadataEffect::AddTopicPeers { .. }
+        | MetadataEffect::StageGraphs { .. }
+        | MetadataEffect::ChangedGraphs { .. }
         | MetadataEffect::CheckStructure { .. }
         | MetadataEffect::CheckProfile { .. }
         | MetadataEffect::CachedShapes { .. }
@@ -998,8 +1009,8 @@ fn handle_effect(inner: Arc<GraphInner>, effect: MetadataEffect) -> MetadataEven
         | MetadataEffect::MergeBatch { .. }) => sync_effect(node, &auth, effect),
     });
 
-    let persist_error = if persist_sync_success && result.is_ok() {
-        flush_sync_journal(&inner, effect_name, graph_iri.as_deref()).err()
+    let persist_error = if flush_success && result.is_ok() {
+        flush_node(node, effect_name, graph_iri.as_deref()).err()
     } else {
         None
     };
