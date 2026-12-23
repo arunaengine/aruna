@@ -18,7 +18,8 @@ use aruna_core::node::state::ReadInfoOperation;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::storage::node_info::NodeUtilization;
-use aruna_ops_data::metadata::realm_counts::{RealmDocumentsOperation, RealmGroupsOperation};
+use aruna_ops_data::metadata::api::shard_count::CountDocumentsOperation;
+use aruna_ops_data::metadata::realm_counts::RealmGroupsOperation;
 use aruna_ops_identity::device_node::realm_documents::{
     installed_displays, installed_management_urls,
 };
@@ -346,13 +347,10 @@ pub async fn run_realm_info(
     let metadata_replication = RealmReplicationResponse {
         default_replication_factor: config.effective_replication_factor(),
     };
-    let live_datasets = match drive(
-        RealmDocumentsOperation::new(config.realm_id),
-        &state.get_ctx(),
-    )
-    .await
-    {
-        Ok(count) => count,
+    let ctx = state.get_ctx();
+    let count = CountDocumentsOperation::new((config.realm_id, ctx.node_id()), None);
+    let live_datasets = match drive(count, &ctx).await {
+        Ok(counts) => Some(counts.documents),
         Err(error) => {
             warn!(error = %error, "metadata document count unavailable for public realm overview");
             None

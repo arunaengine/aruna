@@ -8,6 +8,7 @@ use crate::convergence;
 
 use aruna_core::keys::generate_signing_key;
 use std::collections::{BTreeMap, HashSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -348,7 +349,7 @@ impl Topology {
         self.bearer_string_for(self.user_id)
     }
 
-    fn bearer_string_for(&self, user_id: UserId) -> String {
+    pub fn bearer_string_for(&self, user_id: UserId) -> String {
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         let claims = TokenClaims {
             sub: user_id.to_string(),
@@ -1708,6 +1709,16 @@ pub fn load_policy() -> FjallPersistPolicy {
     mode.parse().unwrap_or_default()
 }
 
+/// The address load nodes listen on: `ARUNA_ADDRESS` when they run on several machines, or a free
+/// port of this machine.
+fn load_address() -> SocketAddr {
+    let address = std::env::var("ARUNA_ADDRESS");
+    let address = address.as_deref().unwrap_or("127.0.0.1:0");
+    address
+        .parse()
+        .expect("ARUNA_ADDRESS is an address and a port")
+}
+
 /// The database of load nodes and of the storage and restart tests: `ARUNA_DATABASE`, or the
 /// default. A wrong name fails, so no run measures another database than the one it names.
 pub fn load_database() -> DatabaseKind {
@@ -1740,7 +1751,7 @@ pub async fn spawn_node_with(
     let storage = open_store(fjall_dir.to_str().ok_or("invalid storage path")?, policy)?;
     let net = NetHandle::new(
         NetConfig {
-            bind_addr: "127.0.0.1:0".parse().expect("valid bind addr"),
+            bind_addr: load_address(),
             fjall_persist_policy: policy,
             secret_key,
             realm_id,

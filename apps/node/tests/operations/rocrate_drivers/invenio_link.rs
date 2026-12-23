@@ -284,7 +284,7 @@ pub(super) async fn replace_crate(
             actor: fixture.actor.clone(),
             group_id: fixture.group_id,
             document_id: doc_id(1),
-            public: false,
+            public: Some(false),
             mutation: UpdateDocumentMutation::ReplaceRoCrate {
                 jsonld: document.to_string(),
             },

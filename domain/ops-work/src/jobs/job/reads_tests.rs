@@ -145,8 +145,7 @@ fn document() -> MetadataRegistryRecord {
 }
 
 fn document_result() -> IoResult {
-    let bytes = postcard::to_allocvec(&document()).unwrap();
-    IoResult::Values(vec![Some(bytes.into())])
+    child(Ok::<_, StorageReadError>(Some(document())))
 }
 
 // The owner reads a job; another user and an internal job read as absent.
@@ -175,7 +174,7 @@ fn joined_mint_authorized() {
     let auth = auth_of(stranger());
     let mut read = ReadableJobOperation::new(&auth, job_id(), None);
     let next = read.next(stored(Some(mint_record()))).unwrap();
-    assert!(matches!(next, Next::Call(IoCall::Read(rows)) if rows.len() == 1));
+    assert!(is_child(&next));
     assert!(is_child(&read.next(document_result()).unwrap()));
     match read.next(child(Ok::<_, AuthorizeError>(()))).unwrap() {
         Next::Done(Some(record)) => assert_eq!(record.created_by, stranger()),
@@ -228,8 +227,8 @@ fn foreign_stays_hidden() {
 
     let mut read = ReadableJobOperation::new(&auth, job_id(), None);
     read.next(stored(Some(mint_record()))).unwrap();
-    let missing = read.next(IoResult::Values(vec![None])).unwrap();
-    assert!(matches!(missing, Next::Done(None)));
+    let absent = child(Ok::<Option<MetadataRegistryRecord>, StorageReadError>(None));
+    assert!(matches!(read.next(absent), Ok(Next::Done(None))));
 }
 
 // An unreadable job is absent, and a key-waiting job also reports its waits.

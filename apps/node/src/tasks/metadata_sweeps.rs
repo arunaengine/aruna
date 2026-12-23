@@ -10,16 +10,21 @@ use aruna_scheduler::shutdown::Shutdown;
 use tracing::warn;
 
 use aruna_ops_data::metadata::registry_cache::WarmCachesOperation;
+use aruna_ops_data::metadata::shard_sweep::{ShardSweep, ShardSweepOperation};
 use aruna_ops_data::metadata::timestamp_sweep::{SWEEP_SCAN_LIMIT, TimestampSweepOperation};
 use aruna_ops_data::metadata::visibility_index::{
     PassOutcome, REBUILD_INTERVAL, VisibilityPassOperation, WORK_INTERVAL,
 };
 use aruna_runner::driver::{DriverContext, drive};
 
-/// Pause between two passes of the timestamp index sweep.
-const SWEEP_INTERVAL: Duration = Duration::from_secs(300);
+/// Looks at the shards between two passes of the timestamp index sweep.
+const SWEEP_ROUNDS: u32 = 5;
 
-/// Starts both index sweeps and primes the metadata caches so the first user query finds
+/// Pause between two looks at the shards this node holds. A shard that left keeps its registry
+/// entries for one such pause at least, which is longer than any read that may still use them.
+const SHARD_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Starts the index sweeps and primes the metadata caches so the first user query finds
 /// them warm. Never blocks startup.
 pub fn spawn_metadata_warmup(context: Arc<DriverContext>, shutdown: &Shutdown) {
     spawn_index_sweep(Arc::clone(&context), shutdown);
@@ -39,16 +44,29 @@ pub fn spawn_metadata_warmup(context: Arc<DriverContext>, shutdown: &Shutdown) {
     });
 }
 
-/// Runs the timestamp index sweep, resuming from the previous pass so no single pass walks
-/// the whole index.
+/// Keeps the registry to the documents of the shards this node holds, and in every few rounds
+/// runs the timestamp index sweep, resuming from the previous pass so no single pass walks the
+/// whole index.
 fn spawn_index_sweep(context: Arc<DriverContext>, shutdown: &Shutdown) {
     let token = shutdown.token();
     shutdown.spawn(async move {
         let mut cursor = None;
+        let mut shards = ShardSweep::default();
+        let mut round = 0u32;
         loop {
             tokio::select! {
                 _ = token.cancelled() => return,
-                _ = tokio::time::sleep(SWEEP_INTERVAL) => {}
+                _ = tokio::time::sleep(SHARD_INTERVAL) => {}
+            }
+            if let Some(node) = context.node_and_realm() {
+                match drive(ShardSweepOperation::new(node, shards.clone()), &context).await {
+                    Ok(swept) => shards = swept,
+                    Err(error) => warn!(error = %error, "Registry sweep of left shards failed"),
+                }
+            }
+            round = (round + 1) % SWEEP_ROUNDS;
+            if round != 0 {
+                continue;
             }
             let sweep = TimestampSweepOperation::new(cursor.take(), SWEEP_SCAN_LIMIT);
             match drive(sweep, &context).await {

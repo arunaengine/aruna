@@ -50,13 +50,13 @@ use aruna_core::metadata::api::CreateDocumentPayload;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::replication_protocol::{LocationSummary, LocationSummaryRequest};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_ops_data::metadata::api::find_record::FindRecordOperation;
 use aruna_ops_data::metadata::create_document::{
     CreateDocumentConfig, CreateDocumentError, CreateDocumentOperation, CreateDocumentResult,
 };
 use aruna_ops_data::metadata::create_entry::DocumentMintOperation;
 use aruna_ops_data::metadata::forward::route_create::RouteCreateOperation;
 use aruna_ops_data::metadata::forward::write::MetadataWriteError;
-use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_data::replication::locations::LocationSummaryError;
 use aruna_ops_data::replication::locations::remote::RemoteLocationOperation;
 use aruna_ops_data::s3::object::head::{
@@ -328,7 +328,7 @@ impl Operation for RecordCrateOperation {
         let actor = self.actor()?;
         // A re-driven job whose create already committed records it instead of importing again.
         if let Some(document_id) = self.saved_id {
-            let read = DocumentRecordOperation::new(document_id);
+            let read = FindRecordOperation::new(document_id);
             return self.call(RecordStep::Registry, IoCall::child(read));
         }
         let mint = DocumentMintOperation::job(actor, self.spec.group_id, self.document_path());

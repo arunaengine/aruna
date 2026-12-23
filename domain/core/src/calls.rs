@@ -802,7 +802,7 @@ impl<P: Operation> CallRun<P> {
             // A window group returned from a member adds all its members to the open window.
             Ok(Next::Call(IoCall::Group(EffectGroup {
                 members,
-                form: GroupForm::Window,
+                form: GroupForm::Window | GroupForm::Tasks,
                 ..
             }))) => {
                 if self.txn_id.is_some()
@@ -1295,7 +1295,7 @@ fn call_effect(call: IoCall, txn_id: Option<TxnId>) -> Result<(Wait, Effect), Io
         IoCall::Group(group) => {
             let wait = match group.form {
                 GroupForm::All { .. } | GroupForm::Set => Wait::Group,
-                GroupForm::Window => Wait::Window,
+                GroupForm::Window | GroupForm::Tasks => Wait::Window,
             };
             return Ok((wait, Effect::Group(group)));
         }

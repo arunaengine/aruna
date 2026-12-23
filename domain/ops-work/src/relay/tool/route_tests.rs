@@ -120,7 +120,9 @@ fn deadline(next: Result<Next<HolderFound>, ToolRouteError>) -> Option<Duration>
     assert_eq!(group.members.len(), 1);
     match group.form {
         GroupForm::All { deadline } => deadline,
-        GroupForm::Window | GroupForm::Set => panic!("a page is one bounded member"),
+        GroupForm::Window | GroupForm::Tasks | GroupForm::Set => {
+            panic!("a page is one bounded member")
+        }
     }
 }
 

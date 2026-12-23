@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::calls::{IoCall, IoError, IoResult, Next};
@@ -50,7 +50,7 @@ struct ScanRequest {
 /// The rows a plan has read so far and the time of its run.
 #[derive(Debug, Default, PartialEq)]
 pub struct PlanRows {
-    known: BTreeMap<(KeySpace, Key), Option<Value>>,
+    known: HashMap<(KeySpace, Key), Option<Value>>,
     wanted: BTreeSet<(KeySpace, Key)>,
     scans: BTreeMap<ScanRequest, Vec<(Key, Value)>>,
     wanted_scan: Option<ScanRequest>,

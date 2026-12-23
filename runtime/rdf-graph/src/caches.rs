@@ -241,8 +241,9 @@ impl VisibilityCache {
         }
     }
 
-    /// Keeps the cached registry usable under writes; with a generation, only when nothing
-    /// changed since. An update that comes after a later one of its document changes nothing.
+    /// Keeps the cached registry usable under writes. An update that comes after a later one of
+    /// its document changes nothing. Once anything changed since `expected_generation`, only a
+    /// newer row of a cached document counts, since a missing one may be deleted.
     pub(crate) fn upsert_at(
         &self,
         updates: &[MetadataRegistryRecord],
@@ -252,13 +253,22 @@ impl VisibilityCache {
             return;
         }
         let mut registry = locked(&self.registry);
-        if expected_generation.is_some_and(|generation| self.current_generation() != generation) {
-            return;
-        }
+        let current = self.current_generation();
+        let late = expected_generation.is_some_and(|generation| current != generation);
         self.advance_generation();
         let Some(entry) = registry.as_mut() else {
             return;
         };
+        let position =
+            |record: &MetadataRegistryRecord| (record.updated_at_ms, record.last_event_id);
+        let newer = |update: &&MetadataRegistryRecord| {
+            let stored = entry.records.get(&update.document_id).map(position);
+            match late {
+                true => stored.is_some_and(|stored| stored < position(update)),
+                false => stored.is_none_or(|stored| stored <= position(update)),
+            }
+        };
+        let updates: Vec<_> = updates.iter().filter(newer).collect();
         let new_records = (updates.iter())
             .filter(|update| !entry.records.contains_key(&update.document_id))
             .count();
@@ -267,13 +277,7 @@ impl VisibilityCache {
             return;
         }
         let mut touched_groups = HashSet::new();
-        let position =
-            |record: &MetadataRegistryRecord| (record.updated_at_ms, record.last_event_id);
         for update in updates {
-            let stored = entry.records.get(&update.document_id);
-            if stored.is_some_and(|stored| position(stored) > position(update)) {
-                continue;
-            }
             entry.records.insert(update.document_id, update.clone());
             touched_groups.insert(update.group_id);
         }

@@ -2,10 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::document::{
-    DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentOutboxRecord,
-    DocumentSyncRevision, DocumentTarget,
-};
+use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::errors::ConversionError;
 use aruna_core::events::Event;
@@ -32,10 +29,11 @@ use byteview::ByteView;
 use std::time::Duration;
 use ulid::Ulid;
 
-use aruna_core::placement::{registry_placement, resolve_shard_holders};
+use aruna_core::placement::resolve_shard_holders;
 use aruna_core::storage_entries::lifecycle_revision_change;
 use aruna_core::storage_read::parse_storage_read;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::structs::persistent_id::PersistentIdMapping;
 use aruna_core::structs::placement::record::PlacementRef;
 
 use aruna_core::errors::StorageReadError;
@@ -111,6 +109,18 @@ pub fn audit_entry(
     ))
 }
 
+/// The registry row of a revision whose graph is not there yet: `record` with no more readers
+/// than `stored` has. The commit of the graph opens it to the others.
+pub fn held_record(
+    stored: Option<&MetadataRegistryRecord>,
+    record: &MetadataRegistryRecord,
+) -> MetadataRegistryRecord {
+    MetadataRegistryRecord {
+        public: record.public && stored.is_none_or(|stored| stored.public),
+        ..record.clone()
+    }
+}
+
 pub fn create_outbox_entries(
     record: &MetadataRegistryRecord,
     audit: &MetadataAuditRecord,
@@ -177,8 +187,10 @@ pub fn create_materialization_entries(
     Ok(writes)
 }
 
+/// The rows of a logged event; `record` is the registry row it leaves, see [`held_record`].
 pub fn event_projection_entries(
     event: &MetadataEventRecord,
+    record: &MetadataRegistryRecord,
     audit: &MetadataAuditRecord,
     outbox: Option<&DocumentOutboxRecord>,
     materialization_status: &MaterializationStatusRecord,
@@ -187,7 +199,7 @@ pub fn event_projection_entries(
     let mut writes = aruna_core::storage_entries::logged_event_entries(event)?;
     writes.extend(aruna_core::storage_entries::checkpoint_entry(event));
     writes.extend(create_materialization_entries(
-        &event.record,
+        record,
         audit,
         event.event_id,
         outbox,
@@ -229,63 +241,22 @@ pub fn schedule_materialization() -> Effect {
     })
 }
 
-/// The document's registry row, published on the registry class's own
-/// everywhere-bound topic rather than the replica-capped bucket topic, so every
-/// node learns the routing mapping. `None` without config or a holder; replay re-plans.
-pub fn registry_outbox_record(
-    event: &MetadataEventRecord,
-    realm_config: Option<&RealmConfigDocument>,
-    allow_genesis: bool,
-) -> Option<DocumentOutboxRecord> {
-    let record = &event.record;
-    let config = realm_config?;
-    let placement = registry_placement(config, record);
-    if placement == PlacementRef::NIL {
-        return None;
-    }
-    let target = DocumentTarget::MetadataRegistry {
-        group_id: record.group_id,
-        document_id: record.document_id,
-    };
-    let peers = resolve_shard_holders(config, &placement);
-    if peers.is_empty() {
-        return None;
-    }
-    let change = DocumentChange {
-        base: None,
-        current: DocumentSyncRevision {
-            generation: record.updated_at_ms,
-            event_id: event.event_id,
-            actor: event.node_id,
-            updated_at_ms: record.updated_at_ms,
-        },
-        kind: DocumentChangeKind::Upsert,
-        placement,
-    };
-    Some(DocumentOutboxRecord {
-        outbox_id: event.event_id,
-        node_id: event.node_id,
-        target,
-        peers,
-        event: DocumentOutboxEvent::Upsert {
-            bytes: postcard::to_allocvec(record).expect("metadata registry record serializes"),
-            change,
-        },
-        placement,
-        generation: 0,
-        updated_at: event.occurred_at_ms / 1_000,
-        allow_genesis,
-        incarnation: None,
-    })
-}
-
+/// The event that tells the holders about `event`; a create brings its active `mapping` along.
 pub fn create_outbox_record(
     event: &MetadataEventRecord,
-    message: Option<&str>,
+    (message, mapping): (Option<&str>, Option<PersistentIdMapping>),
     realm_config: Option<&RealmConfigDocument>,
     allow_genesis: bool,
 ) -> DocumentOutboxRecord {
-    let lifecycle = MetadataLifecycleRecord::for_event(event.clone(), message.map(str::to_owned));
+    let message = message.map(str::to_owned);
+    let lifecycle = match mapping.filter(|_| event.is_create()) {
+        Some(mapping) => MetadataLifecycleRecord::Create {
+            event: Box::new(event.clone()),
+            message,
+            mapping: Box::new(mapping),
+        },
+        None => MetadataLifecycleRecord::for_event(event.clone(), message),
+    };
     let target = DocumentTarget::MetadataDocumentLifecycle {
         document_id: event.record.document_id,
     };
@@ -421,7 +392,7 @@ mod pure_tests {
         (
             record,
             audit,
-            create_outbox_record(&create_event, None, None, false),
+            create_outbox_record(&create_event, (None, None), None, false),
         )
     }
 

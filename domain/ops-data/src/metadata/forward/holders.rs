@@ -35,6 +35,17 @@ pub fn holds_metadata_id(
         .is_ok_and(|placement| holds_placement(config, &placement, local_node_id))
 }
 
+/// The nodes that hold the document its id names; none for an id without a placement.
+pub fn document_holders(
+    config: &RealmConfigDocument,
+    realm_id: RealmId,
+    document_id: Ulid,
+) -> Vec<NodeId> {
+    resolve_metadata_id(config, realm_id, None, document_id)
+        .map(|placement| resolve_shard_holders(config, &placement))
+        .unwrap_or_default()
+}
+
 /// Holders of the document's blind-hashed bucket: candidates for a create the
 /// origin cannot place. Every candidate holds that one bucket and a forwarded
 /// create stamps exactly it, so the answering candidate cannot change placement.

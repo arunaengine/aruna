@@ -99,7 +99,7 @@ fn config(
         actor,
         group_id: record.group_id,
         document_id: record.document_id,
-        public: true,
+        public: Some(true),
         mutation,
         expected_revision: None,
     }
@@ -400,6 +400,55 @@ fn update_plans_outside() {
     );
 }
 
+// The row holds back the readers of the newest event until its graph is there. An update that
+// names no visibility keeps what the event says and holds its own readers back too.
+#[test]
+fn waiting_readers_kept() {
+    let mut stored = record(&actor());
+    for (newest, asked, kept) in [
+        (true, None, true),
+        (false, None, false),
+        (true, Some(false), false),
+        (false, Some(true), true),
+    ] {
+        let mut update = commit(&stored, replace(&stored, "Readers"));
+        update.config.public = asked;
+        update.first().unwrap();
+        let mut turn = update.next(IoResult::Values(vec![encoded(&stored)]));
+        if asked.is_none() {
+            let key = event_log_key(stored.document_id, stored.last_event_id);
+            let read = IoCall::Read(vec![(EVENT_LOG_KEYSPACE, key)]);
+            assert_eq!(turn, Ok(Next::Call(read)));
+            let mut event = create_event(&stored);
+            event.record.public = newest;
+            turn = update.next(IoResult::Values(vec![encoded(&event)]));
+        }
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
+        update.next(page(Vec::new(), None)).unwrap();
+        let sidecars = sidecars(&stored, first_budget(&stored));
+        update.next(IoResult::Values(sidecars)).unwrap();
+        let rows = written(update.next(sizes(&stored)));
+        let event: MetadataEventRecord =
+            postcard::from_bytes(values_in(&rows, EVENT_LOG_KEYSPACE)[0]).unwrap();
+        assert_eq!(event.record.public, kept, "{newest}, {asked:?}");
+        for space in [METADATA_INDEX_KEYSPACE, DOCUMENT_INDEX_KEYSPACE] {
+            let row: MetadataRegistryRecord =
+                postcard::from_bytes(values_in(&rows, space)[0]).unwrap();
+            assert!(!row.public, "{space} opened before the graph changed");
+            assert_eq!(row.last_event_id, event.event_id);
+        }
+    }
+
+    // Fewer readers count at once.
+    stored.public = true;
+    let mut update = commit(&stored, replace(&stored, "Closed"));
+    update.config.public = Some(false);
+    let rows = written(commit_rows(&mut update, &stored, first_budget(&stored)));
+    let row = values_in(&rows, DOCUMENT_INDEX_KEYSPACE)[0];
+    let row: MetadataRegistryRecord = postcard::from_bytes(row).unwrap();
+    assert!(!row.public);
+}
+
 #[test]
 fn commit_runs_ordered() {
     // The commit re-reads the row, finds the window, checks the sidecars and history,
@@ -535,7 +584,7 @@ fn fenced_commit(
 #[test]
 fn update_takes_bucket() {
     // An admitted update stamps the generation it resolved at onto every outbox row.
-    let (mut commit, record, turn) = fenced_commit(&[None, None]);
+    let (mut commit, record, turn) = fenced_commit(&[None]);
     assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
     let rows = written(commit.next(sizes(&record)));
     let outboxes = outboxes(&rows);
@@ -548,7 +597,7 @@ fn update_takes_bucket() {
 #[test]
 fn closed_fence_rejects() {
     // The departing holder closed generation one: nothing may commit after that.
-    let (_, _, turn) = fenced_commit(&[Some(1), None]);
+    let (_, _, turn) = fenced_commit(&[Some(1)]);
     assert_eq!(turn, Err(UpdateDocumentError::PlacementFenced));
 }
 

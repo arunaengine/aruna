@@ -257,7 +257,10 @@ async fn pending_summary_listed() {
     write_pending_marker(&test, &record).await;
 
     let result = drive(
-        ListVisibleOperation::new(TEST_REALM_ID, summary_request(record.group_id, true)),
+        ListVisibleOperation::new(
+            (TEST_REALM_ID, None),
+            summary_request(record.group_id, true),
+        ),
         &test.context,
     )
     .await
@@ -267,7 +270,10 @@ async fn pending_summary_listed() {
     assert!(result.documents[0].rocrate_summary_jsonld.is_none());
 
     let plain = drive(
-        ListVisibleOperation::new(TEST_REALM_ID, summary_request(record.group_id, false)),
+        ListVisibleOperation::new(
+            (TEST_REALM_ID, None),
+            summary_request(record.group_id, false),
+        ),
         &test.context,
     )
     .await

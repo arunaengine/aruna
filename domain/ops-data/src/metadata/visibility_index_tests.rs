@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::metadata::api::MetadataApiError;
+use crate::metadata::api::public_page::EarliestPublicOperation;
 use crate::metadata::repository::create_outbox_entries;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
@@ -54,8 +56,8 @@ async fn visible_page(
     .await
 }
 
-async fn earliest_visible(context: &DriverContext) -> Result<Option<u64>, VisibilityError> {
-    drive(EarliestVisibleOperation::new(), context).await
+async fn earliest_visible(context: &DriverContext) -> Result<Option<u64>, MetadataApiError> {
+    drive(EarliestPublicOperation::new(REALM, None), context).await
 }
 
 async fn effective_datestamp(
@@ -360,7 +362,7 @@ async fn unbuilt_fails_closed() {
     ));
     assert!(matches!(
         earliest_visible(&context).await,
-        Err(VisibilityError::Unavailable)
+        Err(MetadataApiError::ServiceUnavailable)
     ));
 }
 

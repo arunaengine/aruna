@@ -365,7 +365,7 @@ async fn quarantine_rejects_placement() {
     .expect("realm config writes");
 
     // A document whose stamped shard is not the one its id decodes to fails
-    // the placement fence permanently, on both the registry and create paths.
+    // the placement fence permanently, on both the mapping and create paths.
     let document = |bucket: u16, seed: u64| {
         MetaResourceId::from_parts(seed, handle, BucketId::new(bucket).unwrap(), 1)
             .unwrap()
@@ -394,7 +394,7 @@ async fn quarantine_rejects_placement() {
     );
     bad_record.placement = mismatched;
     let mut bad_create = metadata_create_event(group_id, bad_document, 100, bad_event_id, 75);
-    bad_create.record = bad_record.clone();
+    bad_create.record = bad_record;
     let mut good_record = registry_record(
         group_id,
         good_document,
@@ -404,18 +404,14 @@ async fn quarantine_rejects_placement() {
     );
     good_record.placement = matching;
     let mut good_create = metadata_create_event(group_id, good_document, 100, good_event_id, 75);
-    good_create.record = good_record.clone();
+    good_create.record = good_record;
 
-    let registry_target = |document_id| DocumentTarget::MetadataRegistry {
-        group_id,
-        document_id,
-    };
     let create_target = |document_id, event_id| DocumentTarget::MetadataCreateEvent {
         document_id,
         event_id,
     };
-    let bad_topic = registry_target(bad_document).sync_topic_id(realm_id, &mismatched);
-    let good_topic = registry_target(good_document).sync_topic_id(realm_id, &matching);
+    let bad_topic = persistent_id_target(bad_document).sync_topic_id(realm_id, &mismatched);
+    let good_topic = persistent_id_target(good_document).sync_topic_id(realm_id, &matching);
     service
         .ensure_sync_topics(&[bad_topic, good_topic], Vec::new())
         .expect("metadata shard topic genesis");
@@ -430,16 +426,18 @@ async fn quarantine_rejects_placement() {
         kind: DocumentChangeKind::Upsert,
         placement,
     };
-    let bad_registry_event = Ulid::from_parts(2_157, 1);
-    let good_registry_event = Ulid::from_parts(2_158, 1);
+    let bad_mapping_event = Ulid::from_parts(2_157, 1);
+    let bad_mapping = pid_mapping(bad_document, local_node, bad_mapping_event);
+    let good_mapping_event = Ulid::from_parts(2_158, 1);
+    let good_mapping = pid_mapping(good_document, local_node, good_mapping_event);
     let published = service
         .publish_documents(
             vec![
                 DocumentSyncPublish::Upsert {
-                    event_id: bad_registry_event,
-                    target: registry_target(bad_document),
-                    bytes: postcard::to_allocvec(&bad_record).expect("registry serializes"),
-                    change: change(bad_registry_event, mismatched),
+                    event_id: bad_mapping_event,
+                    target: persistent_id_target(bad_document),
+                    bytes: bad_mapping.to_bytes().expect("mapping serializes"),
+                    change: persistent_id_change(&bad_mapping, mismatched),
                     allow_genesis: true,
                 },
                 DocumentSyncPublish::Upsert {
@@ -450,10 +448,10 @@ async fn quarantine_rejects_placement() {
                     allow_genesis: true,
                 },
                 DocumentSyncPublish::Upsert {
-                    event_id: good_registry_event,
-                    target: registry_target(good_document),
-                    bytes: postcard::to_allocvec(&good_record).expect("registry serializes"),
-                    change: change(good_registry_event, matching),
+                    event_id: good_mapping_event,
+                    target: persistent_id_target(good_document),
+                    bytes: good_mapping.to_bytes().expect("mapping serializes"),
+                    change: persistent_id_change(&good_mapping, matching),
                     allow_genesis: true,
                 },
                 DocumentSyncPublish::Upsert {
@@ -479,7 +477,11 @@ async fn quarantine_rejects_placement() {
         .await
         .expect("mismatched placements are quarantined");
 
-    assert!(applied.targets.contains(&registry_target(good_document)));
+    assert!(
+        applied
+            .targets
+            .contains(&persistent_id_target(good_document))
+    );
     assert!(
         applied
             .targets
@@ -488,8 +490,8 @@ async fn quarantine_rejects_placement() {
     let records = quarantine_rows(&storage).await;
     assert_eq!(records.len(), 2, "{records:?}");
     assert_eq!(
-        quarantined_reason(&records, bad_registry_event),
-        "metadata registry record has a mismatched placement configuration"
+        quarantined_reason(&records, bad_mapping_event),
+        "persistent id mapping has a mismatched placement configuration"
     );
     assert_eq!(
         quarantined_reason(&records, bad_event_id),

@@ -772,7 +772,8 @@ docker compose run --rm --no-deps -v /srv/aruna/backups:/backups aruna \
   /run/aruna-doctor export-raw /data /backups/node.sqlite
 docker compose run --rm --no-deps -v /srv/aruna/backups:/backups aruna \
   /run/aruna-doctor export-raw /data /backups/graph.jsonl --format json-lines \
-  --keyspace graph/graphs --keyspace graph/quads --keyspace graph/terms
+  --keyspace graph/graph_rows --keyspace graph/graphs --keyspace graph/quads \
+  --keyspace graph/terms
 ```
 
 The default format is one SQLite file with a table for each keyspace. Its table `keyspaces` tells
@@ -864,8 +865,9 @@ These filters with `=` read only the matching part of a large table: `bucket`, a
 `users`, `groups` and `jobs`; `key_hex` in every table, and `key` in most. Other filters can read the
 whole table, row by row, without holding it in memory.
 
-The text of metadata documents is in the tables `"graph/terms"`, `"graph/quads"` and
-`"graph/graphs"`. Their names need the quotes.
+The text of metadata documents is in the table `"graph/terms"`. The graph of a small document is one
+row in `"graph/graph_rows"`; the graph of a larger one is in `"graph/quads"` and `"graph/graphs"`.
+Their names need the quotes.
 
 `aruna-doctor sql-export` writes the same tables to a file:
 

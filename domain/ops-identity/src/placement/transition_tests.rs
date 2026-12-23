@@ -443,13 +443,18 @@ fn sourceless(predecessor_epoch: u64) -> CompletionStepOperation {
     transition.plan.buckets[0].predecessor_epoch = predecessor_epoch;
     transition.barriers.push(barrier(node(1)));
     let mut operation = completion(&transition);
+    assert!(runs_child(operation.first()));
     assert!(matches!(
-        shard_effect(operation.first()),
+        shard_effect(operation.next(records_entered(true))),
         ShardNetEffect::FrontierRoot { .. }
     ));
     let root = shard_event(ShardNetEvent::Root(Ok([7; 32])));
     assert!(runs_child(operation.next(root)));
     operation
+}
+
+fn records_entered(complete: bool) -> IoResult {
+    child(Ok::<_, IoError>(complete))
 }
 
 /// A target with one other old holder, past its barrier check.
@@ -550,8 +555,22 @@ fn failed_root_pending() {
     transition.barriers.push(barrier(node(1)));
     let mut operation = completion(&transition);
     operation.first().unwrap();
+    operation.next(records_entered(true)).unwrap();
     let failed = shard_event(ShardNetEvent::Root(Err("no genesis".to_string())));
     assert_eq!(operation.next(failed), Ok(Next::Done(StepPlan::Pending)));
+}
+
+// A node counts as a holder only once its registry has every document of the shard.
+#[test]
+fn unentered_records_wait() {
+    let mut transition = transition(vec![node(1)], vec![node(1)]);
+    transition.barriers.push(barrier(node(1)));
+    let mut operation = completion(&transition);
+    assert!(runs_child(operation.first()));
+    assert_eq!(
+        operation.next(records_entered(false)),
+        Ok(Next::Done(StepPlan::Pending))
+    );
 }
 
 #[test]
@@ -624,8 +643,11 @@ fn converged_source_hashed() {
     let mut operation = with_source();
     operation.next(topic_known()).unwrap();
     let converged = Some((node(2), [1u8; 32]));
+    assert!(runs_child(
+        operation.next(child(Ok::<_, IoError>(converged)))
+    ));
     assert!(matches!(
-        shard_effect(operation.next(child(Ok::<_, IoError>(converged)))),
+        shard_effect(operation.next(records_entered(true))),
         ShardNetEffect::FrontierRoot { .. }
     ));
 }

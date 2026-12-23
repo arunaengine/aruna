@@ -25,6 +25,9 @@ pub const IRI_INDEX_KEYSPACE: &str = "metadata_iri_reference_index";
 pub const DATA_LINK_KEYSPACE: &str = "metadata_data_links";
 /// The same postings by document first, so a materialization replaces exactly its own rows.
 pub const DOCUMENT_LINK_KEYSPACE: &str = "metadata_document_links";
+/// Registry records of documents whose shard this node left, by shard and document. They are
+/// entered again when the node holds the shard once more.
+pub const LEFT_RECORD_KEYSPACE: &str = "metadata_left_records";
 pub const METADATA_HOLDERS_KEYSPACE: &str = "metadata_holders";
 /// Time-ordered index of registry records by `updated_at_ms`, for OAI-PMH
 /// datestamp enumeration (#320). Written atomically with each registry record.
@@ -612,6 +615,8 @@ pub const CRAQLE_TERMS_KEYSPACE: &str = "graph/terms";
 pub const CRAQLE_QUADS_KEYSPACE: &str = "graph/quads";
 pub const CRAQLE_GRAPHS_KEYSPACE: &str = "graph/graphs";
 pub const CRAQLE_LOG_KEYSPACE: &str = "graph/log";
+/// Small graphs, one row each with everything the other keyspaces hold of a larger one.
+pub const CRAQLE_ROWS_KEYSPACE: &str = "graph/graph_rows";
 /// The local fence row of each distributed bucket set by set id; publication transactions read it.
 pub const DISTRIBUTION_FENCE_KEYSPACE: &str = "distribution_fences";
 /// Sets whose record holds open lifecycle work for this node, by set id, until it is settled.
@@ -694,6 +699,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     IRI_INDEX_KEYSPACE,
     DATA_LINK_KEYSPACE,
     DOCUMENT_LINK_KEYSPACE,
+    LEFT_RECORD_KEYSPACE,
     METADATA_HOLDERS_KEYSPACE,
     UPDATED_INDEX_KEYSPACE,
     VISIBILITY_INDEX_KEYSPACE,
@@ -970,6 +976,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     CRAQLE_QUADS_KEYSPACE,
     CRAQLE_GRAPHS_KEYSPACE,
     CRAQLE_LOG_KEYSPACE,
+    CRAQLE_ROWS_KEYSPACE,
     TRANSITION_KEYSPACE,
     TRANSITION_QUEUE_KEYSPACE,
     TRANSITION_CLEANUP_KEYSPACE,

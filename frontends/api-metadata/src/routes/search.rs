@@ -345,8 +345,9 @@ filters its own document and bucket hits, a group hit is filtered against READ o
 so a caller never learns of a group it may not read, and the user directory searches only public profile fields.
 
 **Behavior**
-- Documents and buckets fan out over at most 32 of the realm's serving nodes under one shared
-  deadline of about 12 seconds; groups are matched locally.
+- Documents are searched on as few nodes as together hold them all, buckets on at most 32 of the
+  realm's serving nodes, both under one shared deadline of about 12 seconds; groups are matched
+  locally.
 - A path-restricted caller or a realm policy denial omits the `users` section.
   A section that was not requested is omitted.
 - An answer can be partial and is still 200: for documents and buckets a non-zero `nodes_failed`

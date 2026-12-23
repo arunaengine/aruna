@@ -43,10 +43,9 @@ use crate::metadata::profile::rules::{
     submission_profile_tag,
 };
 use crate::metadata::repository::{
-    create_outbox_record, event_projection_entries, registry_outbox_record,
-    schedule_materialization,
+    create_outbox_record, event_projection_entries, held_record, schedule_materialization,
 };
-use aruna_ops_identity::sync::outbox::record::{outbox_write_entry, schedule_drain_effect};
+use aruna_ops_identity::sync::outbox::record::schedule_drain_effect;
 use aruna_ops_identity::sync::shard_placement::sort_node_ids;
 
 const RAW_EVENT_LIMIT: usize = EVENT_LIMIT as usize;
@@ -60,7 +59,8 @@ pub struct UpdateDocumentConfig {
     pub actor: aruna_core::structs::identity::auth::Actor,
     pub group_id: GroupId,
     pub document_id: Ulid,
-    pub public: bool,
+    /// Whether everybody may read the document; `None` keeps what its newest event says.
+    pub public: Option<bool>,
     pub mutation: UpdateDocumentMutation,
     /// The newest event the caller based the change on; any later event fails the update.
     pub expected_revision: Option<Ulid>,
@@ -419,6 +419,7 @@ impl UpdateDocumentOperation {
         Ok(UpdateCommitOperation {
             config: self.config.clone(),
             event_id: self.event_id,
+            stored: None,
             update_event: None,
             planned_batch: self.planned_batch.take(),
             actor: self.actor.take(),
@@ -456,6 +457,8 @@ impl UpdateDocumentOperation {
 pub struct UpdateCommitOperation {
     config: UpdateDocumentConfig,
     event_id: Ulid,
+    /// The registry row the update replaces.
+    stored: Option<MetadataRegistryRecord>,
     update_event: Option<MetadataEventRecord>,
     planned_batch: Option<MetadataBatch>,
     actor: Option<MetadataActor>,
@@ -480,6 +483,8 @@ pub struct UpdateCommitOperation {
 enum CommitStage {
     /// Re-reading the registry row inside the transaction.
     Registry,
+    /// Reading the newest event of a document whose readers wait for its graph.
+    Newest,
     /// Reading the latest checkpoint, which opens the current history window.
     Window,
     /// Reading this node's budget, the accepted create, the fences and the window's opening.
@@ -511,6 +516,7 @@ impl Operation for UpdateCommitOperation {
     fn next(&mut self, result: IoResult) -> CommitTurn {
         match self.stage {
             CommitStage::Registry => self.registry_read(result),
+            CommitStage::Newest => self.newest_read(result),
             CommitStage::Window => self.window_read(result),
             CommitStage::Sidecars => self.sidecars_read(result),
             CommitStage::History => self.history_read(result),
@@ -523,8 +529,12 @@ impl Operation for UpdateCommitOperation {
 }
 
 impl UpdateCommitOperation {
-    fn updated_record(&self, mut record: MetadataRegistryRecord) -> MetadataRegistryRecord {
-        record.public = self.config.public;
+    fn updated_record(
+        &self,
+        mut record: MetadataRegistryRecord,
+        public: bool,
+    ) -> MetadataRegistryRecord {
+        record.public = public;
         record.updated_at_ms = self.now_ms;
         record
     }
@@ -598,16 +608,10 @@ impl UpdateCommitOperation {
         let Some(config) = self.realm_config.as_ref() else {
             return Vec::new();
         };
-        [
-            record.placement,
-            aruna_core::placement::registry_placement(config, record),
-        ]
-        .into_iter()
-        .filter_map(|placement| {
-            let generation = aruna_core::placement::fence::write_generation(config, &placement)?;
-            Some((placement, generation))
-        })
-        .collect()
+        aruna_core::placement::fence::write_generation(config, &record.placement)
+            .map(|generation| (record.placement, generation))
+            .into_iter()
+            .collect()
     }
 
     fn generation_of(&self, placement: &PlacementRef) -> u64 {
@@ -628,22 +632,13 @@ impl UpdateCommitOperation {
         // never mints the lifecycle sync topic genesis.
         let message = self.message.as_deref();
         let lifecycle_outbox =
-            create_outbox_record(event, message, self.realm_config.as_ref(), false)
+            create_outbox_record(event, (message, None), self.realm_config.as_ref(), false)
                 .fenced_at(self.generation_of(&event.record.placement));
         let outbox = (!event.record.holder_node_ids.is_empty()).then_some(&lifecycle_outbox);
         let status = MaterializationStatusRecord::pending(event, now);
         let job = MetadataMaterializationRecord::new(event, now);
-        let mut writes = event_projection_entries(event, &audit, outbox, &status, &job)?;
-        // Refresh the everywhere-bound registry row so non-holders see the new
-        // revision, not just the bucket's holders.
-        if let Some(registry_outbox) =
-            registry_outbox_record(event, self.realm_config.as_ref(), false).map(|record| {
-                let generation = self.generation_of(&record.placement);
-                record.fenced_at(generation)
-            })
-        {
-            writes.push(outbox_write_entry(&registry_outbox).map_err(ConversionError::from)?);
-        }
+        let record = held_record(self.stored.as_ref(), &event.record);
+        let mut writes = event_projection_entries(event, &record, &audit, outbox, &status, &job)?;
         if let Some(message) = message {
             writes.push(commit_message_entry(event, message)?);
         }
@@ -889,7 +884,29 @@ impl UpdateCommitOperation {
             .ok_or(UpdateDocumentError::DocumentNotFound)?;
         let record: MetadataRegistryRecord =
             postcard::from_bytes(&bytes).map_err(ConversionError::from)?;
-        let record = self.updated_record(record);
+        if let Some(public) = self.config.public.or(record.public.then_some(true)) {
+            return self.open_window(record, public);
+        }
+        // The row may only hold back readers until the graph of the newest event is there.
+        let key = event_log_key(record.document_id, record.last_event_id);
+        self.stored = Some(record);
+        self.stage = CommitStage::Newest;
+        Ok(Next::Call(IoCall::Read(vec![(EVENT_LOG_KEYSPACE, key)])))
+    }
+
+    fn newest_read(&mut self, result: IoResult) -> CommitTurn {
+        let newest = (result.value()?.as_deref())
+            .map(postcard::from_bytes::<MetadataEventRecord>)
+            .transpose()
+            .map_err(ConversionError::from)?;
+        let stored = (self.stored.take()).ok_or(UpdateDocumentError::DocumentNotFound)?;
+        self.open_window(stored, newest.is_some_and(|event| event.record.public))
+    }
+
+    /// Prepares the event on `stored` and reads the checkpoint that opens its history window.
+    fn open_window(&mut self, stored: MetadataRegistryRecord, public: bool) -> CommitTurn {
+        let record = self.updated_record(stored.clone(), public);
+        self.stored = Some(stored);
         self.update_event = Some(self.update_event_record(&record)?);
         self.fenced = self.fenced_buckets(&record);
         self.stage = CommitStage::Window;

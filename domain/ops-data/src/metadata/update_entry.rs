@@ -5,6 +5,7 @@
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::{Effect, StorageEffect};
+use aruna_core::errors::StorageReadError;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
@@ -29,6 +30,7 @@ use crate::metadata::profile::rules::stale_status;
 use crate::metadata::profile::validation::{
     MetadataProfilePreview, ProfileAssessOperation, submission_verdict,
 };
+use crate::metadata::record_reads::DocumentRecordOperation;
 use crate::metadata::update_document::{UpdateDocumentError, UpdateDocumentOperation};
 use aruna_core::metadata::api::UpdateDocumentMutation;
 
@@ -57,6 +59,8 @@ enum EntryStage {
     Validate,
     Generation,
     Update,
+    /// The row a public update left, which may hold back readers until its graph is there.
+    Row,
     Cache,
 }
 
@@ -89,14 +93,17 @@ impl Operation for UpdateEntryOperation {
             EntryStage::Validate => self.validated(result),
             EntryStage::Generation => self.generation_read(result),
             EntryStage::Update => self.updated(result),
+            EntryStage::Row => {
+                match result.child::<Option<MetadataRegistryRecord>, StorageReadError>()? {
+                    Ok(Some(row)) => self.cache(row),
+                    // The row is committed; the cache refills from storage.
+                    Ok(None) | Err(_) => self.done(),
+                }
+            }
             EntryStage::Cache => {
                 // The row is committed; a cache that missed it refills from storage.
                 let _ = result.event();
-                let updated = self
-                    .updated
-                    .take()
-                    .ok_or_else(|| MetadataError::Backend("the updated row is missing".into()))?;
-                Ok(Next::Done(updated))
+                self.done()
             }
         }
     }
@@ -184,16 +191,31 @@ impl UpdateEntryOperation {
 
     fn updated(&mut self, result: IoResult) -> EntryTurn {
         let updated = result.child::<MetadataRegistryRecord, UpdateDocumentError>()??;
-        let Some(generation) = self.generation else {
-            return Ok(Next::Done(updated));
-        };
+        self.updated = Some(updated.clone());
+        if self.generation.is_none() {
+            return self.done();
+        }
+        if !updated.public {
+            return self.cache(updated);
+        }
+        self.stage = EntryStage::Row;
+        let read = DocumentRecordOperation::new(updated.document_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn cache(&mut self, row: MetadataRegistryRecord) -> EntryTurn {
         let cache = MetadataEffect::CacheRecords {
-            records: vec![updated.clone()],
-            generation: Some(generation),
+            records: vec![row],
+            generation: self.generation,
         };
-        self.updated = Some(updated);
         self.stage = EntryStage::Cache;
         Ok(Next::Call(metadata_call(cache)))
+    }
+
+    fn done(&mut self) -> EntryTurn {
+        let updated = (self.updated.take())
+            .ok_or_else(|| MetadataError::Backend("the updated row is missing".into()))?;
+        Ok(Next::Done(updated))
     }
 }
 
@@ -542,7 +564,7 @@ mod tests {
             },
             group_id: Ulid::from_parts(2, 2),
             document_id: document(),
-            public: false,
+            public: Some(false),
             mutation,
             expected_revision,
         });

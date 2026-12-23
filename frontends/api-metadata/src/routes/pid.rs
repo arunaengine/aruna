@@ -36,12 +36,13 @@ use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structs::storage::replication::{ARUNA_DATA_PREFIX, W3idIdentifier};
 use aruna_ops_data::holder_choice::{HolderCandidate, PickHolderOperation};
 use aruna_ops_data::metadata::api::MetadataApiError;
+use aruna_ops_data::metadata::api::find_record::FindRecordOperation;
 use aruna_ops_data::metadata::api::identifier_fanout::lookup_identifier_distributed;
+use aruna_ops_data::metadata::forward::holders::document_holders;
 use aruna_ops_data::metadata::identifier_lookup::IdentifierQuery;
 use aruna_ops_data::metadata::persistent_id::forward::{
     PidRouteOperation, outcome_mapping, outcome_resolution, outcome_status,
 };
-use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_runner::driver::DriverContext;
 use aruna_runner::driver::drive;
@@ -389,9 +390,9 @@ pub(crate) async fn list_persistent_ids(
 ) -> ServerResult<Json<Vec<PersistentView>>> {
     let document_id = Ulid::from_string(&document_id).map_err(|_| ServerError::BadRequest)?;
     let ctx = state.get_ctx();
-    let record = drive(DocumentRecordOperation::new(document_id), &ctx)
+    let record = drive(FindRecordOperation::new(document_id), &ctx)
         .await
-        .map_err(|error| ServerError::InternalError(error.into()))?;
+        .map_err(|_| ServerError::ServiceUnavailable)?;
     let status = PersistentIdRequest::Status;
     let caller = (None, auth.clone());
     let routed = pid_request(&ctx, state.get_realm_id(), document_id, status, caller)
@@ -437,9 +438,8 @@ pub(crate) async fn list_persistent_ids(
 - Invenio ids are unique per repository; without `endpoint` every repository's match is returned.
 - Matches are ordered `published` first, then by document id. One document appears once.
 - `pid` is present once the document's w3id identifier is active.
-- Every node answers the same way: the lookup asks all realm nodes, because each node indexes
-  only the mappings it holds.
-- `incomplete` is true when some node did not answer, so more matches may exist.
+- Every node answers the same way: the lookup asks as few nodes as together hold every mapping.
+- `incomplete` is true when no holder of some mappings answered, so more matches may exist.
 
 **Errors**
 - 404 when no readable document holds the identifier, so private documents stay hidden.
@@ -916,8 +916,8 @@ async fn pid_request(
     drive(route, ctx).await
 }
 
-/// The holder that should serve `document_id`, or `None` to serve it here: this node holds
-/// no registry record of it, no holder is a fresh candidate, or this node was chosen. Of two
+/// The holder that should serve `document_id`, or `None` to serve it here: its id names no
+/// holder, no holder is a fresh candidate, or this node was chosen. Of two
 /// random fresh holders, the one with more free download slots wins; it never chooses again.
 async fn choose_holder(
     context: &DriverContext,
@@ -925,10 +925,12 @@ async fn choose_holder(
     document_id: Ulid,
     now_ms: u64,
 ) -> Option<HolderCandidate> {
-    let record = drive(DocumentRecordOperation::new(document_id), context)
+    let (_, realm_id) = context.node_and_realm()?;
+    let config = drive(GetConfigOperation::new(realm_id), context)
         .await
-        .ok()??;
-    let choice = PickHolderOperation::new(&record.holder_node_ids, now_ms);
+        .ok()?;
+    let holders = document_holders(&config, realm_id, document_id);
+    let choice = PickHolderOperation::new(&holders, now_ms);
     // Unlike DRS, a PID never serves from a holder without a published API.
     let chosen = drive(choice, context).await.ok().flatten();
     chosen.filter(|chosen| chosen.node_id != local_node_id && chosen.urls.api.is_some())

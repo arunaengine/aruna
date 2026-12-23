@@ -21,8 +21,9 @@ use super::record::OUTBOX_DRAIN_SIZE;
 use super::rotation::OutboxRotation;
 use crate::sync::shard_placement::{DEFER_RETRY_AFTER, sort_node_ids};
 
-/// Records one publish or sync sub-batch holds at most.
-pub const DRAIN_SUBBATCH_RECORDS: usize = 512;
+/// Records one publish or sync sub-batch holds at most. The more there are, the more documents of a
+/// topic share one signed event.
+pub const DRAIN_SUBBATCH_RECORDS: usize = 2_048;
 /// Pages one drain invocation may examine, so a large or blocked queue cannot
 /// monopolise a task invocation.
 pub const OUTBOX_INVOCATION_PAGES: usize = 2;

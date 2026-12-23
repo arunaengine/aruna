@@ -3,14 +3,18 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::{GraphId, node_id};
 use super::{MergeChecks, MergeOutput, MergeRequest, free_space, merge_node, stored_merge};
 use crate::bundle::tests::{check_serves, insert, seed_stopped, stopped_node};
 use crate::tests::fixtures::{built_kinds, env_lock, node_env, open_database};
+use crate::tests::fixtures::{named_kind, open_graphs, write_old_node};
 use aruna_core::keyspaces::{
-    GRAPH_SPACE_PREFIX, MATERIALIZATION_JOB_KEYSPACE, METADATA_ACTOR_KEYSPACE, SYNC_SPACE_PREFIX,
+    CRAQLE_GRAPHS_KEYSPACE, GRAPH_SPACE_PREFIX, MATERIALIZATION_JOB_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, METADATA_ACTOR_KEYSPACE, SYNC_SPACE_PREFIX,
 };
-use aruna_core::metadata::MetadataActor;
+use aruna_core::metadata::{MaterializationState, MaterializationStatusRecord, MetadataActor};
 use aruna_core::structs::identity::node_layout::StoreMerge;
+use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use commonstorage::backup::BackupError;
 use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
 use std::collections::BTreeMap;
@@ -82,7 +86,7 @@ fn request(root: &Path) -> MergeRequest {
     }
 }
 
-pub(super) fn merge(root: &Path) -> Result<MergeOutput, BackupError> {
+pub(crate) fn merge(root: &Path) -> Result<MergeOutput, BackupError> {
     merge_node(&request(root), free_space)
 }
 
@@ -113,7 +117,7 @@ fn write_node(root: &Path, kind: DatabaseKind, rows: &Rows) {
 
 /// [`old_node`] with every database of the default kind.
 fn default_node(dir: &Path) -> (PathBuf, Rows) {
-    let kind = DatabaseKind::default();
+    let kind = named_kind();
     old_node(dir, kind, kind)
 }
 
@@ -380,8 +384,7 @@ fn foreign_rows_refused() {
 // The checks find a graph with later edits than the node knows, and count open work as it is.
 #[test]
 fn checks_name_gaps() {
-    use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
-    use craqle::{AllowAllAuthorizer, CraqleNode, EncodedTerm, GraphId, MaterializedQuadChange};
+    use craqle::{AllowAllAuthorizer, CraqleNode, EncodedTerm, MaterializedQuadChange};
 
     let dir = tempfile::tempdir().unwrap();
     let root = stopped_node(dir.path()).database_dir;
@@ -429,7 +432,7 @@ fn checks_name_gaps() {
     }
     insert(&main, MATERIALIZATION_JOB_KEYSPACE, b"job", b"open");
     drop(main);
-    split_node(&root, DatabaseKind::default());
+    split_node(&root, named_kind());
     let checks = merge(&root).unwrap().checks;
     let expected = MergeChecks {
         actors: 2,
@@ -439,6 +442,142 @@ fn checks_name_gaps() {
     };
     assert_eq!(checks, expected);
     assert_eq!(checks.open_work[MATERIALIZATION_JOB_KEYSPACE], 1);
+}
+
+/// The document whose graph [`write_old_node`] wrote with one edit, and one with only a policy.
+const OLD_DOCUMENTS: [Ulid; 2] = [Ulid(42), Ulid(43)];
+
+/// Lets the node at `root` count `document_id` as built and as edited by itself up to `counter`.
+fn insert_document(root: &Path, document_id: Ulid, counter: u64) {
+    let main = open_database(root);
+    let own = MetadataActor {
+        document_id,
+        actor: node_id(&main).unwrap(),
+        counter,
+        last_event_id: document_id,
+        rejected: Vec::new(),
+    };
+    let status = MaterializationStatusRecord {
+        document_id,
+        event_id: document_id,
+        graph_iri: MetadataRegistryRecord::graph_iri_for(document_id),
+        context_digest: None,
+        dataset_digest: None,
+        state: MaterializationState::Materialized,
+        attempts: 1,
+        failures: 0,
+        last_error: None,
+        updated_at_ms: 1,
+    };
+    let (own, status) = (postcard::to_allocvec(&own), postcard::to_allocvec(&status));
+    let key = document_id.to_bytes();
+    insert(&main, METADATA_ACTOR_KEYSPACE, &key, &own.unwrap());
+    insert(
+        &main,
+        MATERIALIZATION_STATUS_KEYSPACE,
+        &key,
+        &status.unwrap(),
+    );
+}
+
+/// The format of Craqle's rows in the node database at `root`.
+fn graph_format(root: &Path) -> Vec<u8> {
+    let key = b"\0craqle-authoritative-format".to_vec();
+    rows_at(root)[&(CRAQLE_GRAPHS_KEYSPACE.to_string(), key)].clone()
+}
+
+// The checks read the graphs of a real node of an earlier release, whose rows are of format 1.0.
+// The merge leaves the rows in that format, and the start of the node converts them.
+#[test]
+fn merges_old_graphs() {
+    for kind in built_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_old_node(root, kind);
+        for (document_id, counter) in OLD_DOCUMENTS.into_iter().zip([0, 1]) {
+            insert_document(root, document_id, counter);
+        }
+        insert_document(root, Ulid(44), 1);
+        let graphs = rows_at(&root.join("craqle/store"));
+        let checks = merge(root).unwrap().checks;
+        let expected = MergeChecks {
+            actors: 3,
+            actors_behind: 1,
+            documents: 3,
+            documents_missing: 1,
+            open_work: checks.open_work.clone(),
+            ..MergeChecks::default()
+        };
+        assert_eq!(checks, expected, "{kind}");
+        let mut merged = merged_rows(root);
+        merged.retain(|(name, _), _| name.starts_with(GRAPH_SPACE_PREFIX));
+        let named = |((name, key), value)| ((format!("{GRAPH_SPACE_PREFIX}{name}"), key), value);
+        assert_eq!(merged, graphs.into_iter().map(named).collect());
+        assert_eq!(graph_format(root), [0, 1, 0, 0]);
+
+        assert_old_graphs(root);
+        assert_eq!(graph_format(root), [0, 1, 0, 1]);
+    }
+}
+
+/// Craqle opens the node database at `root` and finds the graphs of [`write_old_node`] in it.
+pub(crate) fn assert_old_graphs(root: &Path) {
+    let node = open_graphs(&open_database(root), &root.join("craqle"));
+    let quads = OLD_DOCUMENTS.map(|document_id| {
+        let graph = GraphId::new(&MetadataRegistryRecord::graph_iri_for(document_id));
+        assert!(node.contains_graph(&graph).unwrap());
+        node.graph_snapshot(&graph).unwrap().quads.len()
+    });
+    assert_eq!(quads, [7, 0]);
+    assert!(node.verify_query_indexes(true).unwrap().valid);
+}
+
+// A graph that cannot be read is named as such. It counts neither as up to date nor as missing,
+// and a database without one readable graph is not taken for that of this node.
+#[test]
+fn unreadable_graphs_named() {
+    let damage = |root: &Path, kind: u8| {
+        let graphs = open_database(root.join("craqle/store"));
+        for ((name, key), value) in rows(&graphs) {
+            if name == "graphs" && key.len() == 17 && key[0] == kind {
+                insert(&graphs, &name, &key, &value[..value.len() - 1]);
+            }
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_old_node(root, named_kind());
+    for document_id in OLD_DOCUMENTS {
+        insert_document(root, document_id, 0);
+    }
+    // Only the graph with an edit has a clock of its own.
+    damage(root, b'K');
+    damage(root, b'M');
+    let before = rows_at(&root.join("craqle/store"));
+    let refused = merge(root).unwrap_err();
+    assert!(
+        refused.to_string().contains("nothing readable"),
+        "{refused}"
+    );
+    assert_eq!(rows_at(&root.join("craqle/store")), before);
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_old_node(root, named_kind());
+    for document_id in OLD_DOCUMENTS {
+        insert_document(root, document_id, 0);
+    }
+    damage(root, b'K');
+    let checks = merge(root).unwrap().checks;
+    let expected = MergeChecks {
+        actors: 2,
+        actors_unreadable: 1,
+        documents: 2,
+        documents_unreadable: 1,
+        open_work: checks.open_work.clone(),
+        ..MergeChecks::default()
+    };
+    assert_eq!(checks, expected);
 }
 
 // A node whose databases were merged keeps its identity, opens its stored credentials and serves

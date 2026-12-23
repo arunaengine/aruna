@@ -39,7 +39,7 @@ use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::id_mapping::{MappingRoute, mapping_route_for, tombstone_transition};
 use crate::metadata::repository::{audit_entry, lifecycle_revision_entries, schedule_prune_drain};
 use aruna_core::placement::fence::WriteFence;
-use aruna_core::placement::{registry_placement, resolve_shard_holders};
+use aruna_core::placement::resolve_shard_holders;
 use aruna_ops_identity::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
@@ -84,9 +84,7 @@ pub struct DeleteDocumentOperation {
     /// Whether the transaction deletes the local graph too.
     graph_staged: bool,
     document_placement_ref: PlacementRef,
-    registry_placement_ref: PlacementRef,
     holder_peers: Vec<NodeId>,
-    registry_peers: Vec<NodeId>,
     mapping_route: Option<MappingRoute>,
     mapping: Option<PersistentIdMapping>,
     /// Buckets the tombstones publish onto, read inside the write transaction.
@@ -171,9 +169,7 @@ impl DeleteDocumentOperation {
             record: None,
             graph_staged: false,
             document_placement_ref: PlacementRef::NIL,
-            registry_placement_ref: PlacementRef::NIL,
             holder_peers: Vec::new(),
-            registry_peers: Vec::new(),
             mapping_route: None,
             mapping: None,
             fence: WriteFence::default(),
@@ -306,9 +302,6 @@ impl DeleteDocumentOperation {
         // document's own topic.
         self.holder_peers = resolve_shard_holders(config, &record.placement);
         self.document_placement_ref = record.placement;
-        // The registry tombstone follows its everywhere-bound registry topic.
-        self.registry_placement_ref = registry_placement(config, &record);
-        self.registry_peers = resolve_shard_holders(config, &self.registry_placement_ref);
         // The PID tombstone keeps the structured id's placement after deletion.
         self.mapping_route = mapping_route_for(
             config,
@@ -320,9 +313,7 @@ impl DeleteDocumentOperation {
         self.fence.add(
             record.realm_id,
             config,
-            [record.placement, self.registry_placement_ref]
-                .into_iter()
-                .chain(mapping_placement),
+            [record.placement].into_iter().chain(mapping_placement),
         );
         Ok(())
     }
@@ -376,7 +367,6 @@ impl DeleteDocumentOperation {
         for outbox in [
             self.lifecycle_outbox(&record, &lifecycle)?,
             self.graph_outbox(&record, &tombstone, outbox_id)?,
-            self.delete_outbox(&record, &lifecycle),
         ] {
             writes.push(outbox_write_entry(&outbox).map_err(ConversionError::from)?);
         }
@@ -483,31 +473,6 @@ impl DeleteDocumentOperation {
             self.fence
                 .generation(&record.realm_id, &self.document_placement_ref),
         ))
-    }
-
-    fn delete_outbox(
-        &self,
-        record: &MetadataRegistryRecord,
-        lifecycle: &MetadataLifecycleRecord,
-    ) -> DocumentOutboxRecord {
-        let change =
-            lifecycle_revision_change(lifecycle, self.actor.node_id, self.registry_placement_ref);
-        new_identified_record(
-            lifecycle.event_id(),
-            self.actor.node_id,
-            DocumentTarget::MetadataRegistry {
-                group_id: record.group_id,
-                document_id: record.document_id,
-            },
-            self.registry_peers.clone(),
-            DocumentOutboxEvent::Delete { change },
-            self.registry_placement_ref,
-            true,
-        )
-        .fenced_at(
-            self.fence
-                .generation(&record.realm_id, &self.registry_placement_ref),
-        )
     }
 
     /// After the commit: wake the prune queue and drain the outbox, and prune a local graph the

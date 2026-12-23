@@ -14,6 +14,7 @@ use crate::errors::StorageError;
 use crate::id::NodeId;
 use crate::structs::identity::auth::AuthContext;
 use crate::structs::identity::realm::RealmId;
+use crate::structs::persistent_id::PersistentIdMapping;
 use crate::structs::storage::metadata_registry::{MetadataAuditOperation, MetadataRegistryRecord};
 use crate::types::{GroupId, TxnId};
 use crate::user::id::UserId;
@@ -854,6 +855,13 @@ pub enum MetadataLifecycleRecord {
         event: Box<MetadataEventRecord>,
         message: String,
     },
+    /// A create with the persistent id that became active together with it, so the holders enter
+    /// both from one event. A later change of the persistent id has an event of its own.
+    Create {
+        event: Box<MetadataEventRecord>,
+        message: Option<String>,
+        mapping: Box<PersistentIdMapping>,
+    },
 }
 
 impl MetadataLifecycleRecord {
@@ -868,16 +876,18 @@ impl MetadataLifecycleRecord {
 
     pub fn document_id(&self) -> Ulid {
         match self {
-            Self::Upsert { event } | Self::UpsertWithMessage { event, .. } => {
-                event.record.document_id
-            }
+            Self::Upsert { event }
+            | Self::UpsertWithMessage { event, .. }
+            | Self::Create { event, .. } => event.record.document_id,
             Self::Delete { event } => event.tombstone.document_id,
         }
     }
 
     pub fn event_id(&self) -> Ulid {
         match self {
-            Self::Upsert { event } | Self::UpsertWithMessage { event, .. } => event.event_id,
+            Self::Upsert { event }
+            | Self::UpsertWithMessage { event, .. }
+            | Self::Create { event, .. } => event.event_id,
             Self::Delete { event } => event.event_id,
         }
     }
@@ -885,7 +895,9 @@ impl MetadataLifecycleRecord {
     /// The upserted event; `None` for a delete.
     pub fn upsert(&self) -> Option<&MetadataEventRecord> {
         match self {
-            Self::Upsert { event } | Self::UpsertWithMessage { event, .. } => Some(event),
+            Self::Upsert { event }
+            | Self::UpsertWithMessage { event, .. }
+            | Self::Create { event, .. } => Some(event),
             Self::Delete { .. } => None,
         }
     }
@@ -893,7 +905,16 @@ impl MetadataLifecycleRecord {
     pub fn message(&self) -> Option<&str> {
         match self {
             Self::UpsertWithMessage { message, .. } => Some(message),
+            Self::Create { message, .. } => message.as_deref(),
             Self::Upsert { .. } | Self::Delete { .. } => None,
+        }
+    }
+
+    /// The persistent id a create brings along.
+    pub fn mapping(&self) -> Option<&PersistentIdMapping> {
+        match self {
+            Self::Create { mapping, .. } => Some(mapping),
+            Self::Upsert { .. } | Self::UpsertWithMessage { .. } | Self::Delete { .. } => None,
         }
     }
 }
@@ -1360,9 +1381,9 @@ pub enum MetadataEffect {
         graph_iri: String,
         batch: MetadataBatch,
     },
-    /// Stages `changes`, each an effect that changes one graph, in a new write transaction, which
-    /// the asking run then owns: its later storage calls join it and its outcome commits it. It
-    /// answers `GraphsStaged`. Only the first storage call of a `Write` run may be this one.
+    /// Stages `changes`, each a change of one graph or a question about it, in a new write
+    /// transaction that the asking run then owns: its later storage calls join it, its outcome
+    /// commits it. Only its first storage call may be this one, answered with `GraphsStaged`.
     StageGraphs {
         changes: Vec<MetadataEffect>,
         /// Registry rows the run writes in the same transaction. The registry cache takes them

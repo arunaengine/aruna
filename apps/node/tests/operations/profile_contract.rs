@@ -861,7 +861,7 @@ async fn invalid_replace_retryable() -> Result<(), Box<dyn std::error::Error>> {
                 actor: test.actor.clone(),
                 group_id,
                 document_id,
-                public: true,
+                public: Some(true),
                 mutation: UpdateDocumentMutation::ReplaceRoCrate {
                     jsonld: crate_json(document_id, Some(&tag), false, true),
                 },
@@ -893,7 +893,7 @@ async fn invalid_replace_retryable() -> Result<(), Box<dyn std::error::Error>> {
                 actor: test.actor.clone(),
                 group_id,
                 document_id,
-                public: true,
+                public: Some(true),
                 mutation: UpdateDocumentMutation::ReplaceRoCrate {
                     jsonld: crate_json(document_id, Some(&tag), true, true),
                 },
@@ -1239,7 +1239,7 @@ async fn make_private(
                 actor: test.actor.clone(),
                 group_id,
                 document_id: profile_id,
-                public: false,
+                public: Some(false),
                 mutation: UpdateDocumentMutation::ReplaceRoCrate {
                     jsonld: profile_json(profile_id, minimum_shape()),
                 },
@@ -1285,7 +1285,7 @@ async fn revision_change_repins() -> Result<(), Box<dyn std::error::Error>> {
                 actor: test.actor.clone(),
                 group_id,
                 document_id: profile_id,
-                public: true,
+                public: Some(true),
                 mutation: UpdateDocumentMutation::ReplaceRoCrate {
                     jsonld: profile_json(profile_id, minimum_shape()),
                 },

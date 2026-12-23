@@ -8,6 +8,7 @@ pub mod genesis;
 pub mod incoming;
 pub mod manifest;
 pub mod pull;
+pub mod records;
 pub mod recovery;
 pub mod restore;
 pub mod verify;

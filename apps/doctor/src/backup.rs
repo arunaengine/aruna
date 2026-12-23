@@ -383,7 +383,9 @@ mod tests {
         COMPUTE_DEPARTURE_KEYSPACE, HEARTBEAT_FLOOR_KEY, clock_floor, decode_floor, encode_floor,
     };
     use super::{DatabaseKind, restore_backup};
-    use crate::tests::fixtures::{built_kinds, open_database, open_graphs, open_sync};
+    use crate::merge::tests::assert_old_graphs;
+    use crate::tests::fixtures::{OLD_GRAPHS, built_kinds, named_kind};
+    use crate::tests::fixtures::{open_database, open_graphs, open_sync};
     use aruna::backup::{BackupSources, write_backup};
     use aruna_core::keyspaces::{
         CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE,
@@ -460,7 +462,7 @@ mod tests {
         std::fs::write(&file, backup_bytes(&source_root, &source)).unwrap();
 
         let target = dir.path().join("restored");
-        let restored = restore_backup(&file, &target, DatabaseKind::default()).unwrap();
+        let restored = restore_backup(&file, &target, named_kind()).unwrap();
         assert_eq!(restored.stats.created_unix_seconds, 11);
         assert!(!restored.bundle);
 
@@ -563,6 +565,19 @@ mod tests {
         }
     }
 
+    // The marker rows of the new database hide no step that turns old graphs into the new format.
+    #[test]
+    fn old_graphs_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("old.backup");
+        std::fs::write(&file, OLD_GRAPHS).unwrap();
+        for kind in built_kinds() {
+            let target = dir.path().join(kind.label());
+            restore_backup(&file, &target, kind).unwrap();
+            assert_old_graphs(&target);
+        }
+    }
+
     // Peers hold heartbeats sent after the backup, so a restore raises the floor at least to the
     // wall-clock floor; a larger stored floor stays.
     #[test]
@@ -574,7 +589,7 @@ mod tests {
             let file = dir.path().join(format!("{name}.backup"));
             std::fs::write(&file, backup_bytes(&root, &source)).unwrap();
             let target = dir.path().join(name);
-            restore_backup(&file, &target, DatabaseKind::default()).unwrap();
+            restore_backup(&file, &target, named_kind()).unwrap();
             let main = open_database(&target);
             let key = std::str::from_utf8(HEARTBEAT_FLOOR_KEY).unwrap();
             let row = read_value(&main, COMPUTE_DEPARTURE_KEYSPACE, key);
@@ -614,7 +629,7 @@ mod tests {
         std::fs::write(&file, backup_bytes(&source_root, &source)).unwrap();
 
         let target = dir.path().join("restored");
-        let refused = restore_backup(&file, &target, DatabaseKind::default())
+        let refused = restore_backup(&file, &target, named_kind())
             .err()
             .expect("refused");
 
@@ -848,7 +863,7 @@ mod tests {
         std::fs::write(&file, bytes).unwrap();
         let target = dir.path().join("restored");
         std::fs::create_dir(dir.path().join("restored.partial")).unwrap();
-        restore_backup(&file, &target, DatabaseKind::default()).unwrap();
+        restore_backup(&file, &target, named_kind()).unwrap();
         let mode = std::fs::metadata(&target).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
     }
@@ -863,7 +878,7 @@ mod tests {
         writer.end_keyspace().unwrap();
         let file = dir.path().join("dir.backup");
         std::fs::write(&file, writer.finish().unwrap().0).unwrap();
-        let restored = restore_backup(&file, &dir.path().join("restored"), DatabaseKind::default());
+        let restored = restore_backup(&file, &dir.path().join("restored"), named_kind());
         assert!(restored.is_err());
         assert!(!staging_left(dir.path()));
     }
@@ -879,7 +894,7 @@ mod tests {
         std::fs::write(&file, writer.finish().unwrap().0).unwrap();
 
         let target = dir.path().join("restored");
-        assert!(restore_backup(&file, &target, DatabaseKind::default()).is_err());
+        assert!(restore_backup(&file, &target, named_kind()).is_err());
         assert!(!dir.path().join("escaped").exists());
         assert!(!target.exists());
     }
@@ -894,7 +909,7 @@ mod tests {
         std::fs::write(&file, &bytes[..bytes.len() - 1]).unwrap();
 
         let target = dir.path().join("restored");
-        assert!(restore_backup(&file, &target, DatabaseKind::default()).is_err());
+        assert!(restore_backup(&file, &target, named_kind()).is_err());
         assert!(!target.exists());
         assert!(!staging_left(dir.path()), "no staging directory is left");
     }

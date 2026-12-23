@@ -23,9 +23,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 use tracing::{debug, error, info, warn};
 
-/// Documents one chunk of a publish locks and appends together at most, and so also the most one
-/// signed event carries.
-const RUN_DOCUMENTS: usize = 512;
+/// Documents one chunk of a publish locks and appends together at most.
+const RUN_DOCUMENTS: usize = 2_048;
+/// Documents one signed event carries at most, so that a peer applies it within one batch.
+const PACK_DOCUMENTS: usize = 512;
 /// Payload bytes after which a run is appended.
 const RUN_BYTES: usize = 8 << 20;
 /// Payload bytes one signed event carries. More documents of the topic go into the next event, so
@@ -903,7 +904,10 @@ impl PublishRun {
         };
         let (topic_id, alone) = (entry.place.topic_id, entry.place.origin.is_some());
         let joined = self.open.remove(&topic_id).filter(|_| !alone);
-        let joined = joined.filter(|pack| self.packs[*pack].bytes + payload.len() <= PACK_BYTES);
+        let joined = joined.filter(|pack| {
+            let pack = &self.packs[*pack];
+            pack.payloads.len() < PACK_DOCUMENTS && pack.bytes + payload.len() <= PACK_BYTES
+        });
         let pack = joined.unwrap_or_else(|| {
             self.packs.push(EventPack {
                 topic_id,

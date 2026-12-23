@@ -158,6 +158,9 @@ pub enum GroupForm {
     /// the operation returns while the window is open join it as new members, and
     /// `GroupEvent::Closed` follows once no member runs or waits.
     Window,
+    /// As `Window`, with each member on a task of its own, so that members that calculate a lot
+    /// share the cores. While the caller holds a scope they stay on its task, under its hold.
+    Tasks,
     /// As `All` without a deadline, for members that take the same steps for other rows. What
     /// they ask of storage at the same time, outside a transaction, goes out as one call, and
     /// graph calls that run at once end together. All members run; `limit` is for graph calls.

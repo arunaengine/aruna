@@ -228,6 +228,7 @@ fn listed(paths: &[String]) -> IoResult {
         limit: LIST_PAGE,
         offset: 0,
         total_estimate: None,
+        complete: true,
     };
     child_result(Ok::<_, MetadataApiError>(result))
 }
@@ -251,6 +252,26 @@ fn list_keeps_authorized() {
     };
     assert_eq!(listing.resources.len(), 2);
     assert_eq!(listing.cursor, None);
+}
+
+// Pages count by position, so a page that misses documents would make the next one skip some.
+#[test]
+fn list_refuses_gaps() {
+    let mut list = ListDatasets::new(&scope(), None);
+    list.first().unwrap();
+    list.next(granted_result()).unwrap();
+    let gap = ListVisibleResult {
+        documents: Vec::new(),
+        limit: LIST_PAGE,
+        offset: 0,
+        total_returned: 0,
+        total_estimate: None,
+        complete: false,
+    };
+    let Err(CallError(error)) = list.next(child_result(Ok::<_, MetadataApiError>(gap))) else {
+        panic!("a listing with gaps is refused");
+    };
+    assert_eq!(error.kind, ErrorKind::Unavailable);
 }
 
 #[test]

@@ -5,10 +5,7 @@
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::jobs::JobStatusView;
-use aruna_core::keyspaces::DOCUMENT_INDEX_KEYSPACE;
 use aruna_core::operation::Operation;
-use aruna_core::rows::{decoded, read_row};
-use aruna_core::storage_entries::metadata_document_key;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::{JobPayload, StagingJobCheckpoint};
 use aruna_core::structs::execution::job::key_wait::KeyWait;
@@ -26,8 +23,10 @@ use super::super::records::pages::ServingNode;
 use super::super::route::{JobRouteError, RoutedJobStatus};
 use super::super::store::mutation_error::JobMutationError;
 use super::super::store::row_calls::{read_crate_status, read_job_record, read_key_waits};
+use aruna_core::errors::StorageReadError;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::staging_checkpoint::ReadCheckpointOperation;
+use aruna_ops_data::metadata::api::find_record::FindRecordOperation;
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
@@ -63,14 +62,16 @@ pub(in crate::jobs) fn job_row(result: IoResult) -> Result<Option<JobRecord>, Jo
     Ok(result.child::<Option<JobRecord>, JobMutationError>()??)
 }
 
+/// Reads the record of a document wherever it is held; [`document_row`] takes the answer.
 pub(in crate::jobs) fn document_read(document_id: Ulid) -> IoCall {
-    read_row(DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id))
+    IoCall::child(FindRecordOperation::new(document_id))
 }
 
 pub(in crate::jobs) fn document_row(
     result: IoResult,
 ) -> Result<Option<MetadataRegistryRecord>, JobReadError> {
-    Ok(decoded(result)?)
+    let record = result.child::<Option<MetadataRegistryRecord>, StorageReadError>()?;
+    record.map_err(|error| JobReadError(error.to_string()))
 }
 
 /// The caller's own job. Internal jobs read as absent.

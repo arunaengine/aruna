@@ -317,7 +317,7 @@ impl WriteServeOperation {
                     actor,
                     group_id: record.group_id,
                     document_id,
-                    public: public.unwrap_or(record.public),
+                    public,
                     mutation,
                     expected_revision,
                 })

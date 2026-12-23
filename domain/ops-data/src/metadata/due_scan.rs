@@ -190,6 +190,8 @@ impl Default for JobsExistOperation {
 pub(super) struct DueJobsOperation {
     pub(super) now_ms: u64,
     pub(super) limit: usize,
+    /// Documents that others work on or that cannot go on now.
+    pub(super) skipped: BTreeSet<Ulid>,
     pub(super) jobs: ScannedJobs,
     /// The bytes of the events the jobs materialize.
     pub(super) bytes: usize,
@@ -238,6 +240,7 @@ impl DueJobsOperation {
         Self {
             now_ms,
             limit,
+            skipped: BTreeSet::new(),
             jobs: Vec::new(),
             bytes: 0,
             candidates: VecDeque::new(),
@@ -246,6 +249,11 @@ impl DueJobsOperation {
             next: None,
             stage: ScanStage::Page,
         }
+    }
+
+    pub(super) fn skipping(mut self, documents: BTreeSet<Ulid>) -> Self {
+        self.skipped = documents;
+        self
     }
 
     pub(super) fn page(&mut self, after: Option<Key>) -> MaterializationTurn<DueJobs> {
@@ -274,7 +282,9 @@ impl DueJobsOperation {
                 self.next_due_ms = Some(due_at_ms);
                 break;
             }
-            (self.candidates).push_back((key, due_at_ms, document_id, event_id));
+            if !self.skipped.contains(&document_id) {
+                (self.candidates).push_back((key, due_at_ms, document_id, event_id));
+            }
         }
         self.resolve()
     }

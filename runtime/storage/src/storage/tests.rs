@@ -1833,7 +1833,8 @@ async fn batch_read_ordered() {
 #[tokio::test]
 async fn reads_skip_absent() {
     let dir = tempdir().unwrap();
-    let handle = FjallStorage::open(dir.path().to_str().unwrap()).unwrap();
+    // Fjall has a folder for each keyspace.
+    let handle = open_kind(DatabaseKind::Fjall, dir.path());
     let count = || {
         std::fs::read_dir(dir.path().join("keyspaces"))
             .unwrap()

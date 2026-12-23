@@ -24,6 +24,7 @@ use crate::convert::{
     batch_from_craqle, craqle_create_request, craqle_graph_policy, craqle_request_durability,
     error_from_craqle, to_craqle_batch,
 };
+use crate::read::{created_references, visible_references};
 use crate::run::warn_slow_call;
 use crate::{GraphHandle, GraphInner};
 
@@ -275,7 +276,14 @@ fn stage_changes(
     let mut answers = Vec::with_capacity(changes.len());
     for effect in changes {
         let (graph_iri, written) = (effect.graph_iri(), txn.write_bytes());
-        match stage_one(change.stage(&mut txn), effect) {
+        let writer = change.stage(&mut txn);
+        let answer = match effect {
+            MetadataEffect::IriReferences { graph_iri } => {
+                staged_references(writer, &graph_iri, &answers)
+            }
+            effect => stage_one(writer, effect),
+        };
+        match answer {
             Ok(answer) => answers.push(answer),
             Err(error) => {
                 let error = error_from_craqle(*error);
@@ -290,13 +298,54 @@ fn stage_changes(
     Ok((txn, change, answers))
 }
 
-/// Whether a change can be part of a set. Peers and topics are changed by document sync itself.
-fn can_stage(change: &MetadataEffect) -> bool {
-    change.mutates_graph() && !matches!(change, MetadataEffect::AddGraphPeer { .. })
+/// Whether an effect can be part of a set: a change, or a question about what it leaves. Peers and
+/// topics are changed by document sync itself.
+fn can_stage(effect: &MetadataEffect) -> bool {
+    match effect {
+        MetadataEffect::IriReferences { .. } | MetadataEffect::ExportRoCrate { .. } => true,
+        MetadataEffect::AddGraphPeer { .. } => false,
+        effect => effect.mutates_graph(),
+    }
 }
 
-/// Stages one change and answers as its own effect does. Nothing is published to document sync,
-/// and the commit is as durable as the node asks.
+/// The IRI references of a graph after the changes staged so far, whose answers are `answers`.
+fn staged_references(
+    mut writer: ChangeWriter<'_>,
+    graph_iri: &str,
+    answers: &[MetadataEvent],
+) -> Result<MetadataEvent, Box<CraqleError>> {
+    let changed = answers.iter().rev().find_map(|answer| match answer {
+        MetadataEvent::CreateCrateResult {
+            graph_iri: changed,
+            batch,
+        }
+        | MetadataEvent::ApplyRoCrateResult {
+            graph_iri: changed,
+            batch,
+        } if changed == graph_iri => Some(Some(batch)),
+        MetadataEvent::GraphPolicySet { graph_iri: changed }
+        | MetadataEvent::GraphDeleted { graph_iri: changed }
+        | MetadataEvent::BatchMerged {
+            graph_iri: changed, ..
+        }
+        | MetadataEvent::SnapshotInstalled {
+            graph_iri: changed, ..
+        } if changed == graph_iri => Some(None),
+        _ => None,
+    });
+    // The batch that creates a graph is all of it, so nothing has to be read again.
+    if let Some(references) = changed.flatten().and_then(created_references) {
+        return Ok(MetadataEvent::IriReferences { references });
+    }
+    let graph = GraphId::new(graph_iri);
+    let snapshot = writer.graph_snapshot(&graph)?;
+    let orphaned = writer.graph_state(&graph)?.diagnostics.orphaned_entities;
+    let references = visible_references(snapshot, orphaned);
+    Ok(MetadataEvent::IriReferences { references })
+}
+
+/// Stages one change, or reads what those before it left, and answers as its own effect does.
+/// Nothing is published to document sync, and the commit is as durable as the node asks.
 fn stage_one(
     mut writer: ChangeWriter<'_>,
     effect: MetadataEffect,
@@ -356,6 +405,10 @@ fn stage_one(
             };
             let applied = writer.merge_batch(write)?.applied;
             MetadataEvent::BatchMerged { graph_iri, applied }
+        }
+        MetadataEffect::ExportRoCrate { graph_iri } => {
+            let jsonld = writer.export_rocrate(auth, &GraphId::new(&graph_iri))?;
+            MetadataEvent::RoCrateExportResult { graph_iri, jsonld }
         }
         _ => unreachable!("`can_stage` accepts only graph changes"),
     })
