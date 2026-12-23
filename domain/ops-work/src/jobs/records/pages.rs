@@ -505,6 +505,11 @@ impl Operation for StoreEntriesOperation {
     type Output = Option<PageManifest>;
     type Error = PageReadError;
 
+    /// A page is stored under its submission and its digest, so any write of it is the same.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<Option<PageManifest>>, PageReadError> {
         let Some((manifest, pages)) = std::mem::replace(&mut self.paged, Ok(None))? else {
             return Ok(Next::Done(None));

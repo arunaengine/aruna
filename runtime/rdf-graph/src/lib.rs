@@ -101,8 +101,6 @@ struct GraphInner {
     deferred_persist_requested: AtomicBool,
     deferred_persist_running: AtomicBool,
     profile_shacl: Option<Arc<ProfileShaclEngine>>,
-    /// RO-Crate summaries by graph and document cursor.
-    summaries: crate::summaries::MetadataSummaryCache,
     /// Shape sources of the Profile revisions this node fetched.
     profiles: crate::profiles::ProfileCache,
     /// Striped holds that serialize this node's writes to one document.
@@ -181,11 +179,6 @@ impl GraphHandle {
                 deferred_persist_running: AtomicBool::new(false),
                 profile_shacl,
                 profiles: crate::profiles::ProfileCache::new(),
-                summaries: crate::summaries::MetadataSummaryCache::new(
-                    crate::summaries::SUMMARY_CACHE_ENTRIES,
-                    crate::summaries::SUMMARY_CACHE_BYTES,
-                    crate::summaries::SUMMARY_CACHE_TTL,
-                ),
                 document_holds: std::array::from_fn(|_| Arc::default()),
                 visibility: Arc::new(crate::caches::VisibilityCache::new()),
                 queries: Arc::new(crate::caches::QueryCache::new()),
@@ -234,9 +227,7 @@ impl GraphHandle {
             node.delete_graph(&AllowAllAuthorizer, &GraphId::new(&graph))
                 .map_err(Box::new)
         })
-        .await?;
-        self.inner.summaries.remove(&graph_iri);
-        Ok(())
+        .await
     }
 
     /// The IRIs of every graph in the store.
@@ -276,14 +267,17 @@ impl GraphHandle {
             })
         })
         .await
-        .map_err(|error| MetadataError::TaskJoin(error.to_string()))??;
-        // Peer sync invalidates summaries because their cursor may precede newly applied content.
+        .map_err(|error| MetadataError::TaskJoin(error.to_string()));
+        // Peer sync invalidates summaries because their cursor may precede newly applied content. A
+        // pass that failed may have changed any graph before.
+        let summaries = &self.inner.queries.summaries;
+        let applied = applied.flatten().inspect_err(|_| summaries.clear())?;
         let applied: Vec<String> = applied
             .iter()
             .map(|graph| graph.as_str().to_string())
             .collect();
         for graph in &applied {
-            self.inner.summaries.remove(graph);
+            summaries.remove(graph);
         }
         Ok(applied)
     }
@@ -421,6 +415,13 @@ mod tests {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
     }
 
+    const CRATE: &str = r#"{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
+        {"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+         "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"}, "about": {"@id": "ROOT"}},
+        {"@id": "ROOT", "@type": "Dataset", "name": "A", "description": "B",
+         "datePublished": "2026-12-23",
+         "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"}}]}"#;
+
     /// The storage of a node that has only its database.
     #[derive(Debug)]
     pub(crate) struct Port(pub(crate) Database);
@@ -518,6 +519,10 @@ mod tests {
             cursor,
             jsonld: "{\"cached\":true}".to_string(),
         };
+        // The read whose answer is checked and kept.
+        let summaries = &graph.inner.queries.summaries;
+        let number = summaries.begin(&graph_iri, cursor);
+        summaries.finish(&graph_iri, number, "{\"cached\":true}");
         let kept = graph.run(keep).await;
         assert_eq!(graph.run(at(cursor)).await, kept);
         let stale = graph.run(at(ulid::Ulid::from_parts(2, 2))).await;
@@ -525,6 +530,61 @@ mod tests {
             stale,
             aruna_core::metadata::MetadataEvent::RoCrateSummaryResult { .. }
         ));
+    }
+
+    // Content that merges under an unchanged cursor shows at once, also when a reader keeps the
+    // summary of the content before only after the merge.
+    #[tokio::test]
+    async fn merge_drops_summary() {
+        use aruna_core::metadata::{
+            ApplyRoCrateRequest, MetadataEffect, MetadataEvent, MetadataRequestDurability,
+        };
+        let dir = tempfile::tempdir().expect("graph dir");
+        let graph = GraphHandle::open(dir.path(), node_id(1), None, port(), memory_options())
+            .expect("graph opens");
+        let graph_iri = "https://w3id.org/aruna/merged".to_string();
+        let cursor = ulid::Ulid::from_parts(1, 1);
+        let merge = async |name: &str| {
+            let jsonld = CRATE.replace("ROOT", &graph_iri);
+            let request = ApplyRoCrateRequest {
+                graph_iri: graph_iri.clone(),
+                jsonld: jsonld.replace("\"A\"", &format!("\"{name}\"")),
+                policy: MetadataGraphPolicy {
+                    public: true,
+                    permission_paths: vec!["/a".to_string()],
+                },
+                durability: MetadataRequestDurability::WalAlreadyDurable,
+                deterministic_actor: None,
+            };
+            let merged = graph.run(MetadataEffect::ApplyRoCrate { request }).await;
+            assert!(matches!(merged, MetadataEvent::ApplyRoCrateResult { .. }));
+        };
+        let summary = async || {
+            let graph_iri = graph_iri.clone();
+            let read = MetadataEffect::ExportSummaryAt { graph_iri, cursor };
+            match graph.run(read).await {
+                MetadataEvent::RoCrateSummaryResult { jsonld, .. } => jsonld,
+                other => panic!("the summary is read: {other:?}"),
+            }
+        };
+        let keep = async |jsonld: String| {
+            let graph_iri = graph_iri.clone();
+            let keep = MetadataEffect::KeepSummary {
+                graph_iri,
+                cursor,
+                jsonld,
+            };
+            graph.run(keep).await;
+        };
+        merge("one").await;
+        keep(summary().await).await;
+        merge("two").await;
+        let read = summary().await;
+        assert!(read.contains("\"two\""), "{read}");
+        merge("three").await;
+        keep(read).await;
+        let read = summary().await;
+        assert!(read.contains("\"three\""), "{read}");
     }
 
     // The write goes on after its caller left, so results cached before it must not stay valid.

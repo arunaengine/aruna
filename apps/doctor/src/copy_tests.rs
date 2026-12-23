@@ -5,7 +5,7 @@
 
 use super::{BEFORE_CHECK, CopyRequest, FileCopy, copy_node};
 use crate::bundle::tests::{check_serves, insert, leftovers, seed_stopped, stopped_node};
-use crate::tests::fixtures::{built_kinds, env_lock, node_env};
+use crate::tests::fixtures::{built_kinds, env_lock, named_kind, node_env};
 use crate::tests::fixtures::{open_database, open_graphs, open_sync};
 use commonstorage::backup::BackupError;
 use commonstorage::{DatabaseKind, ErrorKind, KeyspaceOptions};
@@ -61,7 +61,7 @@ fn copies_every_row() {
         assert_eq!(node_rows(&sources.database_dir), before, "the source");
 
         let back = dir.path().join(format!("{kind}-back"));
-        copy_node(&request(&there, back.clone(), DatabaseKind::default())).unwrap();
+        copy_node(&request(&there, back.clone(), named_kind())).unwrap();
         assert_eq!(node_rows(&back), before, "{kind} and back");
 
         let main = open_database(&there);
@@ -122,7 +122,7 @@ fn copies_node_files() {
     std::fs::set_permissions(&object, permissions).unwrap();
 
     let to = dir.path().join("copy");
-    let output = copy_node(&request(from, to.clone(), DatabaseKind::default())).unwrap();
+    let output = copy_node(&request(from, to.clone(), named_kind())).unwrap();
     assert_eq!(
         output.git,
         Some(FileCopy {
@@ -161,7 +161,7 @@ fn copies_node_files() {
         assert!(!to.join(absent).exists(), "{absent}");
     }
     assert!(output.next_steps[1].contains("blobstore, config"));
-    let setting = format!("ARUNA_DATABASE={}", DatabaseKind::default());
+    let setting = format!("ARUNA_DATABASE={}", named_kind());
     assert!(output.next_steps[2].contains(&setting));
 }
 
@@ -181,7 +181,7 @@ fn keeps_only_hooks() {
     symlink("/etc", from.join("craqle/search/outside")).unwrap();
 
     let to = dir.path().join("copy");
-    let output = copy_node(&request(from, to.clone(), DatabaseKind::default())).unwrap();
+    let output = copy_node(&request(from, to.clone(), named_kind())).unwrap();
     let hook = std::fs::read_link(to.join("git/one.git/hooks/pre-receive")).unwrap();
     assert_eq!(hook, Path::new("/run/aruna"));
     assert_eq!(output.search, None);
@@ -190,7 +190,7 @@ fn keeps_only_hooks() {
 
     symlink("/etc", from.join("git/one.git/outside")).unwrap();
     let to = dir.path().join("refused");
-    let refused = copy_node(&request(from, to.clone(), DatabaseKind::default())).unwrap_err();
+    let refused = copy_node(&request(from, to.clone(), named_kind())).unwrap_err();
     assert_eq!(io_kind(&refused), Some(std::io::ErrorKind::Unsupported));
     assert!(!to.exists() && !leftovers(dir.path()));
 }
@@ -207,7 +207,7 @@ fn copies_moved_index() {
     let to = dir.path().join("copy");
     let moved = CopyRequest {
         craqle_path: Some(craqle),
-        ..request(&sources.database_dir, to.clone(), DatabaseKind::default())
+        ..request(&sources.database_dir, to.clone(), named_kind())
     };
     let output = copy_node(&moved).unwrap();
     assert_eq!(node_rows(&to), before);
@@ -230,7 +230,7 @@ fn refuses_old_stores() {
         let from = stopped_node(dir.path()).database_dir;
         drop(open_database(from.join(store)));
         let to = dir.path().join("copy");
-        let refused = copy_node(&request(&from, to.clone(), DatabaseKind::default()));
+        let refused = copy_node(&request(&from, to.clone(), named_kind()));
         let refused = refused.unwrap_err().to_string();
         assert!(refused.contains("merge-databases"), "{refused}");
         assert!(!to.exists() && !leftovers(dir.path()));
@@ -243,7 +243,7 @@ fn refuses_running_node() {
     let dir = tempfile::tempdir().unwrap();
     let from = stopped_node(dir.path()).database_dir;
     let to = dir.path().join("copy");
-    let copy = || copy_node(&request(&from, to.clone(), DatabaseKind::default()));
+    let copy = || copy_node(&request(&from, to.clone(), named_kind()));
     let running = open_database(&from);
     let refused = copy().unwrap_err();
     assert_eq!(io_kind(&refused), Some(std::io::ErrorKind::WouldBlock));
@@ -252,7 +252,7 @@ fn refuses_running_node() {
     drop(running);
     let empty = dir.path().join("empty");
     std::fs::create_dir(&empty).unwrap();
-    let refused = copy_node(&request(&empty, to.clone(), DatabaseKind::default())).unwrap_err();
+    let refused = copy_node(&request(&empty, to.clone(), named_kind())).unwrap_err();
     assert_eq!(io_kind(&refused), Some(std::io::ErrorKind::NotFound));
     assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
     copy().unwrap();
@@ -264,13 +264,13 @@ fn refuses_used_target() {
     let from = stopped_node(dir.path()).database_dir;
     let to = dir.path().join("copy");
     std::fs::create_dir(&to).unwrap();
-    let refused = copy_node(&request(&from, to.clone(), DatabaseKind::default()));
+    let refused = copy_node(&request(&from, to.clone(), named_kind()));
     let kind = io_kind(&refused.unwrap_err());
     assert_eq!(kind, Some(std::io::ErrorKind::AlreadyExists));
     assert_eq!(std::fs::read_dir(&to).unwrap().count(), 0);
 
     let nested = from.join("copy");
-    let refused = copy_node(&request(&from, nested.clone(), DatabaseKind::default()));
+    let refused = copy_node(&request(&from, nested.clone(), named_kind()));
     let kind = io_kind(&refused.unwrap_err());
     assert_eq!(kind, Some(std::io::ErrorKind::InvalidInput));
     assert!(!nested.exists() && !leftovers(&from));
@@ -306,7 +306,7 @@ fn damaged_copy_unpublished() {
         }
     }
     assert_eq!(node_rows(&from), before);
-    copy_node(&request(&from, to, DatabaseKind::default())).unwrap();
+    copy_node(&request(&from, to, named_kind())).unwrap();
 }
 
 const CHILD_ENV: &str = "ARUNA_DOCTOR_COPY_CHILD";
@@ -324,7 +324,7 @@ fn child_dies_copying() {
     let dir = PathBuf::from(dir);
     BEFORE_CHECK.set(Some(Box::new(|_| std::process::exit(CHILD_CODE))));
     let to = dir.join("copy");
-    let _ = copy_node(&request(&dir.join("data"), to, DatabaseKind::default()));
+    let _ = copy_node(&request(&dir.join("data"), to, named_kind()));
 }
 
 // A copy that dies leaves its source as it was and nothing under the name of the target. Its
@@ -344,7 +344,7 @@ fn killed_copy_unpublished() {
     assert!(!to.exists());
     assert!(leftovers(dir.path()), "the unfinished folder is left");
     assert_eq!(node_rows(&from), before);
-    copy_node(&request(&from, to.clone(), DatabaseKind::default())).unwrap();
+    copy_node(&request(&from, to.clone(), named_kind())).unwrap();
     assert_eq!(node_rows(&to), before);
 }
 
@@ -361,8 +361,8 @@ async fn copied_node_serves() {
         let there = dir.path().join(kind.label());
         let back = dir.path().join(format!("{kind}-back"));
         copy_node(&request(&source, there.clone(), kind)).unwrap();
-        copy_node(&request(&there, back.clone(), DatabaseKind::default())).unwrap();
-        copies.extend([(there, kind), (back, DatabaseKind::default())]);
+        copy_node(&request(&there, back.clone(), named_kind())).unwrap();
+        copies.extend([(there, kind), (back, named_kind())]);
     }
     std::fs::remove_dir_all(&source).unwrap();
     for (folder, kind) in copies {

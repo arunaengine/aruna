@@ -12,7 +12,7 @@ use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::resolver::path_prefix_match;
 use aruna_core::rows::{PrefixPages, decode};
 use aruna_core::storage_entries::{
-    event_log_key, metadata_document_key, parse_path_claim, path_claim_prefix,
+    create_event_key, metadata_document_key, parse_path_claim, path_claim_prefix,
     pending_projection_key,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -148,7 +148,7 @@ impl PathClaimsOperation {
             [
                 (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(*document_id)),
                 (PENDING_PROJECTION_KEYSPACE, pending),
-                (EVENT_LOG_KEYSPACE, event_log_key(*document_id, *event_id)),
+                (EVENT_LOG_KEYSPACE, create_event_key(*document_id)),
             ]
         });
         let reads = reads.collect();
@@ -158,10 +158,13 @@ impl PathClaimsOperation {
 
     fn records(&mut self, values: Vec<Option<Value>>) -> ClaimTurn {
         let mut records = Vec::with_capacity(self.claims.len());
-        for rows in values.as_chunks::<3>().0 {
+        for ((_, event_id), rows) in self.claims.iter().zip(values.as_chunks::<3>().0) {
             let record: Option<MetadataRegistryRecord> = match rows {
                 [Some(row), ..] => Some(decode(row)?),
-                [None, Some(_), Some(event)] => Some(decode::<MetadataEventRecord>(event)?.record),
+                [None, Some(_), Some(event)] => {
+                    let event: MetadataEventRecord = decode(event)?;
+                    (event.event_id == *event_id).then_some(event.record)
+                }
                 _ => None,
             };
             // A claim may outlive its document or the path the document had.

@@ -16,6 +16,8 @@ use crate::types::{Key, KeySpace, Value};
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettleRowsOperation {
     rows: Vec<SettledRow>,
+    /// How many rows still held what the worker read.
+    settled: usize,
     step: SettleStep,
 }
 
@@ -70,6 +72,7 @@ impl SettleRowsOperation {
     pub fn new(rows: Vec<SettledRow>) -> Self {
         Self {
             rows,
+            settled: 0,
             step: SettleStep::Read,
         }
     }
@@ -91,6 +94,13 @@ impl SettleRowsOperation {
         IoCall::retry(self, &seed.unwrap_or_default())
     }
 
+    /// [`Self::into_call`] for a worker that counts: answered by `child::<usize, IoError>` with
+    /// how many rows were settled.
+    pub fn counted(self) -> IoCall {
+        let seed = self.rows.first().map(|row| row.key.to_vec());
+        IoCall::retry(CountSettledOperation(self), &seed.unwrap_or_default())
+    }
+
     fn settle(&mut self, stored: Vec<Option<Value>>) -> Next<()> {
         let mut deletes = Vec::new();
         let mut writes = Vec::new();
@@ -98,6 +108,7 @@ impl SettleRowsOperation {
             if stored.as_ref() != Some(&row.seen) {
                 continue;
             }
+            self.settled += 1;
             let rewritten = (row.write.as_ref())
                 .is_some_and(|(space, key, _)| (*space, key) == (row.space, &row.key));
             if !rewritten {
@@ -107,6 +118,36 @@ impl SettleRowsOperation {
         }
         self.step = SettleStep::Delete(writes);
         Next::Call(IoCall::Delete(deletes))
+    }
+}
+
+/// Settles rows and answers how many of them no newer request had replaced.
+#[derive(Clone, Debug, PartialEq)]
+struct CountSettledOperation(SettleRowsOperation);
+
+impl Operation for CountSettledOperation {
+    type Output = usize;
+    type Error = IoError;
+
+    fn transaction(&self) -> TransactionMode {
+        self.0.transaction()
+    }
+
+    fn first(&mut self) -> Result<Next<usize>, IoError> {
+        self.0.first().map(|next| self.count(next))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<usize>, IoError> {
+        self.0.next(result).map(|next| self.count(next))
+    }
+}
+
+impl CountSettledOperation {
+    fn count(&self, next: Next<()>) -> Next<usize> {
+        match next {
+            Next::Call(call) => Next::Call(call),
+            _ => Next::Done(self.0.settled),
+        }
     }
 }
 
@@ -389,6 +430,17 @@ mod tests {
             Ok(Next::Call(IoCall::Write(writes)))
         );
         assert_eq!(settle.next(IoResult::Done), Ok(Next::Done(())));
+    }
+
+    #[test]
+    fn counts_settled_rows() {
+        let rows = ["same", "replaced", "gone"].map(|name| settled(name, "1", None));
+        let mut settle = CountSettledOperation(SettleRowsOperation::new(rows.into()));
+        settle.first().unwrap();
+        let stored = vec![Some(key("1")), Some(key("2")), None];
+        settle.next(IoResult::Values(stored)).unwrap();
+        settle.next(IoResult::Done).unwrap();
+        assert_eq!(settle.next(IoResult::Done), Ok(Next::Done(1)));
     }
 
     // The change is made whole while every row it rests on is unchanged, and not at all after.

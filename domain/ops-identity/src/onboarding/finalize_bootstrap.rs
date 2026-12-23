@@ -12,7 +12,7 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::onboarding::{
     OnboardingMode, OnboardingSecretError, OnboardingSecretRecord, OnboardingTicket,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::{holds_placement, target_placement_ref};
 use aruna_core::rows::{outside_answer, outside_call};
 use aruna_core::structs::execution::notification::ResourceEvent;
@@ -158,6 +158,11 @@ enum FinalizeStage {
 impl Operation for FinalizeBootstrapOperation {
     type Output = BootstrapFinalizeOutput;
     type Error = BootstrapFinalizeError;
+
+    /// Only a new marker that asks for a rebuild is written here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

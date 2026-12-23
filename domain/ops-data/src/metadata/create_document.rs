@@ -11,7 +11,7 @@ use aruna_core::effects::Effect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{CREATE_ACCEPTANCE_KEYSPACE, DOCUMENT_INDEX_KEYSPACE};
+use aruna_core::keyspaces::{DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE};
 use aruna_core::metadata::{
     MetadataCrateRequest, MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload,
     MetadataEventRecord, MetadataGraphPolicy, MetadataRequestDurability, ProfileValidationStatus,
@@ -19,8 +19,7 @@ use aruna_core::metadata::{
 };
 use aruna_core::operation::{AfterConflict, Operation, TransactionMode};
 use aruna_core::storage_entries::{
-    commit_message_entry, create_acceptance_entry, create_acceptance_key, metadata_document_key,
-    profile_validation_entry, raw_budget_entry,
+    commit_message_entry, create_event_key, metadata_document_key, profile_validation_entry,
 };
 use aruna_core::structs::execution::job::identity::RETENTION_MS;
 use aruna_core::structs::execution::job::input::JobPayload;
@@ -41,14 +40,15 @@ use ulid::Ulid;
 
 use crate::metadata::id_mapping::{mapping_revision, mapping_route_for, transition_entries};
 use crate::metadata::profile::rules::{
-    crate_is_profile, not_profiled_status, profile_path_rule, stamp_unprofiled,
-    submission_profile_tag,
+    crate_is_profile, not_profiled_status, profile_path_rule, submission_profile_tag,
+    unprofiled_create,
 };
+use crate::metadata::repository::{audit_entry, event_audit};
 use aruna_core::placement::resolver::{
     PlacementResolutionContext, meta_bucket_subject, strategy_for_target,
 };
 use aruna_core::placement::{choose_origin_bucket, holds_placement, resolve_shard_holders};
-use aruna_core::plugin_runs::{SourceEvent, journal_entries};
+use aruna_core::plugin_runs::{SourceEvent, audited_entries};
 use aruna_core::storage_entries::create_projection_entries;
 use aruna_ops_identity::sync::shard_placement::sort_node_ids;
 
@@ -510,8 +510,8 @@ impl CreateCommitOperation {
         };
         vec![
             (
-                CREATE_ACCEPTANCE_KEYSPACE,
-                create_acceptance_key(self.config.document_id),
+                EVENT_LOG_KEYSPACE,
+                create_event_key(self.config.document_id),
             ),
             (realm_target.storage_keyspace(), realm_target.storage_key()),
             aruna_ops_identity::groups::fence::group_fence_key(self.config.group_id),
@@ -609,19 +609,15 @@ impl CreateCommitOperation {
         if encoded_bytes > RAW_BYTES_LIMIT {
             return Err(CreateDocumentError::RawLimit);
         }
-        let Some(raw_budget) = raw_quotas(
+        let quotas = raw_quotas(
             create_event.record.document_id,
             &create_event.record.holder_node_ids,
             create_event.node_id,
             encoded_bytes,
-        )
-        .and_then(|budgets| {
-            budgets
-                .into_iter()
-                .find(|budget| budget.node_id == create_event.node_id)
-        }) else {
+        );
+        if quotas.is_none() {
             return Err(CreateDocumentError::RawLimit);
-        };
+        }
         let Some(mut status) = self.route_profile_status.clone() else {
             return Err(MetadataError::Backend(
                 "profile validation status is missing before create commit".to_string(),
@@ -630,14 +626,20 @@ impl CreateCommitOperation {
         };
         status.document_id = create_event.record.document_id;
         status.dataset_revision = create_event.event_id;
-        stamp_unprofiled(&mut status, self.now_ms);
         let mut writes = create_projection_entries(&create_event)?;
-        writes.push(raw_budget_entry(&raw_budget)?);
-        writes.push(create_acceptance_entry(&create_event)?);
-        writes.push(profile_validation_entry(&status)?);
+        // The event itself tells a create without a Profile, all but the time of its check.
+        let unprofiled = ProfileValidationStatus {
+            validated_at_ms: status.validated_at_ms,
+            ..unprofiled_create(&create_event)
+        };
+        if status != unprofiled {
+            writes.push(profile_validation_entry(&status)?);
+        }
         // The accepting node journals the creation for plugins in its commit batch.
         let created = SourceEvent::dataset_created(&create_event, self.now_ms);
-        writes.extend(journal_entries(&created)?);
+        writes.extend(audited_entries(&created)?);
+        let audit = event_audit(&create_event, self.message.as_deref());
+        writes.push(audit_entry(&audit, create_event.event_id)?);
         if let Some(message) = &self.message {
             writes.push(commit_message_entry(&create_event, message)?);
         }

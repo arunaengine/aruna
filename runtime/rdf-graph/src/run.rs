@@ -168,8 +168,8 @@ impl GraphHandle {
                 return MetadataEvent::DocumentTitle { title };
             }
             MetadataEffect::ExportSummaryAt { graph_iri, cursor } => {
-                if let Some(jsonld) = (self.inner.summaries).get(&graph_iri, cursor, Instant::now())
-                {
+                let summaries = &self.inner.queries.summaries;
+                if let Some(jsonld) = summaries.get(&graph_iri, cursor, Instant::now()) {
                     return MetadataEvent::RoCrateSummaryResult {
                         graph_iri,
                         jsonld: jsonld.to_string(),
@@ -177,19 +177,23 @@ impl GraphHandle {
                 }
                 // Only the reader knows whether the graph still is at the cursor, so it keeps
                 // the summary once it checked.
-                return Box::pin(self.run(MetadataEffect::ExportRoCrateSummary { graph_iri }))
-                    .await;
+                let number = summaries.begin(&graph_iri, cursor);
+                let export = MetadataEffect::ExportRoCrateSummary {
+                    graph_iri: graph_iri.clone(),
+                };
+                let answer = Box::pin(self.run(export)).await;
+                if let MetadataEvent::RoCrateSummaryResult { jsonld, .. } = &answer {
+                    summaries.finish(&graph_iri, number, jsonld);
+                }
+                return answer;
             }
             MetadataEffect::KeepSummary {
                 graph_iri,
                 cursor,
                 jsonld,
             } => {
-                let (summaries, now) = (&self.inner.summaries, Instant::now());
-                // A summary that came from the cache keeps its age.
-                if summaries.get(&graph_iri, cursor, now).is_none() {
-                    summaries.insert(&graph_iri, cursor, &jsonld, now);
-                }
+                let summaries = &self.inner.queries.summaries;
+                summaries.keep(&graph_iri, cursor, &jsonld, Instant::now());
                 return MetadataEvent::RoCrateSummaryResult { graph_iri, jsonld };
             }
             effect => effect,

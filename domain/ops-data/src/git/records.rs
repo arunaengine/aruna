@@ -24,7 +24,7 @@ impl<T: DeserializeOwned + Send + Debug + PartialEq + 'static> Row for T {}
 /// Rows written together: keyspace, key and value.
 pub(super) type Writes = Vec<(&'static str, Key, Value)>;
 
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GitError> {
+pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GitError> {
     postcard::from_bytes(bytes).map_err(|_| GitError::Unavailable)
 }
 
@@ -57,6 +57,11 @@ pub(super) struct SaveRowOperation {
 impl Operation for SaveRowOperation {
     type Output = ();
     type Error = GitError;
+
+    /// The row belongs to a repository, and the caller runs under its hold.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, GitError> {
         let row = std::mem::replace(&mut self.row, Err(GitError::Unavailable))?;
@@ -338,6 +343,11 @@ pub(super) struct RemoveRowOperation {
 impl Operation for RemoveRowOperation {
     type Output = ();
     type Error = GitError;
+
+    /// A pending merge is stored once, so its row goes whatever it holds.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, GitError> {
         Ok(Next::Call(IoCall::Delete(vec![self.row.clone()])))

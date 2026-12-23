@@ -24,7 +24,7 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     APPLIED_OPS_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE,
     GRAPH_LIFECYCLE_KEYSPACE, METADATA_INDEX_KEYSPACE, QUARANTINE_USAGE_KEYSPACE,
-    SYNC_QUARANTINE_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    SYNC_QUARANTINE_KEYSPACE,
 };
 use aruna_core::metadata::{
     GraphLifecycleRecord, MetadataDeleteRecord, MetadataEventPayload, MetadataEventRecord,
@@ -33,7 +33,8 @@ use aruna_core::metadata::{
 use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
 use aruna_core::storage_entries::{
     document_lifecycle_entry, document_lifecycle_key, graph_lifecycle_key, metadata_document_key,
-    metadata_registry_key, registry_index_entries, registry_write_entries, sync_revision_key,
+    metadata_registry_key, registry_index_entries, registry_write_entries, shard_revision_read,
+    shard_revision_value,
 };
 use aruna_core::structs::identity::auth::{Actor, Permission, Role};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
@@ -669,12 +670,14 @@ pub(crate) async fn read_document_lifecycle(
 pub(crate) async fn read_lifecycle_revision(
     storage: &StorageHandle,
     document_id: Ulid,
-) -> DocumentChange {
+    placement: &PlacementRef,
+) -> DocumentSyncRevision {
     let target = DocumentTarget::MetadataDocumentLifecycle { document_id };
-    let value = read_storage_value(storage, SYNC_REVISION_KEYSPACE, sync_revision_key(&target))
+    let (space, key) = shard_revision_read(&target, placement);
+    let value = read_storage_value(storage, space, key)
         .await
         .expect("lifecycle revision exists");
-    postcard::from_bytes(&value).expect("lifecycle revision decodes")
+    shard_revision_value(space, &value).expect("lifecycle revision decodes")
 }
 
 /// The user every policy fixture publishes under.

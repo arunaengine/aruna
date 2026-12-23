@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::metadata::AuthToken;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::repository::RepositoryPull;
 use aruna_core::rows::{outside_answer, outside_call};
 use aruna_core::structs::execution::harvest::RepositoryConnectorKind;
@@ -244,6 +244,11 @@ impl CreateDatasetOperation {
 impl Operation for CreateDatasetOperation {
     type Output = ImportCheckpoint;
     type Error = ImportFailure;
+
+    /// Only a new watch event is written here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

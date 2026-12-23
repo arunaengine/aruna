@@ -5,7 +5,7 @@
 
 use super::handle::StorageHandle;
 use super::preimage::flush_empty;
-use super::tests::{commit_transaction, database, start_write_transaction, worker};
+use super::tests::{commit_transaction, database, open_kind, start_write_transaction, worker};
 use super::worker::{FjallStorage, Store};
 use aruna_clock::testing::poll_until;
 use aruna_core::effects::{IterStart, StorageEffect};
@@ -463,7 +463,7 @@ async fn restart_drops_journals() {
         open(SPACE).insert("pending", "row").unwrap();
         seal_journal(&db);
     }
-    let handle = FjallStorage::open(dir.path().to_str().unwrap()).unwrap();
+    let handle = open_kind(DatabaseKind::Fjall, dir.path());
     first_dropped(&handle.database().unwrap()).await;
     handle.close().await;
 }
@@ -484,7 +484,7 @@ async fn restart_heals_compaction() {
         seal_journal(&db);
         drained.compact().unwrap();
     }
-    let handle = FjallStorage::open(dir.path().to_str().unwrap()).unwrap();
+    let handle = open_kind(DatabaseKind::Fjall, dir.path());
     first_dropped(&handle.database().unwrap()).await;
     handle.close().await;
 }

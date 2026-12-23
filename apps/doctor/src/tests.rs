@@ -28,9 +28,13 @@ pub(crate) mod fixtures {
     use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
     use aruna_runner::driver::{DriverContext, drive, node_routing};
     use aruna_scheduler::TaskHandle;
+    use aruna_storage::snapshot::{MAIN_PREFIX, METADATA_PREFIX, SYNC_PREFIX};
     use aruna_storage::storage::handle::StorageHandle;
     use aruna_storage::storage::worker::FjallStorage;
-    use commonstorage::{Database, DatabaseKind, Durability, ErrorKind, OpenOptions};
+    use commonstorage::backup::{BackupReader, BackupRecord};
+    use commonstorage::{
+        Database, DatabaseKind, Durability, ErrorKind, KeyspaceOptions, OpenOptions,
+    };
     use std::path::Path;
     use std::sync::{Arc, OnceLock};
     use std::time::SystemTime;
@@ -43,14 +47,26 @@ pub(crate) mod fixtures {
     pub(crate) const OBJECT_KEY: &str = "hello.txt";
     pub(crate) const OBJECT_DATA: &[u8] = b"tiny snapshot object";
 
+    /// A stopped node that the last release with three databases wrote with Craqle 1654f49, whose
+    /// rows are of format 1.0. One graph has a replaced topic, another one only a policy.
+    pub(crate) const OLD_GRAPHS: &[u8] = include_bytes!("../tests/fixtures/old_graphs.backup");
+
     pub(crate) fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
     }
 
+    /// The database that `ARUNA_DATABASE` names, or the default one.
+    pub(crate) fn named_kind() -> DatabaseKind {
+        let name = std::env::var("ARUNA_DATABASE");
+        name.map_or(DatabaseKind::default(), |name| name.parse().unwrap())
+    }
+
     /// Opens the database `folder` holds, or creates the default one.
     pub(crate) fn open_database(folder: impl AsRef<Path>) -> Database {
-        let kind = DatabaseKind::detect(&folder).unwrap().unwrap_or_default();
+        let kind = DatabaseKind::detect(&folder)
+            .unwrap()
+            .unwrap_or_else(named_kind);
         Database::open(kind, folder, OpenOptions::new()).unwrap()
     }
 
@@ -69,6 +85,38 @@ pub(crate) mod fixtures {
             search_folder: &craqle.join("search"),
         };
         craqle::CraqleNode::open_shared(shared, craqle::CraqleOptions::new()).unwrap()
+    }
+
+    /// Writes the node of [`OLD_GRAPHS`] below `root` as it was, with three databases of `kind`.
+    pub(crate) fn write_old_node(root: &Path, kind: DatabaseKind) {
+        let parts = [
+            (MAIN_PREFIX, ""),
+            (SYNC_PREFIX, "document-sync"),
+            (METADATA_PREFIX, "craqle/store"),
+        ];
+        let stores = parts.map(|(prefix, folder)| {
+            let folder = root.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            (
+                prefix,
+                Database::open(kind, folder, OpenOptions::new()).unwrap(),
+            )
+        });
+        let (mut reader, mut rows) = (BackupReader::new(OLD_GRAPHS).unwrap(), None);
+        while let Some(record) = reader.next_record().unwrap() {
+            match record {
+                BackupRecord::Keyspace(name) => {
+                    rows = stores.iter().find_map(|(prefix, database)| {
+                        let name = name.strip_prefix(prefix)?;
+                        Some(database.keyspace(name, KeyspaceOptions::default()).unwrap())
+                    });
+                }
+                BackupRecord::Entry { key, value } => {
+                    rows.as_ref().unwrap().insert(key, value).unwrap();
+                }
+                BackupRecord::EndKeyspace => {}
+            }
+        }
     }
 
     /// The durable databases this build has an adapter for.
@@ -90,10 +138,7 @@ pub(crate) mod fixtures {
         let path = |path: &Path| path.to_str().expect("a UTF-8 test path").to_string();
         vec![
             ("DATABASE_DIR", path(database)),
-            (
-                "ARUNA_DATABASE",
-                DatabaseKind::default().label().to_string(),
-            ),
+            ("ARUNA_DATABASE", named_kind().label().to_string()),
             ("CRAQLE_STORAGE_PATH", path(&database.join("craqle"))),
             (
                 "DOCUMENT_SYNC_STORAGE_PATH",

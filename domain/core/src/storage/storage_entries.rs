@@ -13,20 +13,20 @@ use crate::document::{
 use crate::errors::ConversionError;
 use crate::id::NodeId;
 use crate::keyspaces::{
-    COMMIT_MESSAGE_KEYSPACE, CREATE_ACCEPTANCE_KEYSPACE, DEAD_LETTER_KEYSPACE,
-    DOCUMENT_CONFLICT_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
-    DOCUMENT_LIFECYCLE_KEYSPACE, DOCUMENT_STATE_KEYSPACE, EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE,
-    GRAPH_LIFECYCLE_KEYSPACE, GROUP_UPDATED_KEYSPACE, IRI_INDEX_KEYSPACE,
-    MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE, METADATA_INDEX_KEYSPACE,
-    NOTIFICATION_INBOX_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE, PATH_CLAIM_KEYSPACE,
-    PENDING_PROJECTION_KEYSPACE, PRUNE_INDEX_KEYSPACE, PRUNE_JOB_KEYSPACE, RAW_BUDGET_KEYSPACE,
-    SHARD_MANIFEST_KEYSPACE, SUBJECT_INDEX_KEYSPACE, SYNC_CONFLICT_KEYSPACE,
-    SYNC_REVISION_KEYSPACE, VALIDATION_STATUS_KEYSPACE, WATCH_SUBSCRIPTIONS_KEYSPACE,
+    COMMIT_MESSAGE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE,
+    DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE,
+    DOCUMENT_STATE_KEYSPACE, EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
+    GROUP_UPDATED_KEYSPACE, IRI_INDEX_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, METADATA_INDEX_KEYSPACE, NOTIFICATION_INBOX_KEYSPACE,
+    NOTIFICATION_OUTBOX_KEYSPACE, PATH_CLAIM_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
+    PRUNE_INDEX_KEYSPACE, PRUNE_JOB_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SUBJECT_INDEX_KEYSPACE,
+    SYNC_CONFLICT_KEYSPACE, SYNC_REVISION_KEYSPACE, VALIDATION_STATUS_KEYSPACE,
+    WATCH_SUBSCRIPTIONS_KEYSPACE,
 };
 use crate::metadata::{
     DeadLetterRecord, EventSize, GraphLifecycleRecord, GraphPruneRecord, IriIndexRecord,
     MaterializationStatusRecord, MetadataEventRecord, MetadataLifecycleRecord,
-    MetadataMaterializationRecord, ProfileValidationStatus, RawOriginBudget,
+    MetadataMaterializationRecord, ProfileValidationStatus,
 };
 use crate::reducer::{AdminConflict, AdminDocumentState};
 use crate::structs::execution::notification::{
@@ -207,10 +207,6 @@ pub fn iri_reference_document(key: &[u8]) -> Option<Ulid> {
     Some(Ulid::from_bytes(bytes))
 }
 
-pub fn create_acceptance_key(document_id: Ulid) -> Key {
-    metadata_document_key(document_id)
-}
-
 pub fn graph_lifecycle_key(graph_iri: &str) -> Key {
     ByteView::from(blake3::hash(graph_iri.as_bytes()).as_bytes().to_vec())
 }
@@ -223,15 +219,53 @@ pub fn event_log_prefix(document_id: Ulid) -> Key {
     ByteView::from(document_id.to_bytes().to_vec())
 }
 
-pub fn event_log_key(document_id: Ulid, event_id: Ulid) -> Key {
+/// The log key of a document's create event. A document accepts one create, so its key names the
+/// document alone: a lookup without the event id finds it, and it sorts before all later events.
+pub fn create_event_key(document_id: Ulid) -> Key {
+    event_log_prefix(document_id)
+}
+
+/// The key of one event of a document: its log row, unless it is the create, and its side rows.
+pub fn document_event_key(document_id: Ulid, event_id: Ulid) -> Key {
     let mut bytes = Vec::with_capacity(32);
     bytes.extend_from_slice(&document_id.to_bytes());
     bytes.extend_from_slice(&event_id.to_bytes());
     ByteView::from(bytes)
 }
 
+/// The key the event log holds `event` under.
+pub fn logged_event_key(event: &MetadataEventRecord) -> Key {
+    let document_id = event.record.document_id;
+    match event.is_create() {
+        true => create_event_key(document_id),
+        false => document_event_key(document_id, event.event_id),
+    }
+}
+
+/// The two log rows an event known by its id alone can be in, for [`logged_event_value`].
+pub fn logged_event_reads(document_id: Ulid, event_id: Ulid) -> [(KeySpace, Key); 2] {
+    [
+        document_event_key(document_id, event_id),
+        create_event_key(document_id),
+    ]
+    .map(|key| (EVENT_LOG_KEYSPACE, key))
+}
+
+/// Takes the two values of an event's [`logged_event_reads`] and answers the row that holds it.
+/// The create row holds another event when it starts with another event id.
+pub fn logged_event_value(
+    event_id: Ulid,
+    values: &mut impl Iterator<Item = Option<Value>>,
+) -> Option<Value> {
+    let (later, create) = (values.next().flatten(), values.next().flatten());
+    let other = |value: &Value| {
+        postcard::take_from_bytes::<Ulid>(value).is_ok_and(|(logged, _)| logged != event_id)
+    };
+    later.or(create.filter(|value| !other(value)))
+}
+
 pub fn pending_projection_key(document_id: Ulid, event_id: Ulid) -> Key {
-    event_log_key(document_id, event_id)
+    document_event_key(document_id, event_id)
 }
 
 pub fn pending_projection_target(key: &[u8]) -> Option<(Ulid, Ulid)> {
@@ -273,13 +307,6 @@ pub fn profile_validation_key(document_id: Ulid) -> Key {
 
 pub fn raw_revision_key(document_id: Ulid) -> Key {
     ByteView::from(document_id.to_bytes().to_vec())
-}
-
-pub fn raw_budget_key(document_id: Ulid, node_id: NodeId) -> Key {
-    let mut bytes = Vec::with_capacity(48);
-    bytes.extend_from_slice(&document_id.to_bytes());
-    bytes.extend_from_slice(node_id.as_bytes());
-    ByteView::from(bytes)
 }
 
 pub fn document_job_prefix(document_id: Ulid) -> Key {
@@ -419,25 +446,22 @@ pub fn create_event_entry(
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
         EVENT_LOG_KEYSPACE,
-        event_log_key(event.record.document_id, event.event_id),
+        logged_event_key(event),
         postcard::to_allocvec(event)?.into(),
     ))
 }
 
-/// The event log row of `event` and its size row, which are always written together.
+/// The event log row of `event` and, unless it is the create, its size row, which are always
+/// written together.
 pub fn logged_event_entries(
     event: &MetadataEventRecord,
 ) -> Result<Vec<(KeySpace, Key, Value)>, ConversionError> {
     let log = create_event_entry(event)?;
-    let size = EventSize {
-        node_id: event.node_id,
-        bytes: log.2.len() as u64,
-    };
-    let size = (
-        EVENT_SIZE_KEYSPACE,
-        log.1.clone(),
-        postcard::to_allocvec(&size)?.into(),
-    );
+    if event.is_create() {
+        return Ok(vec![log]);
+    }
+    let size = postcard::to_allocvec(&EventSize::of(event)?)?;
+    let size = (EVENT_SIZE_KEYSPACE, log.1.clone(), size.into());
     Ok(vec![log, size])
 }
 
@@ -448,18 +472,8 @@ pub fn commit_message_entry(
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
         COMMIT_MESSAGE_KEYSPACE,
-        event_log_key(event.record.document_id, event.event_id),
+        document_event_key(event.record.document_id, event.event_id),
         postcard::to_allocvec(message)?.into(),
-    ))
-}
-
-pub fn raw_budget_entry(
-    budget: &RawOriginBudget,
-) -> Result<(KeySpace, Key, Value), ConversionError> {
-    Ok((
-        RAW_BUDGET_KEYSPACE,
-        raw_budget_key(budget.document_id, budget.node_id),
-        postcard::to_allocvec(budget)?.into(),
     ))
 }
 
@@ -470,16 +484,6 @@ pub fn profile_validation_entry(
         VALIDATION_STATUS_KEYSPACE,
         profile_validation_key(status.document_id),
         postcard::to_allocvec(status)?.into(),
-    ))
-}
-
-pub fn create_acceptance_entry(
-    event: &MetadataEventRecord,
-) -> Result<(KeySpace, Key, Value), ConversionError> {
-    Ok((
-        CREATE_ACCEPTANCE_KEYSPACE,
-        create_acceptance_key(event.record.document_id),
-        postcard::to_allocvec(event)?.into(),
     ))
 }
 
@@ -517,7 +521,7 @@ pub fn checkpoint_entry(event: &MetadataEventRecord) -> Option<(KeySpace, Key, V
     .then(|| {
         (
             crate::keyspaces::METADATA_CHECKPOINT_KEYSPACE,
-            event_log_key(event.record.document_id, event.event_id),
+            document_event_key(event.record.document_id, event.event_id),
             ByteView::from(Vec::new()),
         )
     })
@@ -607,18 +611,38 @@ pub fn shard_manifest_entry(
     )))
 }
 
-/// Manifest row for a metadata document lifecycle record, built from the same
-/// revision change its sidecar carries so the manifest and the sidecar agree.
-pub fn lifecycle_manifest_entry(
-    record: &MetadataLifecycleRecord,
-    delete_actor: NodeId,
-    placement: PlacementRef,
-) -> Result<Option<(KeySpace, Key, Value)>, ConversionError> {
-    let target = DocumentTarget::MetadataDocumentLifecycle {
-        document_id: record.document_id(),
-    };
-    let change = lifecycle_revision_change(record, delete_actor, placement);
-    shard_manifest_entry(&target, &change)
+/// The one row that holds the newest revision of a metadata document or its persistent id: its
+/// entry in the shard manifest, or a sync revision while no shard governs it.
+pub fn shard_revision_entry(
+    target: &DocumentTarget,
+    change: &DocumentChange,
+) -> Result<(KeySpace, Key, Value), ConversionError> {
+    match shard_manifest_entry(target, change)? {
+        Some(entry) => Ok(entry),
+        None => sync_revision_entry(target, change),
+    }
+}
+
+/// The row a [`shard_revision_entry`] of `target` under `placement` is written to.
+pub fn shard_revision_read(target: &DocumentTarget, placement: &PlacementRef) -> (KeySpace, Key) {
+    match *placement == PlacementRef::NIL || !target.uses_shard_topic() {
+        true => (SYNC_REVISION_KEYSPACE, sync_revision_key(target)),
+        false => (
+            SHARD_MANIFEST_KEYSPACE,
+            shard_manifest_key(placement, target),
+        ),
+    }
+}
+
+/// The revision a row of [`shard_revision_read`] holds.
+pub fn shard_revision_value(
+    space: KeySpace,
+    value: &[u8],
+) -> Result<DocumentSyncRevision, ConversionError> {
+    Ok(match space {
+        SHARD_MANIFEST_KEYSPACE => postcard::from_bytes::<ShardManifestEntry>(value)?.revision,
+        _ => postcard::from_bytes::<DocumentChange>(value)?.current,
+    })
 }
 
 pub fn sync_conflict_entry(
@@ -696,7 +720,7 @@ pub fn lifecycle_revision_entry(
         document_id: record.document_id(),
     };
     let change = lifecycle_revision_change(record, delete_actor, placement);
-    sync_revision_entry(&target, &change)
+    shard_revision_entry(&target, &change)
 }
 
 pub fn materialization_status_entry(

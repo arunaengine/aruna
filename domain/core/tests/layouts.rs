@@ -870,7 +870,7 @@ fn delivery_rows() -> Vec<Sample> {
     use aruna_core::structs::execution::workflow_run::{encode_owed, run_key};
 
     let other = iroh::SecretKey::from_bytes(&[0x23; 32]).public();
-    let value = encode_owed(&[node(), other].into());
+    let value = encode_owed(1, &[node(), other].into());
     let (name, key) = ("workflow run delivery", run_key(RUN));
     vec![sample(name, RUN_DELIVERY_KEYSPACE, &key, &value)]
 }

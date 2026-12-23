@@ -7,7 +7,7 @@ use aruna_core::effects::{Effect, NetEffect};
 use aruna_core::events::{Event, NetEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{outside_answer, outside_call};
 use aruna_core::structs::execution::notification_watch::{
     WatchEvent, WatchEventDetail, WatchEventKind, schedule_watch_drain, watch_event_entry,
@@ -120,6 +120,11 @@ impl CompletePutOperation {
 impl Operation for CompletePutOperation {
     type Output = ();
     type Error = IoError;
+
+    /// Only a new watch event is written here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
         let input = &self.input;

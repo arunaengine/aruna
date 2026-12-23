@@ -10,7 +10,7 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::ID_MAPPING_KEYSPACE;
 use aruna_core::rows::read_row;
-use aruna_core::storage_entries::{shard_manifest_entry, sync_revision_entry};
+use aruna_core::storage_entries::shard_revision_entry;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::persistent_id::{
     PersistentIdMapping, PersistentIdRevision, persistent_id_change, persistent_id_key,
@@ -201,7 +201,7 @@ pub fn tombstone_transition(
 
 pub type TransitionEntry = (&'static str, ByteView, ByteView);
 
-/// Row, identifier index, sync sidecar, shard-manifest entry and outbox publish under
+/// Row, identifier index, revision in the shard manifest and outbox publish under
 /// `outbox_id`, so an accepted transition is either fully durable and replicated or not taken.
 /// Without an id nothing is published, since the event of the document's create brings it.
 pub fn transition_entries(
@@ -218,12 +218,7 @@ pub fn transition_entries(
     writes.extend(secondary_index_entries(mapping));
     if let Some(route) = route {
         let change = persistent_id_change(mapping, route.placement);
-        writes.push(sync_revision_entry(&target, &change).map_err(PersistentIdError::Conversion)?);
-        if let Some(entry) =
-            shard_manifest_entry(&target, &change).map_err(PersistentIdError::Conversion)?
-        {
-            writes.push(entry);
-        }
+        writes.push(shard_revision_entry(&target, &change).map_err(PersistentIdError::Conversion)?);
         if let Some(outbox_id) = outbox_id.filter(|_| !route.peers.is_empty()) {
             let record = new_identified_record(
                 outbox_id,

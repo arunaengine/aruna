@@ -54,6 +54,7 @@ async fn expired_gaps() {
 fn sweep_by_standing() {
     let (removing, kept) = (Ulid::from_parts(1, 1), Ulid::from_parts(1, 2));
     let mut plan = SweepEvents {
+        realm_id: RealmId::from_bytes([1; 32]),
         installs: BTreeMap::from([(removing, Standing::Removing), (kept, Standing::Kept)]),
         now_ms: 9,
         phase: SweepPhase::Scanning(Table::Replays, Table::Replays.scan()),
@@ -104,14 +105,14 @@ fn sweep_by_standing() {
     };
     let changes = child_changes(gone, |_| Some(gap(2).into()));
     assert_eq!(changes, RowChanges::default());
-    let settled = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
+    let settled = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(0usize)));
     assert!(matches!(
         plan.next(settled).unwrap(),
         Next::Call(IoCall::Page { .. })
     ));
     let empty = plan.next(page_result(Vec::new(), None)).unwrap();
     assert_eq!(empty, Next::Call(delete_call(Vec::new())));
-    assert_eq!(plan.next(IoResult::Done).unwrap(), Next::Done(3));
+    assert_eq!(plan.next(IoResult::Done).unwrap(), Next::Done(2));
     assert!(plan.next(IoResult::Done).is_err());
 }
 
@@ -120,6 +121,7 @@ fn sweep_deletes_paged() {
     // A table read in pages deletes each page's rows before the next page is read.
     let removing = Ulid::from_parts(1, 1);
     let mut plan = SweepEvents {
+        realm_id: RealmId::from_bytes([1; 32]),
         installs: BTreeMap::from([(removing, Standing::Removing)]),
         now_ms: 9,
         phase: SweepPhase::Scanning(Table::Replays, Table::Replays.scan()),

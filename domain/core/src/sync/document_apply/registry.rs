@@ -10,8 +10,8 @@ use super::{ApplyError, PlacementOutcome, Step, invalid};
 use crate::deferred_topics::DocumentSyncDependency;
 use crate::document::{DocumentChange, DocumentTarget};
 use crate::keyspaces::{
-    CREATE_ACCEPTANCE_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE,
-    GRAPH_LIFECYCLE_KEYSPACE, GROUP_DELETE_KEYSPACE, ID_MAPPING_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
+    GROUP_DELETE_KEYSPACE, ID_MAPPING_KEYSPACE,
 };
 use crate::metadata::{
     GraphLifecycleRecord, GraphPruneRecord, MetadataDeleteRecord, MetadataEventRecord,
@@ -19,10 +19,10 @@ use crate::metadata::{
 };
 use crate::row_plan::{PlanRows, Planned, RowPlan};
 use crate::storage_entries::{
-    commit_message_entry, create_acceptance_entry, create_acceptance_key,
-    create_projection_entries, document_lifecycle_entry, document_lifecycle_key, event_log_key,
-    graph_lifecycle_entry, graph_lifecycle_key, graph_prune_entry, registry_delete_entries,
-    shard_manifest_entry, sync_revision_entry, sync_revision_key,
+    commit_message_entry, create_event_key, create_projection_entries, document_lifecycle_entry,
+    document_lifecycle_key, graph_lifecycle_entry, graph_lifecycle_key, graph_prune_entry,
+    logged_event_key, registry_delete_entries, shard_manifest_entry, shard_revision_entry,
+    shard_revision_read, shard_revision_value, sync_revision_entry,
 };
 use crate::structs::identity::group_delete::{GroupWriteError, check_group_write};
 use crate::structs::identity::realm::RealmId;
@@ -194,7 +194,7 @@ impl RowPlan for PidMappingPlan {
             Value::from(merged.to_bytes().map_err(invalid)?),
         )];
         writes.extend(secondary_index_entries(&merged));
-        writes.extend(revision_entries(&target, &change)?);
+        writes.push(shard_revision_entry(&target, &change).map_err(invalid)?);
         let deletes = secondary_index_deletes(&merged);
         Ok(Planned::changes(
             PlacementOutcome::Accepted(true),
@@ -335,7 +335,6 @@ fn lifecycle_entries(
     if stale && record.upsert().is_none() {
         return Ok(None);
     }
-    let mut acceptance = None;
     if let Some(event) = record.upsert() {
         validate_metadata_event(event)?;
         if create_fence(rows, event)? {
@@ -351,9 +350,6 @@ fn lifecycle_entries(
                 .is_some_and(|accepted| !same_create_event(accepted, event))
             {
                 return Ok(None);
-            }
-            if accepted.is_none() {
-                acceptance = Some(event);
             }
         } else if accepted.as_ref().is_none_or(|accepted| {
             !accepted.is_create() || !accepted.record.same_identity(&event.record)
@@ -379,24 +375,18 @@ fn lifecycle_entries(
         }
         MetadataLifecycleRecord::Delete { event } => document_delete_entries(event, rows.now_ms())?,
     };
-    if let Some(event) = acceptance {
-        entries.push(create_acceptance_entry(event).map_err(invalid)?);
-    }
     if !stale {
-        entries.extend(revision_entries(&target, change)?);
+        entries.push(shard_revision_entry(&target, change).map_err(invalid)?);
     }
     Ok(Some(entries))
 }
 
-/// The accepted create event of a document, if any.
+/// The accepted create event of a document, if any: the first row of its event log.
 pub fn accepted_create(
     rows: &mut PlanRows,
     document_id: Ulid,
 ) -> Step<Option<MetadataEventRecord>> {
-    let value = rows.read(
-        CREATE_ACCEPTANCE_KEYSPACE,
-        create_acceptance_key(document_id),
-    )?;
+    let value = rows.read(EVENT_LOG_KEYSPACE, create_event_key(document_id))?;
     Ok(value
         .map(|value| postcard::from_bytes::<MetadataEventRecord>(&value))
         .transpose()
@@ -405,7 +395,11 @@ pub fn accepted_create(
 
 /// Whether the event log already holds this event.
 pub fn event_logged(rows: &mut PlanRows, event: &MetadataEventRecord) -> Step<bool> {
-    let key = event_log_key(event.record.document_id, event.event_id);
+    if event.is_create() {
+        let accepted = accepted_create(rows, event.record.document_id)?;
+        return Ok(accepted.is_some_and(|accepted| accepted.event_id == event.event_id));
+    }
+    let key = logged_event_key(event);
     Ok(rows.read(EVENT_LOG_KEYSPACE, key)?.is_some())
 }
 
@@ -415,11 +409,12 @@ pub fn lifecycle_stale(
     target: &DocumentTarget,
     incoming: &DocumentChange,
 ) -> Step<bool> {
-    let Some(value) = rows.read(SYNC_REVISION_KEYSPACE, sync_revision_key(target))? else {
+    let (space, key) = shard_revision_read(target, &incoming.placement);
+    let Some(value) = rows.read(space, key)? else {
         return Ok(false);
     };
-    let local: DocumentChange = postcard::from_bytes(&value).map_err(invalid)?;
-    Ok(incoming.current <= local.current)
+    let local = shard_revision_value(space, &value).map_err(invalid)?;
+    Ok(incoming.current <= local)
 }
 
 pub fn validate_metadata_event(event: &MetadataEventRecord) -> Result<(), ApplyError> {

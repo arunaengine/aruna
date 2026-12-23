@@ -1592,9 +1592,28 @@ async fn unprojected_event_refused() {
         MetadataBatchSource, MetadataEffect, MetadataEvent, MetadataEventPayload,
         MetadataEventRecord,
     };
-    use aruna_core::storage_entries::{event_log_key, pending_projection_key};
+    use aruna_core::storage_entries::{logged_event_key, pending_projection_key};
+    use aruna_ops_data::metadata::update_document::{
+        UpdateDocumentConfig, UpdateDocumentOperation,
+    };
+    use aruna_ops_data::metadata::update_entry::UpdateEntryOperation;
     let (fixture, broker, _, _dir) = broker().await;
     let document = three_files(&fixture, &broker).await;
+    // Every change is newer than the create, so the older event fits below a second change.
+    let change = UpdateDocumentOperation::new(UpdateDocumentConfig {
+        actor: fixture.actor.clone(),
+        group_id: fixture.group_id,
+        document_id: document,
+        public: None,
+        mutation: UpdateDocumentMutation::UpsertDataEntity {
+            jsonld: r#"{"@id":"./b.txt","@type":"File","name":"newer"}"#.to_string(),
+        },
+        expected_revision: None,
+    });
+    let node = broker.ctx.net_handle.as_ref().map(|net| net.node_id());
+    let changed = drive(UpdateEntryOperation::new(change, node), &broker.ctx).await;
+    changed.unwrap();
+    project(&broker.ctx).await;
     let record = drive(DocumentRecordOperation::new(document), &broker.ctx).await;
     let record = record.unwrap().unwrap();
     let source = MetadataBatchSource::UpsertDataEntity {
@@ -1611,9 +1630,9 @@ async fn unprojected_event_refused() {
     else {
         panic!("expected a planned batch");
     };
-    let older = record.last_event_id.timestamp_ms() - 1;
+    let older = Ulid(record.last_event_id.0 - 1);
     let event = MetadataEventRecord {
-        event_id: Ulid::from_parts(older, 5),
+        event_id: older,
         record: record.clone(),
         user_id: fixture.actor.user_id,
         node_id: iroh::SecretKey::from_bytes(&[9u8; 32]).public(),
@@ -1621,11 +1640,11 @@ async fn unprojected_event_refused() {
             batch,
             authored: source,
         },
-        occurred_at_ms: older,
+        occurred_at_ms: older.timestamp_ms(),
     };
     let txn = Txn::direct(&broker.ctx);
     let logged = (
-        event_log_key(document, event.event_id).to_vec(),
+        logged_event_key(&event).to_vec(),
         aruna_ops_work::plugins::rows::encode(&event).unwrap(),
     );
     txn.write(EVENT_LOG_KEYSPACE, vec![logged]).await.unwrap();

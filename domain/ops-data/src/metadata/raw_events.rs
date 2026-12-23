@@ -10,7 +10,7 @@ use aruna_core::metadata::{
     EVENT_LIMIT, MetadataError, MetadataEventRecord, MetadataRawRevision, RAW_BYTES_LIMIT,
 };
 use aruna_core::operation::Operation;
-use aruna_core::storage_entries::{event_log_key, event_log_prefix, pending_projection_target};
+use aruna_core::storage_entries::{document_event_key, event_log_prefix, logged_event_key};
 use aruna_core::types::{Key, TxnId, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -88,25 +88,16 @@ pub fn validate_raw_entry(
     key: &[u8],
     event: &MetadataEventRecord,
 ) -> Result<(), RawReadError> {
-    let Some((key_document_id, key_event_id)) = pending_projection_target(key) else {
-        return Err(RawReadError::InconsistentLog(
-            "raw event key has invalid identity".to_string(),
-        ));
-    };
-    if key_document_id != document_id {
-        return Err(RawReadError::InconsistentLog(format!(
-            "raw event key belongs to document {key_document_id}"
-        )));
-    }
     if event.record.document_id != document_id {
         return Err(RawReadError::InconsistentLog(format!(
             "raw event belongs to document {}",
             event.record.document_id
         )));
     }
-    if event.event_id != key_event_id {
+    if key != logged_event_key(event).as_ref() {
         return Err(RawReadError::InconsistentLog(format!(
-            "raw event key mismatch for {document_id}/{key_event_id}"
+            "raw event {} of document {document_id} is logged under another key",
+            event.event_id
         )));
     }
     Ok(())
@@ -153,7 +144,7 @@ impl RawEventsOperation {
     ) -> Self {
         Self {
             document_id,
-            start: start_after.map(|event_id| event_log_key(document_id, event_id)),
+            start: start_after.map(|event_id| document_event_key(document_id, event_id)),
             event_cursor,
             txn_id,
             budget,
@@ -240,9 +231,15 @@ pub(crate) mod call_tests {
     use super::*;
     use crate::metadata::raw_revision::tests::test_event;
     use aruna_core::events::{Event, StorageEvent};
+    use aruna_core::metadata::MetadataEventPayload;
 
+    /// Event 10 creates the document; any other one changes it.
     pub(crate) fn event(seed: u64) -> MetadataEventRecord {
-        test_event(Ulid::from_parts(1, u128::from(seed)), seed)
+        let mut event = test_event(Ulid::from_parts(1, u128::from(seed)), seed);
+        if seed != 10 {
+            event.payload = MetadataEventPayload::Checkpoint { snapshot: None };
+        }
+        event
     }
 
     fn document() -> Ulid {
@@ -250,7 +247,7 @@ pub(crate) mod call_tests {
     }
 
     fn key(event: &MetadataEventRecord) -> Key {
-        event_log_key(event.record.document_id, event.event_id)
+        logged_event_key(event)
     }
 
     pub(crate) fn row(event: &MetadataEventRecord) -> (Key, Value) {
@@ -306,7 +303,8 @@ pub(crate) mod call_tests {
             None,
             RawLoadBudget::default(),
         );
-        assert_eq!(operation.first(), Ok(page_call(Some(key(&start)))));
+        let after = document_event_key(document(), start.event_id);
+        assert_eq!(operation.first(), Ok(page_call(Some(after))));
         assert_eq!(
             operation.next(page(vec![row(&next)], Some(key(&next)))),
             Ok(page_call(Some(key(&next))))
@@ -352,7 +350,7 @@ pub(crate) mod call_tests {
     #[test]
     fn broken_pages_fail() {
         let first = event(10);
-        let foreign_key = event_log_key(document(), Ulid::from_parts(2, 10));
+        let foreign_key = document_event_key(document(), Ulid::from_parts(2, 10));
         let bad_bytes = (key(&first), Value::from(vec![0xff]));
         let cases = [
             (page(vec![bad_bytes], None), "conversion"),

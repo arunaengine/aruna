@@ -479,7 +479,7 @@ impl From<RunSnapshot> for RunSnapshotBody {
                 .and_then(|text| serde_json::from_str(text).ok()),
         });
         let provenance = record.provenance_crate.then(|| RunProvenanceBody {
-            document_id: record.provenance_document_id.map(|id| id.to_string()),
+            document_id: record.crate_document().map(|id| id.to_string()),
             status: record.provenance_status.clone(),
         });
         Self {

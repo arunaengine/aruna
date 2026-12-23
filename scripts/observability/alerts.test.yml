@@ -98,6 +98,34 @@ tests:
         alertname: ArunaOutboxOld
         exp_alerts: []
 
+  # An event another node has not confirmed raises its own alert, not the one of the outbox.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_queue_oldest_age_seconds{instance="node-a:3002",queue="document_sync_delivery"}'
+        values: "1000+0x15 0+0x15"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ArunaDeliveryOld
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: ArunaDeliveryOld
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+            exp_annotations:
+              summary: Aruna events are not confirmed by other nodes for 15 minutes
+              description: >-
+                A node that should hold documents of this node has not confirmed them,
+                so fewer copies exist than wanted. Check that every node of the realm
+                runs and is reachable. Do not wipe or remove this node meanwhile.
+      - eval_time: 10m
+        alertname: ArunaOutboxOld
+        exp_alerts: []
+      - eval_time: 28m
+        alertname: ArunaDeliveryOld
+        exp_alerts: []
+
   # Probe down fires after five minutes and recovers once it succeeds again.
   - interval: 1m
     input_series:

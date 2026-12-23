@@ -8,6 +8,9 @@ use aruna_core::calls::{IoCall, IoResult};
 use aruna_core::keyspaces::*;
 use aruna_core::metadata::MetadataEventRecord;
 use aruna_core::rows::PrefixPages;
+use aruna_core::storage_entries::{
+    logged_event_reads, logged_event_value, pending_projection_target,
+};
 use aruna_core::structs::execution::job::family::{JobFamilyRecord, JobRecordEnvelope};
 use aruna_core::structs::execution::job::local::JobRecord;
 use aruna_core::structs::identity::group_delete::GroupDeletionError;
@@ -17,6 +20,7 @@ use aruna_core::structs::storage::cleanup::CleanupStrategy;
 use aruna_core::structs::storage::group_backend::GroupStorage;
 use aruna_core::structs::storage::routing::GroupStorageRouting;
 use aruna_core::types::{GroupId, Key, Value};
+use ulid::Ulid;
 
 const MAX_NAMED: usize = 5;
 const PAGE_ROWS: usize = 128;
@@ -49,8 +53,8 @@ pub(super) struct EmptyCheck {
     now: SystemTime,
     table: usize,
     pages: PrefixPages,
-    /// Set while the event log rows of a pending projection page are read.
-    pending: bool,
+    /// The events of a pending projection page while their event log rows are read.
+    pending: Vec<Ulid>,
     /// Every kind of resource found so far; the check names them all.
     found: Vec<&'static str>,
     /// Names of the first blocking buckets, and whether more exist.
@@ -75,7 +79,7 @@ impl EmptyCheck {
             now,
             table: 0,
             pages: table_pages(0, group_id),
-            pending: false,
+            pending: Vec::new(),
             found: Vec::new(),
             buckets: Vec::new(),
             more: false,
@@ -91,17 +95,19 @@ impl EmptyCheck {
     /// resources that block it.
     pub fn take(&mut self, result: IoResult) -> Result<Option<IoCall>, GroupDeletionError> {
         let (space, reason, scoped) = TABLES[self.table];
-        let stop = if self.pending {
-            self.pending = false;
+        let stop = if !self.pending.is_empty() {
             self.pending_owned(result, reason)?
         } else {
             let rows = (self.pages.take(result))
                 .map_err(|_| GroupDeletionError::Unavailable("invalid resource scan".into()))?;
             if space == PENDING_PROJECTION_KEYSPACE && !rows.is_empty() {
-                self.pending = true;
-                let reads = (rows.into_iter())
-                    .map(|(key, _)| (EVENT_LOG_KEYSPACE, key))
-                    .collect();
+                let mut reads = Vec::with_capacity(rows.len().saturating_mul(2));
+                for (key, _) in rows {
+                    let (document_id, event_id) =
+                        pending_projection_target(&key).ok_or_else(missing_event)?;
+                    reads.extend(logged_event_reads(document_id, event_id));
+                    self.pending.push(event_id);
+                }
                 return Ok(Some(IoCall::Read(reads)));
             }
             self.scan(space, reason, scoped, rows)?
@@ -127,10 +133,9 @@ impl EmptyCheck {
                 "invalid pending metadata read".into(),
             ));
         };
-        for value in values {
-            let value = value.ok_or_else(|| {
-                GroupDeletionError::Unavailable("pending metadata event is missing".into())
-            })?;
+        let mut values = values.into_iter();
+        for event_id in std::mem::take(&mut self.pending) {
+            let value = logged_event_value(event_id, &mut values).ok_or_else(missing_event)?;
             let record: MetadataEventRecord = postcard::from_bytes(&value)
                 .map_err(|error| GroupDeletionError::Unavailable(error.to_string()))?;
             if record.record.group_id == self.group_id {
@@ -220,6 +225,10 @@ impl EmptyCheck {
             hidden: 0,
         })
     }
+}
+
+fn missing_event() -> GroupDeletionError {
+    GroupDeletionError::Unavailable("pending metadata event is missing".into())
 }
 
 /// Joins the kinds and puts the visible bucket names and the hidden count after `S3 buckets`.

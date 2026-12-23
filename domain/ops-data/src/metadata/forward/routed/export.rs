@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, EffectGroup, GroupForm, NetEffect};
 use aruna_core::events::{Event, GroupEvent, GroupResult};
 use aruna_core::id::NodeId;
@@ -20,6 +20,7 @@ use super::super::holder_reads::{
 };
 use super::super::read::METADATA_READ_DEADLINE;
 use crate::device::replica::{ReplicaRecord, read_answer as replica_answer, replica_read};
+use crate::device::replica_store::read_replica;
 use crate::metadata::api::MetadataApiError;
 use crate::metadata::api::export::ExportOperation;
 use crate::metadata::api::export_types::{
@@ -448,12 +449,21 @@ impl ExportWithinOperation {
 
 /// Exports one document from this device's replica. The displayed render is what the device
 /// holds, and the graph views come from the local graph the replica installed. While edits wait
-/// for the realm the graph is read for every view: a stop may have kept the render behind.
+/// for the realm, or a stop kept the render behind, the graph is read for every view.
 #[derive(Debug, PartialEq)]
 pub struct DeviceExportOperation {
     replica: ReplicaRecord,
     request: ExportMetadataRequest,
-    checked: bool,
+    step: DeviceStep,
+}
+
+/// What the pending call of a device export answers.
+#[derive(Debug, PartialEq)]
+enum DeviceStep {
+    Readable,
+    Graph,
+    /// The replica again, for this answer of the graph.
+    Current(Box<MetadataEvent>),
 }
 
 impl Operation for DeviceExportOperation {
@@ -468,14 +478,46 @@ impl Operation for DeviceExportOperation {
     }
 
     fn next(&mut self, result: IoResult) -> ExportTurn {
-        if !self.checked {
-            result.child::<(), MetadataApiError>()??;
-            self.checked = true;
-            return self.graph_view();
+        match std::mem::replace(&mut self.step, DeviceStep::Readable) {
+            DeviceStep::Readable => {
+                result.child::<(), MetadataApiError>()??;
+                self.graph_view()
+            }
+            DeviceStep::Graph => {
+                let Event::Metadata(answer) = result.event()? else {
+                    return Err(MetadataApiError::ServiceUnavailable);
+                };
+                self.step = DeviceStep::Current(Box::new(answer));
+                let current = read_replica(self.replica.document_id);
+                Ok(Next::Call(IoCall::child(current)))
+            }
+            DeviceStep::Current(answer) => {
+                let current = result.child::<Option<ReplicaRecord>, IoError>()??;
+                let current = current.ok_or(MetadataApiError::ServiceUnavailable)?;
+                if current == self.replica {
+                    return self.exported(*answer);
+                }
+                // The graph may already be the one of the newer record, which has its own readers.
+                self.replica = current;
+                self.first()
+            }
         }
+    }
+}
+
+impl DeviceExportOperation {
+    pub fn new(replica: ReplicaRecord, request: ExportMetadataRequest) -> Self {
+        Self {
+            replica,
+            request,
+            step: DeviceStep::Readable,
+        }
+    }
+
+    fn exported(&mut self, answer: MetadataEvent) -> ExportTurn {
         let record = self.record()?;
-        match result.event()? {
-            Event::Metadata(MetadataEvent::RoCrateExportResult { jsonld, .. }) => {
+        match answer {
+            MetadataEvent::RoCrateExportResult { jsonld, .. } => {
                 Ok(Next::Done(match self.request.view {
                     RoCrateExportView::Full => ExportMetadataResult::Full { jsonld, record },
                     _ if self.replica.findings > 0 => self.raw(record, Some(jsonld)),
@@ -487,26 +529,16 @@ impl Operation for DeviceExportOperation {
                     }
                 }))
             }
-            Event::Metadata(MetadataEvent::RoCrateSummaryResult { jsonld, .. }) => {
+            MetadataEvent::RoCrateSummaryResult { jsonld, .. } => {
                 Ok(Next::Done(ExportMetadataResult::Summary { jsonld, record }))
             }
-            Event::Metadata(MetadataEvent::RoCratePageResult { page, .. }) => {
+            MetadataEvent::RoCratePageResult { page, .. } => {
                 Ok(Next::Done(ExportMetadataResult::Page {
                     page: *page,
                     record,
                 }))
             }
             _ => Err(MetadataApiError::ServiceUnavailable),
-        }
-    }
-}
-
-impl DeviceExportOperation {
-    pub fn new(replica: ReplicaRecord, request: ExportMetadataRequest) -> Self {
-        Self {
-            replica,
-            request,
-            checked: false,
         }
     }
 
@@ -522,14 +554,15 @@ impl DeviceExportOperation {
     fn graph_view(&mut self) -> ExportTurn {
         let record = self.record()?;
         let graph_iri = record.graph_iri.clone();
+        let current = self.replica.pending_edits == 0 && !self.replica.render_behind;
         let effect = match self.request.view {
-            RoCrateExportView::Full if self.replica.pending_edits == 0 => {
+            RoCrateExportView::Full if current => {
                 return Ok(Next::Done(ExportMetadataResult::Full {
                     jsonld: self.replica.displayed_jsonld.clone(),
                     record,
                 }));
             }
-            RoCrateExportView::Raw if self.replica.findings + self.replica.pending_edits == 0 => {
+            RoCrateExportView::Raw if current && self.replica.findings == 0 => {
                 return Ok(Next::Done(self.raw(record, None)));
             }
             RoCrateExportView::Full | RoCrateExportView::Raw => {
@@ -543,6 +576,7 @@ impl DeviceExportOperation {
                 after: self.request.after.clone(),
             },
         };
+        self.step = DeviceStep::Graph;
         Ok(Next::Call(metadata_call(effect)))
     }
 

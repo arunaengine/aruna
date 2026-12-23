@@ -772,7 +772,8 @@ docker compose run --rm --no-deps -v /srv/aruna/backups:/backups aruna \
   /run/aruna-doctor export-raw /data /backups/node.sqlite
 docker compose run --rm --no-deps -v /srv/aruna/backups:/backups aruna \
   /run/aruna-doctor export-raw /data /backups/graph.jsonl --format json-lines \
-  --keyspace graph/graphs --keyspace graph/quads --keyspace graph/terms
+  --keyspace graph/graph_rows --keyspace graph/graphs --keyspace graph/quads \
+  --keyspace graph/terms
 ```
 
 The default format is one SQLite file with a table for each keyspace. Its table `keyspaces` tells
@@ -864,8 +865,9 @@ These filters with `=` read only the matching part of a large table: `bucket`, a
 `users`, `groups` and `jobs`; `key_hex` in every table, and `key` in most. Other filters can read the
 whole table, row by row, without holding it in memory.
 
-The text of metadata documents is in the tables `"graph/terms"`, `"graph/quads"` and
-`"graph/graphs"`. Their names need the quotes.
+The text of metadata documents is in the table `"graph/terms"`. The graph of a small document is one
+row in `"graph/graph_rows"`; the graph of a larger one is in `"graph/quads"` and `"graph/graphs"`.
+Their names need the quotes.
 
 `aruna-doctor sql-export` writes the same tables to a file:
 
@@ -1472,6 +1474,7 @@ dashboard in
 | `ArunaRecoveryStopped` | The recovery driver stopped on an error or panic and runs again only after a restart. | The `startup.recovery.degraded` event; restart once its cause is fixed |
 | `ArunaOutboxCapped` | A durable queue reached its depth scan ceiling, so its depth is a lower bound. | Peer reachability, `pipeline.drain.summary` events; panel "Document Sync Outbox Depth Capped". Never delete the outbox |
 | `ArunaOutboxOld` | A durable queue holds records older than 15 minutes. | Peer reachability, `pipeline.drain.summary` events; panel "Document Sync Outbox Oldest Age" |
+| `ArunaDeliveryOld` | Another node has not confirmed events of this node for 15 minutes, so documents have fewer copies than wanted. | That every node of the realm runs and is reachable; `aruna_queue_depth{queue="document_sync_delivery"}` counts the pairs of a node and a topic that wait |
 | `ArunaQueueProbeDown` | The queue depth probe fails, so the backlog alerts are blind. | Storage worker, ops listener; panel "Document Sync Outbox Probe" |
 | `ArunaQueueProbeStale` | The queue probe reports success but has not refreshed for 10 minutes. | Queue lag sampler in the log; restart the node if it stopped |
 | `ArunaDeadLettersGrowing` | The number of materialization jobs parked after repeated failures rose in the last 2 hours and in the 2 hours before, for an hour. One stuck job does not fire it. | Materialization errors in the log |

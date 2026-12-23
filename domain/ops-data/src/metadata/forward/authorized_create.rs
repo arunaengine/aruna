@@ -9,7 +9,7 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::metadata::{AuthToken, MetadataError};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::notification_watch::{
     WatchEvent, schedule_watch_drain, watch_event_entry,
 };
@@ -111,6 +111,11 @@ type CreateTurn = Result<Next<MetadataRegistryRecord>, CreateAuthorizedError>;
 impl Operation for AuthorizedCreateOperation {
     type Output = MetadataRegistryRecord;
     type Error = CreateAuthorizedError;
+
+    /// The create checks its own rows; only a new watch event is written after it.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
@@ -272,6 +277,11 @@ enum PinnedStage {
 impl Operation for PinnedCreateOperation {
     type Output = MetadataRegistryRecord;
     type Error = CreateAuthorizedError;
+
+    /// The create checks its own rows; only a new watch event is written after it.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

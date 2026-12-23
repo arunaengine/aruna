@@ -5,6 +5,7 @@
 
 use super::publish_runs::{create_shards, numbers, shard_topic, upsert};
 use super::*;
+use crate::document_sync::undelivered::{DeliveryLag, DeliveryWatch};
 use iroh::address_lookup::memory::MemoryLookup;
 
 const SHARDS: u32 = 3;
@@ -102,5 +103,40 @@ async fn delivery_brings_own() {
         matches!(failed, DocumentNetEvent::Error { .. }),
         "{failed:?}"
     );
+    service.shutdown().await;
+}
+
+// An event no peer confirmed counts from the time it was made, and nothing counts once the peers
+// have everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undelivered_age_known() {
+    let lookup = MemoryLookup::new();
+    let nodes = [93, 94].map(node);
+    let (mut service, _storage) = connected_service(93, &lookup, nodes[1]).await;
+    let (peer, _peer_storage) = connected_service(94, &lookup, nodes[0]).await;
+    create_shards(&service, SHARDS);
+    let topics: Vec<_> = (0..SHARDS).map(shard_topic).collect();
+    publish(&service, vec![upsert(0, 1), upsert(1, 2)]).await;
+    service.deliver_documents(topics, vec![nodes[1]]).await;
+    let delivered = service.delivery_lag(1_000).unwrap();
+    assert_eq!(delivered, DeliveryLag::default());
+
+    peer.shutdown().await;
+    publish(&service, vec![upsert(1, 40)]).await;
+    publish(&service, vec![upsert(0, 30)]).await;
+    publish(&service, vec![upsert(0, 20)]).await;
+    let lag = |oldest_ms| DeliveryLag {
+        owed: 2,
+        oldest_ms: Some(oldest_ms),
+    };
+    // One sample tells that events wait, the next one since when.
+    assert_eq!(service.delivery_lag(2_000).unwrap(), lag(2_000));
+    let made = upsert(0, 30).event_id().timestamp_ms();
+    assert!(made < upsert(1, 40).event_id().timestamp_ms());
+    assert_eq!(service.delivery_lag(3_000).unwrap(), lag(made));
+    // A restart forgets the samples and finds the same time again.
+    service.delivery = Arc::<DeliveryWatch>::default();
+    assert_eq!(service.delivery_lag(4_000).unwrap(), lag(4_000));
+    assert_eq!(service.delivery_lag(5_000).unwrap(), lag(made));
     service.shutdown().await;
 }

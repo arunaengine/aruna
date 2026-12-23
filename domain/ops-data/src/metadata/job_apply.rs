@@ -20,9 +20,9 @@ use super::due_scan::{PruneJobsOperation, StaleJob, pruned};
 use super::{
     CompletedMaterializationJob, FinishedMaterializationJob, GroupJobs, JobMode,
     MaterializationJobObsolescence, MaterializationTurn, MetadataMaterializationError,
-    ProcessedMaterializationJob, defer_materialization_job, elapsed, event_policy, event_read,
-    graph_call, graph_event, is_deleted, job_obsolescence, lifecycle_read, logged_event, merges,
-    record_read, status_obsoletes_job, unexpected,
+    ProcessedMaterializationJob, defer_materialization_job, elapsed, event_policy, graph_call,
+    graph_event, is_deleted, job_obsolescence, lifecycle_read, logged_event, merges, record_read,
+    status_obsoletes_job, unexpected,
 };
 use crate::metadata::checkpoint::{CheckpointError, CheckpointOperation, fills_window};
 use aruna_core::calls::{IoCall, IoResult, Next};
@@ -38,7 +38,8 @@ use aruna_core::metadata::{
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::values;
 use aruna_core::storage_entries::{
-    document_job_key, materialization_job_key, profile_validation_entry,
+    document_job_key, logged_event_reads, logged_event_value, materialization_job_key,
+    profile_validation_entry,
 };
 use aruna_core::structs::storage::data::link::{DataLink, LinkPosting};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -96,7 +97,8 @@ impl Operation for OlderJobOperation {
                 return self.check();
             }
         };
-        match logged_event(pending.document_id, pending.event_id, result.value()?) {
+        let value = logged_event_value(pending.event_id, &mut result.values()?.into_iter());
+        match logged_event(pending.document_id, pending.event_id, value) {
             // Merges commute and wait for their own dependencies, so an earlier merge never
             // holds back later work; blocking on it could wait for a dot a later event carries.
             Ok(event) if merges(&event) => self.check(),
@@ -129,9 +131,9 @@ impl OlderJobOperation {
         let Some(pending) = self.pending.pop_front() else {
             return Ok(Next::Done(false));
         };
-        let read = event_read(pending.document_id, pending.event_id);
+        let reads = logged_event_reads(pending.document_id, pending.event_id);
         self.stage = OlderStage::Event(pending);
-        Ok(Next::Call(IoCall::Read(vec![read])))
+        Ok(Next::Call(IoCall::Read(reads.to_vec())))
     }
 }
 
@@ -156,8 +158,7 @@ pub(super) struct StagedJob {
 pub(super) enum StagedRaw {
     Known {
         revision: Option<MetadataRawRevision>,
-        rebuild: bool,
-        state_write: Row,
+        state_write: Option<Row>,
     },
     /// The state before the merge.
     Merge(RawStateCache),
@@ -180,20 +181,14 @@ impl StagedJob {
     pub(super) fn changes(&self) -> Vec<MetadataEffect> {
         let graph_iri = self.event.record.graph_iri.clone();
         let mut changes = match &self.raw {
-            StagedRaw::Known {
-                revision, rebuild, ..
-            } => vec![graph_materialization_effect(
-                &self.event,
-                revision.as_ref(),
-                *rebuild,
-            )],
+            StagedRaw::Known { .. } => vec![graph_materialization_effect(&self.event)],
             // A batch carries quads only, so the readers of the event come before it.
             StagedRaw::Merge(_) => vec![
                 MetadataEffect::SetGraphPolicy {
                     graph_iri: graph_iri.clone(),
                     policy: event_policy(&self.event),
                 },
-                graph_materialization_effect(&self.event, None, false),
+                graph_materialization_effect(&self.event),
             ],
         };
         if self.renders() {
@@ -265,7 +260,6 @@ impl StagedJob {
             StagedRaw::Known {
                 revision,
                 state_write,
-                ..
             } => (revision.clone(), state_write.clone(), None),
             StagedRaw::Merge(cache) => {
                 let render = render.clone()?;
@@ -343,7 +337,7 @@ impl StagedJob {
         let bytes = postcard::experimental::serialized_size(&self.event).ok()?;
         let later = self.job.event_id != record.establishing_event_id;
         (later || fills_window(record, (1, bytes as u64), position))
-            .then(|| CheckpointOperation::new(node.node(), record.clone()))
+            .then(|| CheckpointOperation::new(node.node(), &self.event))
     }
 }
 
@@ -352,14 +346,15 @@ impl StagedJob {
 pub(super) struct StagedGraph {
     pub(super) job: StagedJob,
     revision: Option<MetadataRawRevision>,
-    state_write: Row,
+    state_write: Option<Row>,
     validation_write: Option<Row>,
     capture: Option<CaptureMark>,
     references: Vec<(String, String, String)>,
     pub(super) links: BTreeMap<DataLink, LinkPosting>,
     /// The posting keys of the graph before, whose rows the new ones replace.
     pub(super) old_links: Vec<Vec<u8>>,
-    pub(super) old_references: Vec<Vec<u8>>,
+    /// The index and list rows of its references.
+    pub(super) old_references: Vec<(&'static str, ByteView)>,
 }
 
 impl StagedGraph {
@@ -383,7 +378,7 @@ impl StagedGraph {
             status: Some(status),
             iri_index_writes: rows.writes,
             link_deletes: rows.deletes,
-            raw_state_write: Some(self.state_write),
+            raw_state_write: self.state_write,
             validation_write: self.validation_write,
             merge: merges(&job.event),
             opens: job.opens,
@@ -440,7 +435,7 @@ pub(super) enum JobStage {
 #[derive(Debug, PartialEq)]
 pub(super) struct MaterializedCreateEvent {
     pub(super) raw_revision: Option<MetadataRawRevision>,
-    pub(super) raw_state_write: (&'static str, ByteView, ByteView),
+    pub(super) raw_state_write: Option<(&'static str, ByteView, ByteView)>,
     pub(super) validation_write: Option<(&'static str, ByteView, ByteView)>,
 }
 
@@ -459,11 +454,8 @@ impl Operation for MaterializationJobOperation {
 
     fn first(&mut self) -> MaterializationTurn<ProcessedMaterializationJob> {
         let document_id = self.job.document_id;
-        let reads = vec![
-            event_read(document_id, self.job.event_id),
-            record_read(document_id),
-            lifecycle_read(document_id),
-        ];
+        let mut reads = logged_event_reads(document_id, self.job.event_id).to_vec();
+        reads.extend([record_read(document_id), lifecycle_read(document_id)]);
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
@@ -592,7 +584,8 @@ impl MaterializationJobOperation {
         result: IoResult,
     ) -> MaterializationTurn<ProcessedMaterializationJob> {
         let (document_id, event_id) = (self.job.document_id, self.job.event_id);
-        let [event, row, lifecycle] = values::<3>(result)?;
+        let [later, create, row, lifecycle] = values::<4>(result)?;
+        let event = logged_event_value(event_id, &mut [later, create].into_iter());
         let event = logged_event(document_id, event_id, event);
         // A merge commutes, so a later materialized event never makes an earlier one obsolete;
         // skipping it would drop a concurrent edit that arrived late.
@@ -676,6 +669,15 @@ impl MaterializationJobOperation {
         }))
     }
 
+    /// Whether the status still waits for this create, so that no graph of the document was stored.
+    pub(super) fn awaits_create(&self, event: &MetadataEventRecord) -> bool {
+        event.is_create()
+            && self.status.as_ref().is_some_and(|status| {
+                status.event_id == event.event_id
+                    && status.state != MaterializationState::Materialized
+            })
+    }
+
     /// Whether everybody may read the document once this event's graph is there, but not yet.
     pub(super) fn opens(&self, event: &MetadataEventRecord) -> bool {
         event.record.public && self.row.as_ref().is_some_and(|row| !row.public)
@@ -732,7 +734,7 @@ impl MaterializationJobOperation {
             JobStage::Policy => match graph_event(result)? {
                 MetadataEvent::GraphPolicySet { .. } => {
                     self.stage = JobStage::Change;
-                    Ok(graph_call(graph_materialization_effect(event, None, false)))
+                    Ok(graph_call(graph_materialization_effect(event)))
                 }
                 other => Err(unexpected(other)),
             },
@@ -746,9 +748,8 @@ impl MaterializationJobOperation {
                     let policy = MetadataEffect::SetGraphPolicy { graph_iri, policy };
                     return self.change_graph(JobStage::Policy, policy);
                 }
-                let cache = RawStateCache::of(state);
-                let first = cache.is_empty();
-                self.stage_job(event, StagedRaw::Merge(cache), first)
+                // The create may have left rows, which only its status told until this event came.
+                self.stage_job(event, StagedRaw::Merge(RawStateCache::of(state)), false)
             }
             JobStage::Change => match graph_event(result)? {
                 MetadataEvent::BatchMerged { .. } | MetadataEvent::SnapshotInstalled { .. } => {
@@ -801,13 +802,11 @@ impl MaterializationJobOperation {
                 if self.mode.stages {
                     let raw = StagedRaw::Known {
                         revision: plan.revision,
-                        rebuild: plan.rebuild,
                         state_write: plan.state_write,
                     };
-                    return self.stage_job(event, raw, plan.first);
+                    return self.stage_job(event, raw, self.awaits_create(event));
                 }
-                let effect =
-                    graph_materialization_effect(event, plan.revision.as_ref(), plan.rebuild);
+                let effect = graph_materialization_effect(event);
                 self.change_graph(JobStage::Apply(Box::new(plan)), effect)
             }
             JobStage::Apply(plan) => match graph_event(result)? {
@@ -888,7 +887,7 @@ impl MaterializationJobOperation {
         event: &MetadataEventRecord,
         materialized: MaterializedCreateEvent,
     ) -> MaterializationTurn<ProcessedMaterializationJob> {
-        let checkpoint = CheckpointOperation::new(self.node.node(), event.record.clone());
+        let checkpoint = CheckpointOperation::new(self.node.node(), event);
         self.stage = JobStage::Checkpoint(Box::new(materialized));
         Ok(Next::Call(IoCall::child(checkpoint)))
     }
@@ -928,7 +927,7 @@ impl MaterializationJobOperation {
             status: Some(status),
             iri_index_writes: rows.writes,
             link_deletes: rows.deletes,
-            raw_state_write: Some(materialized.raw_state_write),
+            raw_state_write: materialized.raw_state_write,
             validation_write: materialized.validation_write,
             merge: merges(event),
             opens: self.opens(event),
@@ -958,24 +957,9 @@ fn was_revised(row: &MetadataRegistryRecord) -> bool {
     row.last_event_id != row.establishing_event_id
 }
 
-pub(super) fn graph_materialization_effect(
-    event: &MetadataEventRecord,
-    raw_revision: Option<&MetadataRawRevision>,
-    rebuild: bool,
-) -> MetadataEffect {
+pub(super) fn graph_materialization_effect(event: &MetadataEventRecord) -> MetadataEffect {
     let policy = event_policy(event);
     let deterministic_actor = Some(deterministic_materialization_actor(event.event_id));
-    if rebuild && let Some(raw_revision) = raw_revision {
-        return MetadataEffect::ApplyRoCrate {
-            request: ApplyRoCrateRequest {
-                graph_iri: event.record.graph_iri.clone(),
-                jsonld: raw_revision.jsonld.clone(),
-                policy,
-                durability: MetadataRequestDurability::WalAlreadyDurable,
-                deterministic_actor,
-            },
-        };
-    }
     match &event.payload {
         MetadataEventPayload::Scaffold {
             name,

@@ -7,11 +7,13 @@ use std::collections::HashSet;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{DOCUMENT_INDEX_KEYSPACE, VALIDATION_STATUS_KEYSPACE};
+use aruna_core::keyspaces::{
+    DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, VALIDATION_STATUS_KEYSPACE,
+};
 use aruna_core::metadata::{
-    MetadataEffect, MetadataError, MetadataEvent, MetadataRawRevision, MetadataValidationViolation,
-    ProfileValidationCompleteness, ProfileValidationFinding, ProfileValidationSeverity,
-    ProfileValidationState, ProfileValidationStatus,
+    MetadataEffect, MetadataError, MetadataEvent, MetadataEventRecord, MetadataRawRevision,
+    MetadataValidationViolation, ProfileValidationCompleteness, ProfileValidationFinding,
+    ProfileValidationSeverity, ProfileValidationState, ProfileValidationStatus,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::profile_shapes::{
@@ -19,7 +21,7 @@ use aruna_core::profile_shapes::{
 };
 use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{
-    metadata_document_key, profile_validation_entry, profile_validation_key,
+    create_event_key, metadata_document_key, profile_validation_entry, profile_validation_key,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::GroupId;
@@ -29,7 +31,7 @@ use ulid::Ulid;
 
 use super::rules::{
     DCTERMS_CONFORMS_TO, DX_PROFILE, EVALUATOR_NAME, data_graph, has_type, not_profiled_status,
-    objects, profile_tags, stale_status, submission_profile_tag,
+    objects, profile_tags, stale_status, submission_profile_tag, unprofiled_create,
 };
 use crate::metadata::api::find_record::FindRecordOperation;
 use crate::metadata::builtin::{BUILTIN_REVISION, builtin_shapes};
@@ -513,10 +515,14 @@ impl ProfileAssessOperation {
     }
 }
 
-/// Reads the stored validation status of one document.
+/// Reads the stored validation status of one document. A create without a Profile stores none:
+/// its own event says the same, on the node that accepted it and so validated it.
 #[derive(Debug, PartialEq)]
 pub struct StoredStatusOperation {
     document_id: Ulid,
+    local_node: Option<NodeId>,
+    /// Whether the create event is read in place of the missing status.
+    create: bool,
 }
 
 impl Operation for StoredStatusOperation {
@@ -529,21 +535,30 @@ impl Operation for StoredStatusOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, MetadataError> {
-        let status = result
-            .value()?
-            .map(|value| {
-                postcard::from_bytes(&value)
-                    .map_err(aruna_core::errors::ConversionError::from)
-                    .map_err(|error| MetadataError::Backend(error.to_string()))
-            })
-            .transpose()?;
+        let value = result.value()?;
+        if self.create {
+            let create = value.map(|value| decode_row::<MetadataEventRecord>(&value));
+            let create = create.transpose()?;
+            let accepted = create.filter(|event| Some(event.node_id) == self.local_node);
+            return Ok(Next::Done(accepted.map(|event| unprofiled_create(&event))));
+        }
+        if value.is_none() && self.local_node.is_some() {
+            self.create = true;
+            let key = create_event_key(self.document_id);
+            return Ok(Next::Call(read_row(EVENT_LOG_KEYSPACE, key)));
+        }
+        let status = value.map(|value| decode_row(&value)).transpose()?;
         Ok(Next::Done(status))
     }
 }
 
 impl StoredStatusOperation {
-    pub fn new(document_id: Ulid) -> Self {
-        Self { document_id }
+    pub fn new(document_id: Ulid, local_node: Option<NodeId>) -> Self {
+        Self {
+            document_id,
+            local_node,
+            create: false,
+        }
     }
 }
 
@@ -551,6 +566,7 @@ impl StoredStatusOperation {
 /// registered Profile changed or is gone. A built-in Profile carries no id, so nothing ages it.
 #[derive(Debug, PartialEq)]
 pub struct ValidationStatusOperation {
+    local_node: Option<NodeId>,
     record: MetadataRegistryRecord,
     stage: StatusStage,
     status: Option<ProfileValidationStatus>,
@@ -570,6 +586,7 @@ impl Operation for ValidationStatusOperation {
     fn first(&mut self) -> StatusTurn {
         Ok(Next::Call(IoCall::child(StoredStatusOperation::new(
             self.record.document_id,
+            self.local_node,
         ))))
     }
 
@@ -583,8 +600,9 @@ impl Operation for ValidationStatusOperation {
 }
 
 impl ValidationStatusOperation {
-    pub fn new(record: MetadataRegistryRecord) -> Self {
+    pub fn new(local_node: Option<NodeId>, record: MetadataRegistryRecord) -> Self {
         Self {
+            local_node,
             record,
             stage: StatusStage::Stored,
             status: None,
@@ -1189,6 +1207,12 @@ fn profiled_status(
         stale_reason: None,
         dataset_digest: None,
     }
+}
+
+fn decode_row<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, MetadataError> {
+    postcard::from_bytes(bytes)
+        .map_err(aruna_core::errors::ConversionError::from)
+        .map_err(|error| MetadataError::Backend(error.to_string()))
 }
 
 fn mark_stale(status: &mut ProfileValidationStatus, reason: &str) {

@@ -455,13 +455,9 @@ async fn metadata_placement_defers() {
         .is_none()
     );
     assert!(
-        read_storage_value(
-            &storage,
-            EVENT_LOG_KEYSPACE,
-            event_log_key(document_id, create_event_id),
-        )
-        .await
-        .is_none()
+        read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(document_id))
+            .await
+            .is_none()
     );
     let deferred_cursor = read_test_cursor(&storage, metadata_topic)
         .await
@@ -527,27 +523,12 @@ async fn metadata_placement_defers() {
     let mapped = persistent_id_key(document_id).into();
     let mapped = read_storage_value(&storage, ID_MAPPING_KEYSPACE, mapped).await;
     assert_eq!(mapped.as_deref(), mapping.to_bytes().ok().as_deref());
-    let stored_create = read_storage_value(
-        &storage,
-        EVENT_LOG_KEYSPACE,
-        event_log_key(document_id, create_event_id),
-    )
-    .await
-    .expect("create event exists");
+    let stored_create =
+        read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(document_id))
+            .await
+            .expect("create event exists");
     assert_eq!(
         postcard::from_bytes::<MetadataEventRecord>(&stored_create).expect("create event decodes"),
-        create
-    );
-    let acceptance = read_storage_value(
-        &storage,
-        CREATE_ACCEPTANCE_KEYSPACE,
-        create_acceptance_key(document_id),
-    )
-    .await
-    .expect("create acceptance exists");
-    assert_eq!(
-        postcard::from_bytes::<MetadataEventRecord>(&acceptance)
-            .expect("create acceptance decodes"),
         create
     );
     let applied_cursor = read_test_cursor(&storage, metadata_topic)
@@ -564,13 +545,10 @@ async fn metadata_placement_defers() {
         .await
         .expect("replayed cursor is stored");
     assert!(applied_cursor.dominates(&metadata_clock));
-    let acceptance = read_storage_value(
-        &storage,
-        CREATE_ACCEPTANCE_KEYSPACE,
-        create_acceptance_key(document_id),
-    )
-    .await
-    .expect("create acceptance remains");
+    let acceptance =
+        read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(document_id))
+            .await
+            .expect("create acceptance remains");
     assert_eq!(
         postcard::from_bytes::<MetadataEventRecord>(&acceptance).unwrap(),
         create
@@ -602,13 +580,10 @@ async fn metadata_placement_defers() {
         .await
         .expect("divergent create is rejected");
     assert!(rejected.metadata_create_events.is_empty());
-    let acceptance = read_storage_value(
-        &storage,
-        CREATE_ACCEPTANCE_KEYSPACE,
-        create_acceptance_key(document_id),
-    )
-    .await
-    .unwrap();
+    let acceptance =
+        read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(document_id))
+            .await
+            .unwrap();
     assert_eq!(
         postcard::from_bytes::<MetadataEventRecord>(&acceptance).unwrap(),
         create
@@ -832,31 +807,17 @@ async fn lifecycle_upsert_idempotent() {
             .expect("equal upsert lifecycle is idempotent")
     );
 
-    let stored_event = read_storage_value(
-        &storage,
-        EVENT_LOG_KEYSPACE,
-        event_log_key(document_id, event_id),
-    )
-    .await
-    .expect("event log record exists");
+    let stored_event =
+        read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(document_id))
+            .await
+            .expect("event log record exists");
     assert_eq!(
         postcard::from_bytes::<MetadataEventRecord>(&stored_event)
             .expect("event log record decodes"),
         event
     );
-    let revision = read_lifecycle_revision(&storage, document_id).await;
-    assert_eq!(revision, change);
-    let acceptance = read_storage_value(
-        &storage,
-        CREATE_ACCEPTANCE_KEYSPACE,
-        create_acceptance_key(document_id),
-    )
-    .await
-    .expect("create acceptance exists");
-    assert_eq!(
-        postcard::from_bytes::<MetadataEventRecord>(&acceptance).unwrap(),
-        event
-    );
+    let revision = read_lifecycle_revision(&storage, document_id, &placement).await;
+    assert_eq!(revision, change.current);
 }
 
 #[tokio::test]
@@ -895,13 +856,10 @@ async fn lifecycle_acceptance_fence() {
         .await
         .expect("divergent lifecycle create is fenced")
     );
-    let acceptance = read_storage_value(
-        &storage,
-        CREATE_ACCEPTANCE_KEYSPACE,
-        create_acceptance_key(document_id),
-    )
-    .await
-    .expect("create acceptance remains");
+    let acceptance =
+        read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(document_id))
+            .await
+            .expect("create acceptance remains");
     assert_eq!(
         postcard::from_bytes::<MetadataEventRecord>(&acceptance).unwrap(),
         accepted
@@ -925,13 +883,9 @@ async fn lifecycle_acceptance_fence() {
         .expect("lifecycle update without acceptance is fenced")
     );
     assert!(
-        read_storage_value(
-            &storage,
-            CREATE_ACCEPTANCE_KEYSPACE,
-            create_acceptance_key(orphan_id),
-        )
-        .await
-        .is_none()
+        read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(orphan_id))
+            .await
+            .is_none()
     );
 
     let mut mismatched = accepted.clone();
@@ -1003,15 +957,15 @@ async fn older_update_logged() {
             read_storage_value(
                 &storage,
                 EVENT_LOG_KEYSPACE,
-                event_log_key(document_id, event_id)
+                document_event_key(document_id, event_id)
             )
             .await
             .is_some(),
             "concurrent event {event_id} must reach the event log"
         );
     }
-    let revision = read_lifecycle_revision(&storage, document_id).await;
-    assert_eq!(revision.current.event_id, newer);
+    let revision = read_lifecycle_revision(&storage, document_id, &PlacementRef::NIL).await;
+    assert_eq!(revision.event_id, newer);
     let repeat = update(older, 200, 9);
     let change = metadata_lifecycle_change(&repeat, node(8));
     assert!(
@@ -1035,16 +989,12 @@ async fn lifecycle_stores_message() {
             .await
             .expect("lifecycle with message applies")
     );
-    let key = event_log_key(document_id, event_id);
-    assert!(
-        read_storage_value(&storage, EVENT_LOG_KEYSPACE, key.clone())
-            .await
-            .is_some()
-    );
+    let logged = read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(document_id));
+    assert!(logged.await.is_some());
     let message = read_storage_value(
         &storage,
         aruna_core::keyspaces::COMMIT_MESSAGE_KEYSPACE,
-        key,
+        document_event_key(document_id, event_id),
     )
     .await
     .expect("commit message is stored with the event");
@@ -1092,17 +1042,12 @@ async fn newer_sidecar_blocks() {
         delete_lifecycle
     );
     assert!(
-        read_storage_value(
-            &storage,
-            EVENT_LOG_KEYSPACE,
-            event_log_key(document_id, stale_event_id),
-        )
-        .await
-        .is_none()
+        read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(document_id))
+            .await
+            .is_none()
     );
-    let revision = read_lifecycle_revision(&storage, document_id).await;
-    assert_eq!(revision.current.event_id, delete_event_id);
-    assert_eq!(revision.kind, DocumentChangeKind::Delete);
+    let revision = read_lifecycle_revision(&storage, document_id, &PlacementRef::NIL).await;
+    assert_eq!(revision.event_id, delete_event_id);
 }
 
 #[tokio::test]
@@ -1141,22 +1086,20 @@ async fn stale_sidecars_block() {
         Ulid::from_parts(24, 1),
         deleted_after_id,
     );
+    let mut stale_change = metadata_lifecycle_change(&stale_delete, node(8));
+    stale_change.placement = local_change.placement;
     assert!(
-        !store_document_lifecycle(
-            &storage,
-            &stale_delete,
-            metadata_lifecycle_change(&stale_delete, node(8)),
-        )
-        .await
-        .expect("stale delete lifecycle is fenced")
+        !store_document_lifecycle(&storage, &stale_delete, stale_change)
+            .await
+            .expect("stale delete lifecycle is fenced")
     );
 
     assert_eq!(
         read_document_lifecycle(&storage, document_id).await,
         local_delete
     );
-    let revision = read_lifecycle_revision(&storage, document_id).await;
-    assert_eq!(revision, local_change);
+    let revision = read_lifecycle_revision(&storage, document_id, &local_change.placement).await;
+    assert_eq!(revision, local_change.current);
 }
 
 #[test]

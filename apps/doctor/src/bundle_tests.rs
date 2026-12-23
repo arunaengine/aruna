@@ -6,7 +6,7 @@ use super::{BundleSources, CONFIG_KEYSPACE, CONTENT_KEYSPACE, MANIFEST_KEYSPACE,
 use crate::backup::restore_backup;
 use crate::tests::fixtures::{BUCKET, OBJECT_DATA, OBJECT_KEY};
 use crate::tests::fixtures::{env_lock, node_env, open_database, open_graphs, open_sync};
-use crate::tests::fixtures::{seed_node, start_node};
+use crate::tests::fixtures::{named_kind, seed_node, start_node};
 use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
 use aruna_core::structs::identity::node_state::{
     BootOrigin, PersistedNodeIdentity, PersistedNodeState, PersistedNodeStatus,
@@ -17,7 +17,7 @@ use aruna_ops_data::s3::access::get::GetAccessOperation;
 use aruna_ops_data::s3::object::get::{GetObjectInput, GetObjectOperation};
 use aruna_runner::driver::drive;
 use commonstorage::backup::{BackupError, BackupReader, BackupRecord, BackupWriter};
-use commonstorage::{Database, DatabaseKind, KeyspaceOptions, Readable};
+use commonstorage::{Database, KeyspaceOptions, Readable};
 use futures_util::StreamExt;
 use std::path::Path;
 
@@ -97,7 +97,7 @@ fn restores_whole_node() {
     assert_eq!(bytes, std::fs::metadata(&file).unwrap().len());
 
     let target = dir.path().join("restored");
-    let restored = restore_backup(&file, &target, DatabaseKind::default()).unwrap();
+    let restored = restore_backup(&file, &target, named_kind()).unwrap();
     assert!(restored.bundle);
     assert_eq!(restored.stats, stats);
     assert!(!leftovers(dir.path()));
@@ -219,7 +219,7 @@ fn rejects_damaged_bundles() {
         std::fs::write(&file, bytes).unwrap();
         let target = dir.path().join("restored");
         assert!(
-            restore_backup(&file, &target, DatabaseKind::default()).is_err(),
+            restore_backup(&file, &target, named_kind()).is_err(),
             "{name} restored"
         );
         assert!(!target.exists(), "{name} published a target");
@@ -227,7 +227,7 @@ fn rejects_damaged_bundles() {
     }
     let file = dir.path().join("whole.bundle");
     std::fs::write(&file, rewrite(&bytes, "", None)).unwrap();
-    restore_backup(&file, &dir.path().join("restored"), DatabaseKind::default()).unwrap();
+    restore_backup(&file, &dir.path().join("restored"), named_kind()).unwrap();
 }
 
 const CHILD_ENV: &str = "ARUNA_DOCTOR_BUNDLE_CHILD";
@@ -340,11 +340,7 @@ async fn restored_node_serves() {
     std::fs::remove_dir_all(&source).unwrap();
     std::fs::remove_dir_all(&blobs).unwrap();
     let target = dir.path().join("restored");
-    assert!(
-        restore_backup(&file, &target, DatabaseKind::default())
-            .unwrap()
-            .bundle
-    );
+    assert!(restore_backup(&file, &target, named_kind()).unwrap().bundle);
     // Stored blob locations name the blob folder, so the blobs return to `CONTENT_DIR`.
     std::fs::rename(target.join("blobstore"), &blobs).unwrap();
 

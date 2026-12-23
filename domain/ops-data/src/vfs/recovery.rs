@@ -91,6 +91,11 @@ impl Operation for VfsReceiptOperation {
     type Output = ReceiptOutcome;
     type Error = VfsError;
 
+    /// The receipt goes last, under the id of its attempt, which is never used again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> ReceiptTurn {
         // Work submitted earlier on the foreground queue is drained before the receipt is read.
         self.call(ReceiptStep::Synced, IoCall::Sync)
@@ -1071,7 +1076,7 @@ impl Operation for SweepTombstonesOperation {
                 self.next_stage()
             }
             SweepStep::Delete => {
-                result.child::<(), IoError>()??;
+                self.outcome.removed += result.child::<usize, IoError>()??;
                 self.after_state()
             }
             SweepStep::TokenPage => self.tokens_read(result),
@@ -1248,10 +1253,8 @@ impl SweepTombstonesOperation {
             };
             return self.call(SweepStep::Checkpoint, vfs_call(remove));
         }
-        let deletes = std::mem::take(&mut self.deletes);
-        self.outcome.removed += deletes.len();
-        let settle = SettleRowsOperation::new(deletes);
-        self.call(SweepStep::Delete, settle.into_call())
+        let settle = SettleRowsOperation::new(std::mem::take(&mut self.deletes));
+        self.call(SweepStep::Delete, settle.counted())
     }
 
     fn after_state(&mut self) -> SweepTurn {

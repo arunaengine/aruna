@@ -13,7 +13,7 @@ use aruna_core::events::BlobEvent;
 #[cfg(test)]
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::execution::notification_watch::{
     WatchEvent, WatchEventDetail, WatchEventKind, schedule_watch_drain, watch_event_entry,
@@ -358,6 +358,11 @@ impl AcceptVersionOperation {
 impl Operation for AcceptVersionOperation {
     type Output = ();
     type Error = IoError;
+
+    /// Only a new watch event is written here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

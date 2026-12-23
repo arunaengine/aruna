@@ -8,17 +8,19 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::handle::Handle;
 use aruna_core::metadata::{MetadataBatchSource, MetadataEventPayload, MetadataLifecycleRecord};
+use aruna_core::plugin_runs::{JOURNAL_ROW, PENDING_ROW};
 use aruna_core::storage_entries::{
-    create_event_entry, pending_projection_key, registry_index_entries,
+    commit_message_entry, create_event_entry, pending_projection_key, registry_index_entries,
 };
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::persistent_id::PersistentIdRevision;
 use aruna_core::structs::placement::record::{PlacementRef, PlacementStrategy};
+use aruna_core::structs::storage::metadata_registry::MetadataAuditRecord;
 use aruna_core::task::TaskKey;
 use aruna_core::testing::batch_payload;
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_runner::testing::{read_value, run_between, test_context, write_entries};
+use aruna_runner::testing::{read_value, run_between, scan_prefix, test_context, write_entries};
 use aruna_scheduler::{InboundTaskHandler, TaskHandle};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
@@ -937,6 +939,43 @@ async fn journals_projected_update() {
     assert!(none.is_empty());
 }
 
+// Two projections of one received event, one inside the other at every storage call, leave one
+// audit row and journal the event once. The audit row alone tells the later one, so nothing else
+// keeps the event for that.
+#[tokio::test]
+async fn joined_journal_once() {
+    let holder = iroh::SecretKey::from_bytes(&[42u8; 32]).public();
+    let event = create_event();
+    let mut config = realm_config(event.record.realm_id, &[]);
+    config.ensure_node(holder, RealmNodeKind::Server);
+    let config_row = (
+        aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
+        ByteView::from(*event.record.realm_id.as_bytes()),
+        ByteView::from(postcard::to_allocvec(&config).expect("config")),
+    );
+    for at in 0.. {
+        let storage = MemoryStorage::open();
+        write_entries(&storage, vec![config_row.clone()]).await;
+        let context = test_context(storage.clone());
+        let project = async || {
+            let projected = project_create_event(&context, event.clone(), Some(holder)).await;
+            projected.expect("the projection succeeds");
+        };
+        if run_between(&storage, at, project(), project())
+            .await
+            .is_none()
+        {
+            assert!(at > 5, "the projection makes too few calls");
+            return;
+        }
+        let audits = scan_prefix(&storage, METADATA_AUDIT_KEYSPACE, &[]).await;
+        assert_eq!(audits.len(), 1, "call {at}");
+        let journal = scan_prefix(&storage, EVENT_JOURNAL_KEYSPACE, &[]).await;
+        let kinds: Vec<u8> = journal.iter().map(|(key, _)| key[0]).collect();
+        assert_eq!(kinds, [JOURNAL_ROW, PENDING_ROW], "call {at}");
+    }
+}
+
 // A holder that returns after eight days still journals a create its receivers could run.
 #[tokio::test]
 async fn journals_delayed_create() {
@@ -1017,18 +1056,19 @@ async fn journaled_aged(
     (event, rows)
 }
 
-// Another holder names the author's commit message in its audit row, from the replicated
-// lifecycle record of the same event; a record of another event names none.
+// Another holder names the author's commit message in its audit row, which it stored with the
+// event; the message of another event is not named.
 #[tokio::test]
 async fn projected_audit_message() {
-    let audit_details = async |message: Option<&str>, lifecycle_event: Option<Ulid>| {
+    let audit_details = async |message: Option<&str>, other_event: Option<Ulid>| {
         let storage = MemoryStorage::open();
         let event = create_event();
         let mut stored = event.clone();
-        stored.event_id = lifecycle_event.unwrap_or(event.event_id);
-        let lifecycle = MetadataLifecycleRecord::for_event(stored, message.map(str::to_owned));
-        let (key_space, key, value) = document_lifecycle_entry(&lifecycle).unwrap();
-        write_entries(&storage, vec![(key_space, key, value)]).await;
+        stored.event_id = other_event.unwrap_or(event.event_id);
+        if let Some(message) = message {
+            let row = commit_message_entry(&stored, message).unwrap();
+            write_entries(&storage, vec![row]).await;
+        }
         let context = DriverContext {
             storage_handle: storage.clone(),
             net_handle: None,
@@ -1115,29 +1155,10 @@ async fn holderless_projection_defers() {
         Event::Storage(StorageEvent::IterResult { values, .. }) if values.is_empty()
     ));
 
-    let target = DocumentTarget::MetadataDocumentLifecycle {
-        document_id: event.record.document_id,
-    };
-    let lifecycle = storage
-        .send_effect(aruna_ops_identity::document_repository::read_effect(
-            &target, None,
-        ))
-        .await;
-    let Event::Storage(StorageEvent::ReadResult {
-        value: Some(value), ..
-    }) = lifecycle
-    else {
-        panic!("origin must retain lifecycle transfer source, got {lifecycle:?}");
-    };
-    let lifecycle: MetadataLifecycleRecord =
-        postcard::from_bytes(&value).expect("lifecycle decodes");
-    let expected_event = event;
-    assert_eq!(
-        lifecycle,
-        MetadataLifecycleRecord::Upsert {
-            event: Box::new(expected_event)
-        }
-    );
+    // The log keeps the event, and its marker brings it back.
+    let marker = pending_projection_key(event.record.document_id, event.event_id);
+    let kept = read_value(&storage, PENDING_PROJECTION_KEYSPACE, marker.to_vec()).await;
+    assert!(kept.is_some());
 }
 
 #[test]

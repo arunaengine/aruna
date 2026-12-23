@@ -9,8 +9,8 @@ use aruna_core::metadata::MetadataError;
 use aruna_core::metadata::MetadataQuadOp;
 use aruna_core::metadata::ProfileValidationCompleteness;
 use aruna_core::metadata::ProfileValidationState;
-use aruna_core::metadata::ProfileValidationStatus;
 use aruna_core::metadata::is_rocrate_specification;
+use aruna_core::metadata::{MetadataEventRecord, ProfileValidationStatus};
 use aruna_core::profile_shapes::CRAQLE_BASE_IRI;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use oxrdf::Dataset;
@@ -98,6 +98,15 @@ pub fn not_profiled_status(document_id: Ulid) -> ProfileValidationStatus {
         completeness: ProfileValidationCompleteness::Complete,
         stale_reason: None,
         dataset_digest: None,
+    }
+}
+
+/// The status of an accepted create without a Profile. It is not stored, since the event says it.
+pub fn unprofiled_create(event: &MetadataEventRecord) -> ProfileValidationStatus {
+    ProfileValidationStatus {
+        dataset_revision: event.event_id,
+        validated_at_ms: Some(event.occurred_at_ms),
+        ..not_profiled_status(event.record.document_id)
     }
 }
 

@@ -8,7 +8,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::Effect;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::SCHEDULE_INDEX_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::identity::{
     DUE_INDEX_PREFIX, EXTERNAL_DUE_PREFIX, JobExecutionClass, JobId, LEASE_INDEX_PREFIX,
 };
@@ -140,6 +140,11 @@ type DrainNext = Result<Next<JobDrainResult>, DrainError>;
 impl Operation for DrainJobsOperation {
     type Output = JobDrainResult;
     type Error = DrainError;
+
+    /// A schedule row goes only when its job is gone or foreign, and both are final.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> DrainNext {
         self.next_queue()

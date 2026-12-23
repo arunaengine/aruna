@@ -18,9 +18,9 @@ fn generating(refs: &[(&str, &str)]) -> GenerateOperation {
     let source = (event_id(), "{}".to_string());
     let ids = Some((node(1), realm()));
     let mut run = generate(ids, &dataset(), &projection(refs), source, Some([1; 32]));
-    assert!(asks_child(&run.first()));
-    let event = child(Ok::<Option<MetadataEventRecord>, GitError>(None));
-    assert!(asks_child(&run.next(event)));
+    let reads = logged_event_reads(dataset().document_id, event_id()).to_vec();
+    assert_eq!(run.first(), Ok(Next::Call(IoCall::Read(reads))));
+    assert!(asks_child(&run.next(IoResult::Values(vec![None, None]))));
     let message = child(Ok::<_, GitError>(Some("Edit".to_string())));
     assert!(asks_child(&run.next(message)));
     let links = child(Ok::<_, GitError>(Vec::<LinkedObject>::new()));
@@ -111,8 +111,7 @@ fn stages_use_stamps() {
     let ids = Some((node(1), realm()));
     let mut run = generate(ids, &dataset(), &projection(&[]), source, None);
     run.first().unwrap();
-    let event = child(Ok::<Option<MetadataEventRecord>, GitError>(None));
-    run.next(event).unwrap();
+    run.next(IoResult::Values(vec![None, None])).unwrap();
     run.stamp(10);
     let none = child(Ok::<Option<String>, GitError>(None));
     assert!(asks_child(&run.next(none)));

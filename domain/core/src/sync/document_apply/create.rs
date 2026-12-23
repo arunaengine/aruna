@@ -13,7 +13,7 @@ use super::followups::{FollowUpNode, followup_id, followup_row, order_rows};
 use super::quarantine::quarantine_entries;
 use super::registry::{
     PidMappingPlan, Row, accepted_create, create_fence, event_logged, lifecycle_stale,
-    placement_fence, revision_entries, same_create_event, validate_metadata_event, want_fences,
+    placement_fence, same_create_event, validate_metadata_event, want_fences,
 };
 use super::{ApplyError, PlacementOutcome, Step, invalid};
 use crate::deferred_topics::DocumentSyncDependency;
@@ -21,14 +21,12 @@ use crate::document::{
     AppliedStep, DocumentChange, DocumentEvent, DocumentReconcileResult, DocumentTarget,
     order_counter_key,
 };
-use crate::keyspaces::{
-    APPLIED_ORDER_KEYSPACE, CREATE_ACCEPTANCE_KEYSPACE, ID_MAPPING_KEYSPACE, SYNC_REVISION_KEYSPACE,
-};
+use crate::keyspaces::{APPLIED_ORDER_KEYSPACE, EVENT_LOG_KEYSPACE, ID_MAPPING_KEYSPACE};
 use crate::metadata::MetadataEventRecord;
 use crate::row_plan::{NeedsRows, PlanRows, PlanStop, Planned, RowPlan};
 use crate::storage_entries::{
-    commit_message_entry, create_acceptance_entry, create_acceptance_key,
-    create_projection_entries, sync_revision_key,
+    commit_message_entry, create_event_key, create_projection_entries, logged_event_key,
+    shard_revision_entry, shard_revision_read,
 };
 use crate::structs::persistent_id::{PersistentIdMapping, persistent_id_key};
 use crate::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
@@ -49,7 +47,8 @@ pub struct PendingCreateApply {
     pub mapping: Option<PersistentIdMapping>,
 }
 
-/// Stores one create event unless a delete or graph tombstone fences it out.
+/// Stores one create event unless a delete or graph tombstone fences it out or the document has
+/// another create.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateEventPlan {
     pub event: MetadataEventRecord,
@@ -65,9 +64,15 @@ impl RowPlan for CreateEventPlan {
         if create_fence(rows, &self.event)? {
             return Ok(Planned::output(()));
         }
+        let accepted = accepted_create(rows, self.event.record.document_id)?;
+        if self.event.is_create()
+            && accepted.is_some_and(|accepted| accepted.event_id != self.event.event_id)
+        {
+            return Ok(Planned::output(()));
+        }
         let writes = vec![(
             self.target.storage_keyspace(),
-            self.target.storage_key(),
+            logged_event_key(&self.event),
             ByteView::from(self.bytes.clone()),
         )];
         Ok(Planned::changes((), Vec::new(), writes))
@@ -330,7 +335,7 @@ impl RowPlan for CreateBatchPlan {
 #[derive(Clone, Debug, PartialEq)]
 struct Candidate {
     apply: PendingCreateApply,
-    revision: Vec<Row>,
+    revision: Option<Row>,
     entries: Vec<Row>,
 }
 
@@ -373,11 +378,11 @@ impl BatchRun {
     fn check(&mut self, rows: &mut PlanRows, apply: &PendingCreateApply) -> Step<Verdict> {
         let document_id = apply.record.record.document_id;
         want_fences(rows, &apply.record.record);
-        rows.want(
-            CREATE_ACCEPTANCE_KEYSPACE,
-            create_acceptance_key(document_id),
-        );
-        rows.want(SYNC_REVISION_KEYSPACE, sync_revision_key(&apply.target));
+        rows.want(EVENT_LOG_KEYSPACE, create_event_key(document_id));
+        if let Some(revision) = &apply.lifecycle_revision {
+            let (space, key) = shard_revision_read(&apply.target, &revision.placement);
+            rows.want(space, key);
+        }
         if let Some(mapping) = &apply.mapping {
             rows.want(ID_MAPPING_KEYSPACE, persistent_id_key(mapping.target));
         }
@@ -460,8 +465,8 @@ fn note(apply: &PendingCreateApply, message: &str) -> CreateNote {
 
 fn candidate(apply: PendingCreateApply) -> Result<Candidate, ApplyError> {
     let revision = match &apply.lifecycle_revision {
-        Some(change) => revision_rows(&apply.target, change)?,
-        None => Vec::new(),
+        Some(change) => Some(shard_revision_entry(&apply.target, change).map_err(invalid)?),
+        None => None,
     };
     let mut entries = create_projection_entries(&apply.record).map_err(invalid)?;
     if let Some((_, _, value)) = entries.first_mut() {
@@ -470,19 +475,9 @@ fn candidate(apply: PendingCreateApply) -> Result<Candidate, ApplyError> {
     if let Some(message) = &apply.message {
         entries.push(commit_message_entry(&apply.record, message).map_err(invalid)?);
     }
-    if apply.record.is_create() {
-        entries.push(create_acceptance_entry(&apply.record).map_err(invalid)?);
-    }
     Ok(Candidate {
         apply,
         revision,
         entries,
-    })
-}
-
-fn revision_rows(target: &DocumentTarget, change: &DocumentChange) -> Result<Vec<Row>, ApplyError> {
-    revision_entries(target, change).map_err(|stop| match stop {
-        PlanStop::Failed(error) => error,
-        PlanStop::NeedsRows => ApplyError::Failed("revision rows read storage".to_string()),
     })
 }

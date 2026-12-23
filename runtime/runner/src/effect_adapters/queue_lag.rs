@@ -14,6 +14,7 @@ use aruna_core::keyspaces::{
     DEAD_LETTER_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, REFRESH_JOB_KEYSPACE,
     REPLICATION_JOB_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
+use aruna_p2p::NetHandle;
 use byteview::ByteView;
 use tracing::{info, warn};
 use ulid::Ulid;
@@ -54,6 +55,9 @@ pub struct QueueLagSample {
     pub materialization_dead_letters: Result<QueueLagSnapshot, String>,
     pub blob_replication: Result<QueueLagSnapshot, String>,
     pub reference_metadata_refresh: Result<QueueLagSnapshot, String>,
+    /// Pairs of a peer and a topic where the peer has not confirmed events of this node, which
+    /// left the outbox when they were published.
+    pub document_sync_delivery: Result<QueueLagSnapshot, String>,
 }
 
 /// Tracks active queues so tracing includes one final sample after each drain.
@@ -67,7 +71,11 @@ pub struct QueueLagReporter {
 impl QueueLagReporter {
     /// Probes every durable queue once, emits the tracing projection, and
     /// returns the same sample for the Prometheus projection.
-    pub async fn sample(&mut self, storage: &StorageHandle) -> QueueLagSample {
+    pub async fn sample(
+        &mut self,
+        storage: &StorageHandle,
+        net: Option<&NetHandle>,
+    ) -> QueueLagSample {
         let document_sync_outbox =
             probe_with_timeout(probe_outbox_lag(storage, self.outbox_active)).await;
         let metadata_materialization = probe_with_timeout(probe_materialization_lag(
@@ -84,12 +92,14 @@ impl QueueLagReporter {
             probe_with_timeout(probe_queue_depth(storage, REFRESH_JOB_KEYSPACE, false)).await;
         let materialization_dead_letters =
             probe_with_timeout(probe_queue_depth(storage, DEAD_LETTER_KEYSPACE, false)).await;
+        let document_sync_delivery = probe_with_timeout(probe_delivery(net)).await;
         let sample = QueueLagSample {
             document_sync_outbox,
             metadata_materialization,
             materialization_dead_letters,
             blob_replication,
             reference_metadata_refresh,
+            document_sync_delivery,
         };
         self.outbox_active = report_outbox_lag(&sample.document_sync_outbox, self.outbox_active);
         self.materialization_active = report_materialization_lag(
@@ -147,6 +157,21 @@ fn report_storage_lag(in_flight: u64, was_active: bool) -> bool {
         );
     }
     active
+}
+
+/// The events of this node that peers have not confirmed; none without a net transport.
+async fn probe_delivery(net: Option<&NetHandle>) -> Result<QueueLagSnapshot, String> {
+    let Some(net) = net else {
+        return Ok(QueueLagSnapshot::default());
+    };
+    let now_ms = unix_timestamp_millis();
+    let sampled = net.delivery_lag(now_ms).await;
+    let lag = sampled.map_err(|error| error.to_string())?;
+    Ok(QueueLagSnapshot {
+        depth: lag.owed,
+        oldest_age_ms: lag.oldest_ms.map_or(0, |made| now_ms.saturating_sub(made)),
+        ..QueueLagSnapshot::default()
+    })
 }
 
 async fn probe_with_timeout<F>(probe: F) -> Result<QueueLagSnapshot, String>

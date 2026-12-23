@@ -11,7 +11,7 @@ use aruna_core::document_apply::ApplyError;
 use aruna_core::effects::{Effect, NetEffect};
 use aruna_core::events::{Event, NetEvent};
 use aruna_core::id::NodeId;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::row_plan::PlanOperation;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::task::TaskKey;
@@ -77,6 +77,11 @@ type HeldRow = (Vec<u8>, Option<[u8; 32]>);
 impl Operation for FinishBatchOperation {
     type Output = FinishedBatch;
     type Error = IoError;
+
+    /// Each refresh reads its own rows, and an outbox row goes only as it was published.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

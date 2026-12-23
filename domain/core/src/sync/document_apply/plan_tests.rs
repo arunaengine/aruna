@@ -36,7 +36,7 @@ use crate::events::{Event, StorageEvent};
 use crate::keyspaces::{
     APPLIED_OPS_KEYSPACE, APPLIED_ORDER_KEYSPACE, APPLIED_SYNC_KEYSPACE,
     DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE, GROUP_DELETE_KEYSPACE, ID_MAPPING_KEYSPACE,
-    SYNC_REVISION_KEYSPACE,
+    SHARD_MANIFEST_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use crate::metadata::{
     GraphLifecycleRecord, MetadataBatchSource, MetadataDeleteRecord, MetadataEventPayload,
@@ -44,7 +44,9 @@ use crate::metadata::{
 };
 use crate::operation::{Operation, TransactionMode};
 use crate::row_plan::{PlanOperation, PlanRows, RowPlan};
-use crate::storage_entries::{document_lifecycle_key, sync_revision_key};
+use crate::storage_entries::{
+    create_event_entry, document_lifecycle_key, shard_revision_entry, sync_revision_key,
+};
 use crate::structs::execution::job::identity::JobId;
 use crate::structs::identity::group_delete::{
     GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord,
@@ -374,13 +376,25 @@ fn lifecycle_stores_delete() {
         change: revision,
     };
     let ran = run(plan.clone(), &nothing());
-    assert!(!ran.writes.is_empty());
-    assert!(ran.output());
 
-    let stale = with_row(nothing(), revision_row(&target, &revision));
-    let ran = run(plan, &stale);
-    assert!(ran.unchanged());
-    assert!(!ran.output());
+    // The shard manifest alone holds the revision; without a shard a sync revision does.
+    let held: Vec<_> = (ran.writes.iter())
+        .filter(|(space, _, _)| [SHARD_MANIFEST_KEYSPACE, SYNC_REVISION_KEYSPACE].contains(space))
+        .cloned()
+        .collect();
+    let entry = shard_revision_entry(&target, &revision).unwrap();
+    assert_eq!(held, std::slice::from_ref(&entry));
+    assert!(ran.output());
+    assert_eq!(entry.0, SHARD_MANIFEST_KEYSPACE);
+    let mut unplaced = plan.clone();
+    unplaced.change.placement = PlacementRef::NIL;
+    let unplaced_row = shard_revision_entry(&target, &unplaced.change).unwrap();
+    assert_eq!(unplaced_row.0, SYNC_REVISION_KEYSPACE);
+    for (plan, row) in [(plan, entry), (unplaced, unplaced_row)] {
+        let ran = run(plan, &with_row(nothing(), row));
+        assert!(ran.unchanged());
+        assert!(!ran.output());
+    }
 }
 
 // A pulled delete stores its follow-up row in its own transaction, so a replay that finds the
@@ -563,13 +577,15 @@ fn create_respects_fence() {
         target: target.clone(),
         bytes: vec![1],
     };
-    let row = (
-        target.storage_keyspace(),
-        target.storage_key(),
-        Value::from(vec![1]),
-    );
-    assert_eq!(run(plan.clone(), &nothing()).writes, vec![row]);
-    assert!(run(plan, &deleted_document()).unchanged());
+    let row = create_event_entry(&create_event()).unwrap();
+    let written = (row.0, row.1.clone(), Value::from(vec![1]));
+    assert_eq!(run(plan.clone(), &nothing()).writes, vec![written]);
+    assert!(run(plan.clone(), &deleted_document()).unchanged());
+    // The one row of a document's create never changes to another create.
+    let mut other = create_event();
+    other.event_id = Ulid::from_parts(70, 7);
+    let stored = with_row(nothing(), create_event_entry(&other).unwrap());
+    assert!(run(plan, &stored).unchanged());
 }
 
 #[test]
@@ -624,8 +640,8 @@ fn accepted_create() -> (PendingCreateApply, Stored) {
             change: change(DocumentChangeKind::Upsert, placement),
         },
         target,
+        bytes: postcard::to_allocvec(&record).unwrap(),
         record,
-        bytes: vec![1],
         lifecycle_revision: None,
         message: None,
         mapping: None,

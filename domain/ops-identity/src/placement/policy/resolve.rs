@@ -7,7 +7,7 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::document::DocumentTarget;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::POLICY_CACHE_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::values;
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::realm::{
@@ -76,6 +76,11 @@ enum ResolveState {
 impl Operation for ResolvePolicyOperation {
     type Output = ResolvedPolicy;
     type Error = ReadPolicyError;
+
+    /// A lost cache entry is read again, and a cached policy is checked again on use.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> ResolveTurn {
         let read = (POLICY_CACHE_KEYSPACE, cache_key(&self.config.policy_ref));

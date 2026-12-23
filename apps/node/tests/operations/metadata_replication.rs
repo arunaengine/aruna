@@ -17,7 +17,7 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, NetEvent, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{EVENT_LOG_KEYSPACE, METADATA_INDEX_KEYSPACE};
+use aruna_core::keyspaces::METADATA_INDEX_KEYSPACE;
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::{
     GraphLifecycleRecord, MetadataBatchSource, MetadataDeleteRecord, MetadataEffect, MetadataEvent,
@@ -28,7 +28,8 @@ use aruna_core::placement::resolver::{
 };
 use aruna_core::placement::{choose_origin_bucket, held_buckets, resolve_shard_holders};
 use aruna_core::storage_entries::{
-    create_event_entry, event_log_key, lifecycle_revision_change, metadata_registry_key,
+    create_event_entry, lifecycle_revision_change, logged_event_reads, logged_event_value,
+    metadata_registry_key,
 };
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
@@ -1442,14 +1443,16 @@ async fn read_event_value(
     match node
         .context
         .storage_handle
-        .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: EVENT_LOG_KEYSPACE,
-            key: event_log_key(document_id, event_id),
+        .send_effect(Effect::Storage(StorageEffect::BatchRead {
+            reads: logged_event_reads(document_id, event_id).to_vec(),
             txn_id: None,
         }))
         .await
     {
-        Event::Storage(StorageEvent::ReadResult { value, .. }) => Ok(value),
+        Event::Storage(StorageEvent::BatchReadResult { values }) => {
+            let mut values = values.into_iter().map(|(_, value)| value);
+            Ok(logged_event_value(event_id, &mut values))
+        }
         Event::Storage(StorageEvent::Error { error }) => Err(error.into()),
         other => Err(format!("unexpected event log read event: {other:?}").into()),
     }

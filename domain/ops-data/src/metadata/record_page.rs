@@ -9,7 +9,7 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::{Effect, IterStart, StorageEffect};
 use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::{
-    DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, GROUP_UPDATED_KEYSPACE, METADATA_INDEX_KEYSPACE,
+    DOCUMENT_INDEX_KEYSPACE, GROUP_UPDATED_KEYSPACE, METADATA_INDEX_KEYSPACE,
     PENDING_PROJECTION_KEYSPACE,
 };
 use aruna_core::metadata::MetadataEventRecord;
@@ -17,8 +17,8 @@ use aruna_core::metadata::api::{ListPosition, MetadataListOrder};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::decode;
 use aruna_core::storage_entries::{
-    event_log_key, group_updated_key, metadata_document_key, metadata_registry_key,
-    metadata_registry_prefix, parse_group_updated, pending_projection_key,
+    group_updated_key, logged_event_reads, logged_event_value, metadata_document_key,
+    metadata_registry_key, metadata_registry_prefix, parse_group_updated, pending_projection_key,
     pending_projection_target,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -255,8 +255,7 @@ impl RecordPageOperation {
             return self.live();
         }
         targets.sort_unstable();
-        let events =
-            (targets.iter()).map(|(id, event)| (EVENT_LOG_KEYSPACE, event_log_key(*id, *event)));
+        let events = (targets.iter()).flat_map(|(id, event)| logged_event_reads(*id, *event));
         let records =
             (targets.iter()).map(|(id, _)| (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(*id)));
         let reads: Vec<(KeySpace, Key)> = events.chain(records).collect();
@@ -266,12 +265,15 @@ impl RecordPageOperation {
 
     /// Lets waiting changes take the place of their records, and waiting creates join.
     fn waiting(&mut self, targets: Vec<(Ulid, Ulid)>, result: IoResult) -> PageTurn {
-        let values = result.values()?;
-        let (events, records) = values.split_at(targets.len());
+        let mut events = result.values()?;
+        let records = events.split_off(events.len().min(2 * targets.len()));
+        let mut events = events.into_iter();
         let mut waiting = HashMap::<Ulid, MetadataRegistryRecord>::new();
-        for ((document_id, _), (event, record)) in targets.iter().zip(events.iter().zip(records)) {
-            let Some(event) = event else { continue };
-            let event: MetadataEventRecord = decode(event)?;
+        for ((document_id, event_id), record) in targets.iter().zip(&records) {
+            let Some(event) = logged_event_value(*event_id, &mut events) else {
+                continue;
+            };
+            let event: MetadataEventRecord = decode(&event)?;
             let stored = match waiting.remove(document_id) {
                 Some(earlier) => Some(earlier),
                 None => record.as_ref().map(|row| decode(row)).transpose()?,

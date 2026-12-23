@@ -8,7 +8,7 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::compute::effect::{ComputeAnswer, ComputeEffect, ComputeRequest};
 use aruna_core::compute::{BackendError, FenceContext, TombstoneSpec};
 use aruna_core::id::NodeId;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::family::StopEvidence;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::{
@@ -63,6 +63,11 @@ enum CleanupStep {
 impl Operation for TerminalCleanupOperation {
     type Output = ();
     type Error = JobError;
+
+    /// The stop rows are new, and the claim of the job lets one cleanup run at a time.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, JobError> {
         let Some(serving) = self.serving else {

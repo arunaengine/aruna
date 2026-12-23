@@ -4,16 +4,16 @@
 
 use super::*;
 use aruna_core::calls::ChildOutcome;
-use aruna_core::document::{
-    DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget,
-};
+use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
 use aruna_core::events::StorageEvent;
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     COMMIT_MESSAGE_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
     DOCUMENT_LIFECYCLE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
-    METADATA_AUDIT_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    METADATA_AUDIT_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
-use aruna_core::storage_entries::sync_revision_key;
+use aruna_core::metadata::MetadataLifecycleRecord;
+use aruna_core::storage_entries::{shard_revision_read, shard_revision_value};
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::RealmId;
 
@@ -130,26 +130,6 @@ fn create_event(record: &MetadataRegistryRecord) -> MetadataEventRecord {
     }
 }
 
-fn create_size(record: &MetadataRegistryRecord) -> u64 {
-    postcard::experimental::serialized_size(&create_event(record)).unwrap() as u64
-}
-
-fn budget(record: &MetadataRegistryRecord, events: u32, encoded_bytes: u64) -> RawOriginBudget {
-    let mut budget = raw_quotas(
-        record.document_id,
-        &record.holder_node_ids,
-        actor().node_id,
-        create_size(record),
-    )
-    .unwrap()
-    .into_iter()
-    .find(|budget| budget.node_id == actor().node_id)
-    .unwrap();
-    budget.events = events;
-    budget.encoded_bytes = encoded_bytes;
-    budget
-}
-
 fn batch(record: &MetadataRegistryRecord) -> MetadataBatch {
     MetadataBatch {
         graph_iri: record.graph_iri.clone(),
@@ -209,11 +189,9 @@ fn page(values: Vec<(Key, Value)>, next: Option<Key>) -> IoResult {
     }))
 }
 
-/// The size row of the create, as the budget scan reads it.
-fn sizes(record: &MetadataRegistryRecord) -> IoResult {
-    let entries = aruna_core::storage_entries::logged_event_entries(&create_event(record)).unwrap();
-    let (_, key, size) = entries[1].clone();
-    page(vec![(key, size)], None)
+/// The size rows of a document with only its create, as the budget scan reads them: none.
+fn sizes() -> IoResult {
+    page(Vec::new(), None)
 }
 
 /// Steps a commit through the registry and window reads to its sidecar read.
@@ -225,27 +203,15 @@ fn to_sidecars(commit: &mut UpdateCommitOperation, stored: &MetadataRegistryReco
     commit.next(page(Vec::new(), None))
 }
 
-fn sidecars(
-    record: &MetadataRegistryRecord,
-    budget: Option<RawOriginBudget>,
-) -> Vec<Option<Value>> {
-    vec![
-        budget.as_ref().and_then(encoded),
-        encoded(&create_event(record)),
-    ]
+fn sidecars(record: &MetadataRegistryRecord) -> Vec<Option<Value>> {
+    vec![encoded(&create_event(record))]
 }
 
-/// Runs a commit with `budget` and the create's history to its writes.
-fn commit_rows(
-    commit: &mut UpdateCommitOperation,
-    record: &MetadataRegistryRecord,
-    budget: Option<RawOriginBudget>,
-) -> CommitTurn {
+/// Runs a commit with the create's history to its writes.
+fn commit_rows(commit: &mut UpdateCommitOperation, record: &MetadataRegistryRecord) -> CommitTurn {
     to_sidecars(commit, record).unwrap();
-    commit
-        .next(IoResult::Values(sidecars(record, budget)))
-        .unwrap();
-    commit.next(sizes(record))
+    commit.next(IoResult::Values(sidecars(record))).unwrap();
+    commit.next(sizes())
 }
 
 fn written(turn: CommitTurn) -> Rows {
@@ -253,10 +219,6 @@ fn written(turn: CommitTurn) -> Rows {
         Ok(Next::Call(IoCall::Write(rows))) => rows,
         other => panic!("expected the update's writes, got {other:?}"),
     }
-}
-
-fn first_budget(record: &MetadataRegistryRecord) -> Option<RawOriginBudget> {
-    Some(budget(record, 1, create_size(record)))
 }
 
 fn values_in<'a>(rows: &'a Rows, key_space: &str) -> Vec<&'a Value> {
@@ -284,12 +246,9 @@ fn update_event(
         DOCUMENT_INDEX_KEYSPACE,
         METADATA_AUDIT_KEYSPACE,
         SYNC_OUTBOX_KEYSPACE,
-        SYNC_REVISION_KEYSPACE,
-        DOCUMENT_LIFECYCLE_KEYSPACE,
         MATERIALIZATION_STATUS_KEYSPACE,
         MATERIALIZATION_JOB_KEYSPACE,
         DOCUMENT_JOB_KEYSPACE,
-        RAW_BUDGET_KEYSPACE,
     ] {
         assert!(
             !values_in(rows, key_space).is_empty(),
@@ -301,23 +260,14 @@ fn update_event(
     assert!(payload(&event.payload));
     let outbox = &outboxes(rows)[0];
     assert_eq!(outbox.outbox_id, event.event_id);
-    let (revision_key, revision): (_, DocumentChange) = rows
-        .iter()
-        .find(|(space, _, _)| *space == SYNC_REVISION_KEYSPACE)
-        .map(|(_, key, value)| (key, postcard::from_bytes(value).unwrap()))
-        .unwrap();
-    assert_eq!(revision_key, &sync_revision_key(&outbox.target));
-    assert_eq!(revision.current.event_id, event.event_id);
-    assert_eq!(revision.current.generation, event.record.updated_at_ms);
-    assert_eq!(revision.kind, DocumentChangeKind::Upsert);
-    let lifecycle: MetadataLifecycleRecord =
-        postcard::from_bytes(values_in(rows, DOCUMENT_LIFECYCLE_KEYSPACE)[0]).unwrap();
-    assert_eq!(
-        lifecycle,
-        MetadataLifecycleRecord::Upsert {
-            event: Box::new(event.clone())
-        }
-    );
+    let (space, key) = shard_revision_read(&outbox.target, &event.record.placement);
+    let revision = (rows.iter())
+        .find(|row| (row.0, &row.1) == (space, &key))
+        .map(|(_, _, value)| shard_revision_value(space, value).unwrap())
+        .expect("the revision is written");
+    assert_eq!(revision.event_id, event.event_id);
+    assert_eq!(revision.generation, event.record.updated_at_ms);
+    assert!(values_in(rows, DOCUMENT_LIFECYCLE_KEYSPACE).is_empty());
     event
 }
 
@@ -416,18 +366,16 @@ fn waiting_readers_kept() {
         update.first().unwrap();
         let mut turn = update.next(IoResult::Values(vec![encoded(&stored)]));
         if asked.is_none() {
-            let key = event_log_key(stored.document_id, stored.last_event_id);
-            let read = IoCall::Read(vec![(EVENT_LOG_KEYSPACE, key)]);
-            assert_eq!(turn, Ok(Next::Call(read)));
+            let reads = logged_event_reads(stored.document_id, stored.last_event_id);
+            assert_eq!(turn, Ok(Next::Call(IoCall::Read(reads.to_vec()))));
             let mut event = create_event(&stored);
             event.record.public = newest;
-            turn = update.next(IoResult::Values(vec![encoded(&event)]));
+            turn = update.next(IoResult::Values(vec![None, encoded(&event)]));
         }
         assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
         update.next(page(Vec::new(), None)).unwrap();
-        let sidecars = sidecars(&stored, first_budget(&stored));
-        update.next(IoResult::Values(sidecars)).unwrap();
-        let rows = written(update.next(sizes(&stored)));
+        update.next(IoResult::Values(sidecars(&stored))).unwrap();
+        let rows = written(update.next(sizes()));
         let event: MetadataEventRecord =
             postcard::from_bytes(values_in(&rows, EVENT_LOG_KEYSPACE)[0]).unwrap();
         assert_eq!(event.record.public, kept, "{newest}, {asked:?}");
@@ -443,7 +391,7 @@ fn waiting_readers_kept() {
     stored.public = true;
     let mut update = commit(&stored, replace(&stored, "Closed"));
     update.config.public = Some(false);
-    let rows = written(commit_rows(&mut update, &stored, first_budget(&stored)));
+    let rows = written(commit_rows(&mut update, &stored));
     let row = values_in(&rows, DOCUMENT_INDEX_KEYSPACE)[0];
     let row: MetadataRegistryRecord = postcard::from_bytes(row).unwrap();
     assert!(!row.public);
@@ -470,9 +418,8 @@ fn commit_runs_ordered() {
     let Ok(Next::Call(IoCall::Read(reads))) = commit.next(page(Vec::new(), None)) else {
         panic!("expected the sidecar reads");
     };
-    assert_eq!(reads.len(), 2);
-    let Ok(Next::Call(IoCall::Effect(scan))) =
-        commit.next(IoResult::Values(sidecars(&record, first_budget(&record))))
+    assert_eq!(reads.len(), 1);
+    let Ok(Next::Call(IoCall::Effect(scan))) = commit.next(IoResult::Values(sidecars(&record)))
     else {
         panic!("expected the history scan");
     };
@@ -485,7 +432,7 @@ fn commit_runs_ordered() {
             ..
         })
     ));
-    let rows = written(commit.next(sizes(&record)));
+    let rows = written(commit.next(sizes()));
     let event = update_event(&rows, is_replace);
     assert_eq!(event.record.last_event_id, event.event_id);
     let stale = commit.next(IoResult::Done);
@@ -502,11 +449,39 @@ fn update_keeps_placement() {
         shard: 11,
     };
     let mut commit = commit(&record, replace(&record, "Placement Preserved"));
-    let rows = written(commit_rows(&mut commit, &record, first_budget(&record)));
+    let rows = written(commit_rows(&mut commit, &record));
     assert_eq!(
         update_event(&rows, is_replace).record.placement,
         record.placement
     );
+}
+
+// The one row with the document's revision names the update, also without a holder to tell.
+#[test]
+fn update_writes_revision() {
+    for holders in [vec![actor().node_id], Vec::new()] {
+        let mut record = record(&actor());
+        record.placement = PlacementRef {
+            strategy_id: Ulid::from_bytes([5u8; 16]),
+            shard: 11,
+        };
+        let create = record.clone();
+        record.holder_node_ids = holders;
+        let mut commit = commit(&record, upsert());
+        to_sidecars(&mut commit, &record).unwrap();
+        commit.next(IoResult::Values(sidecars(&create))).unwrap();
+        let rows = written(commit.next(sizes()));
+        let document_id = record.document_id;
+        let target = DocumentTarget::MetadataDocumentLifecycle { document_id };
+        let (space, key) = shard_revision_read(&target, &record.placement);
+        let revisions: Vec<Ulid> = (rows.iter())
+            .filter(|row| (row.0, &row.1) == (space, &key))
+            .map(|row| shard_revision_value(space, &row.2).unwrap().event_id)
+            .collect();
+        let logged = rows.iter().find(|row| row.0 == EVENT_LOG_KEYSPACE).unwrap();
+        let event: MetadataEventRecord = postcard::from_bytes(&logged.2).unwrap();
+        assert_eq!(revisions, [event.event_id]);
+    }
 }
 
 #[test]
@@ -524,10 +499,8 @@ fn update_uses_fence() {
         .next(IoResult::Values(vec![encoded(&fenced)]))
         .unwrap();
     commit.next(page(Vec::new(), None)).unwrap();
-    commit
-        .next(IoResult::Values(sidecars(&record, first_budget(&record))))
-        .unwrap();
-    let rows = written(commit.next(sizes(&record)));
+    commit.next(IoResult::Values(sidecars(&record))).unwrap();
+    let rows = written(commit.next(sizes()));
     assert_eq!(
         update_event(&rows, is_data_upsert).record.placement,
         fenced.placement
@@ -572,8 +545,8 @@ fn fenced_commit(
     let Ok(Next::Call(IoCall::Read(reads))) = to_sidecars(&mut commit, &record) else {
         panic!("expected the sidecar and fence reads");
     };
-    assert_eq!(reads.len(), 2 + closed.len(), "one read per fenced bucket");
-    let mut values = sidecars(&record, first_budget(&record));
+    assert_eq!(reads.len(), 1 + closed.len(), "one read per fenced bucket");
+    let mut values = sidecars(&record);
     values.extend(
         closed
             .iter()
@@ -586,9 +559,9 @@ fn fenced_commit(
 #[test]
 fn update_takes_bucket() {
     // An admitted update stamps the generation it resolved at onto every outbox row.
-    let (mut commit, record, turn) = fenced_commit(&[None]);
+    let (mut commit, _, turn) = fenced_commit(&[None]);
     assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
-    let rows = written(commit.next(sizes(&record)));
+    let rows = written(commit.next(sizes()));
     let outboxes = outboxes(&rows);
     assert!(!outboxes.is_empty(), "an admitted update publishes");
     for row in outboxes {
@@ -608,9 +581,7 @@ fn rejects_raw_limit() {
     let record = record(&actor());
     let mut commit = commit(&record, upsert());
     to_sidecars(&mut commit, &record).unwrap();
-    commit
-        .next(IoResult::Values(sidecars(&record, first_budget(&record))))
-        .unwrap();
+    commit.next(IoResult::Values(sidecars(&record))).unwrap();
     let full = (0..RAW_EVENT_LIMIT)
         .map(|index| (Key::from(vec![index as u8]), Value::from(vec![0])))
         .collect();
@@ -627,11 +598,10 @@ fn update_carries_message() {
         let operation = UpdateDocumentOperation::new(config(actor(), &record, upsert()))
             .with_message(message.map(str::to_owned));
         let mut commit = commit_of(operation, &record);
-        written(commit_rows(&mut commit, &record, first_budget(&record)))
+        written(commit_rows(&mut commit, &record))
     };
-    let lifecycles = |rows: &Rows| {
-        let stored = postcard::from_bytes(values_in(rows, DOCUMENT_LIFECYCLE_KEYSPACE)[0]).unwrap();
-        let sent = outboxes(rows)
+    let sent = |rows: &Rows| {
+        let sent: MetadataLifecycleRecord = outboxes(rows)
             .into_iter()
             .find_map(|outbox| match (outbox.target, outbox.event) {
                 (
@@ -641,7 +611,7 @@ fn update_carries_message() {
                 _ => None,
             })
             .expect("lifecycle outbox is written");
-        [stored, sent] as [MetadataLifecycleRecord; 2]
+        sent
     };
     let audit = |rows: &Rows| {
         postcard::from_bytes::<MetadataAuditRecord>(values_in(rows, METADATA_AUDIT_KEYSPACE)[0])
@@ -650,9 +620,10 @@ fn update_carries_message() {
 
     let plain = rows(None);
     assert!(values_in(&plain, COMMIT_MESSAGE_KEYSPACE).is_empty());
-    for lifecycle in lifecycles(&plain) {
-        assert!(matches!(lifecycle, MetadataLifecycleRecord::Upsert { .. }));
-    }
+    assert!(matches!(
+        sent(&plain),
+        MetadataLifecycleRecord::Upsert { .. }
+    ));
     assert!(!audit(&plain).details.unwrap_or_default().contains(';'));
 
     let noted = rows(Some("Add the raw file"));
@@ -660,18 +631,16 @@ fn update_carries_message() {
         .iter()
         .find(|(space, _, _)| *space == COMMIT_MESSAGE_KEYSPACE)
         .expect("message row is written");
-    let event = lifecycles(&noted)[0].upsert().cloned().expect("upsert");
+    let event = sent(&noted).upsert().cloned().expect("upsert");
     assert_eq!(
         *key,
-        event_log_key(event.record.document_id, event.event_id)
+        document_event_key(event.record.document_id, event.event_id)
     );
     assert_eq!(
         postcard::from_bytes::<String>(value).unwrap(),
         "Add the raw file"
     );
-    for lifecycle in lifecycles(&noted) {
-        assert_eq!(lifecycle.message(), Some("Add the raw file"));
-    }
+    assert_eq!(sent(&noted).message(), Some("Add the raw file"));
     let details = audit(&noted).details.unwrap_or_default();
     assert!(details.ends_with("; Add the raw file"), "{details}");
 }
@@ -682,7 +651,7 @@ fn journals_accepted_update() {
     let actor = actor();
     let record = record(&actor);
     let mut commit = commit(&record, upsert());
-    let rows = written(commit_rows(&mut commit, &record, first_budget(&record)));
+    let rows = written(commit_rows(&mut commit, &record));
     let journal: Vec<SourceEvent> = rows
         .iter()
         .filter(|(space, key, _)| {
@@ -722,7 +691,7 @@ fn guarded(expected: Ulid) -> CommitTurn {
     let mut config = config(actor(), &record, replace(&record, "pulled"));
     config.expected_revision = Some(expected);
     let mut commit = commit_of(UpdateDocumentOperation::new(config), &record);
-    commit_rows(&mut commit, &record, None)
+    commit_rows(&mut commit, &record)
 }
 
 #[test]
@@ -746,7 +715,7 @@ fn checks_expected_revision() {
 fn update_moves_rows() {
     let record = record(&actor());
     let mut commit = commit(&record, upsert());
-    let rows = written(commit_rows(&mut commit, &record, None));
+    let rows = written(commit_rows(&mut commit, &record));
     let event = update_event(&rows, is_data_upsert);
     let [(space, key, _), _] = aruna_core::storage_entries::registry_index_entries(&record);
     assert!(!rows.iter().any(|(_, written, _)| *written == key));
@@ -755,20 +724,51 @@ fn update_moves_rows() {
     assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(event.record)));
 }
 
+/// Size rows of `count` later events of `node`, as the budget scan reads them.
+fn later_sizes(record: &MetadataRegistryRecord, node_id: NodeId, count: u32) -> IoResult {
+    let size = postcard::to_allocvec(&EventSize { node_id, bytes: 1 }).unwrap();
+    let row = |index: u32| {
+        let event_id = Ulid::from_parts(1 << 20, u128::from(index));
+        let key = document_event_key(record.document_id, event_id);
+        (key, Value::from(size.clone()))
+    };
+    page((0..count).map(row).collect(), None)
+}
+
 #[test]
-fn rebuilds_missing_budget() {
-    let record = record(&actor());
-    let mut commit = commit(&record, upsert());
-    let rows = written(commit_rows(&mut commit, &record, None));
-    let event = update_event(&rows, is_data_upsert);
-    let budget: RawOriginBudget =
-        postcard::from_bytes(values_in(&rows, RAW_BUDGET_KEYSPACE)[0]).unwrap();
-    assert_eq!(budget.events, 2);
-    assert_eq!(
-        budget.encoded_bytes,
-        create_size(&record) + postcard::experimental::serialized_size(&event).unwrap() as u64
+fn counts_origin_events() {
+    // The create and this node's later events use up its share of the window; the events of
+    // another origin do not.
+    let other = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
+    let mut record = record(&actor());
+    record.holder_node_ids.push(other);
+    sort_node_ids(&mut record.holder_node_ids);
+    let create = create_event(&record);
+    let size = EventSize::of(&create).unwrap().bytes;
+    let quotas = raw_quotas(
+        record.document_id,
+        &record.holder_node_ids,
+        create.node_id,
+        size,
     );
-    assert_eq!(budget.node_id, actor().node_id);
+    let own = quotas
+        .unwrap()
+        .into_iter()
+        .find(|quota| quota.node_id == actor().node_id);
+    let limit = own.unwrap().event_limit;
+    let updated = |node_id: NodeId, count: u32| {
+        let mut commit = commit(&record, upsert());
+        to_sidecars(&mut commit, &record).unwrap();
+        commit.next(IoResult::Values(sidecars(&record))).unwrap();
+        commit.next(later_sizes(&record, node_id, count))
+    };
+    // The create is this node's first event.
+    assert_eq!(create.node_id, actor().node_id);
+    let rows = written(updated(actor().node_id, limit - 2));
+    update_event(&rows, is_data_upsert);
+    let spent = Err(UpdateDocumentError::RawLimit);
+    assert_eq!(updated(actor().node_id, limit - 1), spent);
+    written(updated(other, limit - 1));
 }
 
 #[test]
@@ -783,20 +783,7 @@ fn rejects_new_origin() {
     let mut commit = commit_of(operation, &current);
     to_sidecars(&mut commit, &current).unwrap();
     assert_eq!(
-        commit.next(IoResult::Values(sidecars(&original, None))),
-        Err(UpdateDocumentError::RawLimit)
-    );
-}
-
-#[test]
-fn rejects_origin_budget() {
-    // The exhausted budget is rejected at the sidecar read itself.
-    let record = record(&actor());
-    let mut commit = commit(&record, upsert());
-    to_sidecars(&mut commit, &record).unwrap();
-    let spent = Some(budget(&record, EVENT_LIMIT, 0));
-    assert_eq!(
-        commit.next(IoResult::Values(sidecars(&record, spent))),
+        commit.next(IoResult::Values(sidecars(&original))),
         Err(UpdateDocumentError::RawLimit)
     );
 }
@@ -808,7 +795,7 @@ fn rejects_no_holders() {
     let mut commit = commit(&record, upsert());
     to_sidecars(&mut commit, &record).unwrap();
     assert_eq!(
-        commit.next(IoResult::Values(sidecars(&record, None))),
+        commit.next(IoResult::Values(sidecars(&record))),
         Err(UpdateDocumentError::RawLimit)
     );
 }
@@ -921,27 +908,24 @@ fn checkpoint_opens_window() {
         .next(IoResult::Values(vec![encoded(&record)]))
         .unwrap();
     let window = vec![(
-        event_log_key(record.document_id, checkpoint.event_id),
+        document_event_key(record.document_id, checkpoint.event_id),
         Value::from(Vec::new()),
     )];
     commit.next(page(window, None)).unwrap();
-    // The earlier window exhausted its quota; the new window starts over. The read also
-    // returns the checkpoint event, which sets the window's quota.
-    let mut values = sidecars(&record, Some(budget(&record, EVENT_LIMIT, 0)));
+    // The new window starts over. The read also returns the checkpoint event, which sets the
+    // window's quota.
+    let mut values = sidecars(&record);
     values.push(encoded(&checkpoint));
     let Ok(Next::Call(IoCall::Effect(scan))) = commit.next(IoResult::Values(values)) else {
         panic!("expected the window scan");
     };
-    let at = IterStart::At(event_log_key(record.document_id, checkpoint.event_id));
+    let at = IterStart::At(document_event_key(record.document_id, checkpoint.event_id));
     assert!(
         matches!(*scan, Effect::Storage(StorageEffect::Iter { start: Some(ref start), .. }) if *start == at)
     );
     let entries = aruna_core::storage_entries::logged_event_entries(&checkpoint).unwrap();
     let (_, key, size) = entries[1].clone();
-    let rows = written(commit.next(page(vec![(key, size)], None)));
-    let budget: RawOriginBudget =
-        postcard::from_bytes(values_in(&rows, RAW_BUDGET_KEYSPACE)[0]).unwrap();
-    assert_eq!(budget.events, 2, "the checkpoint and this update count");
+    written(commit.next(page(vec![(key, size)], None)));
 }
 
 #[test]
@@ -994,7 +978,7 @@ fn update_source_pinned() {
         let operation = UpdateDocumentOperation::new(config(actor(), &record, upsert()));
         let mut commit = commit_of(operation, &record);
         assert_eq!(commit.event_id, fixed_id());
-        let mut rows = written(commit_rows(&mut commit, &record, first_budget(&record)));
+        let mut rows = written(commit_rows(&mut commit, &record));
         // The plugin journal keys its rows with its own unique id.
         rows.retain(|(space, _, _)| *space != aruna_core::keyspaces::EVENT_JOURNAL_KEYSPACE);
         rows

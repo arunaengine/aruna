@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::packed_events::{
-    append_pack, created, logged, minted, mixed_payloads, packed_topic, refused,
+    append_pack, created, logged, minted, mixed_payloads, packed_topic, refused, row_of,
 };
 use super::publish_runs::{create_shards, numbers, runs_on, shard_topic, upsert};
 use super::*;
@@ -380,8 +380,13 @@ async fn stopped_apply_whole() {
         for document in &documents {
             let covers = cursor_covers(&storage, &service, document.topic).await;
             for (target, ..) in &document.events {
-                let (space, key) = (target.storage_keyspace(), target.storage_key());
-                let row = read_storage_value(&storage, space, key).await;
+                let key = match target {
+                    DocumentTarget::MetadataCreateEvent { document_id, .. } => {
+                        create_event_key(*document_id)
+                    }
+                    _ => target.storage_key(),
+                };
+                let row = read_storage_value(&storage, target.storage_keyspace(), key).await;
                 assert_eq!(row.is_some(), covers, "the rows of {target:?}");
             }
             applied.push(covers);
@@ -412,11 +417,7 @@ async fn stopped_mixed_whole() {
         for _ in 0..3 {
             let covers = cursor_covers(&storage, &service, topic_id).await;
             for event in &good {
-                let (space, key) = (
-                    event.target().storage_keyspace(),
-                    event.target().storage_key(),
-                );
-                let row = read_storage_value(&storage, space, key).await;
+                let row = row_of(&storage, event).await;
                 assert_eq!(row.is_some(), covers, "the rows of {:?}", event.target());
             }
             let evidence = if covers { vec![1, 2] } else { Vec::new() };

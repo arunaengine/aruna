@@ -67,8 +67,7 @@ use aruna_core::keyspaces::METADATA_AUDIT_KEYSPACE;
 use aruna_core::metadata::MetadataEventRecord;
 use aruna_core::metadata::protocol::PersistentIdResolution;
 use aruna_core::storage_entries::{
-    create_acceptance_entry, delete_projection_entry, pending_projection_entry,
-    registry_write_entries,
+    create_event_entry, delete_projection_entry, pending_projection_entry, registry_write_entries,
 };
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
@@ -271,7 +270,7 @@ async fn assert_never_gone(
 #[tokio::test]
 async fn projection_races_landing() {
     let (event, mapping, mut rows) = minted_document();
-    rows.push(create_acceptance_entry(&event).unwrap());
+    rows.push(create_event_entry(&event).unwrap());
     rows.push(pending_projection_entry(&event));
     let registry = registry_write_entries(&event.record).unwrap();
     let marker = delete_projection_entry(DOCUMENT, event.event_id);
@@ -283,7 +282,7 @@ async fn projection_races_landing() {
 async fn create_races_landing() {
     let (event, mapping, rows) = minted_document();
     let arrived = vec![
-        create_acceptance_entry(&event).unwrap(),
+        create_event_entry(&event).unwrap(),
         pending_projection_entry(&event),
     ];
     assert_never_gone(mapping, rows, (arrived, Vec::new())).await;

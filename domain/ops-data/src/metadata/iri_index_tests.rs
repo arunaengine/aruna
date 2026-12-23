@@ -4,6 +4,7 @@
 
 use super::super::data_links::tests::apply_rows;
 use super::*;
+use crate::metadata::prune_queue::DeletedIndexOperation;
 use crate::tests::calls::{child, runs_child};
 use aruna_core::effects::StorageEffect;
 use aruna_core::entity_patch::DCTERMS_CONFORMS_IRI;
@@ -12,6 +13,7 @@ use aruna_core::storage_entries::{iri_reference_key, materialization_status_entr
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::{scan_prefix, test_context};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
 
@@ -274,8 +276,11 @@ async fn replaces_old_postings() {
     let dropped = iri_reference_key("p", "o1", doc).to_vec();
     let kept = iri_reference_key("p", "o2", doc).to_vec();
     assert!(!row_exists(&storage, IRI_INDEX_KEYSPACE, dropped.clone()).await);
-    assert!(!row_exists(&storage, DOCUMENT_IRI_KEYSPACE, document_key(doc, &dropped)).await);
-    assert!(row_exists(&storage, DOCUMENT_IRI_KEYSPACE, document_key(doc, &kept)).await);
+    let lists = scan_prefix(&storage, DOCUMENT_IRI_KEYSPACE, &doc.to_bytes()).await;
+    let [(_, list)] = lists.as_slice() else {
+        panic!("the document lists its postings in one row, got {lists:?}");
+    };
+    assert_eq!(listed_postings(doc, list).collect::<Vec<_>>(), [kept]);
     let page = read_backlinks(&storage, "o2", None, None, 10, &mut open_budget())
         .await
         .unwrap();
@@ -551,18 +556,98 @@ fn iri_rows_replace() {
     let document_id = Ulid::from_parts(1, 1);
     let fresh = record(document_id, Ulid::from_parts(2, 1), "p", OBJECT);
     let mut rows = IriRowsOperation::new(document_id, vec![fresh.clone()]);
-    assert!(runs_child(rows.first()));
-    let stale = vec![9u8; 8];
-    let existing = child(Ok::<_, DataLinkError>(vec![stale.clone()]));
-    let Ok(Next::Done(planned)) = rows.next(existing) else {
+    let page = |after: Option<Key>| {
+        Ok(Next::Call(IoCall::Page {
+            space: DOCUMENT_IRI_KEYSPACE,
+            prefix: document_id.to_bytes().to_vec().into(),
+            after,
+            limit: LIST_PAGE,
+        }))
+    };
+    let list = |number: u32| Key::from(document_key(document_id, &number.to_be_bytes()));
+    assert_eq!(rows.first(), page(None));
+    // The document listed more before, in two rows on two pages; it needs one now.
+    let stale = |seed: u8| iri_reference_key("p", &format!("stale-{seed}"), document_id);
+    let listed = |seed: u8| Value::from(stale(seed)[..POSTING_BYTES].to_vec());
+    let first = IoResult::Page {
+        rows: vec![(list(0), listed(0))],
+        next: Some(list(0)),
+    };
+    assert_eq!(rows.next(first), page(Some(list(0))));
+    let second = IoResult::Page {
+        rows: vec![(list(1), listed(1))],
+        next: None,
+    };
+    let Ok(Next::Done(planned)) = rows.next(second) else {
         panic!("expected the planned rows");
     };
-    let (key_space, key, value) = iri_reference_entry(&fresh).unwrap();
-    assert!(planned.writes.contains(&(key_space, key, value)));
-    let stale_row = (IRI_INDEX_KEYSPACE, ByteView::from(stale.clone()));
-    assert!(planned.deletes.contains(&stale_row));
-    let document_row = document_key(document_id, &stale).into();
-    assert!((planned.deletes).contains(&(DOCUMENT_IRI_KEYSPACE, document_row)));
+    let entry = iri_reference_entry(&fresh).unwrap();
+    let kept = ByteView::from(entry.1[..POSTING_BYTES].to_vec());
+    let written = vec![entry, (DOCUMENT_IRI_KEYSPACE, list(0), kept)];
+    assert_eq!(planned.writes, written);
+    let dropped = vec![
+        (IRI_INDEX_KEYSPACE, stale(0)),
+        (IRI_INDEX_KEYSPACE, stale(1)),
+        (DOCUMENT_IRI_KEYSPACE, list(1)),
+    ];
+    assert_eq!(planned.deletes, dropped);
+}
+
+// A document with more postings than one row holds lists them in several, and replaces and
+// drops them all.
+#[tokio::test]
+async fn long_lists_split() {
+    let storage = MemoryStorage::open();
+    let doc = Ulid::from_parts(1, 7);
+    let cursor = Ulid::from_parts(1, 1);
+    let records = |count: usize| -> Vec<_> {
+        let object = |index: usize| record(doc, cursor, "p", &format!("o{index}"));
+        (0..count).map(object).collect()
+    };
+    let sizes = async || {
+        let prefix = doc.to_bytes();
+        let lists = scan_prefix(&storage, DOCUMENT_IRI_KEYSPACE, &prefix).await;
+        let index = scan_prefix(&storage, IRI_INDEX_KEYSPACE, &[]).await;
+        (lists.len(), index.len())
+    };
+    let many = LIST_POSTINGS * 2 + 1;
+    write_document(&storage, doc, &records(many)).await;
+    assert_eq!(sizes().await, (3, many));
+    write_document(&storage, doc, &records(LIST_POSTINGS)).await;
+    assert_eq!(sizes().await, (1, LIST_POSTINGS));
+    write_document(&storage, doc, &[]).await;
+    assert_eq!(sizes().await, (0, 0));
+}
+
+// A node that stops between two delete batches of a prune loses no posting: the lists go after
+// what they name, so the next prune finds the rest.
+#[tokio::test]
+async fn stopped_prune_resumes() {
+    let doc = Ulid::from_parts(1, 7);
+    let object = |index: usize| record(doc, Ulid::from_parts(1, 1), "p", &format!("o{index}"));
+    let records: Vec<_> = (0..=LIST_POSTINGS).map(object).collect();
+    for at in 0.. {
+        let storage = MemoryStorage::open();
+        write_document(&storage, doc, &records).await;
+        let context = test_context(storage.clone());
+        let prune = || drive(DeletedIndexOperation::new([doc]), &context);
+        let stop = MemoryStorage::pause(&storage, at);
+        let ended = tokio::select! {
+            biased;
+            pruned = prune() => pruned.map(|()| true).unwrap(),
+            () = stop.reached() => false,
+        };
+        stop.resume();
+        prune().await.unwrap();
+        assert!(
+            MemoryStorage::rows(&storage).is_empty(),
+            "stopped at call {at}"
+        );
+        if ended {
+            assert!(at > 8, "the prune deletes in batches");
+            break;
+        }
+    }
 }
 
 #[test]

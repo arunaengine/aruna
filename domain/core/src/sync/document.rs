@@ -26,7 +26,7 @@ use crate::keyspaces::{
 };
 use crate::metadata::{GraphLifecycleRecord, MetadataEventRecord};
 use crate::repository::link::link_key;
-use crate::storage_entries::{document_lifecycle_key, event_log_key, graph_lifecycle_key};
+use crate::storage_entries::{document_event_key, document_lifecycle_key, graph_lifecycle_key};
 use crate::structs::execution::notification_watch::{interest_node_key, watch_subscription_key};
 use crate::structs::execution::setting::setting_key;
 use crate::structs::identity::realm::RealmId;
@@ -261,7 +261,7 @@ impl DocumentTarget {
             Self::MetadataCreateEvent {
                 document_id,
                 event_id,
-            } => event_log_key(*document_id, *event_id),
+            } => document_event_key(*document_id, *event_id),
             Self::GitRecord {
                 document_id,
                 event_id,

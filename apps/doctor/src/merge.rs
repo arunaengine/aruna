@@ -12,10 +12,9 @@ use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
 use crate::storage::unix_now;
 use aruna_core::document_apply::cursor::AppliedCursor;
 use aruna_core::keyspaces::{
-    APPLIED_OPS_KEYSPACE, APPLIED_SYNC_KEYSPACE, CRAQLE_GRAPHS_KEYSPACE, GRAPH_SPACE_PREFIX,
-    MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE, METADATA_ACTOR_KEYSPACE,
-    NODE_STATE_KEYSPACE, PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
-    SYNC_SPACE_PREFIX,
+    APPLIED_OPS_KEYSPACE, APPLIED_SYNC_KEYSPACE, GRAPH_SPACE_PREFIX, MATERIALIZATION_JOB_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, METADATA_ACTOR_KEYSPACE, NODE_STATE_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_SPACE_PREFIX,
 };
 use aruna_core::metadata::{MaterializationState, MaterializationStatusRecord, MetadataActor};
 use aruna_core::structs::identity::node_layout::{StoreMerge, merge_row};
@@ -80,9 +79,12 @@ struct MergeChecks {
     /// Documents this node edits, and those whose graph holds later edits than the node knows.
     actors: u64,
     actors_behind: u64,
-    /// Documents that count as built, and those without a graph.
+    /// Those whose graph cannot be read, so that nobody knows whether they are behind.
+    actors_unreadable: u64,
+    /// Documents that count as built, those without a graph, and those whose graph cannot be read.
     documents: u64,
     documents_missing: u64,
+    documents_unreadable: u64,
     open_work: BTreeMap<&'static str, u64>,
 }
 
@@ -432,27 +434,32 @@ fn check_state(main: &Database) -> Result<MergeChecks, BackupError> {
         }
         Ok(())
     })?;
-    let graphs = main.keyspace(CRAQLE_GRAPHS_KEYSPACE, KeyspaceOptions::default())?;
     let clock = |document_id| {
         let graph = GraphId::new(&MetadataRegistryRecord::graph_iri_for(document_id));
-        applied_dots(main, &graphs, &graph).ok()
+        applied_dots(main, &graph)
+            .inspect_err(|error| println!("The graph {graph} cannot be read: {error}"))
     };
     each_row(main, METADATA_ACTOR_KEYSPACE, |_, value| {
         let own: MetadataActor = decode(METADATA_ACTOR_KEYSPACE, value)?;
-        let applied = clock(own.document_id);
+        checks.actors += 1;
+        let Ok(applied) = clock(own.document_id) else {
+            checks.actors_unreadable += 1;
+            return Ok(());
+        };
         let applied = applied.and_then(|clock| {
             let actor = craqle::ActorId::from_bytes(own.actor);
             clock.0.get(&actor).copied()
         });
-        checks.actors += 1;
         checks.actors_behind += u64::from(applied.is_some_and(|applied| applied > own.counter));
         Ok(())
     })?;
     each_row(main, MATERIALIZATION_STATUS_KEYSPACE, |_, value| {
         let status: MaterializationStatusRecord = decode(MATERIALIZATION_STATUS_KEYSPACE, value)?;
         if status.state == MaterializationState::Materialized {
+            let applied = clock(status.document_id);
             checks.documents += 1;
-            checks.documents_missing += u64::from(clock(status.document_id).is_none());
+            checks.documents_missing += u64::from(matches!(applied, Ok(None)));
+            checks.documents_unreadable += u64::from(applied.is_err());
         }
         Ok(())
     })?;
@@ -472,12 +479,16 @@ fn refuse_foreign(checks: &MergeChecks, waiting: &[&OldStore]) -> Result<(), Bac
     for store in waiting {
         let (known, unknown) = match store.prefix {
             SYNC_SPACE_PREFIX => (checks.cursors, checks.cursors_unknown),
-            _ => (checks.documents, checks.documents_missing),
+            _ => {
+                let unknown = checks.documents_missing + checks.documents_unreadable;
+                (checks.documents, unknown)
+            }
         };
         if known > 0 && known == unknown {
             return Err(refused(format!(
-                "the database in {} holds nothing of the {known} entries this node refers to, so \
-                 it belongs to another node or time. The old databases are unchanged",
+                "the database in {} holds nothing readable of the {known} entries this node refers \
+                 to, so it belongs to another node, time or release. The old databases are \
+                 unchanged",
                 store.folder.display()
             )));
         }
@@ -557,4 +568,4 @@ fn step(_name: &'static str) {
 mod peer_tests;
 #[cfg(test)]
 #[path = "merge_tests.rs"]
-mod tests;
+pub(crate) mod tests;

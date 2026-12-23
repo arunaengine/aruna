@@ -258,8 +258,11 @@ async fn prunes_index_rows() {
         "https://example.test/profile",
         record.document_id,
     );
-    let document_row =
-        aruna_core::structs::storage::data::link::document_key(record.document_id, &index_key);
+    let list_key = aruna_core::structs::storage::data::link::document_key(
+        record.document_id,
+        &0u32.to_be_bytes(),
+    );
+    let list = ByteView::from(index_key[..64].to_vec());
     write_entries(
         &storage,
         vec![
@@ -270,8 +273,8 @@ async fn prunes_index_rows() {
             ),
             (
                 aruna_core::keyspaces::DOCUMENT_IRI_KEYSPACE,
-                ByteView::from(document_row),
-                ByteView::from(Vec::new()),
+                ByteView::from(list_key),
+                list,
             ),
         ],
     )
@@ -311,17 +314,16 @@ async fn indexed_tombstone(
         "https://example.test/profile",
         record.document_id,
     );
-    let document_row =
-        aruna_core::structs::storage::data::link::document_key(record.document_id, &index_key);
+    let list_key = aruna_core::structs::storage::data::link::document_key(
+        record.document_id,
+        &0u32.to_be_bytes(),
+    );
+    let list = ByteView::from(index_key[..64].to_vec());
     let index = aruna_core::keyspaces::IRI_INDEX_KEYSPACE;
     let document = aruna_core::keyspaces::DOCUMENT_IRI_KEYSPACE;
     let rows = vec![
         (index, index_key.clone(), ByteView::from(vec![1u8])),
-        (
-            document,
-            ByteView::from(document_row),
-            ByteView::from(Vec::new()),
-        ),
+        (document, ByteView::from(list_key), list),
     ];
     write_entries(storage, rows).await;
     let tombstone = GraphLifecycleRecord::deleted(

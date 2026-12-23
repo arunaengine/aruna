@@ -727,6 +727,11 @@ impl Operation for PlacementRecordOperation {
     type Output = bool;
     type Error = IoError;
 
+    /// A record is only a reminder: every pass sets the members of all held topics.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }

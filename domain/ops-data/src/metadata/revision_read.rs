@@ -6,8 +6,8 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::{
-    DOCUMENT_LIFECYCLE_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
-    RAW_REVISION_KEYSPACE,
+    DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, RAW_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::api::MetadataRawView;
 use aruna_core::metadata::{
@@ -16,7 +16,8 @@ use aruna_core::metadata::{
 };
 use aruna_core::operation::Operation;
 use aruna_core::storage_entries::{
-    document_lifecycle_key, graph_lifecycle_key, materialization_status_key, raw_revision_key,
+    create_event_key, document_lifecycle_key, graph_lifecycle_key, materialization_status_key,
+    raw_revision_key,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::{Key, TxnId, Value};
@@ -25,6 +26,7 @@ use ulid::Ulid;
 use crate::metadata::raw_events::{
     RawEventsOperation, RawLoadBudget, RawReadError, RawRevisionState,
 };
+use crate::metadata::raw_revision::created_raw_state;
 
 /// The materialization status, when asked for, and the raw revision of a live document.
 pub type RawViewOutput = (
@@ -284,15 +286,32 @@ impl Operation for RawDisplayOperation {
     }
 }
 
-/// Reads a document's stored raw state outside any transaction.
+/// Reads a document's raw state outside any transaction: the stored one once a batch has merged,
+/// what the create says before that.
 #[derive(Debug, PartialEq)]
 pub struct RawStateOperation {
     document_id: Ulid,
+    /// Whether only a merged state is asked for.
+    only_merged: bool,
+    /// Whether the create event is read in place of the missing state.
+    create: bool,
 }
 
 impl RawStateOperation {
     pub fn new(document_id: Ulid) -> Self {
-        Self { document_id }
+        Self {
+            document_id,
+            only_merged: false,
+            create: false,
+        }
+    }
+
+    /// Reads only the state a merge stored.
+    pub fn merged(document_id: Ulid) -> Self {
+        Self {
+            only_merged: true,
+            ..Self::new(document_id)
+        }
     }
 }
 
@@ -306,7 +325,19 @@ impl Operation for RawStateOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, RawReadError> {
-        Ok(Next::Done(decode(result.value()?)?))
+        let value = result.value()?;
+        if self.create {
+            let create = decode::<MetadataEventRecord>(value)?;
+            // A create with a broken text never leaves a state.
+            let state = create.and_then(|create| created_raw_state(&create).ok());
+            return Ok(Next::Done(state));
+        }
+        if value.is_none() && !self.only_merged {
+            self.create = true;
+            let key = create_event_key(self.document_id);
+            return Ok(Next::Call(row_call(EVENT_LOG_KEYSPACE, key, None)));
+        }
+        Ok(Next::Done(decode(value)?))
     }
 }
 
@@ -573,7 +604,7 @@ mod call_tests {
             base: None,
             last_event_id: event(10).event_id,
             revision: None,
-            merged: false,
+            merged: true,
         };
         let mut operation = RawStateOperation::new(document());
         assert_eq!(operation.first(), Ok(raw_call()));
@@ -581,9 +612,33 @@ mod call_tests {
             operation.next(value(bytes(&stored))),
             Ok(Next::Done(Some(stored)))
         );
-        let mut missing = RawStateOperation::new(document());
-        missing.first().unwrap();
-        assert_eq!(missing.next(value(None)), Ok(Next::Done(None)));
+        let mut merged = RawStateOperation::merged(document());
+        merged.first().unwrap();
+        assert_eq!(merged.next(value(None)), Ok(Next::Done(None)));
+    }
+
+    // Until a batch merges no state is stored, and the create event tells it.
+    #[test]
+    fn create_tells_state() {
+        let create = event(10);
+        let reading = || {
+            let mut state = RawStateOperation::new(document());
+            state.first().unwrap();
+            let read = read_call(EVENT_LOG_KEYSPACE, create_event_key(document()));
+            assert_eq!(state.next(value(None)), Ok(read));
+            state
+        };
+        let expected = created_raw_state(&create).unwrap();
+        assert!(!expected.merged);
+        assert_eq!(
+            reading().next(value(bytes(&create))),
+            Ok(Next::Done(Some(expected)))
+        );
+        assert_eq!(reading().next(value(None)), Ok(Next::Done(None)));
+        let mut broken = create;
+        let jsonld = "{\"@graph\": 7}".to_string();
+        broken.payload = aruna_core::metadata::MetadataEventPayload::RoCrate { jsonld };
+        assert_eq!(reading().next(value(bytes(&broken))), Ok(Next::Done(None)));
     }
 
     #[test]

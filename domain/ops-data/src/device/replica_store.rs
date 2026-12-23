@@ -67,6 +67,11 @@ impl Operation for StoreReplicaOperation {
     type Output = ();
     type Error = IoError;
 
+    /// A replica changes only under the hold of its document, which every caller has.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, IoError> {
         let row = replica_entry(&self.replica).map_err(|error| {
             let document_id = self.replica.document_id;
@@ -207,6 +212,11 @@ pub struct StoreBudgetOperation(u64);
 impl Operation for StoreBudgetOperation {
     type Output = ();
     type Error = IoError;
+
+    /// The row holds the last budget that was set.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
         let row = (

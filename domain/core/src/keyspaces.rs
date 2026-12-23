@@ -42,8 +42,9 @@ pub const VISIBILITY_INDEX_KEYSPACE: &str = "metadata_visibility_index";
 /// or not-ready means anonymous enumeration fails closed.
 pub const VISIBILITY_STATE_KEYSPACE: &str = "metadata_visibility_state";
 pub const METADATA_AUDIT_KEYSPACE: &str = "metadata_audit";
+/// The events of each document: its create under the document id, later ones by document and event.
 pub const EVENT_LOG_KEYSPACE: &str = "metadata_event_log";
-/// The origin and encoded size of each logged event, keyed like the event log.
+/// The origin and encoded size of each event after the create, keyed like the event log.
 pub const EVENT_SIZE_KEYSPACE: &str = "metadata_event_sizes";
 /// One row per metadata checkpoint, keyed by document and event; the last row starts
 /// the document's current history window.
@@ -56,22 +57,22 @@ pub const METADATA_ACTOR_KEYSPACE: &str = "metadata_actors";
 pub const GIT_RECORD_KEYSPACE: &str = "git_records";
 /// Git pack bytes by document and SHA-256; packs stay small because large files use LFS.
 pub const GIT_PACK_KEYSPACE: &str = "git_packs";
-pub const CREATE_ACCEPTANCE_KEYSPACE: &str = "metadata_create_acceptance";
 pub const PENDING_PROJECTION_KEYSPACE: &str = "metadata_pending_projection";
+/// The delete of each deleted document, by document; a live document has no row.
 pub const DOCUMENT_LIFECYCLE_KEYSPACE: &str = "metadata_document_lifecycle";
 pub const GRAPH_LIFECYCLE_KEYSPACE: &str = "metadata_graph_lifecycle";
 pub const PRUNE_JOB_KEYSPACE: &str = "metadata_graph_prune_jobs";
 pub const MATERIALIZATION_STATUS_KEYSPACE: &str = "metadata_materialization_status";
 pub const VALIDATION_STATUS_KEYSPACE: &str = "metadata_profile_validation_status";
 pub const RAW_REVISION_KEYSPACE: &str = "metadata_raw_revisions";
-pub const RAW_BUDGET_KEYSPACE: &str = "metadata_raw_budgets";
 pub const MATERIALIZATION_JOB_KEYSPACE: &str = "metadata_materialization_jobs";
 pub const DOCUMENT_JOB_KEYSPACE: &str = "metadata_materialization_document_jobs";
 pub const DEAD_LETTER_KEYSPACE: &str = "metadata_materialization_dead_letters";
 /// Jobs that published a Git snapshot whose graph their finish batch has not stored yet, and
 /// the ready capture marks the Git capture drain takes in sequence order.
 pub const MATERIALIZATION_CAPTURE_KEYSPACE: &str = "metadata_materialization_captures";
-/// The next capture sequence of each document, counted by the finishes that ready its marks.
+/// The next capture sequence of each document, counted by the finishes that ready its marks. A
+/// document whose create alone was captured has none.
 pub const CAPTURE_SEQUENCE_KEYSPACE: &str = "metadata_capture_sequences";
 pub const MATERIALIZATION_PRUNE_KEYSPACE: &str = "metadata_materialization_prunes";
 pub const DOCUMENT_STATE_KEYSPACE: &str = "admin_document_state";
@@ -617,6 +618,8 @@ pub const CRAQLE_TERMS_KEYSPACE: &str = "graph/terms";
 pub const CRAQLE_QUADS_KEYSPACE: &str = "graph/quads";
 pub const CRAQLE_GRAPHS_KEYSPACE: &str = "graph/graphs";
 pub const CRAQLE_LOG_KEYSPACE: &str = "graph/log";
+/// Small graphs, one row each with everything the other keyspaces hold of a larger one.
+pub const CRAQLE_ROWS_KEYSPACE: &str = "graph/graph_rows";
 /// The local fence row of each distributed bucket set by set id; publication transactions read it.
 pub const DISTRIBUTION_FENCE_KEYSPACE: &str = "distribution_fences";
 /// Sets whose record holds open lifecycle work for this node, by set id, until it is settled.
@@ -628,7 +631,8 @@ pub const SOURCE_ROOT_KEYSPACE: &str = "distribution_source_roots";
 /// The source roots stored versions name by digest: kind, public settings and login namespace,
 /// kept once per node instead of in every version.
 pub const ROOT_RECORD_KEYSPACE: &str = "source_root_records";
-/// IRI index postings by document first, so a materialization replaces exactly its own rows.
+/// The IRI index postings of each document, listed in rows of many, so a materialization replaces
+/// exactly its own.
 pub const DOCUMENT_IRI_KEYSPACE: &str = "metadata_document_iris";
 /// Head changes of distributed buckets waiting for the range search indexes, by head position.
 pub const SEARCH_FEED_KEYSPACE: &str = "distribution_search_feed";
@@ -686,6 +690,10 @@ pub const APPLETS_KEYSPACE: &str = "applets";
 /// Applet hosts and verified custom domains by normalized host name, naming their applet.
 pub const APPLET_HOSTS_KEYSPACE: &str = "applet_hosts";
 
+/// Keyspaces that earlier builds of the current layout wrote with every metadata document and that
+/// no code reads any more. A store with rows there holds documents this build would not find.
+pub const RETIRED_KEYSPACES: &[&str] = &["metadata_create_acceptance", "metadata_raw_budgets"];
+
 /// Every keyspace this crate defines, so tooling reports a missing one without
 /// maintaining its own copy of the list.
 pub const KEYSPACE_CATALOG: &[&str] = &[
@@ -712,7 +720,6 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     COMMIT_MESSAGE_KEYSPACE,
     GIT_RECORD_KEYSPACE,
     GIT_PACK_KEYSPACE,
-    CREATE_ACCEPTANCE_KEYSPACE,
     PENDING_PROJECTION_KEYSPACE,
     DOCUMENT_LIFECYCLE_KEYSPACE,
     GRAPH_LIFECYCLE_KEYSPACE,
@@ -720,7 +727,6 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     MATERIALIZATION_STATUS_KEYSPACE,
     VALIDATION_STATUS_KEYSPACE,
     RAW_REVISION_KEYSPACE,
-    RAW_BUDGET_KEYSPACE,
     MATERIALIZATION_JOB_KEYSPACE,
     DOCUMENT_JOB_KEYSPACE,
     DEAD_LETTER_KEYSPACE,
@@ -976,6 +982,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     CRAQLE_QUADS_KEYSPACE,
     CRAQLE_GRAPHS_KEYSPACE,
     CRAQLE_LOG_KEYSPACE,
+    CRAQLE_ROWS_KEYSPACE,
     TRANSITION_KEYSPACE,
     TRANSITION_QUEUE_KEYSPACE,
     TRANSITION_CLEANUP_KEYSPACE,

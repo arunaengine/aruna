@@ -6,7 +6,7 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::Effect;
 use aruna_core::id::NodeId;
 use aruna_core::metadata::{AuthToken, MetadataError};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::resolve_shard_holders;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
@@ -77,6 +77,11 @@ enum UpdateStage {
 impl Operation for RouteUpdateOperation {
     type Output = MetadataRegistryRecord;
     type Error = MetadataWriteError;
+
+    /// It only picks where the update goes; the update checks the rows it changes itself.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> UpdateTurn {
         let config = GetConfigOperation::new(self.actor.realm_id);

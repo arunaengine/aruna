@@ -294,9 +294,13 @@ impl ReadyBaseOperation {
 
     fn newest_read(&mut self, result: IoResult) -> BaseTurn {
         let (rows, _) = result.page()?;
-        let current = (rows.first())
-            .and_then(|(key, _)| <[u8; 16]>::try_from(key.get(16..32)?).ok())
-            .map_or(Ulid::nil(), Ulid::from_bytes);
+        let current = rows.first().and_then(|(key, value)| match key.get(16..32) {
+            Some(event_id) => <[u8; 16]>::try_from(event_id).ok().map(Ulid::from_bytes),
+            // The create's key names no event.
+            None => (postcard::from_bytes::<MetadataEventRecord>(value).ok())
+                .map(|event| event.event_id),
+        });
+        let current = current.unwrap_or(Ulid::nil());
         if current != self.expected {
             return Err(UpdateDocumentError::RevisionConflict {
                 expected: self.expected,
@@ -346,13 +350,14 @@ impl ReadyBaseOperation {
                 None => self.jobs(),
             };
         }
+        // A marker has the key of a later event, so a create under it is not found.
         let key = keys.remove(0);
         self.stage = BaseStage::Marker(keys, next);
         Ok(Next::Call(read_row(EVENT_LOG_KEYSPACE, key)))
     }
 
-    /// A marker of an applied batch is only a deferred lifecycle mint; any other one is a
-    /// received change the graph has not applied.
+    /// A marker of an applied batch is only a deferred lifecycle mint; any other one, as that of
+    /// the create, is a received change the graph has not applied.
     fn marker_read(&mut self, result: IoResult, keys: Vec<Key>, next: Option<Key>) -> BaseTurn {
         let event = result
             .value()?
@@ -423,7 +428,7 @@ mod tests {
     use super::*;
     use aruna_core::calls::ChildOutcome;
     use aruna_core::events::StorageEvent;
-    use aruna_core::storage_entries::event_log_key;
+    use aruna_core::storage_entries::document_event_key;
     use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::realm::RealmId;
 
@@ -442,7 +447,7 @@ mod tests {
     }
 
     fn newest(event_id: Ulid) -> IoResult {
-        let key = event_log_key(document(), event_id);
+        let key = document_event_key(document(), event_id);
         event(Event::Storage(StorageEvent::IterResult {
             values: vec![(key, Vec::new().into())],
             next_start_after: None,
@@ -538,7 +543,7 @@ mod tests {
     fn unprojected_marker_pends() {
         // A marker whose event is no applied batch is a received change not handed on yet.
         let mut ready = ready_at_markers();
-        let marker = event_log_key(document(), Ulid::from_parts(6, 6));
+        let marker = document_event_key(document(), Ulid::from_parts(6, 6));
         assert_eq!(
             ready.next(page(vec![marker.clone()])),
             Ok(Next::Call(read_row(EVENT_LOG_KEYSPACE, marker)))
