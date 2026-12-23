@@ -15,7 +15,6 @@ use aruna_core::rows::read_row;
 use aruna_core::structs::synced_folder::{EntryState, FolderState, SyncBase, SyncedFolder};
 use aruna_core::task::{TaskEffect, TaskEvent, TaskKey};
 use aruna_core::types::{GroupId, Value};
-use byteview::ByteView;
 use tracing::warn;
 use ulid::Ulid;
 
