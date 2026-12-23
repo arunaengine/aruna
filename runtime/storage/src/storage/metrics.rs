@@ -54,7 +54,7 @@ pub(super) struct StorageMetrics {
     /// Latched once the database refuses writes until it reopens, as after a failed commit.
     pub(super) writes_refused: AtomicBool,
     /// Latched once the node found a sync database of an earlier release beside its own.
-    pub(super) old_sync: AtomicBool,
+    pub(super) old_stores: AtomicBool,
     pub(super) call_clock: CallClock,
     /// The clocks of the read pool threads.
     pub(super) read_clocks: Mutex<Vec<Arc<CallClock>>>,
@@ -95,8 +95,8 @@ impl StorageMetrics {
         if self.writes_refused.load(Ordering::Relaxed) {
             return Some(StorageFault::WritesRefused);
         }
-        if self.old_sync.load(Ordering::Relaxed) {
-            return Some(StorageFault::OldSyncStore);
+        if self.old_stores.load(Ordering::Relaxed) {
+            return Some(StorageFault::OldStores);
         }
         let read_clocks = self.read_clocks.lock();
         let reads = read_clocks.iter().filter_map(|clock| clock.running(now));
@@ -115,11 +115,12 @@ pub enum StorageFault {
     #[error("storage worker stuck in one call for {} s; restart the node", .0.as_secs())]
     WorkerStuck(Duration),
     #[error(
-        "the node does not start: an earlier release kept its document sync state in a database of \
-         its own, and this release would lose it. Start the earlier release again, or let \
-         aruna-doctor of this release convert the node first"
+        "the node does not start: an earlier release kept its document sync state or its metadata \
+         graphs in a database of its own, and this release would lose them. Start the earlier \
+         release again, or stop the node and run `aruna-doctor merge-databases` of this release; \
+         the log names the whole command"
     )]
-    OldSyncStore,
+    OldStores,
 }
 
 /// When the storage thread began its current call, in milliseconds after `epoch` counted from
