@@ -16,9 +16,21 @@ use aruna_ops_data::metadata::prune_queue::{
     GraphDrainResult, MetadataGraphError, PruneBatchOperation, TombstoneProcessingResult,
     TombstonesOperation, jobs_queued,
 };
+use aruna_p2p::NetHandle;
+use aruna_rdf_graph::{GraphHandle, GraphOptions};
 use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_runner::testing::send_metadata_effect;
 use aruna_storage::storage::handle::StorageHandle;
+use std::path::Path;
+
+/// Opens the metadata graphs of a node in its database `storage`, with the search files in `folder`.
+pub fn open_graphs(folder: &Path, net: &NetHandle, storage: &StorageHandle) -> GraphHandle {
+    storage.install_metadata_indexes(folder);
+    let (node_id, sync) = (net.node_id(), net.document_sync_node());
+    let options = GraphOptions::default();
+    GraphHandle::open(folder, node_id, Some(sync), storage.clone(), options)
+        .expect("the graph store opens")
+}
 
 /// Runs one pass of the metadata materialization drain, as the drain task does.
 pub async fn process_materialization_batch(
