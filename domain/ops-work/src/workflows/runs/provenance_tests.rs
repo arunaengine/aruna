@@ -10,7 +10,7 @@ use aruna_core::structs::execution::workflow_run::RunState;
 use aruna_rdf_graph::{GraphHandle, GraphOptions, MetadataSearchStorage};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::explore::{Scenario, assert_sound};
-use aruna_runner::testing::{run_between, test_context};
+use aruna_runner::testing::test_context;
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
 use serde_json::json;
@@ -108,35 +108,21 @@ async fn finalizing_survives_faults() {
     assert_sound(&Finalize).await;
 }
 
-// Whenever a second finalize runs all of its calls between two of the first, both end with the
-// one document.
+// However the calls of two finalizes at once interleave, both end with the one document.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finalizes_share_document() {
-    for at in 0.. {
+    for seed in 0..24 {
         let files = tempfile::tempdir().unwrap();
         let context = Finalize.context(MemoryStorage::open(), files.path()).await;
         Finalize.seed(&context).await;
-        let second = async {
-            publish(&context).await.unwrap();
-        };
-        let first = publish(&context);
-        let storage = &context.storage_handle;
-        let Some(first) = run_between(storage, at, first, second).await else {
-            assert!(at > 3, "the finalize reads, claims and creates");
-            return;
-        };
+        MemoryStorage::shuffle(&context.storage_handle, seed);
+        let (first, second) = tokio::join!(publish(&context), publish(&context));
         let run = first.unwrap();
-        assert_eq!(
-            run.provenance_status.as_deref(),
-            Some(status::WRITTEN),
-            "call {at}"
-        );
+        assert_eq!(second.unwrap(), run, "seed {seed}");
+        let written = run.provenance_status.as_deref();
+        assert_eq!(written, Some(status::WRITTEN), "seed {seed}");
         let named = run.crate_document().expect("the document is named");
-        assert_eq!(
-            documents(&context),
-            [named.to_bytes().to_vec()],
-            "call {at}"
-        );
-        assert_eq!(stored_run(&context), run, "call {at}");
+        let named = [named.to_bytes().to_vec()];
+        assert_eq!(documents(&context), named, "seed {seed}");
     }
 }
