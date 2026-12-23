@@ -19,11 +19,12 @@ use aruna_core::metadata::RawOriginBudget;
 use aruna_core::placement::resolve_shard_holders;
 use aruna_core::storage_entries::{event_log_prefix, pending_projection_key};
 use aruna_core::structs::identity::realm::RealmNodeKind;
-use aruna_core::structs::persistent_id::PersistentIdStatus;
+use aruna_core::structs::persistent_id::{PersistentIdStatus, persistent_id_change};
 use aruna_core::structs::placement::record::{
     FIRST_GRANTABLE_HANDLE, HANDLE_RANGE_SIZE, HandleRange, PlacementBinding,
 };
 use aruna_core::structured_id::StructuredId;
+use aruna_core::sync_checks::validate_pid_mapping;
 use aruna_storage::storage::handle::{EffectReceiver, StorageHandle};
 use aruna_storage::storage::memory::MemoryStorage;
 
@@ -171,16 +172,12 @@ fn row<'a>(rows: &'a Rows, key_space: &str) -> &'a (&'static str, Key, Value) {
         .unwrap_or_else(|| panic!("missing {key_space}"))
 }
 
+fn stored_mapping(rows: &Rows) -> PersistentIdMapping {
+    PersistentIdMapping::from_bytes(&row(rows, ID_MAPPING_KEYSPACE).2).expect("mapping decodes")
+}
+
 /// Checks the rows of an accepted create and returns its event.
 fn assert_create_rows(rows: &Rows, document_id: Ulid, actor: &Actor) -> MetadataEventRecord {
-    for required in [
-        JOB_KEYSPACE,
-        SCHEDULE_INDEX_KEYSPACE,
-        DEDUP_INDEX_KEYSPACE,
-        ID_MAPPING_KEYSPACE,
-    ] {
-        row(rows, required);
-    }
     assert!(
         !rows
             .iter()
@@ -208,22 +205,17 @@ fn assert_create_rows(rows: &Rows, document_id: Ulid, actor: &Actor) -> Metadata
         MetadataEventPayload::Scaffold { .. }
     ));
 
-    let job = JobRecord::from_bytes(&row(rows, JOB_KEYSPACE).2).expect("PID job decodes");
-    let mapping = PersistentIdMapping::from_bytes(&row(rows, ID_MAPPING_KEYSPACE).2)
-        .expect("PID intent decodes");
-    assert!(matches!(
-        job.payload,
-        JobPayload::MintPersistentId(ref spec) if spec.document_id == document_id
-    ));
-    assert_eq!(
-        rows.iter()
-            .filter(|(space, _, _)| *space == JOB_KEYSPACE)
-            .count(),
-        1,
-        "one create attempt carries one PID job"
-    );
-    assert_eq!(mapping.job_id, Some(job.job_id));
-    assert_eq!(mapping.status, PersistentIdStatus::Requested);
+    // The accepting node is the document's authority, so nothing is left to mint.
+    let mapping = stored_mapping(rows);
+    assert_eq!(mapping.status, PersistentIdStatus::Active);
+    assert_eq!(mapping.job_id, None);
+    assert_eq!(mapping.minted_by, Some(actor.user_id));
+    assert_eq!(mapping.minted_at_ms, Some(event.occurred_at_ms));
+    let change = persistent_id_change(&mapping, event.record.placement);
+    assert_eq!(validate_pid_mapping(document_id, &mapping, &change), Ok(()));
+    for job_space in [JOB_KEYSPACE, SCHEDULE_INDEX_KEYSPACE, DEDUP_INDEX_KEYSPACE] {
+        assert!(!rows.iter().any(|(space, _, _)| *space == job_space));
+    }
 
     let (_, acceptance_key, acceptance) = row(rows, CREATE_ACCEPTANCE_KEYSPACE);
     assert_eq!(acceptance_key, &create_acceptance_key(document_id));
@@ -341,6 +333,28 @@ fn commit_writes_create() {
             event_id: event.event_id,
         }))
     );
+}
+
+// Only the document's authority decides a mint, so any other node asks for it with a job.
+#[test]
+fn replica_requests_mint() {
+    let (actor, realm_config, config) = held_create(14, "datasets/fast-create");
+    let document_id = config.document_id;
+    let (mut commit, rows) = create_rows(config, &actor, &realm_config);
+    let event = assert_create_rows(&rows, document_id, &actor);
+    let mut moved = realm_config;
+    moved
+        .nodes
+        .retain(|node| node.node_id != actor.node_id.to_string());
+    let rows = commit.pid_entries(&moved, &event).unwrap();
+    let job = JobRecord::from_bytes(&row(&rows, JOB_KEYSPACE).2).expect("PID job decodes");
+    assert!(matches!(
+        job.payload,
+        JobPayload::MintPersistentId(ref spec) if spec.document_id == document_id
+    ));
+    let mapping = stored_mapping(&rows);
+    assert_eq!(mapping.job_id, Some(job.job_id));
+    assert_eq!(mapping.status, PersistentIdStatus::Requested);
 }
 
 #[test]

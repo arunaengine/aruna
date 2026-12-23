@@ -346,6 +346,7 @@ needs READ on the document's frozen permission path, or the WRITE on
 - The stored mapping is authoritative for the `requested`, `processing`, `active`, `failed`,
   `admin-withdrawn` and `tombstoned` states and for the job and failure fields, so a failed job
   read is never reported as unminted.
+- `job_id` is null when the create itself minted the identifier.
 - A missing or unavailable authority mapping is reported as `unknown`.
 - `secondary_identifiers` lists external identifiers such as repository DOIs and is omitted
   when there are none. `origin` is `published` when this document was pushed or exported to the
