@@ -5,8 +5,8 @@
 
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -263,7 +263,14 @@ async fn joined_runs_agree() {
             tokio::spawn(async move {
                 let name = format!("run {run}");
                 let set = StoreNames::new(&[(run % 3, Some(&name)), (3 + run, Some(&name))]);
-                drive_retry(move || set.clone(), &context, b"joined").await
+                // All runs change one row, so a run may lose more often than it tries again.
+                loop {
+                    let set = set.clone();
+                    match drive_retry(move || set.clone(), &context, b"joined").await {
+                        Err(IoError::Conflict) => {}
+                        ended => break ended,
+                    }
+                }
             })
         });
         for run in runs.collect::<Vec<_>>() {
@@ -394,8 +401,8 @@ impl irokle::Event for Note {
     const TYPE_ID: &'static str = "aruna-staged-note";
 }
 
-/// Irokle's part of a commit, as document sync builds it.
-struct SyncPart(irokle::StagedChange);
+/// Irokle's part of a commit, as document sync builds it, and whether it was told of the commit.
+struct SyncPart(irokle::StagedChange, Arc<Mutex<Vec<bool>>>);
 
 impl CommitPart for SyncPart {
     fn durability(&self) -> Durability {
@@ -403,11 +410,13 @@ impl CommitPart for SyncPart {
     }
 
     fn publish(self: Box<Self>) {
+        self.1.lock().expect("no test failed").push(true);
         let published = self.0.publish();
         std::thread::spawn(move || published.follow_up());
     }
 
     fn refuse(self: Box<Self>, error: &commonstorage::Error) {
+        self.1.lock().expect("no test failed").push(false);
         self.0.refuse(error);
     }
 }
@@ -448,7 +457,9 @@ async fn sync_shares_commit() {
                 genesis,
             };
             let ops = change.create_events(&mut txn, &[event]).expect("an event");
-            let parts: Vec<Box<dyn CommitPart>> = vec![staged.part, Box::new(SyncPart(change))];
+            let told = Arc::new(Mutex::new(Vec::new()));
+            let part = SyncPart(change, told.clone());
+            let parts: Vec<Box<dyn CommitPart>> = vec![staged.part, Box::new(part)];
             let mut owner = StoragePort::attach(storage, txn, Box::new(parts)).expect("attached");
             let txn_id = owner.id().expect("an open transaction");
             let write = StorageEffect::Write {
@@ -465,6 +476,7 @@ async fn sync_shares_commit() {
             let commit = StorageEffect::CommitTransaction { txn_id };
             storage.send_storage_effect(commit).await;
             owner.finish();
+            assert_eq!(*told.lock().expect("no test failed"), [failure.is_none()]);
             let held = sync.storage().get_op(&ops[0].id).expect("ops read");
             assert_eq!(held.is_some(), failure.is_none());
             assert_eq!(name_of(&context, 0).await.is_some(), failure.is_none());
