@@ -911,7 +911,7 @@ impl RecountOperation {
 }
 
 /// Moves the stored count from `before` to `counts` in one transaction, on top of what uploads
-/// added since. Another recount may have done so already, so it never ends below `counts`.
+/// added since. `versions` numbers the recounts, and one that ended meanwhile already did this.
 #[derive(Clone, Debug, PartialEq)]
 struct CorrectCount {
     import_id: Ulid,
@@ -936,9 +936,11 @@ impl Operation for CorrectCount {
         }
         self.written = true;
         let now = counters(result.value()?)?;
+        if now.versions != self.before.versions {
+            return Ok(Next::Done(()));
+        }
         let moved = |now: u64, before: u64, counted: u64| {
-            let moved = now.saturating_add(counted).saturating_sub(before);
-            moved.max(counted)
+            now.saturating_add(counted).saturating_sub(before)
         };
         let counts = BucketCounters {
             objects: moved(now.objects, self.before.objects, self.counts.objects),
@@ -947,6 +949,7 @@ impl Operation for CorrectCount {
                 self.before.logical_bytes,
                 self.counts.logical_bytes,
             ),
+            versions: now.versions.wrapping_add(1),
             ..now
         };
         let key = count_key(self.import_id);
