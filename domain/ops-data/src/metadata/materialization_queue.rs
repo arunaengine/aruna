@@ -375,6 +375,13 @@ impl MaterializationBatchOperation {
         }
     }
 
+    /// Works off one set after another, so that every run makes the same storage calls.
+    #[cfg(test)]
+    pub(crate) fn steady(mut self) -> Self {
+        (self.limits.sets, self.limits.pause) = (1, None);
+        self
+    }
+
     fn scan(&mut self) -> DueJobsOperation {
         (self.unread, self.scans) = (false, self.scans + 1);
         let skipped = self.held.union(&self.stuck).copied().collect();
