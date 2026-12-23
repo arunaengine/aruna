@@ -26,7 +26,9 @@ use aruna_core::plugin_runs::{
     Decisions, EventBatch, ForwardRow, GapReason, GapRow, Outcome, SEND_EXPIRY_MS, SENDER_GAP,
     SourceKind, gap_key,
 };
-use aruna_core::storage_entries::{event_log_key, graph_lifecycle_key, materialization_status_key};
+use aruna_core::storage_entries::{
+    document_event_key, graph_lifecycle_key, materialization_status_key,
+};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use ulid::Ulid;
@@ -773,7 +775,7 @@ impl Operation for DatasetFacts {
             ),
             (
                 EVENT_LOG_KEYSPACE,
-                event_log_key(self.document, self.event_id).to_vec(),
+                document_event_key(self.document, self.event_id).to_vec(),
             ),
             (GRAPH_LIFECYCLE_KEYSPACE, graph.to_vec()),
         ])))

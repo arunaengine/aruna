@@ -8,16 +8,15 @@ use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{
-    EVENT_LOG_KEYSPACE, METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
-};
+use aruna_core::keyspaces::{METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE};
 use aruna_core::metadata::MetadataEventRecord;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::reducer::placement::overlay_placement;
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::rows::{PrefixPages, values};
 use aruna_core::storage_entries::{
-    conflict_write_entries, pending_projection_target, reducer_state_entry, stale_conflict_deletes,
+    conflict_write_entries, logged_event_reads, logged_event_value, pending_projection_target,
+    reducer_state_entry, stale_conflict_deletes,
 };
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
@@ -785,7 +784,7 @@ struct PlacementWrite {
     stage: Stage,
     check: Option<StrategyRemovalCheck>,
     pages: Option<PrefixPages>,
-    pending: Option<Vec<Key>>,
+    pending: Option<Vec<(Ulid, Ulid)>>,
     document: Option<RealmConfigDocument>,
     deletes: Vec<(KeySpace, Key)>,
     now_ms: u64,
@@ -1086,32 +1085,37 @@ impl PlacementWrite {
                 false => Ok(Next::Call(self.pages()?.call())),
             };
         }
-        let keys: Vec<Key> = rows.into_iter().map(|(key, _)| key).collect();
-        let reads = (keys.iter())
-            .map(|key| (EVENT_LOG_KEYSPACE, key.clone()))
+        let mut targets = Vec::with_capacity(rows.len());
+        for (key, _) in rows {
+            let Some(target) = pending_projection_target(&key) else {
+                return Err(self.referenced()?);
+            };
+            targets.push(target);
+        }
+        let reads = (targets.iter())
+            .flat_map(|(document_id, event_id)| logged_event_reads(*document_id, *event_id))
             .collect();
-        self.pending = Some(keys);
+        self.pending = Some(targets);
         self.stage = Stage::PendingEvents;
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
     fn pending_events(&mut self, values: Vec<Option<Value>>) -> PlacementTurn {
         let strategy_id = self.check()?.strategy_id;
-        let keys = self
+        let targets = self
             .pending
             .take()
             .ok_or(MutatePlacementError::NotFinished)?;
-        for (key, value) in keys.into_iter().zip(values) {
-            let Some(value) = value else {
+        let mut values = values.into_iter();
+        for (document_id, event_id) in targets {
+            let Some(value) = logged_event_value(event_id, &mut values) else {
                 return Err(self.referenced()?);
             };
             let Ok(event) = postcard::from_bytes::<MetadataEventRecord>(&value) else {
                 return Err(self.referenced()?);
             };
             let valid_target =
-                pending_projection_target(key.as_ref()).is_some_and(|(document_id, event_id)| {
-                    event.record.document_id == document_id && event.event_id == event_id
-                });
+                event.record.document_id == document_id && event.event_id == event_id;
             if !valid_target || self.reference_matches(&event.record, strategy_id) {
                 return Err(self.referenced()?);
             }

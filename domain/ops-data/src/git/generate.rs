@@ -10,11 +10,11 @@ use aruna_core::git::{
     LinkedObject, RefUpdate, STATUS, StoredObject, ZERO_OID,
 };
 use aruna_core::git_state::Projection;
-use aruna_core::keyspaces::{COMMIT_MESSAGE_KEYSPACE, EVENT_LOG_KEYSPACE};
+use aruna_core::keyspaces::COMMIT_MESSAGE_KEYSPACE;
 use aruna_core::metadata::MetadataEventRecord;
 use aruna_core::operation::Operation;
 use aruna_core::repo_layout::{ARUNA_FILE, CRATE_FILE};
-use aruna_core::storage_entries::event_log_key;
+use aruna_core::storage_entries::{document_event_key, logged_event_reads, logged_event_value};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::NodeRealm;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -109,15 +109,17 @@ impl Operation for GenerateOperation {
     }
 
     fn first(&mut self) -> GenerateTurn {
-        let load = records::load::<MetadataEventRecord>(EVENT_LOG_KEYSPACE, self.event_key());
-        Ok(Next::Call(IoCall::child(load)))
+        let reads = logged_event_reads(self.id(), self.event_id);
+        Ok(Next::Call(IoCall::Read(reads.to_vec())))
     }
 
     fn next(&mut self, result: IoResult) -> GenerateTurn {
         self.stages.stop();
         match self.step {
             GenerateStep::Event => {
-                if let Some(event) = result.child::<Option<MetadataEventRecord>, GitError>()?? {
+                let mut values = result.values()?.into_iter();
+                if let Some(value) = logged_event_value(self.event_id, &mut values) {
+                    let event: MetadataEventRecord = records::decode(&value)?;
                     self.user = event.user_id;
                     self.occurred_at_ms = event.occurred_at_ms;
                 }
@@ -207,7 +209,7 @@ impl GenerateOperation {
     }
 
     fn event_key(&self) -> Vec<u8> {
-        event_log_key(self.id(), self.event_id).to_vec()
+        document_event_key(self.id(), self.event_id).to_vec()
     }
 
     fn find_links(&mut self) -> GenerateTurn {

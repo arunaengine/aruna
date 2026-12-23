@@ -8,14 +8,14 @@ use std::time::{Duration, SystemTime};
 use aruna_core::errors::ConversionError;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{
-    BLOB_VERSIONS_KEYSPACE, EVENT_LOG_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
-};
+use aruna_core::keyspaces::{BLOB_VERSIONS_KEYSPACE, PENDING_PROJECTION_KEYSPACE};
 use aruna_core::metadata::api::ReferenceNodeExecution;
 use aruna_core::metadata::{
     MetadataError, MetadataEventRecord, MetadataQueryResults, MetadataSearchHit,
 };
-use aruna_core::storage_entries::{event_log_key, pending_projection_target};
+use aruna_core::storage_entries::{
+    logged_event_reads, logged_event_value, pending_projection_target,
+};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::path_claim::PathClaimRecord;
