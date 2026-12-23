@@ -157,11 +157,11 @@ pub enum TransactionMode {
     /// Each storage call runs on its own.
     #[default]
     None,
-    /// Every storage call runs in one write transaction, committed with the outcome and aborted
-    /// on an error.
     /// Each storage call runs on its own although rows change after a read. Only for operations
     /// that protect every such change in another way, which a comment at the mode names.
     Separate,
+    /// Every storage call runs in one write transaction, committed with the outcome and aborted
+    /// on an error.
     Write,
     /// Reads and pages run in one read-only snapshot; writes, deletes and syncs run on their own.
     ReadSnapshot,
