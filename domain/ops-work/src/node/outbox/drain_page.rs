@@ -470,19 +470,24 @@ impl DrainPageOperation {
         self.ask(PageStep::Missing, sync)
     }
 
-    /// Publishes shard records to their bucket's sync members, keeping the stamped peers as
-    /// genesis sources above, then asks which of the page's topics exist now.
+    /// Publishes shard records to the members their bucket's writes wait for, keeping the stamped
+    /// peers as genesis sources above, then asks which of the page's topics exist now.
     fn after_missing(&mut self) -> PageTurn {
         if let Some(config) = self.config.clone() {
-            for (_, record, _) in &mut self.records {
+            let mut unknown = Vec::new();
+            for (_, record, topic) in &mut self.records {
                 if !record.target.uses_shard_topic() {
                     continue;
                 }
-                let members = bucket_membership(&config, &record.placement, self.now_ms).members;
-                if !members.is_empty() {
-                    record.peers = members;
+                let bucket = bucket_membership(&config, &record.placement, self.now_ms);
+                if !resolve_shard_holders(&config, &record.placement).is_empty() {
+                    record.peers = bucket.receivers;
+                } else if !bucket.members.is_empty() {
+                    // Only nodes of a move are known, maybe just this one: the write waits.
+                    unknown.push(*topic);
                 }
             }
+            self.invocation()?.defer.deferred_topics.extend(unknown);
         }
         let topics: BTreeSet<TopicId> = self.records.iter().map(|(_, _, topic)| *topic).collect();
         self.existing(PageStep::Available, topics.into_iter().collect())
@@ -640,7 +645,14 @@ fn must_sync(batch: &OutboxReadBatch) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::records::{CUTOVER_MS, Family, node};
     use aruna_core::calls::ChildOutcome;
+    use aruna_core::document::{
+        DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentSyncRevision,
+    };
+    use aruna_core::structs::placement::transition::TRANSITION_GRACE_MS;
+    use aruna_ops_identity::sync::outbox::record::new_identified_record;
+    use ulid::Ulid;
 
     fn page() -> DrainPageOperation {
         let local = iroh::SecretKey::from_bytes(&[1; 32]).public();
@@ -665,6 +677,59 @@ mod tests {
         };
         assert_eq!(page.end, PageEnd::Stop);
         assert!(page.invocation.read_failed);
+    }
+
+    // A row waits for a former holder only within its grace. One that never reports drained would
+    // else keep the row, and with it the drain report of every later holder that wrote it.
+    #[test]
+    fn late_holder_skipped() {
+        let family = Family::new([74; 32]).moved(&[1, 2], &[3]);
+        let id = Ulid::from_parts(1, 1);
+        let target = DocumentTarget::MetadataDocumentLifecycle { document_id: id };
+        let change = DocumentChange {
+            base: None,
+            current: DocumentSyncRevision {
+                generation: 2,
+                event_id: id,
+                actor: node(3),
+                updated_at_ms: 1,
+            },
+            kind: DocumentChangeKind::Delete,
+            placement: family.placement,
+        };
+        let event = DocumentOutboxEvent::Delete { change };
+        let stamped = vec![node(1), node(2), node(3)];
+        let record =
+            new_identified_record(id, node(3), target, stamped, event, family.placement, false);
+        let topic = TopicId::from_bytes([4; 32]);
+        let peers = |config: &RealmConfigDocument, now_ms| {
+            let mut run = page();
+            run.config = Some(Arc::new(config.clone()));
+            run.now_ms = now_ms;
+            run.records = vec![(vec![1], record.clone(), topic)];
+            run.after_missing().expect("the topics are looked up");
+            let waits = run
+                .invocation()
+                .unwrap()
+                .defer
+                .deferred_topics
+                .contains(&topic);
+            let peers = run.records[0].1.peers.iter().copied();
+            (peers.collect::<BTreeSet<NodeId>>(), waits)
+        };
+        let all = BTreeSet::from([node(1), node(2), node(3)]);
+        assert_eq!(peers(&family.config, CUTOVER_MS), (all.clone(), false));
+        let late = CUTOVER_MS + TRANSITION_GRACE_MS;
+        let holder = BTreeSet::from([node(3)]);
+        assert_eq!(peers(&family.config, late), (holder, false));
+
+        // Without a usable activation no holder is known, so the row waits instead of going out.
+        let mut unknown = family.config.clone();
+        unknown.snapshot_candidate_map();
+        unknown.placement_activations.clear();
+        for now_ms in [CUTOVER_MS, late] {
+            assert_eq!(peers(&unknown, now_ms), (all.clone(), true));
+        }
     }
 
     // An empty page at the tail ends the rotation.

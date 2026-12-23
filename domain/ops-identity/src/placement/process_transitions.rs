@@ -18,6 +18,7 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{FAMILY_OUTBOX_KEYSPACE, NODE_STATE_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::fence::{fence_read, stored_generation};
+use aruna_core::placement::holds_placement;
 use aruna_core::placement::transition::{
     TransitionRequest, expansion_buckets, holders_in_map, plan_transition,
 };
@@ -251,6 +252,7 @@ impl ProcessTransitionsOperation {
                 let transition = self.transition(index)?;
                 let mut step = DrainStepOperation::new(realm_id, &transition, &placement, local);
                 step.families = FamilyBlockerOperation::new(&self.config, &transition, &placement);
+                step.held = holds_placement(&self.config, &placement, local);
                 Ok(Next::Call(IoCall::child(step)))
             }
             Some(BucketWork::Barrier(index, placement)) => {
@@ -347,6 +349,9 @@ struct DrainStepOperation {
     placement: PlacementRef,
     local: NodeId,
     closed: Option<u64>,
+    /// Whether a later cutover gave the bucket back. A holder publishes what a lost chain leaves,
+    /// so its topic stays open for the winning one.
+    held: bool,
     /// The check of a bucket that holds job families, after the one of the document outbox.
     families: Option<FamilyBlockerOperation>,
     stage: DrainStage,
@@ -378,6 +383,9 @@ impl Operation for DrainStepOperation {
                     debug!(error = %error, "Transition drain could not close the write fence");
                     return Ok(Next::Done(StepPlan::Pending));
                 }
+                if self.held {
+                    return Ok(self.blocker());
+                }
                 self.stage = DrainStage::Topic;
                 let topic = shard_topic_id(self.realm_id, &self.placement);
                 Ok(Next::Call(shard_call(ShardNetEffect::Close(topic))))
@@ -398,10 +406,7 @@ impl Operation for DrainStepOperation {
                         });
                     }
                 }
-                self.stage = DrainStage::Blocker;
-                let closed = self.closed.unwrap_or_default();
-                let blocker = DrainBlockerOperation::new(&self.placement, closed);
-                Ok(Next::Call(IoCall::child(blocker)))
+                Ok(self.blocker())
             }
             DrainStage::Blocker => {
                 let blocker = match result.child::<Option<DrainBlocker>, IoError>()? {
@@ -446,9 +451,19 @@ impl DrainStepOperation {
             placement: *placement,
             local,
             closed: bucket.map(|bucket| bucket.predecessor_epoch),
+            held: false,
             families: None,
             stage: DrainStage::Close,
         }
+    }
+
+    fn blocker(&mut self) -> Next<StepPlan> {
+        self.stage = DrainStage::Blocker;
+        let closed = self.closed.unwrap_or_default();
+        Next::Call(IoCall::child(DrainBlockerOperation::new(
+            &self.placement,
+            closed,
+        )))
     }
 }
 

@@ -242,6 +242,10 @@ docker exec -e ARUNA_OIDC_PASSWORD aruna /run/aruna-doctor create-token \
 Docker Compose setups (built-in HTTPS or behind a reverse proxy), OIDC configuration, storage
 backends, backups, and upgrades.
 
+When something goes wrong, `aruna-doctor sql` answers SQL queries over the database of a stopped node
+or a restored backup, and `aruna-doctor sql-export` writes it to a file for SQLite or PostgreSQL. See
+[Querying the database with SQL](docs/deployment.md#querying-the-database-with-sql).
+
 #### Run a local test realm
 
 On Linux, you can launch a three-node test realm as local processes with a test login server and a

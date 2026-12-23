@@ -5,6 +5,8 @@
 
 pub mod drain;
 pub mod edit;
+#[cfg(test)]
+mod fault_tests;
 pub mod install_graph;
 pub mod refresh;
 pub mod selection;

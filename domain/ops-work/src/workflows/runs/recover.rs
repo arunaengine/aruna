@@ -1,5 +1,5 @@
 //! Ends an attempt whose coordinator broke off, so the next attempt replays its log or the run
-//! becomes unknown, and finds the runs a stop left before their job was queued or attached.
+//! becomes unknown, and finds the runs a stop left without their job or inside a cancel.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -9,6 +9,7 @@ use aruna_core::id::NodeId;
 use aruna_core::jobs::JobRunOutcome;
 use aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE;
 use aruna_core::operation::Operation;
+use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::JobError;
 use aruna_core::structs::execution::workflow_run::{RunState, WorkflowRunRecord};
 use aruna_core::types::Key;
@@ -138,8 +139,8 @@ impl Operation for InterruptRunOperation {
 /// Rows one page of [`UnattachedRunsOperation`] reads.
 const RUN_PAGE: usize = 256;
 
-/// One page of runs a stop left without a job: active, coordinated on this node, not started by
-/// an automation and admitted before `before_ms`. Answers their ids and the next page's cursor.
+/// One page of runs admitted here before `before_ms` that a stop left without a job, automation
+/// runs aside, or inside the cancel of the job named with them, and the next page's cursor.
 #[derive(Debug, PartialEq)]
 pub struct UnattachedRunsOperation {
     local: NodeId,
@@ -158,7 +159,7 @@ impl UnattachedRunsOperation {
 }
 
 impl Operation for UnattachedRunsOperation {
-    type Output = (Vec<Ulid>, Option<Key>);
+    type Output = (Vec<(Ulid, Option<JobId>)>, Option<Key>);
     type Error = CatalogError;
 
     fn first(&mut self) -> Result<Next<Self::Output>, CatalogError> {
@@ -175,13 +176,13 @@ impl Operation for UnattachedRunsOperation {
         let runs = (rows.iter())
             .filter_map(|(_, value)| WorkflowRunRecord::from_bytes(value).ok())
             .filter(|run| {
-                run.node_id == self.local
-                    && run.parent_job_id.is_none()
-                    && !run.state.is_terminal()
-                    && run.automation.is_none()
-                    && run.created_at_ms < self.before_ms
+                let stopped = match run.parent_job_id {
+                    None => !run.state.is_terminal() && run.automation.is_none(),
+                    Some(_) => run.state == RunState::Cancelling,
+                };
+                stopped && run.node_id == self.local && run.created_at_ms < self.before_ms
             })
-            .map(|run| run.run_id)
+            .map(|run| (run.run_id, run.parent_job_id))
             .collect();
         Ok(Next::Done((runs, next)))
     }

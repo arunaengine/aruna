@@ -1071,13 +1071,17 @@ fn rejects_divergent_rebind() {
 fn transition_document() -> (RealmConfigDocument, Ulid) {
     // Four nodes, one replica: every bucket moves to a disjoint holder when
     // the newest map adds a node, which is what a transition is for.
+    moving_document(Some(1))
+}
+
+fn moving_document(replica_count: Option<u32>) -> (RealmConfigDocument, Ulid) {
     let realm_id = RealmId::from_bytes([41; 32]);
     let mut document = RealmConfigDocument::new(realm_id, Vec::new(), 1);
     let strategy_id = Ulid::from_bytes([42; 16]);
     document.strategies.push(PlacementStrategy {
         strategy_id,
         name: "moved".to_string(),
-        replica_count: Some(1),
+        replica_count,
         distinct_locations: false,
         affinity: Vec::new(),
         shard_count: 4,
@@ -1135,6 +1139,94 @@ fn rejects_plan_mismatch() {
         RealmPlacementMutation::StartTransition(successor).validate(&in_flight),
         Err(MutatePlacementError::TransitionInFlight { transition_id })
             if transition_id == plan.transition_id
+    ));
+}
+
+#[tokio::test]
+async fn restart_renews_fences() {
+    let context = memory_context();
+    let actor = actor(RealmId::from_bytes([47; 32]));
+    let nodes = [node(2), node(3)];
+    let seeded = seed_placement_config(&context, &actor, &nodes, None).await;
+    let strategy_id = seeded.default_strategy_id.unwrap();
+    // The map of a realm that only the first `count` nodes have joined.
+    let joined = |count: u8| {
+        let mut document = seeded.clone();
+        let ids: Vec<_> = (1..=count).map(|seed| node(seed).to_string()).collect();
+        document.nodes.retain(|entry| ids.contains(&entry.node_id));
+        RealmPlacementMutation::PublishCandidateMap(document.freeze_map(count.into()))
+    };
+    let first = RealmPlacementMutation::InitializeActivations {
+        strategy_id,
+        candidate_map_epoch: 1,
+    };
+    let mut config = seeded.clone();
+    for mutation in [joined(1), first, joined(2)] {
+        config = mutate(&context, &actor, mutation).await.unwrap();
+    }
+    let plan = plan_transition(&config, transition_request(strategy_id)).unwrap();
+    let start = RealmPlacementMutation::StartTransition(plan.clone());
+    let fence = RealmPlacementMutation::ReportBarrier {
+        transition_id: plan.transition_id,
+        bucket: 0,
+        reported_by: node(1),
+        frontier: vec![1],
+    };
+    // Another node joins while the move is stuck, and the restart still keeps to its target.
+    for mutation in [start, fence, joined(3)] {
+        config = mutate(&context, &actor, mutation).await.unwrap();
+    }
+    assert_eq!(config.placement_transitions[0].barriers.len(), 1);
+
+    let restart = RealmPlacementMutation::RestartTransition(strategy_id);
+    config = mutate(&context, &actor, restart).await.unwrap();
+
+    // The stuck move stays until its buckets have moved, so no node ever sees none running.
+    let stuck = config.transition(&plan.transition_id).unwrap();
+    let mut transitions = config.placement_transitions.iter();
+    let restarted = transitions.find(|other| other.plan.transition_id != plan.transition_id);
+    let restarted = restarted.expect("the restarted move runs beside the stuck one");
+    assert_eq!(config.placement_transitions.len(), 2);
+    assert!(!stuck.is_terminal() && !restarted.is_terminal());
+    assert!(restarted.barriers.is_empty());
+    assert_eq!(restarted.plan.buckets, plan.buckets);
+    assert_eq!(restarted.plan.target_map_epoch, 2);
+
+    let idle = RealmPlacementMutation::RestartTransition(config.family_strategy_id);
+    assert!(matches!(
+        mutate(&context, &actor, idle).await,
+        Err(MutatePlacementError::InvalidInput(reason)) if reason.contains("no running transition")
+    ));
+}
+
+#[test]
+fn restart_skips_moved() {
+    let (mut document, strategy_id) = moving_document(None);
+    let plan = plan_transition(&document, transition_request(strategy_id)).unwrap();
+    let next = Ulid::from_bytes([48; 16]);
+    document
+        .placement_transitions
+        .push(PlacementTransition::new(plan.clone()));
+    let move_shards = |document: &mut RealmConfigDocument, shards: std::ops::Range<u32>| {
+        for entry in &mut document.placement_activations {
+            if entry.strategy_id == strategy_id && shards.contains(&entry.shard) {
+                (entry.candidate_map_epoch, entry.activation_epoch) = (2, 2);
+            }
+        }
+    };
+    move_shards(&mut document, 0..1);
+    let restarted = restart_plan(&document, strategy_id, next, node(2), 9).unwrap();
+    assert_eq!(restarted.transition_id, next);
+    assert_eq!(restarted.buckets, plan.buckets[1..]);
+    assert_eq!(
+        (restarted.created_by, restarted.created_at_ms),
+        (node(2), 9)
+    );
+
+    move_shards(&mut document, 1..4);
+    assert!(matches!(
+        restart_plan(&document, strategy_id, next, node(2), 9),
+        Err(MutatePlacementError::InvalidInput(reason)) if reason.contains("no bucket left")
     ));
 }
 

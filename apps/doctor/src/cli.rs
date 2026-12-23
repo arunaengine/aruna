@@ -43,6 +43,28 @@ pub enum Commands {
         #[command(subcommand)]
         command: ExploreCommands,
     },
+    /// Answer SQL queries over the database of a stopped node or a restored backup. It only
+    /// reads, and shows no secret. Without QUERY it reads one query per line and lists the tables.
+    Sql {
+        database_path: String,
+        /// SQLite query, for example "SELECT * FROM queues".
+        query: Option<String>,
+        /// The text table cuts long cells; JSON and CSV keep them whole.
+        #[arg(long, value_enum, default_value_t = SqlFormat::Table)]
+        format: SqlFormat,
+    },
+    /// Write the tables of `sql` to a new file: a `.sql` script that SQLite and PostgreSQL read,
+    /// or an SQLite database (`.db`, `.sqlite`, `.sqlite3`). It holds no secret.
+    SqlExport {
+        database_path: String,
+        target_path: String,
+        /// Table or view to write; repeat it for more. Without it all tables are written.
+        #[arg(long = "table")]
+        tables: Vec<String>,
+        /// Replace an existing target file.
+        #[arg(long)]
+        overwrite: bool,
+    },
     Topics {
         #[command(subcommand)]
         command: TopicsCommands,
@@ -184,6 +206,13 @@ pub enum RawFormat {
     Sqlite,
     /// One JSON object for each row, with keys and values in hex.
     JsonLines,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum SqlFormat {
+    Table,
+    Json,
+    Csv,
 }
 
 #[derive(Subcommand, Debug)]

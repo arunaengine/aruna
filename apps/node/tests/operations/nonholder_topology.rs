@@ -71,7 +71,7 @@ const MANAGEMENT_NODES: usize = 5;
 const USER_NODES: usize = 1;
 const REPLICATION_FACTOR: u32 = 3;
 
-fn execution_spec(seed: u8) -> ExecutionSpec {
+pub fn execution_spec(seed: u8) -> ExecutionSpec {
     ExecutionSpec {
         group_id: Ulid::from_bytes([seed; 16]),
         name: None,
@@ -211,7 +211,7 @@ async fn record_routes_owner() -> TestResult<()> {
 }
 
 /// Submits one execution through `context`, as the API routes do.
-async fn submit_external_job(
+pub async fn submit_external_job(
     context: &aruna_runner::driver::DriverContext,
     submission: ExternalSubmission,
 ) -> Result<AcceptedSubmission, SubmitJobError> {

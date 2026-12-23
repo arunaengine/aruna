@@ -2,6 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::time::Duration;
+
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, JobRecordFrame, NetEffect};
 use aruna_core::errors::StorageError;
@@ -28,6 +30,7 @@ use super::LifecycleError;
 use super::admit::forwarded::GroupWriteOperation;
 use super::alias::AliasFamilyOperation;
 use super::family_reads::{FamilyProjectionOperation, FamilyView};
+use super::outbox::schedule_outbox_drain;
 use super::routing::decidable;
 use super::updates::{PublishTerminalOperation, SETTLE_RETRY_AFTER, schedule_terminal_settle};
 use crate::jobs::records::RecordStoreError;
@@ -363,7 +366,12 @@ impl Operation for PublishCancelOperation {
                     ));
                 }
                 debug!(job_id = %self.spec.job_id, "Job cancellation published");
-                Ok(Next::Done(()))
+                // A drained outbox has no timer, so the cancel wakes it to reach other holders.
+                let wake = effect_call(schedule_outbox_drain(Duration::ZERO));
+                Ok(Next::Then {
+                    output: (),
+                    calls: vec![wake],
+                })
             }
         }
     }
@@ -813,8 +821,6 @@ fn unavailable(reason: impl std::fmt::Display) -> JobRouteError {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     use crate::jobs::records::project::ProjectedFamily;
     use crate::jobs::records::reduce::reduce_family;
@@ -963,6 +969,33 @@ mod tests {
         assert!(
             matches!(refused, Err(IoError::Unexpected { .. })),
             "{refused:?}"
+        );
+    }
+
+    // A signed cancel is only a row of this node's outbox. Its timer stopped once it was drained,
+    // so without a wake the other holders would not hear of the cancel and could launch the job.
+    #[test]
+    fn publish_wakes_outbox() {
+        let family = Family::new([1; 32]);
+        let spec = family.spec();
+        let cancel = JobFamilyRecord::Cancel(family.cancel(&spec));
+        let auth = crate::tests::records::user_auth();
+        let authority = CancelAuthority::Submitter;
+        let mut publish = PublishCancelOperation::new(spec, &auth, authority, serving(), 5);
+        publish.step = PublishStep::Append;
+        let appended = AppendOutcome {
+            key: family.sign(&family.holder, cancel).key(),
+            digest: [0; 32],
+            admission: Admission::Authentic,
+            admitted: 1,
+            deferred: false,
+        };
+        assert_eq!(
+            publish.next(child(Ok::<_, RecordStoreError>(appended))),
+            Ok(Next::Then {
+                output: (),
+                calls: vec![effect_call(schedule_outbox_drain(Duration::ZERO))],
+            })
         );
     }
 

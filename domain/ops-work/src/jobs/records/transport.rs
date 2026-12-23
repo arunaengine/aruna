@@ -138,8 +138,10 @@ impl Operation for ServeRecordOperation {
                 }),
             },
             ServeStep::Armed => {
+                // Left unacknowledged, the publisher retries and the retry arms it again.
                 if let Err(error) = result.child::<(), LifecycleError>()? {
                     warn!(error = %error, "Witness deadline was not armed");
+                    return self.fail(ServeError::Unavailable);
                 }
                 self.settle()
             }
@@ -402,10 +404,11 @@ impl ServeRecordOperation {
 
     fn appended(&mut self, outcome: AppendOutcome) -> ServeNext {
         let authentic = matches!(outcome.admission, Admission::Authentic);
-        // A question to the former holder may have stored a claim before, without a witness round.
-        let asked = self.handover && matches!(outcome.admission, Admission::Duplicate);
+        // The record may be stored without its witness round: by a question to a former holder,
+        // or by an earlier publish whose deadline was not armed.
+        let again = matches!(outcome.admission, Admission::Duplicate);
         self.accepted()?.admission = outcome.admission;
-        if asked {
+        if again {
             return self.notified();
         }
         if !authentic {
@@ -840,9 +843,9 @@ mod pure_tests {
         assert!(!answer(&kept, Some(CUTOVER), false));
     }
 
-    // A handed over claim that an earlier question stored here still gets its witness round.
+    // A claim stored here before still gets its witness round, and is not confirmed without one.
     #[test]
-    fn asked_claim_rearmed() {
+    fn stored_claim_rearmed() {
         let family = Family::new([26u8; 32]);
         let settled = |handover| {
             let mut serve =
@@ -867,10 +870,18 @@ mod pure_tests {
                 deferred: false,
             };
             serve.appended(outcome).expect("the claim is settled");
-            serve.step
+            assert_eq!(serve.step, ServeStep::Armed);
+            serve
         };
-        assert_eq!(settled(true), ServeStep::Armed);
-        assert_eq!(settled(false), ServeStep::Cancels);
+        for handover in [true, false] {
+            let armed = child(Ok::<_, LifecycleError>(()));
+            assert!(is_child(&settled(handover).next(armed).unwrap()));
+            let failed = child(Err::<(), _>(LifecycleError::NotHolder));
+            assert_eq!(
+                settled(handover).next(failed).unwrap(),
+                Next::Done(MetadataTransportMessage::ForwardedWriteUnavailable)
+            );
+        }
     }
 
     // A deleted group refuses the record, while other store failures stay retryable.
@@ -969,6 +980,7 @@ mod pure_tests {
                     admitted: 0,
                     deferred: false,
                 })),
+                ServeStep::Armed => child(Ok::<_, LifecycleError>(())),
                 ServeStep::BoundSpec { .. } => {
                     child(Ok::<_, FamilyReadError>(Vec::<JobRecordEnvelope>::new()))
                 }

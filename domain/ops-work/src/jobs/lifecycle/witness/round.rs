@@ -145,7 +145,7 @@ enum RoundStep {
     ReceiptStored,
     /// A deferred target is screened before its launch goes out again.
     Ready,
-    /// The closure of a deferred launch, before a new launch is planned.
+    /// The closure of a deferred or orphaned launch, before a new launch is planned.
     Gate(Ulid),
     AmendRead,
     /// The explain row is written; the round looks again after this many milliseconds.
@@ -585,6 +585,13 @@ impl WitnessRoundOperation {
             let close = CloseLaunchesOperation::new(self.family, records, serving);
             return self.call(RoundStep::Closures, IoCall::child(close));
         }
+        // Its scheduler no longer holds the family and never asks the target again, so this
+        // witness does before it plans a launch that may run beside it.
+        if let Some(launch_id) = orphaned_launch(facts) {
+            let records = facts.records.clone();
+            let close = CloseLaunchesOperation::new(self.family, records, serving);
+            return self.call(RoundStep::Gate(launch_id), IoCall::child(close));
+        }
         facts.sequence = sequence;
         facts.overlapping = !mine.is_empty();
         let spec = facts.spec.as_ref().ok_or(IoError::Unfinished)?;
@@ -605,11 +612,14 @@ impl WitnessRoundOperation {
         }
     }
 
-    /// Plans anew once the target confirmed it never accepted the deferred launch.
+    /// Plans anew once the target confirmed it never accepted the open launch.
     fn gated(&mut self, launch_id: Ulid, result: IoResult) -> RoundNext {
         let base_ms = self.base_ms()?;
         match result.child::<BTreeSet<Ulid>, LifecycleError>()? {
-            Ok(closed) if closed.contains(&launch_id) => self.plan_new(),
+            Ok(closed) if closed.contains(&launch_id) => {
+                self.facts()?.not_run.launches.extend(closed);
+                self.plan_new()
+            }
             Ok(_) => retry(base_ms),
             Err(error) => {
                 warn!(error = %error, "Launch closures could not be read");
@@ -1127,6 +1137,18 @@ fn own_launches(
             _ => None,
         })
         .collect()
+}
+
+/// A launch without a receipt or a closure whose scheduler is no holder any more.
+fn orphaned_launch(facts: &RoundFacts) -> Option<Ulid> {
+    facts.records.iter().find_map(|envelope| {
+        let JobFamilyRecord::Launch(launch) = &envelope.record else {
+            return None;
+        };
+        let open = !received(&facts.records, launch.launch_id)
+            && !facts.not_run.launches.contains(&launch.launch_id);
+        (open && !facts.view.holds(launch.scheduler_node_id)).then_some(launch.launch_id)
+    })
 }
 
 /// The candidate map epoch this witness observed, recorded as audit evidence

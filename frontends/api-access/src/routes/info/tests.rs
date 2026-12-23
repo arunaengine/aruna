@@ -1029,6 +1029,9 @@ async fn placement_rejects_invalid() {
             strategy_id: missing.to_string(),
             group_id: None,
         },
+        RealmPlacementRequest::RestartTransition {
+            strategy_id: missing.to_string(),
+        },
     ] {
         assert!(matches!(
             mutate_realm_placement(

@@ -237,8 +237,15 @@ pub(super) async fn write(
 }
 
 pub(super) async fn fixture() -> Fixture {
-    let mut context =
+    let context =
         aruna_runner::testing::test_context(aruna_storage::storage::memory::MemoryStorage::open());
+    let fixture = fixture_over(context);
+    fixture.seed().await;
+    fixture
+}
+
+/// The fixture's users and groups over `context`, which [`Fixture::seed`] stores.
+pub(super) fn fixture_over(mut context: DriverContext) -> Fixture {
     let host = Arc::new(Scripted::default());
     let registry = ExecutorRegistry::new().with_workflow(host.clone());
     context.compute_handle = Some(Arc::new(registry));
@@ -252,53 +259,6 @@ pub(super) async fn fixture() -> Fixture {
     };
     let (alice, bob, stranger) = (user(1), user(2), user(9));
     let (group_a, group_b) = (Ulid::from_bytes([10; 16]), Ulid::from_bytes([11; 16]));
-    let actor = Actor {
-        node_id: node,
-        user_id: alice.user_id,
-        realm_id,
-    };
-    let realm_auth = RealmAuthorizationDocument::default_realm_doc(realm_id);
-    write(
-        &context,
-        AUTH_KEYSPACE,
-        realm_id.as_bytes().to_vec(),
-        realm_auth.to_bytes(&actor).unwrap(),
-    )
-    .await;
-    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
-    config.ensure_node(node, RealmNodeKind::Server);
-    write(
-        &context,
-        REALM_CONFIG_KEYSPACE,
-        realm_id.as_bytes().to_vec(),
-        config.to_bytes(&actor).unwrap(),
-    )
-    .await;
-    for (group_id, owner) in [(group_a, &alice), (group_b, &bob)] {
-        let roles =
-            GroupAuthorizationDocument::default_group_doc(owner.user_id, realm_id, group_id);
-        let group = Group {
-            display_name: "workflows".into(),
-            group_id,
-            realm_id,
-            roles: roles.roles.keys().copied().collect(),
-            owner: owner.user_id,
-        };
-        write(
-            &context,
-            AUTH_KEYSPACE,
-            group_id.to_bytes().to_vec(),
-            roles.to_bytes(&actor).unwrap(),
-        )
-        .await;
-        write(
-            &context,
-            GROUP_KEYSPACE,
-            group_id.to_bytes().to_vec(),
-            group.to_bytes(&actor).unwrap(),
-        )
-        .await;
-    }
     Fixture {
         context,
         host,
@@ -334,6 +294,57 @@ pub(super) fn new_workflow(group_id: Ulid, name: &str, source: SourceInput) -> N
 }
 
 impl Fixture {
+    pub(super) async fn seed(&self) {
+        let (context, realm_id) = (&self.context, self.alice.realm_id);
+        let actor = Actor {
+            node_id: self.node,
+            user_id: self.alice.user_id,
+            realm_id,
+        };
+        let realm_auth = RealmAuthorizationDocument::default_realm_doc(realm_id);
+        write(
+            context,
+            AUTH_KEYSPACE,
+            realm_id.as_bytes().to_vec(),
+            realm_auth.to_bytes(&actor).unwrap(),
+        )
+        .await;
+        let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+        config.ensure_node(self.node, RealmNodeKind::Server);
+        write(
+            context,
+            REALM_CONFIG_KEYSPACE,
+            realm_id.as_bytes().to_vec(),
+            config.to_bytes(&actor).unwrap(),
+        )
+        .await;
+        for (group_id, owner) in [(self.group_a, &self.alice), (self.group_b, &self.bob)] {
+            let roles =
+                GroupAuthorizationDocument::default_group_doc(owner.user_id, realm_id, group_id);
+            let group = Group {
+                display_name: "workflows".into(),
+                group_id,
+                realm_id,
+                roles: roles.roles.keys().copied().collect(),
+                owner: owner.user_id,
+            };
+            write(
+                context,
+                AUTH_KEYSPACE,
+                group_id.to_bytes().to_vec(),
+                roles.to_bytes(&actor).unwrap(),
+            )
+            .await;
+            write(
+                context,
+                GROUP_KEYSPACE,
+                group_id.to_bytes().to_vec(),
+                group.to_bytes(&actor).unwrap(),
+            )
+            .await;
+        }
+    }
+
     pub(super) async fn create(
         &self,
         auth: &AuthContext,

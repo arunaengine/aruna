@@ -9,11 +9,12 @@ use aruna_core::metadata::protocol::MetadataTransportMessage;
 use aruna_core::structs::execution::job::family::{
     JobRecordEnvelope, JobRecordKind, PhysicalExecutionState,
 };
-use aruna_core::structs::execution::job::identity::JobState;
+use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::record_keys::handover_key;
 use aruna_core::structs::execution::job::record_rows::from_bytes;
 use aruna_core::types::Key;
 
+use super::admission::admit;
 use super::terminal::node_context;
 use super::{cancel_family, family_status};
 use crate::jobs::lifecycle::handover::QueueFamiliesOperation;
@@ -60,9 +61,9 @@ async fn append(ctx: &DriverContext, record: &JobRecordEnvelope) {
     assert_eq!(outcome.admission, Admission::Authentic);
 }
 
-/// Node 1 hands the record stored under `key` over to the node of `target`.
+/// Node `sender` hands the record stored under `key` at `source` over to the node of `target`.
 async fn hand_over(
-    source: &DriverContext,
+    (sender, source): (u8, &DriverContext),
     target: &DriverContext,
     family: &Family,
     key: &Key,
@@ -75,7 +76,19 @@ async fn hand_over(
         record: Box::new(JobRecordFrame::new(record).expect("bounded record")),
         attached: Vec::new(),
     };
-    serve_job_record(target, node(1), message).await
+    serve_job_record(target, node(sender), message).await
+}
+
+/// Node `sender` sees the last cutover of `family`, queues all it holds and hands it over.
+async fn move_family(sender: (u8, &DriverContext), target: &DriverContext, family: &Family) {
+    let (seed, source) = sender;
+    store_config(&source.storage_handle, &family.config).await;
+    let queue = QueueFamiliesOperation::new(&family.config, node(seed), 5).expect("a hand over");
+    drive(queue, source).await.expect("the family is queued");
+    let accepted = MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) };
+    for key in queued(source).await {
+        assert_eq!(hand_over(sender, target, family, &key).await, accepted);
+    }
 }
 
 #[tokio::test]
@@ -125,7 +138,7 @@ async fn family_changes_holders() {
     );
     let accepted = MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) };
     for key in &rows {
-        let answer = hand_over(&former, &newcomer, &moved, key).await;
+        let answer = hand_over((1, &former), &newcomer, &moved, key).await;
         assert_eq!(answer, accepted);
     }
 
@@ -152,5 +165,59 @@ async fn family_changes_holders() {
     );
     if let Some(net) = &newcomer.net_handle {
         net.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn family_moves_twice() {
+    // Nodes 1 and 2 hold a job that runs on node 4. Node 2 never answers again while the bucket
+    // goes to node 3 and from there to node 5, which node 1 never sent a record to.
+    let realm = || Family::with_local([82u8; 32], Some(node(5)));
+    let before = realm();
+    let run = before.run(1, 0, PhysicalExecutionState::Running);
+    let (_first_dir, first) = context(&before.config, node(1)).await;
+    for record in [&run[0], &run[1], &run[2], &run[3], &run[4], &run[6]] {
+        append(&first, record).await;
+    }
+    let once = realm().moved(&[1, 2], &[3]);
+    let (_second_dir, second) = node_context(&once, &secret(3)).await;
+    move_family((1, &first), &second, &once).await;
+    assert!(queued(&second).await.is_empty(), "a holder relays nothing");
+
+    let mut twice = realm().moved(&[1, 2], &[3]).drained(1).moved(&[3], &[5]);
+    let (_third_dir, third) = node_context(&twice, &secret(5)).await;
+    move_family((3, &second), &third, &twice).await;
+
+    // The last holder knows the alias, the author and the run of a node it never met.
+    let job_id = twice.job_id;
+    let status = family_status(&third, &user_auth(), job_id).await;
+    let status = status.expect("the alias moved twice").expect("a status");
+    assert_eq!(status.job.state, JobState::Running);
+    let specs = LoadFamilyOperation::kind(twice.family(), JobRecordKind::Spec);
+    let specs = drive(specs, &third).await.expect("spec read");
+    assert_eq!(specs, vec![run[0].clone()]);
+
+    // A retry of the keyed request settles on the first job, also after the cancel.
+    twice.holder = secret(5);
+    let retried = JobId::from_bytes([12u8; 16]);
+    let replayed = admit(&third, &twice, retried).await;
+    assert_eq!(replayed.expect("a replay"), (job_id, false));
+    cancel_family(&third, &user_auth(), job_id, None)
+        .await
+        .expect("the alias moved twice")
+        .expect("the cancel is published");
+    let cancels = LoadFamilyOperation::kind(twice.family(), JobRecordKind::Cancel);
+    let cancels = drive(cancels, &third).await.expect("cancel read");
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(cancels[0].published_by, node(5));
+    let status = family_status(&third, &user_auth(), job_id).await;
+    let status = status.expect("known").expect("a status");
+    assert!(status.job.cancel_requested);
+    let replayed = admit(&third, &twice, retried).await;
+    assert_eq!(replayed.expect("a replay"), (job_id, false));
+    for node in [&second, &third] {
+        if let Some(net) = &node.net_handle {
+            net.shutdown().await;
+        }
     }
 }
