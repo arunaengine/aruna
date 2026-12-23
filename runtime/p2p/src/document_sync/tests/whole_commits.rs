@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::packed_events::{
-    append_pack, created, logged, mixed_payloads, packed_topic, refused, registered,
+    append_pack, created, logged, mixed_payloads, packed_topic, refused, registered, row_of,
 };
 use super::publish_runs::{create_shards, numbers, runs_on, shard_topic, upsert};
 use super::*;
@@ -423,11 +423,7 @@ async fn stopped_mixed_whole() {
         for _ in 0..3 {
             let covers = cursor_covers(&storage, &service, topic_id).await;
             for event in &good {
-                let (space, key) = (
-                    event.target().storage_keyspace(),
-                    event.target().storage_key(),
-                );
-                let row = read_storage_value(&storage, space, key).await;
+                let row = row_of(&storage, event).await;
                 assert_eq!(row.is_some(), covers, "the rows of {:?}", event.target());
             }
             let evidence = if covers { vec![1, 2] } else { Vec::new() };

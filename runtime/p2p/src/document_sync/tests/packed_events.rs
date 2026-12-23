@@ -9,6 +9,7 @@ use ::irokle::sync::SyncMessage;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::metadata::MetadataBatchSource;
+use aruna_core::storage_entries::logged_event_key;
 use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::testing::batch_payload;
 use aruna_core::types::Value;
@@ -195,12 +196,17 @@ async fn packed_node(seed: u8, peers: &[NodeId]) -> (DocumentSyncService, Storag
     (service, storage)
 }
 
-async fn row_of(storage: &StorageHandle, event: &DocumentEvent) -> Option<Value> {
-    let (space, key) = (
-        event.target().storage_keyspace(),
-        event.target().storage_key(),
-    );
-    read_storage_value(storage, space, key).await
+/// The stored row of `event`; a create is in the one row its document has for it.
+pub(super) async fn row_of(storage: &StorageHandle, event: &DocumentEvent) -> Option<Value> {
+    let key = match event {
+        DocumentEvent::Upsert {
+            target: DocumentTarget::MetadataCreateEvent { .. },
+            bytes,
+            ..
+        } => logged_event_key(&postcard::from_bytes(bytes).expect("the record decodes")),
+        _ => event.target().storage_key(),
+    };
+    read_storage_value(storage, event.target().storage_keyspace(), key).await
 }
 
 /// The positions of the refused documents with the sequence of their events.
