@@ -9,14 +9,14 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageError;
 use aruna_core::events::Event;
 use aruna_core::keyspaces::{LINK_CHANGE_KEYSPACE, LINK_QUEUE_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::holds_placement;
 use aruna_core::repository::link::{
     LinkFailure, LinkQueueEntry, LinkReview, LinkStatus, PushOutcome, REVIEW_POLL_MS, RemoteState,
     RepositoryLink, link_change_document, schedule_drain,
 };
 use aruna_core::repository::remote::NodeScope;
-use aruna_core::rows::PrefixPages;
+use aruna_core::rows::{PrefixPages, SettleRowsOperation};
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::ExportRoCrateSpec;
 use aruna_core::structs::execution::job::local::JobRecord;
@@ -194,7 +194,7 @@ impl Operation for DrainLinksOperation {
                 self.advance()
             }
             DrainStep::Removed => {
-                result.done()?;
+                result.child::<(), IoError>()??;
                 self.advance()
             }
             DrainStep::Check(link_id, queued) => {
@@ -252,8 +252,8 @@ impl DrainLinksOperation {
             let Some((link_id, entry)) = parsed else {
                 warn!(key = ?key.to_vec(), "Deleting malformed link queue entry");
                 self.step = DrainStep::Removed;
-                let row = (LINK_QUEUE_KEYSPACE, key);
-                return Ok(Next::Call(IoCall::Delete(vec![row])));
+                let remove = SettleRowsOperation::delete(LINK_QUEUE_KEYSPACE, key, value);
+                return Ok(Next::Call(remove.into_call()));
             };
             if entry.due_at_ms > now {
                 self.next_due = min_due_at(self.next_due, entry.due_at_ms);
