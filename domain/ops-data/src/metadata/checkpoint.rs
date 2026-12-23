@@ -59,12 +59,7 @@ impl CheckpointOperation {
         let Some((node_id, position)) = self.origin else {
             return Ok(Next::Done(()));
         };
-        let origins = self.record.holder_node_ids.len() as u64;
-        let share = (
-            u64::from(EVENT_LIMIT - 1) / origins,
-            RAW_BYTES_LIMIT / origins,
-        );
-        if !due(used, share, position == 0) {
+        if !fills_window(&self.record, used, position) {
             return Ok(Next::Done(()));
         }
         let update = UpdateDocumentOperation::new(UpdateDocumentConfig {
@@ -75,7 +70,7 @@ impl CheckpointOperation {
             },
             group_id: self.record.group_id,
             document_id: self.record.document_id,
-            public: self.record.public,
+            public: None,
             mutation: UpdateDocumentMutation::Checkpoint,
             expected_revision: None,
         });
@@ -85,6 +80,21 @@ impl CheckpointOperation {
             self.local_node,
         ))))
     }
+}
+
+/// Whether the origin at `position` checkpoints a document once `used` events and bytes of one
+/// origin are in its window.
+pub(crate) fn fills_window(
+    record: &MetadataRegistryRecord,
+    used: (u64, u64),
+    position: usize,
+) -> bool {
+    let origins = record.holder_node_ids.len() as u64;
+    let share = (
+        u64::from(EVENT_LIMIT - 1) / origins,
+        RAW_BYTES_LIMIT / origins,
+    );
+    due(used, share, position == 0)
 }
 
 impl Operation for CheckpointOperation {

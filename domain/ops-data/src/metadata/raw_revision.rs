@@ -35,6 +35,14 @@ pub struct RawEventPlan {
     state: RawRevisionState,
 }
 
+impl RawStateCache {
+    /// The state of a document as it was read.
+    pub(super) fn of(state: Option<RawRevisionState>) -> Self {
+        let loaded = true;
+        Self { loaded, state }
+    }
+}
+
 impl RawEventPlan {
     pub fn cache(&self, cache: &mut RawStateCache) {
         cache.loaded = true;
@@ -151,12 +159,7 @@ impl Operation for PrepareMergedOperation {
             let state = self.cache.state.clone();
             return self.merged(state);
         }
-        // Only an invalid render is shown beside the revision before it.
-        let document_id = self.event.record.document_id;
-        let read = match self.findings {
-            0 => RawStateOperation::merged(document_id),
-            _ => RawStateOperation::new(document_id),
-        };
+        let read = RawStateOperation::new(self.event.record.document_id);
         Ok(Next::Call(IoCall::child(read)))
     }
 
@@ -392,18 +395,12 @@ pub(crate) mod tests {
     #[test]
     fn merge_reads_state() {
         let event = test_event(Ulid::from_parts(5, 1), 5);
-        let document_id = event.record.document_id;
-        // An invalid render keeps the revision before it, which only the create may still tell.
-        for (findings, read) in [
-            (0, RawStateOperation::merged(document_id)),
-            (2, RawStateOperation::new(document_id)),
-        ] {
-            let render = (render(), findings);
-            let mut prepare =
-                PrepareMergedOperation::new(event.clone(), render, RawStateCache::default());
-            assert_eq!(prepare.first(), Ok(Next::Call(IoCall::child(read))));
-            let plan = planned(prepare.next(state_read(None)));
-            assert!(plan.state.merged);
-        }
+        // The state before the merge, which only the create may still tell.
+        let read = RawStateOperation::new(event.record.document_id);
+        let mut prepare =
+            PrepareMergedOperation::new(event, (render(), 0), RawStateCache::default());
+        assert_eq!(prepare.first(), Ok(Next::Call(IoCall::child(read))));
+        let plan = planned(prepare.next(state_read(None)));
+        assert!(plan.state.merged);
     }
 }

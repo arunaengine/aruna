@@ -72,6 +72,8 @@ pub struct RawViewOperation {
     with_status: bool,
     status: Option<MaterializationStatusRecord>,
     events: Option<RawEventsOperation>,
+    /// The newest event the view shows.
+    until: Option<Ulid>,
     step: ViewStep,
     log_empty: bool,
 }
@@ -86,6 +88,7 @@ impl RawViewOperation {
             with_status,
             status: None,
             events: None,
+            until: None,
             step: ViewStep::Document,
             log_empty: false,
         }
@@ -146,7 +149,8 @@ impl RawViewOperation {
             return self.done(state.revision);
         }
         let budget = RawLoadBudget::default();
-        let mut events = RawEventsOperation::new(self.document_id, None, None, self.txn_id, budget);
+        let mut events =
+            RawEventsOperation::new(self.document_id, None, self.until, self.txn_id, budget);
         let turn = events.first()?;
         self.events = Some(events);
         self.step = ViewStep::Events;
@@ -214,6 +218,14 @@ impl RawDisplayOperation {
         Self {
             view: RawViewOperation::new(document_id, None, true),
         }
+    }
+
+    /// Shows no event after the one `record` names, since its readers may not be those of a
+    /// later one.
+    pub fn of_record(record: &MetadataRegistryRecord) -> Self {
+        let mut display = Self::new(record.document_id);
+        display.view.until = Some(record.last_event_id);
+        display
     }
 
     /// Whether the replay found no event at all: this node holds no copy of the document.
@@ -316,7 +328,8 @@ impl Operation for RawStateOperation {
         let value = result.value()?;
         if self.create {
             let create = decode::<MetadataEventRecord>(value)?;
-            let state = create.as_ref().map(created_raw_state).transpose()?;
+            // A create with a broken text never leaves a state.
+            let state = create.and_then(|create| created_raw_state(&create).ok());
             return Ok(Next::Done(state));
         }
         if value.is_none() && !self.only_merged {
@@ -622,6 +635,10 @@ mod call_tests {
             Ok(Next::Done(Some(expected)))
         );
         assert_eq!(reading().next(value(None)), Ok(Next::Done(None)));
+        let mut broken = create;
+        let jsonld = "{\"@graph\": 7}".to_string();
+        broken.payload = aruna_core::metadata::MetadataEventPayload::RoCrate { jsonld };
+        assert_eq!(reading().next(value(bytes(&broken))), Ok(Next::Done(None)));
     }
 
     #[test]

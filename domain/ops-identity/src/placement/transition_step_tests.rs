@@ -129,9 +129,9 @@ fn local_eviction(net_handle: &NetHandle, placement: PlacementRef) -> irokle::To
             actor_id: irokle::actor_id_for(topic_id, author),
             author,
             actor_seq: 2,
-            payload: irokle::TopicPayload::Event(
-                irokle::EventEnvelope::encode_event(&event).expect("the event encodes"),
-            ),
+            payload: irokle::TopicPayload::Event(aruna_core::document::DocumentBatch::single(
+                &event,
+            )),
         }],
     }
 }
@@ -1090,16 +1090,13 @@ impl Holder {
         let ops = irokle::oplog::topological(node.storage(), &topic).unwrap();
         (ops.iter())
             .filter_map(|op| match &op.signed.body.payload {
-                irokle::TopicPayload::Event(event) => event
-                    .decode_event::<aruna_core::document::DocumentEvent>()
-                    .ok(),
+                irokle::TopicPayload::Event(event) => {
+                    aruna_core::document::DocumentBatch::read(event).ok()
+                }
                 _ => None,
             })
-            .map(|event| match event {
-                aruna_core::document::DocumentEvent::Delete { event_id, .. }
-                | aruna_core::document::DocumentEvent::Upsert { event_id, .. } => event_id,
-                aruna_core::document::DocumentEvent::AdminOperation { event, .. } => event.event_id,
-            })
+            .flat_map(|batch| batch.events().collect::<Vec<_>>())
+            .map(|(_, event)| event.event_id())
             .collect()
     }
 }

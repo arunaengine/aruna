@@ -99,7 +99,7 @@ fn config(
         actor,
         group_id: record.group_id,
         document_id: record.document_id,
-        public: true,
+        public: Some(true),
         mutation,
         expected_revision: None,
     }
@@ -348,6 +348,53 @@ fn update_plans_outside() {
             ],
         })
     );
+}
+
+// The row holds back the readers of the newest event until its graph is there. An update that
+// names no visibility keeps what the event says and holds its own readers back too.
+#[test]
+fn waiting_readers_kept() {
+    let mut stored = record(&actor());
+    for (newest, asked, kept) in [
+        (true, None, true),
+        (false, None, false),
+        (true, Some(false), false),
+        (false, Some(true), true),
+    ] {
+        let mut update = commit(&stored, replace(&stored, "Readers"));
+        update.config.public = asked;
+        update.first().unwrap();
+        let mut turn = update.next(IoResult::Values(vec![encoded(&stored)]));
+        if asked.is_none() {
+            let reads = logged_event_reads(stored.document_id, stored.last_event_id);
+            assert_eq!(turn, Ok(Next::Call(IoCall::Read(reads.to_vec()))));
+            let mut event = create_event(&stored);
+            event.record.public = newest;
+            turn = update.next(IoResult::Values(vec![None, encoded(&event)]));
+        }
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
+        update.next(page(Vec::new(), None)).unwrap();
+        update.next(IoResult::Values(sidecars(&stored))).unwrap();
+        let rows = written(update.next(sizes()));
+        let event: MetadataEventRecord =
+            postcard::from_bytes(values_in(&rows, EVENT_LOG_KEYSPACE)[0]).unwrap();
+        assert_eq!(event.record.public, kept, "{newest}, {asked:?}");
+        for space in [METADATA_INDEX_KEYSPACE, DOCUMENT_INDEX_KEYSPACE] {
+            let row: MetadataRegistryRecord =
+                postcard::from_bytes(values_in(&rows, space)[0]).unwrap();
+            assert!(!row.public, "{space} opened before the graph changed");
+            assert_eq!(row.last_event_id, event.event_id);
+        }
+    }
+
+    // Fewer readers count at once.
+    stored.public = true;
+    let mut update = commit(&stored, replace(&stored, "Closed"));
+    update.config.public = Some(false);
+    let rows = written(commit_rows(&mut update, &stored));
+    let row = values_in(&rows, DOCUMENT_INDEX_KEYSPACE)[0];
+    let row: MetadataRegistryRecord = postcard::from_bytes(row).unwrap();
+    assert!(!row.public);
 }
 
 #[test]

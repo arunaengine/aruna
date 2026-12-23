@@ -26,7 +26,7 @@ use aruna_core::storage_entries::{
 };
 use aruna_core::structs::storage::data::link::{DataLink, LinkPosting, document_key};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
-use aruna_core::types::Key;
+use aruna_core::types::{Key, Value};
 use byteview::ByteView;
 use thiserror::Error;
 use ulid::Ulid;
@@ -368,6 +368,14 @@ pub(super) fn listed_postings(document_id: Ulid, row: &[u8]) -> impl Iterator<It
     (postings.iter()).map(move |posting| group_key(posting, document_id))
 }
 
+/// The index rows a list row of the document names, and the list row itself.
+pub(super) fn listed_rows(document_id: Ulid, (key, row): (Key, Value)) -> Vec<(&'static str, Key)> {
+    let postings = listed_postings(document_id, &row);
+    let mut rows: Vec<_> = (postings.map(|key| (IRI_INDEX_KEYSPACE, Key::from(key)))).collect();
+    rows.push((DOCUMENT_IRI_KEYSPACE, key));
+    rows
+}
+
 /// The rows that list the postings `keys` of the document.
 fn list_rows(document_id: Ulid, keys: &[Key]) -> Vec<(&'static str, ByteView, ByteView)> {
     let rows = (0u32..).zip(keys.chunks(LIST_POSTINGS));
@@ -402,23 +410,32 @@ impl Operation for IriRowsOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<LinkRows>, MetadataIriError> {
-        for (key, row) in self.lists.take(result)? {
-            let postings = listed_postings(self.document_id, &row);
-            (self.existing).extend(postings.map(|key| (IRI_INDEX_KEYSPACE, key.into())));
-            self.existing.push((DOCUMENT_IRI_KEYSPACE, key));
+        for row in self.lists.take(result)? {
+            (self.existing).extend(listed_rows(self.document_id, row));
         }
         if !self.lists.done() {
             return Ok(Next::Call(self.lists.call()));
         }
-        let index = (self.records.iter()).map(iri_reference_entry);
-        let mut writes = index.collect::<Result<Vec<_>, _>>()?;
-        let keys: Vec<Key> = writes.iter().map(|(_, key, _)| key.clone()).collect();
-        writes.extend(list_rows(self.document_id, &keys));
-        let written: HashSet<_> = writes.iter().map(|(space, key, _)| (*space, key)).collect();
-        let mut deletes = std::mem::take(&mut self.existing);
-        deletes.retain(|(space, key)| !written.contains(&(*space, key)));
-        Ok(Next::Done(LinkRows { writes, deletes }))
+        let existing = std::mem::take(&mut self.existing);
+        let rows = iri_rows(self.document_id, &self.records, existing)?;
+        Ok(Next::Done(rows))
     }
+}
+
+/// The rows that replace the `existing` index and list rows of a document by `records`.
+pub(super) fn iri_rows(
+    document_id: Ulid,
+    records: &[IriIndexRecord],
+    existing: Vec<(&'static str, Key)>,
+) -> Result<LinkRows, ConversionError> {
+    let index = records.iter().map(iri_reference_entry);
+    let mut writes = index.collect::<Result<Vec<_>, _>>()?;
+    let keys: Vec<Key> = writes.iter().map(|(_, key, _)| key.clone()).collect();
+    writes.extend(list_rows(document_id, &keys));
+    let written: HashSet<_> = writes.iter().map(|(space, key, _)| (*space, key)).collect();
+    let mut deletes = existing;
+    deletes.retain(|(space, key)| !written.contains(&(*space, key)));
+    Ok(LinkRows { writes, deletes })
 }
 
 impl IriRowsOperation {

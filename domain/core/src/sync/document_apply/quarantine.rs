@@ -91,6 +91,7 @@ pub fn quarantine_entries(
                     topic_id = %rejection.identity.topic,
                     actor_id = %rejection.identity.actor,
                     actor_seq = rejection.identity.actor_seq,
+                    position = rejection.identity.position,
                     records = usage.records,
                     bytes = usage.bytes,
                     "Holding the sync cursor: the quarantine store is at capacity"
@@ -121,7 +122,7 @@ pub(super) fn superseded_by(record: &SyncQuarantineRecord, plan: &SupersededInfo
     };
     earlier.topic == later.topic
         && earlier.actor == later.actor
-        && earlier.actor_seq < later.actor_seq
+        && (earlier.actor_seq, earlier.position) < (later.actor_seq, later.position)
         && target == plan.target
         && !rejected.supersedes(&current)
 }

@@ -201,6 +201,34 @@ pub(crate) fn spawn_stream_dispatch(
     })
 }
 
+/// Hands the topics that syncs of this node fetched events for to the inbound handler, which
+/// applies them as it does pushed ones.
+pub(crate) fn spawn_fetched_dispatch(
+    document_sync: Arc<DocumentSyncService>,
+    inbound_handler: Arc<RwLock<Option<Arc<dyn InboundEventHandler>>>>,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let Some(mut fetched) = document_sync.take_fetched_topics() else {
+            return;
+        };
+        loop {
+            let topics = tokio::select! {
+                _ = shutdown.cancelled() => return,
+                topics = fetched.recv() => topics,
+            };
+            let Some(topics) = topics else {
+                return;
+            };
+            let handler = inbound_handler.read().clone();
+            if let Some(handler) = handler {
+                let topics = topics.into_iter().collect();
+                handler.handle_fetched_topics(topics).await;
+            }
+        }
+    })
+}
+
 /// Runs the endpoint accept loop under its own cancellation token so admission
 /// can stop before the endpoint is torn down.
 pub(crate) fn spawn_accept_loop(

@@ -3,6 +3,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::packed_events::{
+    append_pack, created, logged, mixed_payloads, packed_topic, refused, registered,
+};
 use super::publish_runs::{create_shards, numbers, runs_on, shard_topic, upsert};
 use super::*;
 use ::irokle::storage::TopicView;
@@ -143,6 +146,13 @@ fn stopped_child() {
                 let topics = placed_documents().map(|document| document.topic);
                 let applied = service.reconcile_document_topics(topics).await;
                 assert_eq!(applied.expect("the events apply").targets.len(), 4);
+            }
+            "mixed" => {
+                receive_documents(&service, &real).await;
+                append_pack(&service, packed_topic(4), mixed_payloads(&created(4, 1)));
+                armed.store(true, Ordering::SeqCst);
+                let pass = service.reconcile_document_topics([packed_topic(4)]).await;
+                pass.expect("the pass runs");
             }
             other => panic!("unknown work {other}"),
         }
@@ -398,6 +408,38 @@ async fn stopped_apply_whole() {
             assert!(cursor_covers(&storage, &service, topic_id).await);
         }
         applied[0]
+    })
+    .await;
+}
+
+// A process may stop at any step while one event with good and bad documents applies. The rows, the
+// evidence and the cursor are there together or not at all, and the next pass repeats nothing.
+#[tokio::test]
+async fn stopped_mixed_whole() {
+    stop_everywhere("mixed", async |storage, service| {
+        let topic_id = packed_topic(4);
+        let good = [logged(&created(4, 1)), registered(&created(4, 1))];
+        let mut before = None;
+        for _ in 0..3 {
+            let covers = cursor_covers(&storage, &service, topic_id).await;
+            for event in &good {
+                let (space, key) = (
+                    event.target().storage_keyspace(),
+                    event.target().storage_key(),
+                );
+                let row = read_storage_value(&storage, space, key).await;
+                assert_eq!(row.is_some(), covers, "the rows of {:?}", event.target());
+            }
+            let evidence = if covers { vec![1, 2] } else { Vec::new() };
+            let refused = refused(&storage).await;
+            let positions: Vec<_> = refused.iter().map(|(_, position)| *position).collect();
+            assert_eq!(positions, evidence);
+            before.get_or_insert(covers);
+            let pass = service.reconcile_document_topics([topic_id]).await;
+            pass.expect("the next pass succeeds");
+        }
+        assert!(cursor_covers(&storage, &service, topic_id).await);
+        before == Some(true)
     })
     .await;
 }

@@ -1,26 +1,32 @@
-//! Runs one materialization job against the graph, and the older-job wait before it.
+//! Runs one materialization job against the graph or prepares it for a staged commit, and the
+//! older-job wait before it.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::data_links::LinkRows;
-use super::super::iri_index::{MetadataIriError, ProjectRowsOperation};
+use super::super::data_links::{LinkRows, link_rows, project_links};
+use super::super::iri_index::{
+    MetadataIriError, ProjectRowsOperation, iri_rows, project_iri_references,
+};
+use super::super::profile::rules::submission_profile_tag;
 use super::super::profile::validation::{
     MetadataProfilePreview, ProfileAssessOperation, render_verdict, violation_count,
 };
-use super::super::raw_events::RawReadError;
+use super::super::raw_events::{RawReadError, RawRevisionState};
 use super::super::raw_revision::{
     PrepareMergedOperation, PrepareRawOperation, RawEventPlan, RawStateCache,
 };
+use super::super::revision_read::RawStateOperation;
 use super::due_scan::{PruneJobsOperation, StaleJob, pruned};
 use super::{
-    CompletedMaterializationJob, GroupJobs, MaterializationJobObsolescence, MaterializationTurn,
-    MetadataMaterializationError, ProcessedMaterializationJob, defer_materialization_job, elapsed,
-    event_policy, graph_call, graph_event, job_obsolescence, logged_event, merges,
+    CompletedMaterializationJob, FinishedMaterializationJob, GroupJobs, JobMode,
+    MaterializationJobObsolescence, MaterializationTurn, MetadataMaterializationError,
+    ProcessedMaterializationJob, defer_materialization_job, elapsed, event_policy, graph_call,
+    graph_event, is_deleted, job_obsolescence, lifecycle_read, logged_event, merges, record_read,
     status_obsoletes_job, unexpected,
 };
-use crate::metadata::checkpoint::{CheckpointError, CheckpointOperation};
-use crate::metadata::graph_deleted::{GraphDeletedError, GraphDeletedOperation};
+use crate::metadata::checkpoint::{CheckpointError, CheckpointOperation, fills_window};
 use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::errors::ConversionError;
 use aruna_core::git::{CaptureMark, GitNode};
 use aruna_core::keyspaces::{MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE};
 use aruna_core::metadata::{
@@ -30,12 +36,15 @@ use aruna_core::metadata::{
     ProfileValidationStatus, deterministic_materialization_actor,
 };
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::rows::values;
 use aruna_core::storage_entries::{
     document_job_key, logged_event_reads, logged_event_value, materialization_job_key,
     profile_validation_entry,
 };
+use aruna_core::structs::storage::data::link::{DataLink, LinkPosting};
+use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use byteview::ByteView;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 use tracing::warn;
 use ulid::Ulid;
@@ -128,9 +137,261 @@ impl OlderJobOperation {
     }
 }
 
-/// Applies one job's event to the graph store, marks its Git snapshot for the capture drain and
-/// projects its IRI and data link rows, all left for the finish transaction to store. An event that
-/// fails is rescheduled or parked; a terminal failure finishes with a failed status.
+/// A job whose graph the commit of its rows stages.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct StagedJob {
+    pub(super) job_key: Vec<u8>,
+    pub(super) job: MetadataMaterializationRecord,
+    pub(super) event: MetadataEventRecord,
+    pub(super) raw: StagedRaw,
+    /// Whether the document has no rows of an earlier graph.
+    pub(super) first: bool,
+    /// The registry row of a document with an earlier revision; readers must not find an older
+    /// one in the cache once the graph is there.
+    pub(super) row: Option<MetadataRegistryRecord>,
+    pub(super) opens: bool,
+    pub(super) captures: bool,
+}
+
+/// The raw state after an event, which for a merge only the merged graph tells.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum StagedRaw {
+    Known {
+        revision: Option<MetadataRawRevision>,
+        state_write: Option<Row>,
+    },
+    /// The state before the merge.
+    Merge(RawStateCache),
+}
+
+type Row = (&'static str, ByteView, ByteView);
+
+/// What the answers to a staged job come to.
+#[derive(Debug, PartialEq)]
+pub(super) enum StagedAnswer {
+    Graph(Box<StagedGraph>),
+    /// The graph was refused, which left nothing behind.
+    Refused(Box<FinishedMaterializationJob>),
+    /// The graph needs calls that its commit must not wait for.
+    Alone(Ulid),
+}
+
+impl StagedJob {
+    /// The changes of the graph, and the questions about what they leave.
+    pub(super) fn changes(&self) -> Vec<MetadataEffect> {
+        let graph_iri = self.event.record.graph_iri.clone();
+        let mut changes = match &self.raw {
+            StagedRaw::Known { .. } => vec![graph_materialization_effect(&self.event)],
+            // A batch carries quads only, so the readers of the event come before it.
+            StagedRaw::Merge(_) => vec![
+                MetadataEffect::SetGraphPolicy {
+                    graph_iri: graph_iri.clone(),
+                    policy: event_policy(&self.event),
+                },
+                graph_materialization_effect(&self.event),
+            ],
+        };
+        if self.renders() {
+            let graph_iri = graph_iri.clone();
+            changes.push(MetadataEffect::ExportRoCrate { graph_iri });
+        }
+        changes.push(MetadataEffect::IriReferences { graph_iri });
+        changes
+    }
+
+    /// How many answers [`Self::changes`] gets, and how many of them are to changes.
+    pub(super) fn asked(&self) -> (usize, usize) {
+        let changes = 1 + usize::from(matches!(self.raw, StagedRaw::Merge(_)));
+        (changes + usize::from(self.renders()) + 1, changes)
+    }
+
+    /// Whether the graph is exported: a merged one is the raw revision, and a Git snapshot of a
+    /// graph without a raw revision holds the export.
+    fn renders(&self) -> bool {
+        match &self.raw {
+            StagedRaw::Known { revision, .. } => self.captures && revision.is_none(),
+            StagedRaw::Merge(_) => true,
+        }
+    }
+
+    /// Takes the answers to [`Self::changes`]. When only a part of them was refused, the rest must
+    /// not be stored, so the job repeats alone.
+    pub(super) fn answered(
+        self,
+        answers: Vec<MetadataEvent>,
+        (node, now_ms): (&GitNode, u64),
+    ) -> StagedAnswer {
+        let (document_id, (_, changes)) = (self.job.document_id, self.asked());
+        let (mut render, mut references) = (None, None);
+        let mut refused = Vec::new();
+        for (place, answer) in answers.into_iter().enumerate() {
+            match answer {
+                MetadataEvent::Error { error, .. } if place < changes => refused.push(error),
+                MetadataEvent::RoCrateExportResult { jsonld, .. } => render = Some(jsonld),
+                MetadataEvent::IriReferences { references: read } => references = Some(read),
+                _ => {}
+            }
+        }
+        if refused.len() == changes {
+            let failed = self.failed(&refused.swap_remove(0).into(), now_ms);
+            return StagedAnswer::Refused(Box::new(failed));
+        }
+        if !refused.is_empty() {
+            return StagedAnswer::Alone(document_id);
+        }
+        let graph = references.and_then(|references| self.graph(render, references, node, now_ms));
+        graph.map_or(StagedAnswer::Alone(document_id), |graph| {
+            StagedAnswer::Graph(Box::new(graph))
+        })
+    }
+
+    /// The staged graph with its raw state, or `None` when only calls outside the commit or a
+    /// repeated run can tell it.
+    fn graph(
+        self,
+        render: Option<String>,
+        references: Vec<(String, String, String)>,
+        node: &GitNode,
+        now_ms: u64,
+    ) -> Option<StagedGraph> {
+        let (event, record) = (&self.event, &self.event.record);
+        let links = project_links(&record.graph_iri, event.event_id, &references);
+        let (revision, state_write, validation_write) = match &self.raw {
+            StagedRaw::Known {
+                revision,
+                state_write,
+            } => (revision.clone(), state_write.clone(), None),
+            StagedRaw::Merge(cache) => {
+                let render = render.clone()?;
+                let mut assess = ProfileAssessOperation::render(
+                    node.node(),
+                    record.document_id,
+                    record.group_id,
+                    render.clone(),
+                );
+                assess.stamp(now_ms);
+                let assessed = match assess.first() {
+                    Ok(Next::Done(preview)) => Ok(preview),
+                    // The shapes of a Profile may have to come from another node.
+                    Ok(_) => return None,
+                    Err(error) => Err(error),
+                };
+                let mut status = render_verdict(assessed, record.document_id);
+                let render = (render, violation_count(&status));
+                let mut merged = PrepareMergedOperation::new(event.clone(), render, cache.clone());
+                let Ok(Next::Done(plan)) = merged.first() else {
+                    return None;
+                };
+                stamp_verdict(&mut status, event, &plan);
+                let validation = profile_validation_entry(&status).ok()?;
+                (plan.revision, plan.state_write, Some(validation))
+            }
+        };
+        // A Git snapshot takes the displayed revision, or else the graph as it is now.
+        let displayed = (revision.as_ref()).filter(|_| self.captures);
+        let displayed = displayed.map(|revision| CaptureMark {
+            event_id: revision.winning_event_id,
+            jsonld: revision.jsonld.clone(),
+        });
+        let rendered = render.filter(|_| self.captures).map(|jsonld| CaptureMark {
+            event_id: event.event_id,
+            jsonld,
+        });
+        Some(StagedGraph {
+            revision,
+            state_write,
+            validation_write,
+            capture: displayed.or(rendered),
+            references,
+            links,
+            old_links: Vec::new(),
+            old_references: Vec::new(),
+            job: self,
+        })
+    }
+
+    /// The finished job after its graph was refused with `error`, which left nothing behind.
+    pub(super) fn failed(
+        self,
+        error: &MetadataMaterializationError,
+        now_ms: u64,
+    ) -> FinishedMaterializationJob {
+        if !is_terminal_error(error) {
+            return defer_materialization_job(&self.job_key, &self.job, &self.event, error, now_ms);
+        }
+        let message = (error.to_string(), self.job.failures);
+        let status = materialization_failure_status(&self.job, &self.event, message, true, now_ms);
+        let sidecar = document_job_key(self.job.document_id, self.job.event_id).to_vec();
+        FinishedMaterializationJob::Completed(CompletedMaterializationJob::without_rows(
+            self.job_key,
+            sidecar,
+            Some(status),
+        ))
+    }
+
+    /// The checkpoint of a document whose window this event may have filled.
+    pub(super) fn checkpoint(&self, node: &GitNode) -> Option<CheckpointOperation> {
+        let record = &self.event.record;
+        let position =
+            (record.holder_node_ids.iter()).position(|holder| Some(*holder) == node.node())?;
+        let bytes = postcard::experimental::serialized_size(&self.event).ok()?;
+        let later = self.job.event_id != record.establishing_event_id;
+        (later || fills_window(record, (1, bytes as u64), position))
+            .then(|| CheckpointOperation::new(node.node(), &self.event))
+    }
+}
+
+/// A staged graph with everything its rows are made from.
+#[derive(Debug, PartialEq)]
+pub(super) struct StagedGraph {
+    pub(super) job: StagedJob,
+    revision: Option<MetadataRawRevision>,
+    state_write: Option<Row>,
+    validation_write: Option<Row>,
+    capture: Option<CaptureMark>,
+    references: Vec<(String, String, String)>,
+    pub(super) links: BTreeMap<DataLink, LinkPosting>,
+    /// The posting keys of the graph before, whose rows the new ones replace.
+    pub(super) old_links: Vec<Vec<u8>>,
+    /// The index and list rows of its references.
+    pub(super) old_references: Vec<(&'static str, ByteView)>,
+}
+
+impl StagedGraph {
+    pub(super) fn stored(
+        self,
+        now_ms: u64,
+    ) -> Result<FinishedMaterializationJob, MetadataMaterializationError> {
+        let job = self.job;
+        let (document_id, event_id) = (job.job.document_id, job.job.event_id);
+        let links = link_rows(document_id, &self.links, self.old_links);
+        let mut rows = links.map_err(MetadataIriError::from)?;
+        let references = project_iri_references(document_id, event_id, self.references);
+        let references = iri_rows(document_id, &references, self.old_references)?;
+        rows.writes.extend(references.writes);
+        rows.deletes.extend(references.deletes);
+        let status =
+            materialization_success_status(&job.job, &job.event, self.revision.as_ref(), now_ms);
+        let completed = CompletedMaterializationJob {
+            job_key: job.job_key,
+            document_job_key: Some(document_job_key(document_id, event_id).to_vec()),
+            status: Some(status),
+            iri_index_writes: rows.writes,
+            link_deletes: rows.deletes,
+            raw_state_write: self.state_write,
+            validation_write: self.validation_write,
+            merge: merges(&job.event),
+            opens: job.opens,
+            held: false,
+            capture: self.capture,
+        };
+        Ok(FinishedMaterializationJob::Completed(completed))
+    }
+}
+
+/// Applies one job's event to the graph store and makes its rows, which the finish transaction
+/// stores. An event that fails is rescheduled or parked; a terminal failure finishes with a failed
+/// status. When the finish stages the graph, the job only prepares it.
 #[derive(Debug, PartialEq)]
 pub(super) struct MaterializationJobOperation {
     pub(super) job_key: Vec<u8>,
@@ -138,7 +399,10 @@ pub(super) struct MaterializationJobOperation {
     pub(super) status: Option<MaterializationStatusRecord>,
     pub(super) cache: RawStateCache,
     pub(super) node: GitNode,
+    pub(super) mode: JobMode,
     pub(super) event: Option<MetadataEventRecord>,
+    /// The registry row of the document as the job found it.
+    pub(super) row: Option<MetadataRegistryRecord>,
     pub(super) now_ms: u64,
     pub(super) apply_started_ms: u64,
     pub(super) craqle_elapsed: Duration,
@@ -149,9 +413,12 @@ pub(super) struct MaterializationJobOperation {
 #[derive(Debug, PartialEq)]
 pub(super) enum JobStage {
     Event,
-    Deleted,
     Removed,
+    /// Caches the registry row ahead of a change of the graph, which this stage then waits for.
+    Row(Box<(JobStage, MetadataEffect)>),
     Policy,
+    /// The raw state a staged merge starts from.
+    State,
     Change,
     Export,
     Assess(String),
@@ -186,8 +453,10 @@ impl Operation for MaterializationJobOperation {
     }
 
     fn first(&mut self) -> MaterializationTurn<ProcessedMaterializationJob> {
-        let reads = logged_event_reads(self.job.document_id, self.job.event_id);
-        Ok(Next::Call(IoCall::Read(reads.to_vec())))
+        let document_id = self.job.document_id;
+        let mut reads = logged_event_reads(document_id, self.job.event_id).to_vec();
+        reads.extend([record_read(document_id), lifecycle_read(document_id)]);
+        Ok(Next::Call(IoCall::Read(reads)))
     }
 
     fn next(&mut self, result: IoResult) -> MaterializationTurn<ProcessedMaterializationJob> {
@@ -197,23 +466,11 @@ impl Operation for MaterializationJobOperation {
                 result.done()?;
                 self.finish(ProcessedMaterializationJob::default())
             }
-            JobStage::Deleted => {
-                let deleted = result.child::<bool, GraphDeletedError>()?;
-                if !deleted
-                    .map_err(GraphDeletedError::into_error::<MetadataMaterializationError>)?
-                {
-                    return self.apply();
-                }
-                let message = "metadata graph was deleted before materialization".to_string();
-                let event = self.event()?;
-                let status = materialization_failure_status(
-                    &self.job,
-                    event,
-                    (message, self.job.failures),
-                    true,
-                    self.now_ms,
-                );
-                self.settled(Some(status))
+            // A cache that missed the row refills from storage.
+            JobStage::Row(changed) => {
+                let (stage, effect) = *changed;
+                self.stage = stage;
+                Ok(graph_call(effect))
             }
             JobStage::Render(materialized) => match graph_event(result) {
                 Ok(MetadataEvent::RoCrateExportResult { jsonld, .. }) => {
@@ -227,10 +484,8 @@ impl Operation for MaterializationJobOperation {
                 if let Err(error) = result.done() {
                     return self.defer(&MetadataMaterializationError::from(error));
                 }
-                let event = self.event()?;
-                let checkpoint = CheckpointOperation::new(self.node.node(), event);
-                self.stage = JobStage::Checkpoint(materialized);
-                Ok(Next::Call(IoCall::child(checkpoint)))
+                let event = self.event()?.clone();
+                self.check_window(&event, *materialized)
             }
             JobStage::Checkpoint(materialized) => {
                 let event = self.event()?;
@@ -279,13 +534,20 @@ impl MaterializationJobOperation {
             status,
             cache,
             node,
+            mode: JobMode::default(),
             event: None,
+            row: None,
             now_ms: 0,
             apply_started_ms: 0,
             craqle_elapsed: Duration::ZERO,
             capture: None,
             stage: JobStage::Event,
         }
+    }
+
+    pub(super) fn with_mode(mut self, mode: JobMode) -> Self {
+        self.mode = mode;
+        self
     }
 
     pub(super) fn event(&self) -> Result<&MetadataEventRecord, MetadataMaterializationError> {
@@ -322,9 +584,9 @@ impl MaterializationJobOperation {
         result: IoResult,
     ) -> MaterializationTurn<ProcessedMaterializationJob> {
         let (document_id, event_id) = (self.job.document_id, self.job.event_id);
-        let event = (result.values().map_err(MetadataMaterializationError::from))
-            .map(|values| logged_event_value(event_id, &mut values.into_iter()))
-            .and_then(|value| logged_event(document_id, event_id, value));
+        let [later, create, row, lifecycle] = values::<4>(result)?;
+        let event = logged_event_value(event_id, &mut [later, create].into_iter());
+        let event = logged_event(document_id, event_id, event);
         // A merge commutes, so a later materialized event never makes an earlier one obsolete;
         // skipping it would drop a concurrent edit that arrived late.
         let obsolescence = match job_obsolescence(self.status.as_ref(), &self.job) {
@@ -352,10 +614,73 @@ impl MaterializationJobOperation {
             }
             Err(error) => return Err(error),
         };
-        let deleted = GraphDeletedOperation::new(&event.record.graph_iri);
+        let row = row.map(|row| postcard::from_bytes(&row)).transpose();
+        self.row = row.map_err(ConversionError::from)?;
+        let deleted = is_deleted(lifecycle)?;
         self.event = Some(event);
-        self.stage = JobStage::Deleted;
-        Ok(Next::Call(IoCall::child(deleted)))
+        if !deleted {
+            return self.apply();
+        }
+        let message = "metadata graph was deleted before materialization".to_string();
+        let status = materialization_failure_status(
+            &self.job,
+            self.event()?,
+            (message, self.job.failures),
+            true,
+            self.now_ms,
+        );
+        self.settled(Some(status))
+    }
+
+    /// Leaves the graph of this job to the commit that finishes it.
+    pub(super) fn stage_job(
+        &mut self,
+        event: &MetadataEventRecord,
+        raw: StagedRaw,
+        first: bool,
+    ) -> MaterializationTurn<ProcessedMaterializationJob> {
+        Ok(Next::Done(ProcessedMaterializationJob::staged(StagedJob {
+            job_key: std::mem::take(&mut self.job_key),
+            job: self.job.clone(),
+            event: event.clone(),
+            raw,
+            first,
+            row: self.row.clone().filter(was_revised),
+            opens: self.opens(event),
+            captures: self.mode.captures,
+        })))
+    }
+
+    /// Changes the graph with `effect`, whose answer `stage` takes. Until then the cache may show
+    /// an older registry row, whose readers must not read the new content.
+    pub(super) fn change_graph(
+        &mut self,
+        stage: JobStage,
+        effect: MetadataEffect,
+    ) -> MaterializationTurn<ProcessedMaterializationJob> {
+        let Some(row) = self.row.clone().filter(was_revised) else {
+            self.stage = stage;
+            return Ok(graph_call(effect));
+        };
+        self.stage = JobStage::Row(Box::new((stage, effect)));
+        Ok(graph_call(MetadataEffect::CacheRecords {
+            records: vec![row],
+            generation: None,
+        }))
+    }
+
+    /// Whether the status still waits for this create, so that no graph of the document was stored.
+    fn awaits_create(&self, event: &MetadataEventRecord) -> bool {
+        event.is_create()
+            && self.status.as_ref().is_some_and(|status| {
+                status.event_id == event.event_id
+                    && status.state != MaterializationState::Materialized
+            })
+    }
+
+    /// Whether everybody may read the document once this event's graph is there, but not yet.
+    pub(super) fn opens(&self, event: &MetadataEventRecord) -> bool {
+        event.record.public && self.row.as_ref().is_some_and(|row| !row.public)
     }
 
     pub(super) fn apply(&mut self) -> MaterializationTurn<ProcessedMaterializationJob> {
@@ -366,14 +691,18 @@ impl MaterializationJobOperation {
             self.stage = JobStage::Raw;
             return Ok(Next::Call(IoCall::child(prepare)));
         }
+        if self.mode.stages {
+            let read = RawStateOperation::new(self.job.document_id);
+            self.stage = JobStage::State;
+            return Ok(Next::Call(IoCall::child(read)));
+        }
         // A batch carries quads only, so the event's visibility is applied here the
         // way a crate replacement used to carry it.
         let effect = MetadataEffect::SetGraphPolicy {
             graph_iri: event.record.graph_iri.clone(),
             policy: event_policy(event),
         };
-        self.stage = JobStage::Policy;
-        Ok(graph_call(effect))
+        self.change_graph(JobStage::Policy, effect)
     }
 
     /// Merges the origin's batch or joins a checkpoint's graph state, then re-renders and
@@ -409,6 +738,19 @@ impl MaterializationJobOperation {
                 }
                 other => Err(unexpected(other)),
             },
+            JobStage::State => {
+                let state = result.child::<Option<RawRevisionState>, RawReadError>()??;
+                let revision = state.as_ref().and_then(|state| state.revision.as_ref());
+                // The shapes of a Profile may come from another node, which no commit waits for.
+                if revision.is_some_and(|revision| submission_profile_tag(&revision.jsonld)) {
+                    self.mode.stages = false;
+                    let policy = event_policy(event);
+                    let policy = MetadataEffect::SetGraphPolicy { graph_iri, policy };
+                    return self.change_graph(JobStage::Policy, policy);
+                }
+                // The create may have left rows, which only its status told until this event came.
+                self.stage_job(event, StagedRaw::Merge(RawStateCache::of(state)), false)
+            }
             JobStage::Change => match graph_event(result)? {
                 MetadataEvent::BatchMerged { .. } | MetadataEvent::SnapshotInstalled { .. } => {
                     self.stage = JobStage::Export;
@@ -444,9 +786,7 @@ impl MaterializationJobOperation {
             JobStage::Merged(mut status) => {
                 let plan = result.child::<RawEventPlan, RawReadError>()??;
                 plan.cache(&mut self.cache);
-                status.dataset_revision = event.event_id;
-                status.dataset_digest =
-                    (plan.revision.as_ref()).and_then(|revision| revision.dataset_digest);
+                stamp_verdict(&mut status, event, &plan);
                 let validation_write = profile_validation_entry(&status)?;
                 self.mark(
                     event,
@@ -459,9 +799,15 @@ impl MaterializationJobOperation {
             }
             JobStage::Raw => {
                 let plan = result.child::<RawEventPlan, RawReadError>()??;
+                if self.mode.stages {
+                    let raw = StagedRaw::Known {
+                        revision: plan.revision,
+                        state_write: plan.state_write,
+                    };
+                    return self.stage_job(event, raw, self.awaits_create(event));
+                }
                 let effect = graph_materialization_effect(event);
-                self.stage = JobStage::Apply(Box::new(plan));
-                Ok(graph_call(effect))
+                self.change_graph(JobStage::Apply(Box::new(plan)), effect)
             }
             JobStage::Apply(plan) => match graph_event(result)? {
                 MetadataEvent::CreateCrateResult { .. }
@@ -523,6 +869,9 @@ impl MaterializationJobOperation {
         materialized: MaterializedCreateEvent,
     ) -> MaterializationTurn<ProcessedMaterializationJob> {
         self.craqle_elapsed = elapsed(self.apply_started_ms, self.now_ms);
+        if !self.mode.captures {
+            return self.check_window(event, materialized);
+        }
         let Some(revision) = materialized.raw_revision.as_ref() else {
             let graph_iri = event.record.graph_iri.clone();
             self.stage = JobStage::Render(Box::new(materialized));
@@ -530,6 +879,17 @@ impl MaterializationJobOperation {
         };
         let graph = (revision.winning_event_id, revision.jsonld.clone());
         self.write_mark(materialized, graph)
+    }
+
+    /// Writes a checkpoint after the event when the window of the document is full.
+    pub(super) fn check_window(
+        &mut self,
+        event: &MetadataEventRecord,
+        materialized: MaterializedCreateEvent,
+    ) -> MaterializationTurn<ProcessedMaterializationJob> {
+        let checkpoint = CheckpointOperation::new(self.node.node(), event);
+        self.stage = JobStage::Checkpoint(Box::new(materialized));
+        Ok(Next::Call(IoCall::child(checkpoint)))
     }
 
     pub(super) fn write_mark(
@@ -570,11 +930,31 @@ impl MaterializationJobOperation {
             raw_state_write: materialized.raw_state_write,
             validation_write: materialized.validation_write,
             merge: merges(event),
+            opens: self.opens(event),
+            held: self.capture.is_some(),
             capture: self.capture.take(),
         };
-        let elapsed = self.craqle_elapsed;
-        self.finish(ProcessedMaterializationJob::completed(completed, elapsed))
+        // The next event of the document replaces rows that only the finish stores.
+        self.finish(ProcessedMaterializationJob {
+            stop_group: true,
+            ..ProcessedMaterializationJob::completed(completed, self.craqle_elapsed)
+        })
     }
+}
+
+/// Ties the verdict on a merged graph to the event that made it.
+fn stamp_verdict(
+    status: &mut ProfileValidationStatus,
+    event: &MetadataEventRecord,
+    plan: &RawEventPlan,
+) {
+    status.dataset_revision = event.event_id;
+    status.dataset_digest = (plan.revision.as_ref()).and_then(|revision| revision.dataset_digest);
+}
+
+/// Whether a registry row belongs to a later revision of its document.
+fn was_revised(row: &MetadataRegistryRecord) -> bool {
+    row.last_event_id != row.establishing_event_id
 }
 
 pub(super) fn graph_materialization_effect(event: &MetadataEventRecord) -> MetadataEffect {

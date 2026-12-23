@@ -6,6 +6,7 @@ use super::super::{DocumentSyncService, FRAME_LEN_LIMIT, REPLAY_BATCH_LIMIT, nod
 use super::*;
 use crate::test_support::sync_options;
 use ::irokle::oplog::Oplog;
+use aruna_core::document::DocumentBatch;
 use aruna_core::document::DocumentEvent;
 use aruna_core::effects::StorageEffect;
 use aruna_core::id::NodeId;
@@ -483,7 +484,7 @@ async fn reconcile_keeps_publish() {
         .create_event_op(
             topic_id,
             remote_actor,
-            EventEnvelope::encode_event(&event).expect("event encodes"),
+            DocumentBatch::single(&event),
             &remote_signer,
         )
         .expect("remote event appends");
@@ -653,8 +654,7 @@ async fn covered_dependency_retained() {
         .create_event_op(
             topic_id,
             remote_actor,
-            EventEnvelope::encode_event(&publish(remote_event_id, remote_node))
-                .expect("remote event encodes"),
+            DocumentBatch::single(&publish(remote_event_id, remote_node)),
             &remote_signer,
         )
         .expect("remote event publishes");
@@ -662,8 +662,7 @@ async fn covered_dependency_retained() {
         .create_event_op(
             topic_id,
             ::irokle::actor_id_for(topic_id, node_to_peer(&local_node)),
-            EventEnvelope::encode_event(&publish(local_event_id, local_node))
-                .expect("local event encodes"),
+            DocumentBatch::single(&publish(local_event_id, local_node)),
             service.node().signer(),
         )
         .expect("local event publishes above remote head");
@@ -742,17 +741,17 @@ async fn replay_backlog() {
         .expect("first replay batch");
     assert_eq!(
         first.events.len(),
-        REPLAY_BATCH_LIMIT - 1,
-        "genesis consumes one bounded replay slot"
+        REPLAY_BATCH_LIMIT / 2,
+        "genesis takes one replay slot, so the second full event does not fit"
     );
     let actor = ::irokle::actor_id_for(topic_id, service.node().peer_id());
-    assert_eq!(first.cursor.get(&actor), REPLAY_BATCH_LIMIT as u64);
+    assert_eq!(first.cursor.get(&actor), 2);
     let topic_clock = service
         .node()
         .storage()
         .actor_clock(&topic_id)
         .expect("topic clock");
-    assert!(!first.cursor.dominates(&topic_clock));
+    assert!(first.more && !first.cursor.dominates(&topic_clock));
 
     // An interrupted run before the cursor write retries the same batch.
     let retry = service
@@ -762,7 +761,7 @@ async fn replay_backlog() {
     let remaining = service
         .document_event_batch(topic_id, &first.cursor, FRAME_LEN_LIMIT)
         .expect("remaining replay batch");
-    assert!(remaining.cursor.dominates(&topic_clock));
+    assert!(!remaining.more && remaining.cursor.dominates(&topic_clock));
 
     let byte_first = service
         .document_event_batch(topic_id, &cursor, 0)

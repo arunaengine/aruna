@@ -317,6 +317,8 @@ impl Default for AppliedDrainOperation {
 /// node without a task handle runs no drain at all, so it has nothing to arm.
 #[derive(Debug, PartialEq)]
 pub struct SettleAppliedOperation {
+    /// Whether the drain's timer runs the follow-ups at once, beside the caller.
+    handing: bool,
     arming: bool,
 }
 
@@ -325,12 +327,21 @@ impl Operation for SettleAppliedOperation {
     type Error = IoError;
 
     fn first(&mut self) -> Result<Next<bool>, IoError> {
+        if self.handing {
+            return self.arm(Duration::ZERO);
+        }
         Ok(Next::Call(IoCall::child(AppliedDrainOperation::new())))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
         if self.arming {
             return match result.event()? {
+                Event::Task(TaskEvent::Error { message, .. })
+                    if self.handing && message == NO_TASK_HANDLE =>
+                {
+                    (self.handing, self.arming) = (false, false);
+                    self.first()
+                }
                 Event::Task(TaskEvent::Error { message, .. }) if message != NO_TASK_HANDLE => {
                     warn!(%message, "Failed to arm the applied sync drain for queued follow-ups");
                     Ok(Next::Done(false))
@@ -346,16 +357,32 @@ impl Operation for SettleAppliedOperation {
                 APPLIED_RETRY_AFTER
             }
         };
-        self.arming = true;
-        let key = TaskKey::DrainAppliedSync;
-        let arm = Effect::Task(TaskEffect::ShortenTimer { key, after });
-        Ok(Next::Call(IoCall::from(arm)))
+        self.arm(after)
     }
 }
 
 impl SettleAppliedOperation {
     pub fn new() -> Self {
-        Self { arming: false }
+        Self {
+            handing: false,
+            arming: false,
+        }
+    }
+
+    /// Lets the drain's timer run the follow-ups beside the caller, which goes on at once. A drain
+    /// that runs now runs again after it. Only a node without a task handle waits for them.
+    pub fn handing_over() -> Self {
+        Self {
+            handing: true,
+            arming: false,
+        }
+    }
+
+    fn arm(&mut self, after: Duration) -> Result<Next<bool>, IoError> {
+        self.arming = true;
+        let key = TaskKey::DrainAppliedSync;
+        let arm = Effect::Task(TaskEffect::ShortenTimer { key, after });
+        Ok(Next::Call(IoCall::from(arm)))
     }
 }
 
@@ -561,6 +588,36 @@ mod tests {
         finished.first().unwrap();
         let none = child::<Option<Duration>, IoError>(Ok(None));
         assert_eq!(finished.next(none), Ok(Next::Done(true)));
+    }
+
+    // The follow-ups run at the drain's timer, not where the sync ran. A timer that did not take
+    // them fails the settle, and a node without timers runs them itself.
+    #[test]
+    fn settle_hands_over() {
+        let after = Duration::ZERO;
+        let refusal = |message: &str| {
+            let message = message.to_string();
+            task(TaskEvent::Error { key: None, message })
+        };
+        let armed = || {
+            let mut settle = SettleAppliedOperation::handing_over();
+            let key = TaskKey::DrainAppliedSync;
+            let arm = Effect::Task(TaskEffect::ShortenTimer { key, after });
+            assert_eq!(settle.first(), Ok(Next::Call(IoCall::from(arm))));
+            settle
+        };
+        assert_eq!(armed().next(refusal("full")), Ok(Next::Done(false)));
+        let taken = task(TaskEvent::TimerScheduled {
+            key: TaskKey::DrainAppliedSync,
+            after,
+        });
+        assert_eq!(armed().next(taken), Ok(Next::Done(true)));
+
+        let mut alone = armed();
+        let drain = Ok(Next::Call(IoCall::child(AppliedDrainOperation::new())));
+        assert_eq!(alone.next(refusal(NO_TASK_HANDLE)), drain);
+        let none = child::<Option<Duration>, IoError>(Ok(None));
+        assert_eq!(alone.next(none), Ok(Next::Done(true)));
     }
 
     /// A queued batch of the one document `test_event` names, accepting `event`.

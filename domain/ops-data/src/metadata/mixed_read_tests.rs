@@ -9,30 +9,37 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::Effect;
 use aruna_core::events::Event;
+use aruna_core::git::GitNode;
+use aruna_core::id::NodeId;
+use aruna_core::keyspaces::{DOCUMENT_JOB_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE};
 use aruna_core::metadata::api::{ExportMetadataResult, RoCrateExportView};
 use aruna_core::metadata::{
-    ApplyRoCrateRequest, MetadataEffect, MetadataError, MetadataEvent, MetadataGraphPolicy,
-    MetadataQueryResults, MetadataRequestDurability,
+    ApplyRoCrateRequest, MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload,
+    MetadataEventRecord, MetadataGraphPolicy, MetadataQueryResults, MetadataRequestDurability,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
-use aruna_core::storage_entries::registry_write_entries;
+use aruna_core::storage_entries::{create_projection_entries, registry_write_entries};
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::user::id::UserId;
 use aruna_rdf_graph::{GraphHandle, GraphOptions, MetadataSearchStorage};
 use aruna_runner::driver::{DriverContext, drive, drive_retry};
-use aruna_runner::testing::{seed_open_access, test_context};
+use aruna_runner::testing::{scan_prefix, seed_open_access, test_context, write_entries};
 use aruna_storage::storage::worker::FjallStorage;
 use craqle::commonstorage::DatabaseKind;
+use tempfile::TempDir;
+use tokio::task::JoinHandle;
 use ulid::Ulid;
 
 use crate::metadata::api::export::ExportOperation;
 use crate::metadata::api::export_types::ExportMetadataRequest;
 use crate::metadata::delete_document::DeleteDocumentOperation;
 use crate::metadata::local_query::LocalQueryOperation;
+use crate::metadata::materialization_queue::MaterializationBatchOperation;
+use crate::metadata::projection::ProjectEventsOperation;
 use crate::metadata::text_search::LocalSearchOperation;
-use crate::tests::metadata_api::public_record;
+use crate::tests::metadata_api::{public_record, rename_payload};
 
 const DOCUMENTS: usize = 4;
 /// Revisions of each document while it is read.
@@ -55,20 +62,11 @@ impl Operation for ReviseOperation {
     }
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
-        let (graph_iri, name) = (&self.record.graph_iri, &self.name);
-        let jsonld = format!(
-            r#"{{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
-                {{"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
-                  "conformsTo": {{"@id": "https://w3id.org/ro/crate/1.2"}},
-                  "about": {{"@id": "{graph_iri}"}}}},
-                {{"@id": "{graph_iri}", "@type": "Dataset", "name": "{name}",
-                  "description": "A revision", "datePublished": "2026-12-23",
-                  "license": {{"@id": "https://creativecommons.org/licenses/by/4.0/"}}}}]}}"#
-        );
+        let graph_iri = &self.record.graph_iri;
         let apply = MetadataEffect::ApplyRoCrate {
             request: ApplyRoCrateRequest {
                 graph_iri: graph_iri.clone(),
-                jsonld,
+                jsonld: crate_named(graph_iri, &self.name),
                 policy: MetadataGraphPolicy {
                     public: self.record.public,
                     permission_paths: vec![self.record.permission_path.clone()],
@@ -100,6 +98,18 @@ impl Operation for ReviseOperation {
             result => result.done().map(|()| Next::Done(())),
         }
     }
+}
+
+fn crate_named(graph_iri: &str, name: &str) -> String {
+    format!(
+        r#"{{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
+            {{"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+              "conformsTo": {{"@id": "https://w3id.org/ro/crate/1.2"}},
+              "about": {{"@id": "{graph_iri}"}}}},
+            {{"@id": "{graph_iri}", "@type": "Dataset", "name": "{name}",
+              "description": "A revision", "datePublished": "2026-12-23",
+              "license": {{"@id": "https://creativecommons.org/licenses/by/4.0/"}}}}]}}"#
+    )
 }
 
 /// Revision `number` of a document. Four private ones, which name a secret, follow four public ones.
@@ -202,9 +212,14 @@ async fn read_steady(context: &DriverContext, record: &MetadataRegistryRecord) {
     }
 }
 
-async fn read_while_writing(kind: DatabaseKind) {
+fn local_node() -> NodeId {
+    iroh::SecretKey::from_bytes(&[3; 32]).public()
+}
+
+/// A node on a durable database whose realm lets everybody ask, and its documents.
+async fn open_node(kind: DatabaseKind) -> (TempDir, DriverContext, Vec<MetadataRegistryRecord>) {
     let dir = tempfile::tempdir().expect("a folder");
-    let node_id = iroh::SecretKey::from_bytes(&[3; 32]).public();
+    let node_id = local_node();
     let path = dir.path().join("node");
     let path = path.to_str().expect("a UTF-8 path");
     let policy = FjallPersistPolicy::Buffer;
@@ -220,9 +235,38 @@ async fn read_while_writing(kind: DatabaseKind) {
     let documents: Vec<_> = (0..DOCUMENTS)
         .map(|index| public_record(group_id, Ulid::from_parts(9, index as u128 + 1)))
         .collect();
-    let realm_id = documents[0].realm_id;
-    let scope = (realm_id, group_id, node_id);
+    let scope = (documents[0].realm_id, group_id, node_id);
     seed_open_access(&context, scope, "/denied", None, Vec::new()).await;
+    (dir, context, documents)
+}
+
+/// Six callers that read until `ended` and count what they got.
+fn start_readers(
+    context: &DriverContext,
+    documents: &[MetadataRegistryRecord],
+    (ended, read): (&Arc<AtomicBool>, &Arc<AtomicUsize>),
+    has_steady: bool,
+) -> Vec<JoinHandle<()>> {
+    let readers = (0..6).map(|reader| {
+        let (context, ended, read) = (context.clone(), ended.clone(), read.clone());
+        let record = documents[reader % DOCUMENTS].clone();
+        let steady = documents[DOCUMENTS - 1].clone();
+        tokio::spawn(async move {
+            while !ended.load(Ordering::SeqCst) {
+                read.fetch_add(read_open(&context, &record).await, Ordering::SeqCst);
+                if has_steady {
+                    read_steady(&context, &steady).await;
+                }
+            }
+        })
+    });
+    readers.collect()
+}
+
+async fn read_while_writing(kind: DatabaseKind) {
+    let (_dir, context, documents) = open_node(kind).await;
+    let (group_id, realm_id) = (documents[0].group_id, documents[0].realm_id);
+    let node_id = local_node();
     for record in &documents {
         revise(&context, record, 0).await;
     }
@@ -231,18 +275,7 @@ async fn read_while_writing(kind: DatabaseKind) {
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicUsize::new(0)),
     );
-    let readers = (0..6).map(|reader| {
-        let (context, ended, read) = (context.clone(), ended.clone(), read.clone());
-        let record = documents[reader % DOCUMENTS].clone();
-        let steady = documents[DOCUMENTS - 1].clone();
-        tokio::spawn(async move {
-            while !ended.load(Ordering::SeqCst) {
-                read.fetch_add(read_open(&context, &record).await, Ordering::SeqCst);
-                read_steady(&context, &steady).await;
-            }
-        })
-    });
-    let readers: Vec<_> = readers.collect();
+    let readers = start_readers(&context, &documents, (&ended, &read), true);
     // The last document stays public, so its writes change nothing for its readers.
     let writers = documents.iter().enumerate().map(|(index, record)| {
         let step = if index + 1 == DOCUMENTS { 8 } else { 1 };
@@ -295,6 +328,117 @@ async fn names(context: &DriverContext, record: &MetadataRegistryRecord) -> Vec<
         }
         other => panic!("the query answers: {other:?}"),
     }
+}
+
+/// Receives revision `number` of a document, as after a sync, and projects it.
+async fn receive(context: &DriverContext, record: &MetadataRegistryRecord, number: usize) {
+    let before = number.checked_sub(1).map(|before| revision(record, before));
+    let ReviseOperation { record, name } = revision(record, number);
+    let jsonld = crate_named(&record.graph_iri, &name);
+    // The first revision creates the document, and the others change its name.
+    let payload = match &before {
+        None => MetadataEventPayload::RoCrate { jsonld },
+        Some(before) => {
+            let old = (before.record.last_event_id, before.name.as_str());
+            let new = (record.last_event_id, name.as_str());
+            rename_payload(&record.graph_iri, old, new, jsonld)
+        }
+    };
+    let event = MetadataEventRecord {
+        event_id: record.last_event_id,
+        user_id: UserId::local(Ulid::from_parts(5, 5), record.realm_id),
+        node_id: iroh::SecretKey::from_bytes(&[4; 32]).public(),
+        payload,
+        occurred_at_ms: record.updated_at_ms,
+        record,
+    };
+    let rows = create_projection_entries(&event).expect("the event encodes");
+    write_entries(&context.storage_handle, rows).await;
+    let project = ProjectEventsOperation::new(vec![event], Some(local_node()));
+    let projected = drive(project, context).await;
+    projected.expect("the revision is projected");
+}
+
+/// Runs the materialization until every writer ended and nothing is due.
+async fn materialize_until(context: &DriverContext, ended: &AtomicBool) {
+    loop {
+        let last = ended.load(Ordering::SeqCst);
+        let run = MaterializationBatchOperation::new(GitNode::default(), 8, false);
+        let drained = drive(run, context).await.expect("the run ends");
+        if last && !drained.has_more_due {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+// Revisions arrive faster than their graphs are built, in several sets at once. Nobody reads a
+// private one, a document that becomes private is closed at once, and none is left behind.
+async fn read_while_materializing(kind: DatabaseKind) {
+    let (_dir, context, documents) = open_node(kind).await;
+    let (ended, read) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let written = Arc::new(AtomicBool::new(false));
+    let readers = start_readers(&context, &documents, (&ended, &read), false);
+    let materializer = tokio::spawn({
+        let (context, written) = (context.clone(), written.clone());
+        async move { materialize_until(&context, &written).await }
+    });
+    let writers = documents.iter().map(|record| {
+        let (context, record) = (context.clone(), record.clone());
+        tokio::spawn(async move {
+            for number in 0..REVISIONS {
+                receive(&context, &record, number).await;
+                if !revision(&record, number).record.public {
+                    let graphs = Some(vec![record.graph_iri.clone()]);
+                    let caller = (record.realm_id, None);
+                    let query = LocalQueryOperation::new(caller, graphs, NAMES.into());
+                    match drive(query, &context).await {
+                        Ok(MetadataQueryResults::Solutions(rows)) => assert!(rows.is_empty()),
+                        Err(MetadataError::GraphNotFound) => {}
+                        Err(error) if unavailable(&error) => {}
+                        other => panic!("the query answers: {other:?}"),
+                    }
+                }
+            }
+        })
+    });
+    for writer in writers.collect::<Vec<_>>() {
+        writer.await.expect("a closed document stays closed");
+    }
+    written.store(true, Ordering::SeqCst);
+    materializer.await.expect("the materialization ends");
+
+    // The last revisions are private. A public one opens each document with its own graph.
+    assert_eq!(names(&context, &documents[0]).await, [""; 0]);
+    for record in &documents {
+        receive(&context, record, REVISIONS).await;
+    }
+    assert_eq!(names(&context, &documents[0]).await, [""; 0]);
+    materialize_until(&context, &written).await;
+    let open = format!("\"open {REVISIONS}\"");
+    let shown = names(&context, &documents[0]).await;
+    assert_eq!(shown, vec![open; DOCUMENTS]);
+    ended.store(true, Ordering::SeqCst);
+    for reader in readers {
+        reader.await.expect("no reader saw a mix");
+    }
+    for space in [MATERIALIZATION_JOB_KEYSPACE, DOCUMENT_JOB_KEYSPACE] {
+        let rows = scan_prefix(&context.storage_handle, space, &[]).await;
+        assert!(rows.is_empty(), "{space} still holds jobs");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn fjall_materializes_whole() {
+    read_while_materializing(DatabaseKind::Fjall).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn sqlite_materializes_whole() {
+    read_while_materializing(DatabaseKind::Sqlite).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]

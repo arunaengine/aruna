@@ -13,17 +13,20 @@ use super::followups::{FollowUpNode, followup_id, followup_row, order_rows};
 use super::quarantine::quarantine_entries;
 use super::registry::{
     Row, accepted_create, create_fence, event_logged, lifecycle_stale, placement_fence,
-    same_create_event, validate_metadata_event,
+    same_create_event, validate_metadata_event, want_fences,
 };
 use super::{ApplyError, PlacementOutcome, Step, invalid};
 use crate::deferred_topics::DocumentSyncDependency;
 use crate::document::{
     AppliedStep, DocumentChange, DocumentEvent, DocumentReconcileResult, DocumentTarget,
+    order_counter_key,
 };
+use crate::keyspaces::{APPLIED_ORDER_KEYSPACE, EVENT_LOG_KEYSPACE};
 use crate::metadata::MetadataEventRecord;
 use crate::row_plan::{NeedsRows, PlanRows, PlanStop, Planned, RowPlan};
 use crate::storage_entries::{
-    commit_message_entry, create_projection_entries, logged_event_key, shard_revision_entry,
+    commit_message_entry, create_event_key, create_projection_entries, logged_event_key,
+    shard_revision_entry, shard_revision_read,
 };
 use crate::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
 
@@ -92,6 +95,8 @@ pub struct CreateBatchOutcome {
     pub notes: Vec<CreateNote>,
     /// The first event that failed. Its topic keeps its cursor; the other topics moved on.
     pub failed: Option<ApplyError>,
+    /// The topics whose cursor stayed.
+    pub held: BTreeSet<irokle::TopicId>,
 }
 
 /// Applies the registry events a reconcile pass kept for its end, admits its pending creates and
@@ -227,6 +232,10 @@ impl RowPlan for CreateBatchPlan {
         writes.extend(joined.writes);
         for candidate in &self.candidates {
             let apply = &candidate.apply;
+            if queued.is_some() {
+                let counter = order_counter_key(apply.record.record.document_id);
+                rows.want(APPLIED_ORDER_KEYSPACE, counter);
+            }
             // A candidate that needs rows does not stop the others, so one read serves them all.
             let verdict = match run.check(rows, apply) {
                 Ok(verdict) => verdict,
@@ -297,6 +306,7 @@ impl RowPlan for CreateBatchPlan {
         for (_, cursor) in (self.cursor_writes.iter()).filter(|(topic, _)| !held.contains(topic)) {
             writes.push(moved_cursor(rows, cursor)?);
         }
+        outcome.held = held;
         Ok(Planned::changes(outcome, joined.deletes, writes))
     }
 
@@ -350,6 +360,13 @@ impl BatchRun {
     }
 
     fn check(&mut self, rows: &mut PlanRows, apply: &PendingCreateApply) -> Step<Verdict> {
+        let document_id = apply.record.record.document_id;
+        want_fences(rows, &apply.record.record);
+        rows.want(EVENT_LOG_KEYSPACE, create_event_key(document_id));
+        if let Some(revision) = &apply.lifecycle_revision {
+            let (space, key) = shard_revision_read(&apply.target, &revision.placement);
+            rows.want(space, key);
+        }
         if create_fence(rows, &apply.record)? {
             return Ok(Verdict::Skip);
         }
@@ -378,7 +395,6 @@ impl BatchRun {
                 ));
             }
         }
-        let document_id = apply.record.record.document_id;
         let accepted = self.accepted(rows, document_id)?;
         if apply.record.is_create() {
             if accepted

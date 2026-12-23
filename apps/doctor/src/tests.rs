@@ -90,6 +90,10 @@ pub(crate) mod fixtures {
         let path = |path: &Path| path.to_str().expect("a UTF-8 test path").to_string();
         vec![
             ("DATABASE_DIR", path(database)),
+            (
+                "ARUNA_DATABASE",
+                DatabaseKind::default().label().to_string(),
+            ),
             ("CRAQLE_STORAGE_PATH", path(&database.join("craqle"))),
             (
                 "DOCUMENT_SYNC_STORAGE_PATH",

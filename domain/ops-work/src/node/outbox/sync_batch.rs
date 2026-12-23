@@ -76,7 +76,13 @@ impl Operation for SyncBatchOperation {
         };
         let (node_id, realm_id) = self.serving;
         let (topics, peers) = (std::mem::take(&mut batch.topics), batch.peers.clone());
-        let sync = SyncTopicsOperation::new(realm_id, topics, peers).queuing_metadata(node_id);
+        // Only an admin event can release or change what waits here, so a batch without one needs no
+        // pass and nothing from its peers, which bring their own events.
+        let sync = match batch.origins.iter().all(Option::is_none) {
+            true => SyncTopicsOperation::delivering(realm_id, topics, peers),
+            false => SyncTopicsOperation::new(realm_id, topics, peers),
+        };
+        let sync = sync.queuing_metadata(node_id);
         self.started_ms = self.now_ms;
         Ok(Next::Call(IoCall::child(sync)))
     }

@@ -1656,6 +1656,7 @@ dependencies = [
  "aruna-storage",
  "async-trait",
  "blake3",
+ "bytes",
  "byteview",
  "crossfire",
  "fjall",

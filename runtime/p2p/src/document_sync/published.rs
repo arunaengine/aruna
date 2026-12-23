@@ -1,17 +1,18 @@
-//! Remembers the oplog op each local publish became, so a repeated publish finds that op instead of
-//! appending the event again.
+//! Remembers the oplog op and the position in it that each local publish became, so a repeated
+//! publish finds that op instead of appending the event again.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::DocumentSyncService;
 use crate::error::{NetError, Result};
 use ::irokle::{Storage as _, TopicPayload};
-use aruna_core::document::DocumentEvent;
+use aruna_core::document::{DocumentBatch, DocumentEvent};
 use parking_lot::Mutex;
 use std::collections::BTreeSet;
 
-/// Event keys (topic, then a hash of event id and target) to the op id they became; a topic id
-/// alone keys the mark: the sequence and id of this node's last own op the keyspace covers.
+/// Event keys (topic, then a hash of event id and target) to the op id they became and their
+/// position in it; a topic id alone keys the mark: the sequence and id of this node's last own op
+/// the keyspace covers.
 pub(in crate::document_sync) const PUBLISHED_KEYSPACE: &str = "document-sync-published";
 /// Locks for the check and the append of a topic; a topic takes the one its first byte names.
 pub(in crate::document_sync) const PUBLISH_LOCKS: usize = 64;
@@ -36,6 +37,18 @@ fn failed(error: impl std::fmt::Display) -> NetError {
 fn stored_id(value: &[u8]) -> Option<::irokle::OpId> {
     let bytes: [u8; 32] = value.try_into().ok()?;
     Some(::irokle::OpId::from_bytes(bytes))
+}
+
+/// The note of a document event: the op it became and its position there.
+pub(in crate::document_sync) fn note_row((op_id, position): (::irokle::OpId, u32)) -> Vec<u8> {
+    let mut note = op_id.as_bytes().to_vec();
+    note.extend_from_slice(&position.to_be_bytes());
+    note
+}
+
+fn read_note(value: &[u8]) -> Option<(::irokle::OpId, u32)> {
+    let (op_id, position) = value.split_last_chunk::<4>()?;
+    Some((stored_id(op_id)?, u32::from_be_bytes(*position)))
 }
 
 /// The mark of a topic whose last own op the keyspace covers is `op_id` at `seq`.
@@ -86,19 +99,27 @@ impl DocumentSyncService {
     }
 
     /// The op on the current lineage this node published the event under `key` as. A recorded op
-    /// a genesis tie-break removed is gone, so the event is published again.
+    /// a genesis tie-break removed is gone, and one that holds another event at the recorded
+    /// position names nothing, so the event is published again. [`Self::record_tail`] comes first.
     pub(in crate::document_sync) fn published_op(
         &self,
         topic_id: ::irokle::TopicId,
-        actor_id: ::irokle::ActorId,
         key: &[u8],
     ) -> Result<Option<::irokle::Op>> {
-        self.record_tail(topic_id, actor_id)?;
         let stored = self.published.get(key).map_err(failed)?;
-        let Some(op_id) = stored.and_then(|value| stored_id(&value)) else {
+        let Some((op_id, position)) = stored.and_then(|value| read_note(&value)) else {
             return Ok(None);
         };
-        self.node.storage().get_op(&op_id).map_err(failed)
+        let Some(op) = self.node.storage().get_op(&op_id).map_err(failed)? else {
+            return Ok(None);
+        };
+        let TopicPayload::Event(envelope) = &op.signed.body.payload else {
+            return Ok(None);
+        };
+        let event = DocumentBatch::read(envelope).ok();
+        let event = event.and_then(|batch| batch.event(position));
+        let named = event.map(|event| event_key(topic_id, &event)).transpose()?;
+        Ok((named.as_deref() == Some(key)).then_some(op))
     }
 
     /// Forgets the op the event under `key` became, so its next publish appends it again.
@@ -108,7 +129,8 @@ impl DocumentSyncService {
 
     /// Records the own ops after the mark: control ops, and events that peers brought back to a
     /// node restored from a backup. A mark the lineage lost reads from this node's first op again.
-    fn record_tail(&self, topic_id: ::irokle::TopicId, actor_id: ::irokle::ActorId) -> Result<()> {
+    pub(in crate::document_sync) fn record_tail(&self, topic_id: ::irokle::TopicId) -> Result<()> {
+        let actor_id = ::irokle::actor_id_for(topic_id, self.node.peer_id());
         let storage = self.node.storage();
         let mark = self.published.get(topic_id.as_bytes()).map_err(failed)?;
         let mut after = 0;
@@ -130,10 +152,12 @@ impl DocumentSyncService {
                     continue;
                 };
                 if let TopicPayload::Event(envelope) = &op.signed.body.payload
-                    && let Ok(event) = envelope.decode_event::<DocumentEvent>()
+                    && let Ok(batch) = DocumentBatch::read(envelope)
                 {
-                    let key = event_key(topic_id, &event)?;
-                    rows.insert(&self.published, key, op.id.as_bytes());
+                    for (position, event) in batch.events() {
+                        let key = event_key(topic_id, &event)?;
+                        rows.insert(&self.published, key, note_row((op.id, position)));
+                    }
                 }
             }
             rows.insert(&self.published, topic_id.as_bytes(), mark_row(last));

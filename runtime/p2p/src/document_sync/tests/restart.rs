@@ -13,6 +13,7 @@ use crate::document_sync::published::event_key;
 use crate::error::NetError;
 use ::irokle::Event as _;
 use ::irokle::sync::SyncMessage;
+use aruna_core::document::DocumentBatch;
 use aruna_core::document::DocumentEvent;
 use commonstorage::DatabaseKind;
 use std::collections::BTreeSet;
@@ -51,7 +52,7 @@ fn empty_confirms_unknown() {
         // Typed summary: the peer holds a genesis.
         SyncMessage::Summary(summary_for(
             topic(2),
-            Some(DocumentEvent::TYPE_ID.to_string()),
+            Some(DocumentBatch::TYPE_ID.to_string()),
             BTreeSet::new(),
         )),
         // topic(3) omitted entirely: refused (held, prober not a member).
@@ -126,12 +127,9 @@ fn event_envelope_roundtrip() {
         bytes: restart_payload(),
         change: revision_change(),
     };
-    let envelope = EventEnvelope::encode_event(&event).expect("event encodes");
-    let decoded = envelope
-        .decode_event::<DocumentEvent>()
-        .expect("event decodes");
+    let batch = DocumentBatch::read(&DocumentBatch::single(&event)).expect("event decodes");
 
-    assert_eq!(decoded, event);
+    assert_eq!(batch.events().collect::<Vec<_>>(), [(0, event)]);
 }
 
 #[tokio::test]
@@ -151,22 +149,21 @@ async fn survive_restart(database: DatabaseKind) {
     let service = open_restart_on(database, root, "storage").await;
     let topic = service
         .node()
-        .open_topic::<DocumentEvent>(restart_topic())
+        .open_topic::<DocumentBatch>(restart_topic())
         .expect("published topic reopens after restart");
     let history = topic
         .history(::irokle::history::HistoryOrder::OldestFirst)
         .expect("published history reads after restart");
 
     assert_eq!(history.len(), 1);
-    assert_eq!(
-        history[0].event,
-        DocumentEvent::Upsert {
-            event_id: restart_event_id(),
-            target,
-            bytes: restart_payload(),
-            change: revision_change(),
-        }
-    );
+    let published = DocumentEvent::Upsert {
+        event_id: restart_event_id(),
+        target,
+        bytes: restart_payload(),
+        change: revision_change(),
+    };
+    let events = history[0].event.events().collect::<Vec<_>>();
+    assert_eq!(events, [(0, published)]);
 
     service.shutdown().await;
 }
@@ -329,7 +326,7 @@ fn paged_batch_succeeds() {
 fn headless_summary_empty() {
     assert!(summary_is_empty(&sync_summary(None, BTreeSet::new())));
     assert!(!summary_is_empty(&sync_summary(
-        Some(DocumentEvent::TYPE_ID.to_string()),
+        Some(DocumentBatch::TYPE_ID.to_string()),
         BTreeSet::new()
     )));
     assert!(!summary_is_empty(&sync_summary(

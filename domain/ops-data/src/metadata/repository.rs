@@ -129,6 +129,18 @@ pub fn audit_entry(
     ))
 }
 
+/// The registry row of a revision whose graph is not there yet: `record` with no more readers
+/// than `stored` has. The commit of the graph opens it to the others.
+pub fn held_record(
+    stored: Option<&MetadataRegistryRecord>,
+    record: &MetadataRegistryRecord,
+) -> MetadataRegistryRecord {
+    MetadataRegistryRecord {
+        public: record.public && stored.is_none_or(|stored| stored.public),
+        ..record.clone()
+    }
+}
+
 /// The rows of one projected event; `audit` is missing when its row is stored already.
 pub fn create_outbox_entries(
     record: &MetadataRegistryRecord,
@@ -191,8 +203,10 @@ pub fn create_materialization_entries(
     Ok(writes)
 }
 
+/// The rows of a logged event; `record` is the registry row it leaves, see [`held_record`].
 pub fn event_projection_entries(
     event: &MetadataEventRecord,
+    record: &MetadataRegistryRecord,
     audit: &MetadataAuditRecord,
     outbox: Option<&DocumentOutboxRecord>,
     materialization_status: &MaterializationStatusRecord,
@@ -201,7 +215,7 @@ pub fn event_projection_entries(
     let mut writes = aruna_core::storage_entries::logged_event_entries(event)?;
     writes.extend(aruna_core::storage_entries::checkpoint_entry(event));
     writes.extend(create_materialization_entries(
-        &event.record,
+        record,
         Some(audit),
         event.event_id,
         outbox,

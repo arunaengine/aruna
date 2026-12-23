@@ -246,6 +246,9 @@ pub async fn handle_net_effect(ctx: &NetEffectContext, effect: NetEffect) -> Net
             aruna_core::document::DocumentEffect::SyncDocuments { topics, peers } => {
                 NetEvent::DocumentSync(document_sync.sync_documents_event(topics, peers).await)
             }
+            aruna_core::document::DocumentEffect::DeliverDocuments { topics, peers } => {
+                NetEvent::DocumentSync(document_sync.deliver_documents(topics, peers).await)
+            }
             aruna_core::document::DocumentEffect::ReconcileBatch {
                 topic,
                 stored_cursor,

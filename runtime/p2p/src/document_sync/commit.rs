@@ -27,7 +27,7 @@ use tracing::warn;
 
 use super::DocumentSyncService;
 use super::cursor::cursor_bytes;
-use super::published::{TAIL_PAGE, mark_row};
+use super::published::{TAIL_PAGE, mark_row, note_row};
 use crate::error::{NetError, Result};
 
 /// Tries of one commit. Each conflict means that another commit changed a row it had read.
@@ -36,16 +36,22 @@ const COMMIT_TRIES: usize = 8;
 const NOTE_BYTES: usize = 128;
 const CURSOR_BYTES: usize = 1024;
 
-/// Events that go into one commit, with the key of the note of each, its outbox row and its
-/// placement.
+/// Signed events that go into one commit, and the documents they carry.
 #[derive(Default)]
 pub(in crate::document_sync) struct EventRun {
     pub(in crate::document_sync) events: Vec<BoundEvent>,
-    pub(in crate::document_sync) keys: Vec<Vec<u8>>,
-    pub(in crate::document_sync) rows: Vec<Option<(SettledRow, PlacementRef)>>,
+    pub(in crate::document_sync) documents: Vec<RunDocument>,
 }
 
-/// The ops a run became, and whether the outbox row of each went with them.
+/// A document event of a run: which signed event carries it at which position, the key of its
+/// note, its outbox row and its placement.
+pub(in crate::document_sync) struct RunDocument {
+    pub(in crate::document_sync) place: (usize, u32),
+    pub(in crate::document_sync) key: Vec<u8>,
+    pub(in crate::document_sync) row: Option<(SettledRow, PlacementRef)>,
+}
+
+/// The ops a run became, and whether the outbox row of each document went with them.
 pub(in crate::document_sync) struct AppendedRun {
     pub(in crate::document_sync) ops: Vec<Op>,
     pub(in crate::document_sync) settled: Vec<bool>,
@@ -80,15 +86,20 @@ impl DocumentSyncService {
             error => failed(error),
         })?;
         let mut marks = BTreeMap::new();
-        for (key, op) in run.keys.iter().zip(&ops) {
-            txn.insert(&self.published, key.as_slice(), op.id.as_bytes());
+        for op in &ops {
             let body = &op.signed.body;
             marks.insert(body.topic_id, mark_row((body.actor_seq, op.id)));
+        }
+        for document in &run.documents {
+            let (event, position) = document.place;
+            let op = (ops.get(event)).ok_or_else(|| failed("a document without its event"))?;
+            let note = note_row((op.id, position));
+            txn.insert(&self.published, document.key.as_slice(), note);
         }
         for (topic_id, mark) in marks {
             txn.insert(&self.published, topic_id.as_bytes(), mark);
         }
-        let bytes = run.events.len() * NOTE_BYTES + topics.len() * CURSOR_BYTES;
+        let bytes = run.documents.len() * NOTE_BYTES + topics.len() * CURSOR_BYTES;
         change.charge_rows(bytes as u64).map_err(failed)?;
         let late = Arc::new(AtomicBool::new(false));
         let part = SyncPart {
@@ -128,7 +139,7 @@ impl DocumentSyncService {
         let cursors = chains
             .keys()
             .map(|topic| (APPLIED_OPS_KEYSPACE, topic_cursor_key(*topic)));
-        let rows = run.rows.iter().flatten();
+        let rows = run.documents.iter().filter_map(|one| one.row.as_ref());
         let rows = rows.map(|(row, _)| (SYNC_OUTBOX_KEYSPACE, row.key.clone()));
         let config = (REALM_CONFIG_KEYSPACE, Key::from(*self.realm_id.as_bytes()));
         let reads: Vec<(&'static str, Key)> =
@@ -153,17 +164,17 @@ impl DocumentSyncService {
         }
         // A row that was replaced since the drain read it stays for the next drain. In a moving
         // bucket a row stays until its sync, or a holder that leaves could report all delivered.
-        let config = (config.filter(|_| run.rows.iter().any(Option::is_some)))
+        let config = (config.filter(|_| run.documents.iter().any(|one| one.row.is_some())))
             .map(|config| RealmConfigDocument::from_bytes(&config));
         let moves = |placement| match &config {
             Some(Ok(config)) => bucket_moves(config, placement),
             Some(Err(_)) => true,
             None => false,
         };
-        let mut deletes = Vec::with_capacity(run.rows.len());
-        let mut settled = vec![false; run.rows.len()];
-        for (row, settled) in run.rows.iter().zip(&mut settled) {
-            let Some((row, placement)) = row else {
+        let mut deletes = Vec::with_capacity(run.documents.len());
+        let mut settled = vec![false; run.documents.len()];
+        for (document, settled) in run.documents.iter().zip(&mut settled) {
+            let Some((row, placement)) = &document.row else {
                 continue;
             };
             let value: Option<Value> = values.next().flatten();
@@ -313,10 +324,12 @@ fn failed(error: impl std::fmt::Display) -> NetError {
     NetError::Bootstrap(error.to_string())
 }
 
-fn unexpected(event: Event) -> NetError {
+pub(in crate::document_sync) fn unexpected(event: Event) -> NetError {
     match event {
         Event::Storage(StorageEvent::Error { error }) => error.into(),
-        other => NetError::Dht(format!("unexpected storage event in a publish: {other:?}")),
+        other => NetError::Dht(format!(
+            "unexpected storage event in document sync: {other:?}"
+        )),
     }
 }
 

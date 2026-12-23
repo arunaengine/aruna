@@ -1371,9 +1371,9 @@ pub enum MetadataEffect {
         graph_iri: String,
         batch: MetadataBatch,
     },
-    /// Stages `changes`, each an effect that changes one graph, in a new write transaction, which
-    /// the asking run then owns: its later storage calls join it and its outcome commits it. It
-    /// answers `GraphsStaged`. Only the first storage call of a `Write` run may be this one.
+    /// Stages `changes`, each a change of one graph or a question about it, in a new write
+    /// transaction that the asking run then owns: its later storage calls join it, its outcome
+    /// commits it. Only its first storage call may be this one, answered with `GraphsStaged`.
     StageGraphs {
         changes: Vec<MetadataEffect>,
         /// Registry rows the run writes in the same transaction. The registry cache takes them

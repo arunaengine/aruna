@@ -421,7 +421,7 @@ impl Scenario for ChangeDocument {
             actor: actor(),
             group_id: record.group_id,
             document_id: record.document_id,
-            public: false,
+            public: Some(false),
             mutation: UpdateDocumentMutation::UpsertDataEntity {
                 jsonld: r#"{"@id":"ada.csv","@type":"File","name":"Ada"}"#.to_string(),
             },

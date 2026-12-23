@@ -1604,7 +1604,7 @@ async fn unprojected_event_refused() {
         actor: fixture.actor.clone(),
         group_id: fixture.group_id,
         document_id: document,
-        public: false,
+        public: None,
         mutation: UpdateDocumentMutation::UpsertDataEntity {
             jsonld: r#"{"@id":"./b.txt","@type":"File","name":"newer"}"#.to_string(),
         },

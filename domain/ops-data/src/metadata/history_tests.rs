@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use aruna_core::calls::{IoResult, Next};
+use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::document::{
     DocumentChange, DocumentEvent, DocumentOutboxEvent, DocumentOutboxRecord,
     DocumentReconcileResult, DocumentSyncRevision, DocumentTarget,
@@ -13,9 +13,10 @@ use aruna_core::document::{
 use aruna_core::document_apply::ApplyError;
 use aruna_core::document_apply::create::CreateBatchPlan;
 use aruna_core::document_apply::events::{ApplyEventPlan, ApplyOutcome};
+use aruna_core::effects::Effect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::Event;
-use aruna_core::git::{CaptureMark, GitNode};
+use aruna_core::git::{CaptureMark, GitAnswer, GitNode};
 use aruna_core::handle::Handle;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
@@ -124,9 +125,21 @@ struct Holder {
     _files: tempfile::TempDir,
 }
 
-/// Runs an operation as if the clock were past every retry.
+/// Runs an operation as if the clock were past every retry, on a node with a Git store.
 #[derive(Debug, PartialEq)]
 struct Later<O>(O);
+
+impl<O: Operation> Later<O> {
+    fn turn(&mut self, next: Next<O::Output>) -> Result<Next<O::Output>, O::Error> {
+        if let Next::Call(IoCall::Effect(effect)) = &next
+            && matches!(**effect, Effect::Git(_))
+        {
+            let configured = Event::Git(Box::new(GitAnswer::Configured(true)));
+            return self.next(IoResult::Event(Box::new(configured)));
+        }
+        Ok(next)
+    }
+}
 
 impl<O: Operation> Operation for Later<O> {
     type Output = O::Output;
@@ -137,11 +150,13 @@ impl<O: Operation> Operation for Later<O> {
     }
 
     fn first(&mut self) -> Result<Next<O::Output>, O::Error> {
-        self.0.first()
+        let next = self.0.first()?;
+        self.turn(next)
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<O::Output>, O::Error> {
-        self.0.next(result)
+        let next = self.0.next(result)?;
+        self.turn(next)
     }
 }
 
@@ -241,7 +256,7 @@ impl Holder {
         let name = format!("Document {number}");
         let payload = match as_crate {
             true => CreateDocumentPayload::RoCrate {
-                jsonld: crate_json(&name),
+                jsonld: crate_json(&name, "licenses/by/4.0/"),
             },
             false => CreateDocumentPayload::Scaffold {
                 name,
@@ -262,18 +277,25 @@ impl Holder {
         drive(entry, &self.context).await.expect("a create");
     }
 
-    /// Changes a document or its visibility; a graph still behind refuses for a retry.
-    async fn update(&self, document_id: Ulid, public: bool, number: usize) {
+    /// Changes a document or its visibility; a graph still behind refuses for a retry. Every
+    /// third change replaces the crate, so that references go.
+    async fn update(&self, document_id: Ulid, public: Option<bool>, number: usize) {
+        let mutation = match number.is_multiple_of(3) {
+            true => UpdateDocumentMutation::ReplaceRoCrate {
+                jsonld: crate_json(&format!("Replaced {number}"), "publicdomain/zero/1.0/"),
+            },
+            false => UpdateDocumentMutation::UpsertDataEntity {
+                jsonld: format!(
+                    r#"{{"@id":"{number}.csv","@type":"File","name":"Table {number}"}}"#
+                ),
+            },
+        };
         let update = UpdateDocumentOperation::new(UpdateDocumentConfig {
             actor: self.actor(),
             group_id: group_id(),
             document_id,
             public,
-            mutation: UpdateDocumentMutation::UpsertDataEntity {
-                jsonld: format!(
-                    r#"{{"@id":"{number}.csv","@type":"File","name":"Table {number}"}}"#
-                ),
-            },
+            mutation,
             expected_revision: None,
         });
         let entry = UpdateEntryOperation::new(update, Some(self.node_id));
@@ -509,19 +531,17 @@ impl Holder {
             else {
                 panic!("the references of {document_id} are readable");
             };
-            let mut missing = 0;
+            let mut shown = BTreeSet::new();
             for (_, predicate, object) in &references {
                 let key = iri_reference_key(predicate, object, document_id);
-                match postings.contains(&key[..]) {
-                    true => {
-                        let documents = objects.entry(object.clone()).or_default();
-                        documents.insert(document_id);
-                    }
-                    false => missing += 1,
+                if postings.contains(&key[..]) {
+                    let documents = objects.entry(object.clone()).or_default();
+                    documents.insert(document_id);
                 }
+                shown.insert(key.to_vec());
             }
             // A change that finishes after a newer one leaves its postings to the next change.
-            assert!(missing == 0 || history.later.len() > 1);
+            assert!(postings == shown || history.later.len() > 1);
         }
         let index = self.rows(IRI_INDEX_KEYSPACE, &[]).await.into_iter();
         let index: BTreeSet<Vec<u8>> = index.map(|(key, _)| key).collect();
@@ -688,7 +708,8 @@ fn names(target: &DocumentTarget, id: Ulid) -> bool {
     }
 }
 
-fn crate_json(name: &str) -> String {
+/// A whole crate under a license of Creative Commons.
+fn crate_json(name: &str, license: &str) -> String {
     serde_json::json!({
         "@context": "https://w3id.org/ro/crate/1.2/context",
         "@graph": [
@@ -704,7 +725,7 @@ fn crate_json(name: &str) -> String {
                 "name": name,
                 "description": "Follows a random history",
                 "datePublished": "2026-01-01",
-                "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"}
+                "license": {"@id": format!("https://creativecommons.org/{license}")}
             }
         ]
     })
@@ -744,7 +765,7 @@ async fn follow(seed: u64) {
                 created += 1;
             }
             (0..=4, Some(document_id)) => {
-                let public = below(&mut random, 2) == 0;
+                let public = [None, Some(true), Some(false)][below(&mut random, 3)];
                 holders[at].update(document_id, public, turn).await;
             }
             (5, Some(document_id)) => holders[at].delete(document_id).await,
@@ -834,16 +855,16 @@ async fn meet(work: Work, at: usize) -> bool {
         holders[1].work().await;
     }
     if matches!(work, Work::Build) {
-        holders[1].update(document_id, false, 2).await;
+        holders[1].update(document_id, Some(false), 2).await;
     }
-    holders[0].update(document_id, true, 1).await;
+    holders[0].update(document_id, Some(true), 3).await;
     let change = holders[0].published().await;
     assert_eq!(change.len(), 1);
 
     let holder = &holders[1];
     let one = async {
         match work {
-            Work::Update => holder.update(document_id, false, 2).await,
+            Work::Update => holder.update(document_id, None, 2).await,
             Work::Delete => holder.delete(document_id).await,
             Work::Project => holder.project().await,
             Work::Build => {

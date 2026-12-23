@@ -5,7 +5,7 @@
 use byteview::ByteView;
 use ulid::Ulid;
 
-use super::reads::realm_config;
+use super::reads::{realm_config, shared_config};
 use super::{ApplyError, PlacementOutcome, Step, invalid};
 use crate::deferred_topics::DocumentSyncDependency;
 use crate::document::{DocumentChange, DocumentTarget};
@@ -41,6 +41,21 @@ use crate::types::{Key, KeySpace, Value};
 
 /// A row to write: key space, key and value.
 pub type Row = (KeySpace, Key, Value);
+
+/// Asks at once for the rows that fence and place `record`, so a run over many records does not
+/// replay for each kind of row.
+pub fn want_fences(rows: &mut PlanRows, record: &MetadataRegistryRecord) {
+    let realm_id = record.realm_id;
+    let config = DocumentTarget::RealmConfig { realm_id };
+    let lifecycle = document_lifecycle_key(record.document_id);
+    rows.want(DOCUMENT_LIFECYCLE_KEYSPACE, lifecycle);
+    rows.want(
+        GRAPH_LIFECYCLE_KEYSPACE,
+        graph_lifecycle_key(&record.graph_iri),
+    );
+    rows.want(GROUP_DELETE_KEYSPACE, record.group_id.to_bytes().to_vec());
+    rows.want(config.storage_keyspace(), config.storage_key());
+}
 
 /// Whether the group is deleted for good; a change to one whose deletion is pending waits.
 pub fn group_fence(rows: &mut PlanRows, group_id: Ulid) -> Step<bool> {
@@ -83,6 +98,8 @@ impl RowPlan for RegistryUpsertPlan {
             document_id: record.document_id,
         };
         let accepted = PlacementOutcome::Accepted(());
+        want_fences(rows, record);
+        rows.want(target.storage_keyspace(), target.storage_key());
         let delete_present = delete_record(rows, record.document_id)?.is_some();
         if record_fenced(rows, record)? {
             // The stale local row carries the timestamp half of its index key; the fenced
@@ -216,6 +233,7 @@ impl RowPlan for PidMappingPlan {
     fn plan(&self, rows: &mut PlanRows) -> Step<Planned<PlacementOutcome<bool>>> {
         let incoming = &self.incoming;
         let placement = self.placement;
+        rows.want(ID_MAPPING_KEYSPACE, persistent_id_key(incoming.target));
         match derive_placement(rows, self.realm_id, None, incoming.target, placement)? {
             PlacementOutcome::Accepted(_) => {}
             PlacementOutcome::Deferred(dependency) => {
@@ -615,7 +633,7 @@ pub fn derive_placement(
     if placement == PlacementRef::NIL || placement.strategy_id.is_nil() {
         return Ok(PlacementOutcome::Rejected);
     }
-    let Some(config) = realm_config(rows, realm_id)? else {
+    let Some(config) = shared_config(rows, realm_id)? else {
         return Ok(PlacementOutcome::Deferred(
             DocumentSyncDependency::RealmConfig(realm_id),
         ));
@@ -626,11 +644,13 @@ pub fn derive_placement(
     let Ok(id) = MetaResourceId::from_bytes(document_id.to_bytes()) else {
         return Ok(PlacementOutcome::Rejected);
     };
-    let resolved = match config.binding_directory().resolve_id(&id, |strategy_id| {
-        config
-            .strategy(&strategy_id)
-            .and_then(|strategy| u16::try_from(strategy.shard_count).ok())
-    }) {
+    let resolved = match rows
+        .binding_directory(&config)
+        .resolve_id(&id, |strategy_id| {
+            config
+                .strategy(&strategy_id)
+                .and_then(|strategy| u16::try_from(strategy.shard_count).ok())
+        }) {
         Ok(resolved) => resolved,
         Err(BindingError::UnknownStrategy(_)) => {
             return Ok(PlacementOutcome::Deferred(dependency));

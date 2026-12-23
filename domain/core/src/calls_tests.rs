@@ -452,39 +452,54 @@ fn finished() -> GroupEvent {
     }
 }
 
+// A call and a further group of the same form join the open window.
 #[test]
 fn window_adds_members() {
-    let window = IoCall::Group(EffectGroup {
-        members: vec![Effect::Delay(Duration::from_secs(1))],
-        limit: 2,
-        form: GroupForm::Window,
-    });
-    let mut procedure = script(vec![window]);
-    procedure.on_member = Some(IoCall::Delay(Duration::from_secs(2)));
-    let mut operation = run(procedure, false);
-    assert!(matches!(operation.start().as_slice(), [Effect::Group(_)]));
-    let first = GroupEvent::Member {
-        index: 0,
-        result: GroupResult::Done(Box::new(Event::Delayed)),
-    };
-    let effects = operation.step(Event::Group(first));
-    assert_eq!(
-        effects.as_slice(),
-        &[Effect::Delay(Duration::from_secs(2))],
-        "the call joins the open window"
-    );
-    let second = GroupEvent::Member {
-        index: 1,
-        result: GroupResult::Done(Box::new(Event::Delayed)),
-    };
-    assert!(operation.step(Event::Group(second)).is_empty());
-    assert!(!operation.is_complete());
-    assert!(operation.step(Event::Group(GroupEvent::Closed)).is_empty());
-    let Ok(seen) = operation.finalize() else {
-        panic!("the window run finishes");
-    };
-    assert_eq!(seen.len(), 3);
-    assert_eq!(seen[2], IoResult::Group(GroupEvent::Closed));
+    let forms = [GroupForm::Window, GroupForm::Tasks];
+    for (form, grouped) in forms
+        .into_iter()
+        .flat_map(|form| [(form, false), (form, true)])
+    {
+        let window = IoCall::Group(EffectGroup {
+            members: vec![Effect::Delay(Duration::from_secs(1))],
+            limit: 2,
+            form,
+        });
+        let mut procedure = script(vec![window]);
+        let later = Duration::from_secs(2);
+        procedure.on_member = Some(match grouped {
+            true => IoCall::Group(EffectGroup {
+                members: vec![Effect::Delay(later)],
+                limit: 2,
+                form,
+            }),
+            false => IoCall::Delay(later),
+        });
+        let mut operation = run(procedure, false);
+        assert!(matches!(operation.start().as_slice(), [Effect::Group(_)]));
+        let first = GroupEvent::Member {
+            index: 0,
+            result: GroupResult::Done(Box::new(Event::Delayed)),
+        };
+        let effects = operation.step(Event::Group(first));
+        assert_eq!(
+            effects.as_slice(),
+            &[Effect::Delay(later)],
+            "the call joins the open window"
+        );
+        let second = GroupEvent::Member {
+            index: 1,
+            result: GroupResult::Done(Box::new(Event::Delayed)),
+        };
+        assert!(operation.step(Event::Group(second)).is_empty());
+        assert!(!operation.is_complete());
+        assert!(operation.step(Event::Group(GroupEvent::Closed)).is_empty());
+        let Ok(seen) = operation.finalize() else {
+            panic!("the window run finishes");
+        };
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[2], IoResult::Group(GroupEvent::Closed));
+    }
 }
 
 #[test]

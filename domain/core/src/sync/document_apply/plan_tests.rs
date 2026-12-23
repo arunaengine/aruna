@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ulid::Ulid;
 
@@ -12,8 +12,8 @@ use super::create::{CreateBatchOutcome, CreateBatchPlan, CreateEventPlan, Pendin
 use super::distribution::{DistributionPlan, ReplayForkPlan, RetryParkedPlan};
 use super::events::{ApplyEventPlan, ApplyOutcome, PolicyChangePlan, WatchChangePlan};
 use super::fixtures::{
-    actor, batch_event, check_plan, config_target, config_topic, info_target, info_upsert,
-    info_upsert_epoch, node, realm, signature, single_event, snapshot_event,
+    actor, batch_event, check_plan, config_target, config_topic, identity, info_target,
+    info_upsert, info_upsert_epoch, node, realm, signature, single_event, snapshot_event,
 };
 use super::followups::{FollowUpNode, QueuedApply, followup_id, followup_row};
 use super::links::LinkPlan;
@@ -36,8 +36,8 @@ use crate::effects::{Effect, StorageEffect};
 use crate::events::{Event, StorageEvent};
 use crate::keyspaces::{
     APPLIED_OPS_KEYSPACE, APPLIED_ORDER_KEYSPACE, APPLIED_SYNC_KEYSPACE,
-    DOCUMENT_LIFECYCLE_KEYSPACE, GROUP_DELETE_KEYSPACE, SHARD_MANIFEST_KEYSPACE,
-    SYNC_REVISION_KEYSPACE,
+    DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE, GROUP_DELETE_KEYSPACE, ID_MAPPING_KEYSPACE,
+    METADATA_INDEX_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use crate::metadata::{
     GraphLifecycleRecord, MetadataBatchSource, MetadataDeleteRecord, MetadataEventPayload,
@@ -54,7 +54,9 @@ use crate::structs::identity::group_delete::{
     GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord,
 };
 use crate::structs::identity::realm::RealmConfigDocument;
-use crate::structs::persistent_id::{PersistentIdMapping, PersistentIdRevision};
+use crate::structs::persistent_id::{
+    PersistentIdMapping, PersistentIdRevision, persistent_id_change,
+};
 use crate::structs::placement::policy::document::{
     PlacementPolicyDocument, PolicyPublicationClaim,
 };
@@ -334,14 +336,6 @@ fn policy_document() -> PlacementPolicyDocument {
     )
     .sign(&secret);
     PlacementPolicyDocument::new(realm(), &policy, publication)
-}
-
-fn identity() -> SyncQuarantineIdentity {
-    SyncQuarantineIdentity {
-        topic: config_topic(),
-        actor: actor(),
-        actor_seq: 1,
-    }
 }
 
 fn rejection() -> SyncRejection {
@@ -836,6 +830,52 @@ fn registry_events_join() {
     assert_eq!(outcome.applied.len(), 3);
     assert_eq!(outcome.accepted.len(), 1);
     assert_eq!(outcome.failed, None);
+}
+
+// All rows that decide on a new document are read at once, so a pass over many documents replays
+// them once and not again for each kind of row.
+#[test]
+fn new_document_reads() {
+    let (mut create, stored) = accepted_create();
+    let placement = create.record.record.placement;
+    create.lifecycle_revision = Some(change(DocumentChangeKind::Upsert, placement));
+    let document_id = create.record.record.document_id;
+    let mapping = PersistentIdMapping {
+        pid: PersistentIdMapping::automatic_pid(document_id, false),
+        target: document_id,
+        ..pid_mapping()
+    };
+    let publisher = irokle::PeerId::from_bytes(*node().as_bytes());
+    let mapping = ApplyEventPlan {
+        actor_id: irokle::actor_id_for(config_topic(), publisher),
+        event: DocumentEvent::Upsert {
+            event_id: create.record.event_id,
+            target: DocumentTarget::PersistentIdMapping { document_id },
+            bytes: mapping.to_bytes().unwrap(),
+            change: persistent_id_change(&mapping, placement),
+        },
+        ..registry_event(&create, 20)
+    };
+    let events = vec![registry_event(&create, 20), mapping];
+    let cursor = vec![(config_topic(), cursor_row())];
+    let plan = CreateBatchPlan::new(vec![create], cursor, Vec::new()).unwrap();
+    let plan = plan.applying(events).queuing(Some(followup_node()));
+    let mut operation = PlanOperation::new(plan);
+    let Ok(Next::Call(IoCall::Read(keys))) = operation.first() else {
+        panic!("a plan reads its rows first");
+    };
+    let values = keys.iter().map(|key| stored.get(key).cloned()).collect();
+    let writes = match operation.next(IoResult::Values(values)) {
+        Ok(Next::Call(IoCall::Write(writes))) => writes,
+        other => panic!("the plan asked again: {other:?}"),
+    };
+    let spaces: BTreeSet<_> = writes.iter().map(|(space, ..)| *space).collect();
+    let stored = [
+        ID_MAPPING_KEYSPACE,
+        EVENT_LOG_KEYSPACE,
+        METADATA_INDEX_KEYSPACE,
+    ];
+    assert!(stored.iter().all(|space| spaces.contains(space)));
 }
 
 // A failing event keeps only the cursor of its own topic back.

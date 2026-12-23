@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use byteview::ByteView;
+use irokle::{EventEnvelope, PayloadBatch};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
@@ -681,6 +682,8 @@ pub struct ReconcileBatch {
     /// Ops whose payload never decoded into an event.
     pub rejections: Vec<crate::structs::sync_quarantine::SyncRejection>,
     pub events: Vec<BatchEvent>,
+    /// Whether the topic holds more events behind this batch.
+    pub more: bool,
 }
 
 /// One step of an overflow replay over a topic's stored events.
@@ -699,12 +702,15 @@ pub enum OverflowPage {
     },
 }
 
-/// One event of a [`ReconcileBatch`] with its publishing actor and that actor's sequence.
+/// One document event of a [`ReconcileBatch`] with its publishing actor, that actor's sequence and
+/// its position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchEvent {
     pub event: DocumentEvent,
     pub actor: irokle::ActorId,
     pub actor_seq: u64,
+    /// The place of the document in the signed event of that sequence.
+    pub position: u32,
     /// Whether the topic's shard publisher policy admits this actor at this sequence.
     pub publisher_allowed: bool,
 }
@@ -718,6 +724,10 @@ pub struct DocumentReconcileResult {
     /// next pass. A stored follow-up never carries it.
     #[serde(skip)]
     pub failed: Option<ApplyError>,
+    /// Topics with more events than the pass took, for the caller's next pass. A topic that waits
+    /// for something else is not among them.
+    #[serde(skip)]
+    pub left: Vec<irokle::TopicId>,
 }
 
 impl DocumentReconcileResult {
@@ -779,8 +789,76 @@ impl AppliedSync {
     }
 }
 
+/// The signed event of a document topic: document events that were published together, in their
+/// order. The op id and the position of a document event in it name that document event for good.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, irokle::Event)]
 #[irokle(type_id = "aruna.document.v3")]
+pub struct DocumentBatch(PayloadBatch);
+
+impl DocumentBatch {
+    /// Document events one signed event may carry. A reader refuses a larger one as a whole, so
+    /// what one event leaves behind stays bounded.
+    pub const LIMIT: usize = 1_024;
+
+    /// The signed event that carries the encoded document events `payloads`.
+    pub fn envelope(payloads: Vec<bytes::Bytes>) -> irokle::Result<EventEnvelope> {
+        if payloads.len() > Self::LIMIT {
+            return Err(irokle::Error::OpTooLarge);
+        }
+        let batches = PayloadBatch::pack(payloads, irokle::MAX_EVENT_BYTES)?;
+        let mut batches = batches.into_iter();
+        match (batches.next(), batches.next()) {
+            (Some(batch), None) => EventEnvelope::encode_event(&Self(batch)),
+            (None, _) => Err(irokle::Error::Storage("an event needs a document".into())),
+            _ => Err(irokle::Error::OpTooLarge),
+        }
+    }
+
+    /// The signed event of `event` alone.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn single(event: &DocumentEvent) -> EventEnvelope {
+        let payload = event.to_payload().expect("a document event encodes");
+        Self::envelope(vec![payload]).expect("a document event fits a signed event")
+    }
+
+    /// Reads a signed event. One of another form fails as a whole and names no document.
+    pub fn read(envelope: &EventEnvelope) -> Result<Self, String> {
+        let batch: Self = (envelope.decode_event()).map_err(|error| error.to_string())?;
+        // Decoding stops at the end of the batch, so bytes behind it show another form.
+        let read = batch.0.encoded_len().map_err(|error| error.to_string())?;
+        let count = batch.0.payloads().len();
+        if count == 0 || read != envelope.payload.len() {
+            return Err("the event is not a batch of document events".to_string());
+        }
+        if count > Self::LIMIT {
+            return Err(format!("the event carries {count} documents"));
+        }
+        Ok(batch)
+    }
+
+    /// The encoded document events, each at its position from zero.
+    pub fn payloads(&self) -> &[bytes::Bytes] {
+        self.0.payloads()
+    }
+
+    /// The document event at `position`, `None` where there is none or it cannot be read.
+    pub fn event(&self, position: u32) -> Option<DocumentEvent> {
+        let payload = self.payloads().get(usize::try_from(position).ok()?)?;
+        DocumentEvent::from_payload(payload).ok()
+    }
+
+    /// The document events that can be read, with their positions.
+    pub fn events(&self) -> impl Iterator<Item = (u32, DocumentEvent)> + '_ {
+        (0..)
+            .zip(self.payloads())
+            .filter_map(|(position, payload)| {
+                let event = DocumentEvent::from_payload(payload).ok()?;
+                Some((position, event))
+            })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DocumentEvent {
     Upsert {
         event_id: Ulid,
@@ -804,6 +882,15 @@ pub enum DocumentEvent {
 }
 
 impl DocumentEvent {
+    /// The event as one payload of a [`DocumentBatch`].
+    pub fn to_payload(&self) -> Result<bytes::Bytes, ConversionError> {
+        Ok(bytes::Bytes::from(postcard::to_allocvec(self)?))
+    }
+
+    pub fn from_payload(payload: &[u8]) -> Result<Self, ConversionError> {
+        Ok(postcard::from_bytes(payload)?)
+    }
+
     pub fn target(&self) -> &DocumentTarget {
         match self {
             Self::Upsert { target, .. }
@@ -846,6 +933,12 @@ pub enum DocumentEffect {
         peers: Vec<NodeId>,
     },
     SyncDocuments {
+        topics: Vec<irokle::TopicId>,
+        peers: Vec<NodeId>,
+    },
+    /// Brings `peers` what this node published to `topics` and pulls nothing. The answer names the
+    /// topics whose own events still wait for a reconcile here, normally none.
+    DeliverDocuments {
         topics: Vec<irokle::TopicId>,
         peers: Vec<NodeId>,
     },
