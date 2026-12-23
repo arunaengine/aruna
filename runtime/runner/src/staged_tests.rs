@@ -474,3 +474,151 @@ async fn sync_shares_commit() {
     }
 }
 
+/// Renames one graph, adds one and deletes one, while a fault meets one of the storage calls.
+struct ChangeSet;
+
+const BEFORE: &[(usize, Option<&str>)] = &[(0, Some("old")), (2, Some("gone"))];
+const AFTER: &[(usize, Option<&str>)] = &[(0, Some("new")), (1, Some("added")), (2, None)];
+
+/// Whether the names are those after the set or before it; never a mix.
+async fn is_changed(context: &DriverContext) -> bool {
+    let held = names(context, 3).await;
+    let changed = held == [some("new"), some("added"), None];
+    assert!(
+        changed || held == [some("old"), None, some("gone")],
+        "{held:?}"
+    );
+    changed
+}
+
+impl Scenario for ChangeSet {
+    async fn context(&self, storage: StorageHandle, files: &Path) -> DriverContext {
+        context_on(storage, files)
+    }
+
+    async fn seed(&self, context: &DriverContext) {
+        let seeded = drive(StoreNames::new(BEFORE), context).await;
+        seeded.expect("the names are stored");
+    }
+
+    async fn act(&self, context: &DriverContext) -> Result<(), String> {
+        let changed = drive(StoreNames::new(AFTER), context).await;
+        changed.map(drop).map_err(|error| error.to_string())
+    }
+
+    async fn recover(&self, _context: &DriverContext) {}
+
+    async fn check(&self, context: &DriverContext, _: &Path, acknowledged: bool) -> Vec<String> {
+        match is_changed(context).await || !acknowledged {
+            true => Vec::new(),
+            false => vec!["the acknowledged set is gone".to_string()],
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_survives_faults() {
+    assert_sound(&ChangeSet).await;
+}
+
+/// Ends the process at step `stop`: each storage call has a step before it and one after it.
+fn stopping_storage(real: &StorageHandle, stop: usize) -> StorageHandle {
+    let (proxy, receivers) = real.proxy_channels();
+    drop(receivers.bulk);
+    let (real, runtime) = (real.clone(), tokio::runtime::Handle::current());
+    std::thread::spawn(move || {
+        let steps = Arc::new(AtomicUsize::new(0));
+        while let Ok((effect, response, _span, _queued, in_flight)) = receivers.foreground.recv() {
+            let (real, steps) = (real.clone(), steps.clone());
+            runtime.spawn(async move {
+                let pass = || {
+                    if steps.fetch_add(1, Ordering::SeqCst) == stop {
+                        std::process::exit(STOPPED);
+                    }
+                };
+                pass();
+                let Event::Storage(event) = real.send_storage_effect(effect).await else {
+                    unreachable!("a storage call answers a storage event");
+                };
+                pass();
+                let _ = response.send(event);
+                drop(in_flight);
+            });
+        }
+    });
+    proxy
+}
+
+// A process may end at any step of a run on a real database. After the restart graph and row agree
+// for every document, and an answered run is there whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_set_whole() {
+    for kind in DatabaseKind::DURABLE {
+        let mut outcomes = Vec::new();
+        for step in 0.. {
+            let dir = tempdir().expect("a folder");
+            let status = Command::new(std::env::current_exe().expect("the test binary"))
+                .args([
+                    "driver::staged_test::stopped_child",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(KIND_ENV, kind.label())
+                .env(ROOT_ENV, dir.path())
+                .env(STEP_ENV, step.to_string())
+                .status()
+                .expect("the child runs");
+            let context = context_on(open_storage(*kind, dir.path()), dir.path());
+            outcomes.push(is_changed(&context).await);
+            match status.code() {
+                Some(STOPPED) => {}
+                Some(0) => break,
+                _ => panic!("the child failed: {status}"),
+            }
+        }
+        // The first steps come before the commit, and the child that ran to its end did it.
+        assert_eq!((outcomes[0], outcomes.last()), (false, Some(&true)));
+        assert!(
+            outcomes.len() > 3 && outcomes.is_sorted(),
+            "{kind}: {outcomes:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_child() {
+    let (Ok(kind), Ok(root)) = (std::env::var(KIND_ENV), std::env::var(ROOT_ENV)) else {
+        return;
+    };
+    let step = std::env::var(STEP_ENV).expect("a step");
+    let root = Path::new(&root);
+    let real = open_storage(kind.parse().expect("a database"), root);
+    let context = context_on(real.clone(), root);
+    ChangeSet.seed(&context).await;
+    let stopping = stopping_storage(&real, step.parse().expect("a number"));
+    let context = DriverContext {
+        graph_handle: context.graph_handle.clone(),
+        ..test_context(stopping)
+    };
+    ChangeSet.act(&context).await.expect("the set commits");
+    std::process::exit(0);
+}
+
+// The memory storage of the tests holds graphs and rows in the same way.
+#[tokio::test]
+async fn memory_node_restarts() {
+    let dir = tempdir().expect("a folder");
+    let storage = MemoryStorage::open();
+    let context = context_on(storage.clone(), dir.path());
+    drive(StoreNames::new(AFTER), &context)
+        .await
+        .expect("the set commits");
+    let staged = context.graph_handle.as_ref().expect("a graph store");
+    let staged = staged.stage(vec![change(&graph_iri(0), Some("open"))], Vec::new());
+    let staged = staged.await.expect("staged");
+    let open = StoragePort::attach(&storage, staged.txn, staged.part).expect("attached");
+    drop(context);
+    let context = context_on(MemoryStorage::reopen(&storage), dir.path());
+    drop(open);
+    assert_eq!(names(&context, 3).await, [some("new"), some("added"), None]);
+}
