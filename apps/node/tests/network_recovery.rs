@@ -130,11 +130,9 @@ async fn rejoin_peer(
         relay_method: RelayMethod::None,
         max_uni_streams: joiner.config.max_uni_streams,
         max_bidi_streams: joiner.config.max_bidi_streams,
-        sync_storage_path: Some(directory.path().join("document-sync")),
         document_sync_runtime: Some(aruna::startup::resources::sync_runtime(
             joiner.config.document_sync_runtime,
         )),
-        database: joiner.config.database,
         fjall_persist_policy: joiner.config.fjall_persist_policy,
         extra_roots: joiner.config.extra_roots.clone(),
     };

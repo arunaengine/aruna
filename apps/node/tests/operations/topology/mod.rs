@@ -1136,7 +1136,6 @@ pub async fn spawn_sync_node(
             realm_id,
             discovery_method: DiscoveryMethod::None,
             relay_method: RelayMethod::None,
-            sync_storage_path: Some(temp_dir.path().join("document-sync")),
             document_sync_runtime: sync,
             ..NetConfig::default()
         },
@@ -1741,13 +1740,11 @@ pub async fn spawn_node_with(
     let net = NetHandle::new(
         NetConfig {
             bind_addr: "127.0.0.1:0".parse().expect("valid bind addr"),
-            database: load_database(),
             fjall_persist_policy: policy,
             secret_key,
             realm_id,
             discovery_method: DiscoveryMethod::None,
             relay_method: RelayMethod::None,
-            sync_storage_path: Some(dir.join("document-sync")),
             ..NetConfig::default()
         },
         storage.clone(),

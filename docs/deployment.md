@@ -107,22 +107,28 @@ skew exceeds `MAX_CLOCK_SKEW_SECS` (default 300 seconds).
 
 A node keeps its state in one embedded database, chosen with `ARUNA_DATABASE`. The default `fjall`
 is what all nodes ran on so far. `sqlite` is new: it has not yet run in production, so try it on a
-test node first. The setting applies to the main store, the document sync store and the metadata
-graph together. It is a choice for a new node: a node whose folders hold the other database does not
-start, writes nothing, and names the folder and what to do.
+test node first. The setting applies to the main store and the metadata graph together. It is a
+choice for a new node: a node whose folders hold the other database does not start, writes nothing,
+and names the folder and what to do.
+
+The main store also holds the document sync rows. Earlier releases kept them in a database of their
+own, in `<DATABASE_DIR>/document-sync` or where `DOCUMENT_SYNC_STORAGE_PATH` named it. A node that
+finds such a database does not serve: it stays up, `/healthz` answers 503, and the answer and the
+log say what to do. Without such a database, remove `DOCUMENT_SYNC_STORAGE_PATH`; the node refuses
+to start while it is set.
 
 The settings that start with `ARUNA_FJALL_` keep their names and apply to both databases:
 
 | Setting | With `fjall` | With `sqlite` |
 | :--- | :--- | :--- |
 | `ARUNA_FJALL_PERSIST_MODE` | when a write counts as stored | the same |
-| `ARUNA_FJALL_CACHE_MIB` | block cache of the main store | cache for writes; reads use the file cache of the system, so a larger value helps little |
+| `ARUNA_FJALL_CACHE_MIB` | block cache of the main store with the document sync rows | cache for writes; reads use the file cache of the system, so a larger value helps little |
 | `ARUNA_FJALL_SLOW_CALL_MS` | when a database call is reported as slow | the same |
 
 Before going live, adjust two database settings in your environment file. Set
 `ARUNA_FJALL_PERSIST_MODE=sync_all`: by default Aruna uses `buffer` for higher write throughput,
 which can drop the last few writes on a sudden power loss. On machines with 16 to 32+ GiB RAM and
-the database `fjall`, also consider raising `ARUNA_FJALL_CACHE_MIB` from its `256` MiB default to
+the database `fjall`, also consider raising `ARUNA_FJALL_CACHE_MIB` from its `768` MiB default to
 `2048` or `4096` to reduce disk reads on busy nodes.
 
 SSD storage for the database is recommended, not required. A database call that takes 50 ms or
@@ -652,9 +658,8 @@ upstream revision after release `0.101.0`, whose `relay-urls` command fails for 
 
 | Host path | Container path / variable | Contents | In `aruna-doctor backup` |
 | :--- | :--- | :--- | :--- |
-| `/srv/aruna/data` | `/data` (`DATABASE_DIR`) | Main database, node and realm keys, users, groups, buckets, object metadata, tokens, sync state | Yes (`main/`) |
+| `/srv/aruna/data` | `/data` (`DATABASE_DIR`) | Main database, node and realm keys, users, groups, buckets, object metadata, tokens, replicated realm, group, and user documents | Yes (`main/`) |
 | `/srv/aruna/data/craqle` | `CRAQLE_STORAGE_PATH` | RO-Crate RDF graph (`craqle/store`) and Tantivy search index | Yes (`craqle/store`; index rebuilds) |
-| `/srv/aruna/data/document-sync` | `DOCUMENT_SYNC_STORAGE_PATH` | Replicated realm, group, and user documents | Yes (`document-sync/`) |
 | `/srv/aruna/data/git` | `<DATABASE_DIR>/git` | Bare Git repositories for native Git and ARC datasets | Yes (`git`) |
 | `/srv/aruna/blobs` | `/blobs` (`CONTENT_DIR`, default `<DATABASE_DIR>/blobstore`) | Stored file bytes for local filesystem backend | No (in `aruna-doctor bundle`) |
 | `/srv/aruna/data/vfs-stage` | `ARUNA_VFS_STAGE_DIR` | Open writes and retained checkpoints for SMB/NFS mounts | No |
@@ -764,7 +769,7 @@ read. It is the raw content: keys and values are the binary records of the node,
 docker compose run --rm --no-deps -v /srv/aruna/backups:/backups aruna \
   /run/aruna-doctor export-raw /data /backups/node.sqlite
 docker compose run --rm --no-deps -v /srv/aruna/backups:/backups aruna \
-  /run/aruna-doctor export-raw /data/document-sync /backups/sync.jsonl --format json-lines
+  /run/aruna-doctor export-raw /data/craqle/store /backups/graph.jsonl --format json-lines
 ```
 
 The default format is one SQLite file with a table for each keyspace. Its table `keyspaces` tells
@@ -877,8 +882,8 @@ cannot start from it.
 
 Before a hardware move or a planned rebuild, stop the node and write one bundle file that holds
 the whole node: the main store (with the node identity and the keys derived from it),
-`craqle/store`, `document-sync`, the Git repositories, every file below `CONTENT_DIR`, `.env`, and
-`backends.toml` when the node has one. The file ends with entry counts and a BLAKE3 checksum.
+`craqle/store`, the Git repositories, every file below `CONTENT_DIR`, `.env`, and `backends.toml`
+when the node has one. The file ends with entry counts and a BLAKE3 checksum.
 Close SMB and NFS writes and publish retained stages before you stop the node, as described for
 live backups above. A stopped node cannot publish them, and the bundle command refuses them.
 
@@ -894,9 +899,9 @@ docker compose up -d
 The bundle command opens the node's stores itself and holds them until the file is written. A
 running node already holds them, so the command refuses to run while the node is up, and the node
 cannot start while a bundle is written. Leave out `--backends-file` when the node has no
-`backends.toml`; `--content-dir` defaults to `<DATABASE_DIR>/blobstore`, `--sync-path` to
-`<DATABASE_DIR>/document-sync`, and `--craqle-path` to `<DATABASE_DIR>/craqle`. Pass those flags
-whenever `CONTENT_DIR`, `DOCUMENT_SYNC_STORAGE_PATH`, or `CRAQLE_STORAGE_PATH` point elsewhere.
+`backends.toml`; `--content-dir` defaults to `<DATABASE_DIR>/blobstore`, and `--craqle-path` to
+`<DATABASE_DIR>/craqle`. Pass those flags whenever `CONTENT_DIR` or `CRAQLE_STORAGE_PATH` point
+elsewhere.
 The command writes into an owner-only temporary file, checks the whole file, and only then
 publishes it under its name. It never replaces an existing file.
 
@@ -915,9 +920,8 @@ The bundle covers one node at one instant. It does not cover:
   through document sync once it runs again.
 
 Stored blob locations name the blob folder they were written to. Restore the blobs to the same
-`CONTENT_DIR` path the node used before, move `document-sync/` and `craqle/` back to any
-configured `DOCUMENT_SYNC_STORAGE_PATH` and `CRAQLE_STORAGE_PATH`, and keep those paths in the
-restored `.env`.
+`CONTENT_DIR` path the node used before, move `craqle/` back to any configured
+`CRAQLE_STORAGE_PATH`, and keep those paths in the restored `.env`.
 
 ### Moving a node to another database
 
@@ -955,9 +959,8 @@ At its end the command prints the rows and the checksum of each keyspace and the
   were written to.
 - The command names the entries of the old folder that it did not copy. Move `blobstore/` into the
   new folder when `CONTENT_DIR` is not set. `spool/` and other temporary folders are created again.
-- If `DOCUMENT_SYNC_STORAGE_PATH` or `CRAQLE_STORAGE_PATH` is set, name those folders with
-  `--sync-path` and `--craqle-path`. The copy holds them in `document-sync/` and `craqle/`. Move
-  them to new folders and change the settings, or remove the settings.
+- If `CRAQLE_STORAGE_PATH` is set, name that folder with `--craqle-path`. The copy holds it in
+  `craqle/`. Move it to a new folder and change the setting, or remove the setting.
 
 > [!CAUTION]
 > Once the node has started on the copy, never start the old folder again as this node. Both would
@@ -975,9 +978,9 @@ the file. Add `--database sqlite` for a node with `ARUNA_DATABASE=sqlite`.
 ### Restoring from backup
 
 1. Restore `/srv/aruna/blobs` (or verify external S3 backends are reachable). For a bundle, move
-   `blobstore/` of the restored directory to the old `CONTENT_DIR` (and `document-sync/` or
-   `craqle/` to `DOCUMENT_SYNC_STORAGE_PATH` or `CRAQLE_STORAGE_PATH` if overridden) after step 2,
-   and put `config/.env` and `config/backends.toml` back to their host files in `/srv/aruna/config`.
+   `blobstore/` of the restored directory to the old `CONTENT_DIR` (and `craqle/` to
+   `CRAQLE_STORAGE_PATH` if overridden) after step 2, and put `config/.env` and
+   `config/backends.toml` back to their host files in `/srv/aruna/config`.
 2. Restore the database archive (`.bak`) or bundle (`.bundle`) into a new, non-existent folder using
    the same pinned image tag or digest that created it:
 
@@ -1445,8 +1448,7 @@ dashboard in
 first scrape is caught by `ArunaNodeDown` instead. Every 10 seconds the node asks the file system
 that holds `DATABASE_DIR` and the one that holds `CONTENT_DIR` for their space, network mounts and
 links included. A path whose space cannot be read has no series, so `ArunaFreeSpaceLow` stays
-silent for it. `CRAQLE_STORAGE_PATH`, `DOCUMENT_SYNC_STORAGE_PATH` and `SPOOL_PATH` may lie on other
-volumes, and `CONTENT_DIR` is reported even when blobs live in another backend; watch those volumes
+silent for it. `CRAQLE_STORAGE_PATH` and `SPOOL_PATH` may lie on other volumes, and `CONTENT_DIR` is reported even when blobs live in another backend; watch those volumes
 with a host exporter.
 
 One fault can raise several alerts. Stuck storage fails the `storage` and `sync` readiness checks

@@ -59,6 +59,11 @@ impl StorageHandle {
         self.metrics.fault_at(Instant::now())
     }
 
+    /// Fails the health of a node that found the sync database of an earlier release.
+    pub fn report_old_sync(&self) {
+        self.metrics.old_sync.store(true, Ordering::Relaxed);
+    }
+
     /// Closes the write path before the final sync. Every mutating effect that
     /// arrives afterwards is rejected and counted, so a leaked child task can
     /// never commit behind a completed `sync_all`.

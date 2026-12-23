@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use crate::topology::{load_database, open_store};
+use crate::topology::open_store;
 use aruna_core::id::NodeId;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::identity::realm::RealmId;
@@ -57,8 +57,6 @@ async fn make_node(realm_id: RealmId, seed: u8) -> RecoveryNode {
         NetConfig {
             secret_key: Some(iroh::SecretKey::from_bytes(&[seed; 32])),
             realm_id,
-            sync_storage_path: Some(dir.path().join("document-sync")),
-            database: load_database(),
             ..aruna_runner::testing::local_net()
         },
         storage.clone(),
