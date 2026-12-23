@@ -706,7 +706,7 @@ fn ended_limits_stay() {
 }
 
 #[test]
-fn saved_path_keeps_rule() {
+fn saved_path_rule() {
     // An upload that began in an older provider bucket ends under the rule of that bucket.
     let snapshot = overflowed(6);
     let storage = BackendRef::Group(Ulid::from_bytes([2u8; 16]));
