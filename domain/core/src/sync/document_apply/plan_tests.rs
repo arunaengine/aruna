@@ -36,7 +36,8 @@ use crate::effects::{Effect, StorageEffect};
 use crate::events::{Event, StorageEvent};
 use crate::keyspaces::{
     APPLIED_OPS_KEYSPACE, APPLIED_ORDER_KEYSPACE, APPLIED_SYNC_KEYSPACE,
-    DOCUMENT_LIFECYCLE_KEYSPACE, GROUP_DELETE_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    DOCUMENT_LIFECYCLE_KEYSPACE, GROUP_DELETE_KEYSPACE, ID_MAPPING_KEYSPACE,
+    SYNC_REVISION_KEYSPACE,
 };
 use crate::metadata::{
     GraphLifecycleRecord, MetadataBatchSource, MetadataDeleteRecord, MetadataEventPayload,
@@ -52,7 +53,10 @@ use crate::structs::identity::group_delete::{
     GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord,
 };
 use crate::structs::identity::realm::RealmConfigDocument;
-use crate::structs::persistent_id::{PersistentIdMapping, PersistentIdRevision};
+use crate::structs::persistent_id::{
+    PersistentIdMapping, PersistentIdRevision, persistent_id_change, persistent_id_key,
+    persistent_id_target,
+};
 use crate::structs::placement::policy::document::{
     PlacementPolicyDocument, PolicyPublicationClaim,
 };
@@ -696,6 +700,7 @@ fn accepted_create() -> (PendingCreateApply, Stored) {
         bytes: vec![1],
         lifecycle_revision: None,
         message: None,
+        mapping: None,
     };
     let config_target = DocumentTarget::RealmConfig { realm_id: realm() };
     let row = (
@@ -820,6 +825,73 @@ fn registry_events_join() {
     assert_eq!(outcome.applied.len(), 3);
     assert_eq!(outcome.accepted.len(), 1);
     assert_eq!(outcome.failed, None);
+}
+
+/// The event of `mapping`, sent by the node that made its revision.
+fn mapping_event(mapping: &PersistentIdMapping, placement: PlacementRef) -> ApplyEventPlan {
+    let publisher = irokle::PeerId::from_bytes(*mapping.revision.actor.as_bytes());
+    ApplyEventPlan {
+        topic_id: config_topic(),
+        actor_id: irokle::actor_id_for(config_topic(), publisher),
+        realm_id: realm(),
+        identity: identity(),
+        event: DocumentEvent::Upsert {
+            event_id: mapping.revision.event_id,
+            target: persistent_id_target(mapping.target),
+            bytes: mapping.to_bytes().unwrap(),
+            change: persistent_id_change(mapping, placement),
+        },
+    }
+}
+
+// A create enters the persistent id it carries, and never over a newer one, whatever comes first.
+#[test]
+fn create_enters_mapping() {
+    let (mut create, stored) = accepted_create();
+    let document_id = create.record.record.document_id;
+    let placement = create.record.record.placement;
+    let revision = |at| PersistentIdRevision {
+        event_id: Ulid::from_parts(at, 1),
+        actor: node(),
+        occurred_at_ms: at,
+    };
+    let owner = UserId::nil(realm());
+    let path = "/documents/test".to_string();
+    let mut active =
+        PersistentIdMapping::requested(document_id, false, owner, None, true, path, revision(10));
+    assert!(active.activate(owner, revision(10)));
+    let mut withdrawn = active.clone();
+    assert!(withdrawn.admin_withdraw(owner, "retired".to_string(), revision(20)));
+    create.mapping = Some(active.clone());
+
+    let batch = || CreateBatchPlan::new(vec![create.clone()], Vec::new(), Vec::new()).unwrap();
+    let entered = |ran: Ran<CreateBatchOutcome>| {
+        let written: Vec<_> = (ran.writes.iter())
+            .filter(|(space, key, _)| {
+                *space == ID_MAPPING_KEYSPACE && key.as_ref() == persistent_id_key(document_id)
+            })
+            .map(|(_, _, value)| PersistentIdMapping::from_bytes(value).unwrap())
+            .collect();
+        assert_eq!(ran.output().failed, None);
+        written
+    };
+    assert_eq!(entered(run(batch(), &stored)), [active.clone()]);
+
+    let newer = mapping_event(&withdrawn, placement);
+    assert_eq!(
+        entered(run(batch().applying(vec![newer.clone()]), &stored)),
+        [withdrawn.clone()]
+    );
+    let row = |mapping: &PersistentIdMapping| {
+        let key = Key::from(persistent_id_key(document_id));
+        let value = Value::from(mapping.to_bytes().unwrap());
+        (ID_MAPPING_KEYSPACE, key, value)
+    };
+    let ran = run(batch(), &with_row(stored.clone(), row(&withdrawn)));
+    assert!(entered(ran).is_empty());
+    let alone = CreateBatchPlan::new(Vec::new(), Vec::new(), Vec::new()).unwrap();
+    let ran = run(alone.applying(vec![newer]), &with_row(stored, row(&active)));
+    assert_eq!(entered(ran), [withdrawn]);
 }
 
 // A failing event keeps only the cursor of its own topic back.
@@ -963,6 +1035,7 @@ fn batch_rejects_invalid() {
         bytes: vec![1],
         lifecycle_revision: None,
         message: None,
+        mapping: None,
     };
     let plan = CreateBatchPlan::new(vec![pending], Vec::new(), Vec::new()).unwrap();
     let ran = run(plan, &nothing());
