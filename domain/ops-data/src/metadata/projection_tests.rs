@@ -1328,27 +1328,17 @@ fn received_create_projects() {
         project.next(IoResult::Values(vec![None])),
         Ok(Next::Call(IoCall::Effect(_)))
     ));
-    assert!(matches!(
-        project.next(no_cache()),
-        Ok(Next::Call(IoCall::Child(_)))
-    ));
-    // The graph lives, the registry holds no row yet.
-    assert!(matches!(
-        project.next(child(Ok::<_, GraphDeletedError>(false))),
-        Ok(Next::Call(IoCall::Read(_)))
-    ));
-    let message = author_message_read(&event);
-    let unregistered = IoResult::Values(vec![None]);
-    assert_eq!(project.next(unregistered), Ok(Next::Call(message)));
-    let lifecycle = read_row(
-        DOCUMENT_LIFECYCLE_KEYSPACE,
-        document_lifecycle_key(event.record.document_id),
-    );
+    // One read brings every row of the event; the graph lives and no row is there yet.
+    let Ok(Next::Call(IoCall::Read(rows))) = project.next(no_cache()) else {
+        panic!("expected the read of the event's rows");
+    };
+    let expected = event_rows(&event, event.occurred_at_ms);
     assert_eq!(
-        project.next(IoResult::Values(vec![None])),
-        Ok(Next::Call(lifecycle))
+        BTreeSet::from_iter(rows.clone()),
+        BTreeSet::from_iter(expected)
     );
-    let Ok(Next::Call(IoCall::Child(_))) = project.next(IoResult::Values(vec![None])) else {
+    let absent = IoResult::Values(vec![None; rows.len()]);
+    let Ok(Next::Call(IoCall::Child(_))) = project.next(absent) else {
         panic!("expected the fenced commit");
     };
     let Ok(Next::Call(IoCall::Effect(cache))) =
