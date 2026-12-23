@@ -7,9 +7,13 @@ use crate::auth::extract;
 use crate::tests::routes::write_doc;
 use crate::tests::storage_routing::{TestState, setup_state};
 use aruna_api::openapi::ApiDoc;
-use aruna_core::keyspaces::{BACKEND_IMPORT_KEYSPACE, TABLE_BUCKET_KEYSPACE};
+use aruna_core::keyspaces::{
+    BACKEND_IMPORT_KEYSPACE, IMPORTED_OBJECT_KEYSPACE, TABLE_BUCKET_KEYSPACE,
+};
 use aruna_core::structs::identity::auth::{PathRestriction, Permission};
-use aruna_core::structs::storage::backend_import::{BackendImport, PLAIN_PATTERN};
+use aruna_core::structs::storage::backend_import::{
+    BackendImport, ImportedObject, PLAIN_PATTERN, object_key,
+};
 use aruna_core::structs::storage::blob::bucket_permission_path;
 use aruna_core::structs::storage::cleanup::CleanupStrategy;
 use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage};
@@ -150,6 +154,25 @@ async fn limits_round_trip() {
 }
 
 #[tokio::test]
+async fn failed_opening_kept() {
+    // The test node reaches no provider, so the next provider bucket cannot open.
+    let test = setup_state().await;
+    let rule = link_bucket(&test).await;
+    let file = ImportedObject::written(Ulid::from_parts(4, 4), "a.txt".to_string(), 7, None);
+    let key = object_key(rule.import_id, "aruna-routed/a.txt");
+    let row = file.to_bytes().unwrap().into();
+    write_doc(&test.state.get_ctx(), IMPORTED_OBJECT_KEYSPACE, key, row).await;
+
+    let stored = put(&test, limits(Some(1), None)).await.unwrap();
+    assert_eq!(stored.limits, Some(limits(Some(1), None)));
+    assert!(stored.failure.is_some(), "{stored:?}");
+    let [found] = stored.provider_buckets.as_slice() else {
+        panic!("the one provider bucket stays: {stored:?}");
+    };
+    assert_eq!((found.objects, found.bytes, found.open), (1, 7, true));
+}
+
+#[tokio::test]
 async fn refuses_bad_limits() {
     let test = setup_state().await;
     link_bucket(&test).await;
@@ -173,6 +196,7 @@ async fn needs_whole_link() {
     let test = setup_state().await;
     let refused = put(&test, limits(Some(10), None)).await;
     assert!(matches!(refused, Err(ServerError::BadRequestMessage(_))));
+    assert!(read(&test).await.provider_buckets.is_empty());
 }
 
 #[tokio::test]
