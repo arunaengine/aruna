@@ -3,12 +3,12 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::calls::{IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::{
     PLUGIN_CREATES_KEYSPACE, PLUGIN_GAPS_KEYSPACE, PLUGIN_QUEUE_KEYSPACE, PLUGIN_REPLAYS_KEYSPACE,
     PLUGIN_WAITING_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_installs::InstallState;
 use aruna_core::plugin_runs::{DEDUP_RETENTION_MS, GapRow, RECEIVER_GAP};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
@@ -16,7 +16,8 @@ use std::collections::BTreeMap;
 
 use ulid::Ulid;
 
-use super::rows::{Rows, Scan, StoreError, decode, delete_call, done};
+use super::rows::{Rows, Scan, StoreError, decode, delete_call, done, seen_delete};
+use aruna_core::rows::SettleRowsOperation;
 
 #[derive(Debug, PartialEq)]
 pub struct SweepEvents {
@@ -24,7 +25,7 @@ pub struct SweepEvents {
     now_ms: u64,
     phase: SweepPhase,
     /// Deletes still to send before the next table, last first.
-    deletes: Vec<Vec<(&'static str, Vec<u8>)>>,
+    deletes: Vec<IoCall>,
     dropped: usize,
 }
 
@@ -69,14 +70,17 @@ impl Operation for SweepEvents {
         match std::mem::replace(&mut self.phase, SweepPhase::Finished) {
             SweepPhase::Finished => Err(StoreError::Message("swept twice".into())),
             SweepPhase::Deleting(next) => {
-                done(answer)?;
+                match answer {
+                    IoResult::Child(_) => answer.child::<(), IoError>()??,
+                    answer => done(answer)?,
+                }
                 Ok(self.advance(next))
             }
             SweepPhase::Scanning(table, mut scan) => {
                 // Each page is reduced and deleted before the next one is read.
                 let (rows, more) = scan.page(answer)?;
-                let mut deletes = self.dropped(table, rows);
-                self.dropped += deletes.last().map_or(0, Vec::len);
+                let (mut deletes, dropped) = self.dropped(table, rows);
+                self.dropped += dropped;
                 deletes.reverse();
                 self.deletes = deletes;
                 let next = match more {
@@ -94,23 +98,24 @@ impl SweepEvents {
         (self.installs.get(&install_id).copied()).unwrap_or(Standing::Absent)
     }
 
-    /// The deletes of one table's rows, in order.
-    fn dropped(&self, table: Table, rows: Rows) -> Vec<Vec<(&'static str, Vec<u8>)>> {
+    /// The deletes of one table's rows, in order, and how many rows go.
+    fn dropped(&self, table: Table, rows: Rows) -> (Vec<IoCall>, usize) {
         match table {
             Table::Replays => {
                 let keys = (rows.into_iter().map(|(key, _)| key))
                     .filter(|key| self.standing(install_at(key, 1)) != Standing::Kept)
                     .map(|key| (PLUGIN_REPLAYS_KEYSPACE, key));
-                vec![keys.collect()]
+                counted_delete(keys.collect())
             }
             Table::Waiting => {
                 let keys: Vec<_> = (rows.into_iter().map(|(key, _)| key))
                     .filter(|key| self.standing(install_at(key, 0)) == Standing::Removing)
                     .collect();
                 let queue = (keys.iter()).map(|key| (PLUGIN_QUEUE_KEYSPACE, key.clone()));
-                let queue = queue.collect();
+                let queue = delete_call(queue.collect());
                 let waiting = (keys.into_iter()).map(|key| (PLUGIN_WAITING_KEYSPACE, key));
-                vec![queue, waiting.collect()]
+                let (waiting, count) = counted_delete(waiting.collect());
+                (std::iter::once(queue).chain(waiting).collect(), count)
             }
             Table::Gaps => {
                 let keys = (rows.into_iter()).filter(|(key, value)| {
@@ -125,24 +130,27 @@ impl SweepEvents {
                     };
                     expired || self.standing(install_at(key, at)) == Standing::Removing
                 });
-                vec![keys.map(|(key, _)| (PLUGIN_GAPS_KEYSPACE, key)).collect()]
+                // A gap counted again since the page was read stays.
+                let gaps: Vec<_> = keys
+                    .map(|(key, seen)| seen_delete(PLUGIN_GAPS_KEYSPACE, key, seen))
+                    .collect();
+                let count = gaps.len();
+                (vec![SettleRowsOperation::new(gaps).into_call()], count)
             }
             Table::Creates => {
                 let keys = (rows.into_iter())
                     .filter(|(key, _)| self.standing(install_at(key, 0)) != Standing::Kept);
-                vec![
-                    keys.map(|(key, _)| (PLUGIN_CREATES_KEYSPACE, key))
-                        .collect(),
-                ]
+                let keys = keys.map(|(key, _)| (PLUGIN_CREATES_KEYSPACE, key));
+                counted_delete(keys.collect())
             }
         }
     }
 
     /// The next delete, or the next page or table once every delete was sent.
     fn advance(&mut self, next: SweepNext) -> Next<usize> {
-        if let Some(keys) = self.deletes.pop() {
+        if let Some(delete) = self.deletes.pop() {
             self.phase = SweepPhase::Deleting(next);
-            return Next::Call(delete_call(keys));
+            return Next::Call(delete);
         }
         let (table, scan) = match next {
             SweepNext::Page(table, scan) => (table, scan),
@@ -213,6 +221,11 @@ fn install_at(key: &[u8], at: usize) -> Ulid {
             .and_then(|id| id.try_into().ok())
             .unwrap_or_default(),
     )
+}
+
+fn counted_delete(keys: Vec<(&'static str, Vec<u8>)>) -> (Vec<IoCall>, usize) {
+    let count = keys.len();
+    (vec![delete_call(keys)], count)
 }
 
 #[cfg(test)]

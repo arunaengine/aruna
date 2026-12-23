@@ -7,6 +7,7 @@ use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::events::Event;
 use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
 use aruna_core::rows;
+use aruna_core::rows::SettledRow;
 use aruna_core::types::{Key, KeySpace, Value};
 
 /// A storage failure: the runner's own error, a row that did not encode, an answer that was not
@@ -69,6 +70,16 @@ pub fn read_call(keys: Vec<(&'static str, Vec<u8>)>) -> IoCall {
 /// A delete of these rows.
 pub fn delete_call(keys: Vec<(&'static str, Vec<u8>)>) -> IoCall {
     IoCall::Delete(spaced(keys))
+}
+
+/// The removal of a row while it still holds the bytes `seen`.
+pub(crate) fn seen_delete(space: &'static str, key: Vec<u8>, seen: Vec<u8>) -> SettledRow {
+    SettledRow {
+        space,
+        key: key.into(),
+        seen: seen.into(),
+        write: None,
+    }
 }
 
 /// At most `limit` rows below `prefix` after the key `after`.

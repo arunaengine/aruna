@@ -8,13 +8,15 @@ use crate::plugins::calls::*;
 use crate::plugins::clock::ClockReading;
 use crate::plugins::journal::JOURNAL_PAGE;
 use crate::plugins::matcher::tests::gap;
-use crate::plugins::rows::decode;
 use crate::plugins::rows::tests::child_result;
 use crate::plugins::rows::tests::values_result;
+use crate::plugins::rows::{decode, write_rows};
 use aruna_core::keyspaces::PLUGIN_GAPS_KEYSPACE;
 use aruna_core::plugin_installs::Widening;
 use aruna_core::plugin_runs::{GapRow, gap_key};
 use aruna_core::time::unix_timestamp_millis;
+use aruna_runner::driver::{DriverContext, drive, drive_retry};
+use aruna_runner::testing::assert_serial;
 use aruna_test_harness::plugins::artifacts::{echoed_sync, install_artifact, installed};
 use aruna_test_harness::plugins::flows::matcher::{config, forwarded, journal};
 use aruna_test_harness::plugins::rows::Txn;
@@ -289,6 +291,32 @@ async fn pruned_journal() {
         let row: GapRow = decode(&row.unwrap().expect("a pruned gap")).unwrap();
         assert_eq!((row.count, row.unknown), (0, true), "{kind:?}");
     }
+}
+
+// A gap counted while a replay starts is never written over.
+#[tokio::test]
+async fn late_gap_stays() {
+    let install = crate::plugins::work::tests::sample_install(Ulid::from_parts(1, 1));
+    let (kind, reason) = (SourceKind::DatasetCreated, GapReason::Pruned);
+    let mut target = replay_target(&install);
+    let trigger = crate::plugins::matcher::event_trigger(kind).unwrap();
+    target.coverage.insert(trigger, BTreeSet::new());
+    let start = async |context: DriverContext| {
+        let build = || {
+            let coverage = (CoverageRow::default(), Coverage::new());
+            let now = JOURNAL_RETENTION_MS + 10;
+            StartReplay::new(target.clone(), coverage, (Some(1), None), now)
+        };
+        drive_retry(build, &context, b"gap").await.unwrap();
+    };
+    let count = async |context: DriverContext| {
+        let mut row = GapRow::new(kind, reason);
+        row.add(5);
+        let key = gap_key(install.install_id, kind, reason);
+        let row = row_of(PLUGIN_GAPS_KEYSPACE, key, encode(&row).unwrap());
+        drive(write_rows(vec![row]), &context).await.unwrap();
+    };
+    assert_serial(&[], start, count).await;
 }
 
 #[test]

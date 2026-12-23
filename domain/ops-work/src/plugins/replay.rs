@@ -191,6 +191,11 @@ impl Operation for StartReplay {
     type Output = ();
     type Error = StoreError;
 
+    /// Gaps counted and events journaled meanwhile must not be missed.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
     fn first(&mut self) -> Result<Next<()>, StoreError> {
         match &self.phase {
             StartPhase::Gaps(outbox) => Ok(Next::Call(outbox.gap_ask())),
@@ -645,7 +650,7 @@ impl Operation for RunReplays {
 }
 
 /// A replay about to start, waiting for the time it starts from.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct PlannedReplay {
     target: Box<Target>,
     next: Box<CoverageRow>,
@@ -705,10 +710,14 @@ impl PlanReplays {
         start: Option<u64>,
         by: Option<NodeId>,
     ) -> Next<usize> {
-        let PlannedReplay { target, next, old } = plan;
-        let replay = StartReplay::new(*target, (*next, old), (start, by), self.now_ms);
+        let now_ms = self.now_ms;
+        let seed = plan.target.install_id.to_bytes();
+        let build = move || {
+            let PlannedReplay { target, next, old } = plan.clone();
+            StartReplay::new(*target, (*next, old), (start, by), now_ms)
+        };
         self.phase = PlanPhase::Start;
-        Next::Call(IoCall::child(replay))
+        Next::Call(IoCall::retry_with(build, &seed))
     }
 
     fn planned(&mut self, plan: ReplayPlan) -> Next<usize> {
