@@ -543,14 +543,20 @@ impl Operation for ListDatasets {
                     offset: Some(self.offset),
                     order: MetadataListOrder::Created,
                     auth: Some(auth),
+                    bearer_token: None,
                 };
                 self.phase = ListPhase::Documents(Box::new(install));
-                let list = ListVisibleOperation::new(self.scope.realm_id, request);
+                let node = (self.scope.realm_id, Some(self.scope.local));
+                let list = ListVisibleOperation::new(node, request);
                 Ok(Next::Call(IoCall::child(list)))
             }
             ListPhase::Documents(install) => {
                 let listed = result.child::<ListVisibleResult, MetadataApiError>()?;
                 let listed = listed.map_err(api_error)?;
+                // A plugin pages by position, so a page with missing documents would skip some.
+                if !listed.complete {
+                    return Err(api_error(MetadataApiError::ServiceUnavailable));
+                }
                 let count = listed.documents.len();
                 let next = (count >= LIST_PAGE).then(|| (self.offset + count).to_string());
                 self.next_cursor = next;

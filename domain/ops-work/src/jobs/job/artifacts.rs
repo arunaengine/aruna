@@ -204,7 +204,9 @@ impl Operation for OwnedArtifactOperation {
                 }))
             }
             OwnedStep::Document(record, artifact, document_id) => {
-                let document_path = document_row(result)?.map(|record| record.document_path);
+                // Only the file name rests on the document, so no holder of it is no error.
+                let document = document_row(result).ok().flatten();
+                let document_path = document.map(|record| record.document_path);
                 let filename = artifact_filename(document_path.as_deref(), document_id);
                 Ok(Next::Done(ArtifactLookup::Ready(OwnedArtifact {
                     job_id: record.job_id,
