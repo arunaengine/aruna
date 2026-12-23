@@ -15,6 +15,7 @@ use crate::structs::secondary_id::IdentifierOrigin;
 use crate::structs::storage::data::link::{DataLink, LinkScope};
 use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
 use crate::structs::storage::replication::ARUNA_DATA_PREFIX;
+use crate::types::GroupId;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataPreflightLocation {
@@ -97,6 +98,100 @@ pub struct ReferenceNodeExecution {
 pub enum LinkQuery {
     Exact(DataLink),
     KeyPrefixes { scope: LinkScope, key: String },
+}
+
+/// Order the visible metadata listing is paginated in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MetadataListOrder {
+    /// Ascending document id, which is creation order for ULID ids.
+    #[default]
+    Created,
+    /// Descending `updated_at_ms`, tie-broken by descending document id.
+    Recent,
+}
+
+/// The place of one record in a listing: its `updated_at_ms` and document id.
+pub type ListPosition = (u64, Ulid);
+
+/// One page of the documents a caller may read, asked of a node for the shards it answers for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentPageRequest {
+    pub group_id: Option<GroupId>,
+    pub path_prefix: Option<String>,
+    pub order: MetadataListOrder,
+    /// Records behind this one in the order.
+    pub after: Option<ListPosition>,
+    pub limit: usize,
+    /// Whether creates that are not entered yet are listed too.
+    pub pending: bool,
+    /// Whether the answer counts every matching readable record of the shards.
+    pub count: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentNodePage {
+    pub records: Vec<MetadataRegistryRecord>,
+    /// Whether readable records follow the last one.
+    pub more: bool,
+    pub count: Option<usize>,
+}
+
+/// A page of the documents anyone may read, by their time of last change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicPageRequest {
+    /// Only this document, whatever its time.
+    pub document_id: Option<Ulid>,
+    pub from_ms: u64,
+    pub until_ms: u64,
+    pub after: Option<ListPosition>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicNodePage {
+    /// Each record with its position; the record carries the datestamp it was published with.
+    pub entries: Vec<(ListPosition, MetadataRegistryRecord)>,
+    /// The last position this node looked at, which may be a record nobody may read.
+    pub last: Option<ListPosition>,
+    pub more: bool,
+}
+
+/// The documents that name `iri` as an object, or with `resolve` only the document whose graph it
+/// is; documents sort by id on every node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferencePageRequest {
+    pub iri: String,
+    pub predicate: Option<String>,
+    pub limit: usize,
+    pub resolve: bool,
+    pub after: Option<Ulid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataReferenceEntry {
+    pub document_id: String,
+    pub group_id: String,
+    pub document_path: String,
+    pub graph_iri: String,
+    pub predicate: Option<String>,
+    pub subject_iris: Vec<String>,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataReferencesExecution {
+    pub references: Vec<MetadataReferenceEntry>,
+    /// The last document read when more may follow; `None` on the last page.
+    pub next_after: Option<Ulid>,
+}
+
+/// How many live documents a node counts in the asked shards, by purpose for one group.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentCounts {
+    pub documents: u64,
+    pub datasets: u64,
+    pub profiles: u64,
+    pub process_runs: u64,
 }
 
 /// What one metadata node is asked: the queries, the page position and size.

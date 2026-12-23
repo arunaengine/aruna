@@ -243,7 +243,6 @@ fn path_lookup_roundtrip() {
         auth_token: Some(AuthToken::bearer("path-token").unwrap()),
         group_id: Ulid::from_bytes([3u8; 16]),
         document_path: "datasets/private".to_string(),
-        config_digest: [4u8; 32],
     };
     let bytes = postcard::to_allocvec(&message).unwrap();
 
@@ -259,7 +258,6 @@ fn path_resolution_roundtrip() {
         auth_token: Some(AuthToken::bearer("path-token").unwrap()),
         group_id: Ulid::from_bytes([3u8; 16]),
         document_path: "datasets/private".to_string(),
-        config_digest: [4u8; 32],
     };
     let bytes = postcard::to_allocvec(&message).unwrap();
 

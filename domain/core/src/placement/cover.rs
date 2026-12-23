@@ -12,6 +12,7 @@ use super::{holds_placement, retained_departing_holder, strategy_holders};
 use crate::id::NodeId;
 use crate::structs::identity::realm::RealmConfigDocument;
 use crate::structs::placement::record::{DocumentClass, PlacementRef, PlacementScope};
+use crate::structured_id::MetaResourceId;
 use crate::types::GroupId;
 
 /// A set of shards, grouped by strategy.
@@ -26,6 +27,19 @@ impl ShardSet {
     pub fn insert(&mut self, placement: PlacementRef) {
         let shards = self.0.entry(placement.strategy_id).or_default();
         shards.insert(placement.shard);
+    }
+
+    /// Takes `shards` out of the set, except those of `kept`.
+    pub fn remove(&mut self, shards: &ShardSet, kept: &ShardSet) {
+        for placement in shards.iter().filter(|shard| !kept.contains(shard)) {
+            if let Some(open) = self.0.get_mut(&placement.strategy_id) {
+                open.remove(&placement.shard);
+            }
+        }
+    }
+
+    pub fn merge(&mut self, other: ShardSet) {
+        other.iter().for_each(|shard| self.insert(shard));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -70,6 +84,20 @@ pub fn serves_shard(
 ) -> bool {
     holds_placement(config, placement, node_id)
         || retained_departing_holder(config, placement, node_id)
+}
+
+/// The shard the id of a metadata document names, or `None` for an id this config cannot place.
+pub fn document_shard(config: &RealmConfigDocument, document_id: Ulid) -> Option<PlacementRef> {
+    let id = MetaResourceId::from_bytes(document_id.to_bytes()).ok()?;
+    let shard_count = |strategy_id| {
+        let strategy = config.strategy(&strategy_id)?;
+        u16::try_from(strategy.shard_count).ok()
+    };
+    let resolved = (config.binding_directory().resolve_id(&id, shard_count)).ok()?;
+    (resolved.document_class == DocumentClass::Metadata).then(|| PlacementRef {
+        strategy_id: resolved.strategy_id,
+        shard: u32::from(resolved.bucket.get()),
+    })
 }
 
 /// Every shard a metadata document may live in, or with `group_id` a document of that group:
