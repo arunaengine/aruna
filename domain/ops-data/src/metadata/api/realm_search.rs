@@ -14,6 +14,7 @@ use aruna_core::events::{Event, NetEvent};
 use aruna_core::id::NodeId;
 use aruna_core::metadata::{AuthToken, MetadataError, MetadataSearchHit};
 use aruna_core::operation::{Operation, boxed_suboperation};
+use aruna_core::placement::cover::ShardSet;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::types::GroupId;
@@ -25,7 +26,8 @@ use super::fanout_types::{
     fanout_bearer,
 };
 use super::node_fanout::{
-    FanoutParts, NodeCalls, NodeFanoutOperation, discovery_answer, discovery_call,
+    FanoutParts, NodeAsk, NodeCalls, NodeFanoutOperation, NodePart, discovery_answer,
+    discovery_call,
 };
 use super::path_types::{deduplicate_fanout_nodes, select_fanout_nodes};
 use super::search_types::{MetadataSearchExecution, MetadataSearchRequest};
@@ -38,7 +40,7 @@ use crate::metadata::search_cursor::{
 };
 use crate::metadata::text_search::LocalSearchOperation;
 use aruna_core::metadata::protocol::{
-    MetadataTransportMessage, encode_message, metadata_read_error, peer_call, peer_reply,
+    MetadataTransportMessage, metadata_read_error, peer_call, peer_reply, shard_answer, shard_frame,
 };
 
 /// One page of a metadata search across the realm, or on this node in local mode. A cursor
@@ -222,7 +224,12 @@ impl MetadataSearchOperation {
         let resumed = resume_cursor((raw, &signers), self.fingerprint, asked, discovery)?;
         self.watermark = Some(resumed.watermark);
         self.resume = resumed.resume;
-        self.fanout(Some(resumed.nodes), resumed.discovery_failed)
+        // An open search covers all shards again; the watermark leaves out what was listed.
+        let requested = self.request.target_nodes.is_some() || self.request.graph_iris.is_some();
+        match requested || self.mode() == ApiQueryMode::Local {
+            true => self.fanout(Some(resumed.nodes), resumed.discovery_failed),
+            false => self.fanout(None, false),
+        }
     }
 
     fn fanout(
@@ -251,6 +258,10 @@ impl MetadataSearchOperation {
         let scope = MetadataFanoutScope::new(request.mode, targets, true)
             .with_subject(self.fingerprint)
             .with_discovery_failed(discovery_failed);
+        let scope = match request.graph_iris.is_none() {
+            true => scope.over_shards(request.group_id),
+            false => scope,
+        };
         let fanout = NodeFanoutOperation::new(
             (self.realm_id, self.local_node),
             scope,
@@ -333,6 +344,9 @@ pub(super) struct SearchAsk {
 #[derive(Debug, PartialEq)]
 pub(super) struct NodeSearchOperation {
     target: SearchTarget,
+    /// The shards the node answers for, and those of them it refused so far.
+    shards: Option<ShardSet>,
+    refused: ShardSet,
     ask: SearchAsk,
     limit: usize,
     deadline_ms: u64,
@@ -343,22 +357,24 @@ pub(super) struct NodeSearchOperation {
 
 type NodeHits = (Vec<MetadataSearchHit>, usize);
 
+type SearchTurn = Result<Next<NodePart<NodeHits>>, MetadataReadError>;
+
 impl Operation for NodeSearchOperation {
-    type Output = NodeHits;
+    type Output = NodePart<NodeHits>;
     type Error = MetadataReadError;
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }
 
-    fn first(&mut self) -> Result<Next<NodeHits>, MetadataReadError> {
+    fn first(&mut self) -> SearchTurn {
         Ok(Next::Call(self.call()?))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<NodeHits>, MetadataReadError> {
+    fn next(&mut self, result: IoResult) -> SearchTurn {
         let hits = self.answer(result)?;
         if self.ask.profiles.is_empty() {
-            return Ok(Next::Done((hits, self.limit)));
+            return Ok(self.done(hits));
         }
         self.hits.extend(hits);
         self.asked += 1;
@@ -366,22 +382,21 @@ impl Operation for NodeSearchOperation {
             return Ok(Next::Call(self.call()?));
         }
         let hits = merge_search_hits(std::mem::take(&mut self.hits));
-        Ok(Next::Done((
-            hits.into_iter().take(self.limit).collect(),
-            self.limit,
-        )))
+        Ok(self.done(hits.into_iter().take(self.limit).collect()))
     }
 }
 
 impl NodeSearchOperation {
     pub(super) fn new(
-        target: SearchTarget,
+        (target, shards): (SearchTarget, Option<ShardSet>),
         ask: SearchAsk,
         limit: usize,
         deadline_ms: u64,
     ) -> Self {
         Self {
             target,
+            shards,
+            refused: ShardSet::default(),
             ask,
             limit,
             deadline_ms,
@@ -389,6 +404,10 @@ impl NodeSearchOperation {
             asked: 0,
             hits: Vec::new(),
         }
+    }
+
+    fn done(&mut self, hits: Vec<MetadataSearchHit>) -> Next<NodePart<NodeHits>> {
+        Next::Done(((hits, self.limit), std::mem::take(&mut self.refused)))
     }
 
     fn call(&self) -> Result<IoCall, MetadataReadError> {
@@ -405,7 +424,8 @@ impl NodeSearchOperation {
                     (query, limit),
                     reference,
                 )
-                .after(self.ask.watermark.clone());
+                .after(self.ask.watermark.clone())
+                .within(self.shards.clone());
                 return Ok(IoCall::child(search));
             }
             SearchTarget::Remote { node, auth_token } => (*node, auth_token.clone()),
@@ -430,19 +450,27 @@ impl NodeSearchOperation {
                 group_id,
             },
         };
-        let frame = encode_message(&message).map_err(|_| MetadataReadError::Unavailable)?;
+        let frame = shard_frame(&message, self.shards.as_ref())
+            .map_err(|_| MetadataReadError::Unavailable)?;
         let wait = Duration::from_millis(self.deadline_ms.saturating_sub(self.now_ms));
         Ok(peer_call(node, frame, wait))
     }
 
-    fn answer(&self, result: IoResult) -> Result<Vec<MetadataSearchHit>, MetadataReadError> {
+    fn answer(&mut self, result: IoResult) -> Result<Vec<MetadataSearchHit>, MetadataReadError> {
         match &self.target {
             SearchTarget::Local(..) => (result.child::<Vec<MetadataSearchHit>, MetadataError>()?)
                 .map_err(metadata_read_error),
-            SearchTarget::Remote { node, .. } => match peer_reply(*node, result)? {
-                Ok(MetadataTransportMessage::SearchResults { result }) => result,
-                _ => Err(MetadataReadError::Unavailable),
-            },
+            SearchTarget::Remote { node, .. } => {
+                let reply = peer_reply(*node, result)?;
+                let reply = reply.map_err(|_| MetadataReadError::Unavailable)?;
+                match shard_answer(reply)? {
+                    (MetadataTransportMessage::SearchResults { result }, refused) => {
+                        self.refused.merge(refused);
+                        result
+                    }
+                    _ => Err(MetadataReadError::Unavailable),
+                }
+            }
         }
     }
 }
@@ -460,8 +488,9 @@ struct SearchCalls {
 }
 
 impl SearchCalls {
-    fn search(&self, node: NodeId, target: SearchTarget) -> Effect {
-        let limit = resume_fetch_limit(&self.resume, node, self.page_size, SEARCH_DEPTH);
+    fn search(&self, ask: &NodeAsk, target: SearchTarget) -> Effect {
+        let limit = resume_fetch_limit(&self.resume, ask.node, self.page_size, SEARCH_DEPTH);
+        let target = (target, ask.shards.clone());
         let search = NodeSearchOperation::new(target, self.ask.clone(), limit, self.deadline_ms);
         Effect::SubOperation(boxed_suboperation(search, |result| {
             Event::Child(ChildOutcome::new(result))
@@ -472,14 +501,14 @@ impl SearchCalls {
 impl NodeCalls for SearchCalls {
     type Part = NodeHits;
 
-    fn local(&self, node: NodeId) -> Effect {
-        self.search(node, SearchTarget::Local(self.realm_id, self.auth.clone()))
+    fn local(&self, ask: &NodeAsk) -> Effect {
+        self.search(ask, SearchTarget::Local(self.realm_id, self.auth.clone()))
     }
 
     // Each node's searches ask within what is left of the search deadline.
-    fn remote(&self, node: NodeId, _timeout: Duration) -> Effect {
-        let auth_token = self.auth_token.clone();
-        self.search(node, SearchTarget::Remote { node, auth_token })
+    fn remote(&self, ask: &NodeAsk, _timeout: Duration) -> Effect {
+        let (node, auth_token) = (ask.node, self.auth_token.clone());
+        self.search(ask, SearchTarget::Remote { node, auth_token })
     }
 
     fn read(
@@ -487,10 +516,10 @@ impl NodeCalls for SearchCalls {
         _node: NodeId,
         _local: bool,
         event: Event,
-    ) -> Result<NodeHits, MetadataReadError> {
+    ) -> Result<NodePart<NodeHits>, MetadataReadError> {
         match event {
             Event::Child(outcome) => outcome
-                .take::<NodeHits, MetadataReadError>()
+                .take::<NodePart<NodeHits>, MetadataReadError>()
                 .ok_or(MetadataReadError::Unavailable)?,
             _ => Err(MetadataReadError::Unavailable),
         }
@@ -781,7 +810,7 @@ mod call_tests {
     }
 
     // The local search a filtered node search asks for one profile IRI.
-    fn profile_search(profile: &str) -> Result<Next<NodeHits>, MetadataReadError> {
+    fn profile_search(profile: &str) -> SearchTurn {
         let reference = Some((DCTERMS_CONFORMS_IRI.to_string(), profile.to_string()));
         let query = ("reads".to_string(), 2);
         let search = LocalSearchOperation::new((realm(), None), (None, None), query, reference);
@@ -798,12 +827,12 @@ mod call_tests {
             profiles: vec!["urn:a".to_string(), "urn:b".to_string()],
         };
         let target = SearchTarget::Local(realm(), None);
-        let mut search = NodeSearchOperation::new(target, ask, 2, 5_000);
+        let mut search = NodeSearchOperation::new((target, None), ask, 2, 5_000);
         assert_eq!(search.first(), profile_search("urn:a"));
         let second = search.next(search_answer(vec![hit("./a", 0.2)]));
         assert_eq!(second, profile_search("urn:b"));
         let answered = search.next(search_answer(vec![hit("./a", 0.7), hit("./b", 0.5)]));
-        let Ok(Next::Done((hits, limit))) = answered else {
+        let Ok(Next::Done(((hits, limit), _))) = answered else {
             panic!("expected the merged hits");
         };
         assert_eq!((hits, limit), (vec![hit("./a", 0.7), hit("./b", 0.5)], 2));
@@ -822,7 +851,7 @@ mod call_tests {
             node: node(2),
             auth_token: None,
         };
-        let mut search = NodeSearchOperation::new(target, ask, 5, 4_000);
+        let mut search = NodeSearchOperation::new((target, None), ask, 5, 4_000);
         search.stamp(1_000);
         let Ok(Next::Call(IoCall::Effect(call))) = search.first() else {
             panic!("expected one peer request");

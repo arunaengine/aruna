@@ -11,6 +11,7 @@ use aruna_core::metadata::{
     MetadataEffect, MetadataError, MetadataEvent, MetadataSearchHit, REGISTRY_CANDIDATE_LIMIT,
 };
 use aruna_core::operation::Operation;
+use aruna_core::placement::cover::ShardSet;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -60,6 +61,7 @@ pub struct LocalSearchOperation {
     auth: Option<AuthContext>,
     graph_iris: Option<Vec<String>>,
     group_id: Option<GroupId>,
+    shards: Option<ShardSet>,
     query: String,
     limit: usize,
     reference: Option<(String, String)>,
@@ -82,6 +84,7 @@ impl LocalSearchOperation {
             auth,
             graph_iris,
             group_id,
+            shards: None,
             query,
             limit,
             reference,
@@ -90,6 +93,12 @@ impl LocalSearchOperation {
             stage: SearchStage::Registry,
             timing: ReadTiming::default(),
         }
+    }
+
+    /// Searches only the graphs of documents in `shards`, when given.
+    pub fn within(mut self, shards: Option<ShardSet>) -> Self {
+        self.shards = shards;
+        self
     }
 
     pub fn after(mut self, watermark: Option<SearchWatermark>) -> Self {
@@ -118,7 +127,7 @@ impl LocalSearchOperation {
         let filter = (self.graph_iris.as_deref(), self.group_id);
         let caller = (self.realm_id, self.auth.clone());
         self.stage = SearchStage::Scope(matches);
-        let scope = ReadScopeOperation::new(caller, records, filter);
+        let scope = ReadScopeOperation::new(caller, records, filter, self.shards.as_ref());
         Ok(Next::Call(IoCall::child(scope)))
     }
 
