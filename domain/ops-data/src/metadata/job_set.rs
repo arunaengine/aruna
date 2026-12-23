@@ -73,7 +73,7 @@ pub(super) struct JobSetOperation {
     rest: BTreeMap<Ulid, ScannedJobs>,
     parts: Vec<SetPart>,
     pub(super) committing: Arc<SetPart>,
-    /// Jobs whose graph cannot be staged; they change it on their own.
+    /// Jobs whose graph is not staged; they change it on their own.
     alone: Vec<ScannedJobs>,
     checkpoints: VecDeque<CheckpointOperation>,
     now_ms: u64,
@@ -221,7 +221,8 @@ impl JobSetOperation {
             self.commit_ms = self.now_ms;
             self.stage = SetStage::Commit;
             let part = self.committing.clone();
-            let build = move || CommitFinishOperation::of_part(&part);
+            let node = self.node.clone();
+            let build = move || CommitFinishOperation::of_part(&part, node.clone());
             let commit = IoCall::retry_with(build, &document.to_bytes());
             return Ok(Next::Call(commit));
         }
@@ -265,7 +266,7 @@ impl JobSetOperation {
                 part.split_off(&documents);
                 self.parts.push(part);
             }
-            Err(MetadataMaterializationError::GraphsUnread(documents)) => {
+            Err(MetadataMaterializationError::DocumentsAlone(documents)) => {
                 let jobs = part.split_off(&documents).into_iter();
                 self.alone
                     .extend(jobs.map(|job| vec![(job.job_key, job.job)]));

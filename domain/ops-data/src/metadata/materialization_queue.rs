@@ -13,8 +13,8 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::{Event, GroupEvent, GroupResult};
 use aruna_core::keyspaces::{
     CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE,
-    DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
-    MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
+    DOCUMENT_IRI_KEYSPACE, DOCUMENT_JOB_KEYSPACE, DOCUMENT_LINK_KEYSPACE, EVENT_LOG_KEYSPACE,
+    GRAPH_LIFECYCLE_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
     MATERIALIZATION_STATUS_KEYSPACE, REPOSITORY_LINK_KEYSPACE,
 };
 use aruna_core::metadata::{
@@ -124,8 +124,8 @@ pub enum MetadataMaterializationError {
     },
     #[error("documents were deleted while their graphs were staged: {0:?}")]
     DocumentsMoved(Vec<Ulid>),
-    #[error("the staged graphs of these documents cannot be read: {0:?}")]
-    GraphsUnread(Vec<Ulid>),
+    #[error("documents need calls that their commit must not wait for: {0:?}")]
+    DocumentsAlone(Vec<Ulid>),
 }
 
 impl From<IoError> for MetadataMaterializationError {
@@ -892,15 +892,16 @@ fn plan_rows(
 enum CommitStage {
     Staged,
     /// Finding the sets that hold the versions a graph links to.
-    Versions(Box<StagedJob>, References),
+    Versions(Box<StagedGraph>),
+    /// The posting keys of the links and of the references in the graph before.
+    OldLinks(Box<StagedGraph>),
+    OldReferences(Box<StagedGraph>),
     Read,
     /// Whether this node has a repository link at all.
     Linked,
     Written,
     Deleted,
 }
-
-type References = Vec<(String, String, String)>;
 
 /// Settles one part of a set in one write transaction, which starts with the graphs it stages:
 /// reads the statuses and dead letters it guards against and the capture sequences it counts on,
@@ -909,8 +910,9 @@ type References = Vec<(String, String, String)>;
 struct CommitFinishOperation {
     finished: Vec<FinishedMaterializationJob>,
     staged: Vec<StagedJob>,
-    /// The staged jobs whose graph is in the transaction, with its references.
-    referenced: VecDeque<(StagedJob, References)>,
+    node: GitNode,
+    /// The graphs in the transaction whose rows are not made yet.
+    graphs: VecDeque<StagedGraph>,
     /// The documents of the staged graphs, which must not be deleted.
     created: BTreeSet<Ulid>,
     documents: BTreeSet<Ulid>,
@@ -954,12 +956,27 @@ impl Operation for CommitFinishOperation {
     fn next(&mut self, result: IoResult) -> MaterializationTurn<Opened> {
         match std::mem::replace(&mut self.stage, CommitStage::Read) {
             CommitStage::Staged => self.graphs_staged(result),
-            CommitStage::Versions(job, references) => {
+            CommitStage::Versions(mut graph) => {
                 let links = result.child::<Links, DataLinkError>()?;
-                let links = links.map_err(MetadataIriError::from)?;
-                let stored = job.stored(references, &links, self.now_ms)?;
-                self.finished.push(stored);
-                self.link()
+                graph.links = links.map_err(MetadataIriError::from)?;
+                match graph.job.first {
+                    true => self.store_graph(*graph),
+                    false => self.read_links(graph, None),
+                }
+            }
+            CommitStage::OldLinks(mut graph) => {
+                let next = posting_keys(result, &mut graph.old_links)?;
+                match next {
+                    Some(after) => self.read_links(graph, Some(after)),
+                    None => self.read_references(graph, None),
+                }
+            }
+            CommitStage::OldReferences(mut graph) => {
+                let next = posting_keys(result, &mut graph.old_references)?;
+                match next {
+                    Some(after) => self.read_references(graph, Some(after)),
+                    None => self.store_graph(*graph),
+                }
             }
             CommitStage::Read => self.plan(result.values()?),
             CommitStage::Linked => {
@@ -989,14 +1006,15 @@ impl CommitFinishOperation {
     #[cfg(test)]
     fn new(finished: Vec<FinishedMaterializationJob>) -> Self {
         let staged = Vec::new();
-        Self::of_part(&SetPart { finished, staged })
+        Self::of_part(&SetPart { finished, staged }, GitNode::default())
     }
 
-    fn of_part(part: &SetPart) -> Self {
+    fn of_part(part: &SetPart, node: GitNode) -> Self {
         Self {
             finished: part.finished.clone(),
             staged: part.staged.clone(),
-            referenced: VecDeque::new(),
+            node,
+            graphs: VecDeque::new(),
             created: BTreeSet::new(),
             documents: BTreeSet::new(),
             changed: Vec::new(),
@@ -1023,38 +1041,66 @@ impl CommitFinishOperation {
             }
         };
         let mut answers = answers.into_iter();
-        let mut unread = Vec::new();
+        let mut alone = Vec::new();
         for job in std::mem::take(&mut self.staged) {
-            match (answers.next(), answers.next()) {
-                (Some(MetadataEvent::Error { error, .. }), _) => {
-                    self.finished.push(job.failed(&error.into(), self.now_ms));
+            let own = answers.by_ref().take(job.asked().0).collect();
+            match job.answered(own, (&self.node, self.now_ms)) {
+                StagedAnswer::Graph(graph) => {
+                    self.created.insert(graph.job.job.document_id);
+                    self.graphs.push_back(*graph);
                 }
-                (Some(_), Some(MetadataEvent::IriReferences { references })) => {
-                    self.created.insert(job.job.document_id);
-                    self.referenced.push_back((job, references));
-                }
-                _ => unread.push(job.job.document_id),
+                StagedAnswer::Refused(finished) => self.finished.push(*finished),
+                StagedAnswer::Alone(document_id) => alone.push(document_id),
             }
         }
-        match unread.is_empty() {
+        match alone.is_empty() {
             true => self.link(),
-            false => Err(MetadataMaterializationError::GraphsUnread(unread)),
+            false => Err(MetadataMaterializationError::DocumentsAlone(alone)),
         }
     }
 
-    /// Turns the references of the staged graphs into rows, one document after another.
+    /// Makes the rows of the staged graphs, one document after another.
     fn link(&mut self) -> MaterializationTurn<Opened> {
-        while let Some((job, references)) = self.referenced.pop_front() {
-            let links = job.links(&references);
-            if names_versions(&links) {
-                self.stage = CommitStage::Versions(Box::new(job), references);
+        while let Some(mut graph) = self.graphs.pop_front() {
+            if names_versions(&graph.links) {
+                let links = std::mem::take(&mut graph.links);
+                self.stage = CommitStage::Versions(Box::new(graph));
                 let associate = AssociateVersionsOperation::new(links);
                 return Ok(Next::Call(IoCall::child(associate)));
             }
-            let stored = job.stored(references, &links, self.now_ms)?;
-            self.finished.push(stored);
+            if !graph.job.first {
+                return self.read_links(Box::new(graph), None);
+            }
+            self.finished.push(graph.stored(self.now_ms)?);
         }
         self.read()
+    }
+
+    /// Reads the postings the new ones replace, in the transaction, since an index rebuild may
+    /// write them too.
+    fn read_links(
+        &mut self,
+        graph: Box<StagedGraph>,
+        after: Option<Key>,
+    ) -> MaterializationTurn<Opened> {
+        let page = posting_page(DOCUMENT_LINK_KEYSPACE, &graph, after);
+        self.stage = CommitStage::OldLinks(graph);
+        Ok(Next::Call(page))
+    }
+
+    fn read_references(
+        &mut self,
+        graph: Box<StagedGraph>,
+        after: Option<Key>,
+    ) -> MaterializationTurn<Opened> {
+        let page = posting_page(DOCUMENT_IRI_KEYSPACE, &graph, after);
+        self.stage = CommitStage::OldReferences(graph);
+        Ok(Next::Call(page))
+    }
+
+    fn store_graph(&mut self, graph: StagedGraph) -> MaterializationTurn<Opened> {
+        self.finished.push(graph.stored(self.now_ms)?);
+        self.link()
     }
 
     fn read(&mut self) -> MaterializationTurn<Opened> {
@@ -1164,6 +1210,24 @@ impl CommitFinishOperation {
         self.stage = CommitStage::Deleted;
         Ok(Next::Call(IoCall::Delete(deletes)))
     }
+}
+
+/// The next page of the posting keys a document has rows for.
+fn posting_page(space: &'static str, graph: &StagedGraph, after: Option<Key>) -> IoCall {
+    IoCall::Page {
+        space,
+        prefix: Key::from(graph.job.job.document_id.to_bytes().to_vec()),
+        after,
+        limit: MATERIALIZATION_PAGE_SIZE,
+    }
+}
+
+/// Adds the posting keys of a page, which follow the document in the row keys, to `keys`.
+fn posting_keys(result: IoResult, keys: &mut Vec<Vec<u8>>) -> Result<Option<Key>, IoError> {
+    let (rows, next) = result.page()?;
+    let postings = rows.iter().filter_map(|(key, _)| key.get(16..));
+    keys.extend(postings.map(<[u8]>::to_vec));
+    Ok(next)
 }
 
 // A status planned earlier in this chunk is newer than the snapshot, so it is

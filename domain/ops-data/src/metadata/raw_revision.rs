@@ -40,6 +40,18 @@ pub struct RawEventPlan {
     state: RawRevisionState,
 }
 
+impl RawStateCache {
+    /// The state of a document as it was read.
+    pub(super) fn of(state: Option<RawRevisionState>) -> Self {
+        let loaded = true;
+        Self { loaded, state }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.state.is_none()
+    }
+}
+
 impl RawEventPlan {
     pub fn cache(&self, cache: &mut RawStateCache) {
         cache.loaded = true;
