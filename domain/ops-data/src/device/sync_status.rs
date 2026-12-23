@@ -31,7 +31,9 @@ use super::sync::folders::reads::{folder_bases, list_folders, list_transfers};
 use super::sync::outbox::RequeueUploadsOperation;
 use super::sync::repository::SyncUpload;
 use aruna_ops_identity::device_node::scan_rows::{ScanRowsError, ScanRowsOperation};
-use aruna_ops_identity::device_node::sync_note::{DeviceSyncState, sync_state_key};
+use aruna_ops_identity::device_node::sync_note::{
+    DeviceSyncState, NoteError, NoteSyncOperation, SyncNote, sync_state_key,
+};
 
 /// One selected document in the Sync view.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,7 +201,6 @@ impl SyncStatusOperation {
 pub struct SyncRunOperation {
     now_ms: u64,
     step: RunStep,
-    state: DeviceSyncState,
     failed: VecDeque<(PublishEntry, PublishState)>,
     timers: VecDeque<TaskKey>,
 }
@@ -220,7 +221,6 @@ pub fn start_sync_run() -> SyncRunOperation {
     SyncRunOperation {
         now_ms: 0,
         step: RunStep::State,
-        state: DeviceSyncState::default(),
         failed: VecDeque::new(),
         // The folder beat is also the beat the replicas refresh on.
         timers: VecDeque::from([
@@ -246,8 +246,7 @@ impl Operation for SyncRunOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
         match self.step {
             RunStep::State => {
-                self.state = state_of(result);
-                if self.state.run_active(self.now_ms) {
+                if state_of(result).run_active(self.now_ms) {
                     return Ok(Next::Done(false));
                 }
                 self.step = RunStep::Entries;
@@ -276,7 +275,7 @@ impl Operation for SyncRunOperation {
                 self.store_state()
             }
             RunStep::Store => {
-                if let Err(error) = outside_answer(result) {
+                if let Err(error) = result.child::<(), NoteError>()? {
                     warn!(%error, "Failed to store the device sync state");
                 }
                 self.next_timer()
@@ -301,14 +300,11 @@ impl SyncRunOperation {
         Ok(Next::Call(IoCall::child(requeue)))
     }
 
+    /// Notes the start on the state as it is now, since the realm may have answered meanwhile.
     fn store_state(&mut self) -> Result<Next<bool>, IoError> {
-        self.state.run_started_ms = Some(self.now_ms);
         self.step = RunStep::Store;
-        let Ok(bytes) = postcard::to_allocvec(&self.state) else {
-            return self.next_timer();
-        };
-        let row = (SYNC_STATE_KEYSPACE, sync_state_key(), ByteView::from(bytes));
-        Ok(Next::Call(outside_call(IoCall::Write(vec![row]))))
+        let started = NoteSyncOperation::new(SyncNote::Started, self.now_ms);
+        Ok(Next::Call(IoCall::retry(started, &sync_state_key())))
     }
 
     fn next_timer(&mut self) -> Result<Next<bool>, IoError> {
@@ -548,9 +544,32 @@ mod tests {
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::synced_folder::{FolderMode, RemoteBinding};
     use aruna_core::user::id::UserId;
-    use aruna_ops_identity::device_node::sync_note::{NoteSyncOperation, SyncNote};
     use aruna_runner::driver::{DriverContext, drive};
     use std::sync::Arc;
+
+    // Wherever the realm answers while a run starts, both are kept.
+    #[tokio::test]
+    async fn run_keeps_contact() {
+        use aruna_runner::testing::{run_between, task_context};
+        let now = aruna_core::time::unix_timestamp_millis();
+        for at in 0.. {
+            let context = task_context(aruna_storage::storage::memory::MemoryStorage::open());
+            let contact = async {
+                let contact = NoteSyncOperation::new(SyncNote::Contact, now);
+                drive(contact, &context).await.unwrap();
+            };
+            let run = drive(start_sync_run(), &context);
+            let storage = &context.storage_handle;
+            let Some(started) = run_between(storage, at, run, contact).await else {
+                assert!(at > 1, "a run reads and writes the state");
+                return;
+            };
+            assert!(started.unwrap());
+            let state = drive(read_sync_state(), &context).await.unwrap();
+            assert_eq!(state.last_contact_ms, Some(now), "answered at call {at}");
+            assert!(state.run_active(now), "answered at call {at}");
+        }
+    }
 
     fn replica(state: ReplicaState) -> ReplicaRecord {
         let mut replica = ReplicaRecord::new(
