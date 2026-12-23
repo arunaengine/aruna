@@ -85,7 +85,7 @@ impl AddIdentifiersOperation {
 
     fn write(&mut self, merged: PersistentIdMapping) -> AddTurn {
         let outbox_id = self.ids.mint(self.now_ms);
-        let writes = transition_entries(&self.input.route, &merged, outbox_id)?;
+        let writes = transition_entries(&self.input.route, &merged, Some(outbox_id))?;
         self.step = Step::Write;
         self.merged = Some(merged);
         Ok(Next::Call(IoCall::Write(writes)))

@@ -12,8 +12,8 @@ use super::events::{ApplyEventPlan, ApplyOutcome};
 use super::followups::{FollowUpNode, followup_id, followup_row, order_rows};
 use super::quarantine::quarantine_entries;
 use super::registry::{
-    Row, accepted_create, create_fence, event_logged, lifecycle_stale, placement_fence,
-    revision_entries, same_create_event, validate_metadata_event,
+    PidMappingPlan, Row, accepted_create, create_fence, event_logged, lifecycle_stale,
+    placement_fence, revision_entries, same_create_event, validate_metadata_event,
 };
 use super::{ApplyError, PlacementOutcome, Step, invalid};
 use crate::deferred_topics::DocumentSyncDependency;
@@ -25,6 +25,7 @@ use crate::row_plan::{NeedsRows, PlanRows, PlanStop, Planned, RowPlan};
 use crate::storage_entries::{
     commit_message_entry, create_acceptance_entry, create_projection_entries,
 };
+use crate::structs::persistent_id::PersistentIdMapping;
 use crate::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
 
 /// One replicated create or update waiting for the batch's single transaction.
@@ -39,6 +40,8 @@ pub struct PendingCreateApply {
     pub lifecycle_revision: Option<DocumentChange>,
     /// The author's commit message for the event's ARC snapshot.
     pub message: Option<String>,
+    /// The persistent id that became active together with a create.
+    pub mapping: Option<PersistentIdMapping>,
 }
 
 /// Stores one create event unless a delete or graph tombstone fences it out.
@@ -216,8 +219,6 @@ impl RowPlan for CreateBatchPlan {
                 }
             }
         }
-        let joined = rows.end_run();
-        writes.extend(joined.writes);
         for candidate in &self.candidates {
             let apply = &candidate.apply;
             // A candidate that needs rows does not stop the others, so one read serves them all.
@@ -235,6 +236,18 @@ impl RowPlan for CreateBatchPlan {
             };
             match verdict {
                 Verdict::Accept { with_revision } => {
+                    // Staged, so it meets the mapping events of this pass and never replaces a
+                    // newer one.
+                    if let Some(mapping) = &apply.mapping {
+                        match mapping_plan(apply, mapping).plan(rows) {
+                            Ok(planned) => rows.stage(planned.deletes, planned.writes),
+                            Err(PlanStop::NeedsRows) => {
+                                waiting = true;
+                                continue;
+                            }
+                            Err(stop) => return Err(stop),
+                        }
+                    }
                     writes.extend(candidate.entries.iter().cloned());
                     if with_revision {
                         writes.extend(candidate.revision.iter().cloned());
@@ -266,9 +279,12 @@ impl RowPlan for CreateBatchPlan {
                 }
             }
         }
+        let mut joined = rows.end_run();
         if waiting {
             return Err(NeedsRows.into());
         }
+        joined.writes.append(&mut writes);
+        let mut writes = joined.writes;
         if let Some((node, queued)) = queued
             && !identities.is_empty()
         {
@@ -401,6 +417,15 @@ impl BatchRun {
             ));
         }
         Ok(Verdict::Accept { with_revision })
+    }
+}
+
+/// The merge of a create's own persistent id into whatever this node already knows of it.
+fn mapping_plan(apply: &PendingCreateApply, mapping: &PersistentIdMapping) -> PidMappingPlan {
+    PidMappingPlan {
+        realm_id: apply.record.record.realm_id,
+        incoming: mapping.clone(),
+        placement: apply.record.record.placement,
     }
 }
 

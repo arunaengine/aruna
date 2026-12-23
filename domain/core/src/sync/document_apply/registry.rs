@@ -196,7 +196,18 @@ impl RowPlan for DocumentLifecyclePlan {
         if writes.is_none() && deletes.is_empty() {
             return Ok(Planned::output(false));
         }
-        Ok(Planned::changes(true, deletes, writes.unwrap_or_default()))
+        let mut changes = Planned::changes(true, deletes, writes.unwrap_or_default());
+        if let (Some(mapping), Some(event)) = (record.mapping(), record.upsert()) {
+            let plan = PidMappingPlan {
+                realm_id: event.record.realm_id,
+                incoming: mapping.clone(),
+                placement: event.record.placement,
+            };
+            let entered = plan.plan(rows)?;
+            changes.deletes.extend(entered.deletes);
+            changes.writes.extend(entered.writes);
+        }
+        Ok(changes)
     }
 }
 
@@ -428,12 +439,13 @@ fn lifecycle_entries(
         return Ok(None);
     }
     let mut entries = match record {
-        MetadataLifecycleRecord::Upsert { event } => {
-            create_projection_entries(event).map_err(invalid)?
-        }
-        MetadataLifecycleRecord::UpsertWithMessage { event, message } => {
+        MetadataLifecycleRecord::Upsert { event }
+        | MetadataLifecycleRecord::UpsertWithMessage { event, .. }
+        | MetadataLifecycleRecord::Create { event, .. } => {
             let mut entries = create_projection_entries(event).map_err(invalid)?;
-            entries.push(commit_message_entry(event, message).map_err(invalid)?);
+            if let Some(message) = record.message() {
+                entries.push(commit_message_entry(event, message).map_err(invalid)?);
+            }
             entries
         }
         MetadataLifecycleRecord::Delete { event } => document_delete_entries(event, rows.now_ms())?,
@@ -532,7 +544,8 @@ fn delete_record(rows: &mut PlanRows, document_id: Ulid) -> Step<Option<Metadata
     Ok(match record {
         MetadataLifecycleRecord::Delete { event } => Some(event),
         MetadataLifecycleRecord::Upsert { .. }
-        | MetadataLifecycleRecord::UpsertWithMessage { .. } => None,
+        | MetadataLifecycleRecord::UpsertWithMessage { .. }
+        | MetadataLifecycleRecord::Create { .. } => None,
     })
 }
 

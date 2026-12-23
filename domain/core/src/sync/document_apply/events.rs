@@ -30,7 +30,7 @@ use crate::structs::execution::notification_watch::interest_dirty_key;
 use crate::structs::execution::setting::SettingChannel;
 use crate::structs::identity::realm::RealmId;
 use crate::structs::identity::user::vault::{head_rows, record_rows, user_record_key};
-use crate::structs::persistent_id::PersistentIdMapping;
+use crate::structs::persistent_id::{PersistentIdMapping, persistent_id_change};
 use crate::structs::placement::policy::document::{
     PlacementPolicyDocument, verify_policy_authority,
 };
@@ -294,6 +294,7 @@ impl ApplyEventPlan {
                 bytes: bytes.clone(),
                 lifecycle_revision: None,
                 message: None,
+                mapping: None,
             },
         ))))
     }
@@ -326,9 +327,21 @@ impl ApplyEventPlan {
             ));
         }
         let message = lifecycle.message().map(str::to_owned);
+        let mapping = lifecycle.mapping().cloned();
+        if let Some(mapping) = &mapping {
+            // The create vouches for its own persistent id only, as an event of its own would.
+            let entered = persistent_id_change(mapping, change.placement);
+            if let Err(reason) = validate_pid_mapping(*document_id, mapping, &entered) {
+                return self.reject(format!("invalid persistent id mapping: {reason}"));
+            }
+            if !published_by(self.topic_id, self.actor_id, &mapping.revision.actor) {
+                return self.reject("persistent id mapping revision actor is not its publisher");
+            }
+        }
         match lifecycle {
             MetadataLifecycleRecord::Upsert { event: record }
-            | MetadataLifecycleRecord::UpsertWithMessage { event: record, .. } => {
+            | MetadataLifecycleRecord::UpsertWithMessage { event: record, .. }
+            | MetadataLifecycleRecord::Create { event: record, .. } => {
                 let record = *record;
                 let inner = postcard::to_allocvec(&record).map_err(invalid)?;
                 Ok(Planned::output(ApplyOutcome::Pending(Box::new(
@@ -340,6 +353,7 @@ impl ApplyEventPlan {
                         record,
                         bytes: inner,
                         message,
+                        mapping,
                     },
                 ))))
             }

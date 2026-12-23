@@ -180,7 +180,7 @@ fn delete_runs_ordered() {
     ] {
         assert_eq!(rows_in(&rows, space).len(), 1, "{space}");
     }
-    assert_eq!(outboxes(&rows).len(), 3);
+    assert_eq!(outboxes(&rows).len(), 2);
     assert_eq!(
         operation.next(IoResult::Done),
         Ok(Next::Call(IoCall::Delete(registry_delete_entries(&record))))
@@ -240,8 +240,8 @@ fn delete_writes_tombstones() {
     assert_eq!(document.peers, vec![actor.node_id]);
 }
 
-// Every record of a document rides the bucket its create stamped, so the lifecycle
-// tombstones land on the document's own topic and the registry one on the registry's.
+// Every record of a document rides the bucket its create stamped, so its tombstones land on the
+// document's own topic and reach its holders only.
 #[test]
 fn delete_rides_stored() {
     let actor = actor();
@@ -250,12 +250,9 @@ fn delete_rides_stored() {
     let rows = written(after_reads(
         &mut operation(&actor, &stored),
         &stored,
-        Some(config.clone()),
+        Some(config),
         None,
     ));
-    let decoded: RealmConfigDocument = postcard::from_bytes(&config).unwrap();
-    let registry_ref = registry_placement(&decoded, &stored);
-    assert_ne!(registry_ref, stored.placement);
     let placements: Vec<_> = outboxes(&rows)
         .into_iter()
         .map(|outbox| match outbox.event {
@@ -265,10 +262,7 @@ fn delete_rides_stored() {
             other => panic!("unexpected outbox event {other:?}"),
         })
         .collect();
-    assert_eq!(
-        placements,
-        vec![stored.placement, stored.placement, registry_ref]
-    );
+    assert_eq!(placements, vec![stored.placement; 2]);
 }
 
 #[test]

@@ -293,7 +293,7 @@ impl PidTransitionOperation {
             .mapping
             .as_ref()
             .ok_or(PersistentIdError::IntentMissing)?;
-        let mut writes = transition_entries(&self.route, mapping, outbox_id)?;
+        let mut writes = transition_entries(&self.route, mapping, Some(outbox_id))?;
         writes.extend(extra);
         if let PidTransition::Withdraw { .. } = self.transition {
             self.deletes = secondary_index_deletes(mapping);
