@@ -408,6 +408,7 @@ impl Member {
             "processor": processor_seconds("/proc/self/stat"),
             "memory": status_kilobytes("VmRSS:"),
             "unseen": locked(&self.watch).unseen(now_ns()),
+            "unread": locked(&self.watch).unread(now_ns()),
         });
         if let Some(load) = &self.load {
             answer["unstarted"] = json!(load.writes.available_permits());
@@ -856,15 +857,22 @@ impl Load {
 #[derive(Default)]
 struct Watch {
     planned: VecDeque<(Ulid, GroupId, u64)>,
-    open: usize,
+    hidden: usize,
+    readable: usize,
     /// Each sample with the times at which it could be read and found.
     seen: Vec<(Ulid, u64, u64)>,
 }
 
 impl Watch {
+    /// The due samples this node cannot find yet.
     fn unseen(&self, now: u64) -> usize {
+        self.unread(now) + self.readable
+    }
+
+    /// The due samples this node cannot read yet.
+    fn unread(&self, now: u64) -> usize {
         let due = self.planned.iter().take_while(|(_, _, at)| *at <= now);
-        self.open + due.count()
+        self.hidden + due.count()
     }
 }
 
@@ -883,7 +891,7 @@ async fn watch_samples(context: Arc<DriverContext>, watch: Arc<Mutex<Watch>>) {
             {
                 hidden.push_back((id, group_id));
             }
-            watch.open = hidden.len() + readable.len();
+            (watch.hidden, watch.readable) = (hidden.len(), readable.len());
         }
         let asked: Vec<_> = (hidden.drain(..hidden.len().min(WATCH_READS))).collect();
         let reads = asked.iter().map(|(id, group_id)| {
