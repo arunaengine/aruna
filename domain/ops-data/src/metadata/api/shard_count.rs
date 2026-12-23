@@ -7,6 +7,7 @@ use std::time::Duration;
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::effects::Effect;
 use aruna_core::events::Event;
+use aruna_core::metadata::MetadataError;
 use aruna_core::metadata::api::DocumentCounts;
 use aruna_core::operation::{Operation, boxed_suboperation};
 use aruna_core::placement::cover::ShardSet;
@@ -28,18 +29,13 @@ type CountTurn = Result<Next<DocumentCounts>, MetadataApiError>;
 /// This node's count of the live documents in `shards`: of the realm, or of one group by purpose.
 #[derive(Debug, PartialEq)]
 pub struct DocumentCountOperation {
-    realm_id: RealmId,
     group_id: Option<GroupId>,
     shards: Option<ShardSet>,
 }
 
 impl DocumentCountOperation {
-    pub fn new(realm_id: RealmId, group_id: Option<GroupId>, shards: Option<ShardSet>) -> Self {
-        Self {
-            realm_id,
-            group_id,
-            shards,
-        }
+    pub fn new(group_id: Option<GroupId>, shards: Option<ShardSet>) -> Self {
+        Self { group_id, shards }
     }
 }
 
@@ -50,10 +46,8 @@ impl Operation for DocumentCountOperation {
     fn first(&mut self) -> CountTurn {
         let shards = self.shards.take();
         Ok(Next::Call(match self.group_id {
-            Some(group_id) => {
-                IoCall::child(GroupPurposeOperation::new(self.realm_id, group_id, shards))
-            }
-            None => IoCall::child(RealmDocumentsOperation::new(self.realm_id, shards)),
+            Some(group_id) => IoCall::child(GroupPurposeOperation::new(group_id, shards)),
+            None => IoCall::child(RealmDocumentsOperation::new(shards)),
         }))
     }
 
@@ -62,7 +56,13 @@ impl Operation for DocumentCountOperation {
             Some(_) => result.child::<Option<DocumentCounts>, MetadataApiError>()??,
             None => {
                 let documents = result.child::<Option<u64>, RealmCountError>()?;
-                (documents.map_err(internal)?).map(|documents| DocumentCounts {
+                let unknown = |error| match error {
+                    RealmCountError::Metadata(MetadataError::LocalUnavailable(_)) => {
+                        MetadataApiError::ServiceUnavailable
+                    }
+                    error => internal(error),
+                };
+                (documents.map_err(unknown)?).map(|documents| DocumentCounts {
                     documents,
                     ..DocumentCounts::default()
                 })
@@ -104,13 +104,12 @@ impl Operation for CountDocumentsOperation {
 
     fn first(&mut self) -> CountTurn {
         let Some(local_node) = self.local_node else {
-            let count = DocumentCountOperation::new(self.realm_id, self.group_id, None);
+            let count = DocumentCountOperation::new(self.group_id, None);
             return Ok(Next::Call(IoCall::child(count)));
         };
         let scope = MetadataFanoutScope::new(None, None, false).over_shards(self.group_id);
         let node = (self.realm_id, local_node);
         let calls = CountCalls {
-            realm_id: self.realm_id,
             group_id: self.group_id,
         };
         let fanout = NodeFanoutOperation::new(node, scope, MetadataFanoutOperation::Count, calls);
@@ -139,7 +138,6 @@ impl Operation for CountDocumentsOperation {
 /// How the count asks each node for its shards.
 #[derive(Debug, PartialEq)]
 struct CountCalls {
-    realm_id: RealmId,
     group_id: Option<GroupId>,
 }
 
@@ -147,7 +145,7 @@ impl NodeCalls for CountCalls {
     type Part = DocumentCounts;
 
     fn local(&self, ask: &NodeAsk) -> Effect {
-        let count = DocumentCountOperation::new(self.realm_id, self.group_id, ask.shards.clone());
+        let count = DocumentCountOperation::new(self.group_id, ask.shards.clone());
         Effect::SubOperation(boxed_suboperation(count, |result| {
             Event::Child(ChildOutcome::new(result))
         }))

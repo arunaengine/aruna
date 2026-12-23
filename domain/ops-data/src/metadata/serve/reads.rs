@@ -371,7 +371,7 @@ impl CallerReadOperation {
                 IoCall::child(DocumentRecordOperation::new(document_id))
             }
             (Message::CountDocuments { group_id }, _) => {
-                IoCall::child(DocumentCountOperation::new(realm_id, group_id, shards))
+                IoCall::child(DocumentCountOperation::new(group_id, shards))
             }
             (
                 Message::ForwardPathLookup {
