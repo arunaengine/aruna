@@ -147,6 +147,7 @@ fn rows_match_golden() {
         distribution_rows(),
         inventory_rows(),
         member_rows(),
+        overflow_rows(),
     ]
     .concat();
     let produced: HashMap<&str, &Sample> = samples
@@ -1960,6 +1961,46 @@ fn member_rows() -> Vec<Sample> {
             CAPACITY_RESERVATION_KEYSPACE,
             &account_key(set_id, RANGE),
             &(1_u64 << 20).to_be_bytes(),
+        ),
+    ]
+}
+
+/// A full bucket whose next provider bucket could not be opened, and the counts of its open link.
+fn overflow_rows() -> Vec<Sample> {
+    use aruna_core::keyspaces::{BUCKET_OVERFLOW_KEYSPACE, IMPORT_COUNT_KEYSPACE};
+    use aruna_core::structs::storage::overflow::{
+        BucketLimits, BucketOverflow, OpenFailure, count_key, overflow_key,
+    };
+    use aruna_core::structs::storage::usage::BucketCounters;
+
+    let overflow = BucketOverflow {
+        limits: Some(BucketLimits {
+            max_objects: Some(100_000),
+            max_bytes: Some(5_000_000_000_000),
+        }),
+        open: IMPORT,
+        failure: Some(OpenFailure {
+            reason: "sample open failure".to_string(),
+            at_ms: 1_790_012_000_000,
+        }),
+    };
+    let counts = BucketCounters {
+        objects: 100_000,
+        logical_bytes: 3_072,
+        ..Default::default()
+    };
+    vec![
+        sample(
+            "bucket overflow",
+            BUCKET_OVERFLOW_KEYSPACE,
+            &overflow_key(GROUP, BUCKET),
+            &overflow.to_bytes().expect("overflow encodes"),
+        ),
+        sample(
+            "import counts",
+            IMPORT_COUNT_KEYSPACE,
+            &count_key(IMPORT),
+            &counts.to_bytes().expect("counters encode"),
         ),
     ]
 }
