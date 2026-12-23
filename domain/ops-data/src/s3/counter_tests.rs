@@ -431,6 +431,95 @@ fn bucket_books_delta() {
 }
 
 #[test]
+fn link_counts_files() {
+    let group_id = Ulid::generate();
+    let link = LinkDelta {
+        import_id: Ulid::from_parts(4, 4),
+        objects: 1,
+        bytes: 42,
+    };
+    let update = || {
+        UsageCounterUpdate::for_group(group_id, UsageDelta::default())
+            .in_bucket("data", RowChange::AddedVersion)
+    };
+    // Every call the update makes, in order.
+    let calls = |mut update: UsageCounterUpdate| {
+        let mut calls = vec![update.start_calls(Ulid::from_parts(7, 7))];
+        while let Some(call) = update.step_calls(IoResult::Done).unwrap() {
+            calls.push(call);
+        }
+        assert!(update.is_done());
+        calls
+    };
+    let plain = calls(update());
+    assert_eq!(plain.len(), 2, "the counters and the dirty markers");
+    // A bucket without limits makes exactly the calls it made before.
+    assert_eq!(calls(update().in_link(None)), plain);
+
+    let mut linked = calls(update().in_link(Some(link)));
+    let delta = BucketDelta {
+        objects: 1,
+        logical_bytes: 42,
+        ..Default::default()
+    };
+    let counted = StagedCall::InTransaction(IoCall::AddUsage {
+        space: IMPORT_COUNT_KEYSPACE,
+        deltas: Vec::new(),
+        buckets: vec![(count_key(link.import_id), delta)],
+    });
+    assert_eq!(linked.remove(1), counted);
+    assert_eq!(linked, plain);
+}
+
+#[test]
+fn link_ends_noop() {
+    let empty = || UsageCounterUpdate::for_group(Ulid::generate(), UsageDelta::default());
+    let link = |objects, bytes| {
+        let import_id = Ulid::from_parts(4, 4);
+        Some(LinkDelta {
+            import_id,
+            objects,
+            bytes,
+        })
+    };
+    assert!(empty().in_link(None).is_noop());
+    // An empty file that replaces the key's own file changes no count.
+    assert!(empty().in_link(link(0, 0)).is_noop());
+    assert!(!empty().in_link(link(1, 0)).is_noop());
+    assert!(!empty().in_link(link(0, 5)).is_noop());
+}
+
+/// The count row lives outside the usage keyspace, and each commit adds to it.
+#[tokio::test]
+async fn link_counts_commit() {
+    use crate::distribution::test_store::{begin, commit, get, stage_usage};
+
+    let ctx = memory_context();
+    let storage = &ctx.storage_handle;
+    let import_id = Ulid::from_parts(4, 4);
+    for (objects, bytes) in [(1, 42), (0, 8)] {
+        let link = LinkDelta {
+            import_id,
+            objects,
+            bytes,
+        };
+        let update = UsageCounterUpdate::for_group(Ulid::generate(), UsageDelta::default());
+        let mut update = update.in_link(Some(link));
+        let txn_id = begin(storage).await;
+        stage_usage(storage, txn_id, &mut update).await.unwrap();
+        assert!(commit(storage, txn_id).await);
+    }
+    let counts = BucketCounters {
+        objects: 1,
+        logical_bytes: 50,
+        ..Default::default()
+    };
+    let key = count_key(import_id).to_vec();
+    let row = get(storage, IMPORT_COUNT_KEYSPACE, key).await;
+    assert_eq!(BucketCounters::from_bytes(&row.unwrap()).unwrap(), counts);
+}
+
+#[test]
 fn rows_follow_replacement() {
     // A replay replaces a row of its own kind; another kind moves one count to the other.
     let cases = [

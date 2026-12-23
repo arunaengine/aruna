@@ -8,12 +8,15 @@ use aruna_core::effects::Effect;
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{NODE_STATS_KEYSPACE, REALM_CONFIG_KEYSPACE, USAGE_STATS_KEYSPACE};
+use aruna_core::keyspaces::{
+    IMPORT_COUNT_KEYSPACE, NODE_STATS_KEYSPACE, REALM_CONFIG_KEYSPACE, USAGE_STATS_KEYSPACE,
+};
 use aruna_core::operation::Operation;
 use aruna_core::rows::read_row;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
 use aruna_core::structs::storage::format::StoredLayout;
+use aruna_core::structs::storage::overflow::count_key;
 use aruna_core::structs::storage::usage::{
     BucketDelta, DIRTY_GLOBAL_KEY, NodeUsageSnapshot, USAGE_COMPLETE_KEY, USAGE_GLOBAL_KEY,
     USAGE_REBUILD_KEY, UsageCounterError, UsageCounters, UsageDelta, dirty_group_key,
@@ -60,6 +63,8 @@ pub struct UsageCounterUpdate {
     entries: Vec<(Vec<u8>, UsageDelta)>,
     /// The row of the bucket the change concerns, if it concerns one.
     bucket: Option<(Vec<u8>, BucketDelta)>,
+    /// The files the change adds to a provider bucket with limits.
+    link: Option<LinkDelta>,
     dirty_group: Option<GroupId>,
     /// The distributed bucket rows of the changed keys, maintained in the same transaction.
     inventory: Option<InventoryUpdate>,
@@ -76,6 +81,7 @@ impl UsageCounterUpdate {
                 (usage_group_key(group_id), delta),
             ],
             bucket: None,
+            link: None,
             dirty_group: Some(group_id),
             inventory: None,
             phase: UsageUpdatePhase::Pending,
@@ -97,6 +103,7 @@ impl UsageCounterUpdate {
         Self {
             entries,
             bucket: None,
+            link: None,
             dirty_group: Some(group_id),
             inventory: None,
             phase: UsageUpdatePhase::Pending,
@@ -134,6 +141,12 @@ impl UsageCounterUpdate {
         self
     }
 
+    /// Also counts the files a write adds to a provider bucket; `None` for one without limits.
+    pub fn in_link(mut self, link: Option<LinkDelta>) -> Self {
+        self.link = link;
+        self
+    }
+
     /// Also maintains the inventory of a distributed bucket's key; `None` for ordinary buckets.
     pub fn with_inventory(self, change: Option<InventoryChange>) -> Self {
         self.with_inventories(change)
@@ -155,6 +168,7 @@ impl UsageCounterUpdate {
         Self {
             entries: stored.entries(),
             bucket: None,
+            link: None,
             dirty_group: None,
             inventory: None,
             phase: UsageUpdatePhase::Pending,
@@ -203,6 +217,7 @@ impl UsageCounterUpdate {
         let bucket = self.bucket.as_ref().map(|(_, delta)| *delta);
         self.entries.iter().all(|(_, delta)| delta.is_zero())
             && bucket.is_none_or(|delta| delta == BucketDelta::default())
+            && (self.link).is_none_or(|link| link.delta() == BucketDelta::default())
             && self.inventory.is_none()
     }
 
@@ -227,9 +242,17 @@ impl UsageCounterUpdate {
         match self.phase {
             UsageUpdatePhase::Adding => {
                 result.done()?;
-                self.phase = UsageUpdatePhase::Writing;
-                let writes = IoCall::Write(self.dirty_marker_writes());
-                Ok(Some(StagedCall::InTransaction(writes)))
+                Ok(Some(match self.link {
+                    Some(link) => {
+                        self.phase = UsageUpdatePhase::Linking;
+                        StagedCall::InTransaction(link.call())
+                    }
+                    None => self.marker_call(),
+                }))
+            }
+            UsageUpdatePhase::Linking => {
+                result.done()?;
+                Ok(Some(self.marker_call()))
             }
             UsageUpdatePhase::Writing => {
                 result.done()?;
@@ -252,6 +275,11 @@ impl UsageCounterUpdate {
         }
     }
 
+    fn marker_call(&mut self) -> StagedCall {
+        self.phase = UsageUpdatePhase::Writing;
+        StagedCall::InTransaction(IoCall::Write(self.dirty_marker_writes()))
+    }
+
     /// Starts the inventory update, or ends the update without one.
     fn inventory_start(&mut self) -> Option<StagedCall> {
         let call = self
@@ -266,6 +294,33 @@ impl UsageCounterUpdate {
 
     pub fn is_done(&self) -> bool {
         self.phase == UsageUpdatePhase::Done
+    }
+}
+
+/// The files a write adds to the provider bucket of one import rule. The counts only grow: a
+/// delete does not lower them, and opening the next provider bucket counts the files again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LinkDelta {
+    pub import_id: ulid::Ulid,
+    pub objects: u64,
+    pub bytes: u64,
+}
+
+impl LinkDelta {
+    fn delta(self) -> BucketDelta {
+        BucketDelta {
+            objects: i128::from(self.objects),
+            logical_bytes: i128::from(self.bytes),
+            ..Default::default()
+        }
+    }
+
+    fn call(self) -> IoCall {
+        IoCall::AddUsage {
+            space: IMPORT_COUNT_KEYSPACE,
+            deltas: Vec::new(),
+            buckets: vec![(count_key(self.import_id), self.delta())],
+        }
     }
 }
 
@@ -853,6 +908,7 @@ pub fn dirty_rows(
 enum UsageUpdatePhase {
     Pending,
     Adding,
+    Linking,
     Writing,
     Inventory,
     Done,
