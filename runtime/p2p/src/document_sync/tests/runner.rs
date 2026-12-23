@@ -19,9 +19,7 @@ use aruna_core::document_apply::reads::{
     dependency_available as dependency_available_in, reducer_state,
 };
 use aruna_core::document_apply::reconcile::ReconcileTopicsOperation;
-use aruna_core::document_apply::registry::{
-    DeleteRegistryPlan, DocumentLifecyclePlan, GraphLifecyclePlan, RegistryUpsertPlan,
-};
+use aruna_core::document_apply::registry::{DocumentLifecyclePlan, GraphLifecyclePlan};
 use aruna_core::document_apply::validate::{ConfigSnapshot, ValidateAdminPlan};
 use aruna_core::document_apply::validate::{validate_group_authority, validate_user_authority};
 use aruna_core::document_apply::{ApplyError, PlacementOutcome};
@@ -438,18 +436,6 @@ pub(crate) async fn validate_admin_event(
     Ok(validation)
 }
 
-pub(crate) async fn store_registry_upsert(
-    storage: &dyn StoragePort,
-    record: MetadataRegistryRecord,
-    primary_bytes: Vec<u8>,
-) -> Result<PlacementOutcome<()>> {
-    let build = || RegistryUpsertPlan {
-        record: record.clone(),
-        primary_bytes: primary_bytes.clone(),
-    };
-    retry_plan(storage, build).await
-}
-
 pub(crate) async fn store_graph_lifecycle(
     storage: &dyn StoragePort,
     record: &GraphLifecycleRecord,
@@ -470,18 +456,6 @@ pub(crate) async fn store_document_lifecycle(
     let build = || DocumentLifecyclePlan {
         record: record.clone(),
         change,
-    };
-    retry_plan(storage, build).await
-}
-
-pub(crate) async fn delete_registry_record(
-    storage: &dyn StoragePort,
-    group_id: Ulid,
-    document_id: Ulid,
-) -> Result<()> {
-    let build = || DeleteRegistryPlan {
-        group_id,
-        document_id,
     };
     retry_plan(storage, build).await
 }

@@ -16,7 +16,6 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::job_request::{SubmissionScope, SubmitJobError, submission_of};
 use aruna_core::metadata::AuthToken;
-use aruna_core::metadata::MetadataError;
 use aruna_core::metadata::MetadataQueryResults;
 use aruna_core::metadata::api::{
     CreateDocumentPayload, ExportMetadataResult, RoCrateExportView, UpdateDocumentMutation,
@@ -817,8 +816,7 @@ async fn create_stamps_origin() -> TestResult<()> {
     Ok(())
 }
 
-// A non-holder carries the document's registry row - the row rides the everywhere-bound
-// registry class.
+// A non-holder keeps nothing of a document, not even its registry row.
 #[tokio::test]
 async fn read_misses_nonholder() -> TestResult<()> {
     let realm = Topology::spawn(MANAGEMENT_NODES, USER_NODES, REPLICATION_FACTOR).await?;
@@ -855,12 +853,7 @@ async fn read_misses_nonholder() -> TestResult<()> {
     }
 
     let bystander = realm.non_holder(&placement);
-    wait_until(
-        "registry row reaches non-holder",
-        bystander.node_id(),
-        || registry_row_present(bystander, document_id),
-    )
-    .await?;
+    assert!(!registry_row_present(bystander, document_id).await);
 
     let result = drive(
         GetDocumentOperation::new(group_id, document_id),
@@ -869,12 +862,10 @@ async fn read_misses_nonholder() -> TestResult<()> {
     .await;
     assert_eq!(
         result.unwrap_err(),
-        GetDocumentError::MetadataError(MetadataError::GraphNotFound),
+        GetDocumentError::DocumentNotFound,
         "non-holder served a graph it never received"
     );
 
-    // The User node is not sync-eligible, so it holds not even the registry row:
-    // its miss is the record's.
     let user = realm.user_node();
     let result = drive(
         GetDocumentOperation::new(group_id, document_id),
@@ -924,20 +915,7 @@ async fn bystander_writes_forward() -> TestResult<()> {
     }
 
     let bystander = realm.non_holder(&placement);
-    wait_until(
-        "registry row reaches non-holder",
-        bystander.node_id(),
-        || registry_row_present(bystander, document_id),
-    )
-    .await?;
-    let record = drive(
-        DocumentRecordOperation::new(document_id),
-        bystander.context.as_ref(),
-    )
-    .await
-    .map_err(|error| format!("registry read failed: {error:?}"))?
-    .ok_or("the non-holder must carry the registry row")?;
-    assert_eq!(record.placement, placement);
+    assert!(!registry_row_present(bystander, document_id).await);
     let config = drive(
         GetConfigOperation::new(realm.realm_id),
         bystander.context.as_ref(),
@@ -975,7 +953,7 @@ async fn bystander_writes_forward() -> TestResult<()> {
         )
         .await
         .unwrap_err(),
-        GetDocumentError::MetadataError(MetadataError::GraphNotFound),
+        GetDocumentError::DocumentNotFound,
         "the forwarder must not have applied the write onto a bucket it does not hold"
     );
 
@@ -1079,12 +1057,7 @@ async fn document_sparql_routes() -> TestResult<()> {
     }
 
     let bystander = realm.non_holder(&placement);
-    wait_until(
-        "registry row reaches non-holder",
-        bystander.node_id(),
-        || registry_row_present(bystander, document_id),
-    )
-    .await?;
+    assert!(!registry_row_present(bystander, document_id).await);
 
     let request = DocumentQueryRequest {
         document_id,
@@ -1144,12 +1117,7 @@ async fn document_export_routes() -> TestResult<()> {
     }
 
     let bystander = realm.non_holder(&placement);
-    wait_until(
-        "registry row reaches non-holder",
-        bystander.node_id(),
-        || registry_row_present(bystander, document_id),
-    )
-    .await?;
+    assert!(!registry_row_present(bystander, document_id).await);
 
     let request = |auth| ExportMetadataRequest {
         document_id,
@@ -1233,8 +1201,7 @@ async fn user_create_forwards() -> TestResult<()> {
         .await?;
     }
 
-    // The forwarder holds nothing, not even the everywhere-bound registry row: it
-    // is not a sync target at all.
+    // The forwarder holds nothing: it is not a sync target at all.
     assert_eq!(
         drive(
             GetDocumentOperation::new(group_id, document_id),

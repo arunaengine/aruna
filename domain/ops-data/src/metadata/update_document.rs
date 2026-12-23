@@ -43,10 +43,9 @@ use crate::metadata::profile::rules::{
     submission_profile_tag,
 };
 use crate::metadata::repository::{
-    create_outbox_record, event_projection_entries, held_record, registry_outbox_record,
-    schedule_materialization,
+    create_outbox_record, event_projection_entries, held_record, schedule_materialization,
 };
-use aruna_ops_identity::sync::outbox::record::{outbox_write_entry, schedule_drain_effect};
+use aruna_ops_identity::sync::outbox::record::schedule_drain_effect;
 use aruna_ops_identity::sync::shard_placement::sort_node_ids;
 
 const RAW_EVENT_LIMIT: usize = EVENT_LIMIT as usize;
@@ -609,16 +608,10 @@ impl UpdateCommitOperation {
         let Some(config) = self.realm_config.as_ref() else {
             return Vec::new();
         };
-        [
-            record.placement,
-            aruna_core::placement::registry_placement(config, record),
-        ]
-        .into_iter()
-        .filter_map(|placement| {
-            let generation = aruna_core::placement::fence::write_generation(config, &placement)?;
-            Some((placement, generation))
-        })
-        .collect()
+        aruna_core::placement::fence::write_generation(config, &record.placement)
+            .map(|generation| (record.placement, generation))
+            .into_iter()
+            .collect()
     }
 
     fn generation_of(&self, placement: &PlacementRef) -> u64 {
@@ -639,23 +632,13 @@ impl UpdateCommitOperation {
         // never mints the lifecycle sync topic genesis.
         let message = self.message.as_deref();
         let lifecycle_outbox =
-            create_outbox_record(event, message, self.realm_config.as_ref(), false)
+            create_outbox_record(event, (message, None), self.realm_config.as_ref(), false)
                 .fenced_at(self.generation_of(&event.record.placement));
         let outbox = (!event.record.holder_node_ids.is_empty()).then_some(&lifecycle_outbox);
         let status = MaterializationStatusRecord::pending(event, now);
         let job = MetadataMaterializationRecord::new(event, now);
         let record = held_record(self.stored.as_ref(), &event.record);
         let mut writes = event_projection_entries(event, &record, &audit, outbox, &status, &job)?;
-        // Refresh the everywhere-bound registry row so non-holders see the new
-        // revision, not just the bucket's holders.
-        if let Some(registry_outbox) =
-            registry_outbox_record(event, self.realm_config.as_ref(), false).map(|record| {
-                let generation = self.generation_of(&record.placement);
-                record.fenced_at(generation)
-            })
-        {
-            writes.push(outbox_write_entry(&registry_outbox).map_err(ConversionError::from)?);
-        }
         if let Some(message) = message {
             writes.push(commit_message_entry(event, message)?);
         }

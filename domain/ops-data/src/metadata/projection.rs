@@ -13,8 +13,9 @@ use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     COMMIT_MESSAGE_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE,
-    EVENT_JOURNAL_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
-    MATERIALIZATION_STATUS_KEYSPACE, NODE_STATE_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
+    EVENT_JOURNAL_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE, ID_MAPPING_KEYSPACE,
+    LEFT_RECORD_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE, NODE_STATE_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE,
 };
 use aruna_core::metadata::{
     GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataEffect,
@@ -26,6 +27,7 @@ use aruna_core::placement::fence::WriteFence;
 use aruna_core::placement::resolve_shard_holders;
 use aruna_core::plugin_runs::{DEDUP_RETENTION_MS, SourceEvent, journal_entries, source_key};
 use aruna_core::rows::read_row;
+use aruna_core::shard_records::left_record_key;
 use aruna_core::storage_entries::{
     delete_projection_entry, document_job_entry, document_lifecycle_entry, document_lifecycle_key,
     event_log_key, graph_lifecycle_key, materialization_job_entry, materialization_status_key,
@@ -33,6 +35,7 @@ use aruna_core::storage_entries::{
     registry_delete_entries,
 };
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
+use aruna_core::structs::persistent_id::{PersistentIdMapping, persistent_id_key};
 use aruna_core::structs::storage::metadata_registry::{
     MetadataAuditRecord, MetadataRegistryRecord,
 };
@@ -47,7 +50,7 @@ use crate::metadata::owned_events::{Owned, OwnedEventsOperation};
 use crate::metadata::record_reads::DocumentRecordOperation;
 use crate::metadata::repository::{
     create_materialization_entries, create_outbox_entries, create_outbox_record, held_record,
-    registry_outbox_record, schedule_materialization, schedule_projection,
+    schedule_materialization, schedule_projection,
 };
 use aruna_core::errors::StorageReadError;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
@@ -214,6 +217,8 @@ enum Step {
     /// The realm config of an event authored here.
     Config,
     Registry,
+    /// The entry of a document whose shard this node left before.
+    Moved,
     Status,
     /// The realm config that says whether this node journals.
     JournalConfig,
@@ -225,6 +230,8 @@ enum Step {
     Marker,
     /// The author's commit message for the lifecycle outbox.
     OutboxMessage,
+    /// The persistent id a create authored here brings to the other holders.
+    Mapping,
     /// The commit message the audit row carries.
     Message,
     /// The replicated lifecycle record that may carry the commit message.
@@ -237,11 +244,13 @@ struct Current {
     event: MetadataEventRecord,
     step: Step,
     registry: Option<MetadataRegistryRecord>,
+    moved: Option<MetadataRegistryRecord>,
     needs_materialization: bool,
     needs_projection: bool,
     mint_pending: bool,
     source: Option<SourceEvent>,
     outbox_message: Option<String>,
+    mapping: Option<PersistentIdMapping>,
 }
 
 /// A drain the projection wakes after its writes.
@@ -469,7 +478,11 @@ impl ProjectEventsOperation {
         let rows: BTreeSet<Row> = (self.events.iter())
             .take(self.loaded_events)
             .filter(|event| !exceeds_clock_skew(event, self.now_ms, max_skew_ms))
-            .flat_map(|event| event_rows(event, self.now_ms))
+            .flat_map(|event| {
+                let brings_mapping = event.is_create() && self.authored_here(event);
+                let mapping = brings_mapping.then(|| mapping_row(event.record.document_id));
+                event_rows(event, self.now_ms).into_iter().chain(mapping)
+            })
             .collect();
         self.loading = rows.into_iter().collect();
         (!self.loading.is_empty()).then(|| IoCall::Read(self.loading.clone()))
@@ -591,11 +604,13 @@ impl ProjectEventsOperation {
             event,
             step: Step::Lifecycle,
             registry: None,
+            moved: None,
             needs_materialization: false,
             needs_projection: false,
             mint_pending: false,
             source: None,
             outbox_message: None,
+            mapping: None,
         })
     }
 
@@ -609,12 +624,14 @@ impl ProjectEventsOperation {
             Step::DeletedRegistry => self.deleted_registry_step(current, answer),
             Step::Config => self.config_step(current, answer),
             Step::Registry => self.registry_step(current, answer),
+            Step::Moved => self.moved_step(current, answer),
             Step::Status => self.status_step(current, answer),
             Step::JournalConfig => self.journal_config_step(current, answer),
             Step::Journaled => self.journaled_step(current, answer),
             Step::Dot => self.dot_step(current, answer),
             Step::Marker => self.marker_step(current, answer),
             Step::OutboxMessage => self.outbox_message_step(current, answer),
+            Step::Mapping => self.mapping_step(current, answer),
             Step::Message => self.message_step(current, answer),
             Step::MessageLifecycle => self.message_lifecycle_step(current, answer),
         }
@@ -713,6 +730,28 @@ impl ProjectEventsOperation {
             }
         };
         current.registry = existing;
+        current.step = Step::Moved;
+        Ok(Flow::Continue)
+    }
+
+    /// The entry this node moved aside when it left the shard tells who could read the graph it
+    /// still has, which an update after the return must not show to others.
+    fn moved_step(
+        &mut self,
+        current: &mut Current,
+        answer: Option<IoResult>,
+    ) -> Result<Flow, MetadataProjectionError> {
+        if current.registry.is_none() && !current.event.is_create() {
+            let record = &current.event.record;
+            let key = left_record_key(&record.placement, record.document_id);
+            let row = (LEFT_RECORD_KEYSPACE, key);
+            let Some(result) = answer else {
+                return Ok(Flow::Call(IoCall::Read(vec![row])));
+            };
+            let moved = self.held_value(row, result)?;
+            let moved = moved.map(|bytes| decode::<MetadataRegistryRecord>(&bytes));
+            current.moved = moved.transpose()?;
+        }
         current.step = Step::Status;
         Ok(Flow::Continue)
     }
@@ -917,6 +956,30 @@ impl ProjectEventsOperation {
             };
             current.outbox_message = message_value(result)?;
         }
+        current.step = Step::Mapping;
+        Ok(Flow::Continue)
+    }
+
+    /// Only the active persistent id this node made travels with its create. One that a job
+    /// still has to mint or that another node changed has an event of its own.
+    fn mapping_step(
+        &mut self,
+        current: &mut Current,
+        answer: Option<IoResult>,
+    ) -> Result<Flow, MetadataProjectionError> {
+        if current.event.is_create() && self.authored_change(current) && self.live_holders(current)
+        {
+            let Some(result) = answer else {
+                let (space, key) = mapping_row(current.event.record.document_id);
+                return Ok(Flow::Call(read_row(space, key)));
+            };
+            let mapping = (result.value()?)
+                .map(|bytes| PersistentIdMapping::from_bytes(&bytes))
+                .transpose()?;
+            let author = current.event.node_id;
+            current.mapping =
+                mapping.filter(|mapping| mapping.is_active() && mapping.revision.actor == author);
+        }
         current.step = Step::Message;
         Ok(Flow::Continue)
     }
@@ -970,21 +1033,14 @@ impl ProjectEventsOperation {
         let authored_here = self.authored_change(current);
         let has_live_holders = self.live_holders(current);
         if authored_here && let Some(config) = self.config_for(&realm_id).cloned() {
-            self.fence.add(
-                realm_id,
-                &config,
-                [
-                    event.record.placement,
-                    aruna_core::placement::registry_placement(&config, &event.record),
-                ],
-            );
+            self.fence.add(realm_id, &config, [event.record.placement]);
         }
         let realm_config = self.config_for(&realm_id).cloned();
         let outbox = if authored_here && has_live_holders {
             Some(
                 create_outbox_record(
                     &event,
-                    current.outbox_message.as_deref(),
+                    (current.outbox_message.as_deref(), current.mapping.take()),
                     realm_config.as_ref(),
                     true,
                 )
@@ -999,20 +1055,13 @@ impl ProjectEventsOperation {
             }
             None
         };
-        // The registry row rides its own everywhere-bound topic, so it goes out even when the
-        // document's own bucket has no holders to publish to.
-        let registry_outbox = authored_here
-            .then(|| {
-                registry_outbox_record(&event, realm_config.as_ref(), true).map(|record| {
-                    let generation = self.fence.generation(&realm_id, &record.placement);
-                    record.fenced_at(generation)
-                })
-            })
-            .flatten();
         let audit = audit_record(&event, message.as_deref());
         let record = match self.has_graph(&event) {
             true => event.record.clone(),
-            false => held_record(current.registry.as_ref(), &event.record),
+            false => {
+                let stored = current.registry.as_ref().or(current.moved.as_ref());
+                held_record(stored, &event.record)
+            }
         };
         if current.needs_materialization {
             let status = MaterializationStatusRecord::pending(&event, self.now_ms);
@@ -1036,13 +1085,6 @@ impl ProjectEventsOperation {
             )?);
         }
         self.has_outboxes |= outbox.is_some();
-        if let Some(registry_outbox) = registry_outbox {
-            self.writes.push(
-                aruna_ops_identity::sync::outbox::record::outbox_write_entry(&registry_outbox)
-                    .map_err(ConversionError::from)?,
-            );
-            self.has_outboxes = true;
-        }
         if self.authored_here(&event) {
             self.writes.push(document_lifecycle_entry(
                 &MetadataLifecycleRecord::Upsert {
@@ -1770,6 +1812,11 @@ fn event_rows(event: &MetadataEventRecord, now_ms: u64) -> Vec<Row> {
         rows.push((EVENT_JOURNAL_KEYSPACE, key));
     }
     rows
+}
+
+fn mapping_row(document_id: Ulid) -> Row {
+    let key = Key::from(persistent_id_key(document_id));
+    (ID_MAPPING_KEYSPACE, key)
 }
 
 fn exceeds_clock_skew(event: &MetadataEventRecord, now_ms: u64, max_skew_ms: u64) -> bool {

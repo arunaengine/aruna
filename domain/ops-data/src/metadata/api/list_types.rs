@@ -2,10 +2,13 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+pub use aruna_core::metadata::api::MetadataListOrder;
+
 use super::{
     AuthContext, Deserialize, GroupId, HashMap, MetadataApiError, MetadataRegistryRecord,
-    REGISTRY_CANDIDATE_LIMIT, Serialize,
+    REGISTRY_CANDIDATE_LIMIT, Serialize, hidden_token,
 };
+use crate::metadata::repository::held_record;
 
 pub(super) const LIST_METADATA_LIMIT: usize = 50;
 
@@ -20,17 +23,7 @@ pub(super) const ANONYMOUS_METADATA_LIMIT: usize = 100;
 /// run-crate or preview lookup at 1, and only a browse page pays the estimate.
 pub(super) const ESTIMATE_MIN_LIMIT: usize = 24;
 
-/// Order the visible metadata listing is paginated in.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MetadataListOrder {
-    /// Ascending document id, which is creation order for ULID ids.
-    #[default]
-    Created,
-    /// Descending `updated_at_ms`, tie-broken by descending document id.
-    Recent,
-}
-
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ListVisibleRequest {
     pub group_id: Option<GroupId>,
     pub path_prefix: Option<String>,
@@ -39,6 +32,25 @@ pub struct ListVisibleRequest {
     pub offset: Option<usize>,
     pub order: MetadataListOrder,
     pub auth: Option<AuthContext>,
+    /// The caller's token, which other nodes check themselves.
+    pub bearer_token: Option<String>,
+}
+
+/// Shows whether a bearer is forwarded, never its value.
+impl std::fmt::Debug for ListVisibleRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ListVisibleRequest")
+            .field("group_id", &self.group_id)
+            .field("path_prefix", &self.path_prefix)
+            .field("include_summary", &self.include_summary)
+            .field("limit", &self.limit)
+            .field("offset", &self.offset)
+            .field("order", &self.order)
+            .field("auth", &self.auth)
+            .field("bearer_token", &hidden_token(&self.bearer_token))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +69,8 @@ pub struct ListVisibleResult {
     /// so it may over- or under-count glob read rules. `None` when not computed
     /// for a request too small to be a browse page.
     pub total_estimate: Option<usize>,
+    /// Whether every document shard was listed; without it documents may be missing.
+    pub complete: bool,
 }
 
 pub(super) fn effective_list_limit(requested: Option<usize>, anonymous: bool) -> usize {
@@ -93,9 +107,10 @@ pub(super) fn merge_pending_records(
             if (pending_record.updated_at_ms, pending_record.last_event_id)
                 > (existing_record.updated_at_ms, existing_record.last_event_id)
             {
-                records[index] = pending_record;
+                // As its row will do, it keeps new readers out until its graph is there.
+                records[index] = held_record(Some(existing_record), &pending_record);
             }
-        } else {
+        } else if pending_record.last_event_id == pending_record.establishing_event_id {
             positions.insert(pending_record.document_id, records.len());
             records.push(pending_record);
         }

@@ -20,7 +20,7 @@ use aruna_ops_data::metadata::api::read_types::{
     DocumentQueryRequest, MetadataQueryRequest, MetadataReferencesRequest,
 };
 use aruna_ops_data::metadata::api::realm_search::search_metadata;
-use aruna_ops_data::metadata::api::references::ReferencesOperation;
+use aruna_ops_data::metadata::api::references::ListReferencesOperation;
 use aruna_ops_data::metadata::api::search_types::MetadataSearchRequest;
 use aruna_ops_data::metadata::forward::authorized_create::DocumentCreate;
 use aruna_ops_data::metadata::forward::routed::export::RoutedExportOperation;
@@ -201,7 +201,7 @@ impl McpServer {
         metadata_probe(self, &auth, "list_profiles", empty_extras("list_profiles")).await?;
         let response = crate::metadata::run_document_list(
             &self.state,
-            Some(auth.clone()),
+            (Some(auth.clone()), request_bearer(&parts)),
             crate::metadata::model::ListMetadataQuery {
                 group_id: None,
                 path_prefix: Some("profiles/".to_string()),
@@ -602,10 +602,12 @@ impl McpServer {
         )
         .await?;
         let execution = drive(
-            ReferencesOperation::new(
-                self.state.get_realm_id(),
+            ListReferencesOperation::new(
+                (self.state.get_realm_id(), self.state.get_ctx().node_id()),
                 MetadataReferencesRequest {
                     auth: Some(auth),
+                    bearer_token: request_bearer(&parts)
+                        .map(|carrier| carrier.as_str().to_string()),
                     iri: input.iri,
                     predicate: input.predicate,
                     limit: input.limit,
@@ -1148,16 +1150,24 @@ async fn profile_id(
         offset: Some(0),
         order: None,
     };
-    let listed =
-        crate::metadata::run_document_list(&server.state, Some(auth.clone()), query, group_id)
-            .await
-            .map_err(server_error)?;
+    let listed = crate::metadata::run_document_list(
+        &server.state,
+        (Some(auth.clone()), None),
+        query,
+        group_id,
+    )
+    .await
+    .map_err(server_error)?;
     let found = (listed.documents.iter())
         .filter(|document| document.document_path == path)
         .map(|document| (document.document_id.clone(), document.group_id.clone()))
         .collect::<Vec<_>>();
     match found.as_slice() {
         [(document_id, _)] => Ok(document_id.clone()),
+        [] if !listed.complete => Err(explained(
+            crate::error::ServerError::ServiceUnavailable,
+            "some nodes did not answer, so the Profile may exist; try again".to_string(),
+        )),
         [] => Err(explained(
             crate::error::ServerError::NotFound,
             format!("no Profile at {path} is visible to the caller; call list_profiles"),

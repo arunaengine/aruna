@@ -584,7 +584,7 @@ fn fenced_commit(
 #[test]
 fn update_takes_bucket() {
     // An admitted update stamps the generation it resolved at onto every outbox row.
-    let (mut commit, record, turn) = fenced_commit(&[None, None]);
+    let (mut commit, record, turn) = fenced_commit(&[None]);
     assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
     let rows = written(commit.next(sizes(&record)));
     let outboxes = outboxes(&rows);
@@ -597,7 +597,7 @@ fn update_takes_bucket() {
 #[test]
 fn closed_fence_rejects() {
     // The departing holder closed generation one: nothing may commit after that.
-    let (_, _, turn) = fenced_commit(&[Some(1), None]);
+    let (_, _, turn) = fenced_commit(&[Some(1)]);
     assert_eq!(turn, Err(UpdateDocumentError::PlacementFenced));
 }
 

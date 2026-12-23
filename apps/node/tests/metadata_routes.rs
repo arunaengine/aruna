@@ -189,6 +189,7 @@ async fn private_get_forwards() {
     let (_, Json(listed)) = list_metadata_documents(
         State(test.remote.state.clone()),
         Extension(Some(test.auth.clone())),
+        Extension(None),
         Path(test.group_id.to_string()),
         Query(ListMetadataQuery::default()),
     )

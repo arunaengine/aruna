@@ -30,7 +30,9 @@ use aruna_core::structs::storage::data::link::{DataLink, LinkScope};
 use aruna_core::structs::storage::distribution::snapshot::DistributionView;
 use aruna_core::types::GroupId;
 
-use super::node_fanout::{FanoutParts, NodeCalls, NodeFanoutOperation, peer_answer, peer_request};
+use super::node_fanout::{
+    FanoutParts, NodeAsk, NodeCalls, NodeFanoutOperation, NodePart, peer_answer, peer_request,
+};
 use super::{
     ApiQueryMode, AuthContext, Event, MetadataApiError, MetadataFanoutOperation,
     MetadataFanoutScope, MetadataReadError, NodeId, RealmId, Span, Ulid, fanout_bearer,
@@ -469,7 +471,7 @@ struct PreviewCalls {
 impl NodeCalls for PreviewCalls {
     type Part = SetPreviewPage;
 
-    fn local(&self, _node: NodeId) -> Effect {
+    fn local(&self, _ask: &NodeAsk) -> Effect {
         let caller = (self.realm_id, self.auth.clone());
         child_effect(SetPreviewOperation::new(
             caller,
@@ -479,13 +481,13 @@ impl NodeCalls for PreviewCalls {
         ))
     }
 
-    fn remote(&self, node: NodeId, timeout: Duration) -> Effect {
+    fn remote(&self, ask: &NodeAsk, timeout: Duration) -> Effect {
         let message = MetadataTransportMessage::SetPreview {
             auth_token: self.auth_token.clone(),
             set_id: self.set_id,
             limit: self.limit,
         };
-        peer_request(node, &message, timeout)
+        peer_request(ask, &message, timeout)
     }
 
     fn read(
@@ -493,12 +495,14 @@ impl NodeCalls for PreviewCalls {
         node: NodeId,
         local: bool,
         event: Event,
-    ) -> Result<SetPreviewPage, MetadataReadError> {
+    ) -> Result<NodePart<SetPreviewPage>, MetadataReadError> {
         if local {
             return local_part(event);
         }
         match peer_answer(node, event)? {
-            MetadataTransportMessage::SetPreviewResults { result } => result.map(|page| *page),
+            (MetadataTransportMessage::SetPreviewResults { result }, refused) => {
+                Ok((*result?, refused))
+            }
             _ => Err(MetadataReadError::Unavailable),
         }
     }
@@ -524,7 +528,7 @@ struct LinkCalls {
 impl NodeCalls for LinkCalls {
     type Part = LinkNodePage;
 
-    fn local(&self, _node: NodeId) -> Effect {
+    fn local(&self, _ask: &NodeAsk) -> Effect {
         let request = self.request.clone();
         child_effect(LinksLocalOperation::new(
             self.realm_id,
@@ -533,12 +537,12 @@ impl NodeCalls for LinkCalls {
         ))
     }
 
-    fn remote(&self, node: NodeId, timeout: Duration) -> Effect {
+    fn remote(&self, ask: &NodeAsk, timeout: Duration) -> Effect {
         let message = MetadataTransportMessage::DataLinks {
             auth_token: self.auth_token.clone(),
             request: Box::new(self.request.clone()),
         };
-        peer_request(node, &message, timeout)
+        peer_request(ask, &message, timeout)
     }
 
     fn read(
@@ -546,12 +550,14 @@ impl NodeCalls for LinkCalls {
         node: NodeId,
         local: bool,
         event: Event,
-    ) -> Result<LinkNodePage, MetadataReadError> {
+    ) -> Result<NodePart<LinkNodePage>, MetadataReadError> {
         if local {
             return local_part(event);
         }
         match peer_answer(node, event)? {
-            MetadataTransportMessage::DataLinkResults { result } => result.map(|page| *page),
+            (MetadataTransportMessage::DataLinkResults { result }, refused) => {
+                Ok((*result?, refused))
+            }
             _ => Err(MetadataReadError::Unavailable),
         }
     }
@@ -570,7 +576,7 @@ impl NodeCalls for LinkCalls {
 }
 
 fn distributed_scope() -> MetadataFanoutScope {
-    MetadataFanoutScope::new(Some(ApiQueryMode::Distributed), None, true)
+    MetadataFanoutScope::new(Some(ApiQueryMode::Distributed), None, true).over_shards(None)
 }
 
 /// The path whose READ lists `prefix` of a bucket, or the whole bucket.
@@ -604,12 +610,13 @@ fn bucket_scope(realm_id: RealmId, node_id: NodeId, bucket: &str, info: &BucketI
 }
 
 /// The output of a local link child; its API error reads as the node's read error.
-fn local_part<T: 'static>(event: Event) -> Result<T, MetadataReadError> {
+fn local_part<T: 'static>(event: Event) -> Result<NodePart<T>, MetadataReadError> {
     let Event::Child(outcome) = event else {
         return Err(MetadataReadError::Unavailable);
     };
     let part = outcome.take::<T, MetadataApiError>();
-    part.ok_or(MetadataReadError::Unavailable)?
+    let part = part.ok_or(MetadataReadError::Unavailable)?;
+    part.map(|part| (part, Default::default()))
         .map_err(read_error)
 }
 

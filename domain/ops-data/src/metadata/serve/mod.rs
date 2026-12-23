@@ -10,6 +10,7 @@ mod paths;
 mod publish;
 mod pulls;
 mod reads;
+mod shards;
 mod writes;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -28,6 +29,7 @@ use self::mirror::{MirrorRequest, MirrorServeOperation};
 use self::paths::{PathAsk, PathReadOperation};
 use self::pulls::{PullAsk, PullServeOperation};
 use self::reads::{CallerReadOperation, ReadReply};
+use self::shards::ShardReadOperation;
 use self::writes::WriteServeOperation;
 use crate::distribution::imports::StagingSpecOperation;
 use crate::metadata::api::export_types::ExportMetadataRequest;
@@ -98,6 +100,10 @@ impl Operation for ServeRequestOperation {
         })?;
         if let Some(reply) = ReadReply::of(&message) {
             let read = CallerReadOperation::new(peer, self.node.clone(), message, reply);
+            return self.call(Waiting::Reply, IoCall::child(read));
+        }
+        if let MetadataTransportMessage::ReadShards { shards, request } = message {
+            let read = ShardReadOperation::new(peer, self.node.clone(), shards, request);
             return self.call(Waiting::Reply, IoCall::child(read));
         }
         let fresh = self.ids.mint(self.now_ms);
@@ -199,32 +205,20 @@ impl Operation for ServeRequestOperation {
                 let ask = PathAsk::Query {
                     document_id,
                     sparql,
+                    digest: config_digest,
                 };
-                self.path(auth_token, config_digest, ask)
-            }
-            MetadataTransportMessage::ForwardPathLookup {
-                auth_token,
-                group_id,
-                document_path,
-                config_digest,
-            } => {
-                let ask = PathAsk::Lookup {
-                    group_id,
-                    path: document_path,
-                };
-                self.path(auth_token, config_digest, ask)
+                self.path(auth_token, ask)
             }
             MetadataTransportMessage::ForwardPathResolution {
                 auth_token,
                 group_id,
                 document_path,
-                config_digest,
             } => {
                 let ask = PathAsk::Resolve {
                     group_id,
                     path: document_path,
                 };
-                self.path(auth_token, config_digest, ask)
+                self.path(auth_token, ask)
             }
             MetadataTransportMessage::ForwardExportDocument {
                 auth_token,
@@ -333,8 +327,8 @@ impl ServeRequestOperation {
         Ok(Next::Call(call))
     }
 
-    fn path(&mut self, token: Option<AuthToken>, digest: [u8; 32], ask: PathAsk) -> ServeTurn {
-        let read = PathReadOperation::new((self.peer, self.node.clone()), token, digest, ask);
+    fn path(&mut self, token: Option<AuthToken>, ask: PathAsk) -> ServeTurn {
+        let read = PathReadOperation::new((self.peer, self.node.clone()), token, ask);
         self.call(Waiting::Reply, IoCall::child(read))
     }
 

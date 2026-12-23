@@ -349,7 +349,7 @@ impl Topology {
         self.bearer_string_for(self.user_id)
     }
 
-    fn bearer_string_for(&self, user_id: UserId) -> String {
+    pub fn bearer_string_for(&self, user_id: UserId) -> String {
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         let claims = TokenClaims {
             sub: user_id.to_string(),

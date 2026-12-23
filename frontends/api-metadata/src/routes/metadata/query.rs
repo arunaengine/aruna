@@ -169,11 +169,12 @@ pub async fn query_metadata_document(
 caller may read, so an anonymous request sees the public documents alone.
 
 **Behavior**
-- Distributed mode fans out to at most 32 realm node partitions, at most 8 of them concurrently,
-  under an overall deadline of a few seconds.
-- Partitions beyond that cap, partitions that fail, and a failed realm node discovery all count
-  towards `nodes_failed` and make `complete` false; `failed_partitions` is then non-empty and the
-  rows are a partial view of the realm.
+- Distributed mode asks as few nodes as together hold every document, at most 8 of them
+  concurrently, under an overall deadline of a few seconds. When one fails, another holder of its
+  documents is asked.
+- Nodes whose documents no other holder answered for count towards `nodes_failed` and make
+  `complete` false; `failed_partitions` is then non-empty and the rows are a partial view of the
+  realm.
 - With `allow_partial=false` any missing partition turns into 503 instead of a partial answer.
 - Results may be served from a short-lived cache keyed to the caller's credential, so a
   just-accepted write can be missing for a moment.
@@ -304,10 +305,11 @@ pub async fn query_all_metadata(
 so an anonymous request returns fewer documents.
 
 **Behavior**
-- Distributed searches fan out to at most 32 realm node partitions, at most 8 of them
-  concurrently, under an overall deadline of a few seconds.
-- `nodes_failed` counts the partitions that failed, timed out or were dropped by that cap, and
-  any non-zero value means the page is a partial view of the realm.
+- Distributed searches ask as few nodes as together hold every document, at most 8 of them
+  concurrently, under an overall deadline of a few seconds. When one fails, another holder of its
+  documents is asked.
+- `nodes_failed` counts the nodes whose documents no other holder answered for, and any non-zero
+  value means the page is a partial view of the realm.
 - Pagination is cursor-based and stops at a search index limit of 10,000 ranked hits per node, which is
   reported as `truncated`; `next_cursor` is null once the results are exhausted.
 - Hits come from each node's own index, so a document whose write was only just accepted may not

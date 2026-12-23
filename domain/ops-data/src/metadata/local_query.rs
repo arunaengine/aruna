@@ -11,6 +11,7 @@ use aruna_core::metadata::{
     REGISTRY_CANDIDATE_LIMIT,
 };
 use aruna_core::operation::Operation;
+use aruna_core::placement::cover::ShardSet;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -84,6 +85,7 @@ pub struct LocalQueryOperation {
     realm_id: RealmId,
     auth: Option<AuthContext>,
     graph_iris: Option<Vec<String>>,
+    shards: Option<ShardSet>,
     sparql: String,
     stamp: [u64; 2],
     key: [u8; 32],
@@ -105,6 +107,7 @@ impl LocalQueryOperation {
             realm_id,
             auth,
             graph_iris,
+            shards: None,
             sparql,
             stamp: [0; 2],
             key: [0; 32],
@@ -114,6 +117,12 @@ impl LocalQueryOperation {
             entities: None,
             timing: ReadTiming::default(),
         }
+    }
+
+    /// Queries only the graphs of documents in `shards`, when given.
+    pub fn within(mut self, shards: Option<ShardSet>) -> Self {
+        self.shards = shards;
+        self
     }
 
     pub fn for_entities(mut self, scope: EntityScope) -> Self {
@@ -236,7 +245,7 @@ impl LocalQueryOperation {
                 self.timing.note("registry_records", records.len() as u64);
                 let filter = (self.graph_iris.as_deref(), None);
                 let caller = (self.realm_id, self.auth.clone());
-                let scope = ReadScopeOperation::new(caller, &records, filter);
+                let scope = ReadScopeOperation::new(caller, &records, filter, self.shards.as_ref());
                 self.stage = QueryStage::Scope;
                 Ok(Next::Call(IoCall::child(scope)))
             }

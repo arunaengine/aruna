@@ -651,7 +651,8 @@ impl CreateCommitOperation {
     }
 
     /// The persistent id mapping of the new document. The document's authority decides mints, so
-    /// a create there stores it as active; elsewhere it is requested, with the job that mints it.
+    /// a create there stores it as active and its event brings it to the other holders; elsewhere
+    /// it is requested, with the job that mints it.
     fn pid_entries(
         &mut self,
         realm_config: &RealmConfigDocument,
@@ -696,7 +697,7 @@ impl CreateCommitOperation {
         if job.is_none() {
             mapping.activate(create_event.user_id, revision);
         }
-        let outbox_id = self.ids.mint(self.now_ms);
+        let outbox_id = job.map(|_| self.ids.mint(self.now_ms));
         writes.extend(
             transition_entries(&route, &mapping, outbox_id).map_err(|error| {
                 aruna_core::errors::ConversionError::FromStrError(error.to_string())
