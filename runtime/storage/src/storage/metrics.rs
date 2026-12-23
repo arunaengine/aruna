@@ -53,6 +53,8 @@ pub(super) struct StorageMetrics {
     pub(super) channel_closed: Arc<AtomicBool>,
     /// Latched once the database refuses writes until it reopens, as after a failed commit.
     pub(super) writes_refused: AtomicBool,
+    /// Latched once the node found a sync database of an earlier release beside its own.
+    pub(super) old_sync: AtomicBool,
     pub(super) call_clock: CallClock,
     /// The clocks of the read pool threads.
     pub(super) read_clocks: Mutex<Vec<Arc<CallClock>>>,
@@ -93,6 +95,9 @@ impl StorageMetrics {
         if self.writes_refused.load(Ordering::Relaxed) {
             return Some(StorageFault::WritesRefused);
         }
+        if self.old_sync.load(Ordering::Relaxed) {
+            return Some(StorageFault::OldSyncStore);
+        }
         let read_clocks = self.read_clocks.lock();
         let reads = read_clocks.iter().filter_map(|clock| clock.running(now));
         let running = reads.chain(self.call_clock.running(now)).max()?;
@@ -109,6 +114,12 @@ pub enum StorageFault {
     WritesRefused,
     #[error("storage worker stuck in one call for {} s; restart the node", .0.as_secs())]
     WorkerStuck(Duration),
+    #[error(
+        "the node does not start: an earlier release kept its document sync state in a database of \
+         its own, and this release would lose it. Start the earlier release again, or let \
+         aruna-doctor of this release convert the node first"
+    )]
+    OldSyncStore,
 }
 
 /// When the storage thread began its current call, in milliseconds after `epoch` counted from

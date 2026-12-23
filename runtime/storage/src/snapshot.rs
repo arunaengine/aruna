@@ -9,14 +9,15 @@ pub use commonstorage::backup::{
 
 /// File name of the backup socket in the node's storage directory.
 pub const BACKUP_SOCKET: &str = "backup.sock";
-/// Keyspace name prefixes of the node, document sync and metadata stores in a backup.
+/// Keyspace name prefixes of the node and metadata stores in a backup, and of the document sync
+/// store, which only backups of earlier releases have.
 pub const MAIN_PREFIX: &str = "main/";
 pub const SYNC_PREFIX: &str = "document-sync/";
 pub const METADATA_PREFIX: &str = "craqle/";
 /// Pseudo keyspace holding the Git repositories: relative path to file bytes, `/` ends a directory.
 pub const GIT_KEYSPACE: &str = "git";
-/// The store prefixes in stream order: node, document sync, metadata.
-pub const PREFIXES: [&str; 3] = [MAIN_PREFIX, SYNC_PREFIX, METADATA_PREFIX];
+/// The store prefixes in stream order: node, metadata.
+pub const PREFIXES: [&str; 2] = [MAIN_PREFIX, METADATA_PREFIX];
 
 #[cfg(test)]
 mod tests {

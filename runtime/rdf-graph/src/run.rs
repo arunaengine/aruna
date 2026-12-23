@@ -14,6 +14,7 @@ use craqle::{
 };
 use tracing::{Span, debug_span, field, warn};
 
+use crate::caches::AppliedWrite;
 use crate::convert::{
     batch_from_craqle, craqle_create_request, craqle_graph_policy, craqle_request_durability,
     error_from_craqle, irokle_peer_id, page_from_craqle, plan_batch, policy_from_craqle,
@@ -40,7 +41,7 @@ fn topic_changed(graph_iri: String, result: Result<(), MetadataError>) -> Metada
 
 impl GraphHandle {
     /// Runs one store or cache effect and answers with its event. A deleted graph leaves the
-    /// caches, and a write that applied makes every cached query result stale.
+    /// caches, and a write makes every cached query result stale before it is answered.
     pub async fn run(&self, effect: MetadataEffect) -> MetadataEvent {
         if let MetadataEffect::DeleteGraph { graph_iri } = &effect {
             self.inner.visibility.remove_graph(graph_iri);
@@ -48,12 +49,7 @@ impl GraphHandle {
         if let MetadataEffect::StoreRegistry { records, .. } = &effect {
             self.warn_unprojected(records).await;
         }
-        let mutates_graph = effect.mutates_graph();
-        let event = self.run_store(effect).await;
-        if mutates_graph && !matches!(event, MetadataEvent::Error { .. }) {
-            self.inner.queries.bump_apply();
-        }
-        event
+        self.run_store(effect).await
     }
 
     /// The cache, scoped read and topic arms answer here; the store effects run on the blocking
@@ -211,13 +207,16 @@ impl GraphHandle {
         let started = Instant::now();
         // Heavy mutations and cheap reads queue on separate pools so
         // trivial reads never wait behind long materializations.
-        let permits = if effect.mutates_graph() {
+        let mutates_graph = effect.mutates_graph();
+        let permits = if mutates_graph {
             self.inner.write_permits.clone()
         } else {
             self.inner.read_permits.clone()
         };
         let _permit = permits.acquire_owned().await.ok();
+        let applied = mutates_graph.then(|| AppliedWrite::new(&inner));
         let event = match tokio::task::spawn_blocking(move || {
+            let _applied = applied;
             blocking_span.in_scope(|| handle_effect(inner, effect))
         })
         .await

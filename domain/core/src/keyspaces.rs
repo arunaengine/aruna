@@ -112,6 +112,8 @@ pub const CACHE_ORDER_KEYSPACE: &str = "distribution_cache_order";
 pub const FILL_CLAIM_KEYSPACE: &str = "distribution_fill_claims";
 pub const DOCUMENT_CONFLICT_KEYSPACE: &str = "admin_document_conflicts";
 pub const APPLIED_OPS_KEYSPACE: &str = "document_sync_applied_ops";
+/// What the names of the keyspaces that document sync keeps in the node database begin with.
+pub const SYNC_SPACE_PREFIX: &str = "sync/";
 pub const SYNC_OUTBOX_KEYSPACE: &str = "document_sync_outbox";
 /// Applied document reconciles whose follow-ups the node drain still runs, by reconcile id.
 pub const APPLIED_SYNC_KEYSPACE: &str = "document_applied_sync";

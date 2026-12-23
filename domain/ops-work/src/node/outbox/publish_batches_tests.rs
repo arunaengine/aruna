@@ -55,6 +55,7 @@ fn batch(name: &[u8]) -> DrainSubBatch {
         stamps: vec![RowStamp {
             lineage: Some(lineage(name)),
             digest: Some(lineage(name)),
+            settled: false,
         }],
     }
 }
@@ -109,6 +110,7 @@ fn appended(name: &[u8]) -> IoResult {
     net(DocumentNetEvent::DocumentsPublished {
         targets: Vec::new(),
         lineages: vec![Some(lineage(name))],
+        settled: Vec::new(),
     })
 }
 
@@ -132,6 +134,60 @@ fn published_batch_synced() {
     };
     assert_eq!(done.published, vec![kept(b"one", b"one")]);
     assert_eq!(done.deleted, vec![b"one".to_vec()]);
+}
+
+// Only the row of a record whose event leaves nothing but its sync may go with the event. It then
+// counts as deleted, leaves no evidence, and its sync still runs.
+#[test]
+fn settled_row_counted() {
+    let mut joined = batch(b"one");
+    let mut plain = batch(b"two");
+    let document_id = ulid::Ulid::from_parts(1, 2);
+    plain.targets = vec![DocumentTarget::GitRecord {
+        document_id,
+        event_id: document_id,
+    }];
+    let mut admin = batch(b"three");
+    admin.targets = plain.targets.clone();
+    admin.origins = vec![Some(iroh::SecretKey::from_bytes(&[4; 32]).public())];
+    for other in [plain, admin] {
+        joined.documents.extend(other.documents);
+        joined.topics.extend(other.topics);
+        joined.origins.extend(other.origins);
+        joined.targets.extend(other.targets);
+        joined.record_keys.extend(other.record_keys);
+        joined.stamps.extend(other.stamps);
+    }
+    let mut run = PublishBatchesOperation::new(serving(), vec![joined]);
+    let Ok(Next::Call(IoCall::Effect(effect))) = run.first() else {
+        panic!("the batch publishes");
+    };
+    let Effect::Net(NetEffect::DocumentSync(DocumentEffect::PublishDocuments { rows, .. })) =
+        *effect
+    else {
+        panic!("expected a publish");
+    };
+    let row = SettledRow {
+        key: b"two".to_vec().into(),
+        digest: lineage(b"two"),
+    };
+    assert_eq!(rows, vec![None, Some(row), None]);
+    let names: [&[u8]; 3] = [b"one", b"two", b"three"];
+    let published = net(DocumentNetEvent::DocumentsPublished {
+        targets: Vec::new(),
+        lineages: names.map(|name| Some(lineage(name))).to_vec(),
+        settled: vec![1],
+    });
+    let sync = run.next(published);
+    assert!(matches!(sync, Ok(Next::Call(IoCall::Child(_)))));
+    let synced = Ok::<_, IoError>(FinishedBatch::default());
+    let Ok(Next::Done(done)) = run.next(IoResult::Child(ChildOutcome::new(synced))) else {
+        panic!("the batch finishes");
+    };
+    let left = [names[0], names[2]].map(|name| kept(name, name));
+    assert_eq!(done.published, left);
+    assert_eq!(done.deleted, vec![b"two".to_vec()]);
+    assert_eq!(done.outcome.deleted, 1);
 }
 
 // A record published onto a topic its publish created has no lineage before the publish; the
@@ -161,6 +217,7 @@ fn moved_append_republishes() {
     let event = DocumentNetEvent::DocumentsPublished {
         targets: Vec::new(),
         lineages: vec![Some(appended)],
+        settled: Vec::new(),
     };
     run.published(Some(Event::Net(NetEvent::DocumentSync(event))));
     let digest = lineage(b"one");
@@ -367,6 +424,7 @@ fn retried_holds_later() {
         retry_indices: vec![0],
         error: "busy".to_string(),
         lineages: vec![None, Some(lineage(b"one"))],
+        settled: Vec::new(),
     });
     let Ok(Next::Done(done)) = run.next(partial) else {
         panic!("nothing is ready to sync");

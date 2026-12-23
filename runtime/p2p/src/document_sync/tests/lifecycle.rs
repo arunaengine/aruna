@@ -317,12 +317,10 @@ async fn upsert_keeps_config() {
 #[tokio::test]
 async fn capacity_retains_cursors() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([42; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(77).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -569,12 +567,10 @@ async fn capacity_retains_cursors() {
 #[tokio::test]
 async fn metadata_placement_defers() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([42; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(76).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,

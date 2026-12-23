@@ -1343,6 +1343,7 @@ async fn report_matches_admission() {
 struct Faulty {
     h: Harness,
     real: StorageHandle,
+    proxy: StorageHandle,
     fault: Arc<Mutex<Option<bool>>>,
     hit: tokio::sync::mpsc::UnboundedReceiver<()>,
     stop: Arc<AtomicBool>,
@@ -1403,8 +1404,9 @@ async fn setup_faulty() -> Faulty {
         }));
     }
     Faulty {
-        h: setup_on(temp_dir, proxy).await,
+        h: setup_on(temp_dir, proxy.clone()).await,
         real,
+        proxy,
         fault,
         hit,
         stop,
@@ -1435,6 +1437,10 @@ impl Faulty {
             node_id,
             created_by,
         } = self.h;
+        // The monitor of the blob store holds the network handle, and that one the database.
+        if let Some(blob_handle) = driver.blob_handle.as_ref() {
+            assert!(blob_handle.drain_writes(Duration::from_secs(30)).await);
+        }
         if let Some(net_handle) = driver.net_handle.as_ref() {
             net_handle.shutdown().await;
         }
@@ -1447,6 +1453,7 @@ impl Faulty {
         })
         .await
         .unwrap();
+        self.proxy.leave_origin();
         self.real.close().await;
         let storage_handle =
             open_store(_temp_dir.path().to_str().unwrap(), Default::default()).unwrap();

@@ -967,8 +967,6 @@ async fn spawn_seed_at(
             realm_id,
             discovery_method: DiscoveryMethod::None,
             relay_method: RelayMethod::None,
-            sync_storage_path: fixed.map(|(root, _)| root.join("document-sync")),
-            database: load_database(),
             ..NetConfig::default()
         },
         storage.clone(),
@@ -1144,9 +1142,7 @@ async fn spawn_joiner_mode(
             relay_method: RelayMethod::None,
             max_uni_streams: config.max_uni_streams,
             max_bidi_streams: config.max_bidi_streams,
-            sync_storage_path: Some(config.sync_storage_path.clone()),
             document_sync_runtime: Some(sync_runtime(config.document_sync_runtime)),
-            database: config.database,
             fjall_persist_policy: config.fjall_persist_policy,
             extra_roots: config.extra_roots.clone(),
         },

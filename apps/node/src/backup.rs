@@ -33,22 +33,22 @@ const BACKUP_STALL: Duration = Duration::from_secs(60);
 /// The stores one backup covers.
 #[derive(Clone)]
 pub struct BackupSources {
+    /// The node database, which holds the document sync rows too.
     pub main: Database,
-    pub sync: Database,
     pub metadata: Database,
     pub git_root: PathBuf,
     /// Holds each repository while it is read, so a backup has its refs with their objects.
     pub git: Option<Arc<GitStore>>,
 }
 
-/// Writes one backup stream. The three stores are read from snapshots of one instant; each Git
+/// Writes one backup stream. Both stores are read from snapshots of one instant; each Git
 /// repository is read afterwards while no Git effect changes it. Blob contents are left out.
 pub fn write_backup(
     out: impl Write,
     sources: &BackupSources,
     created_unix_seconds: u64,
 ) -> Result<SnapshotStats, SnapshotError> {
-    let databases = [&sources.main, &sources.sync, &sources.metadata];
+    let databases = [&sources.main, &sources.metadata];
     let snapshots = consistent_snapshots(&databases)?;
     let mut writer = SnapshotWriter::new(out, created_unix_seconds)?;
     for ((db, snapshot), prefix) in databases.into_iter().zip(&snapshots).zip(PREFIXES) {
@@ -151,12 +151,11 @@ fn blocking_stream(
     Ok((stream, closer))
 }
 
-/// The stores of a node with its storage, document sync and metadata databases open.
+/// The stores of a node with its storage and metadata databases open.
 #[cfg(unix)]
 fn node_sources(storage_path: &Path, ctx: &DriverContext) -> Option<BackupSources> {
     Some(BackupSources {
         main: ctx.storage_handle.database()?,
-        sync: ctx.net_handle.as_ref()?.document_sync_database(),
         metadata: ctx.graph_handle.as_ref()?.store_database(),
         git_root: storage_path.join("git"),
         git: ctx.blob_handle.as_ref().and_then(|blob| blob.git_store()),
@@ -193,7 +192,6 @@ mod tests {
         let open = |name: &str| Database::open(kind, root.join(name), OpenOptions::new()).unwrap();
         BackupSources {
             main: open("main"),
-            sync: open("sync"),
             metadata: open("metadata"),
             git_root: root.join("git"),
             git: Some(Arc::new(GitStore::new(

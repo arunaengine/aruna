@@ -59,6 +59,8 @@ impl Default for OutboxLimits {
 pub struct RowStamp {
     pub lineage: Option<[u8; 32]>,
     pub digest: Option<[u8; 32]>,
+    /// Whether the row went with the commit of its event, so only the sync is left.
+    pub settled: bool,
 }
 
 /// Records sent to the same peers together: the documents to publish, empty for records this

@@ -13,8 +13,10 @@ use super::{
 use crate::error::{NetError, Result};
 use ::irokle::{PeerId, TopicControl, TopicPayload};
 use aruna_core::document::{DocumentEvent, DocumentNetEvent};
+use aruna_core::document_apply::cursor::AppliedCursor;
 use aruna_core::document_apply::topic_cursor_key;
 use aruna_core::id::NodeId;
+use aruna_core::keyspaces::APPLIED_OPS_KEYSPACE;
 use aruna_core::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
 use aruna_core::types::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -193,12 +195,19 @@ impl DocumentSyncService {
 
 impl DocumentSyncService {
     /// Answers a reconcile operation with the topic's next batch.
-    pub fn reconcile_batch_event(
+    pub async fn reconcile_batch_event(
         &self,
         topic_id: ::irokle::TopicId,
         stored_cursor: Option<Value>,
     ) -> DocumentNetEvent {
-        match self.reconcile_batch(topic_id, stored_cursor) {
+        let batch = match self.reconcile_batch(topic_id, stored_cursor) {
+            Ok(Some((genesis, batch))) => {
+                (self.without_published((topic_id, genesis), batch).await).map(Some)
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
+        match batch {
             Ok(batch) => DocumentNetEvent::ReconcileBatch(batch.map(Box::new)),
             Err(error) => DocumentNetEvent::Error {
                 target: None,
@@ -223,6 +232,25 @@ impl DocumentSyncService {
         }
     }
 
+    /// Leaves out own events that a publish appended since the caller read its cursor. They applied
+    /// before that, and the commit that appended them moved the stored cursor over them.
+    async fn without_published(
+        &self,
+        (topic_id, genesis): (::irokle::TopicId, ::irokle::OpId),
+        mut batch: ReconcileBatch,
+    ) -> Result<ReconcileBatch> {
+        let own = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+        if batch.events.iter().all(|event| event.actor != own) {
+            return Ok(batch);
+        }
+        let key = topic_cursor_key(topic_id);
+        let stored = self.storage_read(APPLIED_OPS_KEYSPACE, key).await?;
+        let stored = AppliedCursor::decode(stored.as_deref(), genesis);
+        let applied = stored.map_or(0, |cursor| cursor.clock.get(&own));
+        (batch.events).retain(|event| event.actor != own || event.actor_seq > applied);
+        Ok(batch)
+    }
+
     /// Counts one durably stored Git record for the readers of its document.
     pub fn note_git_record(&self, document_id: ulid::Ulid) -> DocumentNetEvent {
         aruna_core::git::record_written(document_id);
@@ -235,7 +263,7 @@ impl DocumentSyncService {
         &self,
         topic_id: ::irokle::TopicId,
         stored_cursor: Option<Value>,
-    ) -> Result<Option<ReconcileBatch>> {
+    ) -> Result<Option<(::irokle::OpId, ReconcileBatch)>> {
         let Some(topic) = self
             .node
             .storage()
@@ -267,13 +295,14 @@ impl DocumentSyncService {
             })
             .collect();
         drop(policies);
-        Ok(Some(ReconcileBatch {
+        let batch = ReconcileBatch {
             start_value,
             cursor_key: topic_cursor_key(topic_id),
             cursor_value,
             rejections: batch.rejections,
             events,
-        }))
+        };
+        Ok(Some((genesis, batch)))
     }
 
     /// The events after the encoded position `start`, until the topic's applied cursor.

@@ -1443,7 +1443,7 @@ fn storage_proxy(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let (storage, receivers) = StorageHandle::new();
+    let (storage, receivers) = direct.proxy_channels();
     let receiver = receivers.foreground;
     let (hit_sender, hit) = oneshot::channel();
     let (release, release_receiver) = mpsc::channel();

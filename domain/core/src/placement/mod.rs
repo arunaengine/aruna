@@ -484,6 +484,14 @@ fn push_unique(nodes: &mut Vec<NodeId>, node_id: NodeId) {
     }
 }
 
+/// Whether a transition of `config` still names the bucket of `placement`, whatever its state.
+pub fn bucket_moves(config: &RealmConfigDocument, placement: &PlacementRef) -> bool {
+    config.placement_transitions.iter().any(|transition| {
+        transition.plan.strategy_id == placement.strategy_id
+            && transition.plan.covers(placement.shard)
+    })
+}
+
 /// The earliest future instant a completed bucket's retention can end (its
 /// grace deadline). Buckets already past grace contribute nothing here: they
 /// either released or await a drain report, which the normal retry drives.

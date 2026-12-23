@@ -83,7 +83,7 @@ impl<'a> Backends<'a> {
                         DocumentEffect::ReconcileBatch {
                             topic,
                             stored_cursor,
-                        } => service.reconcile_batch_event(topic, stored_cursor),
+                        } => service.reconcile_batch_event(topic, stored_cursor).await,
                         DocumentEffect::OverflowPage {
                             topic,
                             start,
@@ -607,13 +607,10 @@ impl DocumentSyncService {
             type_id: DocumentEvent::TYPE_ID.to_string(),
             payload: payload.into(),
         };
-        let (op, _) = self.publish_event_op(
-            &oplog,
-            (topic_id, actor_id, envelope),
-            &BTreeSet::new(),
-            (true, true, None),
-            (&mut 0, &mut 0),
-        )?;
+        let genesis = self.prepare_topic(topic_id, &BTreeSet::new(), ((true, true), None))?;
+        let op = oplog
+            .create_event_on(topic_id, actor_id, envelope, self.node.signer(), genesis)
+            .map_err(|error| NetError::Bootstrap(error.to_string()))?;
         self.flush_database()?;
         Ok(SyncQuarantineIdentity {
             topic: topic_id,

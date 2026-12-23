@@ -7,6 +7,7 @@ pub(crate) mod fixtures {
     use aruna_blob::blob::{BlobHandle, BlobHandler};
     use aruna_config::settings::read_settings;
     use aruna_config::{Config, resolve_config};
+    use aruna_core::keyspaces::SYNC_SPACE_PREFIX;
     use aruna_core::stream::BackendStream;
     use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::node_layout::LAYOUT_NUMBER;
@@ -29,7 +30,7 @@ pub(crate) mod fixtures {
     use aruna_scheduler::TaskHandle;
     use aruna_storage::storage::handle::StorageHandle;
     use aruna_storage::storage::worker::FjallStorage;
-    use commonstorage::{Database, DatabaseKind, ErrorKind, OpenOptions};
+    use commonstorage::{Database, DatabaseKind, Durability, ErrorKind, OpenOptions};
     use std::path::Path;
     use std::sync::{Arc, OnceLock};
     use std::time::SystemTime;
@@ -51,6 +52,13 @@ pub(crate) mod fixtures {
     pub(crate) fn open_database(folder: impl AsRef<Path>) -> Database {
         let kind = DatabaseKind::detect(&folder).unwrap().unwrap_or_default();
         Database::open(kind, folder, OpenOptions::new()).unwrap()
+    }
+
+    /// The document sync rows in the node database `main`, created if they are not there.
+    pub(crate) fn open_sync(main: &Database) -> irokle::DatabaseStorage {
+        let pressure = irokle::storage::StoragePressure::default();
+        let (prefix, durability) = (SYNC_SPACE_PREFIX, Durability::SyncAll);
+        irokle::DatabaseStorage::open_shared(main.clone(), prefix, durability, pressure).unwrap()
     }
 
     /// The durable databases this build has an adapter for.
@@ -116,8 +124,6 @@ pub(crate) mod fixtures {
                 peer_nodes: Vec::new(),
                 discovery_method: DiscoveryMethod::None,
                 relay_method: RelayMethod::None,
-                sync_storage_path: Some(config.sync_storage_path.clone()),
-                database: config.database,
                 ..Default::default()
             },
             storage_handle.clone(),

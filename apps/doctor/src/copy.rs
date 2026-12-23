@@ -31,8 +31,6 @@ pub struct CopyRequest {
     pub from: PathBuf,
     pub to: PathBuf,
     pub kind: DatabaseKind,
-    /// Document sync store of the source; defaults to `<from>/document-sync`.
-    pub sync_path: Option<PathBuf>,
     /// Craqle store of the source; defaults to `<from>/craqle`.
     pub craqle_path: Option<PathBuf>,
 }
@@ -100,12 +98,11 @@ pub async fn copy_database(request: CopyRequest) -> Result<(), CliError> {
 /// once everything in it was compared.
 fn copy_node(request: &CopyRequest) -> Result<CopyOutput, BackupError> {
     let CopyRequest { from, to, kind, .. } = request;
-    let sync_path = (request.sync_path.clone()).unwrap_or_else(|| from.join("document-sync"));
     let craqle_path = (request.craqle_path.clone()).unwrap_or_else(|| from.join("craqle"));
     ensure_target_path(to)?;
-    check_target_path(&[from, &sync_path, &craqle_path], to)?;
+    check_target_path(&[from, &craqle_path], to)?;
     // The sources stay open, and so locked, until the copy has its place.
-    let sources = open_stores([from, &sync_path, &craqle_path.join("store")])?;
+    let sources = open_stores([from, &craqle_path.join("store")])?;
     refuse_newer(stored_layout(&sources[0])?)?;
     node_id(&sources[0])?;
 
@@ -128,12 +125,7 @@ fn copy_node(request: &CopyRequest) -> Result<CopyOutput, BackupError> {
     let vfs_stage = copy_folder(&from.join("vfs-stage"), &copy.join("vfs-stage"), |_| false)?;
     let (search, search_error) =
         copy_search(&craqle_path.join("search"), &copy.join("craqle/search"))?;
-    let copied = [
-        from.join("git"),
-        from.join("vfs-stage"),
-        sync_path,
-        craqle_path,
-    ];
+    let copied = [from.join("git"), from.join("vfs-stage"), craqle_path];
     let left_behind = left_behind(from, sources[0].kind(), &copied)?;
     staging.publish()?;
     let mut output = CopyOutput {
@@ -166,21 +158,12 @@ fn next_steps(request: &CopyRequest, output: &CopyOutput) -> Vec<String> {
             output.left_behind.join(", ")
         ));
     }
-    for (setting, folder, path) in [
-        (
-            "DOCUMENT_SYNC_STORAGE_PATH",
-            "document-sync",
-            &request.sync_path,
-        ),
-        ("CRAQLE_STORAGE_PATH", "craqle", &request.craqle_path),
-    ] {
-        if let Some(path) = path {
-            steps.push(format!(
-                "The copy of {} is in {folder} of the new folder. Remove the setting {setting}, or \
-                 move the copy and let the setting name its new place.",
-                path.display()
-            ));
-        }
+    if let Some(path) = &request.craqle_path {
+        steps.push(format!(
+            "The copy of {} is in craqle of the new folder. Remove the setting \
+             CRAQLE_STORAGE_PATH, or move the copy and let the setting name its new place.",
+            path.display()
+        ));
     }
     steps.push(format!(
         "Set ARUNA_DATABASE={} and start the node.",
@@ -201,19 +184,15 @@ fn next_steps(request: &CopyRequest, output: &CopyOutput) -> Vec<String> {
     steps
 }
 
-/// Copies the rows of the three stores into new databases of `kind` below `target`.
+/// Copies the rows of both stores into new databases of `kind` below `target`.
 fn copy_stores(
-    sources: &[Database; 3],
+    sources: &[Database; 2],
     target: &Path,
     kind: DatabaseKind,
 ) -> Result<Vec<StoreCopy>, BackupError> {
     // Closed again, so that the rows are written without the bookkeeping of transactions.
     drop(open_targets(target, kind)?);
-    let folders = [
-        target.to_path_buf(),
-        target.join("document-sync"),
-        target.join("craqle/store"),
-    ];
+    let folders = [target.to_path_buf(), target.join("craqle/store")];
     let mut stores = Vec::new();
     for ((source, folder), prefix) in sources.iter().zip(&folders).zip(PREFIXES) {
         let copied = write_rows(source, folder)?;

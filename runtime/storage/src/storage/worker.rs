@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use aruna_core::effects::{IterEnd, IterStart, StorageEffect, StoragePriority};
 use aruna_core::errors::StorageError;
 use aruna_core::events::StorageEvent;
+use aruna_core::handle::CommitPart;
 use aruna_core::keyspaces::{NODE_VAULT_KEYSPACE, REALM_CONFIG_KEYSPACE, prefix_upper_bound};
 use aruna_core::persistence::SLOW_CALL;
 use aruna_core::telemetry::duration_ms;
@@ -183,6 +184,8 @@ pub struct FjallStorage {
     pub(super) commits: u64,
     pub(super) txn_deletes: HashMap<Ulid, HashMap<&'static str, u64>>,
     pub(super) txn_usage: HashMap<Ulid, PendingChanges>,
+    /// What the commit of each attached transaction publishes.
+    pub(super) txn_parts: HashMap<Ulid, Box<dyn CommitPart>>,
     /// Open transactions with a call that failed after it was answered; they never commit.
     pub(super) failed_txns: HashMap<Ulid, StorageError>,
     /// Open write transactions that wrote or deleted realm config rows.
@@ -243,9 +246,13 @@ impl FjallStorage {
         let Some(txn_id) = effect_txn_id(effect) else {
             return;
         };
-        let mut outcome = match calls.start {
-            true => self.open_transaction(txn_id, false),
-            false => Ok(()),
+        let mut outcome = match (calls.attached, calls.start) {
+            (Some(attached), _) => {
+                self.adopt_transaction(txn_id, attached);
+                Ok(())
+            }
+            (None, true) => self.open_transaction(txn_id, false),
+            (None, false) => Ok(()),
         };
         for call in calls.effects {
             if outcome.is_err() {

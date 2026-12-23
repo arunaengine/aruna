@@ -25,7 +25,6 @@ async fn connect_fixture(fixture: &mut Fixture, seed: u8) -> NetHandle {
             realm_id: fixture.plan.realm_id,
             discovery_method: DiscoveryMethod::None,
             relay_method: RelayMethod::None,
-            sync_storage_path: Some(fixture.dir.path().join("sync")),
             ..Default::default()
         },
         fixture.context.storage_handle.clone(),

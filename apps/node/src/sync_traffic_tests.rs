@@ -70,7 +70,6 @@ async fn reemit_lands_once() {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             discovery_method: DiscoveryMethod::None,
             relay_method: RelayMethod::None,
-            sync_storage_path: Some(dir.path().join("document-sync")),
             ..NetConfig::default()
         },
         storage.clone(),
@@ -215,7 +214,6 @@ async fn fixture_context(dir: &tempfile::TempDir) -> (aruna_p2p::NetHandle, Arc<
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             discovery_method: DiscoveryMethod::None,
             relay_method: RelayMethod::None,
-            sync_storage_path: Some(dir.path().join("document-sync")),
             ..NetConfig::default()
         },
         storage.clone(),

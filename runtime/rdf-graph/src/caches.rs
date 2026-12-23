@@ -323,6 +323,22 @@ impl VisibilityCache {
     }
 }
 
+/// Counts one graph write when it drops. The call that commits holds it, so the count also moves
+/// when the caller is gone or the call failed after its commit.
+pub(crate) struct AppliedWrite(Arc<crate::GraphInner>);
+
+impl AppliedWrite {
+    pub(crate) fn new(inner: &Arc<crate::GraphInner>) -> Self {
+        Self(inner.clone())
+    }
+}
+
+impl Drop for AppliedWrite {
+    fn drop(&mut self) {
+        self.0.queries.bump_apply();
+    }
+}
+
 struct QueryEntry {
     results: Arc<MetadataQueryResults>,
     nodes_queried: usize,

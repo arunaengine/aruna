@@ -4,7 +4,7 @@
 
 use crate::document_sync::storage::batch_write_to;
 use crate::document_sync::tests::runner::apply_admin_operation;
-use crate::document_sync::{DocumentSyncService, SyncOptions, node_to_peer};
+use crate::document_sync::{DocumentSyncService, node_to_peer};
 use crate::test_support::sync_options;
 use crate::test_support::test_endpoint;
 use ::irokle::Storage as _;
@@ -30,6 +30,7 @@ use aruna_core::metadata::{
     GraphLifecycleRecord, MetadataDeleteRecord, MetadataEventPayload, MetadataEventRecord,
     MetadataLifecycleRecord,
 };
+use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
 use aruna_core::storage_entries::{
     document_lifecycle_entry, document_lifecycle_key, graph_lifecycle_key, metadata_document_key,
     metadata_registry_key, registry_write_entries, sync_revision_key,
@@ -50,6 +51,7 @@ use aruna_core::structs::sync_quarantine::{
 use aruna_core::types::Value;
 use aruna_core::user::id::UserId;
 use aruna_storage::storage::handle::StorageHandle;
+use aruna_storage::storage::worker::FjallStorage;
 use byteview::ByteView;
 use commonstorage::DatabaseKind;
 use irokle::PeerId;
@@ -87,8 +89,24 @@ pub(crate) fn test_storage() -> (TempDir, StorageHandle) {
 }
 
 pub(crate) fn storage_at(path: &Path) -> StorageHandle {
-    aruna_storage::storage::worker::FjallStorage::open(path.to_str().expect("utf-8 storage path"))
-        .expect("storage opens")
+    storage_on(DatabaseKind::default(), FjallPersistPolicy::default(), path)
+}
+
+/// Storage of a node in the folder `path` on a database of `kind`.
+pub(crate) fn storage_on(
+    kind: DatabaseKind,
+    policy: FjallPersistPolicy,
+    path: &Path,
+) -> StorageHandle {
+    let path = path.to_str().expect("utf-8 storage path");
+    FjallStorage::open_database(kind, path, policy, CACHE_BYTES, SLOW_CALL).expect("storage opens")
+}
+
+/// Stops the service and then the storage below it, so that the folder can be opened again.
+pub(crate) async fn stop_node(service: DocumentSyncService, storage: StorageHandle) {
+    service.shutdown().await;
+    drop(service);
+    storage.close().await;
 }
 
 pub(crate) fn restart_target() -> DocumentTarget {
@@ -154,14 +172,10 @@ pub(crate) async fn open_restart_on(
     root: &Path,
     storage_name: &str,
 ) -> DocumentSyncService {
-    let options = SyncOptions {
-        database,
-        ..sync_options()
-    };
+    let options = sync_options();
     DocumentSyncService::open_with_policy(
         restart_endpoint().await,
-        storage_at(&root.join(storage_name)),
-        root.join("document-sync"),
+        storage_on(database, options.persist_policy, &root.join(storage_name)),
         &[],
         options,
         restart_realm(),
@@ -787,12 +801,10 @@ pub(crate) fn policy_fixture(
 pub(crate) async fn policy_service(
     realm_id: RealmId,
     storage: StorageHandle,
-    root: &Path,
 ) -> DocumentSyncService {
     DocumentSyncService::open_with_policy(
         test_endpoint(31).await,
         storage,
-        root.join("document-sync"),
         &[],
         sync_options(),
         realm_id,

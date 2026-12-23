@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::node_layout::open_stopped;
-use super::topic_rows;
+use super::topic_rows::{self, open_sync};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
 use aruna_core::keyspaces::EVENT_LOG_KEYSPACE;
@@ -18,7 +18,7 @@ use commonstorage::{KeyspaceOptions, OpenOptions, Readable};
 use craqle::{
     GraphId, GraphPolicy, PolicyTag, TopicCursorRepairAudit, VectorClock, topic_cursor_digest,
 };
-use irokle::{ActorClock, DatabaseStorage, OpId, Storage, TopicId};
+use irokle::{ActorClock, OpId, Storage, TopicId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -77,8 +77,6 @@ pub struct CursorRepair {
     pub graph: String,
     /// Craqle store; defaults to `<database_path>/craqle`.
     pub craqle_path: Option<String>,
-    /// Document sync store; defaults to `<database_path>/document-sync`.
-    pub sync_path: Option<String>,
     pub apply: bool,
 }
 
@@ -142,16 +140,8 @@ fn repair_output(request: &CursorRepair) -> Result<RepairOutput, ExplorerError> 
         .craqle_path
         .as_ref()
         .map_or_else(|| storage.join("craqle"), PathBuf::from);
-    let sync_path = request
-        .sync_path
-        .as_ref()
-        .map_or_else(|| storage.join("document-sync"), PathBuf::from);
     // Opening a path that holds no database would create one, and an inspection writes nothing.
-    for path in [
-        storage.to_path_buf(),
-        craqle_path.join("store"),
-        sync_path.clone(),
-    ] {
+    for path in [storage.to_path_buf(), craqle_path.join("store")] {
         if DatabaseKind::detect(&path)?.is_none() {
             return Err(ExplorerError::Refused(format!(
                 "{} is not an existing database",
@@ -163,7 +153,9 @@ fn repair_output(request: &CursorRepair) -> Result<RepairOutput, ExplorerError> 
     let writers = local_writers(storage, document_id)?;
     // Both stores stay open, and so locked, from validation through the durable write; the
     // locks also refuse while the node runs.
-    let sync = DatabaseStorage::from_database(open_stopped(&sync_path, OpenOptions::new())?)?;
+    let sync = open_sync(&open_stopped(storage, OpenOptions::new())?)?.ok_or_else(|| {
+        ExplorerError::Refused("the node never stored any document sync rows".to_string())
+    })?;
     let (db, graphs) = open_graphs(&craqle_path)?;
     let topic = graph_topic(&graph);
     let applied = applied_dots(&db, &graphs, &graph)?;

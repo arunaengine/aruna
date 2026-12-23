@@ -23,7 +23,7 @@ const NO_UPGRADE: &str = "This build has no upgrade path before the beta: start 
 pub(crate) fn check_database(settings: &Settings) -> Result<(), DatabaseRefused> {
     let main = Path::new(&settings.storage_path);
     let graph = Path::new(&settings.metadata_storage_path).join("store");
-    for folder in [main, &settings.sync_storage_path, &graph] {
+    for folder in [main, &graph] {
         match DatabaseKind::detect(folder)? {
             Some(held) if held != settings.database => {
                 return Err(DatabaseRefused::Mismatch {
@@ -36,7 +36,21 @@ pub(crate) fn check_database(settings: &Settings) -> Result<(), DatabaseRefused>
             _ => {}
         }
     }
-    Ok(())
+    match &settings.old_sync_path {
+        Some(folder) if DatabaseKind::detect(folder)?.is_none() => {
+            Err(DatabaseRefused::UnusedFolder(absolute(folder)))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The document sync database that an earlier release kept beside the node database. This release
+/// keeps those rows in the node database and must not start without them.
+pub(crate) fn old_sync_store(settings: &Settings) -> Result<Option<PathBuf>, DatabaseRefused> {
+    let beside = || Path::new(&settings.storage_path).join("document-sync");
+    let folder = settings.old_sync_path.clone().unwrap_or_else(beside);
+    let held = DatabaseKind::detect(&folder)?;
+    Ok(held.map(|_| absolute(&folder)))
 }
 
 /// Checks the layout number of the store at `database_path` before the node reads its rows
@@ -94,6 +108,12 @@ pub enum DatabaseRefused {
         named: DatabaseKind,
         command: String,
     },
+    #[error(
+        "DOCUMENT_SYNC_STORAGE_PATH names {}, which holds no database. The node keeps its document \
+         sync rows in the database of DATABASE_DIR now, so the setting has no effect. Remove it.",
+        .0.display()
+    )]
+    UnusedFolder(PathBuf),
     /// A folder that cannot be read or holds two databases.
     #[error(transparent)]
     Unclear(#[from] commonstorage::Error),
@@ -201,7 +221,7 @@ fn holds_rows(storage: &StorageHandle) -> Result<bool, IoError> {
 }
 
 /// The doctor command that copies the node of `settings` to the database they name. It names the
-/// document sync and metadata stores only where they lie outside the node folder.
+/// metadata store only where it lies outside the node folder.
 fn copy_command(settings: &Settings) -> String {
     let word = |path: &Path| shell_word(&absolute(path).display().to_string());
     let main = Path::new(&settings.storage_path);
@@ -211,17 +231,8 @@ fn copy_command(settings: &Settings) -> String {
         settings.database
     );
     let metadata = Path::new(&settings.metadata_storage_path);
-    for (flag, path, default) in [
-        (
-            "--sync-path",
-            settings.sync_storage_path.as_path(),
-            "document-sync",
-        ),
-        ("--craqle-path", metadata, "craqle"),
-    ] {
-        if path != main.join(default) {
-            command.push_str(&format!(" {flag} {}", word(path)));
-        }
+    if metadata != main.join("craqle") {
+        command.push_str(&format!(" --craqle-path {}", word(metadata)));
     }
     command
 }

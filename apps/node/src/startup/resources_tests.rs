@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::shutdown::MIN_SHUTDOWN_GRACE;
+use crate::startup::layout::old_sync_store;
 use aruna_core::effects::StorageEffect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
@@ -468,7 +469,7 @@ fn folder_files(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 fn refuses_other_database() {
     let kinds = [DatabaseKind::Fjall, DatabaseKind::Sqlite];
     for (held, named) in [(kinds[0], kinds[1]), (kinds[1], kinds[0])] {
-        for store in ["", "document-sync", "craqle/store"] {
+        for store in ["", "craqle/store"] {
             let temp = tempdir().expect("temp dir");
             let folder: PathBuf = temp.path().join(store).components().collect();
             drop(Database::open(held, &folder, OpenOptions::new()).expect("database opens"));
@@ -499,7 +500,6 @@ fn refusal_names_paths() {
     let temp = tempdir().expect("temp dir");
     let place = |name: &str| temp.path().join(name);
     let mut settings = reopen_settings(place("node").to_str().expect("utf8 path"));
-    settings.sync_storage_path = place("sync");
     settings.metadata_storage_path = place("graph").to_str().expect("utf8 path").to_string();
     settings.database = DatabaseKind::Sqlite;
     let held = place("graph/store");
@@ -510,12 +510,67 @@ fn refusal_names_paths() {
     let refused = refused.to_string();
     for part in [
         format!("The folder {} holds a fjall database", held.display()),
-        format!("--sync-path {}", place("sync").display()),
         format!("--craqle-path {}", place("graph").display()),
     ] {
         assert!(refused.contains(&part), "{part:?} is missing in {refused}");
     }
     assert!(!place("node").exists(), "the refused start made a folder");
+}
+
+// A sync database of an earlier release is found beside the node database or where the old setting
+// names it. The node then stays up, fails its health check with the reason, and starts nothing.
+#[tokio::test]
+async fn old_sync_holds() {
+    for kind in [DatabaseKind::Fjall, DatabaseKind::Sqlite] {
+        let temp = tempdir().expect("temp dir");
+        let mut settings = reopen_settings(temp.path().to_str().expect("utf8 path"));
+        let find = |settings: &Settings| old_sync_store(settings).expect("folders read");
+        assert_eq!(find(&settings), None);
+        for folder in ["document-sync", "moved"] {
+            let folder = temp.path().join(folder);
+            drop(Database::open(kind, &folder, OpenOptions::new()).expect("database opens"));
+            assert_eq!(find(&settings), Some(folder));
+            settings.old_sync_path = Some(temp.path().join("moved"));
+        }
+
+        let storage = super::open_storage(&settings).expect("the node database opens");
+        let acquired = Acquired::new(storage, TaskHandle::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("port binds");
+        let health = format!("http://{}/healthz", listener.local_addr().expect("address"));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (folder, mut drained) = (temp.path().join("moved"), false);
+        let mut on_drain = || drained = true;
+        let held = hold_start(listener, &folder, acquired, &stop, &mut on_drain);
+        let probe = async {
+            let answer = reqwest::get(health).await.expect("the ops server answers");
+            let status = answer.status().as_u16();
+            let reason = answer.text().await.expect("the answer has a body");
+            stop.cancel();
+            (status, reason)
+        };
+        let (held, (status, reason)) = tokio::join!(held, probe);
+        assert_eq!(status, 503);
+        assert!(
+            reason.contains("Start the earlier release again"),
+            "{reason}"
+        );
+        assert!(matches!(held, Ok(None)) && drained);
+    }
+}
+
+// The setting of the old sync folder refuses the start once no database is there.
+#[test]
+fn unused_folder_refused() {
+    let temp = tempdir().expect("temp dir");
+    let mut settings = reopen_settings(temp.path().to_str().expect("utf8 path"));
+    settings.old_sync_path = Some(temp.path().join("sync"));
+    let refused = super::open_storage(&settings).expect_err("start refused");
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("DOCUMENT_SYNC_STORAGE_PATH names"),
+        "{refused}"
+    );
+    assert!(refused.contains("Remove it"), "{refused}");
 }
 
 // The named database holds every store of the node, and a restart finds the node's identity in it.
@@ -542,9 +597,13 @@ async fn start_stores(kind: DatabaseKind, root: &Path) -> PersistedNodeState {
     })
     .await;
     assert!(opened.is_err_and(|error| error.to_string() == "every store is open"));
-    for store in ["", "document-sync", "craqle/store"] {
-        let held = DatabaseKind::detect(root.join(store)).expect("folder reads");
-        assert_eq!(held, Some(kind), "{store:?}");
+    for (store, held) in [
+        ("", Some(kind)),
+        ("craqle/store", Some(kind)),
+        ("document-sync", None),
+    ] {
+        let found = DatabaseKind::detect(root.join(store)).expect("folder reads");
+        assert_eq!(found, held, "{store:?}");
     }
     identity
 }
