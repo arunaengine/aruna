@@ -1360,7 +1360,8 @@ pub enum MetadataEffect {
         graph_iri: String,
         batch: MetadataBatch,
     },
-    /// Stages `changes`, each an effect that changes one graph, in a new write transaction, which
+    /// Stages `changes`, each an effect that changes one graph or asks right after it for the IRI
+    /// references of a graph the change created, in a new write transaction, which
     /// the asking run then owns: its later storage calls join it and its outcome commits it. It
     /// answers `GraphsStaged`. Only the first storage call of a `Write` run may be this one.
     StageGraphs {

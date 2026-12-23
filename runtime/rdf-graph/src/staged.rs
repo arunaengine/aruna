@@ -24,6 +24,7 @@ use crate::convert::{
     batch_from_craqle, craqle_create_request, craqle_graph_policy, craqle_request_durability,
     error_from_craqle, to_craqle_batch,
 };
+use crate::read::created_references;
 use crate::run::warn_slow_call;
 use crate::{GraphHandle, GraphInner};
 
@@ -274,6 +275,10 @@ fn stage_changes(
         .map_err(|error| (None, MetadataError::Persist(error.to_string())))?;
     let mut answers = Vec::with_capacity(changes.len());
     for effect in changes {
+        if let MetadataEffect::IriReferences { graph_iri } = effect {
+            answers.push(staged_references(graph_iri, answers.last()));
+            continue;
+        }
         let (graph_iri, written) = (effect.graph_iri(), txn.write_bytes());
         match stage_one(change.stage(&mut txn), effect) {
             Ok(answer) => answers.push(answer),
@@ -290,9 +295,35 @@ fn stage_changes(
     Ok((txn, change, answers))
 }
 
-/// Whether a change can be part of a set. Peers and topics are changed by document sync itself.
-fn can_stage(change: &MetadataEffect) -> bool {
-    change.mutates_graph() && !matches!(change, MetadataEffect::AddGraphPeer { .. })
+/// Whether an effect can be part of a set. Peers and topics are changed by document sync itself.
+fn can_stage(effect: &MetadataEffect) -> bool {
+    matches!(effect, MetadataEffect::IriReferences { .. })
+        || (effect.mutates_graph() && !matches!(effect, MetadataEffect::AddGraphPeer { .. }))
+}
+
+/// The references of a graph after `change`, the answer before. A staged graph cannot be read, so
+/// only the one the change created is known.
+fn staged_references(graph_iri: String, change: Option<&MetadataEvent>) -> MetadataEvent {
+    let created = match change {
+        Some(
+            MetadataEvent::CreateCrateResult {
+                graph_iri: changed,
+                batch,
+            }
+            | MetadataEvent::ApplyRoCrateResult {
+                graph_iri: changed,
+                batch,
+            },
+        ) if *changed == graph_iri => created_references(batch),
+        _ => None,
+    };
+    match created {
+        Some(references) => MetadataEvent::IriReferences { references },
+        None => MetadataEvent::Error {
+            graph_iri: Some(graph_iri),
+            error: MetadataError::InvalidEffect,
+        },
+    }
 }
 
 /// Stages one change and answers as its own effect does. Nothing is published to document sync,
