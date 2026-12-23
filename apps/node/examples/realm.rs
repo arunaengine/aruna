@@ -746,7 +746,7 @@ impl Load {
             actor: self.actor.clone(),
             group_id,
             document_id,
-            public: true,
+            public: Some(true),
             mutation: UpdateDocumentMutation::ReplaceRoCrate {
                 jsonld: jsonld.replace("Load test crate", &changed),
             },
