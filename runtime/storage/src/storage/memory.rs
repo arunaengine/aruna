@@ -23,7 +23,7 @@ use byteview::ByteView;
 use tracing::warn;
 use ulid::Ulid;
 
-use super::faults::{Fault, FaultPlan, Verdict, WatchedCall, failed};
+use super::faults::{Fault, FaultPlan, Pause, Verdict, WatchedCall, failed};
 use super::handle::{
     CleanupEntry, CleanupKind, MAX_CLEANUP_ATTEMPTS, StorageHandle, cleanup_effect, effect_txn_id,
     finish_cleanup, observe_cleanup, storage_effect_mutates,
@@ -79,6 +79,21 @@ impl MemoryStorage {
         (handle.memory.as_ref())
             .map(|memory| memory.0.lock().faults.calls())
             .unwrap_or_default()
+    }
+
+    /// Lets `at` calls of `handle` pass and holds the next one back until the pause is resumed.
+    pub fn pause(handle: &StorageHandle, at: usize) -> Pause {
+        (handle.memory.as_ref())
+            .map(|memory| memory.0.lock().faults.pause(at))
+            .unwrap_or_default()
+    }
+
+    /// Lets every call of `handle` wait for a number of scheduler turns drawn from `seed`, so the
+    /// calls of tasks that share the store interleave as the seed says.
+    pub fn shuffle(handle: &StorageHandle, seed: u64) {
+        if let Some(memory) = handle.memory.as_ref() {
+            memory.0.lock().faults.shuffle(seed);
+        }
     }
 
     /// Returns once a fault ended the node of `handle`.
@@ -147,6 +162,18 @@ impl MemoryStore {
             metrics: handle.metrics.clone(),
             faults: FaultPlan::default(),
         }))
+    }
+
+    /// Waits for the drawn turns, and when the next call is the one a test holds back.
+    pub(super) async fn wait_turn(&self) {
+        let turns = self.0.lock().faults.turns();
+        for _ in 0..turns {
+            tokio::task::yield_now().await;
+        }
+        let pause = self.0.lock().faults.waits();
+        if let Some(pause) = pause {
+            pause.hold().await;
+        }
     }
 
     /// Whether a fault ended the node, so nobody hears an answer any more.
