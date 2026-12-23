@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use byteview::ByteView;
 use ulid::Ulid;
 
+use super::cursor::moved_cursor;
 use super::events::{ApplyEventPlan, ApplyOutcome};
 use super::followups::{FollowUpNode, followup_id, followup_row, order_rows};
 use super::quarantine::quarantine_entries;
@@ -165,6 +166,9 @@ impl RowPlan for CreateBatchPlan {
         if self.is_empty() {
             return Ok(Planned::output(outcome));
         }
+        for (_, (space, key, _)) in &self.cursor_writes {
+            rows.want(space, key.clone());
+        }
         let mut run = BatchRun::default();
         let mut rejections = self.rejections.clone();
         let mut writes = Vec::new();
@@ -283,12 +287,9 @@ impl RowPlan for CreateBatchPlan {
             // Fail closed: no topic may advance past evidence that does not fit.
             None => held.extend(rejections.iter().map(SyncRejection::topic_id)),
         }
-        writes.extend(
-            self.cursor_writes
-                .iter()
-                .filter(|(topic, _)| !held.contains(topic))
-                .map(|(_, write)| write.clone()),
-        );
+        for (_, cursor) in (self.cursor_writes.iter()).filter(|(topic, _)| !held.contains(topic)) {
+            writes.push(moved_cursor(rows, cursor)?);
+        }
         Ok(Planned::changes(outcome, joined.deletes, writes))
     }
 

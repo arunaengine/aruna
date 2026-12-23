@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use byteview::ByteView;
 use tracing::warn;
 
+use super::cursor::moved_cursor;
 use super::registry::Row;
 use super::{ApplyError, Step, invalid};
 use crate::document::DocumentTarget;
@@ -207,7 +208,7 @@ impl RowPlan for CursorEvidencePlan {
         let Some(mut writes) = quarantine_entries(rows, &self.rejections)? else {
             return Ok(Planned::output(false));
         };
-        writes.push(self.cursor.clone());
+        writes.push(moved_cursor(rows, &self.cursor)?);
         Ok(Planned::changes(true, Vec::new(), writes))
     }
 }
