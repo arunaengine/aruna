@@ -732,12 +732,11 @@ impl<P: Operation> CallRun<P> {
 
     fn late_change() -> Option<IoError> {
         let expected = "a transaction or `TransactionMode::Separate` around reads and changes";
-        let error = unexpected(expected, "a change of rows after a read");
+        let error = unexpected(expected, type_name::<P>());
         if cfg!(debug_assertions) {
             return Some(error);
         }
-        let operation = type_name::<P>();
-        warn!(operation, %error, "An operation changes rows on stale reads");
+        warn!(%error, "An operation changes rows on stale reads");
         None
     }
 

@@ -341,9 +341,9 @@ fn run_child(effects: Effects) -> Event {
 #[test]
 fn child_access_counted() {
     let write = || IoCall::Write(vec![("rows", key("a"), key("1"))]);
-    let refused = |result: Result<_, IoError>| {
-        let late = "a change of rows after a read";
-        matches!(result, Err(IoError::Unexpected { got, .. }) if got == late)
+    let refused = |result: Result<_, IoError>| match result {
+        Err(IoError::Unexpected { got, .. }) => got.ends_with("::Script"),
+        _ => false,
     };
     let mut reads = run(
         script(vec![IoCall::child(script(vec![read_a()])), write()]),
@@ -402,10 +402,7 @@ fn late_change_refused() {
         assert!(refused.step(read()).is_empty());
         assert!(matches!(
             refused.finalize(),
-            Err(IoError::Unexpected {
-                got: "a change of rows after a read",
-                ..
-            })
+            Err(IoError::Unexpected { got, .. }) if got.ends_with("::Script")
         ));
     }
     let mut separate = script(vec![read_a(), write()]);
