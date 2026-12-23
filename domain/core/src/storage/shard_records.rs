@@ -9,12 +9,17 @@ use crate::document_apply::ApplyError;
 use crate::document_apply::registry::record_fenced;
 use crate::errors::ConversionError;
 use crate::id::NodeId;
-use crate::keyspaces::{DOCUMENT_INDEX_KEYSPACE, LEFT_RECORD_KEYSPACE, METADATA_INDEX_KEYSPACE};
+use crate::keyspaces::{
+    DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, LEFT_RECORD_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, METADATA_INDEX_KEYSPACE,
+};
+use crate::metadata::{MaterializationState, MaterializationStatusRecord, MetadataEventRecord};
 use crate::placement::{bucket_membership, is_draining_holder, shard_subject_bytes};
 use crate::row_plan::{PlanRows, PlanStop, Planned, RowPlan};
 use crate::rows::HeldChange;
 use crate::storage_entries::{
-    metadata_document_key, metadata_registry_key, registry_delete_entries, registry_write_entries,
+    event_log_key, materialization_status_key, metadata_document_key, metadata_registry_key,
+    registry_delete_entries, registry_write_entries,
 };
 use crate::structs::identity::realm::RealmConfigDocument;
 use crate::structs::placement::record::PlacementRef;
@@ -98,8 +103,9 @@ impl RowPlan for EnterRecordsPlan {
             if rows.read(DOCUMENT_INDEX_KEYSPACE, row)?.is_some() || record_fenced(rows, record)? {
                 continue;
             }
-            writes.extend(registry_write_entries(record).map_err(invalid)?);
-            entered.push(record.clone());
+            let record = opened_record(rows, record)?;
+            writes.extend(registry_write_entries(&record).map_err(invalid)?);
+            entered.push(record);
         }
         Ok(Planned::changes(entered, deletes, writes))
     }
@@ -107,6 +113,36 @@ impl RowPlan for EnterRecordsPlan {
     fn conflict_retries() -> u32 {
         3
     }
+}
+
+/// The record with the readers its newest event names, if that waited for a graph which was built
+/// while the record was aside, so no later commit of the graph lets them in.
+fn opened_record(
+    rows: &mut PlanRows,
+    record: &MetadataRegistryRecord,
+) -> Result<MetadataRegistryRecord, PlanStop<ApplyError>> {
+    let mut record = record.clone();
+    if record.public {
+        return Ok(record);
+    }
+    let key = materialization_status_key(record.document_id);
+    let status = rows.read(MATERIALIZATION_STATUS_KEYSPACE, key)?;
+    let status = status.map(|bytes| decoded::<MaterializationStatusRecord>(&bytes));
+    let built = status.transpose()?.is_some_and(|status| {
+        status.event_id == record.last_event_id
+            && status.state == MaterializationState::Materialized
+    });
+    if built {
+        let key = event_log_key(record.document_id, record.last_event_id);
+        let event = rows.read(EVENT_LOG_KEYSPACE, key)?;
+        let event = event.map(|bytes| decoded::<MetadataEventRecord>(&bytes));
+        record.public = event.transpose()?.is_some_and(|event| event.record.public);
+    }
+    Ok(record)
+}
+
+fn decoded<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ApplyError> {
+    postcard::from_bytes(bytes).map_err(|error| ApplyError::Invalid(error.to_string()))
 }
 
 fn invalid(error: ConversionError) -> ApplyError {
@@ -172,6 +208,75 @@ mod tests {
             change.writes,
             vec![(LEFT_RECORD_KEYSPACE, key, bytes(&left))]
         );
+    }
+
+    /// The entered record that was moved aside as private while `state` of its graph is stored
+    /// for `graph_event`, though its newest event opens the document to everybody.
+    fn returned(graph_event: Ulid, state: MaterializationState) -> MetadataRegistryRecord {
+        let open = record(7);
+        let aside = MetadataRegistryRecord {
+            public: false,
+            ..open.clone()
+        };
+        let event = MetadataEventRecord {
+            event_id: open.last_event_id,
+            user_id: crate::user::id::UserId::nil(open.realm_id),
+            node_id: iroh::SecretKey::from_bytes(&[7; 32]).public(),
+            payload: crate::metadata::MetadataEventPayload::RoCrate {
+                jsonld: "{}".to_string(),
+            },
+            occurred_at_ms: 1,
+            record: open.clone(),
+        };
+        let status = MaterializationStatusRecord {
+            event_id: graph_event,
+            state,
+            ..MaterializationStatusRecord::pending(&event, 1)
+        };
+        let lifecycle = crate::storage_entries::document_lifecycle_key(open.document_id);
+        let graph = crate::storage_entries::graph_lifecycle_key(&open.graph_iri);
+        let encoded = |bytes: Vec<u8>| Some(Value::from(bytes));
+        let rows = vec![
+            (
+                (
+                    DOCUMENT_INDEX_KEYSPACE,
+                    metadata_document_key(open.document_id),
+                ),
+                None,
+            ),
+            ((DOCUMENT_LIFECYCLE_KEYSPACE, lifecycle), None),
+            ((GRAPH_LIFECYCLE_KEYSPACE, graph), None),
+            (
+                (
+                    MATERIALIZATION_STATUS_KEYSPACE,
+                    materialization_status_key(open.document_id),
+                ),
+                encoded(postcard::to_allocvec(&status).unwrap()),
+            ),
+            (
+                (
+                    EVENT_LOG_KEYSPACE,
+                    event_log_key(open.document_id, open.last_event_id),
+                ),
+                encoded(postcard::to_allocvec(&event).unwrap()),
+            ),
+        ];
+        let plan = EnterRecordsPlan {
+            records: vec![aside],
+        };
+        let mut rows = PlanRows::with_rows(rows, 0);
+        plan.plan(&mut rows).unwrap().output.remove(0)
+    }
+
+    // A record that waited for its graph returns open only if that graph is there; otherwise the
+    // commit of the graph opens it.
+    #[test]
+    fn returns_with_readers() {
+        let newest = record(7).last_event_id;
+        assert!(returned(newest, MaterializationState::Materialized).public);
+        assert!(!returned(newest, MaterializationState::Pending).public);
+        let older = Ulid::from_parts(4, 4);
+        assert!(!returned(older, MaterializationState::Materialized).public);
     }
 
     #[test]
