@@ -286,7 +286,7 @@ impl CreateImportOperation {
 
     fn ensured(&mut self, event: Event) -> Turn {
         match event.into_blob() {
-            Ok(BlobEvent::BucketReady { created }) if !self.pending.is_empty() => {
+            Ok(BlobEvent::BucketReady { created, .. }) if !self.pending.is_empty() => {
                 let (backend_id, bucket) = self.pending.remove(0);
                 self.checked.push((backend_id, bucket, created));
                 self.ensure_next()

@@ -156,7 +156,10 @@ fn until_ensure_on(storage: Value) -> (Stepper, Effects) {
 
 /// Answers the checks the transaction runs again after the ensure.
 fn rechecked(operation: &mut Stepper, txn_id: TxnId, storage: Value) -> Effects {
-    let effects = operation.step(Event::blob(BlobEvent::BucketReady { created: true }));
+    let effects = operation.step(Event::blob(BlobEvent::BucketReady {
+        created: true,
+        empty: true,
+    }));
     assert_eq!(
         effects.as_slice(),
         [Effect::Storage(StorageEffect::StartTransaction {

@@ -566,9 +566,11 @@ pub enum BlobEvent {
         version: Option<String>,
         etag: Option<String>,
     },
-    /// The bucket is ready; `created` when Aruna created it.
+    /// The bucket is ready; `created` when Aruna created it, `empty` when the whole bucket, also
+    /// outside the root of the storage, holds no object.
     BucketReady {
         created: bool,
+        empty: bool,
     },
     /// `writable` says whether a test write and delete worked; `None` for a missing bucket.
     BucketExists {

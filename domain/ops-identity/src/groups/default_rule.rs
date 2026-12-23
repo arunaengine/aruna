@@ -214,7 +214,7 @@ impl PutDefaultOperation {
 
     fn ensured(&mut self, event: Event) -> DefaultTurn {
         match event.into_blob() {
-            Ok(BlobEvent::BucketReady { created }) => {
+            Ok(BlobEvent::BucketReady { created, .. }) => {
                 if let Some((_, state)) = self.checked.as_mut() {
                     *state = Some(created);
                 }
@@ -650,7 +650,10 @@ mod tests {
         };
         assert_eq!(bucket, "lab-default");
 
-        let write = operation.next(event(Event::blob(BlobEvent::BucketReady { created: true })));
+        let write = operation.next(event(Event::blob(BlobEvent::BucketReady {
+            created: true,
+            empty: true,
+        })));
         assert!(matches!(write, Ok(Next::Call(IoCall::Child(_)))));
         let (mut write, turn) = verified(&operation, &record);
         assert!(matches!(turn, Ok(Next::Call(IoCall::Page { .. }))));
@@ -682,6 +685,7 @@ mod tests {
         operation
             .next(event(Event::blob(BlobEvent::BucketReady {
                 created: false,
+                empty: true,
             })))
             .unwrap();
         let (mut write, _) = verified(&operation, &record);

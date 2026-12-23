@@ -239,7 +239,7 @@ impl CreateBucketOperation {
         let failed =
             |reason: String| CreateBucketError::ProviderBucket(ImportRuleError::Invalid(reason));
         match event.into_blob() {
-            Ok(BlobEvent::BucketReady { created }) => {
+            Ok(BlobEvent::BucketReady { created, .. }) => {
                 let provider = self.provider.clone();
                 let (backend_id, bucket) = provider.ok_or(CreateBucketError::CreateBucketFailed)?;
                 self.ensured = Some((backend_id, bucket, created));

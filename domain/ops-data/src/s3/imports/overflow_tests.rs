@@ -10,7 +10,7 @@ use aruna_core::errors::BlobError;
 use aruna_core::events::Event;
 use aruna_core::id_mint::run_entropy;
 use aruna_core::operation::{SubOperation, boxed_suboperation};
-use aruna_core::structs::storage::backend_import::{DEFAULT_PATTERN, ExternalObject, object_key};
+use aruna_core::structs::storage::backend_import::{DEFAULT_PATTERN, object_key};
 use aruna_core::structs::storage::discovery::{DiscoveryRule, DiscoveryRules};
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::group_backend::GroupBackendKind;
@@ -148,25 +148,9 @@ impl World {
                     return BlobEvent::Error(BlobError::MakeBucketError(text));
                 }
                 let created = !self.provider.contains_key(&bucket);
-                self.provider.entry(bucket).or_default();
-                BlobEvent::BucketReady { created }
-            }
-            BlobEffect::ListExternal { prefix, limit, .. } => {
-                if let Some(text) = self.unlisted.clone() {
-                    return BlobEvent::Error(BlobError::ListError(text));
-                }
-                let files = self.provider.get(prefix.trim_end_matches('/'));
-                let files = files.copied().unwrap_or_default().min(limit);
-                let objects = (0..files).map(|file| ExternalObject {
-                    key: format!("{prefix}{file}"),
-                    size: 10,
-                    etag: None,
-                    modified_ms: None,
-                });
-                BlobEvent::ExternalListed {
-                    objects: objects.collect(),
-                    next: None,
-                }
+                self.provider.entry(bucket.clone()).or_default();
+                let empty = self.provider.get(&bucket) == Some(&0);
+                BlobEvent::BucketReady { created, empty }
             }
             other => panic!("unexpected blob effect: {other:?}"),
         }
@@ -480,24 +464,6 @@ async fn failure_waits_minute() {
     let status = world.status(BUCKET).await;
     assert_eq!(shown(&status), [("lab", 2, false), ("lab-2", 0, true)]);
     assert_eq!(status.failure, None);
-}
-
-#[tokio::test]
-async fn hides_listing_text() {
-    // The text of a listing error can carry signed URLs and never reaches the stored reason.
-    let denied = "PermissionDenied at list => GET https://s3.example.test/lab-2?sig=SECRET";
-    for (text, reason) in [
-        (denied, "No access to the bucket"),
-        ("sig=SECRET", UNLISTED),
-    ] {
-        let mut world = World::new(2).await;
-        world.provider.insert("lab-2".to_string(), 0);
-        world.unlisted = Some(text.to_string());
-        world.set(files(2)).await.unwrap();
-        let failure = world.status(BUCKET).await.failure.unwrap();
-        assert_eq!(failure.reason, reason);
-        assert_eq!(world.rules().await.len(), 1);
-    }
 }
 
 #[tokio::test]

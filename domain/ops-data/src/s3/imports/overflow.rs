@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::create::{CreateImportInput, CreateImportOperation};
-use super::{ImportRuleError, RULE_PAGE, provider_reason};
+use super::{ImportRuleError, RULE_PAGE};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::BlobEffect;
 use aruna_core::errors::{BlobError, ConversionError};
@@ -54,8 +54,6 @@ const FIXED_BUCKET: &str = "The storage of this bucket has a fixed bucket, so Ar
 const NO_STORAGE: &str = "The storage of the bucket is missing or disabled.";
 
 const LINKS_CHANGED: &str = "The provider buckets of the bucket changed meanwhile. Try again.";
-
-const UNLISTED: &str = "The next provider bucket could not be listed.";
 
 type Turn<T> = Result<Next<T>, ImportRuleError>;
 
@@ -393,7 +391,6 @@ enum OpenStep {
     Count,
     Settle,
     Ensure,
-    List,
     Link,
 }
 
@@ -420,7 +417,6 @@ impl Operation for OpenNextOperation {
                 Ok(Next::Done(false))
             }
             OpenStep::Ensure => self.ensured(result.blob()?),
-            OpenStep::List => self.listed(result.blob()?),
             OpenStep::Link => self.linked(result.child::<bool, ImportRuleError>()?),
         }
     }
@@ -524,17 +520,12 @@ impl OpenNextOperation {
 
     fn ensured(&mut self, event: BlobEvent) -> Turn<bool> {
         match event {
-            BlobEvent::BucketReady { created: true } => self.link(true),
-            // An empty one was left by a crash; files in it belong to somebody else.
-            BlobEvent::BucketReady { created: false } => {
-                let list = BlobEffect::ListExternal {
-                    backend: BackendRef::Group(self.storage()?.backend_id),
-                    prefix: format!("{}/", self.name),
-                    start_after: None,
-                    limit: 1,
-                };
-                self.call(OpenStep::List, IoCall::blob(list))
-            }
+            BlobEvent::BucketReady {
+                created,
+                empty: true,
+            } => self.link(created),
+            // Files in it belong to somebody else; an empty one may be left by a crash.
+            BlobEvent::BucketReady { .. } => self.ensure_next(),
             BlobEvent::Error(BlobError::MakeBucketError(reason)) => self.name_refused(reason),
             BlobEvent::Error(error) => self.fail(error.reason()),
             _ => Err(ImportRuleError::Unexpected("Ensure")),
@@ -549,19 +540,6 @@ impl OpenNextOperation {
         }
         let first = self.refusals.swap_remove(0);
         self.fail(first)
-    }
-
-    fn listed(&mut self, event: BlobEvent) -> Turn<bool> {
-        match event {
-            BlobEvent::ExternalListed { objects, .. } if objects.is_empty() => self.link(false),
-            BlobEvent::ExternalListed { .. } => self.ensure_next(),
-            // The text of a listing error can carry signed URLs, so it is never stored.
-            BlobEvent::Error(error) => {
-                let reason = provider_reason(&error.to_string()).unwrap_or(UNLISTED);
-                self.fail(reason.to_string())
-            }
-            _ => Err(ImportRuleError::Unexpected("List")),
-        }
     }
 
     fn link(&mut self, created: bool) -> Turn<bool> {
