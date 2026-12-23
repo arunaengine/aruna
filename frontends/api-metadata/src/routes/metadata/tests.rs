@@ -116,6 +116,7 @@ async fn public_routes_work() {
     let (_, Json(listed)) = list_metadata_documents(
         State(test.state.clone()),
         Extension(None),
+        Extension(None),
         Path(test.group_id.to_string()),
         Query(ListMetadataQuery::default()),
     )
@@ -135,6 +136,7 @@ async fn public_routes_work() {
     drain_metadata_background(test.state.as_ref()).await;
     let (_, Json(listed)) = list_metadata_documents(
         State(test.state.clone()),
+        Extension(None),
         Extension(None),
         Path(test.group_id.to_string()),
         Query(ListMetadataQuery::default()),
@@ -921,6 +923,7 @@ async fn list_uses_registry() {
     let (_, Json(listed)) = list_metadata_documents(
         State(test.state.clone()),
         Extension(None),
+        Extension(None),
         Path(test.group_id.to_string()),
         Query(ListMetadataQuery::default()),
     )
@@ -941,6 +944,7 @@ async fn list_uses_registry() {
 
     let (_, Json(listed)) = list_metadata_documents(
         State(test.state.clone()),
+        Extension(None),
         Extension(None),
         Path(test.group_id.to_string()),
         Query(ListMetadataQuery::default()),
@@ -985,6 +989,7 @@ async fn tombstone_hides_listing() {
         .unwrap();
     let (_, Json(listed)) = list_metadata_documents(
         State(test.state.clone()),
+        Extension(None),
         Extension(None),
         Path(test.group_id.to_string()),
         Query(ListMetadataQuery::default()),
@@ -1043,6 +1048,7 @@ async fn tombstone_hides_listing() {
     let (_, Json(listed)) = list_metadata_documents(
         State(test.state.clone()),
         Extension(None),
+        Extension(None),
         Path(test.group_id.to_string()),
         Query(ListMetadataQuery::default()),
     )
@@ -1100,6 +1106,7 @@ async fn private_metadata_hidden() {
 
     let (_, Json(listed)) = list_metadata_documents(
         State(test.state.clone()),
+        Extension(None),
         Extension(None),
         Path(test.group_id.to_string()),
         Query(ListMetadataQuery::default()),
@@ -1551,6 +1558,7 @@ async fn pending_summary_tolerated() {
     let (_, Json(listed)) = list_metadata_documents(
         State(test.state.clone()),
         Extension(None),
+        Extension(None),
         Path(test.group_id.to_string()),
         Query(summary_query.clone()),
     )
@@ -1562,6 +1570,7 @@ async fn pending_summary_tolerated() {
     drain_metadata_background(test.state.as_ref()).await;
     let (_, Json(listed)) = list_metadata_documents(
         State(test.state.clone()),
+        Extension(None),
         Extension(None),
         Path(test.group_id.to_string()),
         Query(summary_query),
@@ -1605,6 +1614,7 @@ async fn replacement_summary_withheld() {
     let (_, Json(listed)) = list_metadata_documents(
         State(test.state.clone()),
         Extension(None),
+        Extension(None),
         Path(test.group_id.to_string()),
         Query(summary_query.clone()),
     )
@@ -1635,6 +1645,7 @@ async fn replacement_summary_withheld() {
     let (_, Json(listed)) = list_metadata_documents(
         State(test.state.clone()),
         Extension(None),
+        Extension(None),
         Path(test.group_id.to_string()),
         Query(summary_query.clone()),
     )
@@ -1649,6 +1660,7 @@ async fn replacement_summary_withheld() {
     drain_metadata_background(test.state.as_ref()).await;
     let (_, Json(listed)) = list_metadata_documents(
         State(test.state.clone()),
+        Extension(None),
         Extension(None),
         Path(test.group_id.to_string()),
         Query(summary_query),
@@ -1926,8 +1938,10 @@ async fn run_search_route(
     .map(|(_, Json(response))| response)
 }
 
+// The realm config names the holders, so a node that holds every document answers whole, even
+// while it cannot discover the other nodes.
 #[tokio::test]
-async fn discovery_failure_partial() {
+async fn holder_needs_none() {
     let test = setup_state().await;
     let _ = create_metadata_document(
         State(test.state.clone()),
@@ -1982,7 +1996,8 @@ async fn discovery_failure_partial() {
     .unwrap();
 
     assert_eq!(result.fanout_stats.nodes_queried, 1);
-    assert_eq!(result.fanout_stats.nodes_failed, 1);
+    assert_eq!(result.fanout_stats.nodes_failed, 0);
+    assert_eq!(result.hits.len(), 1);
     assert!(!result.truncated);
 }
 
@@ -2484,6 +2499,7 @@ async fn references_route(
     metadata_references(
         State(test.state.clone()),
         RealmAuth(crate::auth::require_realm_auth(&test.state, auth)?),
+        Extension(None),
         Query(MetadataReferencesParams {
             iri: iri.to_string(),
             predicate: predicate.map(str::to_string),
@@ -3369,7 +3385,7 @@ mod authorization {
         drain_metadata_background(test.state.as_ref()).await;
         run_document_list(
             &test.state,
-            Some(test.auth.clone()),
+            (Some(test.auth.clone()), None),
             ListMetadataQuery::default(),
             None,
         )
@@ -3701,6 +3717,7 @@ async fn visitor_lists_public() {
     let page = |offset| {
         list_all_documents(
             State(test.state.clone()),
+            Extension(None),
             Extension(None),
             Query(ListMetadataQuery {
                 limit: Some(1),
