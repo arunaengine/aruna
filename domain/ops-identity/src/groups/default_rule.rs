@@ -20,7 +20,7 @@ use aruna_core::structs::storage::group_backend::{
     BUCKET_BYTES, BUCKET_OBJECTS, BUCKET_STATE, BUCKET_TEMPLATE, DEFAULT_BUCKET, GroupBackendKind,
     GroupStorage, LAYOUT_BUCKET, template_bucket, valid_bucket,
 };
-use aruna_core::structs::storage::overflow::BucketLimits;
+use aruna_core::structs::storage::overflow::{BucketLimits, LimitError};
 use aruna_core::structs::storage::routing::{
     GroupRoutingInputs, GroupStorageRouting, RoutingError, RoutingTarget,
 };
@@ -147,8 +147,8 @@ impl PutDefaultOperation {
                 false => Ok(None),
             };
         }
-        let limits = self.limits.filter(|limits| *limits != BucketLimits::default());
-        if let Some(Err(error)) = limits.map(BucketLimits::checked) {
+        // Limits without any value clear the stored ones.
+        if let Some(Err(error @ LimitError::Zero)) = self.limits.map(BucketLimits::checked) {
             return invalid(&error.to_string());
         }
         let sample = |template: &str| template_bucket(template, "data", "group");
@@ -778,7 +778,11 @@ mod tests {
 
         // A limit of zero and a storage with a fixed bucket are refused before any write.
         let fixed = storage(&[("endpoint", "https://s3.lab"), ("bucket", "data")]);
-        for (limits, record) in [(limits(Some(0), None), &record), (limits(Some(5), None), &fixed)] {
+        let refused = [
+            (limits(Some(0), None), &record),
+            (limits(Some(5), None), &fixed),
+        ];
+        for (limits, record) in refused {
             let (_, turn) = read_on(put(None).with_limits(limits), record.clone(), Vec::new());
             assert!(matches!(turn, Err(PutGroupError::Invalid(_))));
         }
