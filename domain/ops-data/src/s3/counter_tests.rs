@@ -497,7 +497,7 @@ async fn link_counts_commit() {
     let ctx = memory_context();
     let storage = &ctx.storage_handle;
     let import_id = Ulid::from_parts(4, 4);
-    for (objects, bytes) in [(1, 42), (0, 8)] {
+    for (objects, bytes) in [(2, 50), (0, 8), (-1, -8)] {
         let link = LinkDelta {
             import_id,
             objects,

@@ -949,6 +949,7 @@ fn rewritten(hash: u8) -> PutObjectOperation {
         version: Some("v2".to_string()),
         etag: None,
         owned: true,
+        recorded: None,
         counts: None,
     });
     let mut new = written_at("raw/x/one.csv~new".to_string(), Ulid::from_parts(5, 5));
@@ -1106,6 +1107,7 @@ fn marks_refused_intent() {
         version: None,
         etag: None,
         owned: false,
+        recorded: None,
         counts: None,
     });
     let intent = operation.plain_intent().unwrap();
@@ -1174,8 +1176,9 @@ fn overflowed(key: &str, limits: Option<BucketLimits>) -> PutObjectOperation {
     operation
 }
 
+/// The record of a file of five bytes.
 fn recorded_for(key: &str) -> Option<Value> {
-    let row = ImportedObject::written(Ulid::from_parts(8, 8), key.to_string(), 3, None);
+    let row = ImportedObject::written(Ulid::from_parts(8, 8), key.to_string(), 5, None);
     Some(row.to_bytes().unwrap().into())
 }
 
@@ -1235,10 +1238,11 @@ fn committed(put: &mut PutObjectOperation, path: &str) -> (Vec<(Key, BucketDelta
     }
 }
 
-fn added(import_id: Ulid, objects: i128) -> (Key, BucketDelta) {
+/// What a write of three bytes counts: a new file, or one that replaces the recorded five bytes.
+fn added(import_id: Ulid, new: bool) -> (Key, BucketDelta) {
     let delta = BucketDelta {
-        objects,
-        logical_bytes: 3,
+        objects: i128::from(new),
+        logical_bytes: if new { 3 } else { -2 },
         ..Default::default()
     };
     (count_key(import_id), delta)
@@ -1278,7 +1282,7 @@ fn new_key_opens() {
     // A transaction that runs again after a lost conflict counts the file once as well.
     for _ in 0..2 {
         let (counts, _) = committed(&mut put, "lab-2/x/a.csv");
-        assert_eq!(counts, [added(OPEN, 1)]);
+        assert_eq!(counts, [added(OPEN, true)]);
     }
 
     // An answer that does not fit the read is refused.
@@ -1304,9 +1308,9 @@ fn overwrite_keeps_bucket() {
     let id = put.version_id.unwrap();
     let intents = intent_keys(OLDER, "lab/a.csv", id, false);
     assert_eq!(put.written_intent, intents);
-    // It counts bytes but no file, and only for the older one, so the open one is not full.
+    // It counts only the bytes it changes, and for the older one, so the open one is not full.
     let (counts, calls) = committed(&mut put, "lab/a.csv");
-    assert_eq!(counts, [added(OLDER, 0)]);
+    assert_eq!(counts, [added(OLDER, false)]);
     assert!(!wakes(&calls));
 
     // A storage without versions keeps the replaced file and gets another one beside it.
@@ -1319,7 +1323,7 @@ fn overwrite_keeps_bucket() {
     let turn = past_intent(&mut put);
     assert_eq!(plain_write(&turn).path, path);
     let (counts, _) = committed(&mut put, &path);
-    assert_eq!(counts, [added(OLDER, 1)]);
+    assert_eq!(counts, [added(OLDER, true)]);
 }
 
 #[test]
@@ -1356,7 +1360,7 @@ fn folder_key_stays() {
         assert_eq!(plain_write(&turn).path, path);
         let (counts, _) = committed(&mut put, path);
         let import_id = if held { OLDER } else { OPEN };
-        assert_eq!(counts, [added(import_id, i128::from(!held))]);
+        assert_eq!(counts, [added(import_id, !held)]);
     }
 }
 
@@ -1438,14 +1442,19 @@ fn unlimited_calls_stay() {
 }
 
 #[test]
-fn released_file_uncounted() {
-    // An upload that gives way to the current version's file is released again.
+fn released_file_counted() {
+    // An upload that gives way to the current version's file is recorded until its release,
+    // which takes it from the count again.
     let mut put = overflowed("a.csv", Some(TEN_FILES));
     begin(&mut put).unwrap();
     put.next(values(vec![None, None, counted(9, 0)])).unwrap();
     let id = put.version_id.unwrap();
     put.written_location = Some(written_at("lab-2/a.csv".to_string(), id));
-    assert!(put.link_delta().is_some());
+    let counted = put.link_delta();
+    assert_eq!(
+        counted.map(|added| (added.objects, added.bytes)),
+        Some((1, 3))
+    );
     put.dedup = put.written_location.clone();
-    assert_eq!(put.link_delta(), None);
+    assert_eq!(put.link_delta(), counted);
 }

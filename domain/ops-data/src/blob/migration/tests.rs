@@ -1882,8 +1882,8 @@ mod moving {
     #[test]
     fn counts_moved_file() {
         // A move writes to the open provider bucket and counts there; a path the rule records
-        // already adds only its bytes.
-        for known in [false, true] {
+        // already adds only the bytes it has more. A rename counts until its old file is gone.
+        for (known, renaming) in [(false, false), (true, false), (false, true)] {
             let mut moved = operation("one.csv", Vec::new());
             let links = linked_twice(&mut moved);
             let version = raw_version();
@@ -1895,7 +1895,8 @@ mod moving {
             moved
                 .next(read_result(Some(version.to_bytes().unwrap())))
                 .unwrap();
-            let row = ImportedObject::written(Ulid::from_parts(8, 8), "one.csv".into(), 40, None);
+            moved.renaming = renaming;
+            let row = ImportedObject::written(Ulid::from_parts(8, 8), "one.csv".into(), 30, None);
             let row = known.then(|| row.to_bytes().unwrap().into());
             let mut turn = moved.next(IoResult::Values(vec![None, row]));
             let mut counts = Vec::new();
@@ -1910,7 +1911,7 @@ mod moving {
             assert!(matches!(turn, Ok(Next::Then { .. })), "{turn:?}");
             let delta = BucketDelta {
                 objects: i128::from(!known),
-                logical_bytes: 40,
+                logical_bytes: if known { 10 } else { 40 },
                 ..Default::default()
             };
             assert_eq!(counts, [(count_key(OPEN), delta)]);

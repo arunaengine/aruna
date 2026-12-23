@@ -106,8 +106,8 @@ impl CompleteUploadOperation {
         let placed = placed.ok_or(CompleteUploadError::InvalidOperationState)?;
         let target = placed.target;
         self.plain_stat_at = Some((target.backend.clone(), target.path.clone()));
-        (self.plain, self.plain_owned) = (Some(target), placed.owned);
-        self.plain_counts = placed.counts;
+        (self.plain, self.plain_owned) = (Some(target), placed.recorded.is_some());
+        (self.plain_recorded, self.plain_counts) = (placed.recorded, placed.counts);
         self.stat_plain()
     }
 
@@ -576,10 +576,9 @@ impl CompleteUploadOperation {
 
     /// What the object adds to a provider bucket with limits, as a plain write does.
     pub(super) fn link_delta(&self) -> Option<LinkDelta> {
-        let target = self.plain.as_ref().filter(|_| self.dedup.is_none())?;
-        let written = self.composed_location.as_ref()?;
-        let replaces = self.plain_owned && written.backend_path == target.path;
-        added_file(target, replaces, written)
+        let (target, written) = (self.plain.as_ref()?, self.composed_location.as_ref()?);
+        let in_place = written.backend_path == target.path;
+        added_file(target, self.plain_recorded.filter(|_| in_place), written)
     }
 
     /// The call after the commit that has the next provider bucket opened.

@@ -44,6 +44,8 @@ pub(super) struct PlainWrite {
     pub(super) etag: Option<String>,
     /// The file at the path may be replaced: the rule recorded it for this key.
     owned: bool,
+    /// The size of the file the rule recorded at the path for this key.
+    recorded: Option<u64>,
     /// What the provider bucket for new files counted before this write, if it has limits.
     counts: Option<BucketCounters>,
 }
@@ -103,6 +105,7 @@ impl PutObjectOperation {
             resolved,
             version: None,
             etag: None,
+            recorded: None,
             counts: None,
         });
         if self.create_only || self.if_match.is_some() {
@@ -206,7 +209,8 @@ impl PutObjectOperation {
         let placed = pick_place(&places, &values, &self.config.request.key);
         let placed = placed.map_err(PutObjectError::BlobWriteFailed)?;
         let placed = placed.ok_or(PutObjectError::InvalidOperationState)?;
-        (plain.target, plain.owned, plain.counts) = (placed.target, placed.owned, placed.counts);
+        (plain.owned, plain.recorded) = (placed.recorded.is_some(), placed.recorded);
+        (plain.target, plain.counts) = (placed.target, placed.counts);
         self.approach_path()
     }
 
@@ -490,13 +494,12 @@ impl PutObjectOperation {
         guards
     }
 
-    /// What this write adds to a provider bucket with limits. A file that gives way to the
-    /// current version's is released again, and an import run counts its files at its end.
+    /// What this write adds to a provider bucket with limits, also when its file is released
+    /// again right after. An import run counts its files at its end.
     pub(super) fn link_delta(&self) -> Option<LinkDelta> {
-        let written = self.get_written_location()?;
-        let plain = self.plain.as_ref().filter(|_| self.dedup.is_none())?;
-        let replaces = plain.owned && written.backend_path == plain.target.path;
-        added_file(&plain.target, replaces, written)
+        let (written, plain) = (self.get_written_location()?, self.plain.as_ref()?);
+        let in_place = written.backend_path == plain.target.path;
+        added_file(&plain.target, plain.recorded.filter(|_| in_place), written)
     }
 
     /// The call after the commit that has the next provider bucket opened.
@@ -684,8 +687,8 @@ pub fn places_call(places: &[PlainTarget]) -> Option<IoCall> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
     pub target: PlainTarget,
-    /// The rule recorded the file at the path for this key, so it may be replaced.
-    pub owned: bool,
+    /// The size of the file the rule recorded at the path for this key, which may be replaced.
+    pub recorded: Option<u64>,
     /// What the provider bucket for new files counted before this write, if it has limits.
     pub counts: Option<BucketCounters>,
 }
@@ -709,10 +712,11 @@ pub fn pick_place(
         let Some(record) = record.as_deref() else {
             continue;
         };
-        let named = ImportedObject::from_bytes(record)?.key;
+        let record = ImportedObject::from_bytes(record)?;
+        let named = record.key.as_deref();
         // An older record without a key keeps the key of its path, unless rules map it.
-        if named.as_deref().map_or(!place.mapped, |named| named == key) {
-            picked = Some((place, named));
+        if named.map_or(!place.mapped, |named| named == key) {
+            picked = Some((place, named.map(|_| record.size)));
             break;
         }
     }
@@ -722,25 +726,25 @@ pub fn pick_place(
         Some(None) => Some(BucketCounters::default()),
         None => None,
     };
-    Ok(picked.map(|(target, named)| Placed {
+    Ok(picked.map(|(target, recorded)| Placed {
         target: target.clone(),
-        owned: named.is_some(),
+        recorded,
         counts,
     }))
 }
 
-/// What the file `written` adds to a provider bucket with limits; one that `replaces` a counted
-/// file at its path adds only bytes.
+/// What the file `written` adds to a provider bucket with limits; one that replaces a counted
+/// file of `replaced` bytes at its path adds only the difference.
 pub fn added_file(
     target: &PlainTarget,
-    replaces: bool,
+    replaced: Option<u64>,
     written: &BackendLocation,
 ) -> Option<LinkDelta> {
     let counted = target.listed && target.limits.is_some();
     counted.then(|| LinkDelta {
         import_id: target.import_id,
-        objects: u64::from(!replaces),
-        bytes: written.blob_size,
+        objects: i128::from(replaced.is_none()),
+        bytes: i128::from(written.blob_size) - i128::from(replaced.unwrap_or_default()),
     })
 }
 
@@ -751,12 +755,8 @@ pub fn opening_wake(
     (counts, added): (Option<BucketCounters>, Option<LinkDelta>),
     now_ms: u64,
 ) -> Option<IoCall> {
-    let (overflow, counts, added) = (overflow?, counts?, added?);
-    let counts = BucketCounters {
-        objects: counts.objects.saturating_add(added.objects),
-        logical_bytes: counts.logical_bytes.saturating_add(added.bytes),
-        ..counts
-    };
+    let (overflow, mut counts, added) = (overflow?, counts?, added?);
+    counts.apply(&added.delta()).ok()?;
     let full = added.import_id == overflow.open && overflow.wakes(&counts, now_ms);
     full.then(|| {
         IoCall::task(TaskEffect::ShortenTimer {

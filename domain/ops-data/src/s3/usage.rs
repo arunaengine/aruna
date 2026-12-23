@@ -63,7 +63,7 @@ pub struct UsageCounterUpdate {
     entries: Vec<(Vec<u8>, UsageDelta)>,
     /// The row of the bucket the change concerns, if it concerns one.
     bucket: Option<(Vec<u8>, BucketDelta)>,
-    /// The files the change adds to a provider bucket with limits.
+    /// What the change does to the files of a provider bucket with limits.
     link: Option<LinkDelta>,
     dirty_group: Option<GroupId>,
     /// The distributed bucket rows of the changed keys, maintained in the same transaction.
@@ -297,25 +297,24 @@ impl UsageCounterUpdate {
     }
 }
 
-/// The files a write adds to the provider bucket of one import rule. The counts only grow: a
-/// delete does not lower them, and opening the next provider bucket counts the files again.
+/// What a change of the files an import rule records does to the count of its provider bucket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LinkDelta {
     pub import_id: ulid::Ulid,
-    pub objects: u64,
-    pub bytes: u64,
+    pub objects: i128,
+    pub bytes: i128,
 }
 
 impl LinkDelta {
-    fn delta(self) -> BucketDelta {
+    pub(crate) fn delta(self) -> BucketDelta {
         BucketDelta {
-            objects: i128::from(self.objects),
-            logical_bytes: i128::from(self.bytes),
+            objects: self.objects,
+            logical_bytes: self.bytes,
             ..Default::default()
         }
     }
 
-    fn call(self) -> IoCall {
+    pub(crate) fn call(self) -> IoCall {
         IoCall::AddUsage {
             space: IMPORT_COUNT_KEYSPACE,
             deltas: Vec::new(),

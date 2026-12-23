@@ -174,8 +174,8 @@ pub struct MigrateVersionOperation {
     plain_path: Option<PlainPath>,
     /// The file at the plain path may be replaced: the rule recorded it for this key.
     plain_owned: bool,
-    /// The rule records the path the file was written to already, read in the publication.
-    recorded: bool,
+    /// The size of the file the rule records at the written path already, read in the publication.
+    recorded: Option<u64>,
     /// The backend's id of the bytes a plain write stored.
     backend_version: Option<String>,
     /// The ETag the rule recorded for the renamed file; an unversioned copy must find it.
@@ -303,7 +303,7 @@ impl MigrateVersionOperation {
             renaming: false,
             source_version: None,
             plain_owned: false,
-            recorded: false,
+            recorded: None,
             backend_version: None,
             source_etag: None,
             adopt_claim: None,
@@ -1246,7 +1246,11 @@ impl MigrateVersionOperation {
         if self.foreign_row(mine.as_ref())? || values.any(|row| row.is_some()) {
             return Err(BlobError::PathTaken.into());
         }
-        self.recorded = mine.is_some();
+        let mine = mine
+            .as_deref()
+            .map(ImportedObject::from_bytes)
+            .transpose()?;
+        self.recorded = mine.map(|row| row.size);
         self.target_row = Some(value.map(|value| value.to_vec()));
         self.peers = self.readers();
         self.peer_intents()
@@ -1343,8 +1347,8 @@ impl MigrateVersionOperation {
                 key: &self.version_key.key,
             };
             writes.extend(record.writes(true)?);
-            // A renamed file was counted under its old name, which this commit releases.
-            let added = added_file(target, self.recorded, written).filter(|_| !self.renaming);
+            // The old file of a rename leaves the count once it is deleted.
+            let added = added_file(target, self.recorded, written);
             if added.is_some() {
                 let stored = StoredDelta::for_location(written, false);
                 let stored = stored.ok_or(MigrateVersionError::NotFinished)?;

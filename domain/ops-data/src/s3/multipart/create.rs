@@ -424,7 +424,7 @@ impl CreateMultipartOperation {
         let plain = self.plain.as_mut();
         let plain = plain.ok_or(CreateMultipartError::CreateUploadFailed)?;
         plain.path = placed.target.path;
-        self.plain_owned = placed.owned;
+        self.plain_owned = placed.recorded.is_some();
         self.stat_plain()
     }
 

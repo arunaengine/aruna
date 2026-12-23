@@ -1069,7 +1069,8 @@ fn composes_open_bucket() {
 
 #[test]
 fn composes_older_bucket() {
-    // An overwrite stays in the provider bucket that holds the key and adds no file.
+    // An overwrite stays in the provider bucket that holds the key and adds no file, only the
+    // two bytes more than the recorded one has.
     let mut operation = overflowed();
     operation.compose_blob().unwrap();
     let records = vec![None, recorded_for("in/object"), counted(9)];
@@ -1083,7 +1084,7 @@ fn composes_older_bucket() {
     let intents = intent_keys(OLDER, "lab/in/object", id, false);
     assert_eq!(operation.written_intent, intents);
     let ended = ended(&mut operation, "lab/in/object");
-    assert_eq!(ended, (vec![(count_key(OLDER), 0, 3)], false));
+    assert_eq!(ended, (vec![(count_key(OLDER), 0, 2)], false));
 }
 
 #[test]

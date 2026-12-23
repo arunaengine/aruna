@@ -411,6 +411,8 @@ pub struct CompleteUploadOperation {
     /// The path a same-name object looks at, and whether the file there may be replaced.
     plain_stat_at: Option<(BackendRef, String)>,
     plain_owned: bool,
+    /// The size of the file the rule recorded at the path for this key.
+    plain_recorded: Option<u64>,
     /// What the provider bucket counted before this object, if it has limits.
     plain_counts: Option<BucketCounters>,
     /// The path composed last and the backend version the compose reported.
@@ -741,6 +743,7 @@ impl CompleteUploadOperation {
             plain_places: Vec::new(),
             plain_stat_at: None,
             plain_owned: false,
+            plain_recorded: None,
             plain_counts: None,
             plain_path: None,
             plain_version: None,
@@ -1464,6 +1467,7 @@ impl CompleteUploadOperation {
         child.authority = self.authority.clone();
         child.plain = self.plain.clone();
         child.plain_owned = self.plain_owned;
+        child.plain_recorded = self.plain_recorded;
         child.plain_path = self.plain_path.clone();
         child.plain_version = self.plain_version.clone();
         child.plain_etag = self.plain_etag.clone();
