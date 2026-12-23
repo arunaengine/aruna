@@ -101,6 +101,26 @@ pub trait CommitPart: Send {
     fn refuse(self: Box<Self>, error: &commonstorage::Error);
 }
 
+/// Several backends that staged in one transaction, published or refused in this order.
+impl CommitPart for Vec<Box<dyn CommitPart>> {
+    fn durability(&self) -> Durability {
+        let asked = self.iter().map(|part| part.durability());
+        asked.max().unwrap_or(Durability::Buffer)
+    }
+
+    fn publish(self: Box<Self>) {
+        for part in *self {
+            part.publish();
+        }
+    }
+
+    fn refuse(self: Box<Self>, error: &commonstorage::Error) {
+        for part in *self {
+            part.refuse(error);
+        }
+    }
+}
+
 /// Takes over a transaction its owner gave up, so the storage node ends it once.
 pub trait TransactionRetainer: Send + Sync {
     /// Retains `txn_id`; an unknown commit is kept for reconciliation, any other state is
