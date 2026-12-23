@@ -121,11 +121,12 @@ impl Operation for InterestOperation {
     type Output = bool;
     type Error = InterestError;
 
-    /// A digest published meanwhile must not become the empty one `ensure` creates.
+    /// A digest published meanwhile must not become the empty one `ensure` creates; a mark only
+    /// asks for another publish.
     fn transaction(&self) -> TransactionMode {
         match self.step {
             InterestStep::Ensure(..) => TransactionMode::Write,
-            _ => TransactionMode::None,
+            _ => TransactionMode::Separate,
         }
     }
 

@@ -117,6 +117,11 @@ impl Operation for WriteCrateOperation {
     type Output = CrateRun;
     type Error = JobError;
 
+    /// Only the one crate job of a run writes its local crate and first status.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> WriteNext {
         // A re-driven crate job returns a recorded outcome without recreating it.
         Ok(Next::Call(IoCall::child(read_crate_status(self.for_job))))
