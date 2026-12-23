@@ -751,7 +751,7 @@ async fn replay_backlog() {
         .storage()
         .actor_clock(&topic_id)
         .expect("topic clock");
-    assert!(!first.cursor.dominates(&topic_clock));
+    assert!(first.more && !first.cursor.dominates(&topic_clock));
 
     // An interrupted run before the cursor write retries the same batch.
     let retry = service
@@ -761,7 +761,7 @@ async fn replay_backlog() {
     let remaining = service
         .document_event_batch(topic_id, &first.cursor, FRAME_LEN_LIMIT)
         .expect("remaining replay batch");
-    assert!(remaining.cursor.dominates(&topic_clock));
+    assert!(!remaining.more && remaining.cursor.dominates(&topic_clock));
 
     let byte_first = service
         .document_event_batch(topic_id, &cursor, 0)

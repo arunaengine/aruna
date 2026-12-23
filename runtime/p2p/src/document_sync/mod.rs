@@ -281,6 +281,8 @@ struct DocumentEventBatch {
     /// Payloads that never decoded into an event. They are
     /// permanent by construction: no redelivery can make the bytes valid.
     rejections: Vec<SyncRejection>,
+    /// Whether the topic holds more events behind the batch.
+    more: bool,
 }
 
 #[derive(Default)]

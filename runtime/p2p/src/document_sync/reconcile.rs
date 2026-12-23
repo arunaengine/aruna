@@ -303,6 +303,7 @@ impl DocumentSyncService {
             cursor_value,
             rejections: batch.rejections,
             events,
+            more: batch.more,
         };
         Ok(Some((genesis, batch)))
     }
@@ -537,13 +538,16 @@ impl DocumentSyncService {
                 cursor: working_cursor,
                 events: Vec::new(),
                 rejections,
+                more: false,
             });
         }
 
+        let more = !working_cursor.dominates(&topic_clock);
         Ok(DocumentEventBatch {
             cursor: working_cursor,
             events,
             rejections,
+            more,
         })
     }
 }

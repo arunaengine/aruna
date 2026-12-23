@@ -682,6 +682,8 @@ pub struct ReconcileBatch {
     /// Ops whose payload never decoded into an event.
     pub rejections: Vec<crate::structs::sync_quarantine::SyncRejection>,
     pub events: Vec<BatchEvent>,
+    /// Whether the topic holds more events behind this batch.
+    pub more: bool,
 }
 
 /// One step of an overflow replay over a topic's stored events.
@@ -722,6 +724,10 @@ pub struct DocumentReconcileResult {
     /// next pass. A stored follow-up never carries it.
     #[serde(skip)]
     pub failed: Option<ApplyError>,
+    /// Topics with more events than the pass took, for the caller's next pass. A topic that waits
+    /// for something else is not among them.
+    #[serde(skip)]
+    pub left: Vec<irokle::TopicId>,
 }
 
 impl DocumentReconcileResult {
