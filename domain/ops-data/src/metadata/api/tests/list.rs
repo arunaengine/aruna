@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::export::{seed_registry_cache, write_entry, write_pending_marker};
+use super::export::{seed_registry, write_entry};
 use super::*;
 use crate::metadata::api::export::VisibleRecordOperation;
 use crate::metadata::live_records::LiveRecordsOperation;
@@ -157,70 +157,6 @@ async fn foreign_lifecycle_rejected() {
     );
 }
 
-#[tokio::test]
-async fn group_scan_capped() {
-    // Without the visibility cache the listing scans storage directly, and
-    // must refuse rather than hand back a truncated group.
-    let test = metadata_test();
-    let group_id = Ulid::generate();
-    let first = public_record(group_id, Ulid::generate());
-    let second = public_record(group_id, Ulid::generate());
-    for record in [&first, &second] {
-        for entry in aruna_core::storage_entries::registry_write_entries(record)
-            .expect("registry entries encode")
-        {
-            write_entry(&test, entry).await;
-        }
-    }
-    let context = DriverContext {
-        storage_handle: test.context.storage_handle.clone(),
-        net_handle: None,
-        blob_handle: None,
-        graph_handle: None,
-        task_handle: None,
-        compute_handle: None,
-        outbound_handle: None,
-        vfs_handle: None,
-        jobs_runtime: None,
-        query_handle: None,
-    };
-
-    let within = drive(GroupRecordsOperation::new(group_id, 2), &context)
-        .await
-        .expect("group scan succeeds");
-    let over = drive(GroupRecordsOperation::new(group_id, 1), &context).await;
-
-    assert_eq!(within.len(), 2);
-    assert!(matches!(over, Err(MetadataApiError::ServiceUnavailable)));
-}
-
-#[tokio::test]
-async fn pending_scan_capped() {
-    // The pending-projection sweep is bounded by the candidate budget so a
-    // large backlog cannot be silently cut short.
-    let test = metadata_test();
-    let group_id = Ulid::generate();
-    let first = public_record(group_id, Ulid::generate());
-    let second = public_record(group_id, Ulid::generate());
-    write_pending_marker(&test, &first).await;
-    write_pending_marker(&test, &second).await;
-
-    let within = drive(
-        PendingRecordsOperation::new(Some(group_id), 2),
-        &test.context,
-    )
-    .await
-    .expect("pending scan succeeds");
-    let over = drive(
-        PendingRecordsOperation::new(Some(group_id), 1),
-        &test.context,
-    )
-    .await;
-
-    assert_eq!(within.get(&group_id).map(Vec::len), Some(2));
-    assert!(matches!(over, Err(MetadataApiError::ServiceUnavailable)));
-}
-
 // The page window must not truncate the estimate, and paging must not move it.
 #[tokio::test]
 async fn estimate_beyond_page() {
@@ -228,7 +164,7 @@ async fn estimate_beyond_page() {
     let group_id = Ulid::generate();
     let seeded = ESTIMATE_MIN_LIMIT + 2;
     for _ in 0..seeded {
-        seed_registry_cache(&test, &public_record(group_id, Ulid::generate())).await;
+        seed_registry(&test, &public_record(group_id, Ulid::generate())).await;
     }
 
     let page = drive(
@@ -254,6 +190,7 @@ async fn estimate_beyond_page() {
             ListVisibleRequest {
                 bearer_token: None,
                 limit: Some(ESTIMATE_MIN_LIMIT),
+                after: None,
                 offset: Some(seeded - 1),
                 ..summary_request(group_id, false)
             },
@@ -273,7 +210,7 @@ async fn lookup_omits_estimate() {
     let test = metadata_test();
     let group_id = Ulid::generate();
     for _ in 0..3 {
-        seed_registry_cache(&test, &public_record(group_id, Ulid::generate())).await;
+        seed_registry(&test, &public_record(group_id, Ulid::generate())).await;
     }
 
     let lookup = drive(
@@ -314,10 +251,10 @@ async fn estimate_skips_private() {
     let test = metadata_test();
     let group_id = Ulid::generate();
     let readable = public_record(group_id, Ulid::generate());
-    seed_registry_cache(&test, &readable).await;
+    seed_registry(&test, &readable).await;
     let mut private = public_record(group_id, Ulid::generate());
     private.public = false;
-    seed_registry_cache(&test, &private).await;
+    seed_registry(&test, &private).await;
 
     let result = drive(
         ListVisibleOperation::new((TEST_REALM_ID, None), summary_request(group_id, false)),
@@ -358,8 +295,8 @@ async fn cross_shard_unknown() {
     let loser_id = resolution.conflicts[0].document_id.as_ulid();
     first.public = first.document_id == loser_id;
     second.public = second.document_id == loser_id;
-    seed_registry_cache(&test, &first).await;
-    seed_registry_cache(&test, &second).await;
+    seed_registry(&test, &first).await;
+    seed_registry(&test, &second).await;
 
     let listed = drive(
         ListVisibleOperation::new((TEST_REALM_ID, None), summary_request(group_id, false)),
@@ -388,47 +325,6 @@ fn anonymous_limit_clamped() {
         MAX_METADATA_LIMIT
     );
     assert_eq!(effective_list_limit(Some(0), true), 1);
-}
-
-// An update that is not in the registry yet changes a listed document as its row will do: it
-// closes the document at once, opens it only with its graph, and lists none without a row.
-#[test]
-fn pending_holds_readers() {
-    let group_id = Ulid::generate();
-    let mut row = public_record(group_id, Ulid::generate());
-    row.establishing_event_id = row.last_event_id;
-    let mut update = row.clone();
-    update.updated_at_ms += 1;
-    update.last_event_id = Ulid::generate();
-    for (before, after) in [(true, false), (false, true), (true, true)] {
-        (row.public, update.public) = (before, after);
-        let mut records = vec![row.clone()];
-        merge_pending_records(&mut records, vec![update.clone()]);
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].last_event_id, update.last_event_id);
-        assert_eq!(records[0].public, before && after);
-    }
-    let mut records = Vec::new();
-    merge_pending_records(&mut records, vec![update.clone()]);
-    assert!(records.is_empty());
-    merge_pending_records(&mut records, vec![row.clone(), update]);
-    assert_eq!(records.len(), 1);
-}
-
-#[test]
-fn policy_scope_limit() {
-    let within = (0..REGISTRY_CANDIDATE_LIMIT)
-        .map(|_| Ulid::generate())
-        .collect();
-    assert!(check_policy_limit(within).is_ok());
-
-    let over = (0..=REGISTRY_CANDIDATE_LIMIT)
-        .map(|_| Ulid::generate())
-        .collect();
-    assert!(matches!(
-        check_policy_limit(over),
-        Err(MetadataApiError::ServiceUnavailable)
-    ));
 }
 
 #[test]
@@ -493,10 +389,10 @@ async fn hidden_ids_match() {
     .await;
 
     let public = public_record(group_id, Ulid::generate());
-    seed_registry_cache(&test, &public).await;
+    seed_registry(&test, &public).await;
     let mut private = public_record(group_id, Ulid::generate());
     private.public = false;
-    seed_registry_cache(&test, &private).await;
+    seed_registry(&test, &private).await;
     let missing = public_record(group_id, Ulid::generate());
 
     for document_id in [public.document_id, private.document_id, missing.document_id] {
@@ -538,8 +434,8 @@ async fn policy_hides_record() {
         }],
     )
     .await;
-    seed_registry_cache(&test, &hidden).await;
-    seed_registry_cache(&test, &visible).await;
+    seed_registry(&test, &hidden).await;
+    seed_registry(&test, &visible).await;
 
     let page = drive(
         ListVisibleOperation::new(
@@ -578,11 +474,11 @@ async fn stranger_sees_public() {
     )
     .await;
     let visible = public_record(group_id, Ulid::generate());
-    seed_registry_cache(&test, &visible).await;
+    seed_registry(&test, &visible).await;
     for _ in 0..2 {
         let mut hidden = public_record(group_id, Ulid::generate());
         hidden.public = false;
-        seed_registry_cache(&test, &hidden).await;
+        seed_registry(&test, &hidden).await;
     }
 
     let page = drive(
@@ -607,6 +503,7 @@ async fn stranger_sees_public() {
             (TEST_REALM_ID, None),
             ListVisibleRequest {
                 bearer_token: None,
+                after: None,
                 offset: Some(1),
                 auth: Some(auth_for(stranger)),
                 ..summary_request(group_id, false)
@@ -640,10 +537,10 @@ async fn anonymous_sees_public() {
     )
     .await;
     let visible = public_record(group_id, Ulid::generate());
-    seed_registry_cache(&test, &visible).await;
+    seed_registry(&test, &visible).await;
     let mut hidden = public_record(group_id, Ulid::generate());
     hidden.public = false;
-    seed_registry_cache(&test, &hidden).await;
+    seed_registry(&test, &hidden).await;
 
     let anonymous = drive(
         ListVisibleOperation::new((TEST_REALM_ID, None), summary_request(group_id, false)),
@@ -692,7 +589,7 @@ async fn foreign_policy_identity() {
         }],
     )
     .await;
-    seed_registry_cache(&test, &record).await;
+    seed_registry(&test, &record).await;
     let auth = AuthContext {
         user_id: foreign_user,
         realm_id: foreign_realm,
@@ -750,8 +647,8 @@ async fn estimate_counts_exact() {
         ),
     )
     .await;
-    seed_registry_cache(&test, &allowed).await;
-    seed_registry_cache(&test, &denied).await;
+    seed_registry(&test, &allowed).await;
+    seed_registry(&test, &denied).await;
 
     let page = drive(
         ListVisibleOperation::new(
@@ -794,11 +691,11 @@ async fn estimate_honours_prefix() {
     let test = metadata_test();
     let group_id = Ulid::generate();
     for _ in 0..2 {
-        seed_registry_cache(&test, &public_record(group_id, Ulid::generate())).await;
+        seed_registry(&test, &public_record(group_id, Ulid::generate())).await;
     }
     let mut other = public_record(group_id, Ulid::generate());
     other.document_path = "other/excluded".to_string();
-    seed_registry_cache(&test, &other).await;
+    seed_registry(&test, &other).await;
 
     let result = drive(
         ListVisibleOperation::new(
@@ -824,7 +721,7 @@ async fn seed_timed_records(test: &MetadataTest, group_id: GroupId) -> Vec<Metad
     for updated_at_ms in [10u64, 30, 20] {
         let mut record = public_record(group_id, Ulid::generate());
         record.updated_at_ms = updated_at_ms;
-        seed_registry_cache(test, &record).await;
+        seed_registry(test, &record).await;
         records.push(record);
     }
     records
@@ -873,6 +770,7 @@ async fn orders_recent_first() {
             ListVisibleRequest {
                 bearer_token: None,
                 limit: Some(1),
+                after: None,
                 offset: Some(1),
                 order: MetadataListOrder::Recent,
                 ..summary_request(group_id, false)
@@ -1017,6 +915,7 @@ pub(super) fn summary_request(group_id: GroupId, include_summary: bool) -> ListV
         path_prefix: None,
         include_summary,
         limit: None,
+        after: None,
         offset: None,
         order: MetadataListOrder::default(),
         auth: None,

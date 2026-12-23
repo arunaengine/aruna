@@ -33,7 +33,8 @@ use aruna_core::metadata::{
 use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
 use aruna_core::storage_entries::{
     document_lifecycle_entry, document_lifecycle_key, graph_lifecycle_key, metadata_document_key,
-    metadata_registry_key, registry_write_entries, shard_revision_read, shard_revision_value,
+    metadata_registry_key, registry_index_entries, registry_write_entries, shard_revision_read,
+    shard_revision_value,
 };
 use aruna_core::structs::identity::auth::{Actor, Permission, Role};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
@@ -460,6 +461,10 @@ pub(crate) async fn assert_registry_present(
         metadata_document_key(record.document_id),
     )
     .await;
+    for (key_space, key, value) in registry_index_entries(record) {
+        let stored = read_storage_value(storage, key_space, key).await;
+        assert_eq!(stored, Some(value), "{key_space}");
+    }
 
     assert_eq!(primary, *record);
     assert_eq!(document_index, *record);

@@ -22,6 +22,7 @@ use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE};
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
+use aruna_core::metadata::graph_scope::GraphScope;
 use aruna_core::metadata::{MetadataEffect, MetadataEvent};
 use aruna_core::placement::resolve_shard_holders;
 use aruna_core::structs::identity::auth::Actor;
@@ -794,6 +795,7 @@ impl Load {
             path_prefix: None,
             include_summary: false,
             limit: Some(LIST_DOCS),
+            after: None,
             offset: None,
             order: MetadataListOrder::Created,
             auth: None,
@@ -938,8 +940,7 @@ async fn find_documents(
     let graph = context.graph_handle.as_ref().ok_or("no graph store")?;
     let search = MetadataEffect::SearchScope {
         limit: records.len() * 4,
-        records,
-        exact: true,
+        scope: GraphScope::Listed(records),
         query: words.to_string(),
         watermark: None,
     };

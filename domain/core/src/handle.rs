@@ -5,13 +5,14 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use craqle::commonstorage::{self, Database, Durability, WriteTransaction};
+use craqle::commonstorage::{self, Database, Durability, Readable, WriteTransaction};
 use tracing::warn;
 use ulid::Ulid;
 
 use crate::effects::{Effect, StorageEffect};
 use crate::errors::StorageError;
 use crate::events::{Event, StorageEvent};
+use crate::types::{Key, KeySpace, Value};
 
 /// Effect executors return immediate `Event` result values to the operation
 /// driver. Durable domain event records are owned by operations/outbox flows;
@@ -33,6 +34,13 @@ pub trait StoragePort: std::fmt::Debug + Send + Sync {
         None
     }
 
+    /// The latest values of these rows, all from one state, for a backend that decides by them
+    /// while it computes on a blocking thread.
+    fn stored_rows(&self, reads: &[(KeySpace, Key)]) -> Result<Vec<Option<Value>>, StorageError> {
+        let database = self.database().ok_or(StorageError::InvalidEffect)?;
+        database_rows(&database, reads)
+    }
+
     /// Takes over `txn`, a transaction of [`Self::database`], with what its commit publishes. Its
     /// owner's id then names it in storage effects like any other write transaction.
     fn attach(
@@ -48,6 +56,23 @@ pub trait StoragePort: std::fmt::Debug + Send + Sync {
     fn config_changes(&self) -> u64;
 }
 
+/// The latest values of these rows of `database`, all from one snapshot.
+pub fn database_rows(
+    database: &Database,
+    reads: &[(KeySpace, Key)],
+) -> Result<Vec<Option<Value>>, StorageError> {
+    let snapshot = database.snapshot();
+    let rows =
+        reads.iter().map(
+            |(key_space, key)| match database.existing_keyspace(key_space)? {
+                Some(rows) => snapshot.get(&rows, key),
+                None => Ok(None),
+            },
+        );
+    let rows: commonstorage::Result<_> = rows.collect();
+    rows.map_err(|error| StorageError::ReadError(error.to_string()))
+}
+
 #[async_trait]
 impl StoragePort for Arc<dyn StoragePort> {
     async fn send_storage_effect(&self, effect: StorageEffect) -> Event {
@@ -60,6 +85,10 @@ impl StoragePort for Arc<dyn StoragePort> {
 
     fn database(&self) -> Option<Database> {
         self.as_ref().database()
+    }
+
+    fn stored_rows(&self, reads: &[(KeySpace, Key)]) -> Result<Vec<Option<Value>>, StorageError> {
+        self.as_ref().stored_rows(reads)
     }
 
     fn attach(

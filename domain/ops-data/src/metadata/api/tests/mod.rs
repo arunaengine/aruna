@@ -2,11 +2,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::list::{GroupRecordsOperation, ListVisibleOperation, PendingRecordsOperation};
-use super::list_types::{check_policy_limit, merge_pending_records};
+use super::list::ListVisibleOperation;
 use super::*;
 use crate::metadata::local_query::QUERY_MAX_BYTES;
-use aruna_runner::driver::DriverContext;
 
 use super::distributed_types::{
     MetadataQueryForm, aggregate_query_results, query_form, query_select_limit,
@@ -34,7 +32,7 @@ use aruna_runner::driver::drive;
 use std::collections::BTreeMap;
 
 use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE};
-use aruna_core::metadata::MetadataEventPayload;
+use aruna_core::metadata::{MetadataEventPayload, MetadataEventRecord};
 use aruna_core::storage_entries::{
     create_projection_entries, document_lifecycle_entry, graph_lifecycle_entry,
 };
@@ -47,6 +45,7 @@ use byteview::ByteView;
 
 mod export;
 mod fanout;
+mod large;
 mod list;
 mod path;
 mod preflight;

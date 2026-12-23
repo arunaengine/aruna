@@ -7,7 +7,6 @@ use super::*;
 use crate::metadata::api::export::ExportOperation;
 use crate::metadata::api::read_types::metadata_read_request;
 use crate::metadata::forward::routed::export::ExportWithinOperation;
-use crate::metadata::registry_cache::RegistryReadOperation;
 use aruna_core::metadata::{
     GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataCrateRequest,
     MetadataEffect, MetadataEvent, MetadataGraphPolicy, MetadataRequestDurability,
@@ -281,17 +280,11 @@ async fn pending_summary_listed() {
     assert!(plain.documents.is_empty());
 }
 
-pub(super) async fn seed_registry_cache(test: &MetadataTest, record: &MetadataRegistryRecord) {
+pub(super) async fn seed_registry(test: &MetadataTest, record: &MetadataRegistryRecord) {
     seed_policy_docs(test, record.group_id).await;
-    let graph = test.context.graph_handle.as_ref().expect("graph store");
-    drive(RegistryReadOperation::new(), &test.context)
-        .await
-        .expect("registry cache fills");
-    let cache = MetadataEffect::CacheRecords {
-        records: vec![record.clone()],
-        generation: None,
-    };
-    graph.run(cache).await;
+    let entries = aruna_core::storage_entries::registry_write_entries(record);
+    let entries = entries.expect("registry entries encode");
+    aruna_runner::testing::write_entries(&test.context.storage_handle, entries).await;
 }
 
 // Policy loading fails closed without realm config and group documents.

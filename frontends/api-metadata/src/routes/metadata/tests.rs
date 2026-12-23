@@ -903,7 +903,7 @@ async fn list_uses_registry() {
             group_id: test.group_id.to_string(),
             path: "datasets/cache-served".to_string(),
             name: "Cache Served Dataset".to_string(),
-            description: "Served from the handle registry cache".to_string(),
+            description: "Served from the registry".to_string(),
             date_published: "2026-01-01".to_string(),
             license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
             public: true,

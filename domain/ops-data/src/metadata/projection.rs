@@ -34,7 +34,7 @@ use aruna_core::storage_entries::{
     delete_projection_entry, document_event_key, document_job_entry, graph_lifecycle_key,
     logged_event_reads, logged_event_value, materialization_job_entry, materialization_status_key,
     metadata_document_key, pending_projection_key, pending_projection_target,
-    registry_delete_entries,
+    registry_delete_entries, stale_index_deletes,
 };
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::persistent_id::{PersistentIdMapping, persistent_id_key};
@@ -184,6 +184,8 @@ pub struct ProjectEventsOperation {
     replans: u32,
     writes: Vec<(&'static str, ByteView, ByteView)>,
     repair_deletes: Vec<(&'static str, ByteView)>,
+    /// Index rows of the entries that the planned writes replace.
+    stale_rows: Vec<(&'static str, ByteView)>,
     repaired: Vec<Ulid>,
     has_outboxes: bool,
     pending_deletes: BTreeSet<(Ulid, Ulid)>,
@@ -370,6 +372,7 @@ impl ProjectEventsOperation {
             replans: 0,
             writes: Vec::new(),
             repair_deletes: Vec::new(),
+            stale_rows: Vec::new(),
             repaired: Vec::new(),
             has_outboxes: false,
             pending_deletes: BTreeSet::new(),
@@ -1049,6 +1052,13 @@ impl ProjectEventsOperation {
                 held_record(stored, &event.record)
             }
         };
+        if let Some(stored) = &current.registry {
+            let stale = stale_index_deletes(stored, &record);
+            // An earlier event of this batch may have planned such a row, which must not return.
+            self.writes
+                .retain(|(space, key, _)| !stale.iter().any(|row| *row == (*space, key.clone())));
+            self.stale_rows.extend(stale);
+        }
         if current.needs_materialization {
             let status = MaterializationStatusRecord::pending(&event, self.now_ms);
             let job = MetadataMaterializationRecord::new(&event, self.now_ms);
@@ -1144,6 +1154,7 @@ impl ProjectEventsOperation {
                     .chain(std::mem::take(&mut self.late_graphs))
                     .collect();
                 let commit = ProjectionCommitOperation {
+                    deletes: std::mem::take(&mut self.stale_rows),
                     writes: std::mem::take(&mut self.writes),
                     graph_iris,
                     held: (std::mem::take(&mut self.held).into_iter())
@@ -1230,6 +1241,8 @@ impl ProjectEventsOperation {
 /// newer event or a departing holder's close conflicts the write instead of being undone by it.
 #[derive(Debug, PartialEq)]
 pub struct ProjectionCommitOperation {
+    /// Go before the writes, which may bring one of these rows back.
+    deletes: Vec<(&'static str, ByteView)>,
     writes: Vec<(&'static str, ByteView, ByteView)>,
     graph_iris: BTreeSet<String>,
     /// The rows the writes were planned from, as they were read.
@@ -1264,6 +1277,9 @@ impl Operation for ProjectionCommitOperation {
             result.done()?;
             return Ok(Next::Done(()));
         }
+        if matches!(result, IoResult::Done) {
+            return Ok(Next::Call(IoCall::Write(std::mem::take(&mut self.writes))));
+        }
         let read: Vec<Option<Value>> = result.values()?;
         let lifecycle_reads = self.graph_iris.len();
         let held_reads = lifecycle_reads + self.held.len();
@@ -1287,6 +1303,11 @@ impl Operation for ProjectionCommitOperation {
         let held = self.held.iter().map(|(_, _, value)| value);
         if !held.eq(&read[lifecycle_reads..held_reads]) {
             return Err(StorageError::TransactionConflict.into());
+        }
+        if !self.deletes.is_empty() {
+            return Ok(Next::Call(IoCall::Delete(std::mem::take(
+                &mut self.deletes,
+            ))));
         }
         Ok(Next::Call(IoCall::Write(std::mem::take(&mut self.writes))))
     }

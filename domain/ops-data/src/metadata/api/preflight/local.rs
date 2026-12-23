@@ -7,21 +7,22 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{DEAD_LETTER_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE};
+use aruna_core::keyspaces::{
+    DEAD_LETTER_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
+};
 use aruna_core::metadata::IriIndexRecord;
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::HashIndex;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
-use aruna_core::types::{GroupId, Key};
+use aruna_core::types::Key;
 use ulid::Ulid;
 
 use super::super::access::{child_results, children};
-use super::super::list::PendingRecordsOperation;
 use super::super::readable::RecordReadableOperation;
 use super::super::title::DocumentTitleOperation;
-use super::super::{MAX_PAGINATION_DEPTH, MetadataApiError, REGISTRY_CANDIDATE_LIMIT};
+use super::super::{MAX_PAGINATION_DEPTH, MetadataApiError};
 use super::{
     MAX_TARGET_VERSIONS, PREFLIGHT_BUDGET, add_location_iris, index_state, visible_prefix,
 };
@@ -37,7 +38,6 @@ use aruna_core::metadata::api::{
 };
 
 type Backlinks = (BacklinkPage, LinkBudget);
-type PendingRecords = HashMap<GroupId, Vec<MetadataRegistryRecord>>;
 
 /// One node's preflight. Each object yields its first `limit + 1` visible documents or ends,
 /// which covers every reference of the page prefix; a lookup over the budget fails instead of
@@ -194,15 +194,11 @@ impl Operation for LocalPreflightOperation {
                 let values = result.values()?;
                 let freshness = iri_freshness(&returned, values).map_err(unavailable)?;
                 self.stage = LocalStage::Pending(freshness);
-                let pending = PendingRecordsOperation::new(None, REGISTRY_CANDIDATE_LIMIT);
-                Ok(Next::Call(IoCall::child(pending)))
+                Ok(Next::Call(any_row(PENDING_PROJECTION_KEYSPACE)))
             }
             LocalStage::Pending(freshness) => {
-                let pending = result.child::<PendingRecords, MetadataApiError>()??;
-                let realm = self.realm_id;
-                let pending =
-                    (pending.into_values().flatten()).any(|record| record.realm_id == realm);
-                self.stage = LocalStage::Queued(freshness, pending);
+                let (pending, _) = result.page().map_err(unavailable)?;
+                self.stage = LocalStage::Queued(freshness, !pending.is_empty());
                 Ok(Next::Call(any_row(MATERIALIZATION_JOB_KEYSPACE)))
             }
             LocalStage::Queued(freshness, pending) => {

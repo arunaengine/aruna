@@ -28,9 +28,12 @@ pub const DOCUMENT_LINK_KEYSPACE: &str = "metadata_document_links";
 /// Registry records of documents whose shard this node left, by shard and document. They are
 /// entered again when the node holds the shard once more.
 pub const LEFT_RECORD_KEYSPACE: &str = "metadata_left_records";
-/// Time-ordered index of registry records by `updated_at_ms`, for OAI-PMH
-/// datestamp enumeration (#320). Written atomically with each registry record.
-pub const UPDATED_INDEX_KEYSPACE: &str = "metadata_updated_index";
+/// One small row per registry record by group and time of its last change, with its shard and
+/// whether everybody may read it. Lists by time and all counts rest on it.
+pub const GROUP_UPDATED_KEYSPACE: &str = "metadata_group_updated";
+/// The documents that claim a path, by group and path, each with the event that made the claim.
+/// A create claims its path as soon as this node accepts it.
+pub const PATH_CLAIM_KEYSPACE: &str = "metadata_path_claims";
 /// Generation-scoped, timestamp-ordered index of the records an anonymous caller
 /// is currently authorized to read, so OAI-PMH enumeration never scans the
 /// registry. Maintained out of band; readers re-check authorization per record.
@@ -705,7 +708,8 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     DATA_LINK_KEYSPACE,
     DOCUMENT_LINK_KEYSPACE,
     LEFT_RECORD_KEYSPACE,
-    UPDATED_INDEX_KEYSPACE,
+    GROUP_UPDATED_KEYSPACE,
+    PATH_CLAIM_KEYSPACE,
     VISIBILITY_INDEX_KEYSPACE,
     VISIBILITY_STATE_KEYSPACE,
     METADATA_AUDIT_KEYSPACE,

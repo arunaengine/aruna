@@ -16,11 +16,12 @@ use crate::keyspaces::{
     COMMIT_MESSAGE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE,
     DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE,
     DOCUMENT_STATE_KEYSPACE, EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
-    IRI_INDEX_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
-    METADATA_INDEX_KEYSPACE, NOTIFICATION_INBOX_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE,
-    PENDING_PROJECTION_KEYSPACE, PRUNE_INDEX_KEYSPACE, PRUNE_JOB_KEYSPACE, SHARD_MANIFEST_KEYSPACE,
-    SUBJECT_INDEX_KEYSPACE, SYNC_CONFLICT_KEYSPACE, SYNC_REVISION_KEYSPACE, UPDATED_INDEX_KEYSPACE,
-    VALIDATION_STATUS_KEYSPACE, WATCH_SUBSCRIPTIONS_KEYSPACE,
+    GROUP_UPDATED_KEYSPACE, IRI_INDEX_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, METADATA_INDEX_KEYSPACE, NOTIFICATION_INBOX_KEYSPACE,
+    NOTIFICATION_OUTBOX_KEYSPACE, PATH_CLAIM_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
+    PRUNE_INDEX_KEYSPACE, PRUNE_JOB_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SUBJECT_INDEX_KEYSPACE,
+    SYNC_CONFLICT_KEYSPACE, SYNC_REVISION_KEYSPACE, VALIDATION_STATUS_KEYSPACE,
+    WATCH_SUBSCRIPTIONS_KEYSPACE,
 };
 use crate::metadata::{
     DeadLetterRecord, EventSize, GraphLifecycleRecord, GraphPruneRecord, IriIndexRecord,
@@ -87,36 +88,86 @@ pub fn metadata_registry_key(group_id: GroupId, document_id: Ulid) -> Key {
     ByteView::from(bytes)
 }
 
-/// Registry index key: `updated_at_ms (big-endian) || document_id`. It omits a realm prefix while
-/// nodes are single-realm and registry-complete; multi-realm support must add one.
-pub fn updated_index_key(updated_at_ms: u64, document_id: Ulid) -> Key {
-    let mut bytes = Vec::with_capacity(24);
+/// `group_id || updated_at_ms (big-endian) || document_id`.
+pub fn group_updated_key(group_id: GroupId, updated_at_ms: u64, document_id: Ulid) -> Key {
+    let mut bytes = Vec::with_capacity(40);
+    bytes.extend_from_slice(&group_id.to_bytes());
     bytes.extend_from_slice(&updated_at_ms.to_be_bytes());
     bytes.extend_from_slice(&document_id.to_bytes());
     ByteView::from(bytes)
 }
 
-pub fn parse_updated_key(key: &[u8]) -> Result<(u64, Ulid), ConversionError> {
-    if key.len() != 24 {
-        return Err(ConversionError::InvalidLength(format!(
-            "expected 24-byte metadata updated index key, got {}",
-            key.len()
-        )));
-    }
-    let updated_at_ms = u64::from_be_bytes(key[..8].try_into()?);
-    let document_id = Ulid::from_bytes(key[8..24].try_into()?);
-    Ok((updated_at_ms, document_id))
+/// The group, time and document of a [`group_updated_key`].
+pub fn parse_group_updated(key: &[u8]) -> Result<(GroupId, u64, Ulid), ConversionError> {
+    let key: &[u8; 40] = key.try_into()?;
+    let updated_at_ms = u64::from_be_bytes(key[16..24].try_into()?);
+    let document_id = Ulid::from_bytes(key[24..].try_into()?);
+    Ok((
+        Ulid::from_bytes(key[..16].try_into()?),
+        updated_at_ms,
+        document_id,
+    ))
 }
 
-/// The timestamp-index entry for a registry record. Written in the same batch as
-/// the record so the new key is atomic; the prior key (at the old timestamp) is
-/// left for lazy cleanup, which only ever over-lists and never under-lists.
-pub fn updated_index_entry(record: &MetadataRegistryRecord) -> (KeySpace, Key, Value) {
-    (
-        UPDATED_INDEX_KEYSPACE,
-        updated_index_key(record.updated_at_ms, record.document_id),
-        ByteView::from(Vec::new()),
-    )
+/// The value of a [`group_updated_key`] row: whether everybody may read the record, and its shard.
+fn group_updated_value(record: &MetadataRegistryRecord) -> Value {
+    let mut bytes = Vec::with_capacity(21);
+    bytes.push(u8::from(record.public));
+    bytes.extend_from_slice(&record.placement.strategy_id.to_bytes());
+    bytes.extend_from_slice(&record.placement.shard.to_be_bytes());
+    ByteView::from(bytes)
+}
+
+/// Whether everybody may read the record of a [`group_updated_key`] row, and its shard.
+pub fn parse_updated_value(value: &[u8]) -> Result<(bool, PlacementRef), ConversionError> {
+    let bytes: [u8; 21] = value.try_into()?;
+    let [public, place @ ..] = bytes;
+    let (strategy_id, shard) = place.split_at(16);
+    let placement = PlacementRef {
+        strategy_id: Ulid::from_bytes(strategy_id.try_into()?),
+        shard: u32::from_be_bytes(shard.try_into()?),
+    };
+    Ok((public != 0, placement))
+}
+
+/// The start of the rows that claim the normalized `document_path` in a group: the zero byte
+/// parts them from longer paths.
+pub fn path_claim_prefix(group_id: GroupId, document_path: &str) -> Vec<u8> {
+    [&group_id.to_bytes()[..], document_path.as_bytes(), &[0]].concat()
+}
+
+/// The claim a record makes on its path; the value is the event that made it.
+pub fn path_claim_entry(record: &MetadataRegistryRecord) -> (KeySpace, Key, Value) {
+    let event_id = record.establishing_event_id.to_bytes().to_vec();
+    (PATH_CLAIM_KEYSPACE, path_claim_key(record), event_id.into())
+}
+
+fn path_claim_key(record: &MetadataRegistryRecord) -> Key {
+    let mut bytes = path_claim_prefix(record.group_id, &record.document_path);
+    bytes.extend_from_slice(&record.document_id.to_bytes());
+    ByteView::from(bytes)
+}
+
+/// One row of the claims index.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathClaim<'a> {
+    pub document_path: &'a str,
+    pub document_id: Ulid,
+    pub event_id: Ulid,
+}
+
+/// Reads a row of [`path_claim_entry`].
+pub fn parse_path_claim<'a>(
+    (key, value): (&'a [u8], &[u8]),
+) -> Result<PathClaim<'a>, ConversionError> {
+    let invalid = || ConversionError::InvalidLength(format!("a path claim of {} bytes", key.len()));
+    let (rest, document_id) = key.split_last_chunk::<16>().ok_or_else(invalid)?;
+    let path = rest.get(16..).and_then(|path| path.strip_suffix(&[0]));
+    Ok(PathClaim {
+        document_path: std::str::from_utf8(path.ok_or_else(invalid)?).map_err(|_| invalid())?,
+        document_id: Ulid::from_bytes(*document_id),
+        event_id: Ulid::from_bytes(value.try_into()?),
+    })
 }
 
 pub fn metadata_registry_prefix(group_id: GroupId) -> Key {
@@ -457,6 +508,7 @@ pub fn create_projection_entries(
     let mut entries = logged_event_entries(event)?;
     entries.push(pending_projection_entry(event));
     entries.extend(checkpoint_entry(event));
+    entries.extend(event.is_create().then(|| path_claim_entry(&event.record)));
     Ok(entries)
 }
 
@@ -894,18 +946,9 @@ pub fn registry_write_entries(
             metadata_document_key(record.document_id),
             record_bytes,
         ),
-        updated_index_entry(record),
+        group_updated_entry(record),
+        path_claim_entry(record),
     ])
-}
-
-/// The timestamp-index key of a record being removed. Only the record itself
-/// carries the `updated_at_ms` half of the key, so the row must be read before
-/// the delete batch is built or the key leaks with no later write to supersede it.
-pub fn updated_index_delete(record: &MetadataRegistryRecord) -> (KeySpace, Key) {
-    (
-        UPDATED_INDEX_KEYSPACE,
-        updated_index_key(record.updated_at_ms, record.document_id),
-    )
 }
 
 pub fn registry_delete_entries(record: &MetadataRegistryRecord) -> Vec<(KeySpace, Key)> {
@@ -917,8 +960,33 @@ pub fn registry_delete_entries(record: &MetadataRegistryRecord) -> Vec<(KeySpace
             metadata_registry_key(group_id, document_id),
         ),
         (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id)),
-        updated_index_delete(record),
+        (
+            GROUP_UPDATED_KEYSPACE,
+            group_updated_key(group_id, record.updated_at_ms, document_id),
+        ),
+        (PATH_CLAIM_KEYSPACE, path_claim_key(record)),
     ]
+}
+
+/// The rows that find a record by its group and path.
+pub fn registry_index_entries(record: &MetadataRegistryRecord) -> [(KeySpace, Key, Value); 2] {
+    [group_updated_entry(record), path_claim_entry(record)]
+}
+
+fn group_updated_entry(record: &MetadataRegistryRecord) -> (KeySpace, Key, Value) {
+    let key = group_updated_key(record.group_id, record.updated_at_ms, record.document_id);
+    (GROUP_UPDATED_KEYSPACE, key, group_updated_value(record))
+}
+
+/// The index rows of `before` that no longer lead to the record once it is `after`.
+pub fn stale_index_deletes(
+    before: &MetadataRegistryRecord,
+    after: &MetadataRegistryRecord,
+) -> Vec<(KeySpace, Key)> {
+    let kept = registry_delete_entries(after);
+    let mut deletes = registry_delete_entries(before);
+    deletes.retain(|row| !kept.contains(row));
+    deletes
 }
 
 #[cfg(test)]

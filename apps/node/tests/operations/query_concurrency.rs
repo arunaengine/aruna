@@ -7,18 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::topology::init_logging;
-use aruna_clock::testing::poll_until;
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
-use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, GROUP_KEYSPACE, METADATA_INDEX_KEYSPACE, REALM_CONFIG_KEYSPACE,
-};
+use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE};
 use aruna_core::metadata::{
     ApplyRoCrateRequest, GraphLifecycleRecord, MetadataCrateRequest, MetadataEffect, MetadataEvent,
     MetadataGraphPolicy, MetadataQueryResults, MetadataRequestDurability,
 };
-use aruna_core::storage_entries::{graph_lifecycle_entry, metadata_registry_key};
+use aruna_core::storage_entries::{graph_lifecycle_entry, registry_write_entries};
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::{
@@ -159,13 +156,14 @@ fn registry_record(
     index: usize,
     graph_iri: Option<String>,
 ) -> MetadataRegistryRecord {
-    let document_id = Ulid::generate();
+    let named = graph_iri.and_then(|iri| MetadataRegistryRecord::graph_document(&iri));
+    let document_id = named.unwrap_or_else(Ulid::generate);
     MetadataRegistryRecord {
         realm_id: REALM,
         group_id,
         document_id,
         document_path: format!("datasets/doc-{index:05}"),
-        graph_iri: graph_iri.unwrap_or_else(|| MetadataRegistryRecord::graph_iri_for(document_id)),
+        graph_iri: MetadataRegistryRecord::graph_iri_for(document_id),
         public: true,
         permission_path: format!("/realm/g/{group_id}/meta/datasets/doc-{index:05}@{document_id}"),
         placement: PlacementRef::NIL,
@@ -182,16 +180,10 @@ async fn write_registry_records(
     records: &[MetadataRegistryRecord],
 ) -> Result<(), BoxError> {
     for chunk in records.chunks(512) {
-        let writes = chunk
-            .iter()
-            .map(|record| {
-                Ok((
-                    METADATA_INDEX_KEYSPACE,
-                    metadata_registry_key(record.group_id, record.document_id),
-                    postcard::to_allocvec(record)?.into(),
-                ))
-            })
-            .collect::<Result<Vec<_>, BoxError>>()?;
+        let mut writes = Vec::new();
+        for record in chunk {
+            writes.extend(registry_write_entries(record)?);
+        }
         match harness
             .storage
             .send_effect(Effect::Storage(StorageEffect::BatchWrite {
@@ -211,8 +203,12 @@ fn crate_name(index: usize) -> String {
     format!("needle-{index:04}")
 }
 
+fn bench_iri(index: usize) -> String {
+    MetadataRegistryRecord::graph_iri_for(Ulid::from_parts(index as u64 + 1, 7))
+}
+
 async fn create_crate_graph(harness: &TestHarness, index: usize) -> Result<String, BoxError> {
-    let graph_iri = format!("https://w3id.org/aruna/bench-{index:04}");
+    let graph_iri = bench_iri(index);
     create_crate(harness, &graph_iri, &crate_name(index)).await?;
     Ok(graph_iri)
 }
@@ -268,20 +264,10 @@ fn names_contain(names: &[String], index: usize) -> bool {
     names.iter().any(|name| name.contains(&marker))
 }
 
-async fn wait_for(
-    deadline: Duration,
-    mut condition: impl AsyncFnMut() -> Result<bool, BoxError>,
-) -> Result<bool, BoxError> {
-    let held = poll_until(deadline, async || match condition().await {
-        Ok(false) => None,
-        answer => Some(answer),
-    })
-    .await;
-    held.unwrap_or(Ok(false))
-}
-
+// The rows of the registry decide at the time of each query, so a new document shows in the next
+// one and a deleted one no longer does, though no cache was told of either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stale_cache_refreshes() -> Result<(), BoxError> {
+async fn query_follows_registry() -> Result<(), BoxError> {
     let harness = build_harness(None).await?;
     let initial_graphs = 12usize;
 
@@ -291,46 +277,33 @@ async fn stale_cache_refreshes() -> Result<(), BoxError> {
         records.push(registry_record(harness.group_id, index, Some(graph_iri)));
     }
     write_registry_records(&harness, &records).await?;
-
-    // Cold query blocks on the first fill and sees every graph.
     let names = query_names(&harness).await?;
     for index in 0..initial_graphs {
-        assert!(
-            names_contain(&names, index),
-            "missing graph {index} after cold fill"
-        );
+        assert!(names_contain(&names, index), "missing graph {index}");
     }
 
-    // A new graph lands in storage without touching the cache.
     let new_index = initial_graphs;
     let new_graph_iri = create_crate_graph(&harness, new_index).await?;
     let new_record = registry_record(harness.group_id, new_index, Some(new_graph_iri.clone()));
-    write_registry_records(&harness, std::slice::from_ref(&new_record)).await?;
-
-    harness
-        .context
-        .graph_handle
-        .as_ref()
-        .expect("graph")
-        .expire_caches();
-
-    // Stale serve: the query right after expiry must not block on a refill,
-    // so it still sees the old visible set.
-    let stale_names = query_names(&harness).await?;
+    let names = query_names(&harness).await?;
     assert!(
-        !names_contain(&stale_names, new_index),
-        "stale read unexpectedly observed the new graph"
+        !names_contain(&names, new_index),
+        "a graph without a record"
     );
+    write_registry_records(&harness, std::slice::from_ref(&new_record)).await?;
+    let limited = "SELECT ?name WHERE { ?s schema:name ?name } LIMIT 100";
+    let shown = async || -> Result<bool, BoxError> {
+        let query = LocalQueryOperation::new((REALM, None), None, limited.to_string());
+        match drive(query, &harness.context).await? {
+            MetadataQueryResults::Solutions(rows) => {
+                let name = crate_name(new_index);
+                Ok((rows.iter()).any(|row| row["name"].contains(&name)))
+            }
+            other => Err(format!("expected rows, got {other:?}").into()),
+        }
+    };
+    assert!(shown().await?, "the new document is found");
 
-    // The background refill converges to the new registry state.
-    let converged = wait_for(Duration::from_secs(10), async || {
-        Ok(names_contain(&query_names(&harness).await?, new_index))
-    })
-    .await?;
-    assert!(converged, "background refill never exposed the new graph");
-
-    // A lifecycle tombstone written to storage is picked up by the next
-    // background sweep without removing the registry record.
     let lifecycle = GraphLifecycleRecord::deleted(
         new_graph_iri,
         REALM,
@@ -339,35 +312,14 @@ async fn stale_cache_refreshes() -> Result<(), BoxError> {
         1,
     );
     let (key_space, key, value) = graph_lifecycle_entry(&lifecycle)?;
-    match harness
-        .storage
-        .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space,
-            key,
-            value,
-            txn_id: None,
-        }))
-        .await
-    {
-        Event::Storage(StorageEvent::WriteResult { .. }) => {}
-        other => return Err(format!("lifecycle write failed: {other:?}").into()),
-    }
-
-    harness
-        .context
-        .graph_handle
-        .as_ref()
-        .expect("graph")
-        .expire_caches();
-    // The stale read must not block on the sweep; lazy per-graph visibility reads the lifecycle
-    // state at evaluation time.
-    let _ = query_names(&harness).await?;
-    let converged = wait_for(Duration::from_secs(10), async || {
-        Ok(!names_contain(&query_names(&harness).await?, new_index))
-    })
-    .await?;
-    assert!(converged, "background sweep never hid the tombstoned graph");
-
+    write_value(&harness, key_space, key, value).await?;
+    // The answer from before the deletion is kept until the node is told of a change.
+    let changed = MetadataEffect::UncacheRecord {
+        document_id: new_record.document_id,
+    };
+    let graph = harness.context.graph_handle.as_ref().expect("graph");
+    graph.run(changed).await;
+    assert!(!shown().await?, "the deleted document is hidden");
     Ok(())
 }
 
@@ -611,9 +563,7 @@ async fn replay_crate(harness: &TestHarness, graph_iri: &str, name: &str) -> Res
 async fn query_cache_invalidates() -> Result<(), BoxError> {
     // Replaying a durable write invalidates cached results through the apply counter.
     let harness = build_harness(None).await?;
-    let graphs = [0usize, 1]
-        .map(|index| format!("https://w3id.org/aruna/bench-{index:04}"))
-        .to_vec();
+    let graphs = [0usize, 1].map(bench_iri).to_vec();
     let records = graphs
         .iter()
         .enumerate()
@@ -789,8 +739,7 @@ async fn lazy_matches_eager() -> Result<(), BoxError> {
     assert!(outsider_hits.contains(&public_record.graph_iri));
     assert!(!outsider_hits.contains(&private_record.graph_iri));
 
-    // A doc created after the snapshot fill becomes visible through the
-    // incremental registry upsert without waiting for a refill.
+    // A document created later shows at once, though the same query was answered before.
     let late_record = visibility_record(group_id, "datasets/probe-late", true);
     create_crate(&harness, &late_record.graph_iri, "probe late").await?;
     write_registry_records(&harness, std::slice::from_ref(&late_record)).await?;
@@ -934,7 +883,7 @@ async fn concurrent_mutation_profile() -> Result<(), BoxError> {
             let mut round = 0usize;
             while !stop.load(Ordering::Relaxed) {
                 let graph_iri =
-                    format!("https://w3id.org/aruna/bench-{:04}", writer % real_graphs);
+                    bench_iri(writer % real_graphs);
                 let name = format!("load-{writer}-{round}");
                 let file = serde_json::json!({
                     "@id": format!("{name}.dat"), "@type": "File", "name": name, "keywords": keywords

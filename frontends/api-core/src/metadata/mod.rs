@@ -27,7 +27,9 @@ use aruna_ops_data::metadata::api::MetadataApiError;
 use aruna_ops_data::metadata::api::fanout_types::{MetadataFanoutStats, forwarded_bearer};
 use aruna_ops_data::metadata::api::find_record::FindRecordOperation;
 use aruna_ops_data::metadata::api::list::ListVisibleOperation;
-use aruna_ops_data::metadata::api::list_types::{ListVisibleRequest, MetadataListOrder};
+use aruna_ops_data::metadata::api::list_types::{
+    ListVisibleRequest, MetadataListOrder, encode_cursor, parse_cursor,
+};
 use aruna_ops_data::metadata::api::read_types::{
     ApiQueryMode, MetadataReferenceEntry, MetadataReferencesExecution,
 };
@@ -232,11 +234,15 @@ pub async fn run_document_list(
     let include = parse_include_flags(query.include.as_deref())?;
     let order = parse_metadata_order(query.order.as_deref())?;
     let ctx = state.get_ctx();
+    let after = (query.cursor.as_deref())
+        .map(|cursor| parse_cursor(order, cursor).ok_or(ServerError::BadRequest))
+        .transpose()?;
     let request = ListVisibleRequest {
         group_id,
         path_prefix: query.path_prefix,
         include_summary: include.summary,
         limit: query.limit,
+        after,
         offset: query.offset,
         order,
         auth,
@@ -262,6 +268,7 @@ pub async fn run_document_list(
         offset: result.offset,
         total_returned: result.total_returned,
         total_estimate: result.total_estimate,
+        next_cursor: result.next.map(|place| encode_cursor(order, place)),
         complete: result.complete,
     })
 }

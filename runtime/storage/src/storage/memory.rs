@@ -187,6 +187,15 @@ impl MemoryStore {
         self.0.lock().database.clone()
     }
 
+    /// The latest committed values of these rows, which this store keeps beside its database.
+    pub(super) fn stored_rows(&self, reads: &[(&'static str, ByteView)]) -> Vec<Option<ByteView>> {
+        let state = self.0.lock();
+        let latest = state.rows.sequence;
+        let rows = reads.iter();
+        rows.map(|(key_space, key)| state.rows.get(key_space, key, latest))
+            .collect()
+    }
+
     /// Opens a write transaction that commits together with `txn` and ends `part`.
     pub(super) fn attach(
         &self,
@@ -576,8 +585,9 @@ impl State {
         };
         let bounds = byte_bounds(bounds);
         let snapshot = self.mark(txn_id, key_space, &bounds)?;
+        let backwards = matches!(start, Some(IterStart::Before(_)));
         collect_page(
-            self.scan(txn_id, key_space, snapshot, &bounds, false),
+            self.scan(txn_id, key_space, snapshot, &bounds, backwards),
             limit,
             |row| row,
         )
@@ -792,10 +802,14 @@ impl State {
         start: Option<&IterStart>,
         limit: usize,
     ) -> Result<PageResult, StorageError> {
+        let backwards = matches!(start, Some(IterStart::Before(_)));
+        if backwards && is_source(key_space) {
+            return Err(StorageError::InvalidEffect);
+        }
         let page = match page_bounds(prefix, start) {
             Some(bounds) => {
                 let bounds = byte_bounds(bounds);
-                let rows = self.rows.scan(key_space, snapshot, None, &bounds, false);
+                let rows = (self.rows).scan(key_space, snapshot, None, &bounds, backwards);
                 collect_page(rows, limit, |row| row)?
             }
             None => (Vec::new(), None),

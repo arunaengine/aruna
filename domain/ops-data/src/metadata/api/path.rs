@@ -13,7 +13,6 @@ use aruna_core::structured_id::StructuredId;
 
 use super::access::{ReadAccess, ReadAccessOperation};
 use super::fanout_types::{MetadataFanoutOperation, MetadataFanoutScope};
-use super::list::{CandidateScan, CandidatesOperation};
 use super::node_fanout::{
     FanoutParts, NodeAsk, NodeCalls, NodeFanoutOperation, NodePart, child_part, peer_answer,
     peer_request,
@@ -26,6 +25,8 @@ use super::{
     RealmConfigDocument, RealmId, meta_bucket_subject, select_top_peers,
 };
 use crate::metadata::create_document::resolve_metadata_id;
+use crate::metadata::live_records::LiveRecordsError;
+use crate::metadata::path_claims::PathClaimsOperation;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::forward::fetch::{
     Answer, Budget, FetchError, Fetched, HolderFetchOperation, HolderRecord,
@@ -320,20 +321,19 @@ impl Operation for LocalPathOperation {
     type Error = MetadataApiError;
 
     fn first(&mut self) -> Result<Next<Candidates>, MetadataApiError> {
-        let scan = CandidateScan::Claims {
-            realm_id: self.realm_id,
-        };
-        let claims = CandidatesOperation::new(Some(self.group_id), scan);
+        let claims = PathClaimsOperation::new(self.group_id, &self.document_path);
         Ok(Next::Call(IoCall::child(claims)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Candidates>, MetadataApiError> {
         match self.stage {
             LocalStage::Claims => {
-                let mut records =
-                    result.child::<Vec<MetadataRegistryRecord>, MetadataApiError>()??;
+                let records =
+                    result.child::<Option<Vec<MetadataRegistryRecord>>, LiveRecordsError>()??;
+                // Without all claims the winner could be missing, so another holder has to tell.
+                let mut records = records.ok_or(MetadataApiError::ServiceUnavailable)?;
                 records.retain(|record| {
-                    record.document_path == self.document_path
+                    record.realm_id == self.realm_id
                         && (self.shards.as_ref())
                             .is_none_or(|shards| shards.contains(&record.placement))
                 });
@@ -517,12 +517,8 @@ mod call_tests {
     fn local_keeps_claims() {
         let mut local = LocalPathOperation::new(realm(), (group(), "datasets/a"), None, None);
         assert!(matches!(local.first(), Ok(Next::Call(IoCall::Child(_)))));
-        let claims = vec![
-            record(2, "datasets/a"),
-            record(1, "datasets/a"),
-            record(3, "datasets/b"),
-        ];
-        let turn = local.next(child(Ok::<_, MetadataApiError>(claims)));
+        let claims = vec![record(2, "datasets/a"), record(1, "datasets/a")];
+        let turn = local.next(child(Ok::<_, LiveRecordsError>(Some(claims))));
         assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
         let kept = [record(2, "datasets/a"), record(1, "datasets/a")];
         let access = access_for(&kept, None);
@@ -542,6 +538,18 @@ mod call_tests {
                 .iter()
                 .all(|candidate| candidate.record.is_some())
         );
+    }
+
+    // Claims that are not all there could hide the winner, so another holder has to answer.
+    #[test]
+    fn missing_claims_refuse() {
+        let mut local = LocalPathOperation::new(realm(), (group(), "datasets/a"), None, None);
+        local.first().unwrap();
+        let none = child(Ok::<Option<Vec<MetadataRegistryRecord>>, LiveRecordsError>(
+            None,
+        ));
+        let refused = Err(MetadataApiError::ServiceUnavailable);
+        assert_eq!(local.next(none), refused);
     }
 
     #[test]
@@ -599,7 +607,7 @@ mod call_tests {
         local.first().unwrap();
         let claims = vec![record(1, "datasets/a")];
         local
-            .next(child(Ok::<_, MetadataApiError>(claims)))
+            .next(child(Ok::<_, LiveRecordsError>(Some(claims))))
             .unwrap();
         assert!(local.records.is_empty());
     }

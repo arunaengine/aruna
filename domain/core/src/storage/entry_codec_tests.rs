@@ -9,10 +9,11 @@ use ulid::Ulid;
 use super::{
     conflict_write_entries, graph_revision_change, iri_object_prefix, iri_reference_document,
     iri_reference_entry, iri_reference_key, iri_reference_prefix, metadata_document_key,
-    metadata_registry_key, reducer_conflict_key, reducer_conflict_prefix, reducer_state_entry,
-    reducer_state_key, registry_write_entries, shard_manifest_entry, shard_manifest_key,
+    metadata_registry_key, parse_group_updated, parse_path_claim, parse_updated_value,
+    reducer_conflict_key, reducer_conflict_prefix, reducer_state_entry, reducer_state_key,
+    registry_delete_entries, registry_write_entries, shard_manifest_entry, shard_manifest_key,
     shard_manifest_prefix, stale_conflict_deletes, sync_conflict_entry, sync_conflict_key,
-    sync_revision_entry, sync_revision_key, updated_index_key,
+    sync_revision_entry, sync_revision_key,
 };
 use crate::admin_documents::{AdminDocumentClock, AdminDocumentDot, AdminDocumentTarget};
 use crate::document::ShardManifestEntry;
@@ -22,8 +23,8 @@ use crate::document::{
 use crate::id::NodeId;
 use crate::keyspaces::{
     DOCUMENT_CONFLICT_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_STATE_KEYSPACE,
-    IRI_INDEX_KEYSPACE, METADATA_INDEX_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_CONFLICT_KEYSPACE,
-    SYNC_REVISION_KEYSPACE, UPDATED_INDEX_KEYSPACE,
+    GROUP_UPDATED_KEYSPACE, IRI_INDEX_KEYSPACE, METADATA_INDEX_KEYSPACE, PATH_CLAIM_KEYSPACE,
+    SHARD_MANIFEST_KEYSPACE, SYNC_CONFLICT_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use crate::metadata::{GraphLifecycleRecord, IriIndexRecord};
 use crate::reducer::{AdminAttributeVersion, AdminConflict, AdminDocumentState};
@@ -540,18 +541,29 @@ fn registry_bytes_reused() {
         vec![
             METADATA_INDEX_KEYSPACE,
             DOCUMENT_INDEX_KEYSPACE,
-            UPDATED_INDEX_KEYSPACE,
+            GROUP_UPDATED_KEYSPACE,
+            PATH_CLAIM_KEYSPACE,
         ]
     );
     let registry_key = metadata_registry_key(record.group_id, record.document_id);
     assert_eq!(entries[0].1, registry_key);
     assert_eq!(entries[1].1, metadata_document_key(record.document_id));
+    let place = (record.group_id, record.updated_at_ms, record.document_id);
+    assert_eq!(parse_group_updated(&entries[2].1).unwrap(), place);
     assert_eq!(
-        entries[2].1,
-        updated_index_key(record.updated_at_ms, record.document_id)
+        parse_updated_value(&entries[2].2).unwrap(),
+        (record.public, record.placement)
     );
+    let claim = parse_path_claim((&entries[3].1, &entries[3].2)).unwrap();
+    assert_eq!(claim.document_path, record.document_path);
+    assert_eq!(claim.document_id, record.document_id);
+    assert_eq!(claim.event_id, record.establishing_event_id);
     assert_eq!(entries[0].2.as_ref(), encoded.as_slice());
     assert_eq!(entries[1].2, entries[0].2);
     assert_eq!(entries[0].2.as_ref(), entries[1].2.as_ref());
-    assert!(entries[2].2.is_empty());
+    let deleted: Vec<_> = entries
+        .into_iter()
+        .map(|(space, key, _)| (space, key))
+        .collect();
+    assert_eq!(registry_delete_entries(&record), deleted);
 }

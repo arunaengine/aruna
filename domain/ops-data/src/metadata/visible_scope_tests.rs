@@ -1,4 +1,4 @@
-//! Drives the deleted-graph sweep and the read scope through their answers without I/O.
+//! Drives the read scope and its recheck through their answers without I/O.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -7,7 +7,6 @@ use crate::metadata::api::access::tests::{access_for, realm};
 use crate::tests::calls::{child, runs_child};
 use aruna_core::events::Event;
 use aruna_core::structs::placement::record::PlacementRef;
-use aruna_core::types::Value;
 use ulid::Ulid;
 
 pub(crate) fn record(seed: u64) -> MetadataRegistryRecord {
@@ -33,32 +32,6 @@ pub(crate) fn answer(event: MetadataEvent) -> IoResult {
     IoResult::Event(Box::new(Event::Metadata(event)))
 }
 
-fn tombstone(record: &MetadataRegistryRecord) -> (Key, Value) {
-    let lifecycle = GraphLifecycleRecord::deleted(
-        record.graph_iri.clone(),
-        record.realm_id,
-        record.group_id,
-        record.document_id,
-        1,
-    );
-    (
-        Key::from(vec![1]),
-        Value::from(postcard::to_allocvec(&lifecycle).unwrap()),
-    )
-}
-
-#[test]
-fn sweep_collects_deleted() {
-    let mut sweep = DeletedGraphsOperation::new();
-    assert!(matches!(sweep.first(), Ok(Next::Call(IoCall::Page { .. }))));
-    let page = IoResult::Page {
-        rows: vec![tombstone(&record(1))],
-        next: None,
-    };
-    let deleted = HashSet::from([record(1).graph_iri]);
-    assert_eq!(sweep.next(page), Ok(Next::Done((deleted, 1))));
-}
-
 #[test]
 fn scope_drops_deleted() {
     let records = [record(1), record(2), record(3)];
@@ -69,30 +42,10 @@ fn scope_drops_deleted() {
         (Some(filter.as_slice()), None),
         None,
     );
-    let generation = Effect::Metadata(MetadataEffect::CacheGeneration);
-    assert_eq!(
-        scope.first(),
-        Ok(Next::Call(IoCall::Effect(Box::new(generation))))
-    );
-    let swept = scope.next(answer(MetadataEvent::CacheGeneration { generation: 3 }));
-    assert!(runs_child(swept));
-    let deleted = HashSet::from([records[0].graph_iri.clone()]);
-    let refresh = MetadataEffect::RefreshLifecycle {
-        lifecycle: vec![
-            (records[0].graph_iri.clone(), true),
-            (records[1].graph_iri.clone(), false),
-        ],
-        generation: 3,
-    };
-    let refreshed = scope.next(child(Ok::<_, MetadataError>((deleted, 1u64))));
-    assert_eq!(
-        refreshed,
-        Ok(Next::Call(IoCall::Effect(Box::new(Effect::Metadata(
-            refresh
-        )))))
-    );
-    let stored = answer(MetadataEvent::RegistryStored { accepted: true });
-    assert!(runs_child(scope.next(stored)));
+    let live = LiveRecordsOperation::new(records[..2].to_vec(), None);
+    assert_eq!(scope.first(), Ok(Next::Call(IoCall::child(live))));
+    let live = Ok::<_, LiveRecordsError>(vec![records[1].clone()]);
+    assert!(runs_child(scope.next(child(live))));
     let access = access_for(&records[..2], None);
     let visible = scope.next(child(Ok::<_, MetadataApiError>(access)));
     let expected = VisibleRecords {

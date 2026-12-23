@@ -312,14 +312,14 @@ mod pure_tests {
     use super::*;
     use aruna_core::document::{DocumentChange, DocumentChangeKind};
     use aruna_core::keyspaces::DOCUMENT_INDEX_KEYSPACE;
+    use aruna_core::keyspaces::GROUP_UPDATED_KEYSPACE;
     use aruna_core::keyspaces::METADATA_INDEX_KEYSPACE;
     use aruna_core::keyspaces::{
-        SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
-        UPDATED_INDEX_KEYSPACE,
+        PATH_CLAIM_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
     };
     use aruna_core::metadata::MetadataEventPayload;
     use aruna_core::storage_entries::{
-        metadata_registry_key, shard_manifest_key, updated_index_key,
+        metadata_registry_key, registry_index_entries, shard_manifest_key,
     };
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::placement::record::PlacementRef;
@@ -450,14 +450,15 @@ mod pure_tests {
         let writes = batch_entries(&record, &audit, audit_id, &outbox)?;
         let registry_key = metadata_registry_key(record.group_id, record.document_id);
         let document_key = metadata_document_key(record.document_id);
-        let updated_key = updated_index_key(record.updated_at_ms, record.document_id);
+        let [(_, group_key, _), (_, claim_key, _)] = registry_index_entries(&record);
         let audit_key = metadata_audit_key(record.group_id, record.document_id, audit_id);
         let outbox_row_key = outbox_key(&outbox);
         let manifest_key = shard_manifest_key(&outbox.placement, &outbox.target);
         let expected = vec![
             (METADATA_INDEX_KEYSPACE, registry_key),
             (DOCUMENT_INDEX_KEYSPACE, document_key),
-            (UPDATED_INDEX_KEYSPACE, updated_key),
+            (GROUP_UPDATED_KEYSPACE, group_key),
+            (PATH_CLAIM_KEYSPACE, claim_key),
             (METADATA_AUDIT_KEYSPACE, audit_key),
             (SYNC_OUTBOX_KEYSPACE, outbox_row_key),
             (SHARD_MANIFEST_KEYSPACE, manifest_key),
@@ -496,12 +497,13 @@ mod pure_tests {
         let writes = batch_entries(&record, &audit, audit_id, &delete)?;
         let registry_key = metadata_registry_key(record.group_id, record.document_id);
         let document_key = metadata_document_key(record.document_id);
-        let updated_key = updated_index_key(record.updated_at_ms, record.document_id);
+        let [(_, group_key, _), (_, claim_key, _)] = registry_index_entries(&record);
         let audit_key = metadata_audit_key(record.group_id, record.document_id, audit_id);
         let expected = vec![
             (METADATA_INDEX_KEYSPACE, registry_key),
             (DOCUMENT_INDEX_KEYSPACE, document_key),
-            (UPDATED_INDEX_KEYSPACE, updated_key),
+            (GROUP_UPDATED_KEYSPACE, group_key),
+            (PATH_CLAIM_KEYSPACE, claim_key),
             (METADATA_AUDIT_KEYSPACE, audit_key),
             (SYNC_OUTBOX_KEYSPACE, outbox_key(&delete)),
         ];

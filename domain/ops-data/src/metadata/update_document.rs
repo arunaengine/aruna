@@ -23,7 +23,7 @@ use aruna_core::plugin_runs::{SourceEvent, SourceKind, audited_entries};
 use aruna_core::storage_entries::{
     commit_message_entry, create_event_key, document_event_key, event_log_prefix,
     logged_event_reads, logged_event_value, metadata_actor_entry, metadata_actor_key,
-    metadata_registry_key, profile_validation_entry, shard_revision_entry,
+    metadata_registry_key, profile_validation_entry, shard_revision_entry, stale_index_deletes,
 };
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -490,6 +490,8 @@ enum CommitStage {
     History,
     /// Writing the event, its projection work and the sidecars.
     Write,
+    /// Deleting the index rows of the record before.
+    Stale,
 }
 
 impl Operation for UpdateCommitOperation {
@@ -518,6 +520,14 @@ impl Operation for UpdateCommitOperation {
             CommitStage::Sidecars => self.sidecars_read(result),
             CommitStage::History => self.history_read(result),
             CommitStage::Write => {
+                result.done()?;
+                let record = &self.update_event()?.record;
+                let stale = self.stored.as_ref();
+                let stale = stale.map(|stored| stale_index_deletes(stored, record));
+                self.stage = CommitStage::Stale;
+                Ok(Next::Call(IoCall::Delete(stale.unwrap_or_default())))
+            }
+            CommitStage::Stale => {
                 result.done()?;
                 Ok(Next::Done(self.update_event()?.record.clone()))
             }

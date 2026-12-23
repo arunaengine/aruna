@@ -8,9 +8,7 @@ use aruna_core::errors::StorageError;
 use aruna_core::keyspaces::{
     DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
 };
-use aruna_core::metadata::{
-    GraphLifecycleRecord, MetadataLifecycleRecord, REGISTRY_CANDIDATE_LIMIT,
-};
+use aruna_core::metadata::{GraphLifecycleRecord, MetadataLifecycleRecord};
 use aruna_core::operation::Operation;
 use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{
@@ -23,8 +21,6 @@ use ulid::Ulid;
 
 #[derive(Debug, Error, PartialEq)]
 pub enum LiveRecordsError {
-    #[error("metadata candidate limit exceeded")]
-    TooMany,
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error("{0}")]
@@ -92,9 +88,6 @@ impl Operation for LiveRecordsOperation {
     type Error = LiveRecordsError;
 
     fn first(&mut self) -> Result<Next<Self::Output>, LiveRecordsError> {
-        if self.records.len() > REGISTRY_CANDIDATE_LIMIT {
-            return Err(LiveRecordsError::TooMany);
-        }
         if self.records.is_empty() {
             return Ok(Next::Done(Vec::new()));
         }
@@ -239,7 +232,7 @@ fn document_lifecycle_deleted(
 #[cfg(test)]
 mod call_tests {
     use super::*;
-    use crate::metadata::timestamp_sweep::state_machine_tests::{document, record_bytes};
+    use crate::tests::metadata::{document, record_bytes};
     use aruna_core::events::{Event, StorageEvent};
     use aruna_core::metadata::MetadataDeleteRecord;
 
@@ -331,13 +324,9 @@ mod call_tests {
     }
 
     #[test]
-    fn empty_and_capped() {
-        // No records need no read; more than the candidate limit refuse before reading.
+    fn empty_reads_nothing() {
         let mut empty = LiveRecordsOperation::new(Vec::new(), None);
         assert_eq!(empty.first(), Ok(Next::Done(Vec::new())));
-        let mut capped =
-            LiveRecordsOperation::new(vec![record(1); REGISTRY_CANDIDATE_LIMIT + 1], None);
-        assert_eq!(capped.first(), Err(LiveRecordsError::TooMany));
     }
 
     #[test]

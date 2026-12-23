@@ -114,6 +114,50 @@ async fn read_bounds(kind: DatabaseKind) {
 }
 
 #[tokio::test]
+async fn pages_run_backwards() {
+    every_kind(read_backwards).await;
+}
+
+async fn read_backwards(kind: DatabaseKind) {
+    let dir = tempdir().unwrap();
+    let handle = open_kind(kind, dir.path());
+    put(&handle, &["a", "pa", "pb", "pc", "pd", "q"], None).await;
+    let transaction = start_write_transaction(&handle).await;
+    put(&handle, &["pbb"], Some(transaction)).await;
+    let page = async |before: &str, prefix: Option<&str>, txn_id| {
+        let scan = StorageEffect::Iter {
+            key_space: SPACE,
+            prefix: prefix.map(key),
+            start: Some(IterStart::Before(key(before))),
+            limit: 2,
+            txn_id,
+        };
+        let event = handle.send_storage_effect(scan).await;
+        let Event::Storage(StorageEvent::IterResult {
+            values,
+            next_start_after,
+        }) = event
+        else {
+            panic!("unexpected storage event: {event:?}");
+        };
+        let text = |bytes: &ByteView| String::from_utf8(bytes.to_vec()).unwrap();
+        let keys: Vec<_> = values.iter().map(|(key, _)| text(key)).collect();
+        (keys.join(" "), next_start_after.as_ref().map(text))
+    };
+    let next = |key: &str| Some(key.to_string());
+    // A start behind the prefix begins at its last row, one before it finds nothing.
+    let last = page("z", Some("p"), None).await;
+    assert_eq!(last, ("pd pc".to_string(), next("pc")));
+    let first = page("pc", Some("p"), None).await;
+    assert_eq!(first, ("pb pa".to_string(), None));
+    assert_eq!(page("b", Some("p"), None).await, (String::new(), None));
+    assert_eq!(page("pa", None, None).await, ("a".to_string(), None));
+    // A transaction sees its own rows in their place.
+    let own = page("pc", Some("p"), Some(transaction)).await;
+    assert_eq!(own, ("pbb pb".to_string(), next("pb")));
+}
+
+#[tokio::test]
 async fn stops_at_budgets() {
     every_kind(read_budgets).await;
 }

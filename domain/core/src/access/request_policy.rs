@@ -203,6 +203,8 @@ pub struct CompiledPolicy {
 /// references.
 pub struct CompiledPolicySet {
     policies: Vec<CompiledPolicy>,
+    /// The [`policy_set_hash`] of the set, or `None` when it has no enabled policy.
+    pub hash: Option<[u8; 32]>,
     pub needs_body: bool,
     pub needs_params: bool,
     /// Whether an enabled policy reads `request`, the session of the caller.
@@ -361,8 +363,10 @@ impl CompiledPolicySet {
                 program,
             });
         }
+        let enabled = policies.iter().any(|policy| policy.enabled);
         Ok(Self {
             policies: compiled,
+            hash: enabled.then(|| policy_set_hash(policies)),
             needs_body,
             needs_params,
             needs_session,

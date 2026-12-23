@@ -98,16 +98,14 @@ pub(crate) fn effect_needs_flush(effect: &MetadataEffect) -> bool {
         | MetadataEffect::CacheGeneration
         | MetadataEffect::CacheRecords { .. }
         | MetadataEffect::UncacheRecord { .. }
-        | MetadataEffect::CachedGroup { .. }
         | MetadataEffect::QueryCacheGet { .. }
         | MetadataEffect::QueryCachePut { .. }
         | MetadataEffect::QueryCacheStamp
         | MetadataEffect::DeletionMark { .. }
         | MetadataEffect::MarkDeletion { .. }
         | MetadataEffect::ForgetGraph { .. }
-        | MetadataEffect::RegistrySnapshot
-        | MetadataEffect::StoreRegistry { .. }
-        | MetadataEffect::RefreshLifecycle { .. }
+        | MetadataEffect::RecordCounts
+        | MetadataEffect::KeepCounts { .. }
         | MetadataEffect::QueryScope { .. }
         | MetadataEffect::SearchScope { .. }
         | MetadataEffect::DescribeHits { .. } => false,

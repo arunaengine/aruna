@@ -10,7 +10,7 @@ use aruna_core::handle::Handle;
 use aruna_core::metadata::{MetadataBatchSource, MetadataEventPayload, MetadataLifecycleRecord};
 use aruna_core::plugin_runs::{JOURNAL_ROW, PENDING_ROW};
 use aruna_core::storage_entries::{
-    commit_message_entry, create_event_entry, pending_projection_key,
+    commit_message_entry, create_event_entry, pending_projection_key, registry_index_entries,
 };
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::persistent_id::PersistentIdRevision;
@@ -51,6 +51,7 @@ async fn transactional_projection_write(
     fence: &WriteFence,
 ) -> Result<(), MetadataProjectionError> {
     let commit = ProjectionCommitOperation {
+        deletes: Vec::new(),
         writes,
         graph_iris,
         held: Vec::new(),
@@ -768,6 +769,39 @@ async fn update_minds_aside() {
         let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, row).await;
         let row: MetadataRegistryRecord = postcard::from_bytes(&row.expect("a row")).unwrap();
         assert_eq!((row.public, row.last_event_id), (!aside, event.event_id));
+    }
+}
+
+// A document has one row in each index, whatever happened to it: an update takes the rows of the
+// entry before it away in the same commit, also when both come in one batch.
+#[tokio::test]
+async fn update_moves_rows() {
+    let create = create_event();
+    let later = |by: u64, path: &str| {
+        let mut event = create.clone();
+        event.event_id = Ulid::from_parts(create.event_id.timestamp_ms() + by, 1);
+        event.record.last_event_id = event.event_id;
+        event.record.updated_at_ms += by;
+        event.record.document_path = path.to_string();
+        event.payload = MetadataEventPayload::Checkpoint { snapshot: None };
+        event
+    };
+    let path = create.record.document_path.clone();
+    let events = [create.clone(), later(1, "moved/away"), later(2, &path)];
+    for size in 1..=events.len() {
+        let storage = MemoryStorage::open();
+        let context = test_context(storage.clone());
+        for batch in events.chunks(size) {
+            let project = ProjectEventsOperation::new(batch.to_vec(), Some(node(2)));
+            drive(project, &context).await.expect("the batch projects");
+        }
+        let expected = registry_index_entries(&events[2].record);
+        for (key_space, key, value) in expected {
+            let page =
+                aruna_storage::scan::iter_prefix_page(&storage, key_space, None, None, 10, None);
+            let (rows, _) = page.await.expect("the index is read");
+            assert_eq!(rows, vec![(key, value)], "{key_space} in batches of {size}");
+        }
     }
 }
 
@@ -1541,6 +1575,7 @@ fn skewed_event_deferred() {
 fn deleted_graph_conflicts() {
     let event = create_event();
     let mut commit = ProjectionCommitOperation {
+        deletes: Vec::new(),
         writes: aruna_core::storage_entries::registry_write_entries(&event.record).unwrap(),
         graph_iris: BTreeSet::from([event.record.graph_iri.clone()]),
         held: Vec::new(),

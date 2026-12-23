@@ -8,14 +8,9 @@ use std::time::{Duration, SystemTime};
 use aruna_core::errors::ConversionError;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{BLOB_VERSIONS_KEYSPACE, PENDING_PROJECTION_KEYSPACE};
+use aruna_core::keyspaces::BLOB_VERSIONS_KEYSPACE;
 use aruna_core::metadata::api::ReferenceNodeExecution;
-use aruna_core::metadata::{
-    MetadataError, MetadataEventRecord, MetadataQueryResults, MetadataSearchHit,
-};
-use aruna_core::storage_entries::{
-    logged_event_reads, logged_event_value, pending_projection_target,
-};
+use aruna_core::metadata::{MetadataError, MetadataQueryResults, MetadataSearchHit};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::path_claim::PathClaimRecord;
@@ -48,19 +43,17 @@ use super::search_cursor::{
     CursorEnvelopeError, MAX_PAGINATION_DEPTH, NodeSearchResult, SearchCursor, SearchWatermark,
     SignedCursor, paginate, query_fingerprint,
 };
-use crate::metadata::repository::LIST_METADATA_SIZE;
 use aruna_core::metadata::AuthToken;
 use aruna_core::metadata::protocol::{
     MetadataPathCandidate, MetadataPathResolution, MetadataPathWinner, MetadataReadError,
     MetadataTransportMessage,
 };
-use aruna_core::metadata::{MAX_RESULT_BYTES, QUERY_MAX_ROWS, REGISTRY_CANDIDATE_LIMIT};
+use aruna_core::metadata::{MAX_RESULT_BYTES, QUERY_MAX_ROWS};
 use aruna_core::placement::resolver::meta_bucket_subject;
 use aruna_core::placement::selector::{peer_rank, select_top_peers};
 use aruna_core::search::{
     BucketPage, BucketSearchHit, ObjectInventoryHit, ObjectKeyMatch, SearchNodePage,
 };
-use aruna_ops_identity::groups::list_groups::ListGroupOperation;
 
 pub(crate) mod access;
 mod bucket_page;
@@ -96,6 +89,7 @@ pub mod search;
 pub mod search_types;
 pub mod shard_count;
 pub mod shard_page;
+mod shown_count;
 pub(crate) mod title;
 
 use self::fanout_types::MetadataFanoutScope;

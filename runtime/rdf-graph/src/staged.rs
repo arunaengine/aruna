@@ -84,7 +84,6 @@ impl GraphHandle {
             let (txn, change, answers) = staged.map_err(|error| (failure, error))?;
             let part = Box::new(GraphPart {
                 change,
-                records: (!any_refused(&records, &answers)).then_some(records),
                 deleted: deleted_graphs(&answers),
                 visibility: inner.visibility.clone(),
                 applied,
@@ -129,8 +128,6 @@ impl GraphHandle {
 /// Craqle's part of a commit of the storage thread, with what the caches of this node show.
 struct GraphPart {
     change: StagedChange,
-    /// The rows the caller commits, unless only the database can tell.
-    records: Option<Vec<MetadataRegistryRecord>>,
     deleted: Vec<String>,
     visibility: Arc<VisibilityCache>,
     /// Ends the cached query results and the check of readers, however the transaction ends.
@@ -148,7 +145,6 @@ impl CommitPart for GraphPart {
     fn publish(self: Box<Self>) {
         let Self {
             change,
-            records,
             deleted,
             visibility,
             applied,
@@ -161,10 +157,7 @@ impl CommitPart for GraphPart {
             visibility.remove_graph(&graph_iri);
             visibility.store_lifecycle_deleted(graph_iri, true);
         }
-        match records {
-            Some(records) => visibility.upsert_at(&records, None),
-            None => visibility.forget_registry(),
-        }
+        visibility.records_changed();
         drop(applied);
         // The follow-up may commit, which the storage thread must not wait for. A closed store
         // leaves it to its next start.
@@ -241,15 +234,6 @@ fn deleted_graphs(answers: &[MetadataEvent]) -> Vec<String> {
         _ => None,
     });
     deleted.collect()
-}
-
-/// Whether the change of a document in `records` was refused, whose caller may leave out its row.
-fn any_refused(records: &[MetadataRegistryRecord], answers: &[MetadataEvent]) -> bool {
-    let mut refused = answers.iter().filter_map(|answer| match answer {
-        MetadataEvent::Error { graph_iri, .. } => graph_iri.as_ref(),
-        _ => None,
-    });
-    refused.any(|graph_iri| records.iter().any(|record| record.graph_iri == *graph_iri))
 }
 
 /// Stages every change, or fails for all of them when a part of one cannot be taken back.

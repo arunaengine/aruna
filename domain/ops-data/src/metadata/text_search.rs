@@ -4,11 +4,12 @@
 
 use std::collections::BTreeMap;
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::Effect;
+use aruna_core::metadata::graph_scope::{GraphScope, RecordCheck};
 use aruna_core::metadata::rank::SearchWatermark;
 use aruna_core::metadata::{
-    MetadataEffect, MetadataError, MetadataEvent, MetadataSearchHit, REGISTRY_CANDIDATE_LIMIT,
+    GRAPH_FILTER_LIMIT, MetadataEffect, MetadataError, MetadataEvent, MetadataSearchHit,
 };
 use aruna_core::operation::Operation;
 use aruna_core::placement::cover::ShardSet;
@@ -19,12 +20,16 @@ use aruna_core::types::GroupId;
 use tracing::{debug_span, field};
 use ulid::Ulid;
 
+use crate::metadata::api::MetadataApiError;
+use crate::metadata::api::access::{ReadAccess, ReadAccessOperation};
+use crate::metadata::document_groups::DocumentGroupsOperation;
 use crate::metadata::iri_index::{MetadataIriError, ReferenceLookupOperation, ReferenceMatches};
-use crate::metadata::registry_cache::{Registry, RegistryReadOperation, cache_answer};
+use crate::metadata::registry_cache::cache_answer;
 use crate::metadata::search_cursor::{SEARCH_DEPTH, compare_hits, tie_order};
 use crate::metadata::span_timing::ReadTiming;
 use crate::metadata::visible_scope::{
-    RECHECK_TRIES, ReadScopeOperation, RecheckScopeOperation, VisibleRecords, scope_moved,
+    RECHECK_TRIES, ReadScopeOperation, RecheckScopeOperation, VisibleRecords, found_records,
+    graph_records, scope_moved,
 };
 
 type Turn = Result<Next<Vec<MetadataSearchHit>>, MetadataError>;
@@ -48,7 +53,11 @@ fn unexpected(answer: &MetadataEvent) -> MetadataError {
 #[derive(Debug, PartialEq)]
 enum SearchStage {
     Stamp,
-    Registry,
+    /// The records of the graphs a filter names.
+    Records,
+    /// The groups with documents here, whose records the search checks.
+    Groups,
+    Access,
     References,
     Scope(Option<Matches>),
     Search,
@@ -57,8 +66,10 @@ enum SearchStage {
 }
 
 /// One text search over the local graphs a caller may read, ordered by score and narrowed by a
-/// filter. A reference filter with an empty query lists each matching subject in tie order. The
-/// search starts again when a document changed who may read it meanwhile.
+/// filter. Without a graph or reference filter the rights of the caller decide per graph the
+/// search touches, so it loads no list of them. A reference filter with an empty query lists each
+/// matching subject in tie order. The search starts again when a document changed who may read it
+/// meanwhile.
 #[derive(Debug, PartialEq)]
 pub struct LocalSearchOperation {
     realm_id: RealmId,
@@ -125,8 +136,9 @@ impl LocalSearchOperation {
         }
     }
 
-    fn realm_wide(&self) -> bool {
-        self.reference.is_none() && self.graph_iris.is_none() && self.group_id.is_none()
+    /// Whether the search checks each graph it touches instead of listing the graphs first.
+    fn checks_graphs(&self) -> bool {
+        self.reference.is_none() && self.graph_iris.is_none()
     }
 
     fn scope(&mut self, records: &[MetadataRegistryRecord], matches: Option<Matches>) -> Turn {
@@ -139,9 +151,7 @@ impl LocalSearchOperation {
 
     fn search(&mut self, visible: Vec<MetadataRegistryRecord>, matches: Option<Matches>) -> Turn {
         self.timing.lap("authorization_ms");
-        if !self.realm_wide() {
-            self.timing.note("authorized_graphs", visible.len() as u64);
-        }
+        self.timing.note("authorized_graphs", visible.len() as u64);
         if self.limit == 0 || visible.is_empty() {
             return Ok(Next::Done(Vec::new()));
         }
@@ -150,14 +160,35 @@ impl LocalSearchOperation {
             self.stage = SearchStage::Describe;
             return Ok(Next::Call(self.describe(&visible, &matches)));
         }
+        Ok(Next::Call(self.search_scope(GraphScope::Listed(visible))))
+    }
+
+    fn checked(&mut self, access: ReadAccess) -> Turn {
+        self.timing.lap("authorization_ms");
+        self.timing
+            .note("readable_groups", access.group_count() as u64);
+        if self.limit == 0 {
+            return Ok(Next::Done(Vec::new()));
+        }
+        let (group_id, shards) = (self.group_id, self.shards.clone());
+        let check = RecordCheck::new(move |record| {
+            group_id.is_none_or(|group_id| record.group_id == group_id)
+                && shards
+                    .as_ref()
+                    .is_none_or(|shards| shards.contains(&record.placement))
+                && access.shows(record)
+        });
+        Ok(Next::Call(self.search_scope(GraphScope::Checked(check))))
+    }
+
+    fn search_scope(&mut self, scope: GraphScope) -> IoCall {
         self.stage = SearchStage::Search;
-        Ok(Next::Call(graph_call(MetadataEffect::SearchScope {
-            records: visible,
+        graph_call(MetadataEffect::SearchScope {
+            scope,
             watermark: self.watermark.clone(),
-            exact: !self.realm_wide(),
             query: self.query.clone(),
             limit: self.limit,
-        })))
+        })
     }
 
     // Every listed subject scores the same, so the page is cut in tie order before describing.
@@ -200,7 +231,6 @@ impl Operation for LocalSearchOperation {
         self.timing.stamp(now_ms);
     }
 
-    // A reference filter names its candidates through the backlink index, never the registry.
     fn first(&mut self) -> Turn {
         self.timing.open(debug_span!(
             "metadata.search.local",
@@ -210,7 +240,7 @@ impl Operation for LocalSearchOperation {
             registry_records = field::Empty,
             authorized_graphs = field::Empty,
             readable_groups = field::Empty,
-            lazy = self.realm_wide(),
+            lazy = self.checks_graphs(),
             registry_ms = field::Empty,
             authorization_ms = field::Empty,
             craqle_search_ms = field::Empty,
@@ -218,10 +248,9 @@ impl Operation for LocalSearchOperation {
             result = field::Empty,
             hit_count = field::Empty,
         ));
-        if (self.graph_iris.as_ref()).is_some_and(|graphs| graphs.len() > REGISTRY_CANDIDATE_LIMIT)
-        {
+        if (self.graph_iris.as_ref()).is_some_and(|graphs| graphs.len() > GRAPH_FILTER_LIMIT) {
             return Err(MetadataError::Backend(
-                "metadata candidate limit exceeded".to_string(),
+                "too many graphs in the filter".to_string(),
             ));
         }
         Ok(Next::Call(graph_call(MetadataEffect::QueryCacheStamp)))
@@ -246,15 +275,25 @@ impl LocalSearchOperation {
             SearchStage::Stamp => match cache_answer(result)? {
                 MetadataEvent::QueryCacheEntry { stamp, .. } => {
                     self.since = stamp[1];
-                    Ok(Next::Call(self.candidates()))
+                    self.candidates()
                 }
                 other => Err(unexpected(&other)),
             },
-            SearchStage::Registry => {
-                let records = result.child::<Registry, MetadataError>()??;
+            SearchStage::Records => {
+                let records = found_records(result)?;
                 self.timing.lap("registry_ms");
                 self.timing.note("registry_records", records.len() as u64);
                 self.scope(&records, None)
+            }
+            SearchStage::Groups => {
+                let groups = result.child::<Vec<GroupId>, IoError>()??;
+                self.timing.lap("registry_ms");
+                Ok(Next::Call(self.access(groups)))
+            }
+            SearchStage::Access => {
+                let access = result.child::<ReadAccess, MetadataApiError>()?;
+                let access = access.map_err(|error| MetadataError::Backend(error.to_string()))?;
+                self.checked(access)
             }
             SearchStage::References => {
                 let found = result.child::<ReferenceMatches, MetadataIriError>()?;
@@ -265,10 +304,6 @@ impl LocalSearchOperation {
             }
             SearchStage::Scope(matches) => {
                 let visible = result.child::<VisibleRecords, MetadataError>()??;
-                if self.realm_wide() {
-                    self.timing
-                        .note("readable_groups", visible.readable_groups as u64);
-                }
                 match matches {
                     Some(matches) => self.scoped_batch(visible.records, matches),
                     None => self.search(visible.records, None),
@@ -280,39 +315,54 @@ impl LocalSearchOperation {
             },
             SearchStage::Recheck(hits) => match result.child::<bool, MetadataError>()?? {
                 true => Ok(Next::Done(hits)),
-                false if self.tries < RECHECK_TRIES => {
-                    self.tries += 1;
-                    self.stage = SearchStage::Stamp;
-                    Ok(Next::Call(graph_call(MetadataEffect::QueryCacheStamp)))
-                }
-                false => Err(scope_moved()),
+                false => self.moved(),
             },
             SearchStage::Search => match self.searched(result)? {
-                MetadataEvent::SearchResult { mut hits } => {
-                    // The realm-wide search answers in index order; the search cursor's
-                    // watermark needs the score-descending order instead.
-                    if self.realm_wide() {
-                        hits.sort_by(compare_hits);
-                    }
-                    self.recheck(hits)
+                // The graph store checked the records it asked for itself. It answers in index
+                // order; the search cursor's watermark needs the score-descending order instead.
+                MetadataEvent::SearchResult { mut hits } if self.checks_graphs() => {
+                    hits.sort_by(compare_hits);
+                    Ok(Next::Done(hits))
                 }
+                MetadataEvent::SearchResult { hits } => self.recheck(hits),
+                MetadataEvent::ScopeMoved => self.moved(),
                 other => Err(unexpected(&other)),
             },
         }
     }
 
     // The first read of the documents a search may cover.
-    fn candidates(&mut self) -> IoCall {
-        match &self.reference {
-            Some(reference) => {
-                self.stage = SearchStage::References;
-                lookup(reference, None)
-            }
-            None => {
-                self.stage = SearchStage::Registry;
-                IoCall::child(RegistryReadOperation::new())
-            }
+    fn candidates(&mut self) -> Turn {
+        if let Some(reference) = &self.reference {
+            self.stage = SearchStage::References;
+            return Ok(Next::Call(lookup(reference, None)));
         }
+        if let Some(graph_iris) = &self.graph_iris {
+            self.stage = SearchStage::Records;
+            return Ok(Next::Call(graph_records(graph_iris)?));
+        }
+        if let Some(group_id) = self.group_id {
+            return Ok(Next::Call(self.access(vec![group_id])));
+        }
+        self.stage = SearchStage::Groups;
+        let groups = DocumentGroupsOperation::new(self.realm_id);
+        Ok(Next::Call(IoCall::child(groups)))
+    }
+
+    fn access(&mut self, groups: Vec<GroupId>) -> IoCall {
+        self.stage = SearchStage::Access;
+        let auth = self.auth.clone();
+        IoCall::child(ReadAccessOperation::for_groups(self.realm_id, auth, groups))
+    }
+
+    /// Starts again after a document of the search changed its readers.
+    fn moved(&mut self) -> Turn {
+        if self.tries == RECHECK_TRIES {
+            return Err(scope_moved());
+        }
+        self.tries += 1;
+        self.stage = SearchStage::Stamp;
+        Ok(Next::Call(graph_call(MetadataEffect::QueryCacheStamp)))
     }
 
     fn recheck(&mut self, hits: Vec<MetadataSearchHit>) -> Turn {
