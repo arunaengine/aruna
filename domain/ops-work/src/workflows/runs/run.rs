@@ -1373,8 +1373,8 @@ impl Operation for FinalizeRunOperation {
     }
 }
 
-/// Adds holders to the run's delivery row. The end and the cancel of a run both finalize it, and
-/// each may have missed others.
+/// Adds holders to the run's delivery row and counts the miss. The end and the cancel of a run both
+/// finalize it, and each may have missed others, or the same ones with a newer copy.
 #[derive(Debug, PartialEq)]
 pub(super) struct OwePlan(pub(super) Ulid, pub(super) BTreeSet<NodeId>);
 
@@ -1387,9 +1387,10 @@ impl RowPlan for OwePlan {
         let stored = rows.read(RUN_DELIVERY_KEYSPACE, key.clone())?;
         // A row that does not read names no holder.
         let stored = stored.and_then(|row| decode_owed(&row).ok());
-        let mut owed = stored.unwrap_or_default();
+        let (misses, mut owed) = stored.unwrap_or_default();
         owed.extend(&self.1);
-        let row = (RUN_DELIVERY_KEYSPACE, key, encode_owed(&owed).into());
+        let owed = encode_owed(misses.wrapping_add(1), &owed).into();
+        let row = (RUN_DELIVERY_KEYSPACE, key, owed);
         Ok(Planned::changes((), Vec::new(), vec![row]))
     }
 }

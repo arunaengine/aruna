@@ -11,21 +11,23 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::protocol::{MetadataReadError, MetadataTransportMessage, decode_message};
 use aruna_core::operation::Operation;
-use aruna_core::row_plan::{PlanRows, Planned, RowPlan};
+use aruna_core::row_plan::{PlanOperation, PlanRows, Planned, RowPlan};
 use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use aruna_core::structs::execution::workflow::{
     StoredWorkflowLanguage, ToolRecord, WorkflowRecord, WorkflowVersionRecord, tool_key,
     version_key,
 };
 use aruna_core::structs::execution::workflow_run::{
-    ChunkKind, LogHead, ReplicatedWorkflow, RunState, WorkflowRunRecord, encode_owed, encode_page,
-    head_key, page_key, run_key,
+    ChunkKind, LogHead, ReplicatedWorkflow, RunState, WorkflowRunRecord, decode_owed, encode_owed,
+    encode_page, head_key, page_key, run_key,
 };
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::placement::transition::CandidatePlacementMap;
 use aruna_ops_identity::document_repository::GetConfigError;
 use aruna_runner::driver::drive;
+use aruna_runner::testing::read_value;
+use aruna_storage::storage::memory::MemoryStorage;
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage};
 use serde_json::json;
 use ulid::Ulid;
@@ -1250,17 +1252,43 @@ fn finalize_owes_copy() {
 fn owed_holders_join() {
     let run_id = Ulid::from_parts(4, 4);
     let [first, second] = [7, 8].map(aruna_ops_identity::testing::node);
-    let row = |peers| ByteView::from(encode_owed(&peers));
+    let row = |misses, peers| ByteView::from(encode_owed(misses, &peers));
     let place = (RUN_DELIVERY_KEYSPACE, run_key(run_id));
     for (stored, owed) in [
-        (None, BTreeSet::from([second])),
-        (Some(row([first].into())), BTreeSet::from([first, second])),
+        (None, row(1, BTreeSet::from([second]))),
+        (Some(row(1, [first].into())), row(2, [first, second].into())),
     ] {
         let mut rows = PlanRows::with_rows([(place.clone(), stored)], 1);
         let planned = OwePlan(run_id, [second].into()).plan(&mut rows).unwrap();
-        let write = (place.0, place.1.clone(), row(owed));
+        let write = (place.0, place.1.clone(), owed);
         assert_eq!(planned, Planned::changes((), Vec::new(), vec![write]));
     }
+}
+
+// A finalize that misses the same holder again, while a resend sends it the copy of before, still
+// owes it the newer one.
+#[tokio::test]
+async fn repeated_miss_kept() {
+    let context = aruna_runner::testing::test_context(MemoryStorage::open());
+    let run_id = Ulid::from_parts(4, 4);
+    let away = BTreeSet::from([aruna_ops_identity::testing::node(7)]);
+    let missed = || PlanOperation::new(OwePlan(run_id, away.clone()));
+    let stored = async || {
+        let key = run_key(run_id).to_vec();
+        read_value(&context.storage_handle, RUN_DELIVERY_KEYSPACE, key).await
+    };
+    drive(missed(), &context).await.unwrap();
+    let seen = stored().await.unwrap();
+    drive(missed(), &context).await.unwrap();
+    let settle = SettleRowsOperation::new(vec![SettledRow {
+        space: RUN_DELIVERY_KEYSPACE,
+        key: run_key(run_id),
+        seen,
+        write: None,
+    }]);
+    drive(settle, &context).await.unwrap();
+    let left = stored().await.expect("the newer copy is still owed");
+    assert_eq!(decode_owed(&left).unwrap(), (2, away));
 }
 
 // The prune pass sends each owed copy again: a row keeps only the holders that still lack it and
@@ -1275,7 +1303,7 @@ fn resends_owed_copies() {
         aruna_core::structs::identity::realm::RealmId([5; 32]),
     );
     let runs: Vec<Ulid> = (1..=6).map(|run| Ulid::from_parts(run, 0)).collect();
-    let owed = |peers: Vec<NodeId>| ByteView::from(encode_owed(&peers.into_iter().collect()));
+    let owed = |peers: Vec<NodeId>| ByteView::from(encode_owed(2, &peers.into_iter().collect()));
     let lacking = [
         vec![away, took],
         vec![away],
