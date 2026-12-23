@@ -67,6 +67,7 @@ fn small_handle(capacity: usize) -> (StorageHandle, super::handle::StorageReceiv
         cache: None,
         staged: None,
         memory: None,
+        origin: std::sync::Arc::default(),
     };
     (handle, super::handle::StorageReceivers { foreground, bulk })
 }
@@ -600,6 +601,7 @@ fn worker_exit_latches() {
         cache: _,
         staged: _,
         memory: _,
+        origin: _,
     } = handle;
 
     assert!(!metrics.channel_closed.load(Ordering::Relaxed));

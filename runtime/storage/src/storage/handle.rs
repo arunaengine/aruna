@@ -116,6 +116,9 @@ pub struct StorageHandle {
     /// The in-memory store that answers effects in place of the worker, in tests.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(super) memory: Option<Arc<super::memory::MemoryStore>>,
+    /// The handle a test proxy stands for, whose database and transactions backends use.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(super) origin: Arc<Mutex<Option<StorageHandle>>>,
 }
 
 /// The opened node database behind a `Send + Sync` object, so the auto trait proofs of handle
@@ -197,6 +200,8 @@ impl StorageHandle {
                 staged: None,
                 #[cfg(any(test, feature = "test-hooks"))]
                 memory: None,
+                #[cfg(any(test, feature = "test-hooks"))]
+                origin: Arc::default(),
             },
             StorageReceivers { foreground, bulk },
         )
@@ -254,7 +259,17 @@ impl StorageHandle {
     pub fn proxy_channels(&self) -> (StorageHandle, StorageReceivers) {
         let (mut handle, receivers) = StorageHandle::new();
         handle.metrics = self.metrics.clone();
+        #[cfg(any(test, feature = "test-hooks"))]
+        handle.origin.lock().replace(self.clone());
         (handle, receivers)
+    }
+
+    /// Parts a test proxy and its clones from the handle they stand for, which can then close
+    /// while one of them is still held.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn leave_origin(&self) {
+        self.origin.lock().take();
     }
 
     /// Seals connector secret and share link rows with `key` from now on, for this
@@ -452,6 +467,10 @@ impl StorageHandle {
         let fenced = self.metrics.mutations_fenced.load(Ordering::SeqCst);
         if fenced || self.writes_closed() {
             return Err(StorageError::Closed);
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(origin) = self.origin.lock().clone() {
+            return origin.attach(txn, part);
         }
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(memory) = &self.memory {
@@ -1472,6 +1491,10 @@ impl StoragePort for StorageHandle {
     }
 
     fn database(&self) -> Option<Database> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(origin) = self.origin.lock().clone() {
+            return StoragePort::database(&origin);
+        }
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(memory) = &self.memory {
             return Some(memory.database());

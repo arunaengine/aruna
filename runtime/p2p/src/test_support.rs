@@ -6,7 +6,6 @@ use crate::document_sync::SyncOptions;
 use aruna_core::alpn::Alpn;
 use aruna_core::id::NodeId;
 use aruna_core::persistence::FjallPersistPolicy;
-use commonstorage::DatabaseKind;
 use iroh::SecretKey;
 
 pub(crate) fn make_secret(seed: u8) -> SecretKey {
@@ -44,7 +43,6 @@ pub(crate) fn sync_options() -> SyncOptions {
     SyncOptions {
         alpns: vec![Alpn::DocumentSync.as_bytes().to_vec()],
         runtime: ::irokle::net::IrohRuntimeConfig::default(),
-        database: DatabaseKind::default(),
         persist_policy: FjallPersistPolicy::Buffer,
     }
 }
