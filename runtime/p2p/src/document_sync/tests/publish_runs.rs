@@ -381,7 +381,7 @@ async fn failed_run_singly() {
     }
 }
 
-// A publish larger than one run keeps the order of each topic over its runs.
+// A publish larger than one run keeps the order of each topic over its runs and events.
 #[tokio::test]
 async fn long_publish_splits() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -392,18 +392,18 @@ async fn long_publish_splits() {
     )
     .await;
     create_shards(&service, 3);
-    let documents: Vec<_> = (1..=200)
+    let documents: Vec<_> = (1..=800)
         .flat_map(|number| [2, 0, 1].map(|shard| upsert(shard, number)))
         .collect();
     let before = syncs(&service);
     published(&service, &documents).await;
     assert_eq!(syncs(&service) - before, 2);
     for shard in 0..3 {
-        assert_eq!(numbers(&service, shard), (1..=200).collect::<Vec<u64>>());
+        assert_eq!(numbers(&service, shard), (1..=800).collect::<Vec<u64>>());
         let own = actor_id_for(shard_topic(shard), service.node().peer_id());
         let clock = service.node().storage().actor_clock(&shard_topic(shard));
-        // The genesis and one signed event for each run.
-        assert_eq!(clock.expect("clock reads").get(&own), 3);
+        // The genesis, a full signed event and the rest of the first run, and the second run.
+        assert_eq!(clock.expect("clock reads").get(&own), 4);
     }
     service.shutdown().await;
 }
