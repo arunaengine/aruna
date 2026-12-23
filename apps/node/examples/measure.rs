@@ -55,7 +55,9 @@ use aruna_storage::storage::persistence::FjallPersistPolicy;
 use aruna_test_harness::projection::project_logged_events;
 use convergence::{NO_PROGRESS_TIMEOUT, wait_empty_queues, wait_for_visibility};
 use futures_util::StreamExt;
+use futures_util::future::join_all;
 use tempfile::TempDir;
+use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, sleep};
 use topology::{
     BoxError, TestNode, WriterSettings, build_realm_nodes, init_logging, make_runtime,
@@ -70,7 +72,9 @@ const SPREAD_WRITERS: usize = 64;
 const SPREAD_DOCS: usize = 16;
 const SAMPLE_DOCS: usize = 100;
 const DRAIN_WRITERS: usize = 32;
-const DRAIN_DOCS: usize = 128;
+const DRAIN_DOCS: usize = 512;
+const VISIBLE_BATCH: usize = 64;
+const VISIBLE_POLL: Duration = Duration::from_millis(20);
 const TAIL_WRITERS: usize = 24;
 const TAIL_DOCS: usize = 500;
 const TAIL_PERIOD: Duration = Duration::from_millis(40);
@@ -311,20 +315,23 @@ async fn measure_drain() -> Result<(), BoxError> {
     let nodes = build_realm_nodes(&realm_id, REALM_NODES).await?;
     let result = converge_all(realm_id, &nodes).await;
     shutdown_nodes(nodes).await;
-    let (docs, seconds) = result?;
+    let (docs, create_seconds, seconds) = result?;
     report(
         "metadata_converge",
-        &format!("writers={DRAIN_WRITERS}"),
+        &format!("writers={DRAIN_WRITERS} create_seconds={create_seconds:.3}"),
         docs,
         seconds,
     );
     Ok(())
 }
 
-async fn converge_all(realm_id: RealmId, nodes: &[TestNode]) -> Result<(usize, f64), BoxError> {
+async fn converge_all(
+    realm_id: RealmId,
+    nodes: &[TestNode],
+) -> Result<(usize, f64, f64), BoxError> {
     let targets = node_targets(nodes);
     let started = Instant::now();
-    let created = run_writers(
+    let mut created = run_writers(
         &WriterSettings {
             realm_id,
             group_id: Ulid::generate(),
@@ -337,11 +344,58 @@ async fn converge_all(realm_id: RealmId, nodes: &[TestNode]) -> Result<(usize, f
         &targets,
     )
     .await?;
+    let create_seconds = started.elapsed().as_secs_f64();
+    created.sort_by_key(|(_, _, at)| *at);
     let pairs = pairs_of(&created);
     let all = contexts(nodes);
-    wait_for_visibility(&all, &pairs).await?;
+    wait_nodes_visible(&all, &pairs).await?;
     wait_empty_queues(&all).await?;
-    Ok((pairs.len(), started.elapsed().as_secs_f64()))
+    let seconds = started.elapsed().as_secs_f64();
+    Ok((pairs.len(), create_seconds, seconds))
+}
+
+/// Checks all nodes at once and the documents in their order. While one is on its way, only that
+/// one is asked for, so that the check neither holds the run up nor loads the nodes.
+async fn wait_nodes_visible(
+    contexts: &[Arc<DriverContext>],
+    pairs: &[(GroupId, Ulid)],
+) -> Result<(), BoxError> {
+    let mut checks = JoinSet::new();
+    for (context, pairs) in contexts
+        .iter()
+        .map(|context| (context.clone(), pairs.to_vec()))
+    {
+        checks.spawn(async move {
+            for batch in pairs.chunks(VISIBLE_BATCH) {
+                let (mut missing, mut progress) = (batch.to_vec(), Instant::now());
+                let mut waiting = false;
+                while !missing.is_empty() {
+                    let asked = if waiting { 1 } else { missing.len() };
+                    let reads = missing[..asked].iter().map(|(group_id, document_id)| {
+                        let read = GetDocumentOperation::new(*group_id, *document_id);
+                        drive(read, context.as_ref())
+                    });
+                    let mut hidden = join_all(reads).await.into_iter().map(|read| read.is_err());
+                    let before = missing.len();
+                    missing.retain(|_| hidden.next().unwrap_or(true));
+                    waiting = missing.len() == before;
+                    if !waiting {
+                        progress = Instant::now();
+                    } else if progress.elapsed() > NO_PROGRESS_TIMEOUT {
+                        return Err(format!("{} documents stay hidden", missing.len()));
+                    }
+                    if waiting {
+                        sleep(VISIBLE_POLL).await;
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+    while let Some(checked) = checks.join_next().await {
+        checked??;
+    }
+    Ok(())
 }
 
 /// The propagation tail load: paced writers while a sampler creates one probe document
