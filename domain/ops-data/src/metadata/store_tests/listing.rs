@@ -6,11 +6,11 @@ use super::auth::auth_storage;
 use super::effect::memory_handle;
 use super::lifecycle::registry_record;
 use super::*;
-use crate::metadata::api::MetadataApiError;
-use crate::metadata::api::list::GroupRecordsOperation;
+use crate::metadata::record_page::{RecordPageOperation, RecordWalk};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::metadata::GraphLifecycleRecord;
+use aruna_core::metadata::api::MetadataListOrder;
 use aruna_runner::driver::drive;
 use byteview::ByteView;
 
@@ -64,34 +64,21 @@ async fn group_records_live() {
     store_entries(&storage, writes).await;
     let (_metadata_dir, handle) = memory_handle(storage);
 
-    let records = drive(GroupRecordsOperation::new(group_id, 16), &handle)
+    let walk = RecordWalk {
+        group_id: Some(group_id),
+        order: MetadataListOrder::Created,
+        after: None,
+        pending: false,
+    };
+    let page = drive(RecordPageOperation::new(walk, 16), &handle)
         .await
         .expect("group listing succeeds");
 
     assert_eq!(
-        records
+        page.records
             .iter()
             .map(|record| record.document_id)
             .collect::<Vec<_>>(),
         vec![live.document_id]
     );
-}
-#[tokio::test]
-async fn group_records_capped() {
-    // The scan must refuse to answer past its candidate budget instead of
-    // returning a silently truncated group listing.
-    let (_storage_dir, storage) = auth_storage();
-    let group_id = Ulid::generate();
-    let mut writes = registry_entries(&group_record(group_id, "datasets/one"));
-    writes.extend(registry_entries(&group_record(group_id, "datasets/two")));
-    store_entries(&storage, writes).await;
-    let (_metadata_dir, handle) = memory_handle(storage);
-
-    let within = drive(GroupRecordsOperation::new(group_id, 2), &handle)
-        .await
-        .expect("group listing succeeds");
-    let over = drive(GroupRecordsOperation::new(group_id, 1), &handle).await;
-
-    assert_eq!(within.len(), 2);
-    assert_eq!(over, Err(MetadataApiError::ServiceUnavailable));
 }

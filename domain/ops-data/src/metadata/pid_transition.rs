@@ -328,7 +328,7 @@ fn unchanged(mapping: PersistentIdMapping) -> PidOutcome {
 mod call_tests {
     use super::*;
     use crate::metadata::secondary_ids::tests::mapping;
-    use crate::metadata::timestamp_sweep::state_machine_tests::record_bytes;
+    use crate::tests::metadata::record_bytes;
     use aruna_core::calls::IoError;
     use aruna_core::errors::StorageError;
     use aruna_core::structs::identity::realm::RealmId;
