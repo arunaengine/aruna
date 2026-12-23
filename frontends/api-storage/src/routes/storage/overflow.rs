@@ -72,7 +72,7 @@ pub struct BucketOverflowResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<OpenFailureResponse>,
     /// The provider buckets linked whole to the bucket, oldest first.
-    pub provider_buckets: Vec<ProviderBucketResponse>,
+    pub provider_buckets: Vec<OverflowBucketResponse>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
@@ -83,7 +83,7 @@ pub struct OpenFailureResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
-pub struct ProviderBucketResponse {
+pub struct OverflowBucketResponse {
     /// The backend import that links the provider bucket.
     pub import_id: String,
     pub backend_id: String,
@@ -117,7 +117,7 @@ impl From<OpenFailure> for OpenFailureResponse {
     }
 }
 
-impl From<ProviderBucket> for ProviderBucketResponse {
+impl From<ProviderBucket> for OverflowBucketResponse {
     fn from(found: ProviderBucket) -> Self {
         Self {
             import_id: found.import_id.to_string(),
