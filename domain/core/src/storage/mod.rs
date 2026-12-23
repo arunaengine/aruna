@@ -12,6 +12,7 @@ pub mod ordered;
 pub mod persistence;
 pub mod row_plan;
 pub mod rows;
+pub mod shard_records;
 pub mod staging_checkpoint;
 pub mod storage_entries;
 pub mod storage_read;
