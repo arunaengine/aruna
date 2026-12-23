@@ -98,8 +98,8 @@ pub struct OverflowBucketResponse {
     pub backend_id: String,
     /// Name of the bucket at the provider.
     pub bucket: String,
-    /// Files in it; absent when they were not counted. While the bucket has limits, deletes do
-    /// not lower the number.
+    /// Files in it; absent when they were not counted. A file counts until Aruna deleted it at
+    /// the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub objects: Option<u64>,
     /// Bytes of these files.
@@ -157,9 +157,9 @@ impl From<ProviderBucket> for OverflowBucketResponse {
 - `provider_buckets` lists every provider bucket linked whole to the bucket, oldest first, and is
   empty without one. New files go to the one with `open`; an overwrite stays in the provider bucket
   that holds the file under the key's current name.
-- While the bucket has limits, deletes do not lower `objects` and `bytes`, so they can be too high;
-  the files are counted again before the next provider bucket opens. Without limits both are
-  absent, unless `count=true` asks to count the files, which takes longer for a large bucket.
+- While the bucket has limits, `objects` and `bytes` follow every upload, and a file leaves them
+  once Aruna deleted it at the provider. Without limits both are absent, unless `count=true` asks
+  to count the files, which takes longer for a large bucket.
 - The numbers of a provider bucket that takes no new files miss what changed there while the
   bucket had no limits.
 - `blocked` says why the bucket takes no limits, as when it is not linked whole to a provider
@@ -237,13 +237,17 @@ pub async fn get_bucket_overflow(
 - If the provider refuses the next bucket, the limits are stored anyway and `failure` says why.
   Uploads never wait or fail for it: new files go to the current provider bucket and the next
   try follows by itself.
-- Deletes do not lower the counts, so they can be too high. The files are counted again before a
-  provider bucket opens, and none opens while a tenth of each limit is free.
+- A file that Aruna deletes at the provider frees its place. When the open provider bucket is
+  full, new files go to the oldest one with at least a tenth of each limit free, and only without
+  one to a new provider bucket.
+- A normal delete keeps the file at the provider, so it frees no place. A purge with
+  `delete_storage_files` deletes it there if the provider bucket keeps versions.
 
 **Limits**
 - The limits are soft: files written while the next provider bucket opens still go to the current
   one, and uploads already running when the first limits are set are not counted.
-- Files that other clients change or add at the provider count once an import run saw them.
+- Files that other clients change or add at the provider count once an import run saw them;
+  files they delete there stay counted.
 - At least one of `max_objects` and `max_bytes`, each greater than zero.
 - The bucket must be linked whole to a provider bucket, by a `bucket_template` or a 1:1 backend
   import, on an enabled S3 storage without a fixed bucket; else 400.

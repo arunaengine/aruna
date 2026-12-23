@@ -69,8 +69,8 @@ impl BucketLimits {
         self.pairs(counts).any(|(limit, count)| count >= limit)
     }
 
-    /// Whether a recount leaves at least a tenth of every limit free, so a bucket near its
-    /// limit is not recounted per write.
+    /// Whether at least a tenth of every limit is free, so a provider bucket that was full takes
+    /// new files again only for many of them, not after each delete.
     pub fn has_room(&self, counts: &BucketCounters) -> bool {
         self.pairs(counts)
             .all(|(limit, count)| limit.saturating_sub(count) >= limit.div_ceil(10))

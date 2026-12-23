@@ -203,9 +203,7 @@ impl SetOverflowOperation {
         if !self.limits.is_some_and(|limits| limits.reached(&counts)) {
             return Ok(Next::Done(()));
         }
-        let mut next = OpenNextOperation::new(self.group_id, self.bucket.clone(), self.now);
-        // Files counted just now need no second count.
-        next.counts = self.counts;
+        let next = OpenNextOperation::new(self.group_id, self.bucket.clone(), self.now);
         self.call(SetStep::Open, IoCall::child(next))
     }
 }
@@ -366,8 +364,8 @@ impl ReadOverflowOperation {
     }
 }
 
-/// Opens the next provider bucket of a bucket whose open one is full, after counting its files
-/// again. Outputs whether one was opened; a failed try is stored with the limits instead.
+/// Sends the new files of a bucket whose open provider bucket is full to an older one with room
+/// again, else to a new one. Outputs whether a new one opened; a failed try is stored instead.
 #[derive(Debug, PartialEq)]
 pub struct OpenNextOperation {
     group_id: GroupId,
@@ -389,7 +387,6 @@ pub struct OpenNextOperation {
 enum OpenStep {
     Links,
     Storage,
-    Count,
     Settle,
     Ensure,
     Link,
@@ -407,12 +404,7 @@ impl Operation for OpenNextOperation {
     fn next(&mut self, result: IoResult) -> Turn<bool> {
         match self.step {
             OpenStep::Links => self.links_read(result.child::<BucketLinks, ImportRuleError>()??),
-            OpenStep::Storage => self.storage_read(values::<2>(result)?),
-            OpenStep::Count => match result.child::<Option<BucketCounters>, ImportRuleError>()?? {
-                Some(counts) => self.counted(counts),
-                // The limits were cleared meanwhile.
-                None => Ok(Next::Done(false)),
-            },
+            OpenStep::Storage => self.storage_read(result.values()?),
             OpenStep::Settle => {
                 result.child::<(), ImportRuleError>()??;
                 Ok(Next::Done(false))
@@ -450,15 +442,19 @@ impl OpenNextOperation {
         let Some(open) = links.open().filter(|_| limited) else {
             return Ok(Next::Done(false));
         };
-        let reads = vec![
+        let mut reads = vec![
             (STORAGE_BACKEND_KEYSPACE, backend_key(open.backend_id)),
             group_fence_key(self.group_id),
         ];
+        let counts = links.whole().map(|rule| count_key(rule.import_id));
+        reads.extend(counts.map(|key| (IMPORT_COUNT_KEYSPACE, key)));
         self.links = links;
         self.call(OpenStep::Storage, IoCall::Read(reads))
     }
 
-    fn storage_read(&mut self, [storage, fence]: [Option<Value>; 2]) -> Turn<bool> {
+    fn storage_read(&mut self, values: Vec<Option<Value>>) -> Turn<bool> {
+        let mut values = values.into_iter();
+        let (storage, fence) = (values.next().flatten(), values.next().flatten());
         match check_group_write(fence.as_deref()) {
             Err(error) if group_ended(&error) => return Ok(Next::Done(false)),
             checked => checked?,
@@ -468,22 +464,28 @@ impl OpenNextOperation {
             Err(ImportRuleError::Invalid(reason)) => return self.fail(reason),
             Err(error) => return Err(error),
         }
-        match (self.counts, self.links.open()) {
-            (Some(counts), _) => self.counted(counts),
-            (None, Some(open)) => {
-                let count = RecountOperation::new(open);
-                self.call(OpenStep::Count, IoCall::child(count))
-            }
-            (None, None) => Err(ImportRuleError::Unexpected("OpenNext")),
-        }
+        let counts = values.map(counters).collect::<Result<Vec<_>, _>>()?;
+        self.place(&counts)
     }
 
-    /// Counts only grow with writes, so deleted files may leave room.
-    fn counted(&mut self, counts: BucketCounters) -> Turn<bool> {
-        self.counts = Some(counts);
-        let limits = self.links.row.as_ref().and_then(|row| row.limits);
-        if limits.is_none_or(|limits| limits.has_room(&counts)) {
-            return self.settle(None);
+    /// The open provider bucket stays until it is full. Then the oldest one that deletes left
+    /// enough room in is next, before a new one.
+    fn place(&mut self, counts: &[BucketCounters]) -> Turn<bool> {
+        let row = self.links.row.as_ref();
+        let limited = row.and_then(|row| Some((row.open, row.limits?)));
+        let (open, limits) = limited.ok_or(ImportRuleError::Unexpected("OpenNext"))?;
+        let links = self.links.whole().map(|rule| rule.import_id);
+        let links: Vec<_> = links.zip(counts).collect();
+        let opened = links.iter().find(|(id, _)| *id == open);
+        let opened = *opened.ok_or(ImportRuleError::Unexpected("OpenNext"))?.1;
+        self.counts = Some(opened);
+        let roomy = || links.iter().find(|(_, counts)| limits.has_room(counts));
+        let next = match limits.reached(&opened) {
+            true => roomy().map(|(id, _)| *id),
+            false => Some(open),
+        };
+        if let Some(next) = next {
+            return self.settle(next, None);
         }
         self.number = self.links.whole().count();
         self.ensure_next()
@@ -577,16 +579,22 @@ impl OpenNextOperation {
             reason,
             at_ms: at.as_millis() as u64,
         };
-        self.settle(Some(failure))
+        self.settle(self.opened()?, Some(failure))
     }
 
-    /// Ends without a new provider bucket, as there is room or as it failed.
-    fn settle(&mut self, failure: Option<OpenFailure>) -> Turn<bool> {
+    /// The rule whose provider bucket took new files so far.
+    fn opened(&self) -> Result<Ulid, ImportRuleError> {
         let open = self.links.row.as_ref().map(|row| row.open);
+        open.ok_or(ImportRuleError::Unexpected("OpenNext"))
+    }
+
+    /// Ends without a new provider bucket: `next` has room, or the opening failed.
+    fn settle(&mut self, next: Ulid, failure: Option<OpenFailure>) -> Turn<bool> {
         let settle = SettleOpening {
             group_id: self.group_id,
             bucket: self.bucket.clone(),
-            open: open.ok_or(ImportRuleError::Unexpected("OpenNext"))?,
+            open: self.opened()?,
+            next,
             failure,
             written: false,
         };
@@ -1126,6 +1134,8 @@ struct SettleOpening {
     group_id: GroupId,
     bucket: String,
     open: Ulid,
+    /// The link that takes new files from now on; one link of several is never removed alone.
+    next: Ulid,
     failure: Option<OpenFailure>,
     written: bool,
 }
@@ -1148,7 +1158,7 @@ impl Operation for SettleOpening {
         let Some(mut row) = open_row(result.value()?, self.open)? else {
             return Ok(Next::Done(()));
         };
-        row.failure = self.failure.take();
+        (row.open, row.failure) = (self.next, self.failure.take());
         let write = overflow_write(self.group_id, &self.bucket, &row)?;
         Ok(Next::Call(IoCall::Write(vec![write])))
     }
@@ -1253,7 +1263,7 @@ impl LinkNext {
 
     fn rows_read(&mut self, [row, rule, mapping]: [Option<Value>; 3]) -> Turn<bool> {
         let row = open_row(row, self.next.open.import_id)?;
-        let full = |limits: BucketLimits| !limits.has_room(&self.next.counts);
+        let full = |limits: BucketLimits| limits.reached(&self.next.counts);
         let row = row.filter(|row| row.limits.is_some_and(full));
         let rule = rule.as_deref().map(BackendImport::from_bytes).transpose()?;
         let rule = rule.filter(|rule| links_whole(rule, &self.next.open.bucket));

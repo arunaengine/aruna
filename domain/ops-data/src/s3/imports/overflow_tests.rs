@@ -440,7 +440,8 @@ async fn lost_race_ends() {
     ];
     for (space, key, value) in changes {
         let mut world = World::new(2).await;
-        world.write(vec![limits_row(BUCKET, files(2), FIRST)]).await;
+        let rows = vec![limits_row(BUCKET, files(2), FIRST), counts_row(FIRST, 2)];
+        world.write(rows).await;
         world.meanwhile = vec![(space, key.clone(), value.clone())];
         assert!(!world.open_next().await, "{space}: {value:?}");
         assert_eq!(world.asked, ["lab-2"]);
@@ -493,8 +494,8 @@ async fn missing_storage_fails() {
 }
 
 #[tokio::test]
-async fn recount_finds_room() {
-    // Deleted files do not lower the count, so a full count is checked before anything opens.
+async fn room_ends_failure() {
+    // Deletes left room before the next try, so nothing opens. The files are not counted again.
     let mut world = World::new(1).await;
     let row = BucketOverflow {
         limits: files(5),
@@ -505,22 +506,63 @@ async fn recount_finds_room() {
         }),
     };
     let row = overflow_write(GROUP, BUCKET, &row).unwrap();
-    world.write(vec![row, counts_row(FIRST, 5)]).await;
+    world.write(vec![row, counts_row(FIRST, 4)]).await;
     assert_eq!(world.run(OpenFullOperation::new(NOW_MS)).await, Ok(true));
     assert!(world.asked.is_empty());
-    assert_eq!(world.count(FIRST).await, Some(1));
+    assert_eq!(world.count(FIRST).await, Some(4));
     assert_eq!(world.overflow().await.unwrap().failure, None);
 }
 
 #[tokio::test]
+async fn refills_older_bucket() {
+    let mut world = World::new(20).await;
+    world.set(files(20)).await.unwrap();
+    let second = world.status(BUCKET).await.buckets[1].import_id;
+    let full = async |world: &mut World, counts: [Row; 2]| {
+        world.write(counts.to_vec()).await;
+        assert_eq!(world.run(OpenFullOperation::new(NOW_MS)).await, Ok(true));
+    };
+
+    // Two deleted files are a tenth of the limit, so `lab` takes new files again.
+    full(&mut world, [counts_row(FIRST, 18), counts_row(second, 20)]).await;
+    let status = world.status(BUCKET).await;
+    assert_eq!(shown(&status), [("lab", 18, true), ("lab-2", 20, false)]);
+    assert_eq!(world.asked, ["lab-2"]);
+
+    // One free place is too little to go back to `lab-2`, so a new provider bucket opens.
+    full(&mut world, [counts_row(FIRST, 20), counts_row(second, 19)]).await;
+    let status = world.status(BUCKET).await;
+    let expected = [("lab", 20, false), ("lab-2", 19, false), ("lab-3", 0, true)];
+    assert_eq!(shown(&status), expected);
+    assert_eq!(world.asked, ["lab-2", "lab-3"]);
+
+    // A run that saw an earlier open provider bucket changes nothing.
+    let late = SettleOpening {
+        group_id: GROUP,
+        bucket: BUCKET.to_string(),
+        open: FIRST,
+        next: second,
+        failure: None,
+        written: false,
+    };
+    world.run(late).await.unwrap();
+    assert_eq!(shown(&world.status(BUCKET).await), expected);
+}
+
+#[tokio::test]
 async fn recount_keeps_additions() {
-    // Five of nine counted files are gone, and an upload counts two more during the recount.
+    // The count is five files too high, and an upload counts two more during the recount.
     let mut world = World::new(4).await;
+    let rule = link(FIRST, BUCKET, "lab");
+    let recount = async |world: &mut World| {
+        let recounted = world.run(RecountOperation::new(&rule)).await.unwrap();
+        recounted.map(|counts| counts.objects)
+    };
     let rows = vec![limits_row(BUCKET, files(9), FIRST), counts_row(FIRST, 9)];
     world.write(rows).await;
     let (space, key, value) = counts_row(FIRST, 11);
     world.counting = vec![(space, key, Some(value))];
-    assert!(!world.open_next().await);
+    assert_eq!(recount(&mut world).await, Some(4));
     assert_eq!(world.count(FIRST).await, Some(6));
 
     // Another recount ended first: it kept two uploads, or it missed files that are here now.
@@ -534,18 +576,16 @@ async fn recount_keeps_additions() {
         world.write(vec![counts_row(FIRST, 9)]).await;
         let row = row.to_bytes().unwrap().into();
         world.counting = vec![(space, key, Some(row))];
-        assert!(!world.open_next().await);
+        assert_eq!(recount(&mut world).await, Some(4));
         assert_eq!(world.count(FIRST).await, Some(kept));
     }
 
-    // An import run counts as well, but keeps no count for a bucket without limits.
-    let rule = link(FIRST, BUCKET, "lab");
-    let counted = world.run(RecountOperation::new(&rule)).await.unwrap();
-    assert_eq!(counted.map(|counts| counts.objects), Some(4));
+    // Without another change the count is exact, and a bucket without limits keeps none.
+    assert_eq!(recount(&mut world).await, Some(4));
     assert_eq!(world.count(FIRST).await, Some(4));
     world.set(None).await.unwrap();
-    let counted = world.run(RecountOperation::new(&rule)).await;
-    assert_eq!((counted, world.count(FIRST).await), (Ok(None), None));
+    let counted = recount(&mut world).await;
+    assert_eq!((counted, world.count(FIRST).await), (None, None));
 }
 
 #[tokio::test]
