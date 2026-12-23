@@ -59,7 +59,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
-use tokio::time::{MissedTickBehavior, interval, sleep};
+use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use topology::{
     BoxError, TestNode, init_logging, load_database, load_policy, make_runtime, mixed_payload,
     spawn_node_with, store_realm_config,
@@ -69,6 +69,7 @@ use ulid::Ulid;
 /// Marks an answer among the log lines on stdout.
 const ANSWER: &str = "= ";
 const JOIN_TIMEOUT: Duration = Duration::from_secs(60);
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 const PACE: Duration = Duration::from_millis(5);
 /// Groups of the realm, and documents of one group before the next one takes its turn.
 const GROUPS: usize = 1000;
@@ -214,6 +215,7 @@ impl Member {
             "copies" => self.copies().await,
             "shard" => self.shard_documents(field(order, "shard")?).await,
             "rows" => self.rows().await,
+            "flush" => self.flush_search().await,
             other => Err(format!("unknown order {other}").into()),
         }
     }
@@ -550,6 +552,18 @@ impl Member {
         }
         spaces.retain(|_, (rows, _)| *rows > 0);
         Ok(json!({ "spaces": spaces, "documents": self.entries().await?.len() }))
+    }
+
+    /// Asks the text search to take in all documents, and answers why it does not.
+    async fn flush_search(&self) -> Answer {
+        let graph = self.node.context.graph_handle.as_ref();
+        let flush = graph.ok_or("no graph store")?.flush_search_updates();
+        let outcome = match timeout(FLUSH_TIMEOUT, flush).await {
+            Ok(Ok(())) => "flushed".to_string(),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => format!("no answer after {FLUSH_TIMEOUT:?}"),
+        };
+        Ok(json!({ "search": outcome }))
     }
 
     /// The databases of this node: one, or three in a revision that keeps the graphs and the
