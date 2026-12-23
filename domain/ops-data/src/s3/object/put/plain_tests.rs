@@ -18,10 +18,12 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::backend_import::{BackendImport, DEFAULT_PATTERN};
 use aruna_core::structs::storage::blob::{BackendRef, BlobCleanupWork};
 use aruna_core::structs::storage::format::{EncodingClass, StoredFormat, StoredLayout};
+use aruna_core::structs::storage::overflow::{BucketLimits, OPEN_RETRY_MS, OpenFailure};
 use aruna_core::structs::storage::proof::{proof_id, proof_key};
 use aruna_core::structs::storage::routing::{
     BackendCatalog, GroupRoutingInputs, RoutingSnapshot, RoutingTarget,
 };
+use aruna_core::structs::storage::usage::BucketDelta;
 use aruna_core::user::id::UserId;
 use std::collections::{BTreeSet, HashMap};
 use std::time::SystemTime;
@@ -939,13 +941,15 @@ fn rewritten(hash: u8) -> PutObjectOperation {
     let mut operation = operation(DEFAULT_PATTERN);
     (operation.version_id, operation.publishing) = (Some(Ulid::from_parts(9, 1)), true);
     let resolved = ResolvedBackend::new(BackendRef::Group(backend_id()), None);
-    let target = operation.plain_target(&resolved).unwrap();
+    let target = operation.plain_places(&resolved).remove(0);
     operation.plain = Some(PlainWrite {
         target,
+        places: Vec::new(),
         resolved,
         version: Some("v2".to_string()),
         etag: None,
         owned: true,
+        counts: None,
     });
     let mut new = written_at("raw/x/one.csv~new".to_string(), Ulid::from_parts(5, 5));
     new.hashes.insert(HASH_BLAKE3.to_string(), vec![hash; 32]);
@@ -1093,14 +1097,16 @@ fn marks_refused_intent() {
     let id = Ulid::from_parts(9, 1);
     operation.version_id = Some(id);
     let resolved = ResolvedBackend::new(BackendRef::Group(backend_id()), None);
-    let target = operation.plain_target(&resolved).unwrap();
+    let target = operation.plain_places(&resolved).remove(0);
     let path = target.path.clone();
     operation.plain = Some(PlainWrite {
         target,
+        places: Vec::new(),
         resolved,
         version: None,
         etag: None,
         owned: false,
+        counts: None,
     });
     let intent = operation.plain_intent().unwrap();
     assert_eq!(
@@ -1137,4 +1143,330 @@ fn marks_refused_intent() {
 
     let turn = operation.next(IoResult::Done);
     assert_eq!(turn.err(), Some(PutObjectError::PreconditionFailed));
+}
+
+/// The rules of the provider buckets `lab` and `lab-2`; the second one takes new files.
+const OLDER: Ulid = Ulid::from_parts(4, 4);
+const OPEN: Ulid = Ulid::from_parts(6, 6);
+const NOW: u64 = 1_000_000;
+
+const TEN_FILES: BucketLimits = BucketLimits {
+    max_objects: Some(10),
+    max_bytes: None,
+};
+
+/// A write of `key` to a bucket with two provider buckets.
+fn overflowed(key: &str, limits: Option<BucketLimits>) -> PutObjectOperation {
+    let link = |import_id: Ulid, folder: &str| BackendImport {
+        backend_prefix: folder.to_string(),
+        ..rule(import_id, "bucket", "", "{dir}{name}")
+    };
+    let mut operation = operation("{dir}{name}");
+    operation.config.request.key = key.to_string();
+    let overflow = BucketOverflow {
+        limits,
+        open: OPEN,
+        failure: None,
+    };
+    let routing = &mut operation.config.routing;
+    routing.imports = vec![link(OLDER, "lab/"), link(OPEN, "lab-2/")];
+    routing.overflows.insert("bucket".to_string(), overflow);
+    operation
+}
+
+fn recorded_for(key: &str) -> Option<Value> {
+    let row = ImportedObject::written(Ulid::from_parts(8, 8), key.to_string(), 3, None);
+    Some(row.to_bytes().unwrap().into())
+}
+
+fn counted(objects: u64, logical_bytes: u64) -> Option<Value> {
+    let counts = BucketCounters {
+        objects,
+        logical_bytes,
+        ..Default::default()
+    };
+    Some(counts.to_bytes().unwrap().into())
+}
+
+fn stat_path(turn: &Turn) -> &str {
+    match asked(turn).as_blob() {
+        Some(BlobEffect::StatPlain { path, .. }) => path,
+        other => panic!("expected the path stat, got {other:?}"),
+    }
+}
+
+/// Runs the version transaction of a write whose three bytes reached `path`, with a rule that
+/// keeps a record of it or not; returns what it counted and the calls after its commit.
+fn committed(
+    put: &mut PutObjectOperation,
+    path: &str,
+    known: bool,
+) -> (Vec<(Key, BucketDelta)>, Vec<IoCall>) {
+    let id = *put.version_id.get_or_insert(Ulid::from_parts(9, 9));
+    let location = written_at(path.to_string(), id);
+    put.written_location = Some(location.clone());
+    let mut child = put.publish_child();
+    child.output = Some(location);
+    child.stamp(NOW);
+    let mut counts = Vec::new();
+    let mut turn = child.charge_usage();
+    loop {
+        let answer = match &turn {
+            Ok(Next::Call(IoCall::AddUsage { space, buckets, .. })) => {
+                if *space == IMPORT_COUNT_KEYSPACE {
+                    counts.extend(buckets.iter().cloned());
+                }
+                IoResult::Done
+            }
+            Ok(Next::Call(IoCall::Read(reads))) => {
+                let found = |space: &str| space == BACKEND_IMPORT_KEYSPACE || known;
+                let rows = reads.iter();
+                let rows = rows.map(|(space, _)| found(space).then(|| Value::from(vec![1u8])));
+                values(rows.collect())
+            }
+            Ok(Next::Call(IoCall::Page { .. })) => IoResult::Page {
+                rows: Vec::new(),
+                next: None,
+            },
+            Ok(Next::Call(IoCall::Write(_) | IoCall::Delete(_))) => IoResult::Done,
+            _ => break,
+        };
+        turn = child.next(answer);
+    }
+    match turn {
+        Ok(Next::Then { calls, .. }) => (counts, calls),
+        other => panic!("expected the committed version, got {other:?}"),
+    }
+}
+
+fn added(import_id: Ulid, objects: i128) -> (Key, BucketDelta) {
+    let delta = BucketDelta {
+        objects,
+        logical_bytes: 3,
+        ..Default::default()
+    };
+    (count_key(import_id), delta)
+}
+
+fn wakes(calls: &[IoCall]) -> bool {
+    calls.contains(&IoCall::task(TaskEffect::ShortenTimer {
+        key: TaskKey::RunBackendImports,
+        after: Duration::ZERO,
+    }))
+}
+
+#[test]
+fn new_key_opens() {
+    // One read tells where the key is and what the open provider bucket counts.
+    let mut put = overflowed("x/a.csv", Some(TEN_FILES));
+    let turn = begin(&mut put);
+    let Ok(Next::Call(IoCall::Read(reads))) = &turn else {
+        panic!("expected the records of the paths, got {turn:?}")
+    };
+    let expected = [
+        (IMPORTED_OBJECT_KEYSPACE, object_key(OPEN, "lab-2/x/a.csv")),
+        (IMPORTED_OBJECT_KEYSPACE, object_key(OLDER, "lab/x/a.csv")),
+        (IMPORT_COUNT_KEYSPACE, count_key(OPEN)),
+    ];
+    assert_eq!(*reads, expected);
+
+    // No provider bucket holds the key, so it goes to the open one.
+    let turn = put.next(values(vec![None, None, None]));
+    assert_eq!(stat_path(&turn), "lab-2/x/a.csv");
+    put.next(stat(false, None)).unwrap();
+    let turn = past_intent(&mut put);
+    assert_eq!(plain_write(&turn).path, "lab-2/x/a.csv");
+    let id = put.version_id.unwrap();
+    let intents = intent_keys(OPEN, "lab-2/x/a.csv", id, true);
+    assert_eq!(put.written_intent, intents);
+    // A transaction that runs again after a lost conflict counts the file once as well.
+    for _ in 0..2 {
+        let (counts, _) = committed(&mut put, "lab-2/x/a.csv", false);
+        assert_eq!(counts, [added(OPEN, 1)]);
+    }
+
+    // An answer that does not fit the read is refused.
+    let mut put = overflowed("x/a.csv", Some(TEN_FILES));
+    begin(&mut put).unwrap();
+    let turn = put.next(values(vec![None, None]));
+    assert_eq!(turn.err(), Some(PutObjectError::InvalidOperationState));
+}
+
+#[test]
+fn overwrite_keeps_bucket() {
+    // The older provider bucket holds the key, so the write replaces the file there.
+    let mut put = overflowed("a.csv", Some(TEN_FILES));
+    begin(&mut put).unwrap();
+    let records = vec![None, recorded_for("a.csv"), counted(9, 0)];
+    let turn = put.next(values(records));
+    assert_eq!(stat_path(&turn), "lab/a.csv");
+    put.next(stat(true, Some("v1"))).unwrap();
+    let turn = past_intent(&mut put);
+    let plain = plain_write(&turn);
+    assert_eq!(plain.path, "lab/a.csv");
+    assert!(!plain.if_not_exists);
+    let id = put.version_id.unwrap();
+    let intents = intent_keys(OLDER, "lab/a.csv", id, false);
+    assert_eq!(put.written_intent, intents);
+    // It counts bytes but no file, and only for the older one, so the open one is not full.
+    let (counts, calls) = committed(&mut put, "lab/a.csv", false);
+    assert_eq!(counts, [added(OLDER, 0)]);
+    assert!(!wakes(&calls));
+
+    // A storage without versions keeps the replaced file and gets another one beside it.
+    let mut put = overflowed("a.csv", Some(TEN_FILES));
+    begin(&mut put).unwrap();
+    let records = vec![None, recorded_for("a.csv"), None];
+    put.next(values(records)).unwrap();
+    put.next(stat(true, None)).unwrap();
+    let path = tagged_path("lab/a.csv", put.version_id.unwrap());
+    let turn = past_intent(&mut put);
+    assert_eq!(plain_write(&turn).path, path);
+    let (counts, _) = committed(&mut put, &path, false);
+    assert_eq!(counts, [added(OLDER, 1)]);
+}
+
+#[test]
+fn keyless_record_stays() {
+    // An older record names no key, but its exact path belongs to one key.
+    let listed = aruna_core::structs::storage::backend_import::ExternalObject {
+        key: "lab/a.csv".to_string(),
+        size: 3,
+        etag: None,
+        modified_ms: None,
+    };
+    let row = ImportedObject::new(Ulid::from_parts(8, 8), &listed);
+    let row = Value::from(row.to_bytes().unwrap());
+    let mut put = overflowed("a.csv", Some(TEN_FILES));
+    begin(&mut put).unwrap();
+    let turn = put.next(values(vec![None, Some(row), None]));
+    assert_eq!(stat_path(&turn), "lab/a.csv");
+    // As with one provider bucket, such a file is kept beside the new one.
+    put.next(stat(true, Some("v1"))).unwrap();
+    let path = tagged_path("lab/a.csv", put.version_id.unwrap());
+    let turn = past_intent(&mut put);
+    assert_eq!(plain_write(&turn).path, path);
+}
+
+#[test]
+fn folder_key_stays() {
+    // A folder key is written at once, in the provider bucket that holds it already.
+    for (held, path) in [(true, "lab/reports/"), (false, "lab-2/reports/")] {
+        let mut put = overflowed("reports/", Some(TEN_FILES));
+        begin(&mut put).unwrap();
+        let record = recorded_for("reports/").filter(|_| held);
+        put.next(values(vec![None, record, None])).unwrap();
+        let turn = past_intent(&mut put);
+        assert_eq!(plain_write(&turn).path, path);
+        let (counts, _) = committed(&mut put, path, false);
+        let import_id = if held { OLDER } else { OPEN };
+        assert_eq!(counts, [added(import_id, i128::from(!held))]);
+    }
+}
+
+#[test]
+fn create_checks_older() {
+    // The file of the key in an older provider bucket refuses a create there, and nothing is
+    // written to the open one.
+    let mut put = overflowed("a.csv", Some(TEN_FILES)).create_only();
+    let turn = begin(&mut put);
+    assert_eq!(read_spaces(&turn), [BLOB_HEAD_KEYSPACE]);
+    put.next(row(None)).unwrap();
+    let turn = put.next(values(vec![None, recorded_for("a.csv"), None]));
+    assert_eq!(stat_path(&turn), "lab/a.csv");
+    let turn = put.next(stat(true, Some("v1")));
+    assert_eq!(turn.err(), Some(PutObjectError::ObjectExists));
+}
+
+/// The calls after the commit of a new file, given the counts before it.
+fn after_commit(
+    limits: BucketLimits,
+    counts: Option<Value>,
+    failed_ms: Option<u64>,
+) -> Vec<IoCall> {
+    let mut put = overflowed("a.csv", Some(limits));
+    let failure = failed_ms.map(|at_ms| OpenFailure {
+        reason: "access denied".to_string(),
+        at_ms,
+    });
+    let overflow = put.config.routing.overflows.get_mut("bucket").unwrap();
+    overflow.failure = failure;
+    begin(&mut put).unwrap();
+    put.next(values(vec![None, None, counts])).unwrap();
+    put.next(stat(false, None)).unwrap();
+    past_intent(&mut put).unwrap();
+    committed(&mut put, "lab-2/a.csv", false).1
+}
+
+#[test]
+fn last_file_wakes() {
+    // The tenth file fills the bucket and asks for the next one; the ninth does not.
+    assert!(!wakes(&after_commit(TEN_FILES, None, None)));
+    assert!(!wakes(&after_commit(TEN_FILES, counted(8, 0), None)));
+    assert!(wakes(&after_commit(TEN_FILES, counted(9, 0), None)));
+    let bytes = BucketLimits {
+        max_objects: None,
+        max_bytes: Some(10),
+    };
+    assert!(!wakes(&after_commit(bytes, counted(20, 6), None)));
+    assert!(wakes(&after_commit(bytes, counted(20, 7), None)));
+    // A try that failed in the last minute holds the next one back.
+    let recent = Some(NOW - OPEN_RETRY_MS + 1);
+    assert!(!wakes(&after_commit(TEN_FILES, counted(9, 0), recent)));
+    let older = Some(NOW - OPEN_RETRY_MS);
+    assert!(wakes(&after_commit(TEN_FILES, counted(9, 0), older)));
+}
+
+#[test]
+fn unlimited_calls_stay() {
+    // Without limits one provider bucket is asked for its record only, and nothing is counted.
+    let mut linked = overflowed("a.csv", None);
+    linked.config.routing.imports.remove(0);
+    let mut plain = overflowed("a.csv", None);
+    plain.config.routing.imports.remove(0);
+    plain.config.routing.overflows.clear();
+    for mut put in [linked, plain] {
+        let turn = begin(&mut put);
+        assert_eq!(read_spaces(&turn), [IMPORTED_OBJECT_KEYSPACE]);
+        let turn = put.next(row(None));
+        assert_eq!(stat_path(&turn), "lab-2/a.csv");
+        put.next(stat(false, None)).unwrap();
+        past_intent(&mut put).unwrap();
+        let (counts, calls) = committed(&mut put, "lab-2/a.csv", false);
+        assert!(counts.is_empty() && !wakes(&calls));
+    }
+    // After the limits ended the buckets opened before stay, so both records are read.
+    let turn = begin(&mut overflowed("a.csv", None));
+    let spaces = [IMPORTED_OBJECT_KEYSPACE; 2];
+    assert_eq!(read_spaces(&turn), spaces);
+}
+
+#[test]
+fn imports_count_once() {
+    // An import counts a file at its first record only, and only under limits.
+    let imported = |limits: Option<BucketLimits>, known: bool| {
+        let record = object_key(OLDER, "lab/a.csv");
+        let row = (IMPORTED_OBJECT_KEYSPACE, record, Value::from(vec![2u8]));
+        let mut put = overflowed("a.csv", limits).with_import_rows(OLDER, vec![row]);
+        put.adopted = true;
+        let (counts, calls) = committed(&mut put, "lab/a.csv", known);
+        assert!(!wakes(&calls));
+        counts
+    };
+    assert_eq!(imported(Some(TEN_FILES), false), [added(OLDER, 1)]);
+    assert!(imported(Some(TEN_FILES), true).is_empty());
+    assert!(imported(None, false).is_empty());
+}
+
+#[test]
+fn released_file_uncounted() {
+    // An upload that gives way to the current version's file is released again.
+    let mut put = overflowed("a.csv", Some(TEN_FILES));
+    begin(&mut put).unwrap();
+    put.next(values(vec![None, None, counted(9, 0)])).unwrap();
+    let id = put.version_id.unwrap();
+    put.written_location = Some(written_at("lab-2/a.csv".to_string(), id));
+    assert!(put.link_delta().is_some());
+    put.dedup = put.written_location.clone();
+    assert_eq!(put.link_delta(), None);
 }
