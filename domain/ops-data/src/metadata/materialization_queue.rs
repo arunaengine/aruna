@@ -216,23 +216,31 @@ pub fn group_concurrency(cores: usize) -> usize {
 /// The cores a caller assumes when the host cannot tell how many logical cores it offers.
 pub const UNKNOWN_CORES: usize = 4;
 
-/// One drain pass: materializes the due jobs as one set of document groups with at most
-/// `concurrency` graph calls at once, then settles them in finish transactions of a bounded size.
+/// One drain run: materializes the due documents in sets that run side by side, each document in
+/// at most one of them. A set starts as soon as documents wait and takes more of them the more
+/// wait, and one that takes long keeps no other from starting.
 #[derive(Debug, PartialEq)]
 pub struct MaterializationBatchOperation {
     node: GitNode,
     concurrency: usize,
     link_timer: bool,
+    limits: SetLimits,
+    mode: JobMode,
     now_ms: u64,
     started_ms: u64,
-    scan_ms: u64,
-    finish_started_ms: u64,
-    jobs: usize,
     oldest_lag_ms: u64,
-    has_more_due: bool,
+    /// The due jobs of each document that no set took yet.
+    waiting: VecDeque<ScannedJobs>,
+    /// The documents of open sets, and those a set of this run could not go on with.
+    held: BTreeSet<Ulid>,
+    stuck: BTreeSet<Ulid>,
+    /// The open and ended members of the window by their index.
+    members: Vec<Option<Member>>,
+    scans: usize,
+    /// Whether another scan may find documents.
+    unread: bool,
     next_due_ms: Option<u64>,
     timings: MaterializationBatchTimings,
-    chunks: VecDeque<Vec<FinishedMaterializationJob>>,
     first_error: Option<MetadataMaterializationError>,
     stage: BatchStage,
 }
@@ -240,12 +248,32 @@ pub struct MaterializationBatchOperation {
 #[derive(Debug, PartialEq)]
 enum BatchStage {
     Scan,
-    Groups,
-    Commit,
-    /// Caches the rows a finish opened to more readers.
-    Cache,
+    /// Whether this node has a Git store.
+    Store,
+    Sets,
     Timer,
     Captures,
+}
+
+/// How many sets run at once, how many documents one of them takes at most, and after what time
+/// the run looks for others beside them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SetLimits {
+    sets: usize,
+    documents: usize,
+    pause: Option<Duration>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Member {
+    Scan,
+    /// Looks again after a while, as jobs arrive while a set takes its time.
+    Pause,
+    Set {
+        documents: Vec<Ulid>,
+        scan: usize,
+        started_ms: u64,
+    },
 }
 
 impl Operation for MaterializationBatchOperation {
@@ -258,46 +286,35 @@ impl Operation for MaterializationBatchOperation {
 
     fn first(&mut self) -> MaterializationTurn<MetadataDrainResult> {
         self.started_ms = self.now_ms;
-        let scan = DueJobsOperation::new(self.now_ms, MATERIALIZATION_BATCH_SIZE);
-        Ok(Next::Call(IoCall::child(scan)))
+        Ok(Next::Call(IoCall::child(self.scan())))
     }
 
     fn next(&mut self, result: IoResult) -> MaterializationTurn<MetadataDrainResult> {
-        match std::mem::replace(&mut self.stage, BatchStage::Scan) {
+        match std::mem::replace(&mut self.stage, BatchStage::Sets) {
             BatchStage::Scan => {
-                let (jobs, has_more_due, next_due_ms) =
-                    result.child::<DueJobs, MetadataMaterializationError>()??;
-                self.scan_ms = self.now_ms.saturating_sub(self.started_ms);
-                self.has_more_due = has_more_due;
-                self.next_due_ms = next_due_ms;
-                self.groups(jobs)
+                let due = result.child::<DueJobs, MetadataMaterializationError>()??;
+                self.scanned(due);
+                let Some((_, job)) = self.waiting.front().and_then(|jobs| jobs.first()) else {
+                    return self.summary();
+                };
+                let store = ask_store(job.document_id);
+                self.stage = BatchStage::Store;
+                Ok(Next::Call(store))
             }
-            BatchStage::Groups => {
-                let finished = self.collect(result);
-                self.finish_started_ms = self.now_ms;
-                let mut finished = finished.into_iter().peekable();
-                while finished.peek().is_some() {
-                    let chunk = finished.by_ref().take(MATERIALIZATION_FINISH_CHUNK);
-                    self.chunks.push_back(chunk.collect());
-                }
-                self.finish()
+            BatchStage::Store => {
+                self.mode.captures = takes_captures(result);
+                self.go_on()
             }
-            BatchStage::Commit => match result.child::<Opened, MetadataMaterializationError>() {
-                Ok(Ok(opened)) if opened.is_empty() => self.finish(),
-                Ok(Ok(records)) => {
-                    self.stage = BatchStage::Cache;
-                    let generation = None;
-                    let cache = MetadataEffect::CacheRecords {
-                        records,
-                        generation,
-                    };
-                    Ok(Next::Call(metadata_call(cache)))
+            BatchStage::Sets => match result {
+                IoResult::Group(GroupEvent::Member { index, result }) => {
+                    self.ended(index, result);
+                    self.go_on()
                 }
-                Ok(Err(error)) => self.finish_failed(error),
-                Err(error) => self.finish_failed(error.into()),
+                IoResult::Group(GroupEvent::Closed) => self.timer(),
+                other => Err(MetadataMaterializationError::UnexpectedEvent(
+                    other.label().into(),
+                )),
             },
-            // A cache that missed the rows refills from storage.
-            BatchStage::Cache => self.finish(),
             BatchStage::Timer => {
                 match result.event() {
                     Ok(Event::Task(TaskEvent::Error { message, .. })) => {
@@ -326,137 +343,206 @@ impl Operation for MaterializationBatchOperation {
 }
 
 impl MaterializationBatchOperation {
-    /// `link_timer` arms the repository link and Git capture drains after finished jobs, on a
-    /// node with tasks.
+    /// `concurrency` bounds the graph calls at once. `link_timer` arms the repository link and
+    /// Git capture drains after finished jobs, on a node with tasks.
     pub fn new(node: GitNode, concurrency: usize, link_timer: bool) -> Self {
         Self {
             node,
             concurrency,
             link_timer,
+            limits: SetLimits {
+                sets: concurrency.clamp(1, SETS_LIMIT),
+                documents: SET_DOCUMENTS,
+                pause: Some(NEXT_BATCH_AFTER),
+            },
+            mode: JobMode {
+                captures: true,
+                stages: true,
+            },
             now_ms: 0,
             started_ms: 0,
-            scan_ms: 0,
-            finish_started_ms: 0,
-            jobs: 0,
             oldest_lag_ms: 0,
-            has_more_due: false,
+            waiting: VecDeque::new(),
+            held: BTreeSet::new(),
+            stuck: BTreeSet::new(),
+            members: Vec::new(),
+            scans: 0,
+            unread: true,
             next_due_ms: None,
             timings: MaterializationBatchTimings::default(),
-            chunks: VecDeque::new(),
             first_error: None,
             stage: BatchStage::Scan,
         }
     }
 
-    fn groups(&mut self, jobs: ScannedJobs) -> MaterializationTurn<MetadataDrainResult> {
-        self.jobs = jobs.len();
-        self.oldest_lag_ms = (jobs.iter())
-            .map(|(_, job)| self.started_ms.saturating_sub(job.due_at_ms))
-            .max()
-            .unwrap_or(0);
-        let mut groups: BTreeMap<Ulid, ScannedJobs> = BTreeMap::new();
+    fn scan(&mut self) -> DueJobsOperation {
+        (self.unread, self.scans) = (false, self.scans + 1);
+        let skipped = self.held.union(&self.stuck).copied().collect();
+        DueJobsOperation::new(self.now_ms, MATERIALIZATION_BATCH_SIZE).skipping(skipped)
+    }
+
+    fn scanned(&mut self, (jobs, has_more_due, next_due_ms): DueJobs) {
+        self.unread |= has_more_due;
+        self.next_due_ms = next_due_ms;
+        self.timings.jobs += jobs.len();
+        let lag = |(_, job): &(_, MetadataMaterializationRecord)| {
+            self.now_ms.saturating_sub(job.due_at_ms)
+        };
+        let oldest_lag_ms = jobs.iter().map(lag).max().unwrap_or(0);
+        self.oldest_lag_ms = self.oldest_lag_ms.max(oldest_lag_ms);
+        let mut places: HashMap<Ulid, usize> = HashMap::new();
+        let mut documents: Vec<ScannedJobs> = Vec::new();
         for (job_key, job) in jobs {
-            groups
-                .entry(job.document_id)
-                .or_default()
-                .push((job_key, job));
+            let place = *places.entry(job.document_id).or_insert_with(|| {
+                documents.push(Vec::new());
+                documents.len() - 1
+            });
+            documents[place].push((job_key, job));
         }
-        self.timings.groups = groups.len();
-        if groups.is_empty() {
-            return self.summary();
+        for jobs in &mut documents {
+            jobs.sort_by_key(|(_, job)| job.event_id);
         }
-        let members = (groups.into_values())
-            .map(|mut jobs| {
-                jobs.sort_by_key(|(_, job)| job.event_id);
-                let group = JobGroupOperation::new(jobs, self.node.clone());
-                Effect::SubOperation(boxed_suboperation(group, |result| {
-                    Event::Child(ChildOutcome::new(result))
-                }))
-            })
-            .collect();
-        self.stage = BatchStage::Groups;
+        self.timings.groups += documents.len();
+        self.waiting.extend(documents);
+    }
+
+    fn ended(&mut self, index: usize, result: GroupResult) {
+        let outcome = match result {
+            GroupResult::Done(event) => match *event {
+                Event::Child(outcome) => Some(outcome),
+                _ => None,
+            },
+            _ => None,
+        };
+        let lost = || {
+            let message = "a member of the materialization did not finish".to_string();
+            MetadataMaterializationError::UnexpectedEvent(message)
+        };
+        match self.members.get_mut(index).and_then(Option::take) {
+            Some(Member::Scan) => match outcome.and_then(ChildOutcome::take) {
+                Some(Ok(due)) => self.scanned(due),
+                Some(Err(error)) => self.failed(error),
+                None => self.failed(lost()),
+            },
+            Some(Member::Pause) => self.unread = true,
+            Some(Member::Set { documents, .. }) => {
+                for document_id in &documents {
+                    self.held.remove(document_id);
+                }
+                // A document may have a further event, and others came meanwhile.
+                self.unread = true;
+                match outcome.and_then(ChildOutcome::take) {
+                    Some(Ok(outcome)) => self.finished(outcome),
+                    Some(Err(error)) => {
+                        self.stuck.extend(documents);
+                        self.failed(error);
+                    }
+                    None => {
+                        self.stuck.extend(documents);
+                        self.failed(lost());
+                    }
+                }
+            }
+            None => self.failed(lost()),
+        }
+    }
+
+    fn finished(&mut self, outcome: SetOutcome) {
+        let timings = &mut self.timings;
+        timings.processed = timings.processed.saturating_add(outcome.processed);
+        timings.craqle_elapsed = timings
+            .craqle_elapsed
+            .saturating_add(outcome.craqle_elapsed);
+        timings.finish_elapsed = timings
+            .finish_elapsed
+            .saturating_add(outcome.finish_elapsed);
+        self.stuck.extend(outcome.stuck);
+        self.waiting.extend(outcome.rest);
+        if let Some(error) = outcome.error {
+            self.failed(error);
+        }
+    }
+
+    fn failed(&mut self, error: MetadataMaterializationError) {
+        self.first_error.get_or_insert(error);
+    }
+
+    /// Starts what can start now, or waits for the next member to end.
+    fn go_on(&mut self) -> MaterializationTurn<MetadataDrainResult> {
+        let mut effects = Vec::new();
+        let ending = self.is_ending();
+        while !ending && let Some(set) = self.next_set() {
+            effects.push(member_effect(set));
+        }
+        let (mut asking, mut open_scans) = (false, BTreeSet::new());
+        for member in self.members.iter().flatten() {
+            match member {
+                Member::Set { scan, .. } => {
+                    open_scans.insert(*scan);
+                }
+                Member::Scan | Member::Pause => asking = true,
+            }
+        }
+        let idle = !asking && !ending && self.waiting.is_empty();
+        if idle && self.unread && open_scans.len() < OPEN_SCANS {
+            self.members.push(Some(Member::Scan));
+            effects.push(member_effect(self.scan()));
+            asking = true;
+        }
+        if let Some(pause) = self.limits.pause
+            && !asking
+            && !open_scans.is_empty()
+        {
+            self.members.push(Some(Member::Pause));
+            effects.push(Effect::Delay(pause));
+        }
+        self.stage = BatchStage::Sets;
         Ok(Next::Call(IoCall::Group(EffectGroup {
-            members,
-            limit: self.concurrency.max(1),
-            form: GroupForm::Set,
+            members: effects,
+            limit: self.limits.sets + 1,
+            form: GroupForm::Window,
         })))
     }
 
-    fn collect(&mut self, result: IoResult) -> Vec<FinishedMaterializationJob> {
-        let results = match result {
-            IoResult::Group(GroupEvent::Finished { results }) => results,
-            other => {
-                let error = MetadataMaterializationError::UnexpectedEvent(other.label().into());
-                self.first_error.get_or_insert(error);
-                return Vec::new();
-            }
-        };
-        let mut finished = Vec::new();
-        for member in results {
-            let outcome = match member {
-                GroupResult::Done(event) => match *event {
-                    Event::Child(outcome) => {
-                        outcome.take::<MaterializationGroupOutcome, MetadataMaterializationError>()
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            match outcome {
-                Some(Ok(outcome)) => {
-                    self.timings.processed =
-                        self.timings.processed.saturating_add(outcome.processed);
-                    self.timings.craqle_elapsed =
-                        (self.timings.craqle_elapsed).saturating_add(outcome.craqle_elapsed);
-                    finished.extend(outcome.finished);
-                    if let Some(error) = outcome.error {
-                        self.first_error.get_or_insert(error);
-                    }
-                }
-                Some(Err(error)) => {
-                    self.first_error.get_or_insert(error);
-                }
-                None => {
-                    let error = MetadataMaterializationError::UnexpectedEvent(
-                        "materialization group did not finish".to_string(),
-                    );
-                    self.first_error.get_or_insert(error);
-                }
-            }
+    /// Whether the run starts nothing more. It goes on beside a set that takes long, so nobody
+    /// waits for that one.
+    fn is_ending(&self) -> bool {
+        let slow = self.members.iter().flatten().any(|member| {
+            matches!(member, Member::Set { started_ms, .. }
+                if self.now_ms.saturating_sub(*started_ms) >= SLOW_SET_MS)
+        });
+        !slow && self.now_ms.saturating_sub(self.started_ms) >= RUN_FOR_MS
+    }
+
+    /// A set of the documents that wait longest, sized so that the free places share them.
+    fn next_set(&mut self) -> Option<JobSetOperation> {
+        let is_set = |member: &&Member| matches!(member, Member::Set { .. });
+        let open = self.members.iter().flatten().filter(is_set).count();
+        let free = self.limits.sets.saturating_sub(open);
+        if free == 0 || self.waiting.is_empty() {
+            return None;
         }
-        finished
-    }
-
-    // Chunked so a failure costs one chunk instead of the whole batch, and the craqle work
-    // behind the committed chunks survives.
-    fn finish(&mut self) -> MaterializationTurn<MetadataDrainResult> {
-        let Some(chunk) = self.chunks.pop_front() else {
-            self.timings.finish_elapsed = elapsed(self.finish_started_ms, self.now_ms);
-            return self.timer();
-        };
-        self.stage = BatchStage::Commit;
-        let build = move || CommitFinishOperation::new(chunk.clone());
-        Ok(Next::Call(IoCall::retry_with(
-            build,
-            b"materialization-finish",
-        )))
-    }
-
-    fn finish_failed(
-        &mut self,
-        error: MetadataMaterializationError,
-    ) -> MaterializationTurn<MetadataDrainResult> {
-        self.chunks.clear();
-        self.first_error.get_or_insert(error);
-        self.finish()
+        let share = self.waiting.len().div_ceil(free);
+        let taken = self.waiting.drain(..share.min(self.limits.documents));
+        let jobs: Vec<ScannedJobs> = taken.collect();
+        let documents: Vec<Ulid> = (jobs.iter())
+            .filter_map(|jobs| jobs.first().map(|(_, job)| job.document_id))
+            .collect();
+        self.held.extend(&documents);
+        self.timings.sets += 1;
+        self.members.push(Some(Member::Set {
+            documents,
+            scan: self.scans,
+            started_ms: self.now_ms,
+        }));
+        let limit = self.concurrency.div_ceil(self.limits.sets);
+        let set = JobSetOperation::new(jobs, self.node.clone(), (self.mode, limit));
+        Some(set)
     }
 
     // Finished jobs may queue link pushes and Git snapshots, and both drains stop once their
     // rows are gone.
     fn timer(&mut self) -> MaterializationTurn<MetadataDrainResult> {
-        if let Some(error) = self.first_error.take() {
-            return Err(error);
-        }
         if self.timings.processed > 0 && self.link_timer {
             self.stage = BatchStage::Timer;
             return Ok(Next::Call(IoCall::from(schedule_drain(Duration::ZERO))));
@@ -466,31 +552,47 @@ impl MaterializationBatchOperation {
 
     fn summary(&mut self) -> MaterializationTurn<MetadataDrainResult> {
         let timings = &self.timings;
-        if self.jobs > 0 {
+        let has_more_due = self.unread || !self.waiting.is_empty() || !self.stuck.is_empty();
+        if timings.jobs > 0 {
             info!(
                 event = "pipeline.materialization.summary",
-                jobs = self.jobs,
+                jobs = timings.jobs,
                 processed = timings.processed,
                 groups = timings.groups,
-                scan_ms = self.scan_ms,
+                sets = timings.sets,
+                scans = self.scans,
                 craqle_apply_ms = duration_ms(timings.craqle_elapsed),
                 finish_ms = duration_ms(timings.finish_elapsed),
                 total_ms = self.now_ms.saturating_sub(self.started_ms),
                 oldest_lag_ms = self.oldest_lag_ms,
-                has_more_due = self.has_more_due,
+                has_more_due,
                 "Metadata materialization batch summary"
             );
         }
-        let next_due_after = match self.has_more_due {
+        if let Some(error) = self.first_error.take() {
+            return Err(error);
+        }
+        let next_due_after = match has_more_due {
             true => Some(Duration::ZERO),
             false => (self.next_due_ms).map(|due_at_ms| due_after(self.now_ms, due_at_ms)),
         };
         Ok(Next::Done(MetadataDrainResult {
             processed: timings.processed,
-            has_more_due: self.has_more_due,
+            has_more_due,
             next_due_after,
         }))
     }
+}
+
+/// A member of the window that runs `operation` as a child.
+fn member_effect<O>(operation: O) -> Effect
+where
+    O: Operation<Error = MetadataMaterializationError> + 'static,
+    O::Output: PartialEq + 'static,
+{
+    Effect::SubOperation(boxed_suboperation(operation, |result| {
+        Event::Child(ChildOutcome::new(result))
+    }))
 }
 
 #[derive(Clone, Debug, PartialEq)]
