@@ -415,3 +415,205 @@ async fn evicted_packs_return() {
     first.shutdown().await;
     second.shutdown().await;
 }
+
+/// A small source of test choices that a seed repeats.
+struct Choices(u64);
+
+impl Choices {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((mixed ^ (mixed >> 31)) % limit as u64) as usize
+    }
+}
+
+/// Every row that applying events may write, with the open work and the evidence. When a document
+/// was refused is the only thing in which nodes may differ.
+async fn applied_rows(
+    service: &DocumentSyncService,
+    storage: &StorageHandle,
+) -> BTreeMap<(String, Vec<u8>), Vec<u8>> {
+    let mut rows = BTreeMap::new();
+    for space in [
+        EVENT_LOG_KEYSPACE,
+        METADATA_INDEX_KEYSPACE,
+        METADATA_HOLDERS_KEYSPACE,
+        DOCUMENT_INDEX_KEYSPACE,
+        CREATE_ACCEPTANCE_KEYSPACE,
+        DOCUMENT_CONFLICT_KEYSPACE,
+    ] {
+        let scan = StorageEffect::Iter {
+            key_space: space,
+            prefix: None,
+            start: None,
+            limit: 10_000,
+            txn_id: None,
+        };
+        match storage.send_storage_effect(scan).await {
+            Event::Storage(StorageEvent::IterResult { values, .. }) => rows.extend(
+                (values.into_iter())
+                    .map(|(key, value)| ((space.to_string(), key.to_vec()), value.to_vec())),
+            ),
+            other => panic!("the rows read: {other:?}"),
+        }
+    }
+    for mut row in quarantine_rows(storage).await {
+        row.quarantined_at_ms = 0;
+        let value = postcard::to_allocvec(&row).expect("the evidence encodes");
+        rows.insert(("evidence".to_string(), row.storage_key()), value);
+    }
+    let deferred = read_storage_value(storage, APPLIED_OPS_KEYSPACE, deferred_topics_key()).await;
+    let deferred: BTreeMap<DocumentSyncDependency, BTreeSet<::irokle::TopicId>> = deferred
+        .map(|row| postcard::from_bytes(&row).expect("the open work decodes"))
+        .unwrap_or_default();
+    assert!(deferred.is_empty(), "open work is left: {deferred:?}");
+    for topic_id in SHARDS.map(packed_topic) {
+        let cursor = read_test_cursor(storage, topic_id)
+            .await
+            .unwrap_or_default();
+        let clock = service.node().storage().actor_clock(&topic_id);
+        assert_eq!(
+            cursor,
+            clock.expect("the clock reads"),
+            "the cursor covers all"
+        );
+        let value = postcard::to_allocvec(&cursor).expect("the cursor encodes");
+        rows.insert(("cursor".to_string(), topic_id.as_bytes().to_vec()), value);
+    }
+    rows
+}
+
+/// The next events of one writer: a new document with its registry record, or an update of one.
+/// Some events carry something that no node can apply.
+fn next_payloads(
+    choices: &mut Choices,
+    shard: u32,
+    written: &mut Vec<MetadataEventRecord>,
+) -> Vec<Bytes> {
+    let number = written.len() as u64 + 1;
+    let known = (written.iter()).filter(|record| record.record.placement.shard == shard);
+    let known: Vec<_> = known.filter(|record| record.is_create()).cloned().collect();
+    let record = match choices.below(3) {
+        0 if !known.is_empty() => updated(&known[choices.below(known.len())], number),
+        _ => created(shard, number + 100 * u64::from(shard)),
+    };
+    let mut payloads = vec![payload(&logged(&record))];
+    if record.is_create() {
+        payloads.push(payload(&registered(&record)));
+    }
+    written.push(record);
+    match choices.below(8) {
+        0 => payloads.push(Bytes::from(vec![0xff, number as u8])),
+        1 => payloads.push(payload(&logged(&created(shard + 1, 900 + number)))),
+        _ => {}
+    }
+    payloads
+}
+
+// Three nodes write documents, some alone and some many in one event, lose parts of what they send
+// each other, apply at any time and start over from an empty cursor. In the end all hold the same
+// rows, cursors and evidence as a fourth node that got one event at a time.
+#[tokio::test]
+async fn random_orders_agree() {
+    let seeds = [91, 92, 93].map(node);
+    let topics = SHARDS.map(packed_topic);
+    for seed in 0..12 {
+        let mut choices = Choices(seed);
+        let mut nodes = Vec::new();
+        for (index, own) in [91, 92, 93].into_iter().enumerate() {
+            let peers: Vec<_> = (seeds.iter().enumerate())
+                .filter(|(other, _)| *other != index)
+                .map(|(_, peer)| *peer)
+                .chain([node(94)])
+                .collect();
+            nodes.push(packed_node(own, &peers).await);
+        }
+        let serial = packed_node(94, &seeds).await;
+        let first = &nodes[0].0;
+        first
+            .ensure_sync_topics(&topics, Vec::new())
+            .expect("shard topic geneses");
+        for (other, _) in nodes[1..].iter().chain([&serial]) {
+            exchange(first, other, &topics, || false);
+        }
+        // Each shard has one writer, as a document has one node that takes its writes.
+        let mut written = vec![Vec::new(); nodes.len()];
+        for _ in 0..60 {
+            let index = choices.below(nodes.len());
+            let (service, storage) = &nodes[index];
+            match choices.below(6) {
+                0 | 1 => {
+                    let mut payloads = Vec::new();
+                    for _ in 0..=choices.below(4) {
+                        payloads.extend(next_payloads(
+                            &mut choices,
+                            SHARDS[index],
+                            &mut written[index],
+                        ));
+                    }
+                    let packed = choices.below(2) == 0;
+                    let events = match packed {
+                        true => vec![payloads],
+                        false => payloads.into_iter().map(|payload| vec![payload]).collect(),
+                    };
+                    for payloads in events {
+                        append_pack(service, topics[index], payloads);
+                    }
+                }
+                2 | 3 => {
+                    let other = &nodes[(index + 1 + choices.below(nodes.len() - 1)) % nodes.len()];
+                    let loses = choices.below(3);
+                    let lose = || loses > 0 && choices.below(3) < loses;
+                    exchange(service, &other.0, &topics, lose);
+                }
+                4 => {
+                    let from = choices.below(topics.len());
+                    let pass = service.reconcile_document_topics(topics[from..].iter().copied());
+                    pass.await.expect("the pass runs");
+                }
+                _ => reset_test_cursor(service, topics[choices.below(topics.len())]).await,
+            }
+            let _ = storage;
+        }
+        for _ in 0..3 {
+            for from in &nodes {
+                for to in &nodes {
+                    exchange(&from.0, &to.0, &topics, || false);
+                }
+            }
+        }
+        // The fourth node gets the ops one by one, each applied before the next one comes.
+        for topic_id in topics {
+            let ops = ::irokle::oplog::topological(first.node().storage(), &topic_id);
+            for op in ops.expect("ops read") {
+                let data = SyncData {
+                    topic_id,
+                    ops: vec![op],
+                };
+                let received = serial
+                    .0
+                    .node()
+                    .receive_sync_data_from(first.node().peer_id(), data);
+                received.expect("the op is received");
+                let pass = serial.0.reconcile_document_topics([topic_id]).await;
+                pass.expect("the pass runs");
+            }
+        }
+        let mut expected = None;
+        for (service, storage) in [&serial].into_iter().chain(&nodes) {
+            for _ in 0..3 {
+                let pass = service.reconcile_document_topics(topics).await;
+                pass.expect("the pass runs");
+            }
+            let rows = applied_rows(service, storage).await;
+            assert!(rows.len() > topics.len(), "seed {seed} wrote nothing");
+            let expected = expected.get_or_insert_with(|| rows.clone());
+            assert_eq!(&rows, expected, "seed {seed}");
+        }
+        for (service, _) in nodes.into_iter().chain([serial]) {
+            service.shutdown().await;
+        }
+    }
+}
