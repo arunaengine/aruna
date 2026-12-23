@@ -41,8 +41,10 @@ type Running<'a> = Pin<Box<dyn Future<Output = Event> + 'a>>;
 struct World {
     storage: StorageHandle,
     provider: BTreeMap<String, usize>,
-    /// The provider gives no access to this bucket.
+    /// The provider fails for this bucket.
     refused: Option<String>,
+    /// Another account owns the buckets with these numbers.
+    foreign: Vec<u32>,
     /// The provider's error text for each listing.
     unlisted: Option<String>,
     /// The provider buckets asked for, in order.
@@ -59,6 +61,7 @@ impl World {
             storage: MemoryStorage::open(),
             provider: BTreeMap::new(),
             refused: None,
+            foreign: Vec::new(),
             unlisted: None,
             asked: Vec::new(),
             meanwhile: Vec::new(),
@@ -128,6 +131,11 @@ impl World {
                 if self.refused.as_ref() == Some(&bucket) {
                     let text = "No access to the bucket.".to_string();
                     return BlobEvent::Error(BlobError::WriteError(text));
+                }
+                let number = bucket.rsplit('-').next().and_then(|end| end.parse().ok());
+                if number.is_some_and(|number| self.foreign.contains(&number)) {
+                    let text = format!("No access to bucket `{bucket}`.");
+                    return BlobEvent::Error(BlobError::MakeBucketError(text));
                 }
                 let created = !self.provider.contains_key(&bucket);
                 self.provider.entry(bucket).or_default();
@@ -376,6 +384,25 @@ async fn skips_taken_names() {
     let status = world.status(BUCKET).await;
     assert_eq!(shown(&status), [("lab", 2, false), ("lab-6", 0, true)]);
     assert_eq!(world.asked, ["lab-3", "lab-6"]);
+}
+
+#[tokio::test]
+async fn skips_refused_names() {
+    // Another account owns `lab-2` and `lab-3`.
+    let mut world = World::new(2).await;
+    world.foreign = vec![2, 3];
+    world.set(files(2)).await.unwrap();
+    let status = world.status(BUCKET).await;
+    assert_eq!(shown(&status), [("lab", 2, false), ("lab-4", 0, true)]);
+    assert_eq!(status.failure, None);
+
+    // A key that may use no name at all ends after a few, with the first reason.
+    let mut world = World::new(2).await;
+    world.foreign = (2..100).collect();
+    world.set(files(2)).await.unwrap();
+    assert_eq!(world.asked.len(), NAME_TRIES);
+    let failure = world.status(BUCKET).await.failure.unwrap();
+    assert_eq!(failure.reason, "No access to bucket `lab-2`.");
 }
 
 #[tokio::test]

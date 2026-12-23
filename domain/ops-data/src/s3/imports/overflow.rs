@@ -6,7 +6,7 @@ use super::create::{CreateImportInput, CreateImportOperation};
 use super::{ImportRuleError, RULE_PAGE, provider_reason};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::BlobEffect;
-use aruna_core::errors::ConversionError;
+use aruna_core::errors::{BlobError, ConversionError};
 use aruna_core::events::BlobEvent;
 use aruna_core::keyspaces::{
     BACKEND_IMPORT_KEYSPACE, BUCKET_OVERFLOW_KEYSPACE, IMPORT_COUNT_KEYSPACE,
@@ -39,6 +39,9 @@ const FILE_PAGE: usize = 1_000;
 
 /// Buckets with limits one page looks at.
 const LIMIT_PAGE: usize = 256;
+
+/// Names the provider may refuse in one try, so a key without any access ends.
+const NAME_TRIES: usize = 5;
 
 /// Why a bucket without a 1:1 link takes no limits.
 const UNLINKED: &str = "The bucket is not linked 1:1 to a provider bucket. Link it to a whole \
@@ -355,6 +358,8 @@ pub struct OpenNextOperation {
     /// The provider bucket tried last.
     number: usize,
     name: String,
+    /// Why the provider refused the names tried before.
+    refusals: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -405,6 +410,7 @@ impl OpenNextOperation {
             counts: None,
             number: 0,
             name: String::new(),
+            refusals: Vec::new(),
         }
     }
 
@@ -501,8 +507,18 @@ impl OpenNextOperation {
                 };
                 self.call(OpenStep::List, IoCall::blob(list))
             }
+            BlobEvent::Error(BlobError::MakeBucketError(reason)) => self.name_refused(reason),
             BlobEvent::Error(error) => self.fail(error.reason()),
             _ => Err(ImportRuleError::Unexpected("Ensure")),
+        }
+    }
+
+    /// Another account may own the name, so the next number is tried.
+    fn name_refused(&mut self, reason: String) -> Turn<bool> {
+        self.refusals.push(reason);
+        match self.refusals.len() < NAME_TRIES {
+            true => self.ensure_next(),
+            false => self.fail(self.refusals.swap_remove(0)),
         }
     }
 
