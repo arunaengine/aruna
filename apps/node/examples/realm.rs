@@ -196,8 +196,18 @@ impl Member {
             "draft" => self.draft(field(order, "nodes")?, field(order, "copies")?),
             "install" => self.install(order).await,
             "settle" => self.settle().await,
+            "load" => self.start_load(order),
+            "rate" => {
+                *locked(&self.load()?.rate) = field(order, "rate")?;
+                Ok(json!({}))
+            }
+            "halt" => self.halt(field(order, "at")?).await,
             other => Err(format!("unknown order {other}").into()),
         }
+    }
+
+    fn load(&self) -> Result<&Arc<Load>, BoxError> {
+        self.load.as_ref().ok_or_else(|| "no load runs".into())
     }
 
     fn actor(&self) -> Actor {
@@ -288,6 +298,53 @@ impl Member {
         Ok(json!({ "pending": !clean }))
     }
 
+    /// Starts the load at the time `at`: writes at `rate` per second and the planned samples.
+    fn start_load(&mut self, order: &Value) -> Answer {
+        let (at, writers): (u64, usize) = (field(order, "at")?, field(order, "writers")?);
+        let load = Arc::new(Load {
+            context: self.node.context.clone(),
+            config: self.config.clone(),
+            actor: self.actor(),
+            groups: self.groups.clone(),
+            mixed: field(order, "mixed")?,
+            rate: Mutex::new(field(order, "rate")?),
+            until: Mutex::new(u64::MAX),
+            writes: Semaphore::new(0),
+            reads: Semaphore::new(0),
+            written: Mutex::default(),
+            tallies: Mutex::default(),
+        });
+        self.tasks.spawn(load.clone().pace(at));
+        for writer in 0..writers {
+            self.tasks.spawn(load.clone().write_all(writer));
+        }
+        for _ in 0..READERS {
+            self.tasks.spawn(load.clone().read_all());
+        }
+        let samples = std::mem::take(&mut self.samples);
+        self.tasks.spawn(load.clone().create_samples(samples));
+        self.load = Some(load);
+        Ok(json!({}))
+    }
+
+    /// Ends the load at the time `at`: later samples are neither created nor awaited, and each
+    /// started write still finishes. Answers how many due writes had not started.
+    async fn halt(&mut self, at: u64) -> Answer {
+        let load = self.load()?.clone();
+        *locked(&load.until) = at;
+        locked(&self.watch)
+            .planned
+            .retain(|(_, _, planned)| *planned < at);
+        sleep(Duration::from_nanos(at.saturating_sub(now_ns()))).await;
+        let left = load.writes.available_permits();
+        load.writes.close();
+        load.reads.close();
+        while Arc::strong_count(&load) > 2 {
+            sleep(PACE).await;
+        }
+        Ok(json!({ "left": left }))
+    }
+
     /// The databases of this node: one, or three in a revision that keeps the graphs and the
     /// sync log apart.
     fn databases(&self) -> Vec<(&'static str, Database)> {
@@ -314,6 +371,255 @@ trait GraphDatabase {
 impl GraphDatabase for GraphHandle {
     fn store_database(&self) -> Database {
         Database::memory()
+    }
+}
+
+/// The load of one node. Permits are due writes and reads: the pace adds them, workers take them.
+struct Load {
+    context: Arc<DriverContext>,
+    config: Arc<RealmConfigDocument>,
+    actor: Actor,
+    groups: Vec<GroupId>,
+    mixed: bool,
+    rate: Mutex<f64>,
+    until: Mutex<u64>,
+    writes: Semaphore,
+    reads: Semaphore,
+    written: Mutex<Written>,
+    tallies: Mutex<BTreeMap<&'static str, Tally>>,
+}
+
+#[derive(Default)]
+struct Written {
+    documents: Vec<(GroupId, Ulid)>,
+    /// The last event of each document.
+    newest: HashMap<Ulid, Ulid>,
+    /// When the create of each sample started and ended.
+    samples: Vec<(Ulid, u64, u64)>,
+    /// The documents that got a group so far.
+    grouped: usize,
+}
+
+/// How often one kind of work ran, how long it took in eighths of powers of two of a microsecond,
+/// and its errors.
+#[derive(Default, serde::Serialize)]
+struct Tally {
+    count: u64,
+    times: BTreeMap<u32, u64>,
+    errors: Counts,
+}
+
+impl Load {
+    async fn pace(self: Arc<Self>, at: u64) {
+        sleep(Duration::from_nanos(at.saturating_sub(now_ns()))).await;
+        let mut ticker = interval(PACE);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let (mut last, mut writes, mut reads) = (Instant::now(), 0.0, 0.0);
+        while !self.writes.is_closed() {
+            ticker.tick().await;
+            let due = *locked(&self.rate) * last.elapsed().as_secs_f64();
+            last = Instant::now();
+            writes += due;
+            self.writes.add_permits(writes as usize);
+            writes = writes.fract();
+            if self.mixed {
+                reads += due * READ_SHARE;
+                self.reads.add_permits(reads as usize);
+                reads = reads.fract();
+            }
+        }
+    }
+
+    async fn write_all(self: Arc<Self>, writer: usize) {
+        let mut ids = IdMint::new(rand::random());
+        let mut index = 0;
+        while let Ok(permit) = self.writes.acquire().await {
+            permit.forget();
+            let updated = match self.mixed && index % 10 == 9 {
+                true => self.picked(),
+                false => None,
+            };
+            match updated {
+                Some(document) => self.update(document).await,
+                None => self.create_next(writer, index, &mut ids).await,
+            }
+            index += 1;
+        }
+    }
+
+    async fn create_next(&self, writer: usize, index: usize, ids: &mut IdMint) {
+        let group_id = self.next_group();
+        let path = format!("datasets/bench-{}-{writer}-{index}", self.actor.node_id);
+        let (actor, now_ms) = (&self.actor, now_ns() / 1_000_000);
+        match mint_local_document(&self.config, actor, group_id, &path, ids, now_ms) {
+            Ok(id) => {
+                let payload = mixed_payload("realm", writer, index, id.as_ulid());
+                self.create(group_id, id.as_ulid(), path, payload).await;
+            }
+            Err(error) => self.note("create", Instant::now(), Err::<(), _>(error)),
+        }
+    }
+
+    /// Creates each sample at its time, whether or not the earlier ones have ended.
+    async fn create_samples(self: Arc<Self>, samples: Vec<Sample>) {
+        for (index, sample) in samples.into_iter().enumerate() {
+            sleep(Duration::from_nanos(sample.at.saturating_sub(now_ns()))).await;
+            if sample.at >= *locked(&self.until) {
+                return;
+            }
+            let load = self.clone();
+            tokio::spawn(async move {
+                // Its id in the name makes the watch for it cheap: a search for a rare word.
+                let payload = mixed_payload(&sample.id.to_string(), 0, index, sample.id);
+                let started = now_ns();
+                (load.create(sample.group_id, sample.id, sample.path, payload)).await;
+                let mut written = locked(&load.written);
+                written.samples.push((sample.id, started, now_ns()));
+            });
+        }
+    }
+
+    /// Runs the create of the API after its permission check.
+    async fn create(
+        &self,
+        group_id: GroupId,
+        document_id: Ulid,
+        document_path: String,
+        payload: CreateDocumentPayload,
+    ) {
+        let create = CreateDocumentOperation::new_generated_id(CreateDocumentConfig {
+            actor: self.actor.clone(),
+            group_id,
+            document_id,
+            document_path,
+            public: true,
+            payload,
+        });
+        let started = Instant::now();
+        let entry = CreateEntryOperation::new(create, Some(self.actor.node_id));
+        let created = drive(entry, self.context.as_ref()).await;
+        if let Ok(created) = &created {
+            let mut written = locked(&self.written);
+            written.documents.push((group_id, document_id));
+            (written.newest).insert(document_id, created.record.last_event_id);
+        }
+        self.note("create", started, created);
+    }
+
+    async fn update(&self, (group_id, document_id): (GroupId, Ulid)) {
+        let CreateDocumentPayload::RoCrate { jsonld } = topology::rocrate_payload(document_id)
+        else {
+            return;
+        };
+        let changed = format!("Load test crate changed at {}", now_ns());
+        let update = UpdateDocumentOperation::new(UpdateDocumentConfig {
+            actor: self.actor.clone(),
+            group_id,
+            document_id,
+            public: true,
+            mutation: UpdateDocumentMutation::ReplaceRoCrate {
+                jsonld: jsonld.replace("Load test crate", &changed),
+            },
+            expected_revision: None,
+        });
+        let started = Instant::now();
+        let entry = UpdateEntryOperation::new(update, Some(self.actor.node_id));
+        let updated = drive(entry, self.context.as_ref()).await;
+        if let Ok(record) = &updated {
+            let mut written = locked(&self.written);
+            let newest = written.newest.entry(document_id).or_default();
+            *newest = record.last_event_id.max(*newest);
+        }
+        self.note("update", started, updated);
+    }
+
+    async fn read_all(self: Arc<Self>) {
+        while let Ok(permit) = self.reads.acquire().await {
+            permit.forget();
+            let Some((group_id, document_id)) = self.picked() else {
+                continue;
+            };
+            let started = Instant::now();
+            match rand::random::<u8>() % 20 {
+                0 => self.list_group(group_id).await,
+                1 => {
+                    let caller = (self.actor.realm_id, None);
+                    let query = (COMMON_WORD.to_string(), LIST_DOCS);
+                    let search = LocalSearchOperation::new(caller, (None, None), query, None);
+                    let hits = drive(search, self.context.as_ref()).await;
+                    self.note("search", started, hits);
+                }
+                _ => {
+                    let read = GetDocumentOperation::new(group_id, document_id);
+                    self.note("read", started, drive(read, self.context.as_ref()).await);
+                }
+            }
+        }
+    }
+
+    /// Lists a page of a group, then searches the text of its documents.
+    async fn list_group(&self, group_id: GroupId) {
+        let request = ListVisibleRequest {
+            group_id: Some(group_id),
+            path_prefix: None,
+            include_summary: false,
+            limit: Some(LIST_DOCS),
+            offset: None,
+            order: MetadataListOrder::Created,
+            auth: None,
+        };
+        let started = Instant::now();
+        let list = ListVisibleOperation::new(self.actor.realm_id, request);
+        let listed = drive(list, self.context.as_ref()).await;
+        let records = listed.as_ref().map_or_else(
+            |_| Vec::new(),
+            |page| {
+                page.documents
+                    .iter()
+                    .map(|listed| listed.record.clone())
+                    .collect()
+            },
+        );
+        self.note("list", started, listed);
+        if !records.is_empty() {
+            let started = Instant::now();
+            let found = find_documents(&self.context, records, COMMON_WORD).await;
+            self.note("search_listed", started, found);
+        }
+    }
+
+    fn next_group(&self) -> GroupId {
+        let mut written = locked(&self.written);
+        written.grouped += 1;
+        self.groups[written.grouped / GROUP_DOCS % self.groups.len()]
+    }
+
+    /// A random document of the older half, which has most likely reached the graph store.
+    fn picked(&self) -> Option<(GroupId, Ulid)> {
+        let written = locked(&self.written);
+        let older = written.documents.len() / 2;
+        (older > 0).then(|| written.documents[rand::random::<u64>() as usize % older])
+    }
+
+    fn note<T, E: std::fmt::Debug>(
+        &self,
+        kind: &'static str,
+        started: Instant,
+        result: Result<T, E>,
+    ) {
+        let micros = started.elapsed().as_micros().max(1) as f64;
+        let mut tallies = locked(&self.tallies);
+        let tally = tallies.entry(kind).or_default();
+        match result {
+            Ok(_) => {
+                tally.count += 1;
+                *tally.times.entry((micros.log2() * 8.0) as u32).or_default() += 1;
+            }
+            Err(error) => {
+                let text = format!("{error:?}").chars().take(200).collect();
+                *tally.errors.entry(text).or_default() += 1;
+            }
+        }
     }
 }
 
