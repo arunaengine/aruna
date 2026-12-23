@@ -13,17 +13,22 @@ use super::followups::{FollowUpNode, followup_id, followup_row, order_rows};
 use super::quarantine::quarantine_entries;
 use super::registry::{
     Row, accepted_create, create_fence, event_logged, lifecycle_stale, placement_fence,
-    revision_entries, same_create_event, validate_metadata_event,
+    revision_entries, same_create_event, validate_metadata_event, want_fences,
 };
 use super::{ApplyError, PlacementOutcome, Step, invalid};
 use crate::deferred_topics::DocumentSyncDependency;
 use crate::document::{
     AppliedStep, DocumentChange, DocumentEvent, DocumentReconcileResult, DocumentTarget,
+    order_counter_key,
+};
+use crate::keyspaces::{
+    APPLIED_ORDER_KEYSPACE, CREATE_ACCEPTANCE_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use crate::metadata::MetadataEventRecord;
 use crate::row_plan::{NeedsRows, PlanRows, PlanStop, Planned, RowPlan};
 use crate::storage_entries::{
-    commit_message_entry, create_acceptance_entry, create_projection_entries,
+    commit_message_entry, create_acceptance_entry, create_acceptance_key,
+    create_projection_entries, sync_revision_key,
 };
 use crate::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
 
@@ -222,6 +227,10 @@ impl RowPlan for CreateBatchPlan {
         writes.extend(joined.writes);
         for candidate in &self.candidates {
             let apply = &candidate.apply;
+            if queued.is_some() {
+                let counter = order_counter_key(apply.record.record.document_id);
+                rows.want(APPLIED_ORDER_KEYSPACE, counter);
+            }
             // A candidate that needs rows does not stop the others, so one read serves them all.
             let verdict = match run.check(rows, apply) {
                 Ok(verdict) => verdict,
@@ -346,6 +355,13 @@ impl BatchRun {
     }
 
     fn check(&mut self, rows: &mut PlanRows, apply: &PendingCreateApply) -> Step<Verdict> {
+        let document_id = apply.record.record.document_id;
+        want_fences(rows, &apply.record.record);
+        rows.want(
+            CREATE_ACCEPTANCE_KEYSPACE,
+            create_acceptance_key(document_id),
+        );
+        rows.want(SYNC_REVISION_KEYSPACE, sync_revision_key(&apply.target));
         if create_fence(rows, &apply.record)? {
             return Ok(Verdict::Skip);
         }
@@ -374,7 +390,6 @@ impl BatchRun {
                 ));
             }
         }
-        let document_id = apply.record.record.document_id;
         let accepted = self.accepted(rows, document_id)?;
         if apply.record.is_create() {
             if accepted

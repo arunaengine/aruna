@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::str::FromStr;
+use std::sync::Arc;
 
 use super::{Step, invalid};
 use crate::admin_documents::AdminDocumentTarget;
@@ -23,6 +24,14 @@ fn target_row(rows: &mut PlanRows, target: &DocumentTarget) -> Step<Option<Value
 }
 
 pub fn realm_config(rows: &mut PlanRows, realm_id: RealmId) -> Step<Option<RealmConfigDocument>> {
+    Ok(shared_config(rows, realm_id)?.map(Arc::unwrap_or_clone))
+}
+
+/// The realm config without a copy, for a plan that asks for it again with each event.
+pub fn shared_config(
+    rows: &mut PlanRows,
+    realm_id: RealmId,
+) -> Step<Option<Arc<RealmConfigDocument>>> {
     let target = DocumentTarget::RealmConfig { realm_id };
     let value = target_row(rows, &target)?;
     Ok(value
