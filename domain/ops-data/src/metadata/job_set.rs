@@ -285,9 +285,14 @@ impl JobSetOperation {
         self.commit()
     }
 
-    /// Splits a part whose graphs were all dropped, until the one to blame fails alone.
+    /// Splits a part whose graphs were all dropped, until the one to blame fails alone. A store
+    /// that is not there fails every job at once.
     fn refused(&mut self, mut part: SetPart, graph_iri: Option<String>, error: MetadataError) {
-        if let [_] = part.staged[..] {
+        let everybody = matches!(
+            error,
+            MetadataError::ChannelClosed | MetadataError::HandleMissing | MetadataError::Storage(_)
+        );
+        if everybody || part.staged.len() == 1 {
             let failed = part.staged.drain(..);
             let failed = failed.map(|job| job.failed(&error.clone().into(), self.now_ms));
             part.finished.extend(failed);

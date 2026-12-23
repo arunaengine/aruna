@@ -1029,8 +1029,22 @@ fn refused_set_splits() {
     assert_eq!((outcome.processed, outcome.error), (4, None));
 }
 
-// A document that was deleted leaves the set, one whose staged graph nobody can read changes it
-// on its own, and a storage failure keeps every job of the part for a later run.
+// Without a graph store no document is to blame, so all of them wait and none is tried alone.
+#[test]
+fn missing_store_defers() {
+    let mut set = committing_set(staged_jobs(3));
+    let missing = Error::SetRefused {
+        graph_iri: None,
+        error: MetadataError::HandleMissing,
+    };
+    set.next(failed_commit(missing)).unwrap();
+    assert_eq!(part_of(&set), (vec![], vec![1, 2, 3]));
+    let deferred = |job: &FinishedMaterializationJob| matches!(job, FinishedMaterializationJob::Rescheduled { status, .. } if status.failures == 0);
+    assert!(set.committing.finished.iter().all(deferred));
+}
+
+// A document that was deleted leaves the set, one that needs calls outside the commit changes its
+// graph on its own, and a storage failure keeps every job of the part for a later run.
 #[test]
 fn set_leaves_documents() {
     let document = |number| Ulid::from_parts(number, 1);
