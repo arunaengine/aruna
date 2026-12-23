@@ -24,7 +24,7 @@ use aruna_ops_identity::sync::replicate_documents::{
 };
 use aruna_ops_work::node::api_state::{LoadStateOperation, SaveStateOperation};
 use aruna_ops_work::notifications::watch::digest::InterestOperation;
-use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::driver::{DriverContext, drive, drive_retry};
 use byteview::ByteView;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -114,8 +114,8 @@ pub async fn prepare_core_documents(
     allow_genesis: bool,
     include_node_info: bool,
 ) -> Result<Vec<DocumentTarget>, Box<dyn std::error::Error>> {
-    let ensure = InterestOperation::ensure(realm_id, node_id);
-    let digest_created = drive(ensure, driver_ctx)
+    let ensure = || InterestOperation::ensure(realm_id, node_id);
+    let digest_created = drive_retry(ensure, driver_ctx, node_id.as_bytes())
         .await
         .map_err(|error| format!("failed to initialize local watch interest digest: {error}"))?;
     if digest_created {
