@@ -4,7 +4,7 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::{DEVICE_REPLICA_KEYSPACE, NODE_STATE_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::rows::{outside_answer, outside_call};
 use tracing::warn;
@@ -82,29 +82,82 @@ impl Operation for StoreReplicaOperation {
     }
 }
 
-/// Deletes one replica row.
+/// Reserves the row of a replica this device starts to keep, or takes the reservation back.
 #[derive(Debug, PartialEq)]
-pub struct DeleteReplicaOperation {
-    document_id: Ulid,
+pub struct ReserveReplicaOperation {
+    provisional: ReplicaRecord,
+    release: bool,
+    /// Whether the row changes, once it was read.
+    changed: Option<bool>,
 }
 
-/// The removal of one replica; see [`DeleteReplicaOperation`].
-pub fn delete_replica(document_id: Ulid) -> DeleteReplicaOperation {
-    DeleteReplicaOperation { document_id }
+/// Stores `provisional` unless the document is kept already; a kept one only takes over its
+/// selection. Answers whether it stored the reservation.
+pub fn reserve_replica(provisional: &ReplicaRecord) -> ReserveReplicaOperation {
+    ReserveReplicaOperation {
+        provisional: provisional.clone(),
+        release: false,
+        changed: None,
+    }
 }
 
-impl Operation for DeleteReplicaOperation {
-    type Output = ();
+/// Removes the reservation `provisional`; a row that changed since then belongs to someone else
+/// and stays.
+pub fn release_replica(provisional: &ReplicaRecord) -> ReserveReplicaOperation {
+    ReserveReplicaOperation {
+        release: true,
+        ..reserve_replica(provisional)
+    }
+}
+
+impl Operation for ReserveReplicaOperation {
+    type Output = bool;
     type Error = IoError;
 
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        let row = (DEVICE_REPLICA_KEYSPACE, replica_key(self.document_id));
-        Ok(Next::Call(IoCall::Delete(vec![row])))
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        result.done()?;
-        Ok(Next::Done(()))
+    /// An edit and a refresh read the row and store it again under this hold.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::DocumentWrite(self.provisional.document_id))
+    }
+
+    fn first(&mut self) -> Result<Next<bool>, IoError> {
+        let key = replica_key(self.provisional.document_id);
+        Ok(Next::Call(read_row(DEVICE_REPLICA_KEYSPACE, key)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
+        if let Some(changed) = self.changed {
+            result.done()?;
+            return Ok(Next::Done(changed));
+        }
+        let current = (result.value()?).and_then(|bytes| ReplicaRecord::from_bytes(&bytes).ok());
+        if self.release {
+            if current.as_ref() != Some(&self.provisional) {
+                return Ok(Next::Done(false));
+            }
+            self.changed = Some(true);
+            let row = (
+                DEVICE_REPLICA_KEYSPACE,
+                replica_key(self.provisional.document_id),
+            );
+            return Ok(Next::Call(IoCall::Delete(vec![row])));
+        }
+        self.changed = Some(current.is_none());
+        let stored = match current {
+            Some(current) if current.selected || !self.provisional.selected => {
+                return Ok(Next::Done(false));
+            }
+            Some(current) => ReplicaRecord {
+                selected: true,
+                ..current
+            },
+            None => self.provisional.clone(),
+        };
+        let row = replica_entry(&stored).map_err(|error| IoError::Codec(error.to_string()))?;
+        Ok(Next::Call(IoCall::Write(vec![row])))
     }
 }
 
@@ -183,7 +236,7 @@ mod tests {
     use crate::device::replica::{ReplicaOrigin, replica_key, replica_size};
     use aruna_core::calls::ChildOutcome;
     use aruna_core::effects::StorageEffect;
-    use aruna_core::keyspaces::{DEVICE_GRAPH_KEYSPACE, DEVICE_REPLICA_KEYSPACE};
+    use aruna_core::keyspaces::DEVICE_GRAPH_KEYSPACE;
     use aruna_runner::driver::drive;
 
     // A graph stays counted after its replica row goes: nothing removes it locally yet.
@@ -210,11 +263,7 @@ mod tests {
             drive(cache_usage(), &context).await,
             Ok(replica_size(&held) + 4_000)
         );
-        assert!(
-            drive(delete_replica(held.document_id), &context)
-                .await
-                .is_ok()
-        );
+        assert_eq!(drive(release_replica(&held), &context).await, Ok(true));
         assert_eq!(drive(cache_usage(), &context).await, Ok(4_000));
     }
 
@@ -236,7 +285,7 @@ mod tests {
         assert_eq!(read_replica(id).next(answer), Ok(Next::Done(None)));
     }
 
-    // Storing writes the encoded row; deleting removes it.
+    // Storing writes the encoded row.
     #[test]
     fn writes_replica_rows() {
         let held = replica();
@@ -244,10 +293,33 @@ mod tests {
         let mut store = store_replica(&held);
         assert_eq!(store.first(), Ok(Next::Call(IoCall::Write(vec![row]))));
         assert_eq!(store.next(IoResult::Done), Ok(Next::Done(())));
-        let mut delete = delete_replica(held.document_id);
-        let row = (DEVICE_REPLICA_KEYSPACE, replica_key(held.document_id));
-        assert_eq!(delete.first(), Ok(Next::Call(IoCall::Delete(vec![row]))));
-        assert_eq!(delete.next(IoResult::Done), Ok(Next::Done(())));
+    }
+
+    // A reservation never replaces a kept row, and only an untouched reservation goes again.
+    #[tokio::test]
+    async fn edited_replica_stays() {
+        let (_dir, context) = crate::tests::device::context().await;
+        let mut kept = replica();
+        kept.selected = false;
+        kept.pending_edits = 1;
+        let mut provisional = kept.clone();
+        (provisional.selected, provisional.pending_edits) = (true, 0);
+        let id = kept.document_id;
+        assert_eq!(
+            drive(reserve_replica(&provisional), &context).await,
+            Ok(true)
+        );
+        drive(store_replica(&kept), &context).await.unwrap();
+        assert_eq!(
+            drive(release_replica(&provisional), &context).await,
+            Ok(false)
+        );
+        assert_eq!(
+            drive(reserve_replica(&provisional), &context).await,
+            Ok(false)
+        );
+        kept.selected = true;
+        assert_eq!(drive(read_replica(id), &context).await, Ok(Some(kept)));
     }
 }
 

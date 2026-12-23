@@ -47,8 +47,8 @@ fn selects_held_copy() {
     let mut select = select();
     assert!(asks_child(select.first()));
     assert!(asks_child(select.next(child(Some(replica(false))))));
-    assert_eq!(select.step, SelectStep::Mark);
-    assert!(asks_child(select.next(child(()))));
+    assert_eq!(select.step, SelectStep::Reserve);
+    assert!(asks_child(select.next(child(false))));
     assert_eq!(select.step, SelectStep::Refreshed);
     assert!(asks_child(select.next(child(RefreshOutcome::Unreachable))));
     let done = select.next(child(Some(replica(true))));
@@ -69,10 +69,10 @@ fn undoes_failed_selection() {
         select.first().unwrap();
         assert!(asks_child(select.next(child(None::<ReplicaRecord>))));
         assert_eq!(select.step, SelectStep::Reserve);
-        assert!(asks_child(select.next(child(()))));
+        assert!(asks_child(select.next(child(true))));
         assert!(asks_child(select.next(child(outcome))));
         assert_eq!(select.step, SelectStep::Undo);
-        assert_eq!(select.next(child(())), Err(error));
+        assert_eq!(select.next(child(true)), Err(error));
     }
 }
 
@@ -82,7 +82,7 @@ fn reserve_failure_unavailable() {
     let mut select = select();
     select.first().unwrap();
     select.next(child(None::<ReplicaRecord>)).unwrap();
-    let failed = IoResult::Child(ChildOutcome::new(Err::<(), _>(IoError::Unfinished)));
+    let failed = IoResult::Child(ChildOutcome::new(Err::<bool, _>(IoError::Unfinished)));
     assert_eq!(select.next(failed), Err(SelectionError::Unavailable));
 }
 
