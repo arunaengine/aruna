@@ -6,6 +6,7 @@ use crate::auth::RealmAuth;
 use crate::auth::{parse_group_id, permission_granted};
 use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
+use crate::routes::storage::overflow::BucketLimitsBody;
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{BackendRef, bucket_permission_path};
@@ -238,6 +239,10 @@ pub struct GroupRoutingRequest {
     /// target storage without a fixed bucket. Empty clears it; omitted keeps the stored one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket_template: Option<String>,
+    /// Limits of each provider bucket that a bucket created from now on gets by the template.
+    /// An empty object clears them; omitted keeps the stored ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket_limits: Option<BucketLimitsBody>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
@@ -251,6 +256,9 @@ pub struct GroupRoutingResponse {
     /// The provider bucket template of the target storage for new buckets, if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket_template: Option<String>,
+    /// The provider bucket limits of the target storage for new buckets, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket_limits: Option<BucketLimitsBody>,
     pub warnings: Vec<String>,
 }
 
@@ -475,12 +483,13 @@ pub async fn get_group_routing(
 
     let target = record.and_then(|record| record.default_target);
     let warnings = warnings_for(&state, group_id, target.iter()).await;
-    let (bucket, bucket_template) = target_naming(&state, group_id, target.as_ref()).await?;
+    let naming = target_naming(&state, group_id, target.as_ref()).await?;
     Ok(Json(GroupRoutingResponse {
         group_id: group_id.to_string(),
         default_target: target.map(Into::into),
-        bucket,
-        bucket_template,
+        bucket: naming.bucket,
+        bucket_template: naming.template,
+        bucket_limits: naming.limits,
         warnings,
     }))
 }
@@ -500,8 +509,9 @@ pub async fn get_group_routing(
 - The default is weaker than any matching rule on an individual bucket.
 - It steers writes made after the change. `POST /data/buckets/{bucket}/storage/move` moves
   stored objects of a bucket to where the rules send them now.
-- The group's storage, this default and its `bucket_template` are kept on the node that receives
-  the request and apply only to buckets created on that node. Other nodes keep their own settings.
+- The group's storage, this default, its `bucket_template` and its `bucket_limits` are kept on the
+  node that receives the request and apply only to buckets created on that node. Other nodes keep
+  their own settings.
 - A target this node cannot serve is stored anyway and comes back in `warnings`.
 - A group storage without a fixed bucket takes Aruna's own layout in `bucket`. The bucket is found or
   created and tested with a write and a delete before anything is stored; the storage then lists it
@@ -514,6 +524,11 @@ pub async fn get_group_routing(
   bucket; else 409, since those buckets would have no storage left. The storage record keeps it as `bucket_template`, and both responses return it with
   the shared `bucket`. A template that gives no valid S3 bucket name for a new bucket, or a
   provider bucket another link uses, refuses the bucket's creation.
+- `bucket_limits` gives each bucket created later by the template the same provider bucket limits,
+  as `PUT /data/buckets/{bucket}/storage/overflow` sets them for one bucket: at a limit the next
+  provider bucket opens for new files. Existing buckets keep their own limits. An empty object
+  clears them; without it the storage keeps its stored ones. The storage record keeps them as
+  `bucket_max_objects` and `bucket_max_bytes`.
 - Clearing the target, or naming a class, returns new uploads to Aruna storage; files already on
   the group's storage stay there.
 
@@ -525,7 +540,8 @@ pub async fn get_group_routing(
 - `bucket` is only accepted with a `backend_id` of a storage without a fixed bucket. It follows the
   S3 naming rules and must not be a bucket a linked folder of that storage uses.
 - `bucket_template` is only accepted like `bucket`. It must contain `{bucket}` and give S3 bucket
-  names."#,
+  names.
+- `bucket_limits` is only accepted like `bucket`. Each limit must be greater than zero."#,
     params(("group_id" = String, Path, description = "Group id as a 26-character ULID")),
     request_body(
         content = GroupRoutingRequest,
@@ -547,7 +563,7 @@ pub async fn get_group_routing(
                 ]
             })
         ),
-        (status = 400, description = "Malformed body, the path segment is not a valid group ULID, the target is invalid or names a backend the group does not own, or the bucket is invalid or cannot be used", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the path segment is not a valid group ULID, the target is invalid or names a backend the group does not own, the bucket is invalid or cannot be used, or the template or a limit is invalid", body = ErrorResponse),
         (status = 403, description = "Token from another realm, or no WRITE on the group admin path", body = ErrorResponse),
         (status = 409, description = "A linked folder uses the bucket, a bucket of the group would have no storage without a shared bucket, or the group is being deleted", body = ErrorResponse)
     ),
@@ -568,17 +584,21 @@ pub async fn put_group_routing(
         .transpose()?;
 
     let now = SystemTime::now();
-    let naming = request.bucket.is_some() || request.bucket_template.is_some();
+    let naming = request.bucket.is_some()
+        || request.bucket_template.is_some()
+        || request.bucket_limits.is_some();
     let record = match (target, request.bucket) {
         (Some(RoutingTarget::Backend(BackendRef::Group(backend_id))), bucket) => {
             let operation =
                 PutDefaultOperation::new(group_id, backend_id, bucket, auth.user_id, now)
-                    .with_template(request.bucket_template);
+                    .with_template(request.bucket_template)
+                    .with_limits(request.bucket_limits.map(Into::into));
             drive(operation, &state.get_ctx()).await
         }
         _ if naming => {
             return Err(ServerError::BadRequestMessage(
-                "A bucket or template needs one of the group's storages as target.".to_string(),
+                "A bucket, template or limit needs one of the group's storages as target."
+                    .to_string(),
             ));
         }
         (target, _) => {
@@ -590,12 +610,13 @@ pub async fn put_group_routing(
 
     let target = record.default_target;
     let warnings = warnings_for(&state, group_id, target.iter()).await;
-    let (bucket, bucket_template) = target_naming(&state, group_id, target.as_ref()).await?;
+    let naming = target_naming(&state, group_id, target.as_ref()).await?;
     Ok(Json(GroupRoutingResponse {
         group_id: group_id.to_string(),
         default_target: target.map(Into::into),
-        bucket,
-        bucket_template,
+        bucket: naming.bucket,
+        bucket_template: naming.template,
+        bucket_limits: naming.limits,
         warnings,
     }))
 }
@@ -611,7 +632,8 @@ pub async fn put_group_routing(
 
 **Behavior**
 - A bucket linked whole by a backend import names that rule in `import_id`, its storage folder in
-  `folder` and its S3 bucket in `provider_bucket`.
+  `folder` and its S3 bucket in `provider_bucket`. With several provider buckets this is the one
+  that takes new files; `GET /data/buckets/{bucket}/storage/overflow` lists them all.
 - Else the bucket's own rule for all its keys, then the group default, decides: a group storage
   stores the files in its shared bucket or container (`shared`), and `backend_id` `null` means
   Aruna storage on this node.
@@ -773,23 +795,33 @@ pub(crate) async fn ensure_group_admin(
     .await
 }
 
-/// The shared bucket and the bucket template of a group storage target.
+/// Which provider buckets a group storage target uses.
+#[derive(Default)]
+struct TargetNaming {
+    /// The shared bucket.
+    bucket: Option<String>,
+    template: Option<String>,
+    limits: Option<BucketLimitsBody>,
+}
+
 async fn target_naming(
     state: &ServerState,
     group_id: Ulid,
     target: Option<&RoutingTarget>,
-) -> ServerResult<(Option<String>, Option<String>)> {
+) -> ServerResult<TargetNaming> {
     let Some(RoutingTarget::Backend(BackendRef::Group(backend_id))) = target else {
-        return Ok((None, None));
+        return Ok(TargetNaming::default());
     };
     let record = drive(GetBackendOperation::new(*backend_id), &state.get_ctx())
         .await
         .map_err(|error| ServerError::InternalError(error.into()))?;
     let record = record.filter(|record| record.group_id == group_id);
-    Ok(record.map_or((None, None), |record| {
-        let bucket = record.default_bucket().map(str::to_string);
-        (bucket, record.bucket_template())
-    }))
+    let naming = record.map(|record| TargetNaming {
+        bucket: record.default_bucket().map(str::to_string),
+        template: record.bucket_template(),
+        limits: record.bucket_limits().map(Into::into),
+    });
+    Ok(naming.unwrap_or_default())
 }
 
 #[cfg(test)]
