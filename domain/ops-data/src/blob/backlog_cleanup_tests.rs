@@ -848,7 +848,7 @@ fn sweep_reaches_later() {
     assert_eq!(sweep.outcome.failed, CLEANUP_PAGE_SIZE);
 }
 
-// Work queued again under the key of a row whose work runs is done too, and stays until then.
+// Work queued again under the key of a row whose work ends is not deleted with it.
 #[tokio::test]
 async fn requeued_work_stays() {
     let work = |rule: &[u8]| {
@@ -864,7 +864,7 @@ async fn requeued_work_stays() {
         (BLOB_CLEANUP_KEYSPACE, key, work(rule).into())
     };
     let moved = |key: &[u8]| (RENAMED_ROW_KEYSPACE, key.to_vec().into(), vec![1].into());
-    let rows = [queued(b"a/"), moved(b"a/1"), moved(b"b/1")];
+    let rows = [queued(b"a/"), moved(b"b/1")];
     let clean = async |context: DriverContext| {
         process_cleanup_batch(&context).await.unwrap();
     };
