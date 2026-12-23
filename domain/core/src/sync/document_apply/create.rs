@@ -90,6 +90,8 @@ pub struct CreateBatchOutcome {
     pub notes: Vec<CreateNote>,
     /// The first event that failed. Its topic keeps its cursor; the other topics moved on.
     pub failed: Option<ApplyError>,
+    /// The topics with an event that failed.
+    pub failed_topics: BTreeSet<irokle::TopicId>,
     /// The topics whose cursor stayed.
     pub held: BTreeSet<irokle::TopicId>,
 }
@@ -196,6 +198,7 @@ impl RowPlan for CreateBatchPlan {
                 }
                 Err(PlanStop::Failed(error)) => {
                     held.insert(event.topic_id);
+                    outcome.failed_topics.insert(event.topic_id);
                     outcome.failed.get_or_insert(error);
                     continue;
                 }
@@ -240,6 +243,7 @@ impl RowPlan for CreateBatchPlan {
                 }
                 Err(PlanStop::Failed(error)) => {
                     held.insert(apply.identity.topic);
+                    outcome.failed_topics.insert(apply.identity.topic);
                     outcome.failed.get_or_insert(error);
                     continue;
                 }
