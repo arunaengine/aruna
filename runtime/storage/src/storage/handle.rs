@@ -6,6 +6,7 @@
 use crate::key_index::RangeIndexes;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -592,19 +593,19 @@ impl StorageHandle {
 
     /// Answers a call that only opens, changes or drops a transaction the storage thread need not
     /// know of yet; its next read or its commit carries the call on. Gives back every other call.
-    fn stage_call(&self, effect: StorageEffect) -> Result<StorageEvent, StorageEffect> {
+    fn stage_call(&self, effect: StorageEffect) -> ControlFlow<StorageEvent, StorageEffect> {
         let Some(staged) = self.staged.as_deref() else {
-            return Err(effect);
+            return ControlFlow::Continue(effect);
         };
         let guard = storage_effect_mutates(&effect).then(|| self.metrics.close_lock.read());
         let fenced = self.metrics.mutations_fenced.load(Ordering::SeqCst);
         // The usual way refuses a late change and ends its transaction.
         if guard.is_some() && (fenced || self.writes_closed()) {
-            return Err(effect);
+            return ControlFlow::Continue(effect);
         }
         // A transaction that only reads starts at once, since it shows the state of its start.
         if let StorageEffect::StartTransaction { read: false } = effect {
-            return Ok(match reserve_txn(&self.transaction_cleanup) {
+            return ControlFlow::Break(match reserve_txn(&self.transaction_cleanup) {
                 Ok(txn_id) => {
                     staged.start(txn_id);
                     StorageEvent::TransactionStarted { txn_id }
@@ -613,11 +614,11 @@ impl StorageHandle {
             });
         }
         let Some(txn_id) = effect_txn_id(&effect).filter(|txn_id| self.txn_open(*txn_id)) else {
-            return Err(effect);
+            return ControlFlow::Continue(effect);
         };
         if matches!(effect, StorageEffect::AbortTransaction { .. }) && staged.unsent(txn_id) {
             self.drop_unsent(txn_id);
-            return Ok(StorageEvent::TransactionAborted { txn_id });
+            return ControlFlow::Break(StorageEvent::TransactionAborted { txn_id });
         }
         staged.stage(txn_id, effect)
     }
@@ -661,8 +662,8 @@ impl StorageHandle {
 
     async fn dispatch_queued(&self, effect: StorageEffect) -> StorageEvent {
         let effect = match self.stage_call(effect) {
-            Ok(event) => return self.observe_storage_event(event),
-            Err(effect) => effect,
+            ControlFlow::Break(event) => return self.observe_storage_event(event),
+            ControlFlow::Continue(effect) => effect,
         };
         let (sender, response_rx) = oneshot::channel();
         let operation = storage_effect_kind(&effect);

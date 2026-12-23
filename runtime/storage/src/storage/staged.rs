@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
@@ -37,16 +38,16 @@ impl StagedTxns {
         &self,
         txn_id: Ulid,
         effect: StorageEffect,
-    ) -> Result<StorageEvent, StorageEffect> {
+    ) -> ControlFlow<StorageEvent, StorageEffect> {
         let Some(answer) = staged_answer(&effect) else {
-            return Err(effect);
+            return ControlFlow::Continue(effect);
         };
         let mut open = self.0.lock();
         let Some(calls) = open.get_mut(&txn_id) else {
-            return Err(effect);
+            return ControlFlow::Continue(effect);
         };
         calls.effects.push(effect);
-        Ok(answer)
+        ControlFlow::Break(answer)
     }
 
     /// Takes the waiting calls for a call that carries them.
@@ -153,9 +154,9 @@ mod tests {
     fn restores_in_order() {
         let (staged, txn_id) = (StagedTxns::default(), Ulid::from_parts(1, 1));
         staged.start(txn_id);
-        staged.stage(txn_id, write(txn_id, "a")).unwrap();
+        assert!(staged.stage(txn_id, write(txn_id, "a")).is_break());
         let refused = staged.take(txn_id).unwrap();
-        staged.stage(txn_id, write(txn_id, "b")).unwrap();
+        assert!(staged.stage(txn_id, write(txn_id, "b")).is_break());
         staged.restore(txn_id, refused);
 
         let calls = staged.take(txn_id).unwrap();
@@ -170,9 +171,9 @@ mod tests {
     #[test]
     fn stages_known_writes() {
         let (staged, txn_id) = (StagedTxns::default(), Ulid::from_parts(1, 1));
-        assert!(staged.stage(txn_id, write(txn_id, "a")).is_err());
+        assert!(staged.stage(txn_id, write(txn_id, "a")).is_continue());
         staged.start(txn_id);
-        assert!(staged.stage(txn_id, write(txn_id, "a")).is_ok());
+        assert!(staged.stage(txn_id, write(txn_id, "a")).is_break());
         assert!(staged.end(txn_id));
     }
 }
