@@ -12,6 +12,7 @@ use crate::jobs::repository::test_support::{
 };
 use aruna_core::effects::Effect;
 use aruna_core::structs::execution::harvest::{HarvestGranularity, HarvestSelector};
+use aruna_runner::testing::{RowChanges, child_changes};
 
 fn source() -> HarvestSource {
     HarvestSource {
@@ -389,6 +390,11 @@ fn apply(deleted: bool) -> ApplyRecordOperation {
     operation
 }
 
+/// The answer of a provenance row change.
+fn row_kept(kept: bool) -> IoResult {
+    child::<_, IoError>(Ok(kept))
+}
+
 fn local() -> Option<NodeId> {
     Some(link().owner_node)
 }
@@ -477,21 +483,21 @@ fn pending_row_first() {
     operation.row = Some(provenance(HarvestRecordState::PendingCreate, 100));
     operation.step = ApplyStep::MintPending(document());
     assert!(matches!(
-        operation.next(written()),
+        operation.next(row_kept(true)),
         Ok(Next::Call(IoCall::Child(_)))
     ));
     let create = operation.create_call(document()).unwrap();
     assert_eq!(operation.next(allowed()), Ok(Next::Call(create)));
     assert!(matches!(
         operation.next(created()),
-        Ok(Next::Call(IoCall::Effect(_)))
+        Ok(Next::Call(IoCall::Child(_)))
     ));
     assert_eq!(
         operation.row.as_ref().map(|row| row.state),
         Some(HarvestRecordState::Live)
     );
     assert_eq!(
-        operation.next(written()),
+        operation.next(row_kept(true)),
         Ok(Next::Done(RecordApplied::Minted))
     );
 }
@@ -517,10 +523,10 @@ fn existing_document_updated() {
     );
     assert!(matches!(
         operation.next(updated(Ok(registry_record()))),
-        Ok(Next::Call(IoCall::Effect(_)))
+        Ok(Next::Call(IoCall::Child(_)))
     ));
     assert_eq!(
-        operation.next(written()),
+        operation.next(row_kept(true)),
         Ok(Next::Done(RecordApplied::Minted))
     );
 }
@@ -536,10 +542,10 @@ fn stored_document_updated() {
     );
     assert!(matches!(
         operation.next(updated(Ok(registry_record()))),
-        Ok(Next::Call(IoCall::Effect(_)))
+        Ok(Next::Call(IoCall::Child(_)))
     ));
     assert_eq!(
-        operation.next(written()),
+        operation.next(row_kept(true)),
         Ok(Next::Done(RecordApplied::Updated))
     );
 }
@@ -613,14 +619,14 @@ fn withdrawn_record_tombstones() {
     let absent = child::<(), MetadataWriteError>(Err(MetadataWriteError::NotFound));
     assert!(matches!(
         operation.next(absent),
-        Ok(Next::Call(IoCall::Effect(_)))
+        Ok(Next::Call(IoCall::Child(_)))
     ));
     assert_eq!(
         operation.row.as_ref().map(|row| row.state),
         Some(HarvestRecordState::Tombstoned)
     );
     assert_eq!(
-        operation.next(written()),
+        operation.next(row_kept(true)),
         Ok(Next::Done(RecordApplied::Tombstoned))
     );
 }
@@ -708,4 +714,24 @@ fn failed_delete_sorted() {
         panic!("a failed delete ends the record");
     };
     assert!(error.message.starts_with("harvest apply: "));
+}
+
+// Two harvests that both saw a record as new never mint two documents: the one whose row was
+// written meanwhile stops before it creates anything.
+#[test]
+fn other_harvest_stops() {
+    let mut operation = apply(false);
+    operation
+        .next(read_answer::<HarvestProvenance>(None))
+        .unwrap();
+    operation.row = Some(provenance(HarvestRecordState::PendingCreate, 100));
+    let Ok(Next::Call(write)) = operation.write_row(ApplyStep::MintPending(document())) else {
+        panic!("expected the row change");
+    };
+    let taken = |_: &ByteView| Some(ByteView::from(vec![1]));
+    assert_eq!(child_changes(write, taken), RowChanges::default());
+    assert!(matches!(
+        operation.next(row_kept(false)),
+        Err(HarvestFailure::Job(_))
+    ));
 }
