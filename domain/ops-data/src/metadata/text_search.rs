@@ -95,12 +95,6 @@ impl LocalSearchOperation {
         }
     }
 
-    /// Searches only the graphs of documents in `shards`, when given.
-    pub fn within(mut self, shards: Option<ShardSet>) -> Self {
-        self.shards = shards;
-        self
-    }
-
     pub fn after(mut self, watermark: Option<SearchWatermark>) -> Self {
         self.watermark = watermark;
         self
@@ -234,6 +228,12 @@ impl Operation for LocalSearchOperation {
 }
 
 impl LocalSearchOperation {
+    /// Searches only the graphs of documents in `shards`, when given.
+    pub fn within(mut self, shards: Option<ShardSet>) -> Self {
+        self.shards = shards;
+        self
+    }
+
     fn step(&mut self, result: IoResult) -> Turn {
         match std::mem::replace(&mut self.stage, SearchStage::Search) {
             SearchStage::Registry => {

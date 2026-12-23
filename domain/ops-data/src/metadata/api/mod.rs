@@ -67,8 +67,6 @@ mod bucket_page;
 pub mod bucket_search;
 mod distributed;
 pub mod distributed_types;
-pub mod document_count;
-pub mod document_page;
 pub mod document_query;
 pub mod export;
 pub mod export_types;
@@ -96,6 +94,8 @@ pub mod realm_search;
 pub mod references;
 pub mod search;
 pub mod search_types;
+pub mod shard_count;
+pub mod shard_page;
 pub(crate) mod title;
 
 use self::fanout_types::MetadataFanoutScope;

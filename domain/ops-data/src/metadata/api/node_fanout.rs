@@ -182,10 +182,9 @@ pub(super) trait NodeCalls: Send + std::fmt::Debug + PartialEq + 'static {
 /// Every node's answer in the order asked, with how complete the fanout was.
 pub(super) type FanoutParts<T> = (Vec<(NodeId, T)>, MetadataFanoutStats);
 
-/// Asks this node alone in local mode, else the nodes of its scope, `QUERY_FANOUT_LIMIT` at a
-/// time, within the scope's deadline. A scope over shards asks few nodes that serve them all and
-/// asks another holder for each shard a node failed or refused; any other scope asks at most
-/// `QUERY_MAX_NODES` realm nodes by rank. A forbidden answer fails the fanout.
+/// Asks this node alone in local mode, else the nodes of its scope within its deadline. A scope
+/// over shards asks few nodes that serve them all, then others for each shard that failed; any
+/// other scope asks `QUERY_MAX_NODES` realm nodes by rank. A forbidden answer fails the fanout.
 #[derive(Debug, PartialEq)]
 pub(super) struct NodeFanoutOperation<C: NodeCalls> {
     realm_id: RealmId,

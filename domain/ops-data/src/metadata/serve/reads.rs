@@ -19,13 +19,13 @@ use aruna_core::structs::storage::release::HolderAnswer;
 
 use super::ServeNode;
 use crate::metadata::api::MetadataApiError;
-use crate::metadata::api::document_count::DocumentCountOperation;
-use crate::metadata::api::document_page::{DocumentPageOperation, SummariesOperation};
 use crate::metadata::api::links::local::{LinksLocalOperation, SetPreviewOperation};
 use crate::metadata::api::path::LocalPathOperation;
 use crate::metadata::api::preflight::local::references_preflight_local;
 use crate::metadata::api::public_page::PublicPageOperation;
 use crate::metadata::api::references::ReferencesOperation;
+use crate::metadata::api::shard_count::DocumentCountOperation;
+use crate::metadata::api::shard_page::{DocumentPageOperation, SummariesOperation};
 use crate::metadata::forward::write::read_error;
 use crate::metadata::identifier_lookup::{IdentifierLookupOperation, IdentifierQuery};
 use crate::metadata::local_query::LocalQueryOperation;

@@ -33,10 +33,9 @@ use aruna_ops_identity::forward::fetch::{
 
 type Candidates = Vec<MetadataPathCandidate>;
 
-/// Resolves a group path to its winning document under one deadline. Without a local node this
-/// node's claims decide; a node outside the sync set lets a ranked peer resolve, and a sync node
-/// merges the claims of every document shard. A shard no holder answered for could hide the
-/// winner, so the lookup is unavailable without it.
+/// Resolves a group path to its winning document: on a node without a network from its own claims,
+/// on a device through a ranked peer, else from the claims of every document shard. A shard no
+/// holder answered for could hide the winner, so the lookup is unavailable without it.
 #[derive(Debug, PartialEq)]
 pub struct LookupPathOperation {
     realm_id: RealmId,

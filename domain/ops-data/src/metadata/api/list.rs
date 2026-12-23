@@ -18,7 +18,6 @@ use aruna_core::structs::identity::group::Group;
 use aruna_core::types::Key;
 
 use super::access::internal;
-use super::document_page::{DocumentPageOperation, SummariesOperation, list_order, position_of};
 use super::export::{SummaryOperation, keep_summary};
 use super::fanout_types::{MetadataFanoutOperation, MetadataFanoutScope, fanout_bearer};
 use super::list_types::{
@@ -29,6 +28,7 @@ use super::node_fanout::{
     FanoutParts, NodeAsk, NodeCalls, NodeFanoutOperation, NodePart, child_part, peer_answer,
     peer_request,
 };
+use super::shard_page::{DocumentPageOperation, SummariesOperation, list_order, position_of};
 use super::{
     AuthContext, AuthToken, DISTRIBUTED_QUERY_DEADLINE, EVENT_LOG_KEYSPACE, Event, GroupId,
     HashMap, LIST_METADATA_SIZE, ListGroupOperation, MetadataApiError, MetadataEventRecord,
