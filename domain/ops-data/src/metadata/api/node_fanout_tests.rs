@@ -308,8 +308,15 @@ fn realm_config(nodes: u8) -> RealmConfigDocument {
 
 /// A fanout over every document shard of `nodes` nodes, up to its first requests.
 fn sharded(nodes: u8, partial: bool) -> NodeFanoutOperation<Numbers> {
+    labeled(MetadataFanoutOperation::List, nodes, partial)
+}
+
+fn labeled(
+    label: MetadataFanoutOperation,
+    nodes: u8,
+    partial: bool,
+) -> NodeFanoutOperation<Numbers> {
     let scope = MetadataFanoutScope::new(None, None, partial).over_shards(None);
-    let label = MetadataFanoutOperation::List;
     let mut fanout = NodeFanoutOperation::new((realm(), node(1)), scope, label, Numbers);
     fanout.stamp(1_000);
     fanout.first().unwrap();
@@ -346,6 +353,34 @@ fn full_holder_alone() {
     let asks = asks(&fanout);
     assert_eq!(asks.len(), 1);
     assert_eq!(asks[0].node, node(1));
+}
+
+// A short read leaves a silent node soon while others hold its shards, whereas a query may take
+// long, and the last holders get all the time that is left.
+#[test]
+fn short_reads_hurry() {
+    let wait = |label, nodes| {
+        let mut fanout = labeled(label, nodes, true);
+        let asked = group(fanout.next(holder_facts(Vec::new())));
+        match asked.form {
+            GroupForm::All { deadline } => deadline,
+            other => panic!("expected a round for all, got {other:?}"),
+        }
+    };
+    let (list, query) = (
+        MetadataFanoutOperation::List,
+        MetadataFanoutOperation::Query,
+    );
+    assert_eq!(wait(list, 6), Some(QUICK_ROUND));
+    assert_eq!(wait(query, 6), Some(DISTRIBUTED_QUERY_DEADLINE / 2));
+    let scope = MetadataFanoutScope::new(None, None, true).over_shards(None);
+    let mut alone = NodeFanoutOperation::new((realm(), node(1)), scope, list, Numbers);
+    alone.stamp(1_000);
+    alone.first().unwrap();
+    let config = Ok::<_, GetConfigError>(realm_config(1));
+    let asked = group(alone.next(IoResult::Child(ChildOutcome::new(config))));
+    let deadline = Some(DISTRIBUTED_QUERY_DEADLINE);
+    assert!(matches!(asked.form, GroupForm::All { deadline: left } if left == deadline));
 }
 
 // A node that fails or refuses shards is replaced by other holders of exactly those shards, and

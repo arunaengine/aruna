@@ -179,6 +179,9 @@ pub(super) trait NodeCalls: Send + std::fmt::Debug + PartialEq + 'static {
     fn record(&self, _span: &Span, _result: &Result<Self::Part, MetadataReadError>) {}
 }
 
+/// How long a read that takes milliseconds waits for a node that others can stand in for.
+const QUICK_ROUND: Duration = Duration::from_secs(2);
+
 /// Every node's answer in the order asked, with how complete the fanout was.
 pub(super) type FanoutParts<T> = (Vec<(NodeId, T)>, MetadataFanoutStats);
 
@@ -424,7 +427,8 @@ impl<C: NodeCalls> NodeFanoutOperation<C> {
     }
 
     /// Asks for the open shards, or ends the fanout once no node is left for any of them. While
-    /// another holder is left, a round takes at most half of the time that remains.
+    /// another holder is left, a round takes at most half of the time that remains, and for a
+    /// short read not longer than [`QUICK_ROUND`].
     fn ask_shards(&mut self) -> FanoutTurn<C::Part> {
         let subject = self.subject();
         let rounds = &self.shards;
@@ -435,7 +439,8 @@ impl<C: NodeCalls> NodeFanoutOperation<C> {
             return self.shards_done();
         }
         let wait = match rounds.holders.spare(&cover) {
-            true => remaining / 2,
+            true if self.label == MetadataFanoutOperation::Query => remaining / 2,
+            true => QUICK_ROUND.min(remaining / 2),
             false => remaining,
         };
         let asks = (cover.nodes.into_iter())

@@ -167,7 +167,7 @@ mod tests {
         assert_eq!(change.held[0], config);
         assert_eq!(change.deletes, registry_delete_entries(&left));
         let key = left_record_key(&left.placement, left.document_id);
-        assert!(key.starts_with(&left_record_prefix(&left.placement)));
+        assert!(key.starts_with(left_record_prefix(&left.placement).as_ref()));
         assert_eq!(
             change.writes,
             vec![(LEFT_RECORD_KEYSPACE, key, bytes(&left))]
