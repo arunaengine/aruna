@@ -8,10 +8,12 @@ use std::collections::HashSet;
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::effects::{Effect, EffectGroup, GroupForm};
 use aruna_core::events::{Event, GroupEvent, GroupResult};
+use aruna_core::metadata::api::DocumentCounts;
 use aruna_core::metadata::{
     MetadataEffect, MetadataError, MetadataEvent, REGISTRY_CANDIDATE_LIMIT,
 };
 use aruna_core::operation::{Operation, boxed_suboperation};
+use aruna_core::placement::cover::ShardSet;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::GroupId;
@@ -27,13 +29,6 @@ use aruna_core::metadata::CRATE_PROFILE_IRI;
 
 const SUMMARY_FANOUT_LIMIT: usize = 8;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct GroupDocumentCounts {
-    pub dataset_count: u64,
-    pub profile_count: u64,
-    pub process_run_count: u64,
-}
-
 #[derive(Debug, PartialEq)]
 enum PurposeStage {
     Probe,
@@ -41,34 +36,36 @@ enum PurposeStage {
     Summaries(Vec<String>),
 }
 
-/// Exact lifecycle-live metadata-document counts for one group, classified solely from each
-/// document's root RO-Crate entity via bounded root-summary reads; full paths never load.
-/// `None` without a metadata subsystem.
+/// Exact counts of one group's live metadata documents this node holds, those of the given shards
+/// only, classified solely from each document's root RO-Crate entity via bounded root-summary
+/// reads; full paths never load. `None` without a metadata subsystem.
 #[derive(Debug, PartialEq)]
 pub struct GroupPurposeOperation {
     realm_id: RealmId,
     group_id: GroupId,
+    shards: Option<ShardSet>,
     stage: PurposeStage,
 }
 
 impl GroupPurposeOperation {
-    pub fn new(realm_id: RealmId, group_id: GroupId) -> Self {
+    pub fn new(realm_id: RealmId, group_id: GroupId, shards: Option<ShardSet>) -> Self {
         Self {
             realm_id,
             group_id,
+            shards,
             stage: PurposeStage::Probe,
         }
     }
 
-    fn summaries(
-        &mut self,
-        records: Vec<MetadataRegistryRecord>,
-    ) -> Next<Option<GroupDocumentCounts>> {
+    fn summaries(&mut self, records: Vec<MetadataRegistryRecord>) -> Next<Option<DocumentCounts>> {
         let records: Vec<_> = (records.into_iter())
             .filter(|record| record.realm_id == self.realm_id && record.group_id == self.group_id)
+            .filter(|record| {
+                (self.shards.as_ref()).is_none_or(|shards| shards.contains(&record.placement))
+            })
             .collect();
         if records.is_empty() {
-            return Next::Done(Some(GroupDocumentCounts::default()));
+            return Next::Done(Some(DocumentCounts::default()));
         }
         let graphs = records
             .iter()
@@ -90,14 +87,14 @@ impl GroupPurposeOperation {
         }))
     }
 
-    fn counted(
-        graphs: Vec<String>,
-        result: IoResult,
-    ) -> Result<GroupDocumentCounts, MetadataApiError> {
+    fn counted(graphs: Vec<String>, result: IoResult) -> Result<DocumentCounts, MetadataApiError> {
         let IoResult::Group(GroupEvent::Finished { results }) = result else {
             return Err(MetadataApiError::ServiceUnavailable);
         };
-        let mut counts = GroupDocumentCounts::default();
+        let mut counts = DocumentCounts {
+            documents: graphs.len() as u64,
+            ..DocumentCounts::default()
+        };
         for (graph_iri, member) in graphs.iter().zip(results) {
             let GroupResult::Done(event) = member else {
                 return Err(MetadataApiError::ServiceUnavailable);
@@ -108,9 +105,9 @@ impl GroupPurposeOperation {
             let summary = outcome.take::<String, MetadataApiError>();
             let summary = summary.ok_or(MetadataApiError::ServiceUnavailable)??;
             match classify_root_summary(&summary, graph_iri)? {
-                DocumentPurpose::Profile => counts.profile_count += 1,
-                DocumentPurpose::ProcessRun => counts.process_run_count += 1,
-                DocumentPurpose::Dataset => counts.dataset_count += 1,
+                DocumentPurpose::Profile => counts.profiles += 1,
+                DocumentPurpose::ProcessRun => counts.process_runs += 1,
+                DocumentPurpose::Dataset => counts.datasets += 1,
             }
         }
         Ok(counts)
@@ -118,10 +115,10 @@ impl GroupPurposeOperation {
 }
 
 impl Operation for GroupPurposeOperation {
-    type Output = Option<GroupDocumentCounts>;
+    type Output = Option<DocumentCounts>;
     type Error = MetadataApiError;
 
-    fn first(&mut self) -> Result<Next<Option<GroupDocumentCounts>>, MetadataApiError> {
+    fn first(&mut self) -> Result<Next<Option<DocumentCounts>>, MetadataApiError> {
         // The cache probe tells a node without a metadata subsystem apart.
         let probe = MetadataEffect::CachedGroup {
             group_id: self.group_id,
@@ -129,10 +126,7 @@ impl Operation for GroupPurposeOperation {
         Ok(Next::Call(metadata_call(probe)))
     }
 
-    fn next(
-        &mut self,
-        result: IoResult,
-    ) -> Result<Next<Option<GroupDocumentCounts>>, MetadataApiError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<DocumentCounts>>, MetadataApiError> {
         match std::mem::replace(&mut self.stage, PurposeStage::Records) {
             PurposeStage::Probe => {
                 if let Event::Metadata(MetadataEvent::Error {
@@ -230,13 +224,18 @@ mod tests {
         context: &DriverContext,
         realm_id: RealmId,
         group_id: GroupId,
-    ) -> Result<Option<GroupDocumentCounts>, MetadataApiError> {
-        drive(GroupPurposeOperation::new(realm_id, group_id), context).await
+    ) -> Result<Option<DocumentCounts>, MetadataApiError> {
+        drive(
+            GroupPurposeOperation::new(realm_id, group_id, None),
+            context,
+        )
+        .await
     }
 
     #[test]
     fn missing_subsystem_empty() {
-        let mut count = GroupPurposeOperation::new(RealmId::from_bytes(REALM_SEED), Ulid::nil());
+        let mut count =
+            GroupPurposeOperation::new(RealmId::from_bytes(REALM_SEED), Ulid::nil(), None);
         assert!(matches!(count.first(), Ok(Next::Call(IoCall::Effect(_)))));
         let missing = IoResult::Event(Box::new(Event::Metadata(MetadataEvent::Error {
             graph_iri: None,
@@ -247,7 +246,8 @@ mod tests {
 
     #[test]
     fn empty_group_zero() {
-        let mut count = GroupPurposeOperation::new(RealmId::from_bytes(REALM_SEED), Ulid::nil());
+        let mut count =
+            GroupPurposeOperation::new(RealmId::from_bytes(REALM_SEED), Ulid::nil(), None);
         count.first().unwrap();
         let cached = IoResult::Event(Box::new(Event::Metadata(MetadataEvent::CachedGroup {
             records: None,
@@ -262,7 +262,7 @@ mod tests {
         >(Vec::new())));
         assert_eq!(
             count.next(none),
-            Ok(Next::Done(Some(GroupDocumentCounts::default())))
+            Ok(Next::Done(Some(DocumentCounts::default())))
         );
     }
 
@@ -431,7 +431,7 @@ mod tests {
 
         assert_eq!(
             drive(
-                RealmDocumentsOperation::new(fixture.realm_id),
+                RealmDocumentsOperation::new(fixture.realm_id, None),
                 &fixture.context
             )
             .await
@@ -453,7 +453,7 @@ mod tests {
 
         assert_eq!(
             drive(
-                RealmDocumentsOperation::new(fixture.realm_id),
+                RealmDocumentsOperation::new(fixture.realm_id, None),
                 &fixture.context
             )
             .await
@@ -487,7 +487,7 @@ mod tests {
 
         assert_eq!(
             drive(
-                RealmDocumentsOperation::new(fixture.realm_id),
+                RealmDocumentsOperation::new(fixture.realm_id, None),
                 &fixture.context
             )
             .await
@@ -588,10 +588,11 @@ mod tests {
             count_group_purpose(&fixture.context, fixture.realm_id, group_id)
                 .await
                 .expect("purpose count succeeds"),
-            Some(GroupDocumentCounts {
-                dataset_count: 1,
-                profile_count: 1,
-                process_run_count: 1,
+            Some(DocumentCounts {
+                documents: 3,
+                datasets: 1,
+                profiles: 1,
+                process_runs: 1,
             })
         );
     }
@@ -614,7 +615,7 @@ mod tests {
 
         assert_eq!(
             drive(
-                RealmDocumentsOperation::new(RealmId::from_bytes(REALM_SEED)),
+                RealmDocumentsOperation::new(RealmId::from_bytes(REALM_SEED), None),
                 &context
             )
             .await

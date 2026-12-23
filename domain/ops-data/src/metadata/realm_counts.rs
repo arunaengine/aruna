@@ -6,6 +6,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::GROUP_KEYSPACE;
 use aruna_core::metadata::MetadataError;
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::placement::cover::ShardSet;
 use aruna_core::rows::{PrefixPages, decode};
 use aruna_core::structs::identity::group::Group;
 use aruna_core::structs::identity::realm::RealmId;
@@ -27,19 +28,21 @@ pub enum RealmCountError {
     Records(#[from] LiveRecordsError),
 }
 
-/// Realm-wide count of live metadata documents, unfiltered by readability and excluding
-/// lifecycle-deleted ones. `None` without a metadata subsystem. Only document volume is
-/// disclosed, never a per-caller glob evaluation.
+/// Count of the realm's live metadata documents this node holds, those of the given shards only,
+/// unfiltered by readability and excluding lifecycle-deleted ones. `None` without a metadata
+/// subsystem. Only document volume is disclosed, never a per-caller glob evaluation.
 #[derive(Debug, PartialEq)]
 pub struct RealmDocumentsOperation {
     realm_id: RealmId,
+    shards: Option<ShardSet>,
     filtering: bool,
 }
 
 impl RealmDocumentsOperation {
-    pub fn new(realm_id: RealmId) -> Self {
+    pub fn new(realm_id: RealmId, shards: Option<ShardSet>) -> Self {
         Self {
             realm_id,
+            shards,
             filtering: false,
         }
     }
@@ -62,7 +65,11 @@ impl Operation for RealmDocumentsOperation {
         match result.child::<Registry, MetadataError>()? {
             Ok(records) => {
                 self.filtering = true;
-                let live = LiveRecordsOperation::new(records.to_vec(), None);
+                let asked = |record: &&MetadataRegistryRecord| {
+                    (self.shards.as_ref()).is_none_or(|shards| shards.contains(&record.placement))
+                };
+                let records = records.iter().filter(asked).cloned().collect();
+                let live = LiveRecordsOperation::new(records, None);
                 Ok(Next::Call(IoCall::child(live)))
             }
             Err(MetadataError::HandleMissing) => Ok(Next::Done(None)),
@@ -177,7 +184,7 @@ mod tests {
 
     #[test]
     fn documents_count_realm() {
-        let mut count = RealmDocumentsOperation::new(realm());
+        let mut count = RealmDocumentsOperation::new(realm(), None);
         let read = IoCall::child(RegistryReadOperation::new());
         assert_eq!(count.first(), Ok(Next::Call(read)));
         let records = vec![record(realm()), record(other_realm())];
@@ -192,14 +199,14 @@ mod tests {
     #[test]
     fn missing_handle_unknown() {
         // An absent count must stay distinguishable from zero documents.
-        let mut count = RealmDocumentsOperation::new(realm());
+        let mut count = RealmDocumentsOperation::new(realm(), None);
         let answer = count.next(registry(Err(MetadataError::HandleMissing)));
         assert_eq!(answer, Ok(Next::Done(None)));
     }
 
     #[test]
     fn backend_failure_fails() {
-        let mut count = RealmDocumentsOperation::new(realm());
+        let mut count = RealmDocumentsOperation::new(realm(), None);
         let answer = count.next(registry(Err(MetadataError::ChannelClosed)));
         let expected = RealmCountError::Metadata(MetadataError::ChannelClosed);
         assert_eq!(answer, Err(expected));
