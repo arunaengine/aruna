@@ -30,6 +30,7 @@ use aruna_core::structs::storage::overflow::{BucketLimits, BucketOverflow, overf
 use aruna_core::structs::storage::routing::{GroupStorageRouting, RoutingTarget};
 use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key, group_key};
 use aruna_core::structs::storage::usage::UsageDelta;
+use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{Key, Value};
 use aruna_ops_identity::groups::backends::backend_key;
 use aruna_ops_identity::groups::fence::group_fence_key;
@@ -145,7 +146,13 @@ impl Operation for CreateBucketOperation {
             }
             CreateBucketState::WriteLimits => {
                 result.done()?;
-                self.created(Vec::new())
+                // An imported file fills a provider bucket without a wake, so the schedule looks
+                // at the limits from now on.
+                let wake = TaskEffect::ShortenTimer {
+                    key: TaskKey::RunBackendImports,
+                    after: std::time::Duration::ZERO,
+                };
+                self.created(vec![IoCall::task(wake)])
             }
         }
     }

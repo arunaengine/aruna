@@ -292,6 +292,16 @@ fn stores_group_limits() {
         effects.as_slice(),
         [Effect::Storage(StorageEffect::CommitTransaction { txn_id })]
     );
+    // The schedule looks at the new limits once they are committed.
+    let effects = operation.step(Event::Storage(StorageEvent::TransactionCommitted {
+        txn_id,
+        sequence: 1,
+    }));
+    let wake = Effect::Task(TaskEffect::ShortenTimer {
+        key: TaskKey::RunBackendImports,
+        after: std::time::Duration::ZERO,
+    });
+    assert_eq!(effects.as_slice(), [wake]);
 }
 
 #[test]
