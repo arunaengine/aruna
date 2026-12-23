@@ -4,19 +4,29 @@
 
 use super::*;
 use aruna_blob::blob::BlobHandler;
-use aruna_core::events::{Event, StorageEvent};
-use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
+use aruna_core::document::{
+    DocumentChange, DocumentChangeKind, DocumentEffect, DocumentNetEvent, DocumentSyncPublish,
+    DocumentSyncRevision,
+};
+use aruna_core::document_apply::topic_cursor_key;
+use aruna_core::effects::{Effect, NetEffect};
+use aruna_core::events::{Event, NetEvent, StorageEvent};
+use aruna_core::handle::Handle as _;
+use aruna_core::keyspaces::{APPLIED_OPS_KEYSPACE, S3_BUCKET_KEYSPACE};
+use aruna_core::metadata::GraphLifecycleRecord;
 use aruna_core::replication_protocol::{
     LocationSummaryRequest, VersionReplicationManifest, VersionReplicationMessage,
 };
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::blob::{Backend, BackendConfig, BucketInfo};
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::replication::ReplicationItemKind;
 use aruna_core::user::id::UserId;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use aruna_storage::storage::worker::FjallStorage;
+use commonstorage::KeyspaceOptions;
 use std::collections::HashMap;
 use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
@@ -282,6 +292,95 @@ async fn fixtures_stop_cleanly() {
         net.shutdown().await;
         drop(context);
     }
+}
+
+/// One deleted graph as the event that tells it, for a shard topic of its own.
+fn deleted_graph(realm_id: RealmId, node_id: NodeId, index: u64) -> DocumentSyncPublish {
+    let event_id = Ulid::from_parts(1_800_000_000_000 + index, 1);
+    let graph_iri = format!("urn:aruna:backlog:{index}");
+    let record = GraphLifecycleRecord::deleted(
+        graph_iri.clone(),
+        realm_id,
+        Ulid::from_parts(99, 1),
+        Ulid::from_parts(99, 2),
+        1,
+    );
+    DocumentSyncPublish::Upsert {
+        event_id,
+        target: DocumentTarget::MetadataGraphLifecycle { graph_iri },
+        bytes: postcard::to_allocvec(&record).unwrap(),
+        change: DocumentChange {
+            base: None,
+            current: DocumentSyncRevision {
+                generation: 1,
+                event_id,
+                actor: node_id,
+                updated_at_ms: 1,
+            },
+            kind: DocumentChangeKind::Upsert,
+            placement: PlacementRef {
+                strategy_id: Ulid::from_parts(99, 7),
+                shard: 11,
+            },
+        },
+        allow_genesis: false,
+    }
+}
+
+// One trigger applies a whole backlog, however many batches of a topic it takes.
+#[tokio::test]
+async fn backlog_applies_fully() {
+    const DOCUMENTS: usize = 2_100;
+    let dir = tempdir().unwrap();
+    let (net, context) = fixture_context(&dir).await;
+    let (realm_id, node_id) = (*net.realm_id(), net.node_id());
+    let documents: Vec<_> = (0..DOCUMENTS as u64)
+        .map(|index| deleted_graph(realm_id, node_id, index))
+        .collect();
+    let DocumentSyncPublish::Upsert { target, change, .. } = &documents[0] else {
+        panic!("a deleted graph is an upsert");
+    };
+    let topic = target.sync_topic_id(realm_id, &change.placement);
+    net.ensure_sync_topics(&[topic], Vec::new()).await.unwrap();
+    let publish = DocumentEffect::PublishDocuments {
+        documents,
+        peers: Vec::new(),
+        expected: Vec::new(),
+        rows: Vec::new(),
+    };
+    let publish = Effect::Net(NetEffect::DocumentSync(publish));
+    let published = net.send_effect(publish).await;
+    assert!(
+        matches!(
+            published,
+            Event::Net(NetEvent::DocumentSync(
+                DocumentNetEvent::DocumentsPublished { .. }
+            ))
+        ),
+        "unexpected publish answer: {published:?}"
+    );
+    let database = context.storage_handle.database().expect("local database");
+    let cursors = database
+        .keyspace(APPLIED_OPS_KEYSPACE, KeyspaceOptions::default())
+        .unwrap();
+    let key = topic_cursor_key(topic);
+    // The own events count as applied; without the cursor they stand as if a peer had sent them.
+    let end = cursors.get(&key).unwrap().expect("the publish moved it");
+    cursors.remove(key.to_vec()).unwrap();
+
+    let fixture = initialize_incoming_fixture(context.clone()).expect("net handle installs");
+    let handler = fixture.handler.upgrade().expect("handler stays");
+    handler.handle_fetched_topics(vec![topic]).await;
+    let applied = async {
+        while cursors.get(&key).unwrap().as_ref() != Some(&end) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(60), applied).await;
+    assert!(waited.is_ok(), "the backlog was not applied to its end");
+    drop(handler);
+    assert!(fixture.stop(Duration::from_secs(30)).await);
+    net.shutdown().await;
 }
 
 /// Two joined nodes with net_b's realm config in storage, so net_a can be
