@@ -78,6 +78,9 @@ const SPREAD_DOCS: usize = 16;
 const SAMPLE_DOCS: usize = 100;
 const DRAIN_WRITERS: usize = 32;
 const DRAIN_DOCS: usize = 512;
+const SCALE_DOCS: usize = 1536;
+const SCALE_POLL: Duration = Duration::from_millis(100);
+const SCALE_QUIET: usize = 20;
 const VISIBLE_BATCH: usize = 64;
 const VISIBLE_POLL: Duration = Duration::from_millis(20);
 const TAIL_WRITERS: usize = 24;
@@ -107,13 +110,16 @@ fn main() -> Result<(), BoxError> {
 
 /// Workloads in run order; each runs in its own child process, so the nodes, stores and
 /// background tasks of one workload cannot slow down or starve the next one.
-const WORKLOADS: [&str; 10] = [
+const WORKLOADS: [&str; 13] = [
     "create-1",
     "create-8",
     "create-32",
     "create-64",
     "spread",
     "converge",
+    "scale-3",
+    "scale-6",
+    "scale-12",
     "tail",
     "outbox",
     "single",
@@ -204,6 +210,9 @@ async fn run_workload(workload: &str) -> Result<(), BoxError> {
             .position(|&level| level == writers)
             .ok_or("unknown writer level")?;
         return measure_creates(91 + level as u8, writers).await;
+    }
+    if let Some(nodes) = workload.strip_prefix("scale-") {
+        return measure_scale(nodes.parse()?).await;
     }
     match workload {
         "spread" => measure_spread().await,
@@ -362,6 +371,90 @@ async fn converge_all(
         watch.abort();
     }
     Ok((pairs.len(), create_seconds, seconds))
+}
+
+/// The work of one document in a realm of `count` nodes, each creating as many documents. The
+/// nodes share one machine, so only the processor time and the entries per document tell how the
+/// throughput of separate nodes grows with their number.
+async fn measure_scale(count: usize) -> Result<(), BoxError> {
+    let realm_id = RealmId([126u8; 32]);
+    let nodes = build_realm_nodes(&realm_id, count).await?;
+    let result = scale_all(realm_id, &nodes).await;
+    shutdown_nodes(nodes).await;
+    let (documents, detail, seconds) = result?;
+    report("metadata_scale", &detail, documents, seconds);
+    Ok(())
+}
+
+async fn scale_all(
+    realm_id: RealmId,
+    nodes: &[TestNode],
+) -> Result<(usize, String, f64), BoxError> {
+    let settings = WriterSettings {
+        realm_id,
+        group_id: Ulid::generate(),
+        label: "scale".to_string(),
+        period: None,
+        payload: mixed_payload,
+    };
+    let per_writer = SCALE_DOCS * nodes.len() / DRAIN_WRITERS;
+    let (started, processor) = (Instant::now(), processor_seconds());
+    let created = run_writers(&settings, DRAIN_WRITERS, per_writer, &node_targets(nodes)).await?;
+    // All work is done once no queue and no node's documents have changed for a while.
+    let (mut seen, mut ended, mut quiet) = ((0, 0), (started.elapsed(), processor), 0);
+    while quiet < SCALE_QUIET {
+        sleep(SCALE_POLL).await;
+        let mut waiting = 0;
+        let mut entries = 0;
+        for context in contexts(nodes) {
+            let database = context.storage_handle.database().ok_or("no database")?;
+            let count = move |space: &str| {
+                let rows = database.keyspace(space, KeyspaceOptions::default());
+                rows.map_or(0, |rows| rows.iter().count())
+            };
+            let counts = tokio::task::spawn_blocking(move || {
+                let queues = [
+                    SYNC_OUTBOX_KEYSPACE,
+                    PENDING_PROJECTION_KEYSPACE,
+                    APPLIED_SYNC_KEYSPACE,
+                    MATERIALIZATION_JOB_KEYSPACE,
+                    MATERIALIZATION_CAPTURE_KEYSPACE,
+                ];
+                let waiting: usize = queues.into_iter().map(&count).sum();
+                (waiting, count(DOCUMENT_INDEX_KEYSPACE))
+            });
+            let (queued, documents) = counts.await?;
+            waiting += queued;
+            entries += documents;
+        }
+        if (waiting, entries) != seen {
+            (seen, quiet) = ((waiting, entries), 0);
+            ended = (started.elapsed(), processor_seconds());
+        } else {
+            quiet += 1;
+        }
+    }
+    let documents = created.len();
+    let (elapsed, ended) = ended;
+    let work = (ended - processor) * 1000.0 / documents as f64;
+    let detail = format!(
+        "nodes={} waiting={} entries_per_document={:.2} processor_ms_per_document={work:.2}",
+        nodes.len(),
+        seen.0,
+        seen.1 as f64 / documents as f64,
+    );
+    Ok((documents, detail, elapsed.as_secs_f64()))
+}
+
+/// The processor time this process has used so far; zero where the system does not tell it.
+fn processor_seconds() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let fields = stat.rsplit(')').next().unwrap_or_default();
+    let ticks: Vec<f64> = (fields.split_whitespace().skip(11).take(2))
+        .filter_map(|field| field.parse().ok())
+        .collect();
+    // Linux counts these in hundredths of a second on all platforms the nodes run on.
+    ticks.iter().sum::<f64>() / 100.0
 }
 
 /// Prints once a second how many rows wait in each queue on the way of a document, and how many
