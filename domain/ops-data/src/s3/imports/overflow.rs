@@ -376,6 +376,8 @@ pub struct OpenNextOperation {
     storage: Option<GroupStorage>,
     /// The files of the open provider bucket.
     counts: Option<BucketCounters>,
+    /// Older provider buckets with room again, oldest first, by rule and name.
+    roomy: VecDeque<(Ulid, String)>,
     /// The provider bucket tried last.
     number: usize,
     name: String,
@@ -387,6 +389,8 @@ pub struct OpenNextOperation {
 enum OpenStep {
     Links,
     Storage,
+    /// Tests the provider bucket of this rule.
+    Test(Ulid),
     Settle,
     Ensure,
     Link,
@@ -405,6 +409,13 @@ impl Operation for OpenNextOperation {
         match self.step {
             OpenStep::Links => self.links_read(result.child::<BucketLinks, ImportRuleError>()??),
             OpenStep::Storage => self.storage_read(result.values()?),
+            OpenStep::Test(import_id) => match result.blob()? {
+                BlobEvent::BucketExists {
+                    writable: Some(true),
+                    ..
+                } => self.settle(import_id, None),
+                _ => self.next_roomy(),
+            },
             OpenStep::Settle => {
                 result.child::<(), ImportRuleError>()??;
                 Ok(Next::Done(false))
@@ -425,6 +436,7 @@ impl OpenNextOperation {
             links: BucketLinks::default(),
             storage: None,
             counts: None,
+            roomy: VecDeque::new(),
             number: 0,
             name: String::new(),
             refusals: Vec::new(),
@@ -474,21 +486,29 @@ impl OpenNextOperation {
         let row = self.links.row.as_ref();
         let limited = row.and_then(|row| Some((row.open, row.limits?)));
         let (open, limits) = limited.ok_or(ImportRuleError::Unexpected("OpenNext"))?;
-        let links = self.links.whole().map(|rule| rule.import_id);
-        let links: Vec<_> = links.zip(counts).collect();
-        let opened = links.iter().find(|(id, _)| *id == open);
+        let links: Vec<_> = self.links.whole().zip(counts).collect();
+        let opened = links.iter().find(|(rule, _)| rule.import_id == open);
         let opened = *opened.ok_or(ImportRuleError::Unexpected("OpenNext"))?.1;
-        self.counts = Some(opened);
-        let roomy = || links.iter().find(|(_, counts)| limits.has_room(counts));
-        let next = match limits.reached(&opened) {
-            true => roomy().map(|(id, _)| *id),
-            false => Some(open),
-        };
-        if let Some(next) = next {
-            return self.settle(next, None);
+        if !limits.reached(&opened) {
+            return self.settle(open, None);
         }
-        self.number = self.links.whole().count();
-        self.ensure_next()
+        let roomy = links.iter().filter(|(_, counts)| limits.has_room(counts));
+        let roomy = roomy.filter_map(|(rule, _)| Some((rule.import_id, rule.mapped_bucket()?)));
+        self.roomy = roomy.map(|(id, name)| (id, name.to_string())).collect();
+        self.counts = Some(opened);
+        self.number = links.len();
+        self.next_roomy()
+    }
+
+    /// The key may have lost the right to write to an older provider bucket, so it is tested
+    /// like a new one before all new files go there.
+    fn next_roomy(&mut self) -> Turn<bool> {
+        let Some((import_id, bucket)) = self.roomy.pop_front() else {
+            return self.ensure_next();
+        };
+        let backend = BackendRef::Group(self.storage()?.backend_id);
+        let head = BlobEffect::HeadBucket { backend, bucket };
+        self.call(OpenStep::Test(import_id), IoCall::blob(head))
     }
 
     fn storage(&self) -> Result<&GroupStorage, ImportRuleError> {

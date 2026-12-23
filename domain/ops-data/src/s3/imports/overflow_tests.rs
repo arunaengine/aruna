@@ -43,6 +43,8 @@ struct World {
     provider: BTreeMap<String, usize>,
     /// The provider fails for this bucket.
     refused: Option<String>,
+    /// The key may only read this older provider bucket.
+    readonly: Option<String>,
     /// Another account owns the buckets with these numbers.
     foreign: Vec<u32>,
     /// When the import schedule was last told to look again.
@@ -63,6 +65,7 @@ impl World {
             storage: MemoryStorage::open(),
             provider: BTreeMap::new(),
             refused: None,
+            readonly: None,
             foreign: Vec::new(),
             woken: None,
             asked: Vec::new(),
@@ -161,6 +164,10 @@ impl World {
                 let used = self.provider.get(&bucket) != Some(&0);
                 BlobEvent::BucketReady { created, used }
             }
+            BlobEffect::HeadBucket { bucket, .. } => BlobEvent::BucketExists {
+                exists: self.provider.contains_key(&bucket),
+                writable: Some(self.readonly.as_ref() != Some(&bucket)),
+            },
             other => panic!("unexpected blob effect: {other:?}"),
         }
     }
@@ -536,12 +543,21 @@ async fn refills_older_bucket() {
     assert_eq!(shown(&status), expected);
     assert_eq!(world.asked, ["lab-2", "lab-3"]);
 
+    // `lab` has room again, but the key may not write there any more, so `lab-2` is next.
+    let third = status.buckets[2].import_id;
+    world.write(vec![counts_row(third, 20)]).await;
+    world.readonly = Some("lab".to_string());
+    full(&mut world, [counts_row(FIRST, 0), counts_row(second, 0)]).await;
+    let expected = [("lab", 0, false), ("lab-2", 0, true), ("lab-3", 20, false)];
+    assert_eq!(shown(&world.status(BUCKET).await), expected);
+    assert_eq!(world.asked, ["lab-2", "lab-3"]);
+
     // A run that saw an earlier open provider bucket changes nothing.
     let late = SettleOpening {
         group_id: GROUP,
         bucket: BUCKET.to_string(),
-        open: FIRST,
-        next: second,
+        open: third,
+        next: FIRST,
         failure: None,
         written: false,
     };

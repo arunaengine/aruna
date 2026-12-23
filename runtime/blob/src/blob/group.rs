@@ -273,7 +273,8 @@ impl BlobHandler {
             Ok(found) => found,
             Err(error) => return BlobEvent::Error(error),
         };
-        match s3::bucket_exists(&config.service_config, bucket, &self.egress).await {
+        let (service, limit) = (&config.service_config, self.io_timeout());
+        match s3::bucket_exists(service, bucket, &self.egress, limit).await {
             Ok(true) => {}
             Ok(false) => return bucket_answer(None),
             Err(error) => return BlobEvent::Error(error),

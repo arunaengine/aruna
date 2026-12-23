@@ -697,13 +697,16 @@ fn unanswered() -> BlobError {
     BlobError::WriteError("The storage did not answer in time.".to_string())
 }
 
-/// Whether `bucket` exists; nothing is created.
+/// Whether `bucket` exists; nothing is created. It fails after `limit` like [`ensure_bucket`].
 pub async fn bucket_exists(
     config: &HashMap<String, String>,
     bucket: &str,
     guard: &EgressGuard,
+    limit: Duration,
 ) -> Result<bool, BlobError> {
-    head_bucket(&config_client(config, Transport::Screened(guard))?, bucket).await
+    let client = config_client(config, Transport::Screened(guard))?;
+    let found = timeout(limit, head_bucket(&client, bucket)).await;
+    found.map_err(|_| unanswered())?
 }
 
 /// Deletes `bucket` only while it holds no object; answers whether it is gone. A missing
@@ -1083,6 +1086,8 @@ mod tests {
         let limit = Duration::from_millis(50);
         let ensured = capped(ensure_bucket(&config, "lab-2", &guard, limit)).await;
         assert_eq!(ensured, Err(unanswered()));
+        let found = capped(bucket_exists(&config, "lab-2", &guard, limit)).await;
+        assert_eq!(found, Err(unanswered()));
         let deleted = capped(delete_empty(&config, "lab-2", &guard, limit)).await;
         assert_eq!(deleted, Err(unanswered()));
     }
