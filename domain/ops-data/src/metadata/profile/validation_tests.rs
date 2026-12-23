@@ -332,7 +332,7 @@ fn keys_status_digest() {
         status
     };
     let run = |stored: ProfileValidationStatus, state: Option<RawRevisionState>| {
-        let mut operation = ValidationStatusOperation::new(record.clone());
+        let mut operation = ValidationStatusOperation::new(None, record.clone());
         assert!(matches!(
             operation.first(),
             Ok(Next::Call(IoCall::Child(_)))
@@ -366,7 +366,7 @@ fn keys_status_digest() {
 
 #[test]
 fn missing_status_stale() {
-    let mut operation = ValidationStatusOperation::new(digest_record());
+    let mut operation = ValidationStatusOperation::new(None, digest_record());
     operation.first().unwrap();
     let Ok(Next::Done(status)) = operation
         .next(child(Ok::<Option<ProfileValidationStatus>, MetadataError>(
@@ -381,6 +381,37 @@ fn missing_status_stale() {
     );
 }
 
+// A create without a Profile stores no status: the node that accepted it reads it from the
+// event, and any other node still has none.
+#[test]
+fn create_tells_status() {
+    let event = crate::testing::metadata_event(Ulid::from_parts(1, 1), 5);
+    let document_id = event.record.document_id;
+    let read = |local_node: Option<NodeId>| {
+        let mut stored = StoredStatusOperation::new(document_id, local_node);
+        let status = read_row(
+            VALIDATION_STATUS_KEYSPACE,
+            profile_validation_key(document_id),
+        );
+        assert_eq!(stored.first(), Ok(Next::Call(status)));
+        match stored.next(IoResult::Values(vec![None])) {
+            Ok(Next::Call(call)) => {
+                let create = read_row(EVENT_LOG_KEYSPACE, create_event_key(document_id));
+                assert_eq!(call, create);
+                let row = postcard::to_allocvec(&event).unwrap();
+                stored.next(IoResult::Values(vec![Some(row.into())]))
+            }
+            turn => turn,
+        }
+    };
+    let accepted = unprofiled_create(&event);
+    assert_eq!(accepted.validated_at_ms, Some(event.occurred_at_ms));
+    assert_eq!(read(Some(event.node_id)), Ok(Next::Done(Some(accepted))));
+    let other = iroh::SecretKey::from_bytes(&[42; 32]).public();
+    assert_eq!(read(Some(other)), Ok(Next::Done(None)));
+    assert_eq!(read(None), Ok(Next::Done(None)));
+}
+
 #[test]
 fn profile_ages_status() {
     let record = digest_record();
@@ -390,7 +421,7 @@ fn profile_ages_status() {
     stored.profile_id = Some(profile_id);
     stored.profile_revision = Some(Ulid::from_parts(9, 9).to_string());
     let run = |profile: Result<Option<MetadataRegistryRecord>, StorageReadError>| {
-        let mut operation = ValidationStatusOperation::new(record.clone());
+        let mut operation = ValidationStatusOperation::new(None, record.clone());
         operation.first().unwrap();
         operation
             .next(child(Ok::<_, MetadataError>(Some(stored.clone()))))

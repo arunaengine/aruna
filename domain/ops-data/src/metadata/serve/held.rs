@@ -165,7 +165,7 @@ impl Operation for HeldReadOperation {
                     HeldAsk::Status { revalidate: true } => {
                         IoCall::child(RevalidateOperation::new(Some(node), *record))
                     }
-                    _ => IoCall::child(ValidationStatusOperation::new(*record)),
+                    _ => IoCall::child(ValidationStatusOperation::new(Some(node), *record)),
                 };
                 self.call(HeldStage::Read, call)
             }
