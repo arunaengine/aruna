@@ -9,7 +9,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, IterStart, StorageEffect};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::keyspaces::{VISIBILITY_INDEX_KEYSPACE, VISIBILITY_STATE_KEYSPACE};
-use aruna_core::metadata::api::ListPosition;
+use aruna_core::metadata::api::{ListPosition, MetadataListOrder};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::cover::ShardSet;
 use aruna_core::structs::identity::auth::Permission;
@@ -20,8 +20,9 @@ use byteview::ByteView;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
+use crate::metadata::live_records::LiveRecordsError;
+use crate::metadata::record_page::{RecordPage, RecordPageOperation, RecordWalk};
 use crate::metadata::record_reads::DocumentRecordOperation;
-use crate::metadata::updated_page::{UpdatedPageError, UpdatedPageOperation, UpdatedRecordsPage};
 use aruna_core::errors::StorageReadError;
 use aruna_core::request_policy::{PolicyRequestExtras, policy_request_with};
 use aruna_core::storage_read::parse_storage_scan;
@@ -67,13 +68,12 @@ impl From<StorageReadError> for VisibilityError {
     }
 }
 
-impl From<UpdatedPageError> for VisibilityError {
-    fn from(error: UpdatedPageError) -> Self {
-        Self::Storage(match error {
-            UpdatedPageError::Storage(error) => StorageReadError::Storage(error),
-            UpdatedPageError::Conversion(error) => StorageReadError::Conversion(error),
-            error => StorageReadError::Storage(StorageError::ReadError(error.to_string())),
-        })
+impl From<LiveRecordsError> for VisibilityError {
+    fn from(error: LiveRecordsError) -> Self {
+        Self::Storage(StorageReadError::Storage(match error {
+            LiveRecordsError::Storage(error) => error,
+            error => StorageError::ReadError(error.to_string()),
+        }))
     }
 }
 
@@ -436,7 +436,7 @@ pub struct VisibilityPassOperation {
     state: VisibilityState,
     pass: Option<PassState>,
     batches: usize,
-    next_after: Option<Key>,
+    next_after: Option<Ulid>,
     now_ms: u64,
     stage: PassStage,
 }
@@ -497,8 +497,8 @@ impl Operation for VisibilityPassOperation {
                 self.page()
             }
             PassStage::Page => {
-                let page = result.child::<UpdatedRecordsPage, UpdatedPageError>()??;
-                self.next_after = page.next_after;
+                let page = result.child::<RecordPage, LiveRecordsError>()??;
+                self.next_after = page.end.map(|(_, document_id)| document_id);
                 self.stage = PassStage::Evaluators(page.records.clone());
                 Ok(Next::Call(evaluators_call(&page.records)))
             }
@@ -590,9 +590,15 @@ impl VisibilityPassOperation {
             return self.save(PassOutcome::Continue);
         }
         self.batches += 1;
-        let cursor = self.pass()?.cursor.clone().map(Key::from);
+        let cursor = self.pass()?.cursor.as_deref();
+        let walk = RecordWalk {
+            group_id: None,
+            order: MetadataListOrder::Created,
+            after: cursor.and_then(|id| Some((0, Ulid::from_bytes(id.try_into().ok()?)))),
+            pending: false,
+        };
         self.stage = PassStage::Page;
-        let page = UpdatedPageOperation::new(0, u64::MAX, cursor, self.bounds.batch);
+        let page = RecordPageOperation::new(walk, self.bounds.batch);
         Ok(Next::Call(IoCall::child(page)))
     }
 
@@ -683,7 +689,7 @@ impl VisibilityPassOperation {
     fn batched(&mut self) -> PassTurn {
         match self.next_after.take() {
             Some(next) => {
-                self.pass()?.cursor = Some(next.as_ref().to_vec());
+                self.pass()?.cursor = Some(next.to_bytes().to_vec());
                 self.page()
             }
             None => self.finish(),
@@ -823,7 +829,7 @@ struct VisibilityState {
 /// generation until a difference shows up, and only then writes a new one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct PassState {
-    /// Timestamp-index cursor to resume the walk after.
+    /// The document to resume the walk after.
     cursor: Option<Vec<u8>>,
     /// Fingerprint accumulated so far.
     digest: [u8; 32],
