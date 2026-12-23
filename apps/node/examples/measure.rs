@@ -23,7 +23,11 @@ use aruna_core::events::{Event, GroupEvent, GroupResult, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{API_STATE_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE};
+use aruna_core::keyspaces::{
+    API_STATE_KEYSPACE, APPLIED_SYNC_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE,
+    MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+};
 use aruna_core::operation::Operation;
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::execution::notification::{
@@ -53,6 +57,7 @@ use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::persistence::FjallPersistPolicy;
 use aruna_test_harness::projection::project_logged_events;
+use commonstorage::KeyspaceOptions;
 use convergence::{NO_PROGRESS_TIMEOUT, wait_empty_queues, wait_for_visibility};
 use futures_util::StreamExt;
 use futures_util::future::join_all;
@@ -331,6 +336,8 @@ async fn converge_all(
 ) -> Result<(usize, f64, f64), BoxError> {
     let targets = node_targets(nodes);
     let started = Instant::now();
+    let stages = std::env::var("MEASURE_STAGES").is_ok();
+    let watch = stages.then(|| tokio::spawn(print_stages(contexts(nodes), started)));
     let mut created = run_writers(
         &WriterSettings {
             realm_id,
@@ -351,7 +358,42 @@ async fn converge_all(
     wait_nodes_visible(&all, &pairs).await?;
     wait_empty_queues(&all).await?;
     let seconds = started.elapsed().as_secs_f64();
+    if let Some(watch) = watch {
+        watch.abort();
+    }
     Ok((pairs.len(), create_seconds, seconds))
+}
+
+/// Prints once a second how many rows wait in each queue on the way of a document, and how many
+/// documents each node has logged and entered.
+async fn print_stages(contexts: Vec<Arc<DriverContext>>, started: Instant) {
+    const STAGES: [(&str, &str); 7] = [
+        ("outbox", SYNC_OUTBOX_KEYSPACE),
+        ("logged", EVENT_LOG_KEYSPACE),
+        ("unprojected", PENDING_PROJECTION_KEYSPACE),
+        ("followups", APPLIED_SYNC_KEYSPACE),
+        ("entered", DOCUMENT_INDEX_KEYSPACE),
+        ("jobs", MATERIALIZATION_JOB_KEYSPACE),
+        ("captures", MATERIALIZATION_CAPTURE_KEYSPACE),
+    ];
+    loop {
+        let at = started.elapsed().as_secs_f64();
+        for (node, context) in contexts.iter().enumerate() {
+            let Some(database) = context.storage_handle.database() else {
+                return;
+            };
+            let counts = tokio::task::spawn_blocking(move || {
+                STAGES.map(|(name, space)| {
+                    let rows = database.keyspace(space, KeyspaceOptions::default());
+                    let rows = rows.map_or(0, |rows| rows.iter().count());
+                    format!("{name}={rows}")
+                })
+            });
+            let counts = counts.await.unwrap_or_default().join(" ");
+            println!("stages second={at:.1} node={node} {counts}");
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// Checks all nodes at once and the documents in their order. While one is on its way, only that

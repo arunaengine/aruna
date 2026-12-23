@@ -840,9 +840,8 @@ impl FjallStorage {
         }
     }
 }
-pub(super) fn store_read(store: &Store, keyspace: Keyspace, key: ByteView) -> StorageEvent {
-    let snapshot = store.db.snapshot();
-    match snapshot.get(&keyspace, &key) {
+pub(super) fn store_read(keyspace: Keyspace, key: ByteView) -> StorageEvent {
+    match keyspace.get(&key) {
         Ok(value) => StorageEvent::ReadResult { key, value },
         Err(error) => StorageEvent::Error {
             error: StorageError::ReadError(error.to_string()),
@@ -868,36 +867,25 @@ fn read_keys<R: Readable>(
     reads: &[(&'static str, ByteView)],
     create: bool,
 ) -> Result<Vec<(ByteView, Option<ByteView>)>, StorageError> {
-    let mut resolved: HashMap<&str, Option<Keyspace>> = HashMap::new();
-    for (key_space, _) in reads {
-        if let std::collections::hash_map::Entry::Vacant(slot) = resolved.entry(*key_space) {
-            let keyspace = match create {
-                true => store.resolve_keyspace(key_space).map(Some),
-                false => store.existing_keyspace(key_space),
-            }?;
-            slot.insert(keyspace);
-        }
+    let mut places: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (place, (key_space, _)) in reads.iter().enumerate() {
+        places.entry(*key_space).or_default().push(place);
     }
-    let mut values = Vec::with_capacity(reads.len());
-    if resolved.len() == 1 {
-        let keyspace = resolved.values().next().and_then(Option::as_ref);
-        for (_, key) in reads {
-            let value = match keyspace {
-                Some(keyspace) => reader.get(keyspace, key),
-                None => Ok(None),
-            }
-            .map_err(|error| StorageError::ReadError(error.to_string()))?;
-            values.push((key.clone(), value));
+    let mut values: Vec<_> = reads.iter().map(|(_, key)| (key.clone(), None)).collect();
+    for (key_space, places) in places {
+        let keyspace = match create {
+            true => store.resolve_keyspace(key_space).map(Some),
+            false => store.existing_keyspace(key_space),
+        }?;
+        let Some(keyspace) = keyspace else {
+            continue;
+        };
+        let keys: Vec<&ByteView> = places.iter().map(|place| &reads[*place].1).collect();
+        let found = reader.get_many(&keyspace, &keys);
+        let found = found.map_err(|error| StorageError::ReadError(error.to_string()))?;
+        for (place, value) in places.into_iter().zip(found) {
+            values[place].1 = value;
         }
-        return Ok(values);
-    }
-    for (key_space, key) in reads {
-        let value = match resolved.get(key_space).and_then(Option::as_ref) {
-            Some(keyspace) => reader.get(keyspace, key),
-            None => Ok(None),
-        }
-        .map_err(|error| StorageError::ReadError(error.to_string()))?;
-        values.push((key.clone(), value));
     }
     Ok(values)
 }
