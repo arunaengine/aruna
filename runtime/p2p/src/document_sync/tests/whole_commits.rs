@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 const POLICY: FjallPersistPolicy = FjallPersistPolicy::SyncAll;
 const STEP_ENV: &str = "ARUNA_NET_HARD_STOP_STEP";
 const WORK_ENV: &str = "ARUNA_NET_HARD_STOP_WORK";
-const STOPPED_CHILD: &str = "document_sync::tests::publish_commit::stopped_child";
+const STOPPED_CHILD: &str = "document_sync::tests::whole_commits::stopped_child";
 /// The exit code of a child that reached its step.
 const STOPPED: i32 = 9;
 

@@ -98,7 +98,6 @@ mod git;
 mod group_targets;
 mod lifecycle;
 mod links;
-mod publish_commit;
 mod publish_eviction;
 mod publish_runs;
 mod quarantine;
@@ -110,6 +109,7 @@ pub(crate) mod runner;
 mod shard;
 mod validation;
 mod vault;
+mod whole_commits;
 
 use crate::tests::document_sync_support::*;
 use aruna_core::document_apply::quarantine::quarantine_entries;
