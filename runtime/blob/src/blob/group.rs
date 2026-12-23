@@ -294,7 +294,8 @@ impl BlobHandler {
             Ok(found) => found,
             Err(error) => return BlobEvent::Error(error),
         };
-        match s3::delete_empty(&config.service_config, bucket, &self.egress).await {
+        let (service, limit) = (&config.service_config, self.io_timeout());
+        match s3::delete_empty(service, bucket, &self.egress, limit).await {
             Ok(true) => {
                 tracing::info!(%backend_id, bucket, "deleted empty provider bucket");
                 BlobEvent::BucketDeleted { deleted: true }

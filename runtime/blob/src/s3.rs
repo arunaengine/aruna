@@ -707,13 +707,20 @@ pub async fn bucket_exists(
 }
 
 /// Deletes `bucket` only while it holds no object; answers whether it is gone. A missing
-/// bucket counts as deleted, since an earlier attempt may have deleted it already.
+/// bucket counts as deleted, since an earlier attempt may have deleted it already. It fails
+/// after `limit` like [`ensure_bucket`].
 pub async fn delete_empty(
     config: &HashMap<String, String>,
     bucket: &str,
     guard: &EgressGuard,
+    limit: Duration,
 ) -> Result<bool, BlobError> {
     let client = config_client(config, Transport::Screened(guard))?;
+    let deleted = timeout(limit, drop_empty(&client, bucket)).await;
+    deleted.map_err(|_| unanswered())?
+}
+
+async fn drop_empty(client: &Client, bucket: &str) -> Result<bool, BlobError> {
     let listed = client.list_objects_v2().bucket(bucket).max_keys(1);
     let listed = listed.send().boxed().await;
     match listed {
@@ -1002,10 +1009,12 @@ mod tests {
         let guard = EgressGuard::new(aruna_core::egress::EgressPolicy::loopback()).unwrap();
         // An earlier attempt deleted the bucket, so the cleanup is done.
         let gone = endpoint_config(answering("404 Not Found", "NoSuchBucket").await);
-        assert_eq!(delete_empty(&gone, "team-a-x", &guard).await, Ok(true));
+        let deleted = delete_empty(&gone, "team-a-x", &guard, TIMEOUT).await;
+        assert_eq!(deleted, Ok(true));
         // Any other refusal stays an error, so the cleanup is tried again.
         let denied = endpoint_config(answering("403 Forbidden", "AccessDenied").await);
-        assert!(delete_empty(&denied, "team-a-x", &guard).await.is_err());
+        let refused = delete_empty(&denied, "team-a-x", &guard, TIMEOUT).await;
+        assert!(refused.is_err());
     }
 
     #[tokio::test]
@@ -1073,8 +1082,9 @@ mod tests {
         let guard = EgressGuard::new(aruna_core::egress::EgressPolicy::loopback()).unwrap();
         let limit = Duration::from_millis(50);
         let ensured = capped(ensure_bucket(&config, "lab-2", &guard, limit)).await;
-        let reason = "The storage did not answer in time.".to_string();
-        assert_eq!(ensured, Err(BlobError::WriteError(reason)));
+        assert_eq!(ensured, Err(unanswered()));
+        let deleted = capped(delete_empty(&config, "lab-2", &guard, limit)).await;
+        assert_eq!(deleted, Err(unanswered()));
     }
 
     #[tokio::test]
