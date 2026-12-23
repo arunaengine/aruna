@@ -11,20 +11,19 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
     DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
-    METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
-    REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    SYNC_OUTBOX_KEYSPACE,
 };
-use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
-use aruna_core::metadata::{
-    GraphLifecycleRecord, MetadataEffect, MetadataEventPayload, MetadataEventRecord,
-};
+use aruna_core::metadata::api::{CreateDocumentPayload, MetadataListOrder, UpdateDocumentMutation};
+use aruna_core::metadata::{GraphLifecycleRecord, MetadataEventPayload, MetadataEventRecord};
 use aruna_core::placement::choose_origin_bucket;
 use aruna_core::placement::resolver::{
     PlacementResolutionContext, strategy_for_target, subject_bytes,
 };
 use aruna_core::storage_entries::{
     create_event_entry, create_projection_entries, event_log_prefix, graph_lifecycle_entry,
-    metadata_document_key, metadata_registry_key, pending_projection_key, registry_write_entries,
+    metadata_document_key, metadata_registry_key, pending_projection_key, registry_index_entries,
+    registry_write_entries,
 };
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
@@ -37,7 +36,7 @@ use aruna_ops_data::metadata::create_document::{
 use aruna_ops_data::metadata::delete_document::DeleteDocumentOperation;
 use aruna_ops_data::metadata::get_document::{GetDocumentError, GetDocumentOperation};
 use aruna_ops_data::metadata::list_documents::ListDocumentsOperation;
-use aruna_ops_data::metadata::registry_cache::RegistryReadOperation;
+use aruna_ops_data::metadata::record_page::{RecordPageOperation, RecordWalk};
 use aruna_ops_data::metadata::update_document::{UpdateDocumentConfig, UpdateDocumentOperation};
 use aruna_p2p::NetHandle;
 use aruna_runner::driver::{DriverContext, drive};
@@ -691,14 +690,7 @@ async fn projector_cleans_registry() -> Result<(), Box<dyn std::error::Error>> {
         "Deleted Repair Dataset",
     );
     write_registry_rows(&test, &record).await?;
-    let graph = test.context.graph_handle.as_ref().expect("graph store");
-    let warm = cached_group(&test, group_id).await?;
-    assert_eq!(warm, vec![record.clone()]);
-    let cache = MetadataEffect::CacheRecords {
-        records: vec![record.clone()],
-        generation: None,
-    };
-    graph.run(cache).await;
+    assert_eq!(group_records(&test, group_id).await?, vec![record.clone()]);
     write_tombstone(&test, &record).await?;
 
     let projected = project_create_events(
@@ -710,19 +702,23 @@ async fn projector_cleans_registry() -> Result<(), Box<dyn std::error::Error>> {
 
     assert_eq!(projected, 0);
     assert_projection_absent(&test, &record).await?;
-    let visible = cached_group(&test, group_id).await?;
-    assert!(visible.is_empty());
+    assert_eq!(group_records(&test, group_id).await?, Vec::new());
     Ok(())
 }
 
-// The group's records in the registry cache, filling it when empty.
-async fn cached_group(
+// The group's records as a listing finds them.
+async fn group_records(
     test: &TestContext,
     group_id: Ulid,
 ) -> Result<Vec<MetadataRegistryRecord>, Box<dyn std::error::Error>> {
-    let registry = drive(RegistryReadOperation::new(), &test.context).await?;
-    let in_group = registry.iter().filter(|record| record.group_id == group_id);
-    Ok(in_group.cloned().collect())
+    let walk = RecordWalk {
+        group_id: Some(group_id),
+        order: MetadataListOrder::Recent,
+        after: None,
+        pending: false,
+    };
+    let page = drive(RecordPageOperation::new(walk, 100), &test.context).await?;
+    Ok(page.records)
 }
 
 fn build_create_event(
@@ -900,15 +896,9 @@ async fn assert_projection_absent(
         .await?
         .is_none()
     );
-    assert!(
-        read_storage_value(
-            test,
-            METADATA_HOLDERS_KEYSPACE,
-            metadata_registry_key(record.group_id, record.document_id),
-        )
-        .await?
-        .is_none()
-    );
+    for (key_space, key, _) in registry_index_entries(record) {
+        assert!(read_storage_value(test, key_space, key).await?.is_none());
+    }
     assert_eq!(iter_keyspace_count(test, SYNC_OUTBOX_KEYSPACE).await?, 0);
     assert_eq!(
         iter_keyspace_count(test, MATERIALIZATION_JOB_KEYSPACE).await?,
