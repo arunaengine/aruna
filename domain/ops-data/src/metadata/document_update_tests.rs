@@ -130,10 +130,6 @@ fn create_event(record: &MetadataRegistryRecord) -> MetadataEventRecord {
     }
 }
 
-fn create_size(record: &MetadataRegistryRecord) -> u64 {
-    postcard::experimental::serialized_size(&create_event(record)).unwrap() as u64
-}
-
 fn batch(record: &MetadataRegistryRecord) -> MetadataBatch {
     MetadataBatch {
         graph_iri: record.graph_iri.clone(),
@@ -409,6 +405,34 @@ fn update_keeps_placement() {
         update_event(&rows, is_replace).record.placement,
         record.placement
     );
+}
+
+// The one row with the document's revision names the update, also without a holder to tell.
+#[test]
+fn update_writes_revision() {
+    for holders in [vec![actor().node_id], Vec::new()] {
+        let mut record = record(&actor());
+        record.placement = PlacementRef {
+            strategy_id: Ulid::from_bytes([5u8; 16]),
+            shard: 11,
+        };
+        let create = record.clone();
+        record.holder_node_ids = holders;
+        let mut commit = commit(&record, upsert());
+        to_sidecars(&mut commit, &record).unwrap();
+        commit.next(IoResult::Values(sidecars(&create))).unwrap();
+        let rows = written(commit.next(sizes()));
+        let document_id = record.document_id;
+        let target = DocumentTarget::MetadataDocumentLifecycle { document_id };
+        let (space, key) = shard_revision_read(&target, &record.placement);
+        let revisions: Vec<Ulid> = (rows.iter())
+            .filter(|row| (row.0, &row.1) == (space, &key))
+            .map(|row| shard_revision_value(space, &row.2).unwrap().event_id)
+            .collect();
+        let logged = rows.iter().find(|row| row.0 == EVENT_LOG_KEYSPACE).unwrap();
+        let event: MetadataEventRecord = postcard::from_bytes(&logged.2).unwrap();
+        assert_eq!(revisions, [event.event_id]);
+    }
 }
 
 #[test]

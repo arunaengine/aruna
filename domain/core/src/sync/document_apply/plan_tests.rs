@@ -436,7 +436,7 @@ fn lifecycle_stores_delete() {
         .cloned()
         .collect();
     let entry = shard_revision_entry(&target, &revision).unwrap();
-    assert_eq!(held, [entry.clone()]);
+    assert_eq!(held, std::slice::from_ref(&entry));
     assert!(ran.output());
     assert_eq!(entry.0, SHARD_MANIFEST_KEYSPACE);
     let mut unplaced = plan.clone();

@@ -364,7 +364,8 @@ pub fn iri_freshness(
 
 /// The index keys of the postings a list row of the document names.
 pub(super) fn listed_postings(document_id: Ulid, row: &[u8]) -> impl Iterator<Item = Vec<u8>> {
-    (row.chunks_exact(POSTING_BYTES)).map(move |posting| group_key(posting, document_id))
+    let (postings, _) = row.as_chunks::<POSTING_BYTES>();
+    (postings.iter()).map(move |posting| group_key(posting, document_id))
 }
 
 /// The rows that list the postings `keys` of the document.

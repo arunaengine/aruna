@@ -645,7 +645,7 @@ impl Holder {
         for event in history.events() {
             let own = event.node_id == self.node_id;
             if own || (event.is_create() && !deleted_first) {
-                assert!(audited.contains(&event.event_id.to_bytes().to_vec()));
+                assert!(audited.contains(event.event_id.to_bytes().as_slice()));
             }
         }
         for kind in [JOURNAL_ROW, PENDING_ROW] {
