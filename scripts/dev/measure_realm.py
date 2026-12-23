@@ -37,13 +37,14 @@ CLOSE_ENOUGH = 1.15
 # A queue that grows by more than one second of load within the steady time is not bounded.
 GROWTH_SECONDS = 1.0
 EDGE_SECONDS = 15
-RAMP_LAG = 2.5
+# Seconds of load that wait when the ramp has gone too far.
+RAMP_BEHIND = 0.6
 # So far behind a run ends early: it is not bounded, and the rest only costs time.
 STOP_LAG = 12.0
 DRAIN_SECONDS = 45
 # Work that waits this long without any change stands still.
 STILL_SECONDS = 15
-CHECK_SECONDS = 90
+CHECK_SECONDS = 60
 MEMORY_KINDS = ("tmpfs", "ramfs")
 
 
@@ -75,7 +76,7 @@ def read_options():
     run.add_argument("--threads", type=int, default=8, help="processor threads of each node")
     run.add_argument("--copies", type=int, default=3)
     run.add_argument("--load", default="create", choices=("create", "mixed"))
-    run.add_argument("--rate", type=float, help="writes per second of the realm; without it the rate is searched")
+    run.add_argument("--rate", help="writes per second of the realm, one or more; without it the rate is searched")
     run.add_argument("--start", type=float, default=150, help="first rate of the search for each node")
     run.add_argument("--tries", type=int, default=5, help="most runs of one search")
     run.add_argument("--warm", type=int, default=10, help="seconds of load before the steady time")
@@ -140,7 +141,7 @@ def search_rate(options, hosts, count, database):
         print(f"skipped: the hosts have no room for {count} nodes of {options.threads} threads")
         return []
     if options.rate:
-        return [measure_run(options, hosts, settings, options.rate)]
+        return [measure_run(options, hosts, settings, float(rate)) for rate in options.rate.split(",")]
     results, rate = [], None
     # The search may fall behind long before the documents do, so both limits are narrowed down.
     limits = {aim: Limit() for aim in AIMS}
@@ -542,24 +543,24 @@ class Realm:
 
     def climb(self, rate):
         """Raises the rate step by step until the documents fall behind; returns a rate below that."""
-        # The search takes its documents in turns, so only the least delay of a step tells a backlog.
-        before, last = 0, rate
-        while True:
+        last = rate / STEP_FACTOR
+        while rate < MOST_RATE:
             self.set_rate(rate)
-            step = self.watch_load(STEP_SECONDS)
-            behind = min(stats["lag"] for stats in step) + step[-1]["late"]
-            progress(f"{rate * len(self.nodes):.0f}/s: {behind:.1f} s behind, queues {step[-1]['queues']}")
-            if behind > RAMP_LAG or rate > MOST_RATE:
+            stats = self.watch_load(STEP_SECONDS)[-1]
+            waiting = sum(rows for name, rows in stats["queues"].items() if "search" not in name)
+            # The queues take in a short burst long before a sample shows it.
+            behind = max(waiting / (rate * len(self.nodes) * self.copies), stats["lag"] + stats["late"])
+            progress(f"{rate * len(self.nodes):.0f}/s: {behind:.1f} s behind, queues {stats['queues']}")
+            if behind > RAMP_BEHIND:
                 break
-            before, last = behind, rate
+            last = rate
             rate *= STEP_FACTOR
-        grown = min((behind - before) / STEP_SECONDS, 1)
         self.set_rate(self.options.samples)
         for _ in range(15):
             stats = self.watch_load(1)[-1]
             if stats["lag"] < 1 and stats["late"] == 0:
                 break
-        return max(rate * (1 - grown), last) * 0.95
+        return last * 0.95
 
     def watch_load(self, seconds, most=float("inf")):
         """Reads the state of all nodes once a second until they are more than `most` seconds behind."""
@@ -644,15 +645,15 @@ class Realm:
     def check_copies(self, stands_still):
         """Compares all copies; a copy that is still on its way gets a few more seconds."""
         for _ in range(1 if stands_still else 6):
-            check = self.compare_copies(STILL_SECONDS if stands_still else CHECK_SECONDS)
+            check = self.compare_copies()
             if not check["problems"]:
                 break
             time.sleep(2)
         return check
 
-    def compare_copies(self, timeout=CHECK_SECONDS):
+    def compare_copies(self):
         created = [answer["shards"] for answer in self.ask_all({"do": "created"})]
-        copies = self.ask_all({"do": "copies"}, timeout)
+        copies = self.ask_all({"do": "copies"}, CHECK_SECONDS)
         problems, documents, elsewhere = [], 0, 0
         for shard, holders in enumerate(self.holders):
             count = sum(node[shard][0] for node in created)
