@@ -7,7 +7,7 @@ use std::any::Any;
 use smallvec::smallvec;
 
 use crate::backoff::conflict_backoff;
-use crate::calls::{CallRun, IoCall, IoError, IoResult, Next};
+use crate::calls::{CallRun, ChildAccess, IoCall, IoError, IoResult, Next};
 use crate::{effects::Effect, events::Event, types::Effects};
 
 /// One use case as decisions without I/O: `first` and `next` return the next call or the
@@ -156,7 +156,8 @@ pub enum HoldScope {
 /// How the runner groups an operation's storage calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TransactionMode {
-    /// Each storage call runs on its own. The runner refuses a change of rows after a read.
+    /// Each storage call runs on its own. The runner refuses a change of rows after a read, also
+    /// when a child made one of them.
     #[default]
     None,
     /// Each storage call runs on its own although rows change after a read. Only for operations
@@ -222,8 +223,17 @@ where
         seed: seed.to_vec(),
         now_ms: None,
         entropy: None,
+        access: ChildAccess::default(),
         map_result,
     })
+}
+
+/// The event of a child with what the child did to rows, where the event can carry that.
+fn noted(mut event: Event, access: ChildAccess) -> Event {
+    if let Event::Child(outcome) = &mut event {
+        outcome.note_access(access);
+    }
+    event
 }
 
 struct MappedSubOperation<O, F>
@@ -308,7 +318,8 @@ where
             .map_result
             .take()
             .expect("result mapper must be present in finalize");
-        map_result(operation.finalize())
+        let access = operation.access();
+        noted(map_result(operation.finalize()), access)
     }
 
     fn abort(&mut self) -> Effects {
@@ -354,6 +365,8 @@ struct RetrySubOperation<P: Operation, B, F> {
     now_ms: Option<u64>,
     /// The runner's random value; each fresh build adds its count of lost runs.
     entropy: Option<u128>,
+    /// What the last ended attempt did to rows.
+    access: ChildAccess,
     map_result: F,
 }
 
@@ -380,6 +393,7 @@ where
             return effects;
         }
         let conflicted = run.lost_conflict();
+        self.access = run.access();
         let error = match run.finalize() {
             Err(error) if conflicted || P::is_conflict(&error) => error,
             result => {
@@ -464,14 +478,17 @@ where
 
     fn finalize(self: Box<Self>) -> Event {
         let this = *self;
-        let result = match this
+        let (result, access) = match this
             .attempt
             .expect("a retry child holds an attempt between calls")
         {
-            Attempt::Running(run) | Attempt::Waiting(run) => run.finalize(),
-            Attempt::Ended(result) => result,
+            Attempt::Running(run) | Attempt::Waiting(run) => {
+                let access = run.access();
+                (run.finalize(), access)
+            }
+            Attempt::Ended(result) => (result, this.access),
         };
-        (this.map_result)(result)
+        noted((this.map_result)(result), access)
     }
 
     fn abort(&mut self) -> Effects {

@@ -210,6 +210,41 @@ impl IoCall {
 pub struct ChildOutcome {
     value: Box<dyn ChildValue>,
     failed: bool,
+    /// What the child did to rows, for the guard of its caller.
+    access: ChildAccess,
+}
+
+/// The rows a child touched, itself or through its own children.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChildAccess {
+    pub(crate) reads: bool,
+    /// Whether it changed rows outside of a transaction, without declaring how they are protected.
+    pub(crate) changes: bool,
+}
+
+impl ChildAccess {
+    /// What the children that `result` answers for did.
+    fn of(result: &IoResult) -> Self {
+        let of_member = |member: &GroupResult| match member {
+            GroupResult::Done(event) => match &**event {
+                Event::Child(outcome) => outcome.access,
+                _ => Self::default(),
+            },
+            _ => Self::default(),
+        };
+        match result {
+            IoResult::Child(outcome) => outcome.access,
+            IoResult::Group(GroupEvent::Member { result, .. }) => of_member(result),
+            IoResult::Group(GroupEvent::Finished { results }) => {
+                let members = results.iter().map(of_member);
+                members.fold(Self::default(), |all, one| Self {
+                    reads: all.reads || one.reads,
+                    changes: all.changes || one.changes,
+                })
+            }
+            _ => Self::default(),
+        }
+    }
 }
 
 trait ChildValue: Any + Send + Sync + Debug {
@@ -250,7 +285,12 @@ impl ChildOutcome {
         Self {
             value: Box::new(Held(Mutex::new(result))),
             failed,
+            access: ChildAccess::default(),
         }
+    }
+
+    pub(crate) fn note_access(&mut self, access: ChildAccess) {
+        self.access = access;
     }
 
     /// Whether the child ended with its error, readable without knowing its types.
@@ -505,8 +545,10 @@ pub struct CallRun<P: Operation> {
     operation: P,
     mode: TransactionMode,
     txn_id: Option<TxnId>,
-    /// Whether the run read rows; without a transaction no change of rows may follow.
+    /// Whether the run or a child of it read rows; without a transaction no change may follow.
     read: bool,
+    /// Whether it changed rows although nothing protects them.
+    changed: bool,
     conflicted: bool,
     state: State<P::Output, P::Error>,
 }
@@ -616,6 +658,7 @@ impl<P: Operation> CallRun<P> {
             operation,
             txn_id: None,
             read: false,
+            changed: false,
             conflicted: false,
             state: State::Created,
         }
@@ -661,15 +704,33 @@ impl<P: Operation> CallRun<P> {
     /// The refusal of a call that changes rows after this run read some without a transaction:
     /// what it read may have changed since. A release build only warns.
     fn unprotected(&mut self, call: &mut IoCall) -> Option<IoError> {
-        if self.mode != TransactionMode::None {
-            return None;
+        let RowAccess { reads, changes } = RowAccess::of(call);
+        self.touched(reads, changes)
+    }
+
+    /// Notes that rows were read or changed, and refuses a change after a read.
+    fn touched(&mut self, reads: bool, changes: bool) -> Option<IoError> {
+        let changes = changes && self.mode == TransactionMode::None;
+        let late = self.read && changes;
+        self.read |= reads;
+        self.changed |= changes;
+        match late {
+            true => Self::late_change(),
+            false => None,
         }
-        let access = RowAccess::of(call);
-        let late = self.read && access.changes;
-        self.read |= access.reads;
-        if !late {
-            return None;
+    }
+
+    /// The refusal of changes among the calls after the outcome of a run that read rows: its
+    /// transaction protects them no more.
+    fn late_calls(&self, calls: &mut [IoCall]) -> Option<IoError> {
+        let changes = calls.iter_mut().any(|call| RowAccess::of(call).changes);
+        match self.read && changes && self.mode != TransactionMode::Separate {
+            true => Self::late_change(),
+            false => None,
         }
+    }
+
+    fn late_change() -> Option<IoError> {
         let expected = "a transaction or `TransactionMode::Separate` around reads and changes";
         let error = unexpected(expected, "a change of rows after a read");
         if cfg!(debug_assertions) {
@@ -724,7 +785,12 @@ impl<P: Operation> CallRun<P> {
     /// Hands a window member to the operation; a call it returns joins the window.
     fn member(&mut self, event: GroupEvent) -> Effects {
         self.state = State::Waiting(Wait::Window);
-        let mut turn = self.operation.next(IoResult::Group(event));
+        let result = IoResult::Group(event);
+        let access = ChildAccess::of(&result);
+        if let Some(error) = self.touched(access.reads, access.changes) {
+            return self.fail_io(error);
+        }
+        let mut turn = self.operation.next(result);
         if let Ok(Next::Call(call)) = &mut turn
             && let Some(error) = self
                 .misplaced_stage(call)
@@ -771,7 +837,10 @@ impl<P: Operation> CallRun<P> {
         }
     }
 
-    fn finish(&mut self, output: P::Output, calls: Vec<IoCall>) -> Effects {
+    fn finish(&mut self, output: P::Output, mut calls: Vec<IoCall>) -> Effects {
+        if let Some(error) = self.late_calls(&mut calls) {
+            return self.fail_io(error);
+        }
         match self.txn_id {
             Some(txn_id) => {
                 self.state = State::Committing(output, calls);
@@ -966,6 +1035,14 @@ impl<P: Operation> CallRun<P> {
         self.operation.hold_scope()
     }
 
+    /// What the run did to rows so far, for the guard of its caller.
+    pub(crate) fn access(&self) -> ChildAccess {
+        ChildAccess {
+            reads: self.read,
+            changes: self.changed,
+        }
+    }
+
     pub fn is_conflict(error: &P::Error) -> bool {
         P::is_conflict(error)
     }
@@ -983,6 +1060,10 @@ impl<P: Operation> CallRun<P> {
         }
         match answer(wait, event) {
             Ok(result) => {
+                let access = ChildAccess::of(&result);
+                if let Some(error) = self.touched(access.reads, access.changes) {
+                    return self.fail_io(error);
+                }
                 let turn = self.operation.next(result);
                 self.advance(turn)
             }

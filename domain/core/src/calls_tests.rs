@@ -314,6 +314,66 @@ fn snapshot_reads_only() {
     assert_eq!(operation.finalize(), Err(refused));
 }
 
+/// Runs the child that `effects` ask for, answering its reads with no row and its changes as done.
+fn run_child(effects: Effects) -> Event {
+    let [Effect::SubOperation(mut child)] = <[Effect; 1]>::try_from(effects.into_vec()).unwrap()
+    else {
+        panic!("a child is asked for");
+    };
+    let mut effects = child.start();
+    while let Some(Effect::Storage(effect)) = effects.pop() {
+        let answer = match effect {
+            StorageEffect::BatchRead { .. } => StorageEvent::BatchReadResult {
+                values: vec![(key("a"), None)],
+            },
+            _ => StorageEvent::BatchWriteResult {
+                entries: Vec::new(),
+            },
+        };
+        effects = child.step(Event::Storage(answer));
+    }
+    child.finalize()
+}
+
+// A child's rows count for its caller: what it read may have changed since, and what it changes
+// without a transaction may rest on what its caller read. After the outcome nothing protects a
+// change either.
+#[test]
+fn child_access_counted() {
+    let write = || IoCall::Write(vec![("rows", key("a"), key("1"))]);
+    let refused = |result: Result<_, IoError>| {
+        let late = "a change of rows after a read";
+        matches!(result, Err(IoError::Unexpected { got, .. }) if got == late)
+    };
+    let mut reads = run(
+        script(vec![IoCall::child(script(vec![read_a()])), write()]),
+        false,
+    );
+    let child = run_child(reads.start());
+    assert!(reads.step(child).is_empty());
+    assert!(refused(reads.finalize()));
+
+    let changing = IoCall::child(script(vec![write()]));
+    let mut changes = run(script(vec![read_a(), changing]), false);
+    changes.start();
+    let read = StorageEvent::BatchReadResult {
+        values: vec![(key("a"), None)],
+    };
+    let child = run_child(changes.step(Event::Storage(read)));
+    assert!(changes.step(child).is_empty());
+    assert!(refused(changes.finalize()));
+
+    let mut after = script(vec![read_a()]);
+    after.then = vec![write()];
+    let mut after = run(after, false);
+    after.start();
+    let read = StorageEvent::BatchReadResult {
+        values: vec![(key("a"), None)],
+    };
+    assert!(after.step(Event::Storage(read)).is_empty());
+    assert!(refused(after.finalize()));
+}
+
 // Without a transaction a change after a read rests on rows that may have changed since, so it
 // is refused, also as an effect or in a group; `Separate` allows it.
 #[test]
