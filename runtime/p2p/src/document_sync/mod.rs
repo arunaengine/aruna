@@ -24,6 +24,7 @@ use tracing::warn;
 use crate::error::{NetError, Result};
 use crate::streams::PeerKinds;
 
+mod commit;
 pub(crate) mod cursor;
 mod eviction;
 mod inbound;
@@ -76,8 +77,8 @@ pub struct DocumentSyncService {
     default_peers: Arc<RwLock<BTreeSet<PeerId>>>,
     shard_publishers: Arc<RwLock<BTreeMap<::irokle::TopicId, ShardPublisherPolicy>>>,
     reconcile_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Published ops whose cursors wait for the reconcile lock; its next holder advances them.
-    waiting_ops: Arc<Mutex<BTreeMap<::irokle::TopicId, PublishedOps>>>,
+    /// Runs what follows a commit off the storage thread.
+    runtime: tokio::runtime::Handle,
     eviction_rx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<TopicEviction>>>>,
     // Buckets each unreleased journal entry may re-emit onto, so a bucket's
     // drain need not rescan the journal; `None` marks an undecoded recovery.
@@ -129,6 +130,8 @@ impl DocumentSyncService {
         } = options;
         let storage: Arc<dyn StoragePort> = storage.into();
         let default_peers: BTreeSet<PeerId> = peer_nodes.iter().map(node_to_peer).collect();
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|error| NetError::Bootstrap(error.to_string()))?;
         let db = storage.database().ok_or_else(|| {
             NetError::Bootstrap("document sync needs the database of the node".to_string())
         })?;
@@ -189,7 +192,7 @@ impl DocumentSyncService {
             default_peers: Arc::new(RwLock::new(default_peers.clone())),
             shard_publishers: Arc::new(RwLock::new(BTreeMap::new())),
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
-            waiting_ops: Arc::default(),
+            runtime: handle,
             eviction_rx: Arc::new(Mutex::new(Some(eviction_rx))),
             eviction_buckets: Arc::new(RwLock::new(eviction_buckets)),
             realm_id,
@@ -208,14 +211,9 @@ impl DocumentSyncService {
         self.db.clone()
     }
 
-    /// Waits for the reconcile lock and keeps it while the guard lives. The holder reads cursors
-    /// that cover every op published before.
+    /// Waits for the reconcile lock and keeps it while the guard lives.
     pub(crate) async fn hold_reconcile(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        let guard = Arc::clone(&self.reconcile_lock).lock_owned().await;
-        if let Err(error) = self.advance_waiting().await {
-            warn!(%error, "Published ops may be applied again");
-        }
-        guard
+        Arc::clone(&self.reconcile_lock).lock_owned().await
     }
 
     pub async fn shutdown(&self) {
@@ -279,8 +277,9 @@ struct DocumentEventBatch {
 
 #[derive(Default)]
 struct PublishEventsOutcome {
-    published: BTreeMap<::irokle::TopicId, PublishedOps>,
     published_indices: Vec<usize>,
+    /// Positions whose outbox row went with the commit of the event.
+    settled: Vec<usize>,
     retry_indices: Vec<usize>,
     retry_error: Option<String>,
     /// The lineage root each published event was found or appended on, by document position.
@@ -293,44 +292,6 @@ impl PublishEventsOutcome {
         (0..count)
             .map(|index| self.lineages.get(&index).copied())
             .collect()
-    }
-}
-
-/// The ops one publish batch left on a topic: the lineage they were confirmed on and the last op
-/// of each actor, which the cursor advance checks still stand before it covers them.
-#[derive(Debug, Default)]
-struct PublishedOps {
-    lineage: [u8; 32],
-    tips: BTreeMap<::irokle::ActorId, (u64, ::irokle::OpId)>,
-}
-
-impl PublishedOps {
-    /// Takes in `op`, confirmed on `lineage`; the ops of an earlier lineage no longer stand.
-    fn observe(&mut self, op: &::irokle::Op, lineage: [u8; 32]) {
-        if self.lineage != lineage {
-            self.lineage = lineage;
-            self.tips.clear();
-        }
-        let body = &op.signed.body;
-        let tip = self
-            .tips
-            .entry(body.actor_id)
-            .or_insert((body.actor_seq, op.id));
-        if body.actor_seq > tip.0 {
-            *tip = (body.actor_seq, op.id);
-        }
-    }
-
-    /// Takes in what a later batch left on the same topic.
-    fn join(&mut self, later: Self) {
-        if self.lineage != later.lineage {
-            *self = later;
-            return;
-        }
-        for (actor_id, op) in later.tips {
-            let tip = self.tips.entry(actor_id).or_insert(op);
-            *tip = op.max(*tip);
-        }
     }
 }
 

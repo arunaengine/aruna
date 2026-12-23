@@ -18,13 +18,6 @@ impl DocumentSyncService {
     ) -> Result<Option<Value>> {
         storage_read_from(&self.storage, key_space, key).await
     }
-
-    pub(super) async fn storage_batch_write(
-        &self,
-        writes: Vec<(&'static str, ByteView, Value)>,
-    ) -> Result<()> {
-        batch_write_to(&self.storage, writes).await
-    }
 }
 
 pub(super) async fn storage_read_from(
@@ -48,6 +41,7 @@ pub(super) async fn storage_read_from(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn batch_write_to(
     storage: &dyn StoragePort,
     writes: Vec<(&'static str, ByteView, Value)>,
