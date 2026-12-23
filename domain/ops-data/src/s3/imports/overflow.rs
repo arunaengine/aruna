@@ -516,10 +516,11 @@ impl OpenNextOperation {
     /// Another account may own the name, so the next number is tried.
     fn name_refused(&mut self, reason: String) -> Turn<bool> {
         self.refusals.push(reason);
-        match self.refusals.len() < NAME_TRIES {
-            true => self.ensure_next(),
-            false => self.fail(self.refusals.swap_remove(0)),
+        if self.refusals.len() < NAME_TRIES {
+            return self.ensure_next();
         }
+        let first = self.refusals.swap_remove(0);
+        self.fail(first)
     }
 
     fn listed(&mut self, event: BlobEvent) -> Turn<bool> {
