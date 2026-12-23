@@ -14,8 +14,8 @@ use aruna_core::keyspaces::STORAGE_BACKEND_KEYSPACE;
 use aruna_core::structs::storage::backends::ImportRoot;
 use aruna_core::structs::storage::blob::{Backend, BackendConfig, BackendRef};
 use aruna_core::structs::storage::group_backend::{
-    BUCKET_DELETE, BUCKET_STATE, BUCKET_TEMPLATE, GroupBackendKind, GroupStorage,
-    GroupStorageSecret, LAYOUT_BUCKET, PARTS_PREFIX, PROBE_PREFIX,
+    BUCKET_BYTES, BUCKET_DELETE, BUCKET_OBJECTS, BUCKET_STATE, BUCKET_TEMPLATE, GroupBackendKind,
+    GroupStorage, GroupStorageSecret, LAYOUT_BUCKET, PARTS_PREFIX, PROBE_PREFIX,
 };
 use aruna_core::types::Key;
 use futures::TryStreamExt;
@@ -292,11 +292,12 @@ pub(super) fn group_entry(
         return folder_entry(record, roots, timeouts);
     }
     let mut service_config: HashMap<String, String> = record.public_config.clone();
+    let own = [BUCKET_TEMPLATE, BUCKET_OBJECTS, BUCKET_BYTES, BUCKET_DELETE];
     // The default bucket stays for bucket selection; `operator_for` drops it.
     service_config.retain(|key, _| {
         !key.starts_with(BUCKET_STATE)
             && !key.starts_with(LAYOUT_BUCKET)
-            && ![BUCKET_TEMPLATE, BUCKET_DELETE].contains(&key.as_str())
+            && !own.contains(&key.as_str())
     });
     service_config.extend(secret.secret_config.clone());
     let root = service_config.remove("root").unwrap_or_default();
@@ -781,6 +782,9 @@ mod tests {
         storage
             .public_config
             .insert("layout:lab-old".to_string(), "true".to_string());
+        let limits = [("bucket_max_objects", "10"), ("bucket_max_bytes", "2048")];
+        let limits = limits.map(|(key, value)| (key.to_string(), value.to_string()));
+        storage.public_config.extend(limits);
         let entry = group_entry(
             &storage,
             &secret(),
