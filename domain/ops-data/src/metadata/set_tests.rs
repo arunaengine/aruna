@@ -216,8 +216,7 @@ impl Pass {
     /// Works off one set after another, so that every run makes the same calls.
     fn steady() -> Self {
         let mut pass = Self::new(true);
-        pass.batch.limits.sets = 1;
-        pass.batch.limits.pause = None;
+        pass.batch = pass.batch.steady();
         pass
     }
 

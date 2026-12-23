@@ -114,7 +114,7 @@ async fn drain(context: &DriverContext) -> bool {
         ids: context.node_and_realm(),
         routing: node_routing(context),
     };
-    let build = MaterializationBatchOperation::new(node, 1, false);
+    let build = MaterializationBatchOperation::new(node, 1, false).steady();
     drive(Later(build), context).await.is_ok() && projected
 }
 
