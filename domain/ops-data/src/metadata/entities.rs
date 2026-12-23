@@ -10,7 +10,7 @@ use aruna_core::types::GroupId;
 use craqle::EncodedTerm;
 use oxrdf::{Literal, NamedNode, Term};
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum EntityScope {
     Group(GroupId),
     Public,
