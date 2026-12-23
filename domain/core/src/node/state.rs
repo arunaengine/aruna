@@ -271,7 +271,7 @@ impl Operation for DrainStateOperation {
 
 /// Sets or clears the operator drain flag; clearing it also deletes a restore mark. True when a
 /// row changed; a matching flag without a mark to delete writes nothing.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SetDrainOperation {
     draining: bool,
     writing: bool,
@@ -296,6 +296,10 @@ fn drain_row() -> (KeySpace, Key) {
 impl Operation for SetDrainOperation {
     type Output = bool;
     type Error = IoError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 
     fn first(&mut self) -> Result<Next<bool>, IoError> {
         Ok(Next::Call(IoCall::Read(vec![drain_row(), restored_row()])))
