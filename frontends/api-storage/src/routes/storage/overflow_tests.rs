@@ -80,7 +80,8 @@ fn limits(max_objects: Option<u64>, max_bytes: Option<u64>) -> BucketLimitsBody 
 async fn read(test: &TestState) -> BucketOverflowResponse {
     let state = State(test.state.clone());
     let auth = RealmAuth(test.auth.clone());
-    let answer = get_bucket_overflow(state, auth, Path(test.bucket.clone())).await;
+    let query = Query(OverflowQuery::default());
+    let answer = get_bucket_overflow(state, auth, Path(test.bucket.clone()), query).await;
     answer.unwrap().0
 }
 
@@ -104,7 +105,8 @@ async fn refusals(test: &TestState, auth: &AuthContext, bucket: &str) -> [Server
     let auth = || RealmAuth(auth.clone());
     let path = || Path(bucket.to_string());
     let body = JsonBody(limits(Some(10), None));
-    let read = get_bucket_overflow(state(), auth(), path()).await;
+    let query = Query(OverflowQuery::default());
+    let read = get_bucket_overflow(state(), auth(), path(), query).await;
     let set = put_bucket_overflow(state(), auth(), path(), body).await;
     let cleared = delete_bucket_overflow(state(), auth(), path()).await;
     [
@@ -118,7 +120,9 @@ async fn refusals(test: &TestState, auth: &AuthContext, bucket: &str) -> [Server
 async fn limits_round_trip() {
     let test = setup_state().await;
     let rule = link_bucket(&test).await;
-    assert_eq!(read(&test).await.limits, None);
+    let unlimited = read(&test).await;
+    assert_eq!((unlimited.limits, &unlimited.blocked), (None, &None));
+    assert_eq!(unlimited.provider_buckets[0].objects, None);
 
     let stored = put(&test, limits(Some(100), None)).await.unwrap();
     assert_eq!(
@@ -169,7 +173,8 @@ async fn failed_opening_kept() {
     let [found] = stored.provider_buckets.as_slice() else {
         panic!("the one provider bucket stays: {stored:?}");
     };
-    assert_eq!((found.objects, found.bytes, found.open), (1, 7, true));
+    let counted = (found.objects, found.bytes, found.open);
+    assert_eq!(counted, (Some(1), Some(7), true));
 }
 
 #[tokio::test]
@@ -196,7 +201,8 @@ async fn needs_whole_link() {
     let test = setup_state().await;
     let refused = put(&test, limits(Some(10), None)).await;
     assert!(matches!(refused, Err(ServerError::BadRequestMessage(_))));
-    assert!(read(&test).await.provider_buckets.is_empty());
+    let unlinked = read(&test).await;
+    assert!(unlinked.provider_buckets.is_empty() && unlinked.blocked.is_some());
 }
 
 #[tokio::test]
@@ -260,12 +266,13 @@ fn shows_open_failure() {
             reason: "The storage could not be reached.".to_string(),
             at_ms: 7,
         }),
+        blocked: Some("The storage is disabled.".to_string()),
         buckets: vec![ProviderBucket {
             import_id,
             backend_id,
             bucket: "aruna-routed".to_string(),
-            objects: 10,
-            bytes: 15,
+            objects: Some(10),
+            bytes: Some(15),
             open: true,
         }],
     };
@@ -276,6 +283,7 @@ fn shows_open_failure() {
             "bucket": "routed",
             "limits": { "max_objects": 10, "max_bytes": 20 },
             "failure": { "reason": "The storage could not be reached.", "at_ms": 7 },
+            "blocked": "The storage is disabled.",
             "provider_buckets": [{
                 "import_id": import_id.to_string(),
                 "backend_id": backend_id.to_string(),

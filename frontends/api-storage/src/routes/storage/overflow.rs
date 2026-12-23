@@ -15,13 +15,13 @@ use aruna_ops_data::s3::imports::overflow::{
 use aruna_ops_work::jobs::backend_import::schedule::WakeScheduleOperation;
 use aruna_runner::driver::drive;
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::SystemTime;
 use ulid::Ulid;
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
@@ -62,6 +62,13 @@ impl From<BucketLimits> for BucketLimitsBody {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+pub struct OverflowQuery {
+    /// `true` counts the files of a bucket without limits; a bucket with limits is counted anyway.
+    #[serde(default)]
+    pub count: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 pub struct BucketOverflowResponse {
     pub bucket: String,
@@ -71,6 +78,9 @@ pub struct BucketOverflowResponse {
     /// The last try to open a provider bucket, if it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<OpenFailureResponse>,
+    /// Why the bucket takes no limits; absent when it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
     /// The provider buckets linked whole to the bucket, oldest first.
     pub provider_buckets: Vec<OverflowBucketResponse>,
 }
@@ -89,10 +99,13 @@ pub struct OverflowBucketResponse {
     pub backend_id: String,
     /// Name of the bucket at the provider.
     pub bucket: String,
-    /// Files in it. While the bucket has limits, deletes do not lower the number.
-    pub objects: u64,
+    /// Files in it; absent when they were not counted. While the bucket has limits, deletes do
+    /// not lower the number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objects: Option<u64>,
     /// Bytes of these files.
-    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
     /// New files go to this provider bucket.
     pub open: bool,
 }
@@ -103,6 +116,7 @@ impl BucketOverflowResponse {
             bucket,
             limits: status.limits.map(Into::into),
             failure: status.failure.map(Into::into),
+            blocked: status.blocked,
             provider_buckets: status.buckets.into_iter().map(Into::into).collect(),
         }
     }
@@ -145,15 +159,22 @@ impl From<ProviderBucket> for OverflowBucketResponse {
   empty without one. New files go to the one with `open`; an overwrite stays in the provider bucket
   that holds the file under the key's current name.
 - While the bucket has limits, deletes do not lower `objects` and `bytes`, so they can be too high;
-  the files are counted again before the next provider bucket opens. Without limits this request
-  counts the files, which takes longer for a large bucket.
+  the files are counted again before the next provider bucket opens. Without limits both are
+  absent, unless `count=true` asks to count the files, which takes longer for a large bucket.
+- The numbers of a provider bucket that takes no new files miss what changed there while the
+  bucket had no limits.
+- `blocked` says why the bucket takes no limits, as when it is not linked whole to a provider
+  bucket or its storage has a fixed bucket; a `PUT` answers 400 with the same text then.
 - `failure` is present when the last try to open a provider bucket failed. New files go to the
   current one meanwhile, and the next try follows by itself.
 
 **Limits**
 - The limits and provider buckets of a bucket with the same name on another node are separate.
 - A table bucket answers 409 `table_bucket`."#,
-    params(("bucket" = String, Path, description = "Bucket name as used on the S3 surface, without a leading slash")),
+    params(
+        ("bucket" = String, Path, description = "Bucket name as used on the S3 surface, without a leading slash"),
+        OverflowQuery
+    ),
     responses(
         (
             status = 200,
@@ -186,9 +207,10 @@ pub async fn get_bucket_overflow(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(bucket): Path<String>,
+    Query(query): Query<OverflowQuery>,
 ) -> ServerResult<Json<BucketOverflowResponse>> {
     let group_id = admin_of_bucket(&state, &auth, &bucket).await?;
-    read_status(&state, group_id, bucket).await
+    read_status(&state, group_id, bucket, query.count).await
 }
 
 #[utoipa::path(
@@ -210,8 +232,9 @@ pub async fn get_bucket_overflow(
 - Files in a provider bucket that no longer takes new files keep their names, so rename files of
   an earlier write pattern before setting limits.
 - Limits can be set on an existing bucket at any time and replace the stored ones whole. The first
-  ones count the files the bucket has, which takes longer for a large bucket. A bucket that is
-  already full gets its next provider bucket at once, and the answer names it.
+  ones count the files the bucket has, which takes longer for a large bucket; a request cut off
+  while it counts stores nothing and can be sent again. A bucket that is already full gets its
+  next provider bucket at once, and the answer names it.
 - If the provider refuses the next bucket, the limits are stored anyway and `failure` says why.
   Uploads never wait or fail for it: new files go to the current provider bucket and the next
   try follows by itself.
@@ -220,7 +243,8 @@ pub async fn get_bucket_overflow(
 
 **Limits**
 - The limits are soft: files written while the next provider bucket opens still go to the current
-  one.
+  one, and uploads already running when the first limits are set are not counted.
+- Files that other clients change or add at the provider count once an import run saw them.
 - At least one of `max_objects` and `max_bytes`, each greater than zero.
 - The bucket must be linked whole to a provider bucket, by a `bucket_template` or a 1:1 backend
   import, on an enabled S3 storage without a fixed bucket; else 400.
@@ -277,7 +301,7 @@ pub async fn put_bucket_overflow(
         .checked()
         .map_err(|error| ServerError::BadRequestMessage(error.to_string()))?;
     set_limits(&state, group_id, &bucket, Some(limits)).await?;
-    read_status(&state, group_id, bucket).await
+    read_status(&state, group_id, bucket, false).await
 }
 
 #[utoipa::path(
@@ -347,8 +371,9 @@ async fn read_status(
     state: &ServerState,
     group_id: Ulid,
     bucket: String,
+    count: bool,
 ) -> ServerResult<Json<BucketOverflowResponse>> {
-    let read = ReadOverflowOperation::new(group_id, bucket.clone());
+    let read = ReadOverflowOperation::new(group_id, bucket.clone()).counting(count);
     let status = drive(read, &state.get_ctx())
         .await
         .map_err(ServerError::from)?;

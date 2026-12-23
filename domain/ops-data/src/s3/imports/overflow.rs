@@ -217,6 +217,8 @@ pub struct OverflowStatus {
     pub limits: Option<BucketLimits>,
     /// The last try to open a provider bucket, if it failed.
     pub failure: Option<OpenFailure>,
+    /// Why the bucket takes no limits, if it does not.
+    pub blocked: Option<String>,
     /// Oldest first; empty for a bucket without a 1:1 link.
     pub buckets: Vec<ProviderBucket>,
 }
@@ -226,26 +228,29 @@ pub struct ProviderBucket {
     pub import_id: Ulid,
     pub backend_id: Ulid,
     pub bucket: String,
-    pub objects: u64,
-    pub bytes: u64,
+    /// `None` when nothing counts the files and the reader did not ask to.
+    pub objects: Option<u64>,
+    pub bytes: Option<u64>,
     /// New files go here.
     pub open: bool,
 }
 
 impl ProviderBucket {
     fn count(&mut self, counts: &BucketCounters) {
-        (self.objects, self.bytes) = (counts.objects, counts.logical_bytes);
+        self.objects = Some(counts.objects);
+        self.bytes = Some(counts.logical_bytes);
     }
 }
 
-/// Reads the limits and the provider buckets of a bucket. Files that nothing counts, as the
-/// bucket has no limits, are counted now.
+/// Reads the limits and the provider buckets of a bucket, with the counts its limits keep.
 #[derive(Debug, PartialEq)]
 pub struct ReadOverflowOperation {
     group_id: GroupId,
     bucket: String,
     step: ReadStep,
     status: OverflowStatus,
+    /// Counts the files of a bucket without limits, which reads the record of each one.
+    counting: bool,
     /// Places in the status of the provider buckets still to count.
     left: VecDeque<usize>,
 }
@@ -289,8 +294,15 @@ impl ReadOverflowOperation {
             bucket,
             step: ReadStep::Links,
             status: OverflowStatus::default(),
+            counting: false,
             left: VecDeque::new(),
         }
+    }
+
+    /// Whether files that nothing counts, as the bucket has no limits, are counted now.
+    pub fn counting(mut self, counting: bool) -> Self {
+        self.counting = counting;
+        self
     }
 
     fn call(&mut self, step: ReadStep, call: IoCall) -> Turn<OverflowStatus> {
@@ -299,15 +311,19 @@ impl ReadOverflowOperation {
     }
 
     fn links_read(&mut self, links: BucketLinks) -> Turn<OverflowStatus> {
-        let open = links.open().map(|rule| rule.import_id);
+        let Some(link) = links.open() else {
+            self.status.blocked = Some(UNLINKED.to_string());
+            return Ok(Next::Done(std::mem::take(&mut self.status)));
+        };
+        let (open, storage) = (link.import_id, backend_key(link.backend_id));
         let buckets = links.whole().filter_map(|rule| {
             Some(ProviderBucket {
                 import_id: rule.import_id,
                 backend_id: rule.backend_id,
                 bucket: rule.mapped_bucket()?.to_string(),
-                objects: 0,
-                bytes: 0,
-                open: Some(rule.import_id) == open,
+                objects: None,
+                bytes: None,
+                open: rule.import_id == open,
             })
         });
         self.status.buckets = buckets.collect();
@@ -315,19 +331,27 @@ impl ReadOverflowOperation {
             (self.status.limits, self.status.failure) = (row.limits, row.failure);
         }
         let ids = self.status.buckets.iter().map(|found| found.import_id);
-        let reads = ids.map(|id| (IMPORT_COUNT_KEYSPACE, count_key(id)));
+        let counts = ids.map(|id| (IMPORT_COUNT_KEYSPACE, count_key(id)));
+        let reads = std::iter::once((STORAGE_BACKEND_KEYSPACE, storage)).chain(counts);
         let read = IoCall::Read(reads.collect());
         self.call(ReadStep::Counts, read)
     }
 
     fn counts_read(&mut self, values: Vec<Option<Value>>) -> Turn<OverflowStatus> {
+        let mut values = values.into_iter();
+        match open_storage(self.group_id, values.next().flatten()) {
+            Ok(_) => {}
+            Err(ImportRuleError::Invalid(reason)) => self.status.blocked = Some(reason),
+            Err(error) => return Err(error),
+        }
         let limited = self.status.limits.is_some();
         let buckets = self.status.buckets.iter_mut().zip(values);
         for (at, (found, value)) in buckets.enumerate() {
-            // Without limits nothing keeps the stored counts, so the files are counted.
-            match value.filter(|_| limited) {
-                Some(value) => found.count(&BucketCounters::from_bytes(&value)?),
-                None => self.left.push_back(at),
+            // Without limits nothing keeps the stored counts.
+            match limited {
+                true => found.count(&counters(value)?),
+                false if self.counting => self.left.push_back(at),
+                false => {}
             }
         }
         self.count_next()

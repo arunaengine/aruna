@@ -54,7 +54,7 @@ async fn status(context: &TestContext) -> OverflowStatus {
 fn shown(status: &OverflowStatus) -> Vec<(&str, u64, bool)> {
     let buckets = status.buckets.iter();
     buckets
-        .map(|found| (found.bucket.as_str(), found.objects, found.open))
+        .map(|found| (found.bucket.as_str(), found.objects.unwrap(), found.open))
         .collect()
 }
 
@@ -110,7 +110,7 @@ async fn s3_splits_existing() {
     let (key, text, replaced) = files[0];
     assert_eq!(content(&context, key, replaced).await, text.as_bytes());
     // The new key is the one file of the second provider bucket.
-    assert_eq!(status(&context).await.buckets[1].objects, 1);
+    assert_eq!(status(&context).await.buckets[1].objects, Some(1));
 }
 
 #[tokio::test]
@@ -146,7 +146,7 @@ async fn s3_fills_buckets() {
     // An import run of each link knows every file already.
     for (tag, link) in (0xB1..).zip(&found.buckets) {
         let run = run_rule(&context, link.import_id, tag).await;
-        assert_eq!(run, (0, link.objects, 0), "{}", link.bucket);
+        assert_eq!(run, (0, link.objects.unwrap(), 0), "{}", link.bucket);
     }
     assert_eq!(shown(&status(&context).await), expected);
 }

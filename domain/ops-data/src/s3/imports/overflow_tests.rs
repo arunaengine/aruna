@@ -194,7 +194,7 @@ impl World {
 
     async fn status(&mut self, bucket: &str) -> OverflowStatus {
         let read = ReadOverflowOperation::new(GROUP, bucket.to_string());
-        self.run(read).await.unwrap()
+        self.run(read.counting(true)).await.unwrap()
     }
 
     async fn rules(&mut self) -> Vec<BackendImport> {
@@ -317,7 +317,7 @@ fn counts_row(import_id: Ulid, objects: u64) -> Row {
 fn shown(status: &OverflowStatus) -> Vec<(&str, u64, bool)> {
     let buckets = status.buckets.iter();
     buckets
-        .map(|found| (found.bucket.as_str(), found.objects, found.open))
+        .map(|found| (found.bucket.as_str(), found.objects.unwrap(), found.open))
         .collect()
 }
 
@@ -341,7 +341,7 @@ async fn full_bucket_opens() {
     let status = world.status(BUCKET).await;
     assert_eq!(shown(&status), [("lab", 3, false), ("lab-2", 0, true)]);
     assert_eq!((status.limits, status.failure), (files(2), None));
-    assert_eq!(status.buckets[0].bytes, 30);
+    assert_eq!(status.buckets[0].bytes, Some(30));
     // The new link stands for the full one: the same bucket, schedule and mapping rules.
     let rules = world.rules().await;
     let [old, new] = rules.as_slice() else {
@@ -633,8 +633,30 @@ async fn counts_unlimited_files() {
     let mut world = World::new(2).await;
     let status = world.status(BUCKET).await;
     assert_eq!(shown(&status), [("lab", 2, true)]);
-    assert_eq!((status.limits, status.buckets[0].bytes), (None, 20));
-    assert_eq!(world.count(FIRST).await, None);
-    // A bucket without a 1:1 link has no provider bucket of its own.
-    assert_eq!(world.status("other").await, OverflowStatus::default());
+    assert_eq!((status.limits, status.buckets[0].bytes), (None, Some(20)));
+    assert_eq!((status.blocked, world.count(FIRST).await), (None, None));
+    // A plain read counts nothing, so opening a page never reads the record of each file.
+    let read = ReadOverflowOperation::new(GROUP, BUCKET.to_string());
+    let found = world.run(read).await.unwrap().buckets.remove(0);
+    assert_eq!((found.objects, found.bytes, found.open), (None, None, true));
+}
+
+#[tokio::test]
+async fn names_blocking_reason() {
+    // A bucket without a 1:1 link, on a disabled storage or in a fixed bucket takes no limits.
+    let mut world = World::new(1).await;
+    let status = world.status("other").await;
+    assert_eq!(status.blocked.as_deref(), Some(UNLINKED));
+    assert!(status.buckets.is_empty());
+    let mut disabled = storage(&[]);
+    disabled.disabled = true;
+    for (record, reason) in [
+        (disabled, NO_STORAGE),
+        (storage(&[("bucket", "fixed")]), FIXED_BUCKET),
+    ] {
+        world.write(record_writes(&record).unwrap()).await;
+        assert_eq!(world.status(BUCKET).await.blocked.as_deref(), Some(reason));
+        let refused = world.set(files(5)).await;
+        assert_eq!(refused, Err(ImportRuleError::Invalid(reason.to_string())));
+    }
 }
