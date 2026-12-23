@@ -450,19 +450,13 @@ mod tests {
             graph_iri: graph_iri.clone(),
             cursor,
         };
-        (graph.inner.summaries).insert(
-            &graph_iri,
+        let keep = aruna_core::metadata::MetadataEffect::KeepSummary {
+            graph_iri: graph_iri.clone(),
             cursor,
-            "{\"cached\":true}",
-            std::time::Instant::now(),
-        );
-        assert_eq!(
-            graph.run(at(cursor)).await,
-            aruna_core::metadata::MetadataEvent::RoCrateSummaryResult {
-                graph_iri: graph_iri.clone(),
-                jsonld: "{\"cached\":true}".to_string(),
-            }
-        );
+            jsonld: "{\"cached\":true}".to_string(),
+        };
+        let kept = graph.run(keep).await;
+        assert_eq!(graph.run(at(cursor)).await, kept);
         let stale = graph.run(at(ulid::Ulid::from_parts(2, 2))).await;
         assert!(!matches!(
             stale,
