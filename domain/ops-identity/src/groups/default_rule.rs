@@ -17,9 +17,10 @@ use aruna_core::structs::identity::group_delete::check_group_write;
 use aruna_core::structs::storage::backend_import::BackendImport;
 use aruna_core::structs::storage::blob::{BackendRef, BucketInfo};
 use aruna_core::structs::storage::group_backend::{
-    BUCKET_STATE, BUCKET_TEMPLATE, DEFAULT_BUCKET, GroupBackendKind, GroupStorage, LAYOUT_BUCKET,
-    template_bucket, valid_bucket,
+    BUCKET_BYTES, BUCKET_OBJECTS, BUCKET_STATE, BUCKET_TEMPLATE, DEFAULT_BUCKET, GroupBackendKind,
+    GroupStorage, LAYOUT_BUCKET, template_bucket, valid_bucket,
 };
+use aruna_core::structs::storage::overflow::BucketLimits;
 use aruna_core::structs::storage::routing::{
     GroupRoutingInputs, GroupStorageRouting, RoutingError, RoutingTarget,
 };
@@ -45,6 +46,9 @@ pub struct PutDefaultOperation {
     bucket: Option<String>,
     /// The new `bucket_template`; empty clears it, `None` keeps the stored one.
     template: Option<String>,
+    /// The new limits of the provider buckets of new buckets; an empty value clears them, `None`
+    /// keeps the stored ones.
+    limits: Option<BucketLimits>,
     updated_by: UserId,
     updated_at: SystemTime,
     imports: Vec<BackendImport>,
@@ -112,6 +116,7 @@ impl PutDefaultOperation {
             backend_id,
             bucket,
             template: None,
+            limits: None,
             updated_by,
             updated_at,
             imports: Vec::new(),
@@ -126,14 +131,25 @@ impl PutDefaultOperation {
         self
     }
 
+    /// Gives the provider buckets of each new bucket `limits`, or clears them when empty.
+    pub fn with_limits(mut self, limits: Option<BucketLimits>) -> Self {
+        self.limits = limits;
+        self
+    }
+
     /// The bucket of a storage without a bucket: the requested one or the stored one.
     fn choose(&mut self, record: &GroupStorage) -> Result<Option<String>, PutGroupError> {
         let invalid = |reason: &str| Err(PutGroupError::Invalid(reason.to_string()));
         if !record.splits() {
-            return match (&self.bucket, &self.template) {
-                (Some(_), _) | (_, Some(_)) => invalid("This storage has a fixed bucket."),
-                (None, None) => Ok(None),
+            let named = self.bucket.is_some() || self.template.is_some() || self.limits.is_some();
+            return match named {
+                true => invalid("This storage has a fixed bucket."),
+                false => Ok(None),
             };
+        }
+        let limits = self.limits.filter(|limits| *limits != BucketLimits::default());
+        if let Some(Err(error)) = limits.map(BucketLimits::checked) {
+            return invalid(&error.to_string());
         }
         let sample = |template: &str| template_bucket(template, "data", "group");
         if let Some(template) = self.template.as_deref().filter(|t| !t.is_empty())
@@ -219,6 +235,7 @@ impl PutDefaultOperation {
             group_id: self.group_id,
             backend_id: self.backend_id,
             template: self.template.clone(),
+            limits: self.limits,
             updated_by: self.updated_by,
             updated_at: self.updated_at,
             imports: self.imports.clone(),
@@ -238,6 +255,7 @@ struct DefaultWrite {
     group_id: GroupId,
     backend_id: Ulid,
     template: Option<String>,
+    limits: Option<BucketLimits>,
     updated_by: UserId,
     updated_at: SystemTime,
     imports: Vec<BackendImport>,
@@ -406,7 +424,21 @@ impl DefaultWrite {
                 false => config.insert(BUCKET_TEMPLATE.to_string(), template),
             };
         }
-        if self.checked.is_some() || self.template.is_some() {
+        let limits = self.limits.filter(|_| record.splits());
+        if let Some(limits) = limits {
+            let values = [
+                (BUCKET_OBJECTS, limits.max_objects),
+                (BUCKET_BYTES, limits.max_bytes),
+            ];
+            for (key, value) in values {
+                let config = &mut record.public_config;
+                match value {
+                    Some(value) => config.insert(key.to_string(), value.to_string()),
+                    None => config.remove(key),
+                };
+            }
+        }
+        if self.checked.is_some() || self.template.is_some() || limits.is_some() {
             record.updated_at = self.updated_at;
             writes.extend(record_writes(&record)?);
         }
@@ -521,14 +553,25 @@ mod tests {
         record: GroupStorage,
         imports: Vec<BackendImport>,
     ) -> (PutDefaultOperation, DefaultTurn) {
-        let mut operation = PutDefaultOperation::new(
+        let operation = put(bucket).with_template(template.map(str::to_string));
+        read_on(operation, record, imports)
+    }
+
+    fn put(bucket: Option<&str>) -> PutDefaultOperation {
+        PutDefaultOperation::new(
             group(),
             backend(),
             bucket.map(str::to_string),
             UserId::default(),
             SystemTime::UNIX_EPOCH,
         )
-        .with_template(template.map(str::to_string));
+    }
+
+    fn read_on(
+        mut operation: PutDefaultOperation,
+        record: GroupStorage,
+        imports: Vec<BackendImport>,
+    ) -> (PutDefaultOperation, DefaultTurn) {
         assert!(matches!(
             operation.first(),
             Ok(Next::Call(IoCall::Child(_)))
@@ -698,6 +741,45 @@ mod tests {
         );
         for bad in ["aruna-data", "Aruna_{bucket}"] {
             let (_, turn) = read_with((None, Some(bad)), stored.clone(), Vec::new());
+            assert!(matches!(turn, Err(PutGroupError::Invalid(_))));
+        }
+    }
+
+    #[test]
+    fn stores_bucket_limits() {
+        let record = storage(&[
+            ("endpoint", "https://s3.lab"),
+            ("default_bucket", "lab-default"),
+            ("bucket_template", "aruna-{bucket}"),
+        ]);
+        let limits = |max_objects, max_bytes| {
+            Some(BucketLimits {
+                max_objects,
+                max_bytes,
+            })
+        };
+        let store = |limits: Option<BucketLimits>, record: &GroupStorage| {
+            let (operation, turn) =
+                read_on(put(None).with_limits(limits), record.clone(), Vec::new());
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+            let (mut write, _) = verified(&operation, record);
+            let writes = written(write.next(page(Vec::new())));
+            GroupStorage::from_bytes(&writes[1].2).unwrap()
+        };
+        let both = store(limits(Some(10), Some(2048)), &record);
+        assert_eq!(both.bucket_limits(), limits(Some(10), Some(2048)));
+        assert_eq!(both.bucket_template().as_deref(), Some("aruna-{bucket}"));
+        // New limits replace the stored ones whole; without any the stored ones stay.
+        let one = store(limits(None, Some(4096)), &both);
+        assert_eq!(one.bucket_limits(), limits(None, Some(4096)));
+        assert_eq!(store(None, &one).bucket_limits(), one.bucket_limits());
+        // An empty value clears them.
+        assert_eq!(store(limits(None, None), &one).bucket_limits(), None);
+
+        // A limit of zero and a storage with a fixed bucket are refused before any write.
+        let fixed = storage(&[("endpoint", "https://s3.lab"), ("bucket", "data")]);
+        for (limits, record) in [(limits(Some(0), None), &record), (limits(Some(5), None), &fixed)] {
+            let (_, turn) = read_on(put(None).with_limits(limits), record.clone(), Vec::new());
             assert!(matches!(turn, Err(PutGroupError::Invalid(_))));
         }
     }
