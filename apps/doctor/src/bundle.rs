@@ -8,7 +8,7 @@ use crate::error::CliError;
 use crate::repair::node_layout::open_stopped;
 use crate::repair::node_state;
 use crate::storage::unix_now;
-use aruna_storage::snapshot::{GIT_KEYSPACE, PREFIXES};
+use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX};
 use commonstorage::backup::{BackupError, BackupStats, BackupWriter};
 use commonstorage::{Database, DatabaseKind, ErrorKind, OpenOptions};
 use std::collections::BTreeSet;
@@ -30,7 +30,7 @@ pub(crate) const CONFIG_FILES: [&[u8]; 2] = [ENV_FILE.as_bytes(), BACKENDS_FILE.
 /// The files of one stopped node that a bundle covers.
 pub struct BundleSources {
     pub database_dir: PathBuf,
-    /// The Craqle metadata store root (`CRAQLE_STORAGE_PATH`).
+    /// The metadata folder (`CRAQLE_STORAGE_PATH`), where an earlier release kept a database.
     pub craqle_path: PathBuf,
     /// The local blob folder (`CONTENT_DIR`).
     pub content_dir: PathBuf,
@@ -49,15 +49,14 @@ pub async fn bundle(sources: BundleSources, target_path: String) -> Result<(), C
     Ok(())
 }
 
-/// Writes the bundle of a stopped node to the new file `target`. Its stores stay open, and so
-/// locked, until the file is published; a running node holds them and fails the bundle.
+/// Writes the bundle of a stopped node to the new file `target`. Its database stays open, and so
+/// locked, until the file is published; a running node holds it and fails the bundle.
 pub fn write_bundle(
     sources: &BundleSources,
     target: &Path,
 ) -> Result<(u64, BackupStats), BackupError> {
-    let metadata = sources.craqle_path.join("store");
-    let stores = open_stores([&sources.database_dir, &metadata])?;
-    let node = node_id(&stores[0])?;
+    let main = open_node(&sources.database_dir, &sources.craqle_path)?;
+    let node = node_id(&main)?;
     if !sources.content_dir.is_dir() {
         let missing = format!(
             "content folder {} is missing",
@@ -78,9 +77,7 @@ pub fn write_bundle(
         writer.begin_keyspace(MANIFEST_KEYSPACE)?;
         writer.entry(NODE_KEY, &node)?;
         writer.end_keyspace()?;
-        for (store, prefix) in stores.iter().zip(PREFIXES) {
-            writer.database(store, prefix)?;
-        }
+        writer.database(&main, MAIN_PREFIX)?;
         writer.begin_keyspace(GIT_KEYSPACE)?;
         let git = sources.database_dir.join("git");
         match std::fs::symlink_metadata(&git) {
@@ -143,34 +140,37 @@ pub(crate) fn check_target_path(roots: &[&Path], target: &Path) -> Result<(), Ba
     Ok(())
 }
 
-/// Opens the node and metadata stores in `PREFIXES` order, only for reads. Each is locked while it
-/// is open, so this fails on a running node and keeps the node from starting.
-pub(crate) fn open_stores(folders: [&Path; 2]) -> Result<[Database; 2], BackupError> {
-    refuse_old_sync(folders[0])?;
-    let open = |path: &Path| {
-        let store = open_stopped(path, OpenOptions::new().read_only(true))?;
-        if store.keyspace_names()?.is_empty() {
-            return Err(BackupError::InvalidStructure("node store has no keyspaces"));
-        }
-        Ok(store)
-    };
-    let [main, metadata] = folders;
-    Ok([open(main)?, open(metadata)?])
+/// Opens the database of a stopped node only for reads. It is locked while it is open, so this
+/// fails on a running node and keeps the node from starting.
+pub(crate) fn open_node(database_dir: &Path, craqle_path: &Path) -> Result<Database, BackupError> {
+    refuse_old_stores(database_dir, craqle_path)?;
+    let main = open_stopped(database_dir, OpenOptions::new().read_only(true))?;
+    if main.keyspace_names()?.is_empty() {
+        return Err(BackupError::InvalidStructure("node store has no keyspaces"));
+    }
+    Ok(main)
 }
 
-/// Refuses a node folder with the separate document sync database of an earlier release, whose
-/// rows a command on the node database would miss.
-pub(crate) fn refuse_old_sync(database_dir: &Path) -> Result<(), commonstorage::Error> {
-    let folder = database_dir.join("document-sync");
-    if DatabaseKind::detect(&folder)?.is_none() {
-        return Ok(());
+/// Refuses a node with a database of an earlier release beside its own, whose rows a command on
+/// the node database would miss.
+pub(crate) fn refuse_old_stores(
+    database_dir: &Path,
+    craqle_path: &Path,
+) -> Result<(), commonstorage::Error> {
+    for folder in [
+        database_dir.join("document-sync"),
+        craqle_path.join("store"),
+    ] {
+        if DatabaseKind::detect(&folder)?.is_some() {
+            let message = format!(
+                "{} holds a database of an earlier release, which this command does not read; run \
+                 `aruna-doctor merge-databases` first",
+                folder.display()
+            );
+            return Err(commonstorage::Error::new(ErrorKind::Unsupported, message));
+        }
     }
-    let message = format!(
-        "{} holds the document sync database of an earlier release, which this command cannot \
-         read; use aruna-doctor of that release",
-        folder.display()
-    );
-    Err(commonstorage::Error::new(ErrorKind::Unsupported, message))
+    Ok(())
 }
 
 /// The node id of the identity record in the node store `main`.
@@ -202,9 +202,7 @@ pub(crate) fn check_bundle(
     target: &Path,
     main: &Database,
 ) -> Result<(), BackupError> {
-    let required = PREFIXES
-        .into_iter()
-        .chain([GIT_KEYSPACE, CONTENT_KEYSPACE, CONFIG_KEYSPACE]);
+    let required = [MAIN_PREFIX, GIT_KEYSPACE, CONTENT_KEYSPACE, CONFIG_KEYSPACE];
     if required.into_iter().any(|kind| !kinds.contains(kind)) {
         return Err(BackupError::InvalidStructure("the bundle misses a section"));
     }

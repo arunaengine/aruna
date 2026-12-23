@@ -147,7 +147,7 @@ async fn build_fixture() -> Result<Fixture, BoxError> {
         &metadata_path,
         actor.node_id,
         None,
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )?;
     storage.install_metadata_indexes(&metadata_path);

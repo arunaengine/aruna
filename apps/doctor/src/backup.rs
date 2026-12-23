@@ -12,17 +12,17 @@ use crate::repair::node_layout::{refuse_newer, stored_layout};
 use crate::storage::{STAGING_PREFIX, ensure_target_path, path_taken};
 use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
 use aruna_core::keyspaces::{
-    CHECK_QUEUE_KEYSPACE, NFS_STATE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE,
-    SYNC_SPACE_PREFIX,
+    CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, NFS_STATE_KEYSPACE, S3_BUCKET_KEYSPACE,
+    STORAGE_CHECK_KEYSPACE, SYNC_SPACE_PREFIX,
 };
 use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, decode_floor, encode_floor, restored_row};
 use aruna_core::structs::storage::broken::StorageCheck;
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, PendingCloseRecord, STAGE_TAG, VfsRecord};
-use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, PREFIXES, SYNC_PREFIX};
+use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, METADATA_PREFIX, SYNC_PREFIX};
 use commonstorage::backup::{BackupError, BackupReader, BackupRecord, BackupStats, RowWriter};
 use commonstorage::staging::Staging;
 use commonstorage::{Database, DatabaseKind, Durability, KeyspaceOptions, OpenOptions, Readable};
-use craqle::{CraqleNode, CraqleOptions, SearchStorage};
+use craqle::{CraqleNode, CraqleOptions, SearchStorage, SharedStore};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufReader, ErrorKind};
@@ -162,9 +162,9 @@ pub(crate) fn publish_file(
     Ok((bytes, reader.stats()))
 }
 
-/// Builds a new storage directory from a backup: databases of `kind` at `target` and in
-/// `craqle/store`, `git`, and a bundle's blobs and configuration. It grows in an owner-only
-/// staging folder beside `target`, uniquely named, and is published once the whole file checked.
+/// Builds a new storage directory from a backup: a database of `kind` at `target`, `git`, and a
+/// bundle's blobs and configuration. It grows in an owner-only staging folder beside `target`,
+/// uniquely named, and is published once the whole file checked.
 pub fn restore_backup(
     backup: &Path,
     target: &Path,
@@ -181,13 +181,13 @@ pub fn restore_backup(
 }
 
 /// Writes all records into the new directory `target`, checks a bundle whole and closes the
-/// databases again. Answers whether the stream was a bundle.
+/// database again. Answers whether the stream was a bundle.
 fn restore_into(
     reader: &mut BackupReader<impl std::io::Read>,
     target: &Path,
     kind: DatabaseKind,
 ) -> Result<bool, BackupError> {
-    let databases = open_targets(target, kind)?;
+    let main = open_target(target, kind)?;
     let mut section = None;
     let mut kinds = BTreeSet::new();
     let mut node = None;
@@ -195,7 +195,7 @@ fn restore_into(
     while let Some(record) = reader.next_record()? {
         match record {
             BackupRecord::Keyspace(name) => {
-                let (opened, kind) = open_section(&databases, target, &name)?;
+                let (opened, kind) = open_section(&main, target, &name)?;
                 if kind == MANIFEST_KEYSPACE && !kinds.is_empty() {
                     return Err(BackupError::InvalidStructure(
                         "the bundle manifest is not the first section",
@@ -229,19 +229,17 @@ fn restore_into(
     }
     let bundle = kinds.contains(MANIFEST_KEYSPACE);
     if bundle {
-        check_bundle(&kinds, node.as_deref(), target, &databases[0])?;
+        check_bundle(&kinds, node.as_deref(), target, &main)?;
     } else if kinds.contains(CONTENT_KEYSPACE) || kinds.contains(CONFIG_KEYSPACE) {
         return Err(BackupError::InvalidStructure(
             "bundle sections without a bundle manifest",
         ));
     }
-    refuse_newer_backup(&databases[0])?;
-    queue_checks(&databases[0])?;
-    mark_restored(&databases[0])?;
-    raise_floor(&databases[0])?;
-    for database in &databases {
-        database.sync(Durability::SyncAll)?;
-    }
+    refuse_newer_backup(&main)?;
+    queue_checks(&main)?;
+    mark_restored(&main)?;
+    raise_floor(&main)?;
+    main.sync(Durability::SyncAll)?;
     Ok(bundle)
 }
 
@@ -307,34 +305,42 @@ enum Section {
     Manifest,
 }
 
-/// Opens two new databases of `kind` in `PREFIXES` order. Irokle and Craqle first create their
-/// keyspaces, since a keyspace keeps the options it was created with.
-pub(crate) fn open_targets(
-    target: &Path,
-    kind: DatabaseKind,
-) -> Result<[Database; 2], BackupError> {
-    let open = |path: &Path| Database::open(kind, path, OpenOptions::new());
-    let main = open(target)?;
+/// Opens a new database of `kind` with the keyspaces of document sync and the metadata graphs.
+pub(crate) fn open_target(target: &Path, kind: DatabaseKind) -> Result<Database, BackupError> {
+    let main = Database::open(kind, target, OpenOptions::new())?;
+    create_sync(&main)?;
+    create_graphs(&main)?;
+    Ok(main)
+}
+
+/// Lets Irokle create its keyspaces in `main`, since a keyspace keeps the options it was created
+/// with.
+pub(crate) fn create_sync(main: &Database) -> Result<(), BackupError> {
     let pressure = irokle::storage::StoragePressure::default();
-    irokle::DatabaseStorage::open_shared(
-        main.clone(),
-        SYNC_SPACE_PREFIX,
-        Durability::Buffer,
-        pressure,
-    )
-    .map_err(std::io::Error::other)?;
-    let craqle_root = target.join("craqle");
-    let options = CraqleOptions::new()
-        .with_search_storage(SearchStorage::Memory)
-        .with_database(kind);
-    drop(CraqleNode::open_with_options(&craqle_root, options).map_err(std::io::Error::other)?);
-    let metadata = open(&craqle_root.join("store"))?;
-    Ok([main, metadata])
+    let (prefix, durability) = (SYNC_SPACE_PREFIX, Durability::Buffer);
+    let opened = irokle::DatabaseStorage::open_shared(main.clone(), prefix, durability, pressure);
+    opened
+        .map(drop)
+        .map_err(|error| std::io::Error::other(error).into())
+}
+
+/// Lets Craqle create its keyspaces in `main`, as [`create_sync`] does for Irokle.
+pub(crate) fn create_graphs(main: &Database) -> Result<(), BackupError> {
+    let shared = SharedStore {
+        database: main.clone(),
+        prefix: GRAPH_SPACE_PREFIX,
+        search_folder: Path::new(""),
+    };
+    let options = CraqleOptions::new().with_search_storage(SearchStorage::Memory);
+    let opened = CraqleNode::open_shared(shared, options);
+    opened
+        .map(drop)
+        .map_err(|error| std::io::Error::other(error).into())
 }
 
 /// Opens the section `name` starts, with its kind: a store prefix or a file section name.
 fn open_section(
-    databases: &[Database; 2],
+    main: &Database,
     target: &Path,
     name: &str,
 ) -> Result<(Section, &'static str), BackupError> {
@@ -345,18 +351,16 @@ fn open_section(
         CONFIG_KEYSPACE => return Ok((Section::Config(config_root(target)), CONFIG_KEYSPACE)),
         _ => {}
     }
-    // Earlier releases kept the document sync rows in a database of their own.
-    if let Some(keyspace) = name.strip_prefix(SYNC_PREFIX) {
-        let keyspace = format!("{SYNC_SPACE_PREFIX}{keyspace}");
-        let rows = databases[0].keyspace(&keyspace, KeyspaceOptions::default())?;
-        let rows = RowWriter::new(&databases[0], rows);
-        return Ok((Section::Store(rows), SYNC_PREFIX));
-    }
-    for (index, prefix) in PREFIXES.iter().enumerate() {
+    // Earlier releases kept the document sync rows and the graphs in databases of their own.
+    for (prefix, space) in [
+        (MAIN_PREFIX, ""),
+        (SYNC_PREFIX, SYNC_SPACE_PREFIX),
+        (METADATA_PREFIX, GRAPH_SPACE_PREFIX),
+    ] {
         if let Some(keyspace) = name.strip_prefix(prefix) {
-            let database = &databases[index];
-            let keyspace = database.keyspace(keyspace, KeyspaceOptions::default())?;
-            return Ok((Section::Store(RowWriter::new(database, keyspace)), prefix));
+            let keyspace = format!("{space}{keyspace}");
+            let rows = main.keyspace(&keyspace, KeyspaceOptions::default())?;
+            return Ok((Section::Store(RowWriter::new(main, rows)), prefix));
         }
     }
     Err(BackupError::InvalidStructure("unknown keyspace in backup"))
@@ -379,15 +383,15 @@ mod tests {
         COMPUTE_DEPARTURE_KEYSPACE, HEARTBEAT_FLOOR_KEY, clock_floor, decode_floor, encode_floor,
     };
     use super::{DatabaseKind, restore_backup};
-    use crate::tests::fixtures::{built_kinds, open_database, open_sync};
+    use crate::tests::fixtures::{built_kinds, open_database, open_graphs, open_sync};
     use aruna::backup::{BackupSources, write_backup};
     use aruna_core::keyspaces::{
-        CHECK_QUEUE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE, SYNC_SPACE_PREFIX,
+        CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE,
+        SYNC_SPACE_PREFIX,
     };
-    use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, PREFIXES, SYNC_PREFIX};
+    use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, METADATA_PREFIX, SYNC_PREFIX};
     use commonstorage::backup::{BackupReader, BackupRecord, BackupWriter};
     use commonstorage::{Database, KeyspaceOptions, Readable};
-    use craqle::{CraqleNode, CraqleOptions};
     use std::path::Path;
 
     /// A backup of the node in [`open_source`] at second 11, written by the last release that had
@@ -395,21 +399,22 @@ mod tests {
     const OLD_BACKUP: &[u8] = include_bytes!("../tests/fixtures/old_node.backup");
     /// A keyspace of document sync in the node database.
     const SYNC_ROWS: &str = "sync/backup-test";
+    /// A keyspace of the metadata graphs in the node database.
+    const GRAPH_ROWS: &str = "graph/backup-test";
 
     struct Source {
         main: Database,
-        metadata: CraqleNode,
     }
 
     fn open_source(root: &Path) -> Source {
         let main = open_database(root);
-        let metadata = CraqleNode::open(root.join("craqle")).unwrap();
-        for (db, name, value) in [
-            (main.clone(), "backup-test", "main"),
-            (main.clone(), SYNC_ROWS, "sync"),
-            (metadata.store_database(), "backup-test", "metadata"),
+        drop(open_graphs(&main, &root.join("craqle")));
+        for (name, value) in [
+            ("backup-test", "main"),
+            (SYNC_ROWS, "sync"),
+            (GRAPH_ROWS, "metadata"),
         ] {
-            let keyspace = db.keyspace(name, KeyspaceOptions::default()).unwrap();
+            let keyspace = main.keyspace(name, KeyspaceOptions::default()).unwrap();
             keyspace.insert("key", value).unwrap();
         }
         main.keyspace(S3_BUCKET_KEYSPACE, KeyspaceOptions::default())
@@ -422,13 +427,12 @@ mod tests {
         std::fs::write(repo.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(repo.join("refs/heads/main"), "abc\n").unwrap();
         std::fs::write(repo.join("index.lock"), "partial").unwrap();
-        Source { main, metadata }
+        Source { main }
     }
 
     fn backup_bytes(root: &Path, source: &Source) -> Vec<u8> {
         let sources = BackupSources {
             main: source.main.clone(),
-            metadata: source.metadata.store_database(),
             git_root: root.join("git"),
             git: None,
         };
@@ -475,9 +479,10 @@ mod tests {
             "the restore time is marked"
         );
         assert_eq!(read_value(&main, SYNC_ROWS, "key").unwrap(), b"sync");
-        assert!(!target.join("document-sync").exists());
-        let metadata = CraqleNode::open(target.join("craqle")).unwrap();
-        assert_eq!(read_test_value(&metadata.store_database()), b"metadata");
+        assert!(!target.join("document-sync").exists() && !target.join("craqle/store").exists());
+        let graphs = open_graphs(&main, &target.join("craqle"));
+        let graphs = graphs.store_database();
+        assert_eq!(read_value(&graphs, GRAPH_ROWS, "key").unwrap(), b"metadata");
 
         let repo = target.join("git/one.git");
         assert_eq!(
@@ -492,7 +497,7 @@ mod tests {
         assert!(!repo.join("index.lock").exists());
     }
 
-    // A restore creates both stores in the chosen database, whichever wrote the backup.
+    // A restore creates the chosen database, whichever wrote the backup.
     #[test]
     fn restores_chosen_database() {
         let dir = tempfile::tempdir().unwrap();
@@ -503,18 +508,15 @@ mod tests {
         for kind in built_kinds() {
             let target = dir.path().join(kind.label());
             restore_backup(&file, &target, kind).unwrap();
-            for (store, value) in [
-                (target.clone(), "main"),
-                (target.join("craqle/store"), "metadata"),
-            ] {
-                assert_eq!(DatabaseKind::detect(&store).unwrap(), Some(kind));
-                assert_eq!(read_test_value(&open_database(&store)), value.as_bytes());
-            }
+            assert_eq!(DatabaseKind::detect(&target).unwrap(), Some(kind));
+            let main = open_database(&target);
+            assert_eq!(read_test_value(&main), b"main");
+            assert_eq!(read_value(&main, GRAPH_ROWS, "key").unwrap(), b"metadata");
         }
     }
 
-    // Every row of a backup from before the change is in the restored stores of either database,
-    // and Irokle, Craqle and Git find what they need in them.
+    // Every row of a backup of three databases is in the restored one of either kind, and Irokle,
+    // Craqle and Git find what they need in it.
     #[test]
     fn old_backup_restores() {
         let dir = tempfile::tempdir().unwrap();
@@ -524,24 +526,21 @@ mod tests {
             let target = dir.path().join(kind.label());
             let restored = restore_backup(&file, &target, kind).unwrap();
             assert_eq!(restored.stats.created_unix_seconds, 11);
-            let stores = [
-                open_database(&target),
-                open_database(target.join("craqle/store")),
-            ];
+            let main = open_database(&target);
             let (mut reader, mut rows) = (BackupReader::new(OLD_BACKUP).unwrap(), None);
             let mut found = 0;
             while let Some(record) = reader.next_record().unwrap() {
                 match record {
                     BackupRecord::Keyspace(name) => {
-                        // The sync rows of the old release are in the node database now.
-                        let name = match name.strip_prefix(SYNC_PREFIX) {
-                            Some(rest) => format!("{MAIN_PREFIX}{SYNC_SPACE_PREFIX}{rest}"),
-                            None => name,
-                        };
-                        let mut stores = PREFIXES.iter().zip(&stores);
-                        rows = stores.find_map(|(prefix, store)| {
-                            let name = name.strip_prefix(prefix)?;
-                            Some(store.existing_keyspace(name).unwrap().expect("a keyspace"))
+                        let mut stores = [
+                            (MAIN_PREFIX, ""),
+                            (SYNC_PREFIX, SYNC_SPACE_PREFIX),
+                            (METADATA_PREFIX, GRAPH_SPACE_PREFIX),
+                        ]
+                        .into_iter();
+                        rows = stores.find_map(|(prefix, space)| {
+                            let name = format!("{space}{}", name.strip_prefix(prefix)?);
+                            Some(main.existing_keyspace(&name).unwrap().expect("a keyspace"))
                         });
                     }
                     BackupRecord::Entry { key, value } => {
@@ -555,12 +554,10 @@ mod tests {
                 }
             }
             assert!(found > 5, "{kind}: {found} rows");
-            let [main, metadata] = stores;
             open_sync(&main);
-            drop(metadata);
-            let options = CraqleOptions::new().with_database(kind);
-            let metadata = CraqleNode::open_with_options(target.join("craqle"), options).unwrap();
-            assert_eq!(read_test_value(&metadata.store_database()), b"metadata");
+            let graphs = open_graphs(&main, &target.join("craqle"));
+            let graphs = graphs.store_database();
+            assert_eq!(read_value(&graphs, GRAPH_ROWS, "key").unwrap(), b"metadata");
             let head = std::fs::read(target.join("git/one.git/HEAD")).unwrap();
             assert_eq!(head, b"ref: refs/heads/main\n");
         }

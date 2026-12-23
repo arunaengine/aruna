@@ -63,7 +63,7 @@ async fn broker() -> (Fixture, RunBroker, Ulid, tempfile::TempDir) {
         dir.path().join("meta"),
         fixture.actor.node_id,
         None,
-        None,
+        fixture.ctx.storage_handle.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     );
     fixture

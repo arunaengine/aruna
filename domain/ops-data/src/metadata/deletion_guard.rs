@@ -7,7 +7,7 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::Effect;
 use aruna_core::events::Event;
 use aruna_core::metadata::{MetadataEffect, MetadataError, MetadataEvent};
-use aruna_core::operation::{HoldScope, Operation, boxed_suboperation};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode, boxed_suboperation};
 use tracing::{debug_span, field};
 
 use crate::metadata::graph_deleted::{GraphDeletedError, GraphDeletedOperation};
@@ -213,7 +213,7 @@ impl PruneGraphsOperation {
 }
 
 /// Removes the local copy of one graph whose lifecycle row marks it deleted, under the graph's
-/// fence; answers whether the graph was deleted.
+/// fence; answers whether the graph was deleted. A deletion is for good, so the row is read once.
 #[derive(Debug, PartialEq)]
 pub struct PruneGraphOperation {
     graph_iri: String,
@@ -238,6 +238,10 @@ impl Operation for PruneGraphOperation {
         Some(HoldScope::GraphFence(fence_shard(&self.graph_iri)))
     }
 
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
     fn first(&mut self) -> PruneTurn {
         Ok(Next::Call(IoCall::child(GraphDeletedOperation::new(
             &self.graph_iri,
@@ -255,22 +259,31 @@ impl Operation for PruneGraphOperation {
                 ),
             },
             PruneStage::Contains => match graph_answer(result)? {
-                MetadataEvent::ContainsGraphResult { exists: true, .. } => self.graph_effect(
-                    PruneStage::Delete,
-                    MetadataEffect::DeleteGraph { graph_iri },
-                ),
+                MetadataEvent::ContainsGraphResult { exists: true, .. } => {
+                    let stage = MetadataEffect::StageGraphs {
+                        changes: vec![MetadataEffect::DeleteGraph { graph_iri }],
+                        records: Vec::new(),
+                    };
+                    self.graph_effect(PruneStage::Delete, stage)
+                }
                 _ => self.graph_effect(
                     PruneStage::Forget,
                     MetadataEffect::ForgetGraph { graph_iri },
                 ),
             },
-            PruneStage::Delete => {
-                graph_answer(result)?;
-                self.graph_effect(
-                    PruneStage::Forget,
-                    MetadataEffect::ForgetGraph { graph_iri },
-                )
-            }
+            // The commit publishes that the graph is gone.
+            PruneStage::Delete => match graph_answer(result)? {
+                MetadataEvent::GraphsStaged { answers, .. } => {
+                    for answer in answers {
+                        answered(answer)?;
+                    }
+                    Ok(Next::Done(true))
+                }
+                other => Err(MetadataError::Backend(format!(
+                    "unexpected answer to a staged deletion: {}",
+                    Event::Metadata(other).label()
+                ))),
+            },
             PruneStage::Forget => {
                 graph_answer(result)?;
                 Ok(Next::Done(true))
@@ -339,12 +352,18 @@ fn rejects_deleted(effect: &MetadataEffect) -> bool {
 // The graph store's answer to an effect a prune runs itself; an error answer fails the prune.
 fn graph_answer(result: IoResult) -> Result<MetadataEvent, MetadataError> {
     match result.event()? {
-        Event::Metadata(MetadataEvent::Error { error, .. }) => Err(error),
-        Event::Metadata(answer) => Ok(answer),
+        Event::Metadata(answer) => answered(answer),
         other => Err(MetadataError::Backend(format!(
             "unexpected metadata event: {}",
             other.label()
         ))),
+    }
+}
+
+fn answered(answer: MetadataEvent) -> Result<MetadataEvent, MetadataError> {
+    match answer {
+        MetadataEvent::Error { error, .. } => Err(error),
+        answer => Ok(answer),
     }
 }
 

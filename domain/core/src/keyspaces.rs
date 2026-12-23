@@ -114,6 +114,8 @@ pub const DOCUMENT_CONFLICT_KEYSPACE: &str = "admin_document_conflicts";
 pub const APPLIED_OPS_KEYSPACE: &str = "document_sync_applied_ops";
 /// What the names of the keyspaces that document sync keeps in the node database begin with.
 pub const SYNC_SPACE_PREFIX: &str = "sync/";
+/// What the names of the keyspaces that the graph store keeps in the node database begin with.
+pub const GRAPH_SPACE_PREFIX: &str = "graph/";
 pub const SYNC_OUTBOX_KEYSPACE: &str = "document_sync_outbox";
 /// Applied document reconciles whose follow-ups the node drain still runs, by reconcile id.
 pub const APPLIED_SYNC_KEYSPACE: &str = "document_applied_sync";
@@ -606,10 +608,10 @@ pub const NODE_STATE_KEY: &[u8] = b"node_state";
 pub const PROMOTED_KEY_ROW: &[u8] = b"promoted_realm_key";
 pub const ONBOARDING_KEYSPACE: &str = "onboarding";
 pub const DHT_KEYSPACE: &str = "dht_v2";
-pub const CRAQLE_TERMS_KEYSPACE: &str = "terms";
-pub const CRAQLE_QUADS_KEYSPACE: &str = "quads";
-pub const CRAQLE_GRAPHS_KEYSPACE: &str = "graphs";
-pub const CRAQLE_LOG_KEYSPACE: &str = "log";
+pub const CRAQLE_TERMS_KEYSPACE: &str = "graph/terms";
+pub const CRAQLE_QUADS_KEYSPACE: &str = "graph/quads";
+pub const CRAQLE_GRAPHS_KEYSPACE: &str = "graph/graphs";
+pub const CRAQLE_LOG_KEYSPACE: &str = "graph/log";
 /// The local fence row of each distributed bucket set by set id; publication transactions read it.
 pub const DISTRIBUTION_FENCE_KEYSPACE: &str = "distribution_fences";
 /// Sets whose record holds open lifecycle work for this node, by set id, until it is settled.

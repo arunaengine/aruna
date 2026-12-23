@@ -1,22 +1,23 @@
-//! Joins one holder's graph state into a device replica: installs the snapshot as an OR-Set,
-//! records the graph size and stores the refreshed replica row.
+//! Joins one holder's graph state into a device replica: one commit installs the snapshot as an
+//! OR-Set, records the graph size and stores the refreshed replica row.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::effects::Effect;
 use aruna_core::events::Event;
-use aruna_core::keyspaces::DEVICE_GRAPH_KEYSPACE;
+use aruna_core::keyspaces::{DEVICE_GRAPH_KEYSPACE, DEVICE_REPLICA_KEYSPACE};
 use aruna_core::metadata::{
     MetadataClockRelation, MetadataEffect, MetadataEvent, compare_metadata_clocks,
 };
-use aruna_core::operation::{HoldScope, Operation};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
+use aruna_core::rows::read_row;
 use byteview::ByteView;
 use thiserror::Error;
 use tracing::warn;
 
 use crate::device::replica::{ReplicaRecord, ReplicaState, replica_entry, replica_key};
 use crate::device::replica_store::read_replica;
-use crate::metadata::deletion_guard::metadata_call;
 use aruna_core::metadata::protocol::GraphState;
 
 #[derive(Debug, Error, PartialEq)]
@@ -27,14 +28,24 @@ pub enum InstallError {
 
 /// Installs `graph` into `replica`, synced at `now_ms`, and outputs whether the refreshed
 /// replica row was stored. Local edits the holder has not seen keep their render.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InstallGraphOperation {
     replica: ReplicaRecord,
     graph: Option<GraphState>,
     now_ms: u64,
-    graph_bytes: u64,
-    /// Whether the snapshot is installed and the rows are being written.
-    installed: bool,
+    step: InstallStep,
+}
+
+/// What the pending call of an install answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallStep {
+    /// Whether the document is still kept here.
+    Kept,
+    /// The staged snapshot, which begins the transaction.
+    Stage,
+    /// The replica row in the transaction.
+    Replica,
+    Write,
 }
 
 impl InstallGraphOperation {
@@ -43,13 +54,26 @@ impl InstallGraphOperation {
             replica,
             graph: Some(graph),
             now_ms,
-            graph_bytes: 0,
-            installed: false,
+            step: InstallStep::Kept,
         }
     }
 
-    /// Takes the holder's answer into the replica row, which is stored once the graph is in.
-    fn join(&mut self, graph: GraphState) -> MetadataEffect {
+    fn stage(&mut self) -> Result<Next<bool>, InstallError> {
+        let graph = self.graph.as_ref().ok_or(IoError::Unfinished)?;
+        let install = MetadataEffect::InstallSnapshot {
+            graph_iri: graph.record.graph_iri.clone(),
+            snapshot: Box::new(graph.snapshot.clone()),
+        };
+        self.step = InstallStep::Stage;
+        let stage = MetadataEffect::StageGraphs {
+            changes: vec![install],
+            records: Vec::new(),
+        };
+        Ok(Next::Call(IoCall::from(Effect::Metadata(stage))))
+    }
+
+    /// Takes the holder's answer into the replica row and writes it with the graph size.
+    fn join(&mut self, graph: GraphState) -> Result<Next<bool>, InstallError> {
         let replica = &mut self.replica;
         let clock = graph.snapshot.clock.clone();
         if !local_is_ahead(&replica.local_clock, &clock) {
@@ -69,28 +93,20 @@ impl InstallGraphOperation {
             0 => ReplicaState::Synced,
             _ => ReplicaState::Invalid,
         };
-        self.graph_bytes =
+        let graph_bytes =
             postcard::to_allocvec(&graph.snapshot).map_or(0, |bytes| bytes.len() as u64);
-        MetadataEffect::InstallSnapshot {
-            graph_iri: replica.graph_iri.clone(),
-            snapshot: Box::new(graph.snapshot),
-        }
-    }
-
-    /// The graph size row and the refreshed replica row, written together.
-    fn store_rows(&mut self) -> Next<bool> {
-        let document_id = self.replica.document_id;
-        let Ok(row) = replica_entry(&self.replica) else {
+        let row = replica_entry(replica).map_err(|error| {
+            let document_id = replica.document_id;
             warn!(%document_id, "Failed to encode a device replica");
-            return Next::Done(false);
-        };
+            IoError::Codec(error.to_string())
+        })?;
         let size = (
             DEVICE_GRAPH_KEYSPACE,
-            replica_key(document_id),
-            ByteView::from(self.graph_bytes.to_be_bytes().to_vec()),
+            replica_key(replica.document_id),
+            ByteView::from(graph_bytes.to_be_bytes().to_vec()),
         );
-        self.installed = true;
-        Next::Call(IoCall::Write(vec![size, row]))
+        self.step = InstallStep::Write;
+        Ok(Next::Call(IoCall::Write(vec![size, row])))
     }
 }
 
@@ -102,33 +118,50 @@ impl Operation for InstallGraphOperation {
         Some(HoldScope::DocumentWrite(self.replica.document_id))
     }
 
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
     fn first(&mut self) -> Result<Next<bool>, InstallError> {
         let current = read_replica(self.replica.document_id);
         Ok(Next::Call(IoCall::child(current)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, InstallError> {
-        if let Some(graph) = self.graph.take() {
-            // The caller read the replica before this hold; an edit may be queued since, or the
-            // document is no longer kept here.
-            let Some(current) = result.child::<Option<ReplicaRecord>, IoError>()?? else {
-                return Ok(Next::Done(false));
-            };
-            self.replica = current;
-            let install = self.join(graph);
-            return Ok(Next::Call(metadata_call(install)));
-        }
-        if self.installed {
-            result.done()?;
-            return Ok(Next::Done(true));
-        }
-        match result.event()? {
-            Event::Metadata(MetadataEvent::SnapshotInstalled { .. }) => Ok(self.store_rows()),
-            event => {
+        match self.step {
+            InstallStep::Kept => match result.child::<Option<ReplicaRecord>, IoError>()?? {
+                Some(_) => self.stage(),
+                None => Ok(Next::Done(false)),
+            },
+            InstallStep::Stage => {
+                let installed = match result.event()? {
+                    Event::Metadata(MetadataEvent::GraphsStaged { answers, .. }) => {
+                        let installed =
+                            |answer| matches!(answer, &MetadataEvent::SnapshotInstalled { .. });
+                        answers.iter().all(installed)
+                    }
+                    _ => false,
+                };
                 let document_id = self.replica.document_id;
-                let event = event.label();
-                warn!(%document_id, event, "Could not install a graph snapshot");
-                Ok(Next::Done(false))
+                if !installed {
+                    warn!(%document_id, "Could not install a graph snapshot");
+                    return Ok(Next::Done(false));
+                }
+                self.step = InstallStep::Replica;
+                let key = replica_key(document_id).to_vec();
+                Ok(Next::Call(read_row(DEVICE_REPLICA_KEYSPACE, key)))
+            }
+            // The caller read the replica before this hold; an edit may be queued since. A row
+            // that went meanwhile must not keep the graph, so the run starts again.
+            InstallStep::Replica => {
+                let stored = (result.value()?).ok_or(IoError::Conflict)?;
+                self.replica = ReplicaRecord::from_bytes(&stored).map_err(|_| IoError::Conflict)?;
+                let graph = self.graph.take().ok_or(IoError::Unfinished)?;
+                self.join(graph)
+            }
+            InstallStep::Write => {
+                result.done()?;
+                Ok(Next::Done(true))
             }
         }
     }
@@ -171,52 +204,89 @@ mod tests {
         }
     }
 
+    fn staged(answer: MetadataEvent) -> IoResult {
+        IoResult::Event(Box::new(Event::Metadata(MetadataEvent::GraphsStaged {
+            txn_id: ulid::Ulid::from_parts(1, 1),
+            answers: vec![answer],
+        })))
+    }
+
     fn installed() -> IoResult {
-        IoResult::Event(Box::new(Event::Metadata(
-            MetadataEvent::SnapshotInstalled {
-                graph_iri: String::new(),
-                applied: true,
-            },
-        )))
+        staged(MetadataEvent::SnapshotInstalled {
+            graph_iri: String::new(),
+            applied: true,
+        })
     }
 
-    fn stored(replica: ReplicaRecord) -> IoResult {
-        IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(Some(replica))))
+    fn kept(replica: Option<ReplicaRecord>) -> IoResult {
+        IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(replica)))
     }
 
-    // The snapshot is installed, then its size and the refreshed row are written together.
+    fn stored(replica: &ReplicaRecord) -> IoResult {
+        IoResult::Values(vec![Some(replica.to_bytes().unwrap().into())])
+    }
+
+    // The staged snapshot begins the transaction, which the size and the refreshed row join.
     #[test]
     fn installs_and_stores() {
         let mut install = InstallGraphOperation::new(replica(), graph(1), 9);
-        let mut joined = InstallGraphOperation::new(replica(), graph(1), 9);
-        let snapshot = joined.join(graph(1));
-        let rows = joined.store_rows();
+        assert_eq!(install.transaction(), TransactionMode::Write);
         install.first().unwrap();
-        let turn = install.next(stored(replica()));
-        assert_eq!(turn, Ok(Next::Call(metadata_call(snapshot))));
-        assert_eq!(install.next(installed()), Ok(rows));
+        let Ok(Next::Call(IoCall::Effect(effect))) = install.next(kept(Some(replica()))) else {
+            panic!("the snapshot is staged");
+        };
+        let Effect::Metadata(MetadataEffect::StageGraphs { changes, records }) = *effect else {
+            panic!("the snapshot is staged");
+        };
+        assert!(matches!(
+            &changes[..],
+            [MetadataEffect::InstallSnapshot { snapshot, .. }] if **snapshot == graph(1).snapshot
+        ));
+        assert!(records.is_empty());
+        let read = read_row(
+            DEVICE_REPLICA_KEYSPACE,
+            replica_key(replica().document_id).to_vec(),
+        );
+        assert_eq!(install.next(installed()), Ok(Next::Call(read)));
+        let mut joined = InstallGraphOperation::new(replica(), graph(1), 9);
+        let rows = joined.join(graph(1));
+        assert!(matches!(&rows, Ok(Next::Call(IoCall::Write(rows))) if rows.len() == 2));
+        assert_eq!(install.next(stored(&replica())), rows);
         assert_eq!(joined.replica.last_synced_ms, Some(9));
         assert_eq!(joined.replica.displayed_jsonld, "{}");
         assert_eq!(install.next(IoResult::Done), Ok(Next::Done(true)));
     }
 
-    // Local edits ahead of the holder keep their render; a failed install stores nothing.
+    // Local edits ahead of the holder keep their render; a failed install stores nothing, and
+    // one whose document is no longer kept here starts again or ends.
     #[test]
     fn local_edits_kept() {
+        let begun = || {
+            let mut install = InstallGraphOperation::new(replica(), graph(1), 9);
+            install.first().unwrap();
+            install.next(kept(Some(replica()))).unwrap();
+            install
+        };
         let mut ahead = replica();
         ahead.local_clock.advance(ActorId::from_bytes([1u8; 32]), 2);
         ahead.displayed_jsonld = "local".to_string();
-        let mut install = InstallGraphOperation::new(replica(), graph(1), 9);
-        install.first().unwrap();
-        install.next(stored(ahead)).unwrap();
+        let mut install = begun();
+        install.next(installed()).unwrap();
+        install.next(stored(&ahead)).unwrap();
         assert_eq!(install.replica.displayed_jsonld, "local");
-        let refused = IoResult::Event(Box::new(Event::Metadata(MetadataEvent::ValidationResult {
-            graph_iri: String::new(),
-        })));
-        assert_eq!(install.next(refused), Ok(Next::Done(false)));
+        let refused = MetadataEvent::Error {
+            graph_iri: None,
+            error: aruna_core::metadata::MetadataError::InvalidEffect,
+        };
+        assert_eq!(begun().next(staged(refused)), Ok(Next::Done(false)));
+        let mut gone = begun();
+        gone.next(installed()).unwrap();
+        let conflict = InstallError::Io(IoError::Conflict);
+        assert_eq!(gone.next(IoResult::Values(vec![None])), Err(conflict));
         let mut install = InstallGraphOperation::new(replica(), graph(1), 9);
         install.first().unwrap();
-        assert!(install.next(IoResult::Done).is_err());
+        assert_eq!(install.next(kept(None)), Ok(Next::Done(false)));
+        assert!(begun().next(IoResult::Done).is_err());
     }
 
     #[test]

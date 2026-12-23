@@ -234,7 +234,7 @@ async fn fixture_context(dir: &tempfile::TempDir) -> (aruna_p2p::NetHandle, Arc<
         dir.path().join("metadata"),
         net.node_id(),
         Some(net.document_sync_node()),
-        Some(net.document_sync_database()),
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .unwrap();

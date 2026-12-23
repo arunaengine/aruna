@@ -178,7 +178,13 @@ impl DeviceEdit {
 impl Scenario for DeviceEdit {
     async fn context(&self, storage: StorageHandle, files: &Path) -> DriverContext {
         let options = GraphOptions::default().with_search_storage(MetadataSearchStorage::Memory);
-        let graph = GraphHandle::open(files.join("meta"), actor().node_id, None, None, options);
+        let graph = GraphHandle::open(
+            files.join("meta"),
+            actor().node_id,
+            None,
+            storage.clone(),
+            options,
+        );
         storage.install_metadata_indexes(files.join("meta"));
         DriverContext {
             net_handle: Some(self.net.clone()),

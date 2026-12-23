@@ -107,7 +107,7 @@ pub async fn node_state() -> Node {
         dir.path().join("metadata"),
         node_id(LOCAL),
         None,
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .unwrap();

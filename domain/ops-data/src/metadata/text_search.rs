@@ -22,7 +22,9 @@ use crate::metadata::iri_index::{MetadataIriError, ReferenceLookupOperation, Ref
 use crate::metadata::registry_cache::{Registry, RegistryReadOperation, cache_answer};
 use crate::metadata::search_cursor::{SEARCH_DEPTH, compare_hits, tie_order};
 use crate::metadata::span_timing::ReadTiming;
-use crate::metadata::visible_scope::{ReadScopeOperation, VisibleRecords};
+use crate::metadata::visible_scope::{
+    RECHECK_TRIES, ReadScopeOperation, RecheckScopeOperation, VisibleRecords, scope_moved,
+};
 
 type Turn = Result<Next<Vec<MetadataSearchHit>>, MetadataError>;
 
@@ -44,16 +46,18 @@ fn unexpected(answer: &MetadataEvent) -> MetadataError {
 
 #[derive(Debug, PartialEq)]
 enum SearchStage {
+    Stamp,
     Registry,
     References,
     Scope(Option<Matches>),
     Search,
     Describe,
+    Recheck(Vec<MetadataSearchHit>),
 }
 
-/// One text search over the local graphs a caller may read. Without a graph, group or reference
-/// filter it spans the realm and orders hits by score; a filter narrows the graphs searched. A
-/// reference filter with an empty query lists each matching subject instead, in tie order.
+/// One text search over the local graphs a caller may read, ordered by score and narrowed by a
+/// filter. A reference filter with an empty query lists each matching subject in tie order. The
+/// search starts again when a document changed who may read it meanwhile.
 #[derive(Debug, PartialEq)]
 pub struct LocalSearchOperation {
     realm_id: RealmId,
@@ -66,6 +70,11 @@ pub struct LocalSearchOperation {
     /// The readable documents of the reference batches scoped so far, and where the next starts.
     listed: (Vec<MetadataRegistryRecord>, Matches, Option<Ulid>),
     watermark: Option<SearchWatermark>,
+    /// The count of applied graph writes before the search read anything.
+    since: u64,
+    /// The records the search reads the graphs of.
+    searched: Vec<MetadataRegistryRecord>,
+    tries: u32,
     stage: SearchStage,
     timing: ReadTiming,
 }
@@ -87,7 +96,10 @@ impl LocalSearchOperation {
             reference,
             listed: (Vec::new(), Matches::new(), None),
             watermark: None,
-            stage: SearchStage::Registry,
+            since: 0,
+            searched: Vec::new(),
+            tries: 0,
+            stage: SearchStage::Stamp,
             timing: ReadTiming::default(),
         }
     }
@@ -130,6 +142,7 @@ impl LocalSearchOperation {
         if self.limit == 0 || visible.is_empty() {
             return Ok(Next::Done(Vec::new()));
         }
+        self.searched = visible.clone();
         if let Some(matches) = matches.filter(|_| self.query.trim().is_empty()) {
             self.stage = SearchStage::Describe;
             return Ok(Next::Call(self.describe(&visible, &matches)));
@@ -208,13 +221,7 @@ impl Operation for LocalSearchOperation {
                 "metadata candidate limit exceeded".to_string(),
             ));
         }
-        Ok(Next::Call(match &self.reference {
-            Some(reference) => {
-                self.stage = SearchStage::References;
-                lookup(reference, None)
-            }
-            None => IoCall::child(RegistryReadOperation::new()),
-        }))
+        Ok(Next::Call(graph_call(MetadataEffect::QueryCacheStamp)))
     }
 
     fn next(&mut self, result: IoResult) -> Turn {
@@ -227,6 +234,13 @@ impl Operation for LocalSearchOperation {
 impl LocalSearchOperation {
     fn step(&mut self, result: IoResult) -> Turn {
         match std::mem::replace(&mut self.stage, SearchStage::Search) {
+            SearchStage::Stamp => match cache_answer(result)? {
+                MetadataEvent::QueryCacheEntry { stamp, .. } => {
+                    self.since = stamp[1];
+                    Ok(Next::Call(self.candidates()))
+                }
+                other => Err(unexpected(&other)),
+            },
             SearchStage::Registry => {
                 let records = result.child::<Registry, MetadataError>()??;
                 self.timing.lap("registry_ms");
@@ -252,8 +266,17 @@ impl LocalSearchOperation {
                 }
             }
             SearchStage::Describe => match cache_answer(result)? {
-                MetadataEvent::SearchResult { hits } => Ok(Next::Done(hits)),
+                MetadataEvent::SearchResult { hits } => self.recheck(hits),
                 other => Err(unexpected(&other)),
+            },
+            SearchStage::Recheck(hits) => match result.child::<bool, MetadataError>()?? {
+                true => Ok(Next::Done(hits)),
+                false if self.tries < RECHECK_TRIES => {
+                    self.tries += 1;
+                    self.stage = SearchStage::Stamp;
+                    Ok(Next::Call(graph_call(MetadataEffect::QueryCacheStamp)))
+                }
+                false => Err(scope_moved()),
             },
             SearchStage::Search => match self.searched(result)? {
                 MetadataEvent::SearchResult { mut hits } => {
@@ -262,11 +285,32 @@ impl LocalSearchOperation {
                     if self.realm_wide() {
                         hits.sort_by(compare_hits);
                     }
-                    Ok(Next::Done(hits))
+                    self.recheck(hits)
                 }
                 other => Err(unexpected(&other)),
             },
         }
+    }
+
+    // The first read of the documents a search may cover.
+    fn candidates(&mut self) -> IoCall {
+        match &self.reference {
+            Some(reference) => {
+                self.stage = SearchStage::References;
+                lookup(reference, None)
+            }
+            None => {
+                self.stage = SearchStage::Registry;
+                IoCall::child(RegistryReadOperation::new())
+            }
+        }
+    }
+
+    fn recheck(&mut self, hits: Vec<MetadataSearchHit>) -> Turn {
+        self.stage = SearchStage::Recheck(hits);
+        let records = std::mem::take(&mut self.searched);
+        let recheck = RecheckScopeOperation::new(records, self.since);
+        Ok(Next::Call(IoCall::child(recheck)))
     }
 
     // Each reference batch is scoped before the next, so documents the caller may not read

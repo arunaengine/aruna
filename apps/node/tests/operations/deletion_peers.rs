@@ -35,7 +35,7 @@ async fn connect_fixture(fixture: &mut Fixture, seed: u8) -> NetHandle {
         fixture.dir.path().join("metadata"),
         net.node_id(),
         Some(net.document_sync_node()),
-        Some(net.document_sync_database()),
+        fixture.context.storage_handle.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .unwrap();

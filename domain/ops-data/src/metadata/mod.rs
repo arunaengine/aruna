@@ -30,6 +30,8 @@ pub mod list_documents;
 pub mod live_records;
 pub mod local_query;
 pub mod materialization_queue;
+#[cfg(test)]
+mod mixed_read_tests;
 pub mod object_version;
 pub mod owned_events;
 pub mod persistent_id;

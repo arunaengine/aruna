@@ -107,22 +107,24 @@ skew exceeds `MAX_CLOCK_SKEW_SECS` (default 300 seconds).
 
 A node keeps its state in one embedded database, chosen with `ARUNA_DATABASE`. The default `fjall`
 is what all nodes ran on so far. `sqlite` is new: it has not yet run in production, so try it on a
-test node first. The setting applies to the main store and the metadata graph together. It is a
-choice for a new node: a node whose folders hold the other database does not start, writes nothing,
-and names the folder and what to do.
+test node first. It is a choice for a new node: a node whose folder holds the other database does
+not start, writes nothing, and names the folder and what to do.
 
-The main store also holds the document sync rows. Earlier releases kept them in a database of their
-own, in `<DATABASE_DIR>/document-sync` or where `DOCUMENT_SYNC_STORAGE_PATH` named it. A node that
-finds such a database does not serve: it stays up, `/healthz` answers 503, and the answer and the
-log say what to do. Without such a database, remove `DOCUMENT_SYNC_STORAGE_PATH`; the node refuses
-to start while it is set.
+The database also holds the document sync rows and the metadata graphs. Earlier releases kept both
+in databases of their own: the sync rows in `<DATABASE_DIR>/document-sync` or where
+`DOCUMENT_SYNC_STORAGE_PATH` named it, the graphs in `store` below `CRAQLE_STORAGE_PATH`. A node that
+finds such a database does not serve: it stays up, `/healthz` answers 503, and the log names the
+command that brings the databases together (see
+[Bringing the databases of an earlier release together](#bringing-the-databases-of-an-earlier-release-together)).
+Without a sync database, remove `DOCUMENT_SYNC_STORAGE_PATH`; the node refuses to start while it is
+set. `CRAQLE_STORAGE_PATH` still names the folder of the full text index.
 
 The settings that start with `ARUNA_FJALL_` keep their names and apply to both databases:
 
 | Setting | With `fjall` | With `sqlite` |
 | :--- | :--- | :--- |
 | `ARUNA_FJALL_PERSIST_MODE` | when a write counts as stored | the same |
-| `ARUNA_FJALL_CACHE_MIB` | block cache of the main store with the document sync rows | cache for writes; reads use the file cache of the system, so a larger value helps little |
+| `ARUNA_FJALL_CACHE_MIB` | block cache of the database, for all its rows | cache for writes; reads use the file cache of the system, so a larger value helps little |
 | `ARUNA_FJALL_SLOW_CALL_MS` | when a database call is reported as slow | the same |
 
 Before going live, adjust two database settings in your environment file. Set
@@ -658,8 +660,8 @@ upstream revision after release `0.101.0`, whose `relay-urls` command fails for 
 
 | Host path | Container path / variable | Contents | In `aruna-doctor backup` |
 | :--- | :--- | :--- | :--- |
-| `/srv/aruna/data` | `/data` (`DATABASE_DIR`) | Main database, node and realm keys, users, groups, buckets, object metadata, tokens, replicated realm, group, and user documents | Yes (`main/`) |
-| `/srv/aruna/data/craqle` | `CRAQLE_STORAGE_PATH` | RO-Crate RDF graph (`craqle/store`) and Tantivy search index | Yes (`craqle/store`; index rebuilds) |
+| `/srv/aruna/data` | `/data` (`DATABASE_DIR`) | The database: node and realm keys, users, groups, buckets, object metadata, tokens, replicated realm, group, and user documents, document sync rows, RO-Crate RDF graphs | Yes (`main/`) |
+| `/srv/aruna/data/craqle` | `CRAQLE_STORAGE_PATH` | Tantivy search index | No (it is built again) |
 | `/srv/aruna/data/git` | `<DATABASE_DIR>/git` | Bare Git repositories for native Git and ARC datasets | Yes (`git`) |
 | `/srv/aruna/blobs` | `/blobs` (`CONTENT_DIR`, default `<DATABASE_DIR>/blobstore`) | Stored file bytes for local filesystem backend | No (in `aruna-doctor bundle`) |
 | `/srv/aruna/data/vfs-stage` | `ARUNA_VFS_STAGE_DIR` | Open writes and retained checkpoints for SMB/NFS mounts | No |
@@ -685,7 +687,7 @@ backup that you will restore on another host. If you run your own identity provi
 well (see [Identity provider (OIDC) setup](#identity-provider-oidc-setup)).
 
 While the node is running, `aruna-doctor backup` connects to `<DATABASE_DIR>/backup.sock` (Unix
-only), writes an atomic snapshot across all three databases and the Git repos, verifies its BLAKE3
+only), writes an atomic snapshot of the node database and the Git repos, verifies its BLAKE3
 checksum, and refuses to overwrite an existing destination file:
 
 > [!IMPORTANT]
@@ -769,14 +771,16 @@ read. It is the raw content: keys and values are the binary records of the node,
 docker compose run --rm --no-deps -v /srv/aruna/backups:/backups aruna \
   /run/aruna-doctor export-raw /data /backups/node.sqlite
 docker compose run --rm --no-deps -v /srv/aruna/backups:/backups aruna \
-  /run/aruna-doctor export-raw /data/craqle/store /backups/graph.jsonl --format json-lines
+  /run/aruna-doctor export-raw /data /backups/graph.jsonl --format json-lines \
+  --keyspace graph/graphs --keyspace graph/quads --keyspace graph/terms
 ```
 
 The default format is one SQLite file with a table for each keyspace. Its table `keyspaces` tells
 which table belongs to which keyspace. `--format json-lines` writes one JSON object for each row
 with the key and value in hex, and as text where they are text. `--keyspace <name>` limits the
-export and can be repeated. The metadata graph is in `/data/craqle/store`. The command never
-replaces a file, and it refuses a database that a running node uses.
+export and can be repeated. The keyspaces of the metadata graphs begin with `graph/`, those of
+document sync with `sync/`. The command never replaces a file, and it refuses a database that a
+running node uses.
 
 ### Querying the database with SQL
 
@@ -860,8 +864,8 @@ These filters with `=` read only the matching part of a large table: `bucket`, a
 `users`, `groups` and `jobs`; `key_hex` in every table, and `key` in most. Other filters can read the
 whole table, row by row, without holding it in memory.
 
-The text of metadata documents is in a second database in the folder `craqle/store`. Query it with
-`sql /data/craqle/store`; its tables are `terms`, `quads` and `graphs`.
+The text of metadata documents is in the tables `"graph/terms"`, `"graph/quads"` and
+`"graph/graphs"`. Their names need the quotes.
 
 `aruna-doctor sql-export` writes the same tables to a file:
 
@@ -881,8 +885,8 @@ cannot start from it.
 ### Quiesced node bundles (offline)
 
 Before a hardware move or a planned rebuild, stop the node and write one bundle file that holds
-the whole node: the main store (with the node identity and the keys derived from it),
-`craqle/store`, the Git repositories, every file below `CONTENT_DIR`, `.env`, and `backends.toml`
+the whole node: the database (with the node identity and the keys derived from it), the Git
+repositories, every file below `CONTENT_DIR`, `.env`, and `backends.toml`
 when the node has one. The file ends with entry counts and a BLAKE3 checksum.
 Close SMB and NFS writes and publish retained stages before you stop the node, as described for
 live backups above. A stopped node cannot publish them, and the bundle command refuses them.
@@ -896,12 +900,12 @@ docker compose run --rm --no-deps -v /srv/aruna/backups:/backups aruna \
 docker compose up -d
 ```
 
-The bundle command opens the node's stores itself and holds them until the file is written. A
-running node already holds them, so the command refuses to run while the node is up, and the node
+The bundle command opens the node's database itself and holds it until the file is written. A
+running node already holds it, so the command refuses to run while the node is up, and the node
 cannot start while a bundle is written. Leave out `--backends-file` when the node has no
-`backends.toml`; `--content-dir` defaults to `<DATABASE_DIR>/blobstore`, and `--craqle-path` to
-`<DATABASE_DIR>/craqle`. Pass those flags whenever `CONTENT_DIR` or `CRAQLE_STORAGE_PATH` point
-elsewhere.
+`backends.toml`; `--content-dir` defaults to `<DATABASE_DIR>/blobstore`, and `--craqle-path`, where
+the command looks for a database of an earlier release, to `<DATABASE_DIR>/craqle`. Pass those flags
+whenever `CONTENT_DIR` or `CRAQLE_STORAGE_PATH` point elsewhere.
 The command writes into an owner-only temporary file, checks the whole file, and only then
 publishes it under its name. It never replaces an existing file.
 
@@ -920,20 +924,61 @@ The bundle covers one node at one instant. It does not cover:
   through document sync once it runs again.
 
 Stored blob locations name the blob folder they were written to. Restore the blobs to the same
-`CONTENT_DIR` path the node used before, move `craqle/` back to any configured
-`CRAQLE_STORAGE_PATH`, and keep those paths in the restored `.env`.
+`CONTENT_DIR` path the node used before, and keep that path in the restored `.env`. The full text
+index is not part of a bundle; the node builds it again.
+
+### Bringing the databases of an earlier release together
+
+Earlier releases kept the document sync rows and the metadata graphs in databases of their own. This
+release keeps them in the database of the node. A node that finds one of the old databases does not
+serve: it stays up, `/healthz` answers 503, and the log names the command below with the right
+paths.
+
+```bash
+cd /srv/aruna
+docker compose stop aruna
+docker run --rm -v /srv/aruna/data:/data ghcr.io/arunaengine/aruna:<pinned-tag> \
+  /run/aruna-doctor merge-databases --database-path /data
+docker compose up -d
+```
+
+Add `--craqle-path` when `CRAQLE_STORAGE_PATH` is set, and `--sync-path` when
+`DOCUMENT_SYNC_STORAGE_PATH` is set. Remove the second setting afterwards; the first one still names
+the folder of the full text index.
+
+The command refuses to run while the node is up. It first checks the free space, since the rows
+exist twice until you delete the old folders. Then it copies the rows into the database of the node,
+opens that again, compares every row with its source, and checks that the cursors, clocks and
+documents of the node fit to them. Open work stays open: the node goes on with it. One last commit
+makes the node database the complete one, and only then the command moves the old folders aside, to
+`document-sync.merged-<time>` and `craqle/store.merged-<time>`.
+
+A run that fails or is killed before that commit leaves the old databases as they were, so the
+earlier release still starts. After it, the node database holds every row. In both cases run the
+command again: it starts over or finishes.
+
+> [!CAUTION]
+> Do not start an earlier release on the node after the command ended. It would find neither of its
+> databases, create empty ones, and lose the graphs and the sync state from its view.
+
+At its end the command prints the rows and checksums of each keyspace and the results of its checks.
+Delete the moved folders once the node runs well. They hold the node's data.
+
+`aruna-doctor restore` takes backups and bundles of earlier releases as before and puts the rows of
+all three databases into the one of the new folder.
 
 ### Moving a node to another database
 
 A node keeps its state in one of two embedded databases, which `ARUNA_DATABASE` names: `fjall` (the
 default) or `sqlite`. The setting does not convert stored data. `aruna-doctor copy-database` copies
-a stopped node into a new folder on the database you choose, and leaves the old folder as it is.
+a stopped node into a new folder on the database you choose, and leaves the old folder as it is. It
+refuses a node with databases of an earlier release until they were brought together.
 Use it to change the database of a node. For backups, use `backup` or `bundle`.
 
 Both folders exist at the same time, so check the free space first. The new folder needs room for
 every row, the Git repositories, open SMB and NFS writes, and the full text index. The command
-prints the size of the old databases when it starts. Fjall compresses its rows and SQLite does not,
-so a SQLite copy can be much larger than that. A full disk ends the copy and leaves no new folder.
+prints the size of the old database when it starts. Fjall compresses its rows and SQLite does not, so
+a SQLite copy can be much larger than that. A full disk ends the copy and leaves no new folder.
 
 ```bash
 cd /srv/aruna
@@ -947,8 +992,8 @@ mv /srv/aruna/data-sqlite /srv/aruna/data
 docker compose up -d
 ```
 
-The command opens the old databases only for reads and holds them until it ends, so it refuses to
-run while the node is up, and the node cannot start meanwhile. It reads every copied row and file
+The command opens the old database only for reads and holds it until it ends, so it refuses to run
+while the node is up, and the node cannot start meanwhile. It reads every copied row and file
 back, compares counts and checksums with the source, and only then creates the new folder. A copy
 that fails leaves no new folder. A copy that is killed leaves a folder `.restore-*` beside the
 target. The command prints its path when it starts. Delete that folder and run the command again.
@@ -978,9 +1023,8 @@ the file. Add `--database sqlite` for a node with `ARUNA_DATABASE=sqlite`.
 ### Restoring from backup
 
 1. Restore `/srv/aruna/blobs` (or verify external S3 backends are reachable). For a bundle, move
-   `blobstore/` of the restored directory to the old `CONTENT_DIR` (and `craqle/` to
-   `CRAQLE_STORAGE_PATH` if overridden) after step 2, and put `config/.env` and
-   `config/backends.toml` back to their host files in `/srv/aruna/config`.
+   `blobstore/` of the restored directory to the old `CONTENT_DIR` after step 2, and put
+   `config/.env` and `config/backends.toml` back to their host files in `/srv/aruna/config`.
 2. Restore the database archive (`.bak`) or bundle (`.bundle`) into a new, non-existent folder using
    the same pinned image tag or digest that created it:
 

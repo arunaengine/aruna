@@ -63,6 +63,7 @@ impl MemoryStorage {
         let handle = Self::open();
         if let (Some(ended), Some(opened)) = (&ended.memory, &handle.memory) {
             let mut ended = ended.0.lock();
+            ended.attached.clear();
             let rows = std::mem::take(&mut ended.rows);
             let mut opened = opened.0.lock();
             (opened.rows, opened.database) = (rows, ended.database.clone());

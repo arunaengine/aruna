@@ -27,9 +27,26 @@ fn hit(record: &MetadataRegistryRecord, score: f32) -> MetadataSearchHit {
     }
 }
 
+/// Begins a search with the count of applied writes; answers its first read.
+fn begun(operation: &mut LocalSearchOperation) -> Turn {
+    let stamp = graph_call(MetadataEffect::QueryCacheStamp);
+    assert_eq!(operation.first(), Ok(Next::Call(stamp)));
+    operation.next(answer(MetadataEvent::QueryCacheEntry {
+        stamp: [4, 5],
+        entry: None,
+    }))
+}
+
+/// Answers the hits of a search and that its scope stands.
+fn found(operation: &mut LocalSearchOperation, hits: Vec<MetadataSearchHit>) -> Turn {
+    let checked = operation.next(answer(MetadataEvent::SearchResult { hits }));
+    assert!(runs_child(checked), "the scope is checked");
+    operation.next(child(Ok::<_, MetadataError>(true)))
+}
+
 // Walks a registry search to its graph call, with `visible` as the caller's read scope.
 fn scoped(operation: &mut LocalSearchOperation, visible: Vec<MetadataRegistryRecord>) -> Turn {
-    assert!(runs_child(operation.first()));
+    assert!(runs_child(begun(operation)));
     let registry = Arc::new(vec![record(1), record(2)]);
     assert!(runs_child(
         operation.next(child(Ok::<_, MetadataError>(registry)))
@@ -54,7 +71,7 @@ fn realm_search_sorts() {
     let turn = scoped(&mut realm_wide, vec![record(1), record(2)]);
     assert_eq!(turn, Ok(Next::Call(searched)));
     let hits = vec![hit(&record(1), 0.2), hit(&record(2), 0.9)];
-    let done = realm_wide.next(answer(MetadataEvent::SearchResult { hits }));
+    let done = found(&mut realm_wide, hits);
     let ranked = vec![hit(&record(2), 0.9), hit(&record(1), 0.2)];
     assert_eq!(done, Ok(Next::Done(ranked)));
 }
@@ -71,7 +88,7 @@ fn group_search_exact() {
     };
     assert!(exact);
     let hits = vec![hit(&record(1), 0.2), hit(&record(1), 0.9)];
-    let done = grouped.next(answer(MetadataEvent::SearchResult { hits: hits.clone() }));
+    let done = found(&mut grouped, hits.clone());
     assert_eq!(done, Ok(Next::Done(hits)));
 }
 
@@ -81,7 +98,7 @@ fn listed(limit: usize, mark: Option<SearchWatermark>) -> Turn {
     let ask = (String::new(), limit);
     let mut listing =
         LocalSearchOperation::new((realm(), None), (None, None), ask, reference).after(mark);
-    assert!(runs_child(listing.first()));
+    assert!(runs_child(begun(&mut listing)));
     let mut found = ReferenceMatches::default();
     found.0.push(record(1));
     found.1.insert(
@@ -135,7 +152,7 @@ fn reference_listing_describes() {
         (" ".to_string(), 1),
         reference,
     );
-    assert!(runs_child(listing.first()));
+    assert!(runs_child(begun(&mut listing)));
     let (first, second) = (record(1), record(2));
     let matches = Matches::from([
         (first.document_id, vec!["urn:s:b".to_string()]),
@@ -182,7 +199,7 @@ fn reference_batches_continue() {
         let filter = (None, Some(wanted.group_id));
         let ask = (query.to_string(), 5);
         let mut search = LocalSearchOperation::new((realm(), None), filter, ask, reference);
-        assert!(runs_child(search.first()));
+        assert!(runs_child(begun(&mut search)));
         let first = (
             vec![other.clone()],
             subjects(&other),
@@ -221,6 +238,28 @@ fn reference_batches_continue() {
         let done = search.next(child(Ok::<_, MetadataError>(visible)));
         assert_eq!(done, Ok(Next::Call(graph_call(expected))));
     }
+}
+
+// A search whose documents changed their readers meanwhile answers no hit and starts again.
+#[test]
+fn moved_scope_restarts() {
+    let mut moved = search((None, None), "data");
+    for _ in 0..RECHECK_TRIES {
+        scoped(&mut moved, vec![record(1)]).unwrap();
+        let hits = vec![hit(&record(1), 0.2)];
+        let checked = moved.next(answer(MetadataEvent::SearchResult { hits }));
+        assert!(runs_child(checked));
+        let again = moved.next(child(Ok::<_, MetadataError>(false)));
+        let stamp = graph_call(MetadataEffect::QueryCacheStamp);
+        assert_eq!(again, Ok(Next::Call(stamp)));
+    }
+    scoped(&mut moved, vec![record(1)]).unwrap();
+    let hits = vec![hit(&record(1), 0.2)];
+    moved
+        .next(answer(MetadataEvent::SearchResult { hits }))
+        .unwrap();
+    let ended = moved.next(child(Ok::<_, MetadataError>(false)));
+    assert_eq!(ended, Err(scope_moved()));
 }
 
 #[test]

@@ -238,7 +238,7 @@ impl VisibilityCache {
     }
 
     /// Keeps the cached registry usable under writes; with a generation, only when nothing
-    /// changed since.
+    /// changed since. An update that comes after a later one of its document changes nothing.
     pub(crate) fn upsert_at(
         &self,
         updates: &[MetadataRegistryRecord],
@@ -263,7 +263,13 @@ impl VisibilityCache {
             return;
         }
         let mut touched_groups = HashSet::new();
+        let position =
+            |record: &MetadataRegistryRecord| (record.updated_at_ms, record.last_event_id);
         for update in updates {
+            let stored = entry.records.get(&update.document_id);
+            if stored.is_some_and(|stored| position(stored) > position(update)) {
+                continue;
+            }
             entry.records.insert(update.document_id, update.clone());
             touched_groups.insert(update.group_id);
         }
@@ -271,6 +277,13 @@ impl VisibilityCache {
             entry.group_snapshots.remove(&group_id);
         }
         entry.snapshot = None;
+    }
+
+    /// Drops the cached registry, so the next read asks the database.
+    pub(crate) fn forget_registry(&self) {
+        let mut registry = locked(&self.registry);
+        self.advance_generation();
+        *registry = None;
     }
 
     pub(crate) fn remove_registry_record(&self, document_id: Ulid) {
@@ -323,19 +336,113 @@ impl VisibilityCache {
     }
 }
 
-/// Counts one graph write when it drops. The call that commits holds it, so the count also moves
-/// when the caller is gone or the call failed after its commit.
-pub(crate) struct AppliedWrite(Arc<crate::GraphInner>);
+/// What a write does to the callers who may read its graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Readers {
+    Same,
+    /// Only the registry tells.
+    Unknown,
+    Others,
+}
+
+/// One write of `graphs`, or of graphs nobody knows yet, from before its commit until it drops.
+/// The call that commits holds it, so it also ends when the caller is gone or the call failed.
+pub(crate) struct AppliedWrite {
+    queries: Arc<QueryCache>,
+    graphs: Option<Vec<(String, Readers)>>,
+}
 
 impl AppliedWrite {
-    pub(crate) fn new(inner: &Arc<crate::GraphInner>) -> Self {
-        Self(inner.clone())
+    pub(crate) fn new(queries: &Arc<QueryCache>, graphs: Option<Vec<String>>) -> Self {
+        queries.begin_apply(graphs.as_deref());
+        let unknown = |graph_iri| (graph_iri, Readers::Unknown);
+        Self {
+            queries: queries.clone(),
+            graphs: graphs.map(|graphs| graphs.into_iter().map(unknown).collect()),
+        }
+    }
+
+    /// Notes before the commit what the write does to the readers of each graph.
+    pub(crate) fn set_readers(&mut self, readers: impl Fn(&str) -> Readers) {
+        for (graph_iri, known) in self.graphs.iter_mut().flatten() {
+            *known = readers(graph_iri);
+        }
     }
 }
 
 impl Drop for AppliedWrite {
     fn drop(&mut self) {
-        self.0.queries.bump_apply();
+        self.queries.end_apply(self.graphs.take());
+    }
+}
+
+/// Graphs whose last change [`Recent`] remembers.
+const CHANGES_KEPT: usize = 8192;
+
+/// The count of applied writes after the last change of each graph.
+#[derive(Default)]
+struct Recent {
+    counts: HashMap<String, u64>,
+    /// Changes up to this count may be forgotten.
+    forgotten: u64,
+}
+
+impl Recent {
+    fn note(&mut self, graph_iri: String, count: u64) {
+        self.counts.insert(graph_iri, count);
+        if self.counts.len() > CHANGES_KEPT {
+            let mut counts: Vec<u64> = self.counts.values().copied().collect();
+            let (_, middle, _) = counts.select_nth_unstable(CHANGES_KEPT / 2);
+            self.forgotten = self.forgotten.max(*middle);
+            let forgotten = self.forgotten;
+            self.counts.retain(|_, count| *count > forgotten);
+        }
+    }
+
+    fn since(&self, graph_iri: &str, since: u64) -> bool {
+        let count = self.counts.get(graph_iri);
+        since < self.forgotten || count.is_some_and(|count| *count > since)
+    }
+}
+
+/// Which graphs change now and which did lately, so a read that began before a write can tell.
+#[derive(Default)]
+struct ChangeLog {
+    running: HashMap<String, usize>,
+    /// Running writes of graphs nobody knows yet.
+    unknown: usize,
+    /// Changes that may have come with other readers.
+    unsure: Recent,
+    /// Changes that did come with other readers.
+    moved: Recent,
+}
+
+impl ChangeLog {
+    fn end(&mut self, graphs: Option<Vec<(String, Readers)>>, count: u64) {
+        let Some(graphs) = graphs else {
+            self.unknown = self.unknown.saturating_sub(1);
+            self.unsure.forgotten = count;
+            return;
+        };
+        for (graph_iri, readers) in graphs {
+            if let Some(writes) = self.running.get_mut(&graph_iri) {
+                *writes -= 1;
+                if *writes == 0 {
+                    self.running.remove(&graph_iri);
+                }
+            }
+            match readers {
+                Readers::Same => {}
+                Readers::Unknown => self.unsure.note(graph_iri, count),
+                Readers::Others => self.moved.note(graph_iri, count),
+            }
+        }
+    }
+
+    fn is_unsure(&self, graph_iri: &str, since: u64) -> bool {
+        self.unknown > 0
+            || self.running.contains_key(graph_iri)
+            || self.unsure.since(graph_iri, since)
     }
 }
 
@@ -358,6 +465,7 @@ struct QueryState {
 pub(crate) struct QueryCache {
     state: Mutex<QueryState>,
     applies: AtomicU64,
+    changes: Mutex<ChangeLog>,
     ttl: Duration,
     max_bytes: usize,
 }
@@ -375,14 +483,45 @@ impl QueryCache {
                 bytes: 0,
             }),
             applies: AtomicU64::new(0),
+            changes: Mutex::default(),
             ttl,
             max_bytes,
         }
     }
 
-    /// Marks every cached result stale after a graph-mutating effect applied.
-    pub(crate) fn bump_apply(&self) {
-        self.applies.fetch_add(1, Ordering::AcqRel);
+    fn begin_apply(&self, graphs: Option<&[String]>) {
+        let mut changes = locked(&self.changes);
+        match graphs {
+            None => changes.unknown += 1,
+            Some(graphs) => {
+                for graph_iri in graphs {
+                    *changes.running.entry(graph_iri.clone()).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    /// Marks every cached result stale after a write that may have changed `graphs`.
+    fn end_apply(&self, graphs: Option<Vec<(String, Readers)>>) {
+        let mut changes = locked(&self.changes);
+        let count = self.applies.fetch_add(1, Ordering::AcqRel) + 1;
+        changes.end(graphs, count);
+    }
+
+    /// Whether one of `graph_iris` got other readers after the count `since`, and which of them
+    /// may have or may be getting them now.
+    pub(crate) fn changed(&self, mut graph_iris: Vec<String>, since: u64) -> (bool, Vec<String>) {
+        let changes = locked(&self.changes);
+        let moved = |graph_iri: &String| changes.moved.since(graph_iri, since);
+        let moved = graph_iris.iter().any(moved);
+        graph_iris.retain(|graph_iri| changes.is_unsure(graph_iri, since));
+        (moved, graph_iris)
+    }
+
+    /// Whether a write runs. Its commit may be there while the results from before it are.
+    fn is_changing(&self) -> bool {
+        let changes = locked(&self.changes);
+        changes.unknown > 0 || !changes.running.is_empty()
     }
 
     pub(crate) fn stamp(&self, generation: u64) -> [u64; 2] {
@@ -395,6 +534,9 @@ impl QueryCache {
         stamp: [u64; 2],
         now: Instant,
     ) -> Option<(MetadataQueryResults, usize)> {
+        if self.is_changing() {
+            return None;
+        }
         let (results, nodes_queried) = {
             let mut state = locked(&self.state);
             let entry = state.entries.get(key)?;
@@ -502,6 +644,10 @@ impl crate::GraphHandle {
                 stamp: queries.stamp(generation()),
                 entry: None,
             },
+            MetadataEffect::ChangedGraphs { graph_iris, since } => {
+                let (moved, graph_iris) = queries.changed(graph_iris, since);
+                MetadataEvent::ChangedGraphs { moved, graph_iris }
+            }
             MetadataEffect::CacheGeneration => MetadataEvent::CacheGeneration {
                 generation: generation(),
             },

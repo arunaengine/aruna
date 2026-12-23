@@ -65,7 +65,7 @@ async fn device() -> (
         dir.path().join("metadata"),
         node(1),
         None,
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default()
             .with_search_storage(aruna_rdf_graph::MetadataSearchStorage::Memory),
     )

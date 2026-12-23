@@ -29,7 +29,7 @@ pub(crate) fn metadata_test() -> MetadataTest {
         metadata_dir.path(),
         iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
         None,
-        None,
+        storage_handle.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .expect("metadata handle");

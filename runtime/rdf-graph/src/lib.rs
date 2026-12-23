@@ -5,22 +5,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use std::time::Duration;
 
+use aruna_core::handle::StoragePort;
 use aruna_core::id::NodeId;
+use aruna_core::keyspaces::GRAPH_SPACE_PREFIX;
 use aruna_core::metadata::{MetadataError, MetadataGraphPolicy};
 use aruna_core::profile_shapes::ProfileShaclError;
-use commonstorage::{Database, DatabaseKind};
 use craqle::{
     ActorId, AllowAllAuthorizer, CraqleError, CraqleIrokleOptions, CraqleNode, CraqleOptions,
-    GraphId,
+    GraphId, SharedStore,
 };
 use tokio::sync::{OwnedMutexGuard, Semaphore};
 
 use crate::caches::AppliedWrite;
 use crate::convert::{error_from_craqle, irokle_peer_id, persist_mode, policy_from_craqle};
-use crate::persist::flush_metadata_persistence;
+use crate::persist::flush_database;
 
 mod caches;
 mod convert;
@@ -31,6 +32,7 @@ pub mod read;
 mod run;
 mod scope_reads;
 pub mod shacl;
+pub mod staged;
 mod summaries;
 
 use crate::shacl::ProfileShaclEngine;
@@ -48,8 +50,6 @@ static CRAQLE_LATENCY: LazyLock<aruna_core::telemetry::LatencyAggregator> =
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct GraphOptions {
     pub search_storage: MetadataSearchStorage,
-    /// The database of the graph store and of the Profile validation store.
-    pub database: DatabaseKind,
     /// Flush every durable write with `SyncAll` instead of buffering it.
     pub sync_all: bool,
     /// Size of the craqle mutation and read permit pools. Defaults to the
@@ -64,11 +64,6 @@ pub struct GraphOptions {
 impl GraphOptions {
     pub fn with_search_storage(mut self, search_storage: MetadataSearchStorage) -> Self {
         self.search_storage = search_storage;
-        self
-    }
-
-    pub fn with_database(mut self, database: DatabaseKind) -> Self {
-        self.database = database;
         self
     }
 
@@ -95,11 +90,13 @@ pub struct GraphHandle {
 }
 
 struct GraphInner {
-    node: CraqleNode,
-    document_sync_db: Option<Database>,
-    sync_all: bool,
+    /// `None` once the store is closed. Every call holds it shared, so closing waits for them.
+    node: RwLock<Option<CraqleNode>>,
+    storage: Arc<dyn StoragePort>,
     write_permits: Arc<Semaphore>,
     read_permits: Arc<Semaphore>,
+    /// One for each staged transaction, until it ends.
+    staged_permits: Arc<Semaphore>,
     deferred_persist_requested: AtomicBool,
     deferred_persist_running: AtomicBool,
     profile_shacl: Option<Arc<ProfileShaclEngine>>,
@@ -110,9 +107,9 @@ struct GraphInner {
     /// Striped holds that serialize this node's writes to one document.
     document_holds: [Arc<tokio::sync::Mutex<()>>; DOCUMENT_HOLDS],
     /// The registry snapshot and graph deletion states the read paths decide visibility from.
-    visibility: crate::caches::VisibilityCache,
+    visibility: Arc<crate::caches::VisibilityCache>,
     /// SPARQL results by caller scope.
-    queries: crate::caches::QueryCache,
+    queries: Arc<crate::caches::QueryCache>,
 }
 
 /// Stripes of the document write holds.
@@ -125,20 +122,25 @@ impl std::fmt::Debug for GraphHandle {
 }
 
 impl GraphHandle {
-    /// Opens the store under `path`, writing as `node_id` and syncing through
-    /// `document_sync_node` when one is given.
+    /// Opens the store in the node database behind `storage`, with its search files under `path`,
+    /// writing as `node_id` and syncing through `document_sync_node` when one is given.
     pub fn open(
         path: impl AsRef<Path>,
         node_id: NodeId,
         document_sync_node: Option<irokle::Irokle<irokle::DatabaseStorage>>,
-        document_sync_db: Option<Database>,
+        storage: impl Into<Arc<dyn StoragePort>>,
         options: GraphOptions,
     ) -> Result<Self, MetadataError> {
         let path = path.as_ref();
+        let storage: Arc<dyn StoragePort> = storage.into();
+        let Some(database) = storage.database() else {
+            let message = "the graph store needs the database of the node";
+            return Err(MetadataError::Backend(message.to_string()));
+        };
+        let kind = database.kind();
         let craqle_options = CraqleOptions::new()
             .with_actor(ActorId::from_bytes(*node_id.as_bytes()))
             .with_search_storage(options.search_storage.into())
-            .with_database(options.database)
             .with_graph_store_persist_mode(persist_mode(options.sync_all));
         let craqle_options = match document_sync_node {
             Some(document_sync_node) => {
@@ -146,13 +148,18 @@ impl GraphHandle {
             }
             None => craqle_options,
         };
-        let node = CraqleNode::open_with_options(path, craqle_options)
+        let shared = SharedStore {
+            database,
+            prefix: GRAPH_SPACE_PREFIX,
+            search_folder: &path.join("search"),
+        };
+        let node = CraqleNode::open_shared(shared, craqle_options)
             .map_err(|error| MetadataError::Backend(error.to_string()))?;
         let profile_shacl = if options.profile_validation_disabled {
             None
         } else {
             Some(Arc::new(
-                ProfileShaclEngine::open(&path.join("profile-validation"), options.database)
+                ProfileShaclEngine::open(&path.join("profile-validation"), kind)
                     .map_err(|error| MetadataError::Backend(error.to_string()))?,
             ))
         };
@@ -164,11 +171,11 @@ impl GraphHandle {
         });
         Ok(Self {
             inner: Arc::new(GraphInner {
-                node,
-                document_sync_db,
-                sync_all: options.sync_all,
+                node: RwLock::new(Some(node)),
+                storage,
                 write_permits: Arc::new(Semaphore::new(pool_size)),
                 read_permits: Arc::new(Semaphore::new(pool_size)),
+                staged_permits: Arc::new(Semaphore::new(crate::staged::STAGED_LIMIT)),
                 deferred_persist_requested: AtomicBool::new(false),
                 deferred_persist_running: AtomicBool::new(false),
                 profile_shacl,
@@ -179,8 +186,8 @@ impl GraphHandle {
                     crate::summaries::SUMMARY_CACHE_TTL,
                 ),
                 document_holds: std::array::from_fn(|_| Arc::default()),
-                visibility: crate::caches::VisibilityCache::new(),
-                queries: crate::caches::QueryCache::new(),
+                visibility: Arc::new(crate::caches::VisibilityCache::new()),
+                queries: Arc::new(crate::caches::QueryCache::new()),
             }),
         })
     }
@@ -197,9 +204,15 @@ impl GraphHandle {
         self.inner.document_holds[stripe].clone().lock_owned().await
     }
 
-    /// The store's database, for consistent read snapshots such as live backups.
-    pub fn store_database(&self) -> Database {
-        self.inner.node.store_database()
+    /// Ends the store once its running calls returned: its threads stop and nothing it does
+    /// commits any more. Later calls fail, and the database can be synced for the last time.
+    pub async fn close(&self) -> Result<(), MetadataError> {
+        let inner = self.inner.clone();
+        let closing = tokio::task::spawn_blocking(move || {
+            let mut node = inner.node.write().unwrap_or_else(PoisonError::into_inner);
+            drop(node.take());
+        });
+        (closing.await).map_err(|error| MetadataError::TaskJoin(error.to_string()))
     }
 
     /// Whether `graph_iri` holds a graph.
@@ -214,7 +227,7 @@ impl GraphHandle {
     /// Removes the local copy of one graph.
     pub async fn delete_graph(&self, graph_iri: String) -> Result<(), MetadataError> {
         let graph = graph_iri.clone();
-        let applied = AppliedWrite::new(&self.inner);
+        let applied = AppliedWrite::new(&self.inner.queries, Some(vec![graph_iri.clone()]));
         self.blocking(move |node| {
             let _applied = applied;
             node.delete_graph(&AllowAllAuthorizer, &GraphId::new(&graph))
@@ -227,12 +240,8 @@ impl GraphHandle {
 
     /// The IRIs of every graph in the store.
     pub async fn graphs(&self) -> Result<Vec<String>, MetadataError> {
-        let inner = self.inner.clone();
-        let graphs = tokio::task::spawn_blocking(move || inner.node.graphs().map_err(Box::new))
-            .await
-            .map_err(|error| MetadataError::TaskJoin(error.to_string()))?
-            .map_err(|error| MetadataError::Backend(error.to_string()))?;
-        Ok(graphs
+        let graphs = self.blocking(|node| node.graphs().map_err(Box::new)).await;
+        Ok(graphs?
             .iter()
             .map(|graph| graph.as_str().to_string())
             .collect())
@@ -258,16 +267,15 @@ impl GraphHandle {
     pub async fn reconcile(&self) -> Result<Vec<String>, MetadataError> {
         let inner = self.inner.clone();
         let applied = tokio::task::spawn_blocking(move || {
-            let applied = inner.node.reconcile_irokle().map_err(Box::new);
-            // A failed pass may have applied some of the graphs.
-            if !matches!(&applied, Ok(graphs) if graphs.is_empty()) {
-                drop(AppliedWrite::new(&inner));
-            }
-            applied
+            // Which graphs a pass changes shows only at its end, and a failed one names none.
+            let _write = AppliedWrite::new(&inner.queries, None);
+            inner.with_node(|node| {
+                let applied = node.reconcile_irokle();
+                applied.map_err(|error| MetadataError::Backend(error.to_string()))
+            })
         })
         .await
-        .map_err(|error| MetadataError::TaskJoin(error.to_string()))?
-        .map_err(|error| MetadataError::Backend(error.to_string()))?;
+        .map_err(|error| MetadataError::TaskJoin(error.to_string()))??;
         // Peer sync invalidates summaries because their cursor may precede newly applied content.
         let applied: Vec<String> = applied
             .iter()
@@ -336,20 +344,21 @@ impl GraphHandle {
             .await
     }
 
-    /// Writes the store and the document sync journal to disk.
+    /// Writes the node database, which holds the store, as far to disk as the store asks for.
     pub async fn flush_persistence(&self) -> Result<(), MetadataError> {
         let inner = self.inner.clone();
-        tokio::task::spawn_blocking(move || flush_metadata_persistence(&inner, "shutdown", None))
+        tokio::task::spawn_blocking(move || flush_database(&inner, "flush", None))
             .await
             .map_err(|error| MetadataError::TaskJoin(error.to_string()))?
     }
 
     /// Builds the query indexes so the first query after boot finds them warm.
     pub async fn ensure_query_indexes(&self) -> Result<(), MetadataError> {
-        let inner = self.inner.clone();
-        tokio::task::spawn_blocking(move || inner.node.ensure_query_indexes())
-            .await
-            .map_err(|error| MetadataError::TaskJoin(error.to_string()))
+        self.blocking(|node| {
+            node.ensure_query_indexes();
+            Ok(())
+        })
+        .await
     }
 
     pub(crate) async fn run_profile_shacl<T, F>(&self, work: F) -> Result<T, ProfileShaclError>
@@ -377,21 +386,77 @@ impl GraphHandle {
         F: FnOnce(&CraqleNode) -> Result<T, Box<CraqleError>> + Send + 'static,
     {
         let inner = self.inner.clone();
-        tokio::task::spawn_blocking(move || work(&inner.node))
-            .await
+        let work =
+            move || inner.with_node(|node| work(node).map_err(|error| error_from_craqle(*error)));
+        (tokio::task::spawn_blocking(work).await)
             .map_err(|error| MetadataError::TaskJoin(error.to_string()))?
-            .map_err(|error| error_from_craqle(*error))
+    }
+}
+
+impl GraphInner {
+    /// Runs `work` on the store, which stays open meanwhile, or fails once it is closed.
+    fn with_node<T>(
+        &self,
+        work: impl FnOnce(&CraqleNode) -> Result<T, MetadataError>,
+    ) -> Result<T, MetadataError> {
+        let node = self.node.read().unwrap_or_else(PoisonError::into_inner);
+        node.as_ref()
+            .map_or(Err(MetadataError::ChannelClosed), work)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonstorage::OpenOptions;
+    use aruna_core::effects::StorageEffect;
+    use aruna_core::errors::StorageError;
+    use aruna_core::events::Event;
+    use aruna_core::handle::TransactionOwner;
+    use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+    use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
     use craqle::CraqlePersistMode;
+    use std::pin::Pin;
+
+    const CRATE: &str = r#"{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
+        {"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+         "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"}, "about": {"@id": "ROOT"}},
+        {"@id": "ROOT", "@type": "Dataset", "name": "A", "description": "B",
+         "datePublished": "2026-12-23",
+         "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"}}]}"#;
 
     fn node_id(seed: u8) -> NodeId {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
+    }
+
+    /// The storage of a node that has only its database.
+    #[derive(Debug)]
+    struct Port(Database);
+
+    type Answer<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+    impl StoragePort for Port {
+        fn send_storage_effect<'a: 'b, 'b>(&'a self, _: StorageEffect) -> Answer<'b, Event> {
+            unreachable!("the graph store sends no storage effect")
+        }
+
+        fn start_transaction<'a: 'b, 'b>(
+            &'a self,
+            _: bool,
+        ) -> Answer<'b, Result<TransactionOwner, StorageError>> {
+            unreachable!("the graph store starts no transaction")
+        }
+
+        fn database(&self) -> Option<Database> {
+            Some(self.0.clone())
+        }
+
+        fn config_changes(&self) -> u64 {
+            0
+        }
+    }
+
+    fn port() -> Arc<dyn StoragePort> {
+        Arc::new(Port(Database::memory()))
     }
 
     fn memory_options() -> GraphOptions {
@@ -447,7 +512,7 @@ mod tests {
     #[tokio::test]
     async fn summary_follows_cursor() {
         let dir = tempfile::tempdir().expect("graph dir");
-        let graph = GraphHandle::open(dir.path(), node_id(1), None, None, memory_options())
+        let graph = GraphHandle::open(dir.path(), node_id(1), None, port(), memory_options())
             .expect("graph opens");
         let graph_iri = "https://w3id.org/aruna/summary".to_string();
         let cursor = ulid::Ulid::from_parts(1, 1);
@@ -474,7 +539,7 @@ mod tests {
     async fn abandoned_write_counted() {
         use aruna_core::metadata::MetadataEffect;
         let dir = tempfile::tempdir().expect("graph dir");
-        let graph = GraphHandle::open(dir.path(), node_id(1), None, None, memory_options())
+        let graph = GraphHandle::open(dir.path(), node_id(1), None, port(), memory_options())
             .expect("graph opens");
         let before = graph.inner.queries.stamp(0);
         let mut write = Box::pin(graph.run(MetadataEffect::DeleteGraph {
@@ -494,48 +559,95 @@ mod tests {
     #[tokio::test]
     async fn flush_without_sync() {
         let dir = tempfile::tempdir().expect("graph dir");
-        let graph = GraphHandle::open(dir.path(), node_id(1), None, None, memory_options())
+        let graph = GraphHandle::open(dir.path(), node_id(1), None, port(), memory_options())
             .expect("graph store opens");
 
-        assert_eq!(
-            graph.inner.node.graph_store_persist_mode(),
-            CraqlePersistMode::Buffer
-        );
+        assert_eq!(persist_mode_of(&graph), CraqlePersistMode::Buffer);
         graph
             .flush_persistence()
             .await
             .expect("graph persistence flushes");
     }
 
+    // The rows a set announces are in the cache once it is published. When one of its documents was
+    // refused, only the database knows which rows came with it.
     #[tokio::test]
-    async fn flush_with_sync() {
-        for database in DatabaseKind::DURABLE {
-            sync_stores(*database).await;
+    async fn refusal_drops_registry() {
+        use aruna_core::metadata::{
+            ApplyRoCrateRequest, MetadataEffect, MetadataEvent, MetadataRequestDurability,
+        };
+        let dir = tempfile::tempdir().expect("node dir");
+        let graph = GraphHandle::open(dir.path(), node_id(2), None, port(), memory_options())
+            .expect("graph store opens");
+        let old = aruna_core::testing::registry_record("datasets/a");
+        let new = MetadataRegistryRecord {
+            public: !old.public,
+            updated_at_ms: old.updated_at_ms + 1,
+            ..old.clone()
+        };
+        let visibility = &graph.inner.visibility;
+        for (jsonld, shown) in [("{}", None), (CRATE, Some(new.public))] {
+            let generation = visibility.current_generation();
+            assert!(visibility.store_fill(vec![old.clone()], Vec::new(), generation));
+            let request = ApplyRoCrateRequest {
+                graph_iri: new.graph_iri.clone(),
+                jsonld: jsonld.replace("ROOT", &new.graph_iri),
+                policy: MetadataGraphPolicy {
+                    public: new.public,
+                    permission_paths: vec![new.permission_path.clone()],
+                },
+                durability: MetadataRequestDurability::WalAlreadyDurable,
+                deterministic_actor: None,
+            };
+            let change = MetadataEffect::ApplyRoCrate { request };
+            let staged = graph.stage(vec![change], vec![new.clone()]).await;
+            let staged = staged.map_err(|(_, error)| error).expect("the set stages");
+            let refused = matches!(staged.answers[..], [MetadataEvent::Error { .. }]);
+            assert_eq!(refused, shown.is_none(), "{:?}", staged.answers);
+            staged.txn.commit().expect("the set commits");
+            staged.part.publish();
+            let records = visibility.registry_records_any();
+            assert_eq!(records.map(|(records, _)| records[0].public), shown);
         }
     }
 
-    async fn sync_stores(database: DatabaseKind) {
-        let dir = tempfile::tempdir().expect("graph dir");
-        let sync_dir = tempfile::tempdir().expect("document sync dir");
-        let sync_db = Database::open(database, sync_dir.path(), OpenOptions::new())
-            .expect("document sync db opens");
-        let graph = GraphHandle::open(
-            dir.path(),
-            node_id(2),
-            None,
-            Some(sync_db),
-            memory_options().with_database(database).with_sync_all(true),
-        )
-        .expect("graph store opens");
-        assert_eq!(graph.store_database().kind(), database);
+    fn persist_mode_of(graph: &GraphHandle) -> CraqlePersistMode {
+        let mode = |node: &CraqleNode| Ok(node.graph_store_persist_mode());
+        graph.inner.with_node(mode).expect("the store is open")
+    }
 
-        assert_eq!(
-            graph.inner.node.graph_store_persist_mode(),
-            CraqlePersistMode::SyncAll
-        );
-        graph
-            .flush_persistence()
-            .await
-            .expect("graph and document sync persistence flush");
+    // The store lives in the database of the node, which one flush syncs once. A closed store
+    // fails every call and leaves the database free for the next start.
+    #[tokio::test]
+    async fn closes_shared_database() {
+        for kind in DatabaseKind::DURABLE {
+            let dir = tempfile::tempdir().expect("node dir");
+            for _ in 0..2 {
+                let db = Database::open(*kind, dir.path(), OpenOptions::new()).expect("opens");
+                let options = memory_options().with_sync_all(true);
+                let port: Arc<dyn StoragePort> = Arc::new(Port(db.clone()));
+                let graph =
+                    GraphHandle::open(dir.path().join("craqle"), node_id(2), None, port, options)
+                        .expect("graph store opens");
+                assert_eq!(persist_mode_of(&graph), CraqlePersistMode::SyncAll);
+                let rows = db.keyspace("node", KeyspaceOptions::default());
+                rows.expect("rows open")
+                    .insert("key", "row")
+                    .expect("a row");
+                let before = db.sync_count();
+                graph.flush_persistence().await.expect("the store flushes");
+                assert_eq!(db.sync_count() - before, 1);
+                let names = db.keyspace_names().expect("names read");
+                assert!(
+                    names
+                        .iter()
+                        .all(|name| name == "node" || name.starts_with(GRAPH_SPACE_PREFIX))
+                );
+                assert!(!dir.path().join("craqle/store").exists());
+
+                graph.close().await.expect("the store closes");
+                assert_eq!(graph.graphs().await, Err(MetadataError::ChannelClosed));
+            }
+        }
     }
 }

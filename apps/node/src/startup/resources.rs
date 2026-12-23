@@ -213,14 +213,17 @@ pub(crate) async fn acquire(
     let storage_handle = open_storage(&settings)?;
     // Before an operation reads a row or a task starts, so no row of another layout loads.
     super::layout::check_layout(&storage_handle, &settings.storage_path).await?;
-    let old_sync = super::layout::old_sync_store(&settings).map_err(ResolveError::from)?;
+    let old_stores = super::layout::old_stores(&settings).map_err(ResolveError::from)?;
     // The node runtime always exists here; a missing one is a concrete startup
     // error, never a scheduler-less handle that only looks started.
     let task_handle = TaskHandle::try_new().map_err(std::io::Error::other)?;
-    if let Some(folder) = old_sync {
+    let unfinished = super::layout::merge_unfinished(&storage_handle);
+    if !old_stores.is_empty() || unfinished.map_err(ResolveError::from)? {
         let listener = TcpListener::bind(settings.ops_socket_addr).await?;
         let acquired = Acquired::new(storage_handle, task_handle);
-        return hold_start(listener, &folder, acquired, stop, on_drain).await;
+        let command = super::layout::merge_command(&settings);
+        let held = (&old_stores[..], &*command);
+        return hold_start(listener, held, acquired, stop, on_drain).await;
     }
     acquire_with_storage(
         settings,
@@ -233,18 +236,24 @@ pub(crate) async fn acquire(
     .await
 }
 
-/// Keeps a node up that must not start without the sync rows in `folder`, so that its health check
-/// tells why, until `stop`. Nothing but the ops server runs.
+/// Keeps a node up that must not start without the rows in `folders`, so that its health check
+/// tells why and its log names the `command` to run, until `stop`. Only the ops server runs.
 async fn hold_start(
     listener: TcpListener,
-    folder: &std::path::Path,
+    (folders, command): (&[std::path::PathBuf], &str),
     mut acquired: Acquired,
     stop: &tokio_util::sync::CancellationToken,
     on_drain: &mut impl FnMut(),
 ) -> Result<Option<NodeResources>, Box<dyn std::error::Error>> {
     let storage = acquired.storage_handle.clone();
-    storage.report_old_sync();
-    error!(event = "startup.old_sync_store", folder = %folder.display(), "{}", StorageFault::OldSyncStore);
+    storage.report_old_stores();
+    error!(
+        event = "startup.old_stores",
+        ?folders,
+        command,
+        "{}",
+        StorageFault::OldStores
+    );
     acquired.driver_ctx = Some(Arc::new(DriverContext::storage_only(storage)));
     let served = serve_health(listener, &mut acquired);
     if served.is_ok() {
@@ -549,10 +558,9 @@ async fn fill(
         &config.metadata_storage_path,
         config.node_id,
         Some(net_handle.document_sync_node()),
-        Some(net_handle.document_sync_database()),
+        acquired.storage_handle.clone(),
         GraphOptions::default()
             .with_search_storage(config.metadata_search_storage)
-            .with_database(config.database)
             .with_sync_all(config.fjall_persist_policy == FjallPersistPolicy::SyncAll),
     )?;
     acquired.graph_handle = Some(graph_handle.clone());

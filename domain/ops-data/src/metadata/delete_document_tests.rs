@@ -112,11 +112,39 @@ fn after_reads(
     config: Option<Value>,
     mapping: Option<Value>,
 ) -> DeleteTurn {
-    operation.first().unwrap();
+    begun(operation, record);
     operation
         .next(IoResult::Values(vec![encoded(record)]))
         .unwrap();
     operation.next(IoResult::Values(vec![config, mapping]))
+}
+
+/// Answers the read ahead of the transaction and the staged graph; the row is read next.
+fn begun(operation: &mut DeleteDocumentOperation, record: &MetadataRegistryRecord) {
+    let found = operation.first();
+    assert!(matches!(found, Ok(Next::Call(IoCall::Child(_)))));
+    let stage = MetadataEffect::StageGraphs {
+        changes: vec![MetadataEffect::DeleteGraph {
+            graph_iri: record.graph_iri.clone(),
+        }],
+        records: Vec::new(),
+    };
+    let stage = IoCall::from(Effect::Metadata(stage));
+    let turn = operation.next(IoResult::Values(vec![encoded(record)]));
+    assert_eq!(turn, Ok(Next::Call(stage)));
+    let answer = MetadataEvent::GraphDeleted {
+        graph_iri: record.graph_iri.clone(),
+    };
+    let read = operation.next(staged(vec![answer]));
+    let key = metadata_registry_key(record.group_id, record.document_id);
+    let row = vec![(METADATA_INDEX_KEYSPACE, key)];
+    assert_eq!(read, Ok(Next::Call(IoCall::Read(row))));
+}
+
+fn staged(answers: Vec<MetadataEvent>) -> IoResult {
+    let txn_id = Ulid::from_parts(1, 1);
+    let event = MetadataEvent::GraphsStaged { txn_id, answers };
+    IoResult::Event(Box::new(Event::Metadata(event)))
 }
 
 fn written(turn: DeleteTurn) -> Rows {
@@ -142,20 +170,13 @@ fn outboxes(rows: &Rows) -> Vec<DocumentOutboxRecord> {
 
 #[test]
 fn delete_runs_ordered() {
-    // One transaction reads the row, the config and the mapping, writes, then deletes;
-    // the prune queue, graph prune and sync drain follow the commit.
+    // One transaction deletes the graph, reads the row, the config and the mapping, writes, then
+    // deletes; the prune queue and the sync drain follow the commit.
     let actor = actor();
     let record = record(&actor);
     let mut operation = operation(&actor, &record);
     assert_eq!(operation.transaction(), TransactionMode::Write);
-    let key = metadata_registry_key(record.group_id, record.document_id);
-    assert_eq!(
-        operation.first(),
-        Ok(Next::Call(IoCall::Read(vec![(
-            METADATA_INDEX_KEYSPACE,
-            key
-        )])))
-    );
+    begun(&mut operation, &record);
     let reads = vec![
         (
             REALM_CONFIG_KEYSPACE,
@@ -185,20 +206,48 @@ fn delete_runs_ordered() {
         operation.next(IoResult::Done),
         Ok(Next::Call(IoCall::Delete(registry_delete_entries(&record))))
     );
-    let prune = MetadataEffect::DeleteGraph {
-        graph_iri: record.graph_iri.clone(),
-    };
     assert_eq!(
         operation.next(IoResult::Done),
         Ok(Next::Then {
             output: (),
             calls: vec![
                 IoCall::Effect(Box::new(schedule_prune_drain())),
-                metadata_call(prune),
                 IoCall::Effect(Box::new(schedule_drain_effect())),
             ],
         })
     );
+}
+
+// A graph that could not be staged does not keep its document. Its prune follows the commit.
+#[test]
+fn unstaged_graph_pruned() {
+    let actor = actor();
+    let stored = record(&actor);
+    let refused = |error| MetadataEvent::Error {
+        graph_iri: None,
+        error,
+    };
+    let backend = refused(MetadataError::Backend("busy".to_string()));
+    let missing = IoResult::Event(Box::new(Event::Metadata(refused(
+        MetadataError::HandleMissing,
+    ))));
+    for answer in [missing, staged(vec![backend])] {
+        let mut operation = operation(&actor, &stored);
+        operation.first().unwrap();
+        let row = || IoResult::Values(vec![encoded(&stored)]);
+        operation.next(row()).unwrap();
+        operation.next(answer).unwrap();
+        operation.next(row()).unwrap();
+        written(operation.next(IoResult::Values(vec![None, None])));
+        operation.next(IoResult::Done).unwrap();
+        let Ok(Next::Then { calls, .. }) = operation.next(IoResult::Done) else {
+            panic!("the delete commits");
+        };
+        let graph_iri = stored.graph_iri.clone();
+        let prune = metadata_call(MetadataEffect::DeleteGraph { graph_iri });
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[1], prune);
+    }
 }
 
 #[test]
@@ -311,14 +360,20 @@ fn fence_rejects_delete() {
 
 #[test]
 fn missing_row_fails() {
+    // Before the transaction, and in it when another delete came between.
     let actor = actor();
     let stored = record(&actor);
-    let mut operation = operation(&actor, &stored);
-    operation.first().unwrap();
-    assert_eq!(
-        operation.next(IoResult::Values(vec![None])),
-        Err(DeleteDocumentError::DocumentNotFound)
-    );
+    for begins in [false, true] {
+        let mut operation = operation(&actor, &stored);
+        match begins {
+            true => begun(&mut operation, &stored),
+            false => drop(operation.first().unwrap()),
+        }
+        assert_eq!(
+            operation.next(IoResult::Values(vec![None])),
+            Err(DeleteDocumentError::DocumentNotFound)
+        );
+    }
 }
 
 // The PID tombstone is part of the delete: a crash after the commit must not leave a

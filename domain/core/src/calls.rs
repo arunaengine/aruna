@@ -20,6 +20,7 @@ use crate::events::{
     BlobEvent, Event, GroupEvent, GroupResult, NetEvent, StagingSourceEvent, StorageEvent,
 };
 use crate::keyspaces::USAGE_STATS_KEYSPACE;
+use crate::metadata::{MetadataEffect, MetadataEvent};
 use crate::operation::{
     AfterConflict, HoldScope, Operation, SubOperation, TransactionMode, boxed_retry,
     boxed_suboperation,
@@ -679,7 +680,26 @@ impl<P: Operation> CallRun<P> {
         None
     }
 
+    /// The refusal of staged graph changes the run could not take over: their transaction has to
+    /// be the one of a `Write` run that has none yet.
+    fn misplaced_stage(&self, call: &IoCall) -> Option<IoError> {
+        let misplaced = match call {
+            IoCall::Effect(effect) => {
+                let begins = self.mode == TransactionMode::Write && self.txn_id.is_none();
+                let alone = !matches!(self.state, State::Waiting(Wait::Window));
+                stages_graphs(effect) && !(begins && alone)
+            }
+            IoCall::Group(group) => group.members.iter().any(stages_graphs),
+            _ => false,
+        };
+        let expected = "staged graph changes ahead of all storage calls of a write transaction";
+        misplaced.then(|| unexpected(expected, "MetadataEffect::StageGraphs"))
+    }
+
     fn request(&mut self, mut call: IoCall) -> Effects {
+        if let Some(error) = self.misplaced_stage(&call) {
+            return self.fail_io(error);
+        }
         if let Some(error) = self.unprotected(&mut call) {
             return self.fail_io(error);
         }
@@ -706,7 +726,9 @@ impl<P: Operation> CallRun<P> {
         self.state = State::Waiting(Wait::Window);
         let mut turn = self.operation.next(IoResult::Group(event));
         if let Ok(Next::Call(call)) = &mut turn
-            && let Some(error) = self.unprotected(call)
+            && let Some(error) = self
+                .misplaced_stage(call)
+                .or_else(|| self.unprotected(call))
         {
             return self.fail_io(error);
         }
@@ -956,6 +978,9 @@ impl<P: Operation> CallRun<P> {
 impl<P: Operation> CallRun<P> {
     /// Hands the answer to the operation, or fails when the event does not answer the call.
     fn deliver(&mut self, wait: Wait, event: Event) -> Effects {
+        if let Event::Metadata(MetadataEvent::GraphsStaged { txn_id, .. }) = &event {
+            self.txn_id = Some(*txn_id);
+        }
         match answer(wait, event) {
             Ok(result) => {
                 let turn = self.operation.next(result);
@@ -1072,6 +1097,10 @@ impl RowAccess {
             changes: alone && !reads,
         }
     }
+}
+
+fn stages_graphs(effect: &Effect) -> bool {
+    matches!(effect, Effect::Metadata(MetadataEffect::StageGraphs { .. }))
 }
 
 fn reads_rows(storage: &StorageEffect) -> bool {

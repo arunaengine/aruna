@@ -59,9 +59,9 @@ impl StorageHandle {
         self.metrics.fault_at(Instant::now())
     }
 
-    /// Fails the health of a node that found the sync database of an earlier release.
-    pub fn report_old_sync(&self) {
-        self.metrics.old_sync.store(true, Ordering::Relaxed);
+    /// Fails the health of a node that found databases of an earlier release beside its own.
+    pub fn report_old_stores(&self) {
+        self.metrics.old_stores.store(true, Ordering::Relaxed);
     }
 
     /// Closes the write path before the final sync. Every mutating effect that
