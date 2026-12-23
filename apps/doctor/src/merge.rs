@@ -1,6 +1,5 @@
-//! Brings the document sync rows and the metadata graphs that an earlier release kept in databases
-//! of their own into the database of a stopped node. A stop at any point leaves the old databases
-//! usable or the node database complete, and another run finishes.
+//! Brings the old document sync and metadata databases of a stopped node into its own. A stop
+//! leaves them usable or the node database complete, and another run finishes.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -554,8 +553,6 @@ fn step(_name: &'static str) {
 }
 
 #[cfg(test)]
-#[path = "merge_peer_tests.rs"]
 mod peer_tests;
 #[cfg(test)]
-#[path = "merge_tests.rs"]
 mod tests;

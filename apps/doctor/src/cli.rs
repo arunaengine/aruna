@@ -147,10 +147,9 @@ pub enum Commands {
         #[arg(long)]
         craqle_path: Option<PathBuf>,
     },
-    /// Bring the databases an earlier release kept beside that of a stopped node, its document
-    /// sync rows and its metadata graphs, into the database of the node. Compares every row, then
-    /// switches in one step and moves the old folders aside. After a stop, run it again. Refuses
-    /// while the node runs.
+    /// Bring the document sync and metadata databases of an earlier release into that of a stopped
+    /// node. Compares every row, then switches in one step and moves the old folders aside. After
+    /// a stop, run it again.
     MergeDatabases {
         /// Folder of the stopped node (`DATABASE_DIR`).
         #[arg(long)]
