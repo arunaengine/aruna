@@ -792,3 +792,432 @@ impl CountFiles {
     }
 }
 
+/// Stores new limits in one transaction that reads the link, the bucket and the storage again.
+#[derive(Clone, Debug, PartialEq)]
+struct StoreLimits {
+    link: BackendImport,
+    limits: BucketLimits,
+    /// The files of the link's provider bucket, unless they were counted before.
+    counts: Option<BucketCounters>,
+    written: bool,
+}
+
+impl Operation for StoreLimits {
+    type Output = ();
+    type Error = ImportRuleError;
+
+    fn first(&mut self) -> Turn<()> {
+        let (group_id, bucket) = (self.link.group_id, self.link.bucket.as_str());
+        Ok(Next::Call(IoCall::Read(vec![
+            (BUCKET_OVERFLOW_KEYSPACE, overflow_key(group_id, bucket)),
+            (BACKEND_IMPORT_KEYSPACE, self.link.key()),
+            (S3_BUCKET_KEYSPACE, bucket.as_bytes().to_vec().into()),
+            (STORAGE_BACKEND_KEYSPACE, backend_key(self.link.backend_id)),
+            group_fence_key(group_id),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<()> {
+        if self.written {
+            result.done()?;
+            return Ok(Next::Done(()));
+        }
+        self.written = true;
+        self.write(values::<5>(result)?)
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+}
+
+impl StoreLimits {
+    fn write(&self, [row, rule, bucket, storage, fence]: [Option<Value>; 5]) -> Turn<()> {
+        check_group_write(fence.as_deref())?;
+        let (group_id, open) = (self.link.group_id, self.link.import_id);
+        let rule = rule.as_deref().map(BackendImport::from_bytes).transpose()?;
+        let linked = rule.is_some_and(|rule| links_whole(&rule, &self.link.bucket));
+        let bucket = bucket.as_deref().map(BucketInfo::from_bytes).transpose()?;
+        let owned = bucket.is_some_and(|info| info.group_id == group_id);
+        let row = overflow_row(row)?;
+        let current = row.as_ref().is_none_or(|row| row.open == open);
+        // Limits cleared meanwhile ended the counting, so the stored count may lack files.
+        let counted = self.counts.is_some() || row.is_some_and(|row| row.limits.is_some());
+        if !(linked && owned && current && counted) {
+            return Err(ImportRuleError::Conflict(LINKS_CHANGED.to_string()));
+        }
+        open_storage(group_id, storage)?;
+        let row = BucketOverflow {
+            limits: Some(self.limits),
+            open,
+            failure: None,
+        };
+        let mut writes = vec![overflow_write(group_id, &self.link.bucket, &row)?];
+        if let Some(counts) = self.counts {
+            writes.push((
+                IMPORT_COUNT_KEYSPACE,
+                count_key(open),
+                counts.to_bytes()?.into(),
+            ));
+        }
+        Ok(Next::Call(IoCall::Write(writes)))
+    }
+}
+
+/// Clears the limits in one transaction. The row of a bucket with several provider buckets
+/// stays, as it names the one that takes new files.
+#[derive(Clone, Debug, PartialEq)]
+struct ClearLimits {
+    group_id: GroupId,
+    bucket: String,
+    step: ClearStep,
+    row: Option<BucketOverflow>,
+    pages: PrefixPages,
+    links: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClearStep {
+    Row,
+    Rules,
+    Write,
+}
+
+impl Operation for ClearLimits {
+    type Output = ();
+    type Error = ImportRuleError;
+
+    fn first(&mut self) -> Turn<()> {
+        let key = overflow_key(self.group_id, &self.bucket);
+        let row = (BUCKET_OVERFLOW_KEYSPACE, key);
+        let reads = vec![row, group_fence_key(self.group_id)];
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<()> {
+        match self.step {
+            ClearStep::Row => {
+                let [row, fence] = values::<2>(result)?;
+                check_group_write(fence.as_deref())?;
+                self.row = overflow_row(row)?;
+                if self.row.is_none() {
+                    return Ok(Next::Done(()));
+                }
+                self.step = ClearStep::Rules;
+                Ok(Next::Call(self.pages.call()))
+            }
+            ClearStep::Rules => {
+                for (_, value) in self.pages.take(result)? {
+                    let rule = BackendImport::from_bytes(&value)?;
+                    self.links += usize::from(links_whole(&rule, &self.bucket));
+                }
+                match self.pages.done() {
+                    true => self.write(),
+                    false => Ok(Next::Call(self.pages.call())),
+                }
+            }
+            ClearStep::Write => {
+                result.done()?;
+                Ok(Next::Done(()))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+}
+
+impl ClearLimits {
+    fn new(group_id: GroupId, bucket: &str) -> Self {
+        Self {
+            group_id,
+            bucket: bucket.to_string(),
+            step: ClearStep::Row,
+            row: None,
+            pages: rule_pages(group_id),
+            links: 0,
+        }
+    }
+
+    fn write(&mut self) -> Turn<()> {
+        let row = self.row.take();
+        let open = row.ok_or(ImportRuleError::Unexpected("ClearLimits"))?.open;
+        self.step = ClearStep::Write;
+        if self.links <= 1 {
+            let key = overflow_key(self.group_id, &self.bucket);
+            return Ok(Next::Call(IoCall::Delete(vec![
+                (BUCKET_OVERFLOW_KEYSPACE, key),
+                (IMPORT_COUNT_KEYSPACE, count_key(open)),
+            ])));
+        }
+        let row = BucketOverflow {
+            limits: None,
+            open,
+            failure: None,
+        };
+        let write = overflow_write(self.group_id, &self.bucket, &row)?;
+        Ok(Next::Call(IoCall::Write(vec![write])))
+    }
+}
+
+/// Stores how an opening without a new provider bucket ended, only while the same provider
+/// bucket is open under limits.
+#[derive(Clone, Debug, PartialEq)]
+struct SettleOpening {
+    group_id: GroupId,
+    bucket: String,
+    open: Ulid,
+    outcome: Result<BucketCounters, OpenFailure>,
+    written: bool,
+}
+
+impl Operation for SettleOpening {
+    type Output = ();
+    type Error = ImportRuleError;
+
+    fn first(&mut self) -> Turn<()> {
+        let key = overflow_key(self.group_id, &self.bucket);
+        Ok(Next::Call(read_row(BUCKET_OVERFLOW_KEYSPACE, key)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<()> {
+        if self.written {
+            result.done()?;
+            return Ok(Next::Done(()));
+        }
+        self.written = true;
+        let Some(mut row) = open_row(result.value()?, self.open)? else {
+            return Ok(Next::Done(()));
+        };
+        let mut writes = Vec::new();
+        if let Ok(counts) = &self.outcome {
+            let value = counts.to_bytes()?.into();
+            writes.push((IMPORT_COUNT_KEYSPACE, count_key(self.open), value));
+        }
+        row.failure = self.outcome.clone().err();
+        writes.push(overflow_write(self.group_id, &self.bucket, &row)?);
+        Ok(Next::Call(IoCall::Write(writes)))
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+}
+
+/// The provider bucket that takes over from the full one of `open`.
+#[derive(Clone, Debug, PartialEq)]
+struct NextLink {
+    open: BackendImport,
+    /// The files the full provider bucket keeps.
+    counts: BucketCounters,
+    name: String,
+    /// Aruna created the provider bucket just now.
+    created: bool,
+    now: SystemTime,
+}
+
+/// Links the next provider bucket and sends new files there, in one transaction that reads all
+/// it decides on again. Outputs `false` when the bucket, its limits or the full link changed.
+#[derive(Debug, PartialEq)]
+struct LinkNext {
+    next: NextLink,
+    now_ms: u64,
+    entropy: u128,
+    step: LinkStep,
+    row: Option<BucketOverflow>,
+    /// The mapping rules of the full link, which the new one takes over.
+    mapping: Option<Value>,
+    /// The new rule, whose calls join this transaction.
+    create: Option<CreateImportOperation>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LinkStep {
+    Read,
+    Create,
+    Write,
+}
+
+impl Operation for LinkNext {
+    type Output = bool;
+    type Error = ImportRuleError;
+
+    fn first(&mut self) -> Turn<bool> {
+        let open = &self.next.open;
+        let key = overflow_key(open.group_id, &open.bucket);
+        Ok(Next::Call(IoCall::Read(vec![
+            (BUCKET_OVERFLOW_KEYSPACE, key),
+            (BACKEND_IMPORT_KEYSPACE, open.key()),
+            (IMPORT_DISCOVERY_KEYSPACE, open.key()),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<bool> {
+        match self.step {
+            LinkStep::Read => self.rows_read(values::<3>(result)?),
+            LinkStep::Create => {
+                let create = self.create.as_mut();
+                let create = create.ok_or(ImportRuleError::Unexpected("LinkNext"))?;
+                let turn = create.next(result)?;
+                self.created(turn)
+            }
+            LinkStep::Write => {
+                result.done()?;
+                Ok(Next::Done(true))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        if let Some(create) = self.create.as_mut() {
+            create.stamp(now_ms);
+        }
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.entropy = entropy;
+    }
+}
+
+impl LinkNext {
+    fn new(next: NextLink) -> Self {
+        Self {
+            next,
+            now_ms: 0,
+            entropy: 0,
+            step: LinkStep::Read,
+            row: None,
+            mapping: None,
+            create: None,
+        }
+    }
+
+    fn rows_read(&mut self, [row, rule, mapping]: [Option<Value>; 3]) -> Turn<bool> {
+        let row = open_row(row, self.next.open.import_id)?;
+        let full = |limits: BucketLimits| !limits.has_room(&self.next.counts);
+        let row = row.filter(|row| row.limits.is_some_and(full));
+        let rule = rule.as_deref().map(BackendImport::from_bytes).transpose()?;
+        let rule = rule.filter(|rule| links_whole(rule, &self.next.open.bucket));
+        let (Some(row), Some(rule)) = (row, rule) else {
+            return Ok(Next::Done(false));
+        };
+        (self.row, self.mapping) = (Some(row), mapping);
+        let input = CreateImportInput {
+            group_id: rule.group_id,
+            created_by: rule.created_by,
+            backend_id: rule.backend_id,
+            backend_prefix: format!("{}/", self.next.name),
+            bucket: rule.bucket,
+            key_prefix: String::new(),
+            schedule: rule.schedule,
+            write_backend_id: None,
+            write_prefix: None,
+            write_pattern: PLAIN_PATTERN.to_string(),
+            now: self.next.now,
+            move_existing: false,
+            import_roots: Default::default(),
+        };
+        let name = self.next.name.clone();
+        let mut create = CreateImportOperation::within(input)
+            .bucket_ready(rule.backend_id, name, self.next.created)
+            .further_link();
+        create.stamp(self.now_ms);
+        create.seed(self.entropy);
+        let turn = create.first()?;
+        self.create = Some(create);
+        self.step = LinkStep::Create;
+        self.created(turn)
+    }
+
+    /// Makes the calls of the new rule until it is written.
+    fn created(&mut self, turn: Next<BackendImport>) -> Turn<bool> {
+        match turn {
+            Next::Call(call) => Ok(Next::Call(call)),
+            Next::Wait => Ok(Next::Wait),
+            Next::Done(rule) | Next::Then { output: rule, .. } => self.write(rule),
+        }
+    }
+
+    fn write(&mut self, rule: BackendImport) -> Turn<bool> {
+        let row = self.row.take();
+        let row = BucketOverflow {
+            open: rule.import_id,
+            failure: None,
+            ..row.ok_or(ImportRuleError::Unexpected("LinkNext"))?
+        };
+        let full = count_key(self.next.open.import_id);
+        let counts = self.next.counts.to_bytes()?.into();
+        let mut writes = vec![
+            overflow_write(rule.group_id, &rule.bucket, &row)?,
+            (IMPORT_COUNT_KEYSPACE, full, counts),
+        ];
+        if let Some(mapping) = self.mapping.take() {
+            writes.push((IMPORT_DISCOVERY_KEYSPACE, rule.key(), mapping));
+        }
+        self.step = LinkStep::Write;
+        Ok(Next::Call(IoCall::Write(writes)))
+    }
+}
+
+/// Whether `rule` links `bucket` whole to a provider bucket.
+pub(super) fn links_whole(rule: &BackendImport, bucket: &str) -> bool {
+    rule.bucket == bucket && rule.mapped_bucket().is_some()
+}
+
+/// Whether the group is being deleted, so it needs no further provider bucket.
+fn group_ended(error: &GroupWriteError) -> bool {
+    matches!(error, GroupWriteError::Frozen | GroupWriteError::Deleted)
+}
+
+/// The storage of a link when Aruna can open further buckets there.
+fn open_storage(group_id: GroupId, value: Option<Value>) -> Result<GroupStorage, ImportRuleError> {
+    let storage = value.as_deref().map(GroupStorage::from_bytes).transpose()?;
+    let storage = storage.filter(|storage| storage.group_id == group_id && !storage.disabled);
+    match storage {
+        Some(storage) if storage.splits() => Ok(storage),
+        Some(_) => Err(ImportRuleError::Invalid(FIXED_BUCKET.to_string())),
+        None => Err(ImportRuleError::Invalid(NO_STORAGE.to_string())),
+    }
+}
+
+/// The overflow row while it has limits and names `open`.
+fn open_row(value: Option<Value>, open: Ulid) -> Result<Option<BucketOverflow>, ConversionError> {
+    let row = overflow_row(value)?;
+    Ok(row.filter(|row| row.open == open && row.limits.is_some()))
+}
+
+fn overflow_row(value: Option<Value>) -> Result<Option<BucketOverflow>, ConversionError> {
+    let row = value.as_deref().map(BucketOverflow::from_bytes);
+    row.transpose()
+}
+
+fn overflow_write(
+    group_id: GroupId,
+    bucket: &str,
+    row: &BucketOverflow,
+) -> Result<(&'static str, Key, Value), ConversionError> {
+    let key = overflow_key(group_id, bucket);
+    Ok((BUCKET_OVERFLOW_KEYSPACE, key, row.to_bytes()?.into()))
+}
+
+/// The stored counts of a provider bucket; one that took no file yet has none.
+fn counters(value: Option<Value>) -> Result<BucketCounters, ConversionError> {
+    let counts = value.as_deref().map(BucketCounters::from_bytes);
+    Ok(counts.transpose()?.unwrap_or_default())
+}
+
+/// The pages of a group's import rules, oldest first.
+fn rule_pages(group_id: GroupId) -> PrefixPages {
+    let prefix = group_id.to_bytes().to_vec();
+    PrefixPages::new(BACKEND_IMPORT_KEYSPACE, prefix, RULE_PAGE)
+}
+
+#[cfg(test)]
+#[path = "overflow_tests.rs"]
+mod tests;
