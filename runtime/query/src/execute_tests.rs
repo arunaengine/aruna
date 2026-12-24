@@ -644,3 +644,24 @@ async fn refuses_other_headers() {
         "{answer:?}"
     );
 }
+
+#[tokio::test]
+async fn keeps_decimal_digits() {
+    // The node reads the rows into general JSON values, whose fractions are 64-bit floats.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let text = "SELECT CAST('-12345678901234567890.12' AS DECIMAL(38,2)) AS large, \
+                CAST('12.50' AS DECIMAL(38,18)) AS small, \
+                make_array(CAST('0.1234567890123456' AS DECIMAL(38,20))) AS nested, \
+                CAST(NULL AS DECIMAL(38,2)) AS missing";
+
+    let (_, rows) = json_rows(&worker, text, Vec::new()).await;
+
+    let expected = serde_json::json!([{
+        "large": "-12345678901234567890.12",
+        "small": 12.5,
+        "nested": ["0.12345678901234560000"]
+    }]);
+    assert_eq!(rows, expected);
+}

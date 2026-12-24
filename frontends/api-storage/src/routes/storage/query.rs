@@ -126,7 +126,7 @@ pub struct InspectReport {
     /// Exact for Parquet; absent for formats that are not counted without a full read.
     pub row_count: Option<u64>,
     pub row_groups: Vec<RowGroupStats>,
-    /// Sample rows from `offset`, as JSON objects.
+    /// Sample rows from `offset`, as JSON objects; a decimal of more than 15 digits is text.
     #[schema(value_type = Vec<Object>)]
     pub rows: Vec<serde_json::Value>,
 }
@@ -398,7 +398,7 @@ pub struct SqlRequest {
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema, rmcp::schemars::JsonSchema)]
 pub struct SqlRows {
     pub columns: Vec<QueryColumn>,
-    /// The rows as JSON objects.
+    /// The rows as JSON objects; a decimal of more than 15 digits is text.
     #[schema(value_type = Vec<Object>)]
     #[schemars(with = "Vec<serde_json::Map<String, serde_json::Value>>")]
     pub rows: serde_json::Value,

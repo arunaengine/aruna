@@ -7,9 +7,13 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use aruna_core::query::{ColumnInfo, QueryError, QueryOutput, ResultFormat};
-use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::array::{Array, RecordBatch};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
+use datafusion::arrow::error::ArrowError;
+use datafusion::arrow::json::writer::{LineDelimited, NullableEncoder};
+use datafusion::arrow::json::{Encoder, EncoderFactory, EncoderOptions, WriterBuilder};
+use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::prelude::DataFrame;
 use futures::StreamExt;
 
@@ -105,7 +109,9 @@ pub(crate) fn columns(schema: &Schema) -> Vec<ColumnInfo> {
 /// One JSON object per row of `batch`.
 pub(crate) fn json_lines(batch: &RecordBatch) -> Result<Vec<Vec<u8>>, QueryError> {
     let mut buffer = Vec::new();
-    let mut writer = datafusion::arrow::json::LineDelimitedWriter::new(&mut buffer);
+    let mut writer = WriterBuilder::new()
+        .with_encoder_factory(Arc::new(DecimalEncoders))
+        .build::<_, LineDelimited>(&mut buffer);
     writer.write(batch).map_err(failed)?;
     writer.finish().map_err(failed)?;
     drop(writer);
@@ -151,6 +157,41 @@ pub(crate) async fn inline(frame: DataFrame, format: ResultFormat, cap: u64) -> 
         row_count,
         truncated,
     })
+}
+
+/// Has decimals written by `DecimalEncoder`, also those inside lists and structs.
+#[derive(Debug)]
+struct DecimalEncoders;
+
+impl EncoderFactory for DecimalEncoders {
+    fn make_default_encoder<'a>(
+        &self,
+        _field: &'a FieldRef,
+        array: &'a dyn Array,
+        _options: &'a EncoderOptions,
+    ) -> Result<Option<NullableEncoder<'a>>, ArrowError> {
+        if !array.data_type().is_decimal() {
+            return Ok(None);
+        }
+        let numbers = ArrayFormatter::try_new(array, &FormatOptions::new())?;
+        let encoder = Box::new(DecimalEncoder(numbers));
+        Ok(Some(NullableEncoder::new(encoder, array.nulls().cloned())))
+    }
+}
+
+/// Writes a decimal as a number, or as text when it has more digits than a 64-bit float keeps:
+/// readers of JSON parse a number into such a float and would change its last digits.
+struct DecimalEncoder<'a>(ArrayFormatter<'a>);
+
+impl Encoder for DecimalEncoder<'_> {
+    fn encode(&mut self, index: usize, out: &mut Vec<u8>) {
+        let number = self.0.value(index).to_string();
+        let digits = number.trim_matches(['-', '0', '.']).bytes();
+        match digits.filter(u8::is_ascii_digit).count() > f64::DIGITS as usize {
+            true => out.extend(format!("\"{number}\"").into_bytes()),
+            false => out.extend(number.into_bytes()),
+        }
+    }
 }
 
 /// The bytes a format writer produced since they were last taken.
