@@ -5,8 +5,8 @@
 
 use super::check_form;
 use super::compare::{
-    AUTHOR, Entry, Finding, Form, KindSum, Line, NEWEST, NodeLine, Place, SETTLE_PLACEMENT,
-    ShardSum, Weight, short,
+    AUTHOR, Entry, Finding, Form, GRAPH_STATES, KindSum, Line, NEWEST, NodeLine, Place,
+    SETTLE_PLACEMENT, ShardSum, Weight, short,
 };
 use super::kinds::{Kind, kind_of};
 use super::rows::{OldNode, RowError, decode};
@@ -56,7 +56,7 @@ use blake3::Hasher;
 use byteview::ByteView;
 use commonstorage::backup::BackupError;
 use commonstorage::{Database, OpenOptions, Readable, Snapshot};
-use craqle::{Dot, VectorClock};
+use craqle::{Dot, GraphReplicaSnapshot, VectorClock};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::borrow::Cow;
@@ -610,9 +610,12 @@ impl Check {
                 ("record", encoded(&record)?)
             }
             names::EVENT_LOG_KEYSPACE => {
-                let (revision, content) = read_event(self.node.form(), key, value)?;
+                let (revision, content, state) = read_event(self.node.form(), key, value)?;
                 let held = self.document(document);
                 held.count("events", &revision.1.to_bytes(), &content);
+                if let Some(state) = state {
+                    held.count(GRAPH_STATES, &revision.1.to_bytes(), &state);
+                }
                 held.newest = held.newest.max(Some(revision));
                 return Ok(());
             }
@@ -1297,9 +1300,12 @@ impl Held {
     }
 }
 
-/// The time and id of an event and its content, which is the same for both forms: the new one gives
-/// the kinds of events other numbers.
-fn read_event(form: Form, key: &[u8], value: &[u8]) -> Result<((u64, Ulid), Vec<u8>), RowError> {
+/// The time and id of an event, its content and the state in it.
+type ReadEvent = ((u64, Ulid), Vec<u8>, Option<Vec<u8>>);
+
+/// The content of an event is the same for both forms: the new one gives the kinds of events other
+/// numbers. Only the new one has a state for each edit from before release 3.0.0-alpha.134.
+fn read_event(form: Form, key: &[u8], value: &[u8]) -> Result<ReadEvent, RowError> {
     type Head = (Ulid, MetadataRegistryRecord, UserId, NodeId);
     let (head, rest) = postcard::take_from_bytes::<Head>(value)?;
     let (number, payload) = rest.split_first().ok_or_else(too_short)?;
@@ -1324,11 +1330,16 @@ fn read_event(form: Form, key: &[u8], value: &[u8]) -> Result<((u64, Ulid), Vec<
         return Err(RowError::unreadable("its key names another event"));
     }
     let mut content = encoded(&(head, kind))?;
-    // The state in a checkpoint is compared as the graph itself.
-    if kind != "checkpoint" {
-        content.extend_from_slice(payload);
-    }
-    Ok((revision, content))
+    let state = match (kind, form) {
+        ("checkpoint", Form::New) => Some(read_state(payload)?),
+        // The old node has the graph itself to compare.
+        ("checkpoint", Form::Old) => None,
+        _ => {
+            content.extend_from_slice(payload);
+            None
+        }
+    };
+    Ok((revision, content, state))
 }
 
 /// Reads a row that the first step of the migration makes longer by `added` empty fields, if that
@@ -1376,6 +1387,21 @@ fn tell_ranges(numbers: BTreeSet<u32>) -> String {
         false => format!("{first}-{last}"),
     });
     ranges.collect::<Vec<_>>().join(" ")
+}
+
+/// An actor without a change only tells which node made the graph.
+fn drop_idle(clock: &mut VectorClock) {
+    clock.0.retain(|_, counter| *counter > 0);
+}
+
+/// The state of a graph in the `payload` of a checkpoint, as every equal holder makes it of an edit
+/// from before release 3.0.0-alpha.134, and the time of the edit.
+fn read_state(payload: &[u8]) -> Result<Vec<u8>, RowError> {
+    let mut state: (Option<GraphReplicaSnapshot>, u64) = decode(payload)?;
+    if let Some(state) = &mut state.0 {
+        drop_idle(&mut state.clock);
+    }
+    encoded(&state)
 }
 
 /// The dots of a quad: a list as postcard writes it, or `D` and 40 bytes for each dot.
