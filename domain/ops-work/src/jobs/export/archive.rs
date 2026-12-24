@@ -560,8 +560,10 @@ fn build_report(checkpoint: &ExportCheckpoint) -> Result<JsonValue, ExportFailur
 pub(super) fn add_report(document: &mut JsonValue) -> Result<(), ExportFailure> {
     let keywords = JsonLdKeywords::new(document);
     // An imported Aruna export still holds its report entity; the new one takes its place.
-    if let Some(graph) = keywords.graph_mut(document) {
-        graph.retain(|entity| !own_report(entity, &keywords));
+    if let Some(graph) = keywords.graph_mut(document)
+        && let Some(root_id) = report_root_id(graph, &keywords)
+    {
+        graph.retain(|entity| !own_report(entity, &keywords, &root_id));
     }
     let graph = keywords
         .graph(document)
@@ -679,13 +681,21 @@ pub(super) fn add_report(document: &mut JsonValue) -> Result<(), ExportFailure> 
     Ok(())
 }
 
-/// Whether an entity describes the report of an earlier export, as an import keeps it.
-fn own_report(entity: &JsonValue, keywords: &JsonLdKeywords) -> bool {
+/// Whether an entity is just what an earlier export wrote about this root, as an import keeps it.
+fn own_report(entity: &JsonValue, keywords: &JsonLdKeywords, root_id: &str) -> bool {
     let name = ["name", "schema:name", SCHEMA_NAME_IRI, NAME_HTTPS_IRI];
+    let about = ["about", "schema:about", SCHEMA_ABOUT_IRI, ABOUT_HTTPS_IRI];
     entity.as_object().is_some_and(|entity| {
-        (keywords.object_id(entity)).is_some_and(|(_, id)| id == "#aruna-export-report")
-            && (entity.iter())
-                .any(|(key, value)| keywords.expands_to(key, &name) && *value == REPORT_NAME)
+        entity.len() == 4
+            && entity.iter().all(|(key, value)| match key.as_str() {
+                "@type" => value == "CreativeWork" || value == "http://schema.org/CreativeWork",
+                key if keywords.is_id(key) => value == "#aruna-export-report",
+                key if keywords.expands_to(key, &name) => value == REPORT_NAME,
+                key if keywords.expands_to(key, &about) => {
+                    !value.is_array() && reference_id(value, keywords) == Some(root_id)
+                }
+                _ => false,
+            })
     })
 }
 

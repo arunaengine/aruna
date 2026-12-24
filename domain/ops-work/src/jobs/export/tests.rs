@@ -885,6 +885,7 @@ fn replaces_own_report() {
     add_report(&mut document).unwrap();
     let stored = BTreeMap::from([(REPORT_PATH.to_string(), content_id([1; 32]))]);
     rewrite_ids(&mut document, &stored);
+    document["@graph"][3]["@type"] = json!("CreativeWork");
 
     add_report(&mut document).unwrap();
 
@@ -893,9 +894,14 @@ fn replaces_own_report() {
     let named = |id: &str| graph.iter().filter(|entity| entity["@id"] == id).count();
     assert_eq!((named("#aruna-export-report"), named(REPORT_PATH)), (1, 1));
     assert_eq!(graph[0]["subjectOf"], report);
-    // A foreign entity under the reserved id is still refused.
-    let mut foreign = crate_document(&[report]);
-    assert!(add_report(&mut foreign).is_err());
+    // Any other entity under the reserved id is still refused, also a changed report.
+    let (mut other, mut changed) = (graph[4].clone(), graph[4].clone());
+    other["about"] = json!([{"@id": "./"}, {"@id": "https://example.org/other"}]);
+    changed["author"] = json!("Ada");
+    for entity in [report, other, changed] {
+        let mut foreign = crate_document(std::slice::from_ref(&entity));
+        assert!(add_report(&mut foreign).is_err(), "{entity}");
+    }
 }
 
 fn stored_file(hash: u8, location: &str) -> JsonValue {
