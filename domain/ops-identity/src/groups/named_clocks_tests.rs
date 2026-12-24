@@ -8,10 +8,13 @@ use std::path::Path;
 
 use aruna_core::admin_documents::{AdminDocumentClock, AdminDocumentTarget, KnownClocks};
 use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
+use aruna_core::operation::Operation;
+use aruna_core::reducer::AdminDocumentState;
+use aruna_core::storage_entries::reducer_state_entry;
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_runner::testing::task_context;
+use aruna_runner::testing::{task_context, write_entries};
 use aruna_storage::storage::memory::MemoryStorage;
 use ulid::Ulid;
 
@@ -132,6 +135,42 @@ async fn known(context: &DriverContext, case: &Case) -> [AdminDocumentClock; 3] 
     let rights = state_of(context, &AdminDocumentTarget::Realm { realm_id }).await;
     let group = state_of(context, &AdminDocumentTarget::Group { group_id }).await;
     [config.node_clock(), rights.clock, group.clock]
+}
+
+// The creation of an account by another node arrived after a caller had found none. It stays as it
+// is, and so does what a node took in of an account that is not there yet.
+#[tokio::test]
+async fn arrived_account_stays() {
+    let (base, first, case) = local_case().await;
+    let unwritten = copy_of(&base).await;
+    let made = service_account(&first, &case, "first");
+    let made = drive(made, &base).await.unwrap();
+    let context = copy_of(&base).await;
+    let again = service_account(&case.actor, &case, "first");
+    assert_eq!(drive(again, &context).await, Ok(made));
+    let install = CreateServiceOperation::new(CreateServiceConfig {
+        actor: case.actor.clone(),
+        auth_context: AuthContext::from(&case.actor),
+        group_id: case.group_id,
+        name: "first".to_string(),
+        user_id: account(&case),
+        install: Some(Ulid::from_parts(8, 8)),
+    });
+    let refused = drive(install, &context).await.unwrap_err();
+    assert!(CreateServiceOperation::is_conflict(&refused), "{refused}");
+    let rows = [&base, &context].map(|context| MemoryStorage::rows(&context.storage_handle));
+    assert!(rows[0] == rows[1], "nothing was written");
+
+    let user_id = account(&case);
+    let target = AdminDocumentTarget::User { user_id };
+    let mut state = AdminDocumentState::new(target.clone());
+    state.clock.advance(first.node_id, 3);
+    let state = vec![reducer_state_entry(&state).unwrap()];
+    write_entries(&unwritten.storage_handle, state).await;
+    let created = service_account(&case.actor, &case, "first");
+    drive(created, &unwritten).await.unwrap();
+    let clock = state_of(&unwritten, &target).await.clock;
+    assert_eq!(clock.sequence_for(&first.node_id), 3);
 }
 
 // Another node has heard that the author lost every role and that its node left the realm. The
