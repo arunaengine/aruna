@@ -476,6 +476,7 @@ fn quota_conflict_state(
             origin_node_id: origin,
             origin_seq: 1,
             observed: AdminDocumentClock::default(),
+            known_clocks: None,
             actor: actor(seed, realm_id),
             op: AdminDocumentOperation::ConfigQuotaSet { quota },
         };
@@ -534,6 +535,7 @@ fn materialized_quota_applied() {
             origin_node_id: iroh::SecretKey::from_bytes(&[1; 32]).public(),
             origin_seq: 1,
             observed: AdminDocumentClock::default(),
+            known_clocks: None,
             actor: actor(1, realm_id),
             op: AdminDocumentOperation::ConfigQuotaSet {
                 quota: quota.clone(),

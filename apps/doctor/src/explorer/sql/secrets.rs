@@ -83,6 +83,7 @@ const SECRET: &[&str] = &[
     names::SYNC_OUTBOX_KEYSPACE,
     names::APPLIED_SYNC_KEYSPACE,
     names::SYNC_QUARANTINE_KEYSPACE,
+    names::ADMIN_WAITING_KEYSPACE,
     names::USER_SESSION_KEYSPACE,
     names::USER_ACCESS_KEYSPACE,
     names::S3_SESSION_KEYSPACE,

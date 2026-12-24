@@ -6,11 +6,13 @@ use crate::error::CliError;
 use crate::explorer::ExplorerError;
 use crate::repair::node_layout::open_stopped;
 use aruna_core::compute::quota::JobReservationRecord;
+use aruna_core::document::DocumentEvent;
+use aruna_core::document_apply::waiting::WaitingEvent as AdminWaiting;
 use aruna_core::install_work::{WORK_ROW, WorkRow, WorkState, index_key};
 use aruna_core::keyspaces::{
-    ACTIVE_USER_KEYSPACE, ARTIFACT_TOMBSTONE_KEYSPACE, ATTEMPT_CONTROL_KEYSPACE,
-    COMPUTE_DEPARTURE_KEYSPACE, DEADLINE_INDEX_KEYSPACE, DEDUP_INDEX_KEYSPACE,
-    FAMILY_ALIAS_KEYSPACE, FAMILY_CONFLICT_KEYSPACE, FAMILY_OUTBOX_KEYSPACE,
+    ACTIVE_USER_KEYSPACE, ADMIN_WAITING_KEYSPACE, ARTIFACT_TOMBSTONE_KEYSPACE,
+    ATTEMPT_CONTROL_KEYSPACE, COMPUTE_DEPARTURE_KEYSPACE, DEADLINE_INDEX_KEYSPACE,
+    DEDUP_INDEX_KEYSPACE, FAMILY_ALIAS_KEYSPACE, FAMILY_CONFLICT_KEYSPACE, FAMILY_OUTBOX_KEYSPACE,
     FAMILY_PENDING_KEYSPACE, FAMILY_PROJECTION_KEYSPACE, FAMILY_RECORD_KEYSPACE,
     INPUT_PAGE_KEYSPACE, JOB_CLAIM_KEYSPACE, JOB_ENTRY_KEYSPACE, JOB_INDEX_KEYSPACE, JOB_KEYSPACE,
     JOB_RESERVATION_KEYSPACE, JOB_STATE_KEYSPACE, LAUNCH_RECORD_KEYSPACE, OUTPUT_RECORD_KEYSPACE,
@@ -113,6 +115,16 @@ pub struct JobRecords {
     pub discard: DiscardRows,
 }
 
+/// One change that waits; a row that does not decode has empty fields.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WaitingEvent {
+    pub document: String,
+    pub event_id: String,
+    pub origin_node_id: String,
+    pub number: u64,
+    pub waiting_ms: u64,
+}
+
 /// The discard state of this node and the reservations no job record holds.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DiscardRows {
@@ -181,7 +193,33 @@ pub(crate) fn build_report(database_path: &str, now_ms: u64) -> Result<Report, C
         sections: Vec::new(),
     };
     job_records(&database, &mut report)?;
+    waiting_events(&database, &mut report)?;
     Ok(report)
+}
+
+/// Adds the "Waiting admin events" section: changes that name an event this node never took in.
+fn waiting_events(database: &Database, report: &mut Report) -> Result<(), CliError> {
+    let mut waiting = Vec::new();
+    if let Some(keyspace) = database.existing_keyspace(ADMIN_WAITING_KEYSPACE)? {
+        for entry in database.snapshot().iter(&keyspace) {
+            let value = entry.value()?;
+            let Ok(row) = AdminWaiting::from_bytes(value.as_ref()) else {
+                waiting.push(WaitingEvent::default());
+                continue;
+            };
+            let DocumentEvent::AdminOperation { target, event, .. } = row.event else {
+                continue;
+            };
+            waiting.push(WaitingEvent {
+                document: format!("{target:?}"),
+                event_id: event.event_id.to_string(),
+                origin_node_id: event.origin_node_id.to_string(),
+                number: event.origin_seq,
+                waiting_ms: report.now_ms.saturating_sub(row.since_ms),
+            });
+        }
+    }
+    report.add("Waiting admin events", &waiting)
 }
 
 /// Adds the "Job records" section.

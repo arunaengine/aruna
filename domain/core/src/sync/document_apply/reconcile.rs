@@ -15,6 +15,7 @@ use super::overflow::{ReplayOverflowOperation, overflow_key};
 use super::quarantine::CursorEvidencePlan;
 use super::reads::dependency_available;
 use super::registry::Row;
+use super::waiting::{FindReadyPlan, ReadyEvents};
 use super::{ApplyError, Step, deferred_topics_key, invalid, plan_call, topic_cursor_key};
 use crate::calls::{IoCall, IoError, IoResult, Next};
 use crate::deferred_topics::{
@@ -33,6 +34,7 @@ use crate::operation::{HoldScope, Operation, TransactionMode};
 use crate::row_plan::{NeedsRows, PlanRows, PlanStop, Planned, RowPlan};
 use crate::rows::read_row;
 use crate::structs::identity::realm::RealmId;
+use crate::structs::placement::record::PlacementRef;
 use crate::structs::sync_quarantine::SyncRejection;
 use crate::types::{Key, Value};
 
@@ -78,6 +80,10 @@ pub struct ReconcileTopicsOperation {
     cursor_writes: Vec<(irokle::TopicId, Row)>,
     rejections: Vec<SyncRejection>,
     saved_deferred: Vec<u8>,
+    /// Whether waiting events may be ready, because the pass took in admin events since the last
+    /// search for them.
+    took_in: bool,
+    ready: ReadyEvents,
     /// The node whose drain runs the follow-ups of what the pass applies, when it queues them.
     followups: Option<FollowUpNode>,
     stage: Stage,
@@ -94,6 +100,10 @@ enum Stage {
     WritingEvidence(irokle::TopicId, BTreeSet<DocumentSyncDependency>),
     /// The events kept so far are being applied; more topics follow.
     ApplyingPart,
+    /// A page of the waiting events is searched for those that can be judged.
+    FindingReady,
+    /// The ready events of one topic are being applied.
+    Releasing(irokle::TopicId),
     SavingDeferred,
     ApplyingCreates,
     SavingUpdated,
@@ -113,6 +123,7 @@ impl Operation for ReconcileTopicsOperation {
 
     fn first(&mut self) -> PassNext {
         let plan = PendingWorkPlan {
+            realm_id: self.realm_id,
             topics: std::mem::take(&mut self.topics),
         };
         self.call(Stage::Planning, plan_call(plan))
@@ -193,6 +204,17 @@ impl Operation for ReconcileTopicsOperation {
                 }
                 self.next_topic()
             }
+            Stage::FindingReady => {
+                self.ready = result.child::<ReadyEvents, ApplyError>()??;
+                self.release_next()
+            }
+            Stage::Releasing(topic_id) => {
+                match result.child::<BatchOutcome, ApplyError>()? {
+                    Ok(outcome) => self.released(outcome),
+                    Err(error) => self.note_failure(topic_id, error)?,
+                }
+                self.release_next()
+            }
             Stage::SavingDeferred => {
                 result.done()?;
                 self.apply_creates()
@@ -230,9 +252,11 @@ impl Operation for ReconcileTopicsOperation {
 type PassNext = Result<Next<DocumentReconcileResult>, ApplyError>;
 
 impl ReconcileTopicsOperation {
+    /// A pass over no topics releases the waiting events that are ready by now.
     pub fn new(realm_id: RealmId, topics: Vec<irokle::TopicId>) -> Self {
         Self {
             realm_id,
+            took_in: topics.is_empty(),
             topics,
             reload_peers: false,
             bounded: false,
@@ -244,6 +268,7 @@ impl ReconcileTopicsOperation {
             cursor_writes: Vec::new(),
             rejections: Vec::new(),
             saved_deferred: Vec::new(),
+            ready: ReadyEvents::default(),
             followups: None,
             stage: Stage::Planning,
         }
@@ -286,11 +311,15 @@ impl ReconcileTopicsOperation {
 
     fn next_topic(&mut self) -> PassNext {
         if self.late_events.len() + self.pending_creates.len() >= PASS_EVENT_LIMIT {
+            // This part moves cursors, which must not pass events that others still wait for.
+            if self.took_in {
+                return self.find_ready(None);
+            }
             let call = self.batch_call()?;
             return self.call(Stage::ApplyingPart, call);
         }
         let Some(topic_id) = self.work.queue.pop_front() else {
-            return self.save_deferred();
+            return self.find_ready(None);
         };
         self.work.queued.remove(&topic_id);
         self.pending_creates
@@ -342,6 +371,7 @@ impl ReconcileTopicsOperation {
             .append(&mut outcome.graph_tombstones);
         self.pending_creates.append(&mut outcome.pending_creates);
         self.late_events.append(&mut outcome.late_events);
+        self.took_in |= outcome.took_in;
         if !outcome.cross_topic.is_empty() {
             remove_deferred_topic(&mut self.work.deferred, topic_id);
             for dependency in outcome.cross_topic {
@@ -358,7 +388,8 @@ impl ReconcileTopicsOperation {
         let write = (APPLIED_OPS_KEYSPACE, key, value);
         // The cursors of a pass move in its last commit. A pass that ends before repeats their
         // events, which every apply allows, and a slow disk syncs once instead of per topic.
-        let waits = outcome.deferred_creates || self.keeps_events(topic_id);
+        // Events that waited for this batch are not released yet, so its cursor stays until then.
+        let waits = outcome.deferred_creates || outcome.took_in || self.keeps_events(topic_id);
         if waits || outcome.rejections.is_empty() {
             self.rejections.append(&mut outcome.rejections);
             self.cursor_writes.push((topic_id, write));
@@ -377,13 +408,56 @@ impl ReconcileTopicsOperation {
     /// Keeps the cursor of a topic that failed and goes on, so one bad topic holds back no other.
     /// The pass reports the error at its end; failing storage ends it at once.
     fn topic_failed(&mut self, topic_id: irokle::TopicId, error: ApplyError) -> PassNext {
+        self.note_failure(topic_id, error)?;
+        self.next_topic()
+    }
+
+    fn note_failure(
+        &mut self,
+        topic_id: irokle::TopicId,
+        error: ApplyError,
+    ) -> Result<(), ApplyError> {
         if matches!(error, ApplyError::Storage(_)) {
             return Err(error);
         }
         warn!(%topic_id, %error, "A sync topic failed; it waits for the next pass");
         self.result.failed.get_or_insert(error);
         self.result.failed_topics.insert(topic_id);
-        self.next_topic()
+        Ok(())
+    }
+
+    /// Searches the waiting events behind `after`. Only an event taken in can make one ready, so a
+    /// pass without any goes on at once.
+    fn find_ready(&mut self, after: Option<Key>) -> PassNext {
+        if after.is_none() && !std::mem::take(&mut self.took_in) {
+            return self.save_deferred();
+        }
+        let plan = FindReadyPlan {
+            realm_id: self.realm_id,
+            after,
+        };
+        self.call(Stage::FindingReady, plan_call(plan))
+    }
+
+    /// Applies the ready events of the next topic, or searches on. The topics that waited for one of
+    /// them come first, and a search after released events starts from the first row again.
+    fn release_next(&mut self) -> PassNext {
+        if let Some((topic_id, events)) = self.ready.topics.pop_first() {
+            let apply = ApplyBatchOperation::new(topic_id, self.realm_id, events, Vec::new())
+                .queuing(self.followups)
+                .releasing();
+            return self.call(Stage::Releasing(topic_id), IoCall::child(apply));
+        }
+        match self.ready.after.take() {
+            Some(after) => self.find_ready(Some(after)),
+            None => self.next_topic(),
+        }
+    }
+
+    fn released(&mut self, mut outcome: BatchOutcome) {
+        self.took_in |= outcome.took_in;
+        self.result.targets.append(&mut outcome.applied_targets);
+        self.resume_topics(outcome.satisfied);
     }
 
     fn keeps_events(&self, topic_id: irokle::TopicId) -> bool {
@@ -408,12 +482,16 @@ impl ReconcileTopicsOperation {
         if self.unfinished.remove(&topic_id) {
             self.result.left.push(topic_id);
         }
+        self.resume_topics(satisfied);
+        self.next_topic()
+    }
+
+    fn resume_topics(&mut self, satisfied: BTreeSet<DocumentSyncDependency>) {
         for dependency in satisfied {
             for topic in self.work.deferred.remove(&dependency).unwrap_or_default() {
                 self.work.push(topic);
             }
         }
-        self.next_topic()
     }
 
     fn deferred_row(&self) -> Result<(Vec<u8>, IoCall), ApplyError> {
@@ -512,6 +590,7 @@ impl ReconcileTopicsOperation {
 /// restart does not wait for a new event to seed its queue again.
 #[derive(Clone, Debug, PartialEq)]
 struct PendingWorkPlan {
+    realm_id: RealmId,
     topics: Vec<irokle::TopicId>,
 }
 
@@ -531,7 +610,16 @@ impl RowPlan for PendingWorkPlan {
             stored,
             ..ReconcileWork::default()
         };
-        for topic_id in &self.topics {
+        // Changes of groups and users name events of the config and the realm roles, and wait less
+        // when those come first.
+        let realm_id = self.realm_id;
+        let first = [
+            DocumentTarget::RealmConfig { realm_id },
+            DocumentTarget::RealmAuthorization { realm_id },
+        ];
+        let first = first.map(|target| target.sync_topic_id(realm_id, &PlacementRef::NIL));
+        let first = first.iter().filter(|topic| self.topics.contains(topic));
+        for topic_id in first.chain(&self.topics) {
             work.push(*topic_id);
         }
         let mut satisfied = Vec::new();

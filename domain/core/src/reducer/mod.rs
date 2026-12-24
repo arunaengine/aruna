@@ -27,6 +27,7 @@ pub mod revocation;
 mod rights;
 mod snapshot;
 pub mod targets;
+mod whole;
 
 use paths::{GROUP_DELETED_PATH, USER_NAME_PATH, event_observes_dot};
 
@@ -96,6 +97,7 @@ impl AdminDocumentState {
             origin_node_id: actor.node_id,
             origin_seq: observed.sequence_for(&actor.node_id) + 1,
             observed,
+            known_clocks: None,
             actor: actor.clone(),
             op,
         };
@@ -117,6 +119,7 @@ impl AdminDocumentState {
             origin_node_id: actor.node_id,
             origin_seq: observed.sequence_for(&actor.node_id) + 1,
             observed,
+            known_clocks: None,
             actor: actor.clone(),
             op,
         };

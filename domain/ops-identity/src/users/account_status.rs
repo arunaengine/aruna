@@ -23,7 +23,7 @@ use thiserror::Error;
 
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
 use crate::auth::revoke_token::{RevokeTokenAdmission, RevokeTokenConfig, RevokeTokenOperation};
-use crate::users::update_user::{UpdateUserInput, UpdateUserOperation};
+use crate::users::update_user::{UpdateUserError, UpdateUserInput, UpdateUserOperation};
 
 pub const REALM_ADMIN_ROLE: &str = "realm_admin";
 
@@ -93,6 +93,7 @@ pub struct AccountStatusOperation {
     administrator: Option<bool>,
     /// The group owning a service account target, whose administrators may read its audit row.
     owner_group: Option<GroupId>,
+    check: Option<CheckPermissionsConfig>,
     guard: Option<aruna_core::plugin_installs::InstallGuard>,
     /// Marks a deactivation as the plugin install's own, not an administrator's.
     by_install: bool,
@@ -174,6 +175,7 @@ impl AccountStatusOperation {
             config,
             administrator: None,
             owner_group: None,
+            check: None,
             guard: None,
             by_install: false,
             now_ms: 0,
@@ -243,11 +245,13 @@ impl AccountStatusOperation {
             Some(group_id) => format!("/{realm_id}/g/{group_id}/admin"),
             None => format!("/{realm_id}/admin/config"),
         };
-        let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
+        let check = CheckPermissionsConfig {
             auth_context: self.config.auth_context.clone(),
             path,
             required_permission: Permission::WRITE,
-        });
+        };
+        self.check = Some(check.clone());
+        let check = CheckPermissionsOperation::new(check);
         let child = boxed_suboperation(check, |allowed| {
             Event::SubOperation(SubOperationEvent::AuthorizationResult { allowed })
         });
@@ -316,6 +320,7 @@ impl AccountStatusOperation {
             alias: None,
             subject: None,
         })
+        .checked(self.check.clone())
         .audited(self.audit_record())
         .guarded(self.guard);
         let child = boxed_suboperation(update, |result| {
@@ -368,7 +373,12 @@ impl AccountStatusOperation {
             Event::SubOperation(SubOperationEvent::UserUpdated { result })
                 if self.pending == Pending::Update =>
             {
-                result.map_err(AccountStatusError::Update)?;
+                // The right may be gone since the authorization.
+                let lost = UpdateUserError::Unauthorized.to_string();
+                result.map_err(|error| match error == lost {
+                    true => AccountStatusError::Unauthorized,
+                    false => AccountStatusError::Update(error),
+                })?;
                 Ok(Next::Done(()))
             }
             other => Err(AccountStatusError::UnexpectedEvent {
@@ -521,6 +531,28 @@ mod tests {
             realm_auth(&fixture, &[fixture.actor.user_id]),
         ));
         assert_eq!(refused, Err(AccountStatusError::Unauthorized));
+    }
+
+    // The right may be lost between the authorization and the write.
+    #[test]
+    fn lost_right_refused() {
+        let refusals = [
+            (
+                UpdateUserError::Unauthorized,
+                AccountStatusError::Unauthorized,
+            ),
+            (
+                UpdateUserError::UserNotFound,
+                AccountStatusError::Update(UpdateUserError::UserNotFound.to_string()),
+            ),
+        ];
+        for (error, expected) in refusals {
+            let mut operation = operation(&fixture(), true);
+            operation.pending = Pending::Update;
+            let result = Err(error.to_string());
+            let turn = operation.next(answer(SubOperationEvent::UserUpdated { result }));
+            assert_eq!(turn, Err(expected));
+        }
     }
 
     #[test]

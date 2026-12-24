@@ -12,6 +12,7 @@ use aruna_core::events::{Event, NetEvent};
 use aruna_core::handle::Handle;
 use aruna_core::keys::generate_signing_key;
 use aruna_core::reducer::AdminDocumentState;
+use aruna_core::storage_entries::reducer_state_entry;
 use aruna_core::structs::identity::auth::{Actor, TokenClaims};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::NodePlacementEntry;
@@ -25,6 +26,7 @@ use aruna_ops_identity::auth::revoke_token::{
     RevokeTokenAdmission, RevokeTokenConfig, RevokeTokenOperation,
 };
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::write_entries;
 use aruna_storage::storage::handle::StorageHandle;
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
@@ -301,6 +303,9 @@ async fn seed_sync_topic(
         },
         ulid::Ulid::generate(),
     )?;
+    // The sender has the event in its own state, as the outbox writes both at once.
+    let state = reducer_state_entry(&reducer_state)?;
+    write_entries(&nodes[1].context.storage_handle, vec![state]).await;
 
     match nodes[1]
         .net

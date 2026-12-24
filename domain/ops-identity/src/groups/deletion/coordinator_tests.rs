@@ -263,6 +263,7 @@ fn decision() -> AdminDocumentEvent {
         origin_node_id: plan.coordinator,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor: Actor {
             node_id: plan.coordinator,
             user_id: auth().user_id,

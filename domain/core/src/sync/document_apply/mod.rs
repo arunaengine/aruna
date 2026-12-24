@@ -3,16 +3,22 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 pub mod admin;
+#[cfg(test)]
+mod agreement_tests;
 pub mod batch;
 pub mod create;
 pub mod cursor;
 pub mod distribution;
+#[cfg(test)]
+mod event_rules;
 pub mod events;
 #[cfg(test)]
 mod fixtures;
 pub mod followups;
 pub mod links;
 pub mod overflow;
+#[cfg(test)]
+mod passes;
 #[cfg(test)]
 mod plan_tests;
 pub mod quarantine;
@@ -21,7 +27,9 @@ pub mod reconcile;
 pub mod registry;
 #[cfg(test)]
 mod rights_tests;
+pub mod stated;
 pub mod validate;
+pub mod waiting;
 
 use byteview::ByteView;
 use thiserror::Error;

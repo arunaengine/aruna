@@ -2,7 +2,6 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::node_to_peer;
 use super::*;
 use std::collections::BTreeSet;
 
@@ -438,7 +437,6 @@ async fn validate_rename(
     validate_admin_event(
         storage,
         topic_id,
-        ::irokle::actor_id_for(topic_id, node_to_peer(&actor.node_id)),
         &document_target,
         &event,
         realm_id,
@@ -529,7 +527,6 @@ async fn replicated_role_confined() {
     let document_target = DocumentTarget::GroupAuthorization { group_id };
     let placement = admin_test_placement();
     let topic_id = document_target.sync_topic_id(realm_id, &placement);
-    let actor_id = ::irokle::actor_id_for(topic_id, node_to_peer(&actor.node_id));
 
     let event = test_admin_event(
         Ulid::from_parts(213, 1),
@@ -544,7 +541,6 @@ async fn replicated_role_confined() {
     let outcome = validate_admin_event(
         &storage,
         topic_id,
-        actor_id,
         &document_target,
         &event,
         realm_id,
@@ -842,6 +838,7 @@ async fn user_operation_materializes() {
         origin_node_id: actor.node_id,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: Some(Default::default()),
         actor,
         op: AdminDocumentOperation::UserNameSet {
             name: "Alice Updated".to_string(),
@@ -898,6 +895,7 @@ async fn stale_user_recorded() {
         origin_node_id: actor.node_id,
         origin_seq: 2,
         observed: AdminDocumentClock::default(),
+        known_clocks: Some(Default::default()),
         actor: actor.clone(),
         op: AdminDocumentOperation::UserNameSet {
             name: "newer".to_string(),
@@ -909,6 +907,7 @@ async fn stale_user_recorded() {
         origin_node_id: actor.node_id,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: Some(Default::default()),
         actor,
         op: AdminDocumentOperation::UserNameSet {
             name: "older".to_string(),
@@ -956,6 +955,7 @@ async fn subject_add_indexes() {
         origin_node_id: actor.node_id,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: Some(Default::default()),
         actor,
         op: AdminDocumentOperation::SubjectIdAdded {
             subject_id: "subject-created".to_string(),
@@ -1034,6 +1034,7 @@ async fn subject_remove_cleans() {
         origin_node_id: actor.node_id,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: Some(Default::default()),
         actor,
         op: AdminDocumentOperation::SubjectIdRemoved {
             subject_id: "subject-removed".to_string(),
@@ -1225,6 +1226,7 @@ async fn hand_over_subject(
         origin_node_id: actor.node_id,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: Some(Default::default()),
         actor,
         op: AdminDocumentOperation::SubjectIdRemoved {
             subject_id: "subject-moved".to_string(),
@@ -1377,6 +1379,7 @@ async fn apply_with_claims(
         origin_node_id: actor.node_id,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: Some(Default::default()),
         actor,
         op,
     };

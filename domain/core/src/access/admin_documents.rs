@@ -25,7 +25,7 @@ use crate::types::{GroupId, RoleId};
 use crate::user::id::UserId;
 
 /// Domain separator for the origin signature over an administrative event.
-pub const DOCUMENT_EVENT_DOMAIN: &str = "aruna-admin-document-event-v1";
+pub const DOCUMENT_EVENT_DOMAIN: &str = "aruna-admin-document-event-v2";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdminDocumentOperation {
@@ -433,6 +433,18 @@ impl AdminDocumentClock {
     }
 }
 
+/// What the author of a change of rights, of a group or of a user had seen of the documents that
+/// decide about it. Every node judges the change by these clocks, whatever it knows itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownClocks {
+    /// The events of the realm config that added, changed or removed a node.
+    pub nodes: AdminDocumentClock,
+    /// The events of the realm roles.
+    pub rights: AdminDocumentClock,
+    /// The group that owns a changed service account, and its events.
+    pub group: Option<(GroupId, AdminDocumentClock)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct AdminDocumentDot {
     pub event_id: Ulid,
@@ -475,6 +487,16 @@ pub enum AdminDocumentTarget {
         realm_id: RealmId,
         set_id: Ulid,
     },
+}
+
+impl AdminDocumentTarget {
+    /// Whether other documents decide about a change of this one, so that it names their clocks.
+    pub fn names_clocks(&self) -> bool {
+        match self {
+            Self::Group { .. } | Self::Realm { .. } | Self::User { .. } => true,
+            Self::RealmConfig { .. } | Self::Distribution { .. } => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -532,6 +554,8 @@ pub struct AdminDocumentEvent {
     pub origin_node_id: NodeId,
     pub origin_seq: u64,
     pub observed: AdminDocumentClock,
+    /// `None` for the realm config and distribution sets: their own clock says all.
+    pub known_clocks: Option<KnownClocks>,
     pub actor: Actor,
     pub op: AdminDocumentOperation,
 }

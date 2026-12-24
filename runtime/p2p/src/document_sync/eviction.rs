@@ -157,8 +157,11 @@ fn replacement(
     topic_id: ::irokle::TopicId,
     event: DocumentEvent,
 ) -> Option<DocumentEvictedDocument> {
-    let whole_admin = !matches!(event, DocumentEvent::AdminOperation { .. })
-        && reduced_admin_target(event.target()).is_some();
+    let signed = matches!(
+        event,
+        DocumentEvent::AdminOperation { .. } | DocumentEvent::AdminState { .. }
+    );
+    let whole_admin = !signed && reduced_admin_target(event.target()).is_some();
     if whole_admin {
         warn!(%topic_id, target = ?event.target(), "Dropping evicted whole-document admin event");
         return None;
@@ -186,6 +189,9 @@ fn replacement(
         } => (target, DocumentOutboxEvent::Upsert { bytes, change }),
         DocumentEvent::Delete { target, change, .. } => {
             (target, DocumentOutboxEvent::Delete { change })
+        }
+        DocumentEvent::AdminState { target, state, .. } => {
+            (target, DocumentOutboxEvent::AdminState { state })
         }
     };
     Some(DocumentEvictedDocument {

@@ -552,7 +552,7 @@ async fn cleans_orphan_index() {
 #[tokio::test]
 async fn prunes_expired_revocations() {
     // Once the revoked token can no longer validate its entry is dropped,
-    // so the replicated set stays bounded and is not scanned forever.
+    // so the replicated set stays bounded and is not scanned forever. Its record still goes out.
     let (_dir, context, actor) = setup_realm().await;
     let stale = bearer_token_hash("stale-token");
     let fresh = bearer_token_hash("fresh-token");
@@ -573,7 +573,7 @@ async fn prunes_expired_revocations() {
     assert!(!document.token_revoked(&stale, 3_000));
     assert!(document.token_revoked(&fresh, 3_000));
     assert_eq!(index_values(&context, &actor).await.len(), 1);
-    assert_eq!(token_records(&context, &actor).await.len(), 1);
+    assert_eq!(token_records(&context, &actor).await.len(), 2);
 
     let read = drive(GetConfigOperation::new(actor.realm_id), &context)
         .await

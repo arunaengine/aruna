@@ -8,8 +8,9 @@ use irokle::TopicId;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
-use crate::admin_documents::{AdminDocumentEvent, AdminDocumentOperation};
+use crate::admin_documents::{AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget};
 use crate::document::DocumentTarget;
+use crate::reducer::AdminDocumentState;
 use crate::structs::identity::realm::RealmId;
 use crate::types::GroupId;
 
@@ -65,6 +66,30 @@ pub fn satisfied_dependencies(
         _ => {}
     }
     dependencies
+}
+
+/// The dependencies the whole state of an admin document satisfies.
+pub fn stated_dependencies(state: &AdminDocumentState) -> Vec<DocumentSyncDependency> {
+    match state.target {
+        AdminDocumentTarget::RealmConfig { realm_id } => {
+            let strategies = state.materialized_strategies().into_keys();
+            let strategies =
+                strategies.map(|strategy_id| DocumentSyncDependency::PlacementStrategy {
+                    realm_id,
+                    strategy_id,
+                });
+            std::iter::once(DocumentSyncDependency::RealmConfig(realm_id))
+                .chain(strategies)
+                .collect()
+        }
+        AdminDocumentTarget::Realm { realm_id } => {
+            vec![DocumentSyncDependency::RealmAuthorization(realm_id)]
+        }
+        AdminDocumentTarget::Group { group_id } => {
+            vec![DocumentSyncDependency::GroupAuthorization(group_id)]
+        }
+        AdminDocumentTarget::User { .. } | AdminDocumentTarget::Distribution { .. } => Vec::new(),
+    }
 }
 
 pub fn register_deferred_topic(

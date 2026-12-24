@@ -23,6 +23,7 @@ use super::registry::{
     DocumentLifecyclePlan, GraphLifecyclePlan, PidMappingPlan, PolicyDocumentPlan, Row,
 };
 use super::{ApplyError, PlacementOutcome};
+use crate::admin_documents::{AdminDocumentOperation, AdminDocumentTarget, KnownClocks};
 use crate::calls::{IoCall, IoResult, Next};
 use crate::config_authority::AdminEventValidation;
 use crate::deferred_topics::DocumentSyncDependency;
@@ -31,7 +32,7 @@ use crate::document::{
     DocumentReconcileResult, DocumentSyncRevision, DocumentTarget, order_counter_key,
     order_entry_key,
 };
-use crate::effects::{Effect, StorageEffect};
+use crate::effects::{Effect, IterStart, StorageEffect};
 use crate::events::{Event, StorageEvent};
 use crate::id::NodeId;
 use crate::keyspaces::{
@@ -53,7 +54,7 @@ use crate::structs::execution::job::identity::JobId;
 use crate::structs::identity::group_delete::{
     GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord,
 };
-use crate::structs::identity::realm::RealmConfigDocument;
+use crate::structs::identity::realm::{RealmConfigDocument, RealmId};
 use crate::structs::persistent_id::{
     PersistentIdMapping, PersistentIdRevision, persistent_id_change, persistent_id_key,
     persistent_id_target,
@@ -102,16 +103,24 @@ fn scan_answer(effect: Effect, stored: &Stored) -> IoResult {
     let Effect::Storage(StorageEffect::Iter {
         key_space,
         prefix,
+        start,
         limit,
         ..
     }) = effect
     else {
         panic!("a plan asked for other I/O: {effect:?}");
     };
+    let after = |key: &Key| match &start {
+        Some(IterStart::After(start)) => key > start,
+        Some(IterStart::At(start)) => key >= start,
+        None => true,
+        Some(other) => panic!("a plan scans forward, not from {other:?}"),
+    };
     let values = stored
         .iter()
         .filter(|((space, key), _)| {
             *space == key_space
+                && after(key)
                 && prefix
                     .as_ref()
                     .is_none_or(|prefix| key.starts_with(prefix.as_ref()))
@@ -1308,7 +1317,7 @@ fn check_refuses_topic() {
     let mut plan = check_plan(single_event(1));
     plan.topic_id = irokle::TopicId::from_bytes([9; 32]);
     let (validation, _) = run(plan, &nothing()).output();
-    assert!(matches!(validation, AdminEventValidation::Rejected(_)));
+    assert!(matches!(validation, AdminEventValidation::Invalid(_)));
 }
 
 #[test]
@@ -1318,7 +1327,41 @@ fn check_refuses_signature() {
     let (validation, _) = run(plan, &nothing()).output();
     assert_eq!(
         validation,
-        AdminEventValidation::Rejected("admin event is not signed by its origin node".to_string())
+        AdminEventValidation::Invalid("admin event is not signed by its origin node".to_string())
+    );
+}
+
+// A change of a group names its realm and what it is judged by, or it counts nowhere.
+#[test]
+fn check_needs_clocks() {
+    let group_id = Ulid::from_parts(5, 5);
+    let target = DocumentTarget::GroupAuthorization { group_id };
+    let verdict = |known_clocks: Option<KnownClocks>, realm_id: RealmId| {
+        let mut event = single_event(1);
+        event.target = AdminDocumentTarget::Group { group_id };
+        event.op = AdminDocumentOperation::DisplayNameSet {
+            display_name: "group".to_string(),
+        };
+        event.known_clocks = known_clocks;
+        (event.actor.realm_id, event.actor.user_id) = (realm_id, UserId::nil(realm_id));
+        let mut plan = check_plan(event);
+        plan.target = target.clone();
+        plan.placement.shard = 1;
+        plan.placement.strategy_id = Ulid::from_parts(4, 4);
+        plan.topic_id = target.sync_topic_id(realm(), &plan.placement);
+        let bytes = plan.event.signing_bytes(&plan.placement).unwrap();
+        plan.signature = iroh::SecretKey::from_bytes(&[2; 32]).sign(&bytes);
+        run(plan, &nothing()).output().0
+    };
+    let named = Some(KnownClocks::default());
+    let unnamed = "admin event does not name what its target is judged by".to_string();
+    let unnamed = AdminEventValidation::Rejected(unnamed);
+    assert_eq!(verdict(None, realm()), unnamed);
+    assert_ne!(verdict(named.clone(), realm()), unnamed);
+    let elsewhere = "admin event belongs to another realm".to_string();
+    assert_eq!(
+        verdict(named, RealmId::from_bytes([9; 32])),
+        AdminEventValidation::Invalid(elsewhere)
     );
 }
 

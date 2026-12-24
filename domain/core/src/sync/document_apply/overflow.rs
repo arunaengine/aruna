@@ -266,7 +266,7 @@ impl ReplayOverflowOperation {
                 sweep.next = next;
                 sweep.events = events
                     .into_iter()
-                    .filter_map(|(event, actor)| replay_event(event, actor))
+                    .filter_map(|(event, _)| replay_event(event))
                     .collect();
                 self.next_event()
             }
@@ -281,12 +281,12 @@ impl ReplayOverflowOperation {
         };
         let plan = ValidateAdminPlan {
             topic_id: sweep.topic_id,
-            actor_id: item.actor,
             target: item.target.clone(),
             event: item.event.clone(),
             realm_id,
             placement: item.placement,
             signature: item.signature,
+            ahead: Default::default(),
             cache: sweep.snapshot.clone(),
         };
         sweep.current = Some(item);
@@ -355,7 +355,6 @@ pub fn overflow_key(topic_id: irokle::TopicId) -> ByteView {
 /// One distribution snapshot of a replayed page.
 #[derive(Debug, Clone, PartialEq)]
 struct ReplayEvent {
-    actor: irokle::ActorId,
     target: DocumentTarget,
     event: AdminDocumentEvent,
     placement: PlacementRef,
@@ -401,7 +400,7 @@ fn delete_rows(keys: Vec<Key>) -> IoCall {
     )
 }
 
-fn replay_event(event: DocumentEvent, actor: irokle::ActorId) -> Option<ReplayEvent> {
+fn replay_event(event: DocumentEvent) -> Option<ReplayEvent> {
     let DocumentEvent::AdminOperation {
         target,
         event,
@@ -412,7 +411,6 @@ fn replay_event(event: DocumentEvent, actor: irokle::ActorId) -> Option<ReplayEv
         return None;
     };
     matches!(event.target, AdminDocumentTarget::Distribution { .. }).then(|| ReplayEvent {
-        actor,
         target,
         event: *event,
         placement,

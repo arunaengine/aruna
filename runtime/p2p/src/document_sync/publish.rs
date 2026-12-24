@@ -386,7 +386,9 @@ impl DocumentSyncService {
             | DocumentSyncPublish::Delete { target, change, .. } => {
                 Some(self.lock_place(target.sync_topic_id(self.realm_id, &change.placement)))
             }
-            DocumentSyncPublish::AdminOperation { .. } => None,
+            DocumentSyncPublish::AdminOperation { .. } | DocumentSyncPublish::AdminState { .. } => {
+                None
+            }
         };
         let locks: Option<Vec<usize>> = match count {
             1 => None,
@@ -486,6 +488,16 @@ impl DocumentSyncService {
                 target,
                 change,
             },
+            DocumentSyncPublish::AdminState {
+                target,
+                state,
+                placement,
+                ..
+            } => DocumentEvent::AdminState {
+                target,
+                state,
+                placement,
+            },
             DocumentSyncPublish::AdminOperation {
                 target,
                 event,
@@ -533,10 +545,12 @@ impl DocumentSyncService {
             }
         };
         let author = match &event {
-            DocumentEvent::AdminOperation { event, .. } => event.origin_node_id,
+            DocumentEvent::AdminOperation { event, .. } => Some(event.origin_node_id),
             DocumentEvent::Upsert { change, .. } | DocumentEvent::Delete { change, .. } => {
-                change.current.actor
+                Some(change.current.actor)
             }
+            // The realm signs a state, so none counts as applied like an own event.
+            DocumentEvent::AdminState { .. } => None,
         };
         let topic_id = (event.target()).sync_topic_id(self.realm_id, &event.placement());
         let encoded = event_key(topic_id, &event).and_then(|key| {
@@ -556,7 +570,7 @@ impl DocumentSyncService {
             // publish onto a genesis-less shard defers the outbox record.
             may_create_topic: !event.target().uses_shard_topic(),
             expected,
-            relayed: node_to_peer(&author) != self.node.peer_id(),
+            relayed: author.is_none_or(|author| node_to_peer(&author) != self.node.peer_id()),
             row: row.map(|row| (row, event.placement())),
             event: encoded,
         }

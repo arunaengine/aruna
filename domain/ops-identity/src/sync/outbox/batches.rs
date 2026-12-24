@@ -229,6 +229,12 @@ pub fn publish_from_outbox(
             allow_genesis,
             origin_signature,
         },
+        DocumentOutboxEvent::AdminState { state } => DocumentSyncPublish::AdminState {
+            target,
+            state,
+            placement,
+            allow_genesis,
+        },
     }
 }
 

@@ -6,7 +6,9 @@ use super::{
     MergeError, MergeOutcome, MergeState, MergeUsersConfig, MergeUsersOperation, Phase, plan,
 };
 use crate::auth::revoke_token::RevokeTokenError;
-use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget};
+use aruna_core::admin_documents::{
+    AdminDocumentClock, AdminDocumentOperation, AdminDocumentTarget, KnownClocks,
+};
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
 use aruna_core::events::{Event, SubOperationEvent};
@@ -611,6 +613,22 @@ fn merge_moves_everything() {
         policies: Vec::new(),
     };
     let realm_bytes: Option<Value> = Some(realm.to_bytes(&actor(a)).unwrap().into());
+    let mut config_state =
+        AdminDocumentState::new(AdminDocumentTarget::RealmConfig { realm_id: REALM });
+    let node_id = node();
+    let kind = RealmNodeKind::Management;
+    for op in [
+        AdminDocumentOperation::ConfigNodeEnsured { node_id, kind },
+        AdminDocumentOperation::MergeCoordinatorSet { node_id },
+    ] {
+        let event_id = Ulid::generate();
+        config_state
+            .apply_operation(&actor(a), op, event_id)
+            .unwrap();
+    }
+    let mut realm_state = AdminDocumentState::new(AdminDocumentTarget::Realm { realm_id: REALM });
+    realm_state.clock.advance(node_id, 7);
+    let stored = |state| Some(reducer_state_entry(state).unwrap().2);
 
     let mut operation = MergeUsersOperation::new(config(a, b));
     operation.first().unwrap();
@@ -632,9 +650,9 @@ fn merge_moves_everything() {
         None,
         None,
         realm_bytes,
-        pin(Some(node())),
+        stored(&config_state),
         None,
-        None,
+        stored(&realm_state),
     ]));
     assert!(matches!(
         scan,
@@ -715,8 +733,8 @@ fn merge_moves_everything() {
         .and_then(|node| node.kind.owner());
     assert_eq!(owner, Some(a));
 
-    // The group grant is authored by B, so peers check that B held the role.
-    let grant = rows
+    // Every change but that of the config names what this node knew before the merge.
+    let events: Vec<_> = rows
         .iter()
         .filter(|(space, _, _)| *space == SYNC_OUTBOX_KEYSPACE)
         .filter_map(|(_, _, value)| postcard::from_bytes::<DocumentOutboxRecord>(value).ok())
@@ -724,6 +742,20 @@ fn merge_moves_everything() {
             DocumentOutboxEvent::AdminOperation { event, .. } => Some(*event),
             _ => None,
         })
+        .collect();
+    let known = KnownClocks {
+        nodes: AdminDocumentClock::default().with_observed(node(), 1),
+        rights: realm_state.clock.clone(),
+        group: None,
+    };
+    for event in &events {
+        let named = event.target.names_clocks().then(|| known.clone());
+        assert_eq!(event.known_clocks, named, "{:?}", event.target);
+    }
+
+    // The group grant is authored by B, so peers check that B held the role.
+    let grant = events
+        .iter()
         .find(|event| {
             matches!(event.op, AdminDocumentOperation::GroupAssignmentAdded { user_id, .. } if user_id == a)
         })

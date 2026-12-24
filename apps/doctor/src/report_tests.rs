@@ -256,6 +256,71 @@ fn reports_known_rows() {
     assert_eq!(report.plugins.not_notified, 1);
 }
 
+// A change that waits for another one is listed with its document, its origin and its age.
+#[test]
+fn reports_waiting_events() {
+    use aruna_core::admin_documents::{
+        AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+        KnownClocks,
+    };
+    use aruna_core::document::{DocumentEvent, DocumentTarget};
+    use aruna_core::document_apply::waiting::{WaitingEvent, waiting_key};
+    use aruna_core::keyspaces::ADMIN_WAITING_KEYSPACE;
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::placement::record::PlacementRef;
+    use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let event = AdminDocumentEvent {
+        event_id: Ulid::from_parts(1, 1),
+        target: AdminDocumentTarget::User { user_id: user() },
+        origin_node_id: node(),
+        origin_seq: 4,
+        observed: AdminDocumentClock::default().with_observed(node(), 3),
+        known_clocks: Some(KnownClocks::default()),
+        actor: Actor {
+            node_id: node(),
+            user_id: user(),
+            realm_id: realm(),
+        },
+        op: AdminDocumentOperation::UserNameSet {
+            name: "Anna".to_string(),
+        },
+    };
+    let key = waiting_key(&event);
+    let row = WaitingEvent {
+        identity: SyncQuarantineIdentity {
+            topic: irokle::TopicId::from_bytes([1; 32]),
+            actor: irokle::ActorId::from_bytes([2; 32]),
+            actor_seq: 1,
+            position: 0,
+        },
+        event: DocumentEvent::AdminOperation {
+            target: DocumentTarget::User { user_id: user() },
+            event: Box::new(event),
+            placement: PlacementRef::NIL,
+            origin_signature: iroh::Signature::from_bytes(&[0; 64]),
+        },
+        since_ms: NOW_MS - 7_000,
+    };
+    let db = open_database(&path);
+    let rows = db.keyspace(ADMIN_WAITING_KEYSPACE, KeyspaceOptions::default());
+    let mut txn = db.transaction().unwrap();
+    txn.insert(rows.unwrap(), key.to_vec(), row.to_bytes().unwrap());
+    txn.commit().unwrap();
+    drop(db);
+
+    let report = build_report(path.to_str().unwrap(), NOW_MS).unwrap();
+    assert_eq!(report.sections[1].heading, "Waiting admin events");
+    let content = report.sections[1].content.clone();
+    let waiting: Vec<super::WaitingEvent> = serde_json::from_value(content).unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert!(waiting[0].document.contains("User"));
+    assert_eq!(waiting[0].origin_node_id, node().to_string());
+    assert_eq!((waiting[0].number, waiting[0].waiting_ms), (4, 7_000));
+}
+
 #[test]
 fn creates_no_keyspace() {
     let temp = tempdir().unwrap();

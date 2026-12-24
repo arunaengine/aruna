@@ -65,11 +65,12 @@ fn change(
     for role in auth_doc.roles.values_mut() {
         role.assigned_users.extend(admins.iter().copied());
     }
-    assert!(matches!(operation.first(), Ok(Next::Call(IoCall::Read(reads))) if reads.len() == 3));
+    assert!(matches!(operation.first(), Ok(Next::Call(IoCall::Read(reads))) if reads.len() == 4));
     let value = |bytes: Vec<u8>| Some(Value::from(bytes));
     let rows = vec![
         value(realm_config.to_bytes(&actor).unwrap()),
         value(auth_doc.to_bytes(&actor).unwrap()),
+        None,
         None,
     ];
     let turn = operation.next(IoResult::Values(rows));

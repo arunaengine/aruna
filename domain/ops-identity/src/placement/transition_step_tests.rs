@@ -736,6 +736,7 @@ fn concurrent_maps_coalesce() {
                 origin_node_id: origin,
                 origin_seq: 1,
                 observed: AdminDocumentClock::default(),
+                known_clocks: None,
                 actor: actor(realm_id, origin),
                 op: AdminDocumentOperation::CandidateMapPublished { map },
             })

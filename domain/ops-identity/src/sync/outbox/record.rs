@@ -71,7 +71,7 @@ pub fn revocation_index_key(record: &DocumentOutboxRecord) -> Option<Key> {
         .then(|| outbox_key(record))
 }
 
-/// `admin_placement` is only consulted for `AdminOperation` records (which carry
+/// `admin_placement` is only consulted for the records of admin documents (which carry
 /// no envelope change); `Upsert`/`Delete` always take their ref from the event's
 /// change so the record and its envelope can never diverge.
 pub fn new_identified_record(
@@ -88,7 +88,9 @@ pub fn new_identified_record(
         DocumentOutboxEvent::Upsert { change, .. } | DocumentOutboxEvent::Delete { change } => {
             change.placement
         }
-        DocumentOutboxEvent::AdminOperation { .. } => admin_placement,
+        DocumentOutboxEvent::AdminOperation { .. } | DocumentOutboxEvent::AdminState { .. } => {
+            admin_placement
+        }
     };
     DocumentOutboxRecord {
         outbox_id,

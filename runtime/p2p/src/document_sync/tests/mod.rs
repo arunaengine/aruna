@@ -13,6 +13,7 @@ use aruna_clock::{unix_timestamp_millis, unix_timestamp_secs};
 use aruna_core::admin_checks::{has_write_permission, revocation_origin_known};
 use aruna_core::admin_documents::{
     AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+    KnownClocks,
 };
 use aruna_core::auth::{MAX_TOKEN_LIFETIME, REVOCATION_GRACE_SECS, valid_revocation_expiry};
 use aruna_core::config_authority::{AdminEventValidation, validate_config_authority};
@@ -28,6 +29,7 @@ use aruna_core::document_apply::admin::AdminOperationPlan;
 use aruna_core::document_apply::{deferred_topics_key, topic_cursor_key};
 use aruna_core::errors::StorageError;
 use aruna_core::events::Event;
+use aruna_core::id_mint::named_id;
 use aruna_core::keyspaces::{
     APPLIED_OPS_KEYSPACE, AUTH_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE, DOCUMENT_STATE_KEYSPACE,
     EVENT_LOG_KEYSPACE, GROUP_KEYSPACE, ID_MAPPING_KEYSPACE, OWNER_INDEX_KEYSPACE,
@@ -96,6 +98,7 @@ mod fanout;
 mod federated;
 mod git;
 mod group_targets;
+mod joining;
 mod lifecycle;
 mod links;
 mod packed_events;
@@ -480,14 +483,19 @@ async fn deferred_admin_retries() {
     let admin_user_id = UserId::local(Ulid::from_parts(1_625, 1), realm_id);
     let bootstrap_actor = test_actor(68, UserId::nil(realm_id), realm_id);
     let admin_actor = test_actor(68, admin_user_id, realm_id);
-    let role_id = Ulid::from_parts(1_626, 1);
+    let role_id = named_id(realm_id.as_bytes(), "realm_admin");
     let auth_target = DocumentTarget::RealmAuthorization { realm_id };
     let auth_topic = auth_target.sync_topic_id(realm_id, &PlacementRef::NIL);
     let config_target = DocumentTarget::RealmConfig { realm_id };
     let config_topic = config_target.sync_topic_id(realm_id, &PlacementRef::NIL);
     assert_ne!(auth_topic, config_topic);
 
-    let role = test_admin_event(
+    // Every change names the config event that made this node a member.
+    let known = KnownClocks {
+        nodes: AdminDocumentClock::default().with_observed(bootstrap_actor.node_id, 1),
+        ..KnownClocks::default()
+    };
+    let mut role = test_admin_event(
         Ulid::from_parts(1_627, 1),
         AdminDocumentTarget::Realm { realm_id },
         &bootstrap_actor,
@@ -501,6 +509,7 @@ async fn deferred_admin_retries() {
             ),
         },
     );
+    role.known_clocks = Some(known.clone());
     let mut assignment = test_admin_event(
         Ulid::from_parts(1_628, 1),
         AdminDocumentTarget::Realm { realm_id },
@@ -512,6 +521,7 @@ async fn deferred_admin_retries() {
         },
     );
     assignment.observed.advance(admin_actor.node_id, 1);
+    assignment.known_clocks = Some(known.clone());
     let ensure = test_admin_event(
         Ulid::from_parts(1_629, 1),
         AdminDocumentTarget::RealmConfig { realm_id },
@@ -564,55 +574,28 @@ async fn deferred_admin_retries() {
     service
         .reconcile_document_topics([auth_topic])
         .await
-        .expect("realm authorization reconciliation defers the assignment");
-    let auth_before_config = read_realm_auth(&storage, realm_id).await;
-    assert!(
-        auth_before_config
-            .roles
-            .get(&role_id)
-            .expect("bootstrap role exists")
-            .assigned_users
-            .is_empty(),
-        "the assignment must wait for realm configuration"
-    );
-    let deferred_cursor = read_test_cursor(&storage, auth_topic)
+        .expect("the role and its assignment wait for the realm config");
+    let role_key = auth_target.storage_key();
+    let stored = read_storage_value(&storage, AUTH_KEYSPACE, role_key).await;
+    assert!(stored.is_none(), "nothing counts without the realm config");
+    let waiting_cursor = read_test_cursor(&storage, auth_topic)
         .await
-        .unwrap_or_default();
+        .expect("the topic goes on behind waiting events");
     let auth_clock = service
         .node()
         .storage()
         .actor_clock(&auth_topic)
         .expect("auth topic clock");
-    assert!(!deferred_cursor.dominates(&auth_clock));
-    let deferred_topics: BTreeMap<DocumentSyncDependency, BTreeSet<::irokle::TopicId>> =
-        postcard::from_bytes(
-            &read_storage_value(&storage, APPLIED_OPS_KEYSPACE, deferred_topics_key())
-                .await
-                .expect("deferred topic registry is persisted"),
-        )
-        .expect("deferred topic registry decodes");
-    assert_eq!(
-        deferred_topics
-            .get(&DocumentSyncDependency::RealmConfig(realm_id))
-            .and_then(|topics| topics.get(&auth_topic)),
-        Some(&auth_topic)
-    );
-    assert!(
-        service
-            .document_topic_ids()
-            .expect("document topics list")
-            .contains(&auth_topic),
-        "deferred auth topic must remain discoverable"
-    );
+    assert!(waiting_cursor.dominates(&auth_clock));
 
     let result = service
         .reconcile_document_topics([config_topic])
         .await
-        .expect("realm config reconciliation retries deferred admin topics");
+        .expect("realm config reconciliation releases what waits");
     assert!(result.targets.contains(&config_target));
     assert!(
         result.targets.contains(&auth_target),
-        "realm authorization target was not retried: {:?}",
+        "realm authorization target was not released: {:?}",
         result.targets
     );
     let auth = read_realm_auth(&storage, realm_id).await;
@@ -622,12 +605,8 @@ async fn deferred_admin_retries() {
             .expect("realm admin role exists")
             .assigned_users
             .contains(&admin_user_id),
-        "the deferred assignment must apply after realm configuration"
+        "the waiting assignment must apply after realm configuration"
     );
-    let applied_cursor = read_test_cursor(&storage, auth_topic)
-        .await
-        .expect("applied cursor is stored");
-    assert!(applied_cursor.dominates(&auth_clock));
 
     let group_id = Ulid::from_parts(1_631, 1);
     let group_target = DocumentTarget::GroupAuthorization { group_id };
@@ -655,7 +634,8 @@ async fn deferred_admin_retries() {
         },
     );
     group_role.observed.advance(admin_actor.node_id, 1);
-    let group_create = test_admin_event(
+    group_role.known_clocks = Some(known.clone());
+    let mut group_create = test_admin_event(
         Ulid::from_parts(1_634, 1),
         AdminDocumentTarget::Group { group_id },
         &admin_actor,
@@ -666,6 +646,7 @@ async fn deferred_admin_retries() {
             owner: admin_user_id,
         },
     );
+    group_create.known_clocks = Some(known);
     assert!(matches!(
         service
             .publish_documents(

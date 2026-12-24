@@ -2,10 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::node_to_peer;
 use super::*;
 use aruna_core::effects::StorageEffect;
-use aruna_core::id::NodeId;
 use byteview::ByteView;
 use std::collections::BTreeSet;
 
@@ -759,7 +757,7 @@ async fn cutoff_marks_due() {
     );
 
     let owner = UserId::local(Ulid::from_parts(1_644, 1), realm_id);
-    let cutoff = test_admin_event(
+    let mut cutoff = test_admin_event(
         Ulid::from_parts(1_645, 1),
         target,
         &actor,
@@ -770,6 +768,7 @@ async fn cutoff_marks_due() {
             token_owner: owner,
         },
     );
+    cutoff.observed.advance(actor.node_id, 2);
     apply_admin_operation(&storage, document_target.clone(), cutoff.clone())
         .await
         .expect("user cutoff applies");
@@ -988,23 +987,21 @@ async fn replicated_revocation_applies() {
     let token_hash = aruna_core::auth::bearer_token_hash("replicated-token");
     let expires_at = unix_timestamp_secs() + 600;
     for (index, seq) in [(1_632u64, 3u64), (1_633, 4)] {
-        apply_admin_operation(
-            &storage,
-            document_target.clone(),
-            test_admin_event(
-                Ulid::from_parts(index, 1),
-                target.clone(),
-                &actor,
-                seq,
-                AdminDocumentOperation::ConfigTokenRevoked {
-                    token_hash: token_hash.clone(),
-                    expires_at,
-                    token_owner: actor.user_id,
-                },
-            ),
-        )
-        .await
-        .expect("revocation replicates and applies");
+        let mut revocation = test_admin_event(
+            Ulid::from_parts(index, 1),
+            target.clone(),
+            &actor,
+            seq,
+            AdminDocumentOperation::ConfigTokenRevoked {
+                token_hash: token_hash.clone(),
+                expires_at,
+                token_owner: actor.user_id,
+            },
+        );
+        revocation.observed.advance(actor.node_id, seq - 1);
+        apply_admin_operation(&storage, document_target.clone(), revocation)
+            .await
+            .expect("revocation replicates and applies");
     }
 
     let config = stored_realm_config(&storage, realm_id).await;
@@ -1052,13 +1049,11 @@ async fn accepts_onboarded_origin() {
             token_owner,
         },
     );
-    let publisher = ::irokle::actor_id_for(topic, node_to_peer(&attacker.node_id));
 
     assert_eq!(
         validate_admin_event(
             &storage,
             topic,
-            publisher,
             &config_target,
             &event,
             realm_id,
@@ -1088,7 +1083,6 @@ async fn accepts_onboarded_origin() {
         validate_admin_event(
             &storage,
             topic,
-            publisher,
             &config_target,
             &event,
             realm_id,
@@ -1124,7 +1118,6 @@ async fn accepts_onboarded_origin() {
         validate_admin_event(
             &storage,
             topic,
-            publisher,
             &config_target,
             &long_event,
             realm_id,
@@ -1165,7 +1158,6 @@ async fn accepts_onboarded_origin() {
         validate_admin_event(
             &storage,
             topic,
-            publisher,
             &config_target,
             &user_event,
             realm_id,
@@ -1187,8 +1179,8 @@ async fn accepts_onboarded_origin() {
     ));
 }
 
-/// Fixture for the relay tests: a realm with one Server origin, one Server
-/// relay, and one User device, plus a group-create event from the origin.
+/// Fixture for the relay tests: a realm with a Server origin, a Server relay and a User device,
+/// plus a group-create event from the origin.
 struct RelayFixture {
     storage: StorageHandle,
     realm_id: RealmId,
@@ -1198,7 +1190,6 @@ struct RelayFixture {
     placement: PlacementRef,
     origin: Actor,
     relay: NodeId,
-    device: NodeId,
 }
 
 async fn relay_fixture(dir: &TempDir) -> RelayFixture {
@@ -1257,15 +1248,13 @@ async fn relay_fixture(dir: &TempDir) -> RelayFixture {
         placement,
         origin,
         relay,
-        device,
     }
 }
 
-async fn validate_relayed(fixture: &RelayFixture, publisher: NodeId) -> AdminEventValidation {
+async fn validate_relayed(fixture: &RelayFixture) -> AdminEventValidation {
     validate_admin_event(
         &fixture.storage,
         fixture.topic,
-        ::irokle::actor_id_for(fixture.topic, node_to_peer(&publisher)),
         &fixture.target,
         &fixture.event,
         fixture.realm_id,
@@ -1279,15 +1268,11 @@ async fn validate_relayed(fixture: &RelayFixture, publisher: NodeId) -> AdminEve
 
 #[tokio::test]
 async fn relay_preserves_origin() {
-    // A Server that is not the origin may carry the origin-signed envelope.
+    // Whoever carries the origin-signed envelope, only its origin is judged.
     let dir = tempfile::tempdir().expect("temp dir");
     let fixture = relay_fixture(&dir).await;
     assert_eq!(
-        validate_relayed(&fixture, fixture.origin.node_id).await,
-        AdminEventValidation::Accepted
-    );
-    assert_eq!(
-        validate_relayed(&fixture, fixture.relay).await,
+        validate_relayed(&fixture).await,
         AdminEventValidation::Accepted
     );
 }
@@ -1361,17 +1346,6 @@ async fn relayed_event_applies() {
 }
 
 #[tokio::test]
-async fn rejects_user_relay() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let fixture = relay_fixture(&dir).await;
-    assert!(matches!(
-        validate_relayed(&fixture, fixture.device).await,
-        AdminEventValidation::Rejected(reason)
-            if reason == "relayed admin event publisher is not a realm relay node"
-    ));
-}
-
-#[tokio::test]
 async fn rejects_user_origin() {
     // A device never publishes a realm administrative event, relayed or not.
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1385,9 +1359,9 @@ async fn rejects_user_origin() {
         fixture.event.op.clone(),
     );
     assert!(matches!(
-        validate_relayed(&fixture, fixture.relay).await,
+        validate_relayed(&fixture).await,
         AdminEventValidation::Rejected(reason)
-            if reason == "group admin event origin is not a publisher-capable realm node"
+            if reason == "group admin event origin was no publisher-capable realm node"
     ));
 }
 
@@ -1403,7 +1377,6 @@ async fn rejects_forged_relay() {
         validate_admin_event(
             &fixture.storage,
             fixture.topic,
-            ::irokle::actor_id_for(fixture.topic, node_to_peer(&fixture.relay)),
             &fixture.target,
             &forged,
             fixture.realm_id,
@@ -1413,7 +1386,7 @@ async fn rejects_forged_relay() {
         )
         .await
         .expect("validation runs"),
-        AdminEventValidation::Rejected(reason)
+        AdminEventValidation::Invalid(reason)
             if reason == "admin event is not signed by its origin node"
     ));
 }
@@ -1432,7 +1405,6 @@ async fn rejects_reshard_relay() {
         validate_admin_event(
             &fixture.storage,
             fixture.target.sync_topic_id(fixture.realm_id, &elsewhere),
-            ::irokle::actor_id_for(fixture.topic, node_to_peer(&fixture.relay)),
             &fixture.target,
             &fixture.event,
             fixture.realm_id,
@@ -1442,7 +1414,7 @@ async fn rejects_reshard_relay() {
         )
         .await
         .expect("validation runs"),
-        AdminEventValidation::Rejected(reason)
+        AdminEventValidation::Invalid(reason)
             if reason == "admin event is not signed by its origin node"
     ));
 }
@@ -1518,7 +1490,6 @@ async fn caps_flooding_origin() {
         validate_admin_event(
             &storage,
             topic,
-            ::irokle::actor_id_for(topic, node_to_peer(&flooder.node_id)),
             &config_target,
             &flood_event,
             realm_id,
@@ -1547,7 +1518,6 @@ async fn caps_flooding_origin() {
         validate_admin_event(
             &storage,
             topic,
-            ::irokle::actor_id_for(topic, node_to_peer(&neighbour.node_id)),
             &config_target,
             &neighbour_event,
             realm_id,
@@ -1614,6 +1584,7 @@ fn accepts_historical_origin() {
         origin_node_id: origin.node_id,
         origin_seq: 2,
         observed: AdminDocumentClock::default().with_observed(origin.node_id, 1),
+        known_clocks: None,
         actor: origin,
         op: AdminDocumentOperation::ConfigTokenRevoked {
             token_hash: aruna_core::auth::bearer_token_hash("historical-token"),
@@ -1684,23 +1655,21 @@ async fn replicated_revocation_compacts() {
         (1_642u64, 3u64, expired.clone(), now - 1),
         (1_643, 4, live.clone(), now + 600),
     ] {
-        apply_admin_operation(
-            &storage,
-            document_target.clone(),
-            test_admin_event(
-                Ulid::from_parts(index, 1),
-                target.clone(),
-                &actor,
-                seq,
-                AdminDocumentOperation::ConfigTokenRevoked {
-                    token_hash,
-                    expires_at,
-                    token_owner: actor.user_id,
-                },
-            ),
-        )
-        .await
-        .expect("revocation replicates and applies");
+        let mut revocation = test_admin_event(
+            Ulid::from_parts(index, 1),
+            target.clone(),
+            &actor,
+            seq,
+            AdminDocumentOperation::ConfigTokenRevoked {
+                token_hash,
+                expires_at,
+                token_owner: actor.user_id,
+            },
+        );
+        revocation.observed.advance(actor.node_id, seq - 1);
+        apply_admin_operation(&storage, document_target.clone(), revocation)
+            .await
+            .expect("revocation replicates and applies");
     }
 
     let mut state = read_reducer_state(&storage, &target)

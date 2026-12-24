@@ -7,7 +7,6 @@ use crate::auth::valid_revocation_expiry;
 use crate::document::DocumentTarget;
 use crate::id::NodeId;
 use crate::reducer::AdminDocumentState;
-use crate::reducer::paths::config_node_path;
 use crate::reducer::revocation::REVOCATIONS_PER_ORIGIN;
 use crate::structs::identity::auth::Role;
 use crate::structs::identity::realm::RealmId;
@@ -527,32 +526,20 @@ pub fn revocation_origin_full(
         && index.count(&event.origin_node_id) >= REVOCATIONS_PER_ORIGIN
 }
 
+/// Whether the origin of a token revocation was onboarded for what it had seen itself. A later
+/// removal does not matter: a valid revocation is never lost.
 pub fn revocation_origin_known(
     config: Option<&RealmConfigDocument>,
     state: Option<&AdminDocumentState>,
     event: &AdminDocumentEvent,
     realm_id: RealmId,
 ) -> bool {
-    if config.is_some_and(|config| {
-        config.realm_id == realm_id && origin_may_publish(config, &event.origin_node_id)
-    }) {
-        return true;
-    }
-
-    let Some(state) = state else {
-        return false;
-    };
-    let path = config_node_path(&event.origin_node_id);
-    state
-        .user_subject_ids
-        .get(&path)
-        .is_some_and(|version| event.observed.observes(&version.dot))
-        || state.conflicts.get(&path).is_some_and(|conflict| {
-            conflict
-                .values
-                .iter()
-                .any(|value| event.observed.observes(&value.dot))
-        })
+    let origin = &event.origin_node_id;
+    let seen = state.and_then(|state| state.node_seen(origin, &event.observed));
+    seen.unwrap_or_else(|| {
+        config
+            .is_some_and(|config| config.realm_id == realm_id && origin_may_publish(config, origin))
+    })
 }
 
 /// Publisher capability by node kind: a User node never originates a realm
@@ -564,31 +551,39 @@ pub fn origin_may_publish(config: &RealmConfigDocument, origin_node_id: &NodeId)
 }
 
 /// The group whose administrators may apply this event to a service account: the owner named by
-/// the event creating a new account, else the stored owner for name and status changes.
+/// the event creating a new account, else the owner its author had seen for name and status changes.
 pub fn service_owner(
     event: &AdminDocumentEvent,
     previous_state: Option<&AdminDocumentState>,
     current_user: Option<&User>,
 ) -> Option<GroupId> {
-    let attributes = previous_state.map(AdminDocumentState::materialized_user_attributes);
-    let stored = current_user.and_then(User::service_group).or_else(|| {
-        attributes
-            .as_ref()
-            .and_then(|attributes| attributes.get(SERVICE_GROUP_ATTRIBUTE))
-            .and_then(|group| group.parse().ok())
-    });
+    let seen = |key| previous_state?.attribute_known(key, &event.observed);
+    let owners = seen(SERVICE_GROUP_ATTRIBUTE);
+    let stored = match &owners {
+        // Of two owners none counts.
+        Some(owners) if owners.len() > 1 => None,
+        Some(owners) => (owners.first()).and_then(|group| group.as_ref()?.parse().ok()),
+        None => current_user.and_then(User::service_group),
+    };
     match &event.op {
         AdminDocumentOperation::UserAttributeSet { key, value }
             if key == SERVICE_GROUP_ATTRIBUTE =>
         {
-            let fresh =
-                current_user.is_none() && attributes.is_none_or(|attributes| attributes.is_empty());
+            // Two nodes may create one account before they hear of each other. An account without an
+            // owner belongs to a person and never gets one.
+            let attributes = previous_state.map(AdminDocumentState::materialized_user_attributes);
+            let fresh = match &owners {
+                Some(owners) => owners.is_empty(),
+                None => current_user.is_none() && attributes.is_none_or(|map| map.is_empty()),
+            };
             fresh.then(|| value.parse().ok()).flatten()
         }
         // The install marker is set once, right after the owner, and never changed.
         AdminDocumentOperation::UserAttributeSet { key, .. } if key == INSTALL_ATTRIBUTE => {
-            let marked = current_user.is_some_and(|user| user.install().is_some())
-                || (attributes.as_ref()).is_some_and(|map| map.contains_key(INSTALL_ATTRIBUTE));
+            let marked = match seen(INSTALL_ATTRIBUTE) {
+                Some(markers) => !markers.is_empty(),
+                None => current_user.is_some_and(|user| user.install().is_some()),
+            };
             stored.filter(|_| !marked)
         }
         AdminDocumentOperation::UserAttributeSet { key, .. }
@@ -804,5 +799,42 @@ mod tests {
             ulid::Ulid::generate(),
         );
         assert_eq!(service_owner(&again.unwrap(), Some(&marked), None), None);
+    }
+
+    // The account of a person has no owner, and no creation that comes later gives it one.
+    #[test]
+    fn person_stays_unowned() {
+        use AdminDocumentOperation as Op;
+        let realm_id = RealmId::from_bytes([1u8; 32]);
+        let user_id = UserId::local(Ulid::from_parts(1, 7), realm_id);
+        let actor = |seed: u8| Actor {
+            node_id: iroh::SecretKey::from_bytes(&[seed; 32]).public(),
+            user_id: UserId::local(Ulid::from_parts(1, 3), realm_id),
+            realm_id,
+        };
+        let first = AdminDocumentState::new(AdminDocumentTarget::User { user_id });
+        let set = |key: &str, value: &str| Op::UserAttributeSet {
+            key: key.to_string(),
+            value: value.to_string(),
+        };
+        let owner = set(SERVICE_GROUP_ATTRIBUTE, &Ulid::from_parts(1, 9).to_string());
+        let off = set(DEACTIVATED_ATTRIBUTE, "1");
+        let mut person = first.clone();
+        let name = Op::UserNameSet {
+            name: "Alice".to_string(),
+        };
+        (person.apply_operation(&actor(3), name, Ulid::generate())).unwrap();
+        let user = person.whole_user(user_id);
+        for state in [None, Some(&first), Some(&person)] {
+            // By a node that had seen nothing, and by one that had seen all.
+            for view in [&first, &person] {
+                for op in [&owner, &off] {
+                    let mut author = view.clone();
+                    let event = author.apply_operation(&actor(4), op.clone(), Ulid::generate());
+                    let event = event.unwrap();
+                    assert_eq!(service_owner(&event, state, Some(&user)), None, "{op:?}");
+                }
+            }
+        }
     }
 }

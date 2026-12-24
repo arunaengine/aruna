@@ -480,7 +480,7 @@ impl ApplyEventPlan {
                 ..
             } => (target, Some(bytes.clone()), *change),
             DocumentEvent::Delete { target, change, .. } => (target, None, *change),
-            DocumentEvent::AdminOperation { .. } => {
+            DocumentEvent::AdminOperation { .. } | DocumentEvent::AdminState { .. } => {
                 return self.reject("repository link events are upserts or deletes");
             }
         };
@@ -672,10 +672,10 @@ impl ApplyEventPlan {
             DocumentEvent::Delete { target, change, .. } => {
                 delete_changes(rows, self.realm_id, target, change)
             }
-            DocumentEvent::AdminOperation { .. } => Err(ApplyError::Invalid(
-                "admin operations apply through their own plan".to_string(),
-            )
-            .into()),
+            DocumentEvent::AdminOperation { .. } | DocumentEvent::AdminState { .. } => Err(
+                ApplyError::Invalid("admin operations apply through their own plan".to_string())
+                    .into(),
+            ),
         };
         match planned {
             Ok(Planned {

@@ -7,6 +7,7 @@ use super::node_layout::{open_stopped, refuse_newer, stored_layout};
 use super::topic_rows::{self, InfoRows};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
+use aruna_core::document::DocumentOutboxEvent;
 use aruna_core::keyspaces::{
     APPLIED_OPS_KEYSPACE, QUARANTINE_USAGE_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_QUARANTINE_KEYSPACE,
 };
@@ -23,6 +24,8 @@ pub struct PurgeOutput {
     cursors: usize,
     quarantine: usize,
     outbox: usize,
+    /// Unsent changes of users, groups and the realm, which stay in the outbox.
+    outbox_kept: usize,
     /// Topic ops and fan-out cursors deleted; zero on a dry run.
     ops_deleted: usize,
     fanout_deleted: usize,
@@ -71,8 +74,13 @@ fn purge_output(
         usage: &usage,
         outbox: &outbox,
     };
+    let mut kept = 0;
     let cleanup = topic_rows::topic_rows(&db, &[topic], rows, |record| {
-        record.target.sync_topic_id(realm_id, &record.placement) == topic
+        let queued = record.target.sync_topic_id(realm_id, &record.placement) == topic;
+        // Later changes name these by their numbers. They go out once the topic is back.
+        let stays = queued && matches!(record.event, DocumentOutboxEvent::AdminOperation { .. });
+        kept += usize::from(stays);
+        queued && !stays
     })?;
     // A run that removed the topic before its rows were durable repeats to remove the rows.
     let rows_left =
@@ -87,6 +95,7 @@ fn purge_output(
         cursors: cleanup.cursors.len(),
         quarantine: cleanup.quarantine.len(),
         outbox: cleanup.outbox.len(),
+        outbox_kept: kept,
         ops_deleted: 0,
         fanout_deleted: 0,
     };
@@ -121,13 +130,19 @@ mod tests {
     use super::super::topic_rows::tests::{genesis, node, outbox};
     use super::*;
     use crate::tests::fixtures::{open_database, open_sync};
+    use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget};
     use aruna_core::document::DocumentTarget;
     use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+    use aruna_core::reducer::AdminDocumentState;
+    use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
-    use aruna_core::structs::identity::realm::RealmId;
+    use aruna_core::structs::identity::realm::{RealmId, RealmNodeKind};
     use aruna_core::structs::placement::record::PlacementRef;
     use aruna_core::structs::sync_quarantine::SyncQuarantineUsage;
+    use aruna_core::user::id::UserId;
+    use aruna_ops_identity::sync::outbox::record::new_identified_record;
     use tempfile::tempdir;
+    use ulid::Ulid;
 
     const REALM: RealmId = RealmId([3u8; 32]);
 
@@ -270,6 +285,53 @@ mod tests {
         assert!(topic_exists(&store, &store.purged));
         assert_eq!(read(&store.path, SYNC_OUTBOX_KEYSPACE).len(), 2);
         assert_eq!(read(&store.path, APPLIED_OPS_KEYSPACE).len(), 2);
+    }
+
+    // The realm config is never sent again when its unsent event goes, and later ones name it.
+    #[test]
+    fn keeps_unsent_events() {
+        let store = two_topics();
+        let config = DocumentTarget::RealmConfig { realm_id: REALM };
+        let topic = config.sync_topic_id(REALM, &PlacementRef::NIL);
+        let actor = Actor {
+            node_id: node(1),
+            user_id: UserId::nil(REALM),
+            realm_id: REALM,
+        };
+        let mut state =
+            AdminDocumentState::new(AdminDocumentTarget::RealmConfig { realm_id: REALM });
+        let op = AdminDocumentOperation::ConfigNodeEnsured {
+            node_id: node(1),
+            kind: RealmNodeKind::Management,
+        };
+        let event = state
+            .apply_operation(&actor, op, Ulid::from_parts(7, 7))
+            .unwrap();
+        let record = new_identified_record(
+            Ulid::from_parts(8, 8),
+            node(1),
+            config,
+            Vec::new(),
+            DocumentOutboxEvent::admin(event),
+            PlacementRef::NIL,
+            false,
+        );
+        let row = postcard::to_allocvec(&record).unwrap();
+        write(
+            &store.path,
+            SYNC_OUTBOX_KEYSPACE,
+            vec![(b"config".as_slice(), row)],
+        );
+
+        genesis(&open_sync(&open_database(&store.path)), topic);
+
+        for apply in [false, true] {
+            let output = run(&store, &topic.to_string(), apply).unwrap();
+            assert_eq!((output.outbox, output.outbox_kept), (0, 1));
+            assert_eq!(output.ops_deleted, usize::from(apply));
+        }
+        assert!(!topic_exists(&store, &topic));
+        assert_eq!(read(&store.path, SYNC_OUTBOX_KEYSPACE).len(), 3);
     }
 
     #[test]

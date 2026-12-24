@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::admin_documents::{
-    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget, KnownClocks,
 };
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
@@ -31,6 +31,7 @@ use aruna_core::structs::storage::group_backend::{GroupStorage, GroupStorageSecr
 use aruna_core::task::TaskEvent;
 use aruna_core::types::{Key, Value};
 
+use crate::auth::known_clocks::{clock_reads, known_clocks};
 use crate::auth::permission_rules::read_rules;
 use crate::groups::backends::{backend_key, index_prefix};
 use crate::sync::outbox::record::{
@@ -124,6 +125,7 @@ impl CommitOperation {
             event,
             config: None,
             reducer: None,
+            known_clocks: KnownClocks::default(),
             deletes: Vec::new(),
             membership: MembershipFence::default(),
             fence: Default::default(),
@@ -160,6 +162,7 @@ struct CommitWrite {
     event: Option<AdminDocumentEvent>,
     config: Option<RealmConfigDocument>,
     reducer: Option<AdminDocumentState>,
+    known_clocks: KnownClocks,
     deletes: Vec<(&'static str, Key)>,
     membership: MembershipFence,
     fence: WriteFence,
@@ -202,7 +205,7 @@ impl Operation for CommitWrite {
         let reducer = AdminDocumentTarget::Group {
             group_id: plan.group_id,
         };
-        Ok(Next::Call(IoCall::Read(vec![
+        let rows = [
             (GROUP_DELETE_KEYSPACE, plan.group_id.to_bytes().into()),
             (GROUP_DELETE_KEYSPACE, plan.cancelled_key().into()),
             (GROUP_KEYSPACE, plan.group_id.to_bytes().into()),
@@ -212,7 +215,9 @@ impl Operation for CommitWrite {
                 plan.realm_id.as_bytes().to_vec().into(),
             ),
             (GROUP_DELETE_KEYSPACE, MembershipFence::key(plan.realm_id)),
-        ])))
+        ];
+        let rows = rows.into_iter().chain(clock_reads(plan.realm_id));
+        Ok(Next::Call(IoCall::Read(rows.collect())))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<AdminDocumentEvent>, GroupDeletionError> {
@@ -272,8 +277,18 @@ impl CommitWrite {
         &mut self,
         values: Vec<Option<Value>>,
     ) -> Result<Next<AdminDocumentEvent>, GroupDeletionError> {
-        let [record, cancelled, group, reducer, config, membership] = <[_; 6]>::try_from(values)
+        let [
+            record,
+            cancelled,
+            group,
+            reducer,
+            config,
+            membership,
+            nodes,
+            rights,
+        ] = <[_; 8]>::try_from(values)
             .map_err(|_| GroupDeletionError::Unavailable("invalid commit read".into()))?;
+        self.known_clocks = known_clocks(nodes, rights)?;
         self.membership = MembershipFence::from_value(membership.as_deref())?;
         let record = record.as_deref().ok_or_else(|| {
             GroupDeletionError::Conflict("node has not confirmed emptiness".into())
@@ -377,7 +392,7 @@ impl CommitWrite {
             ));
         };
         let mut reducer = previous.clone();
-        let event = match self.event.as_ref() {
+        let mut event = match self.event.as_ref() {
             Some(event) => {
                 reducer
                     .apply(event)
@@ -394,6 +409,9 @@ impl CommitWrite {
                 )
                 .map_err(|error| GroupDeletionError::Invalid(error.to_string()))?,
         };
+        // The deletion row and the outbox hold the same event.
+        let known = event.known_clocks.take();
+        event.known_clocks = known.or_else(|| Some(self.known_clocks.clone()));
         let record = GroupDeleteRecord {
             plan: self.certificate.plan.clone(),
             phase: GroupDeletePhase::Deleted,

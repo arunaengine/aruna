@@ -4,6 +4,7 @@
 
 use aruna_core::admin_documents::{
     AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget, AdminRoleDefinition,
+    KnownClocks,
 };
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
@@ -349,12 +350,16 @@ impl CreateRealmOperation {
             target_placement_ref(config_doc, &realm_auth_target, Default::default());
         let realm_config_placement =
             target_placement_ref(config_doc, &realm_config_target, Default::default());
+        let known = KnownClocks {
+            nodes: config_state.node_clock(),
+            ..KnownClocks::default()
+        };
         let realm_auth_record = new_identified_record(
             realm_role_event.event_id,
             self.config.actor.node_id,
             realm_auth_target,
             Vec::new(),
-            DocumentOutboxEvent::admin(realm_role_event),
+            DocumentOutboxEvent::known_admin(realm_role_event, &known),
             realm_auth_placement,
             true,
         );

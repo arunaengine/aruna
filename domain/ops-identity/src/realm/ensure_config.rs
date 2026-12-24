@@ -556,6 +556,7 @@ fn apply_node_ensure(
         origin_node_id: actor.node_id,
         origin_seq: observed.sequence_for(&actor.node_id) + 1,
         observed,
+        known_clocks: None,
         actor: actor.clone(),
         op: AdminDocumentOperation::ConfigNodeEnsured { node_id, kind },
     };
