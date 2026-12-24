@@ -134,6 +134,19 @@ fn tracks_content_type() {
         fields.metadata,
         Some(HashMap::from([("user".to_string(), "value".to_string())]))
     );
+    // A type set on a reference wins over the one its source names.
+    let source = SourceMetadata {
+        content_type: Some("text/plain".to_string()),
+        ..source_metadata(1, "etag")
+    };
+    let typed = |stored| {
+        (service.build_response_fields(None, None, stored, Some(&source), None, None)).content_type
+    };
+    assert_eq!(
+        typed(Some(&metadata)).as_deref(),
+        Some("application/vnd.eln+zip")
+    );
+    assert_eq!(typed(None).as_deref(), Some("text/plain"));
 }
 
 #[test]
