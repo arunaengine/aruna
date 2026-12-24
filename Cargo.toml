@@ -167,8 +167,8 @@ chacha20poly1305 = "0.11.0"
 chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 cmac = "0.8.0"
-# Pinned to craqle 0.3.2 main (dependency updates) and Irokle 0.3.2; resolves the irokle below.
-craqle = { git = "https://github.com/arunaengine/craqle", rev = "1654f4979f4e92becca6e900f5eba567df458cd0", features = [
+# Pinned to craqle 0.3.2 main (search fixes) and Irokle 0.3.2; resolves the irokle below.
+craqle = { git = "https://github.com/arunaengine/craqle", rev = "9d6a79b1b37fc166d3cfd931fd5ebbae7ca7a303", features = [
     "iroh",
     "shacl-core",
 ] }
@@ -222,7 +222,7 @@ iceberg-datafusion = "0.11.0"
 ipnet = "2.12.3"
 iroh = "1.7.0"
 # Pinned to the exact revision craqle uses so one irokle crate is resolved.
-irokle = { git = "https://github.com/arunaengine/irokle.git", rev = "96ac409cd6eaef5aa0952a1aef685ab463502d70", features = [
+irokle = { git = "https://github.com/arunaengine/irokle.git", rev = "f40f2467e970a30f341604d4abb8b0bebaf919f5", features = [
     "fjall",
     "iroh",
 ] }

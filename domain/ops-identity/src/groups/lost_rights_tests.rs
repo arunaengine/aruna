@@ -15,14 +15,18 @@ use aruna_core::document_apply::ApplyError;
 use aruna_core::document_apply::batch::ApplyBatchOperation;
 use aruna_core::document_apply::validate::ConfigSnapshot;
 use aruna_core::errors::AuthorizationError;
+use aruna_core::federation::{AcceptedRealms, RegistrationMode};
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{DOCUMENT_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
 use aruna_core::operation::Operation;
+use aruna_core::realm_vault::RealmVaultKey;
 use aruna_core::reducer::{AdminDocumentState, decode_reducer_state};
 use aruna_core::storage_entries::reducer_state_key;
-use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission, Role};
+use aruna_core::structs::identity::auth::{Actor, AuthContext, NodeCapabilities, Permission, Role};
 use aruna_core::structs::identity::realm::{
-    RealmAuthorizationDocument, RealmConfigDocument, RealmNodeKind,
+    OidcProviderConfig, RealmAuthorizationDocument, RealmConfigDocument, RealmNodeKind,
 };
+use aruna_core::structs::placement::policy::{PlacementPolicy, PlacementSelector};
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::types::{GroupId, RoleId};
 use aruna_core::user::id::UserId;
@@ -30,7 +34,9 @@ use aruna_runner::clock::stamp_time;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::{read_value, task_context, write_entries, write_value};
 use aruna_storage::storage::memory::MemoryStorage;
+use ed25519_dalek::SigningKey;
 use ulid::Ulid;
+use url::Url;
 
 use crate::document_repository::GetConfigOperation;
 use crate::groups::add_member::{AddUserInput, AddUserOperation};
@@ -40,10 +46,23 @@ use crate::groups::remove_member::{RemoveFromInput, RemoveFromOperation};
 use crate::groups::remove_role::{RemoveGroupConfig, RemoveGroupOperation};
 use crate::groups::set_policies::{SetGroupConfig, SetGroupOperation};
 use crate::groups::update_group::{GroupChange, UpdateGroupConfig, UpdateGroupOperation};
+use crate::placement::policy::create::{CreatePolicyConfig, CreatePolicyOperation};
 use crate::realm::add_role::{RealmRoleConfig, RealmRoleOperation};
 use crate::realm::assign_role::{AssignRolesInput, AssignRolesOperation};
+use crate::realm::mutate_placement::{
+    MutatePlacementConfig, MutatePlacementOperation, RealmPlacementMutation,
+};
+use crate::realm::node_name::{NameScope, NodeChange, NodeNameConfig, NodeNameOperation};
 use crate::realm::set_admin::{SetAdminConfig, SetAdminOperation};
+use crate::realm::set_compute::{SetComputeConfig, SetComputeOperation};
+use crate::realm::set_email::{SetEmailConfig, SetEmailOperation};
+use crate::realm::set_federation::{SetFederationConfig, SetFederationOperation};
+use crate::realm::set_policies::{SetPoliciesConfig, SetPoliciesOperation};
+use crate::realm::set_portal::{SetPortalConfig, SetPortalOperation};
+use crate::realm::set_provider::{ProviderChange, SetProviderConfig, SetProviderOperation};
+use crate::realm::set_quota::{SetQuotaConfig, SetQuotaOperation};
 use crate::sync::outbox::record::new_identified_record;
+use crate::users::merge::handoff::{HandoffConfig, HandoffOperation};
 
 /// Runs `operation` as if its first call, the check, had been answered before the right was lost.
 #[derive(Debug, PartialEq)]
@@ -305,7 +324,8 @@ where
     let result = drive(late, &context).await.map(drop);
     let outcome = format!("{result:?}");
     let changed = MemoryStorage::rows(&context.storage_handle) != before;
-    (changed || outcome != "Err(Unauthorized)").then_some(outcome)
+    let refused = !changed && outcome.starts_with("Err(Unauthorized");
+    (!refused).then_some(outcome)
 }
 
 // The author of a local change loses the right to it after the check. None of the changes of
@@ -401,6 +421,12 @@ async fn late_change_refused() {
         realm_id,
         role: role("**"),
     });
+    let realm_policies = SetPoliciesOperation::new(SetPoliciesConfig {
+        auth_context: AuthContext::from(&actor),
+        actor: actor.clone(),
+        policies: Vec::new(),
+        expected_hash: None,
+    });
     let late = [
         ("grant", late_change(&base, grant).await),
         ("removal", late_change(&base, removal).await),
@@ -412,6 +438,7 @@ async fn late_change_refused() {
         ("administrator", late_change(&base, administrator).await),
         ("assignment", late_change(&base, assignment).await),
         ("realm role", late_change(&base, realm_role).await),
+        ("realm policies", late_change(&base, realm_policies).await),
     ];
     let late = late.into_iter().filter(|(_, outcome)| outcome.is_some());
     assert_eq!(
@@ -419,4 +446,145 @@ async fn late_change_refused() {
         Vec::new(),
         "written without a right"
     );
+}
+
+// The same for the settings of the realm: none of them changes once the author lost the right.
+#[tokio::test]
+async fn late_setting_refused() {
+    let (base, first, second, ..) = two_admins().await;
+    let actor = Actor {
+        user_id: UserId::local(Ulid::generate(), first.realm_id),
+        ..first.clone()
+    };
+    let auth_context = AuthContext::from(&actor);
+    let realm_key = SigningKey::from_bytes(&[5; 32]);
+    let issuer = "https://login.example.org";
+
+    let provider = SetProviderOperation::new(SetProviderConfig {
+        actor: actor.clone(),
+        auth_context: auth_context.clone(),
+        change: ProviderChange::Upsert(OidcProviderConfig {
+            id: "another".to_string(),
+            issuer: issuer.to_string(),
+            audience: "client".to_string(),
+            discovery_url: format!("{issuer}/.well-known/openid-configuration"),
+        }),
+    });
+    let email = SetEmailOperation::new(SetEmailConfig {
+        actor: actor.clone(),
+        auth_context: auth_context.clone(),
+        vault_key: RealmVaultKey::derive(&realm_key),
+        profile: None,
+    });
+    let federation = SetFederationOperation::new(SetFederationConfig {
+        actor: actor.clone(),
+        auth_context: Some(auth_context.clone()),
+        node_capabilities: NodeCapabilities::management_node(realm_key).unwrap(),
+        name: "another".to_string(),
+        description: None,
+        contact: None,
+        login_providers: Vec::new(),
+        api_url: Url::parse("https://api.example.org").unwrap(),
+        portal_url: Url::parse("https://portal.example.org").unwrap(),
+        registry_url: None,
+        registration: RegistrationMode::Enabled,
+        accepted_realms: AcceptedRealms::None,
+        expected: None,
+        now: 100,
+    });
+    let placement = MutatePlacementConfig {
+        actor: actor.clone(),
+        mutation: RealmPlacementMutation::SetNodeAttributes {
+            node_id: first.node_id,
+            location: Some("another".to_string()),
+            labels: None,
+        },
+    };
+    let placement = MutatePlacementOperation::authorized(placement, auth_context.clone());
+    let selector = PlacementSelector {
+        node_id: None,
+        location: Some("another".to_string()),
+        labels: Vec::new(),
+        executor_kind: None,
+    };
+    let rule = PlacementPolicy::new(Ulid::generate(), "rule".to_string(), vec![selector]);
+    let rule = CreatePolicyOperation::new(CreatePolicyConfig {
+        actor: actor.clone(),
+        auth_context: auth_context.clone(),
+        policy: rule.unwrap(),
+        created_at_ms: 1,
+    });
+    let quota = SetQuotaOperation::new(SetQuotaConfig {
+        actor: actor.clone(),
+        auth_context: auth_context.clone(),
+        quota: Default::default(),
+        replicas: Default::default(),
+    });
+    let portal = SetPortalOperation::new(SetPortalConfig {
+        actor: actor.clone(),
+        auth_context: auth_context.clone(),
+        features: Some(Default::default()),
+        policy: None,
+        expected_revision: None,
+    });
+    let compute = SetComputeOperation::new(SetComputeConfig {
+        actor: actor.clone(),
+        auth_context: auth_context.clone(),
+        compute: Default::default(),
+    });
+    let name = node_name(&actor, first.node_id, NameScope::RealmAdmin);
+    let coordinator = HandoffOperation::new(HandoffConfig {
+        actor,
+        auth_context,
+        node_id: second.node_id,
+    });
+    let late = [
+        ("provider", late_change(&base, provider).await),
+        ("email", late_change(&base, email).await),
+        ("federation", late_change(&base, federation).await),
+        ("placement", late_change(&base, placement).await),
+        ("placement rule", late_change(&base, rule).await),
+        ("quota", late_change(&base, quota).await),
+        ("portal", late_change(&base, portal).await),
+        ("compute", late_change(&base, compute).await),
+        ("name", late_change(&base, name).await),
+        ("coordinator", late_change(&base, coordinator).await),
+    ];
+    let late = late.into_iter().filter(|(_, outcome)| outcome.is_some());
+    assert_eq!(
+        late.collect::<Vec<_>>(),
+        Vec::new(),
+        "written without a right"
+    );
+}
+
+fn node_name(actor: &Actor, node_id: NodeId, scope: NameScope) -> NodeNameOperation {
+    NodeNameOperation::new(NodeNameConfig {
+        actor: actor.clone(),
+        auth_context: AuthContext::from(actor),
+        node_id,
+        change: NodeChange {
+            display_name: Some(Some("another".to_string())),
+            ..NodeChange::default()
+        },
+        scope,
+    })
+}
+
+// An owner names its own device without any right to the settings, also when the name is stored.
+#[tokio::test]
+async fn own_device_named() {
+    let (base, first, ..) = two_admins().await;
+    let owner = UserId::local(Ulid::generate(), first.realm_id);
+    let device = secret(3).public();
+    set_nodes(&base, &first, |config| {
+        config.ensure_node(device, RealmNodeKind::User { owner });
+    })
+    .await;
+    let actor = Actor {
+        user_id: owner,
+        ..first
+    };
+    let shown = drive(node_name(&actor, device, NameScope::Owner), &base).await;
+    assert_eq!(shown.unwrap().name.as_deref(), Some("another"));
 }

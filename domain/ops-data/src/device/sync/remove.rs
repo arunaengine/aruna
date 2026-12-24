@@ -7,7 +7,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, LocalFileEffect};
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, LocalFileEvent, LocalFileRefusal};
-use aruna_core::keyspaces::SYNC_BASE_KEYSPACE;
+use aruna_core::keyspaces::{SYNC_BASE_KEYSPACE, SYNC_UPLOAD_KEYSPACE};
 use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::structs::synced_folder::{
     ActionOutcome, SyncActionRecord, SyncedFolder, WriteGuard,
@@ -24,8 +24,8 @@ enum RemoveStep {
     Commit,
 }
 
-/// Moves one file into the folder's trash outside any transaction, then drops its base row
-/// with the audit row in a short write child. The file is never unlinked.
+/// Moves one file into the folder's trash outside any transaction, then drops its base row and
+/// its waiting upload with the audit row in a short write child. The file is never unlinked.
 #[derive(Debug, PartialEq)]
 pub struct RemoveEntryOperation {
     folder: SyncedFolder,
@@ -80,14 +80,16 @@ impl RemoveEntryOperation {
             }
         };
         let row = action_entry(&self.record).map_err(|_| ActionError::Unavailable)?;
-        let base = (
-            SYNC_BASE_KEYSPACE,
-            base_key(self.folder.folder_id, &self.relative),
-        );
+        // The late answer to an upload finds no row then, so it does not bring the entry back.
+        let key = base_key(self.folder.folder_id, &self.relative);
+        let rows = [
+            (SYNC_BASE_KEYSPACE, key.clone()),
+            (SYNC_UPLOAD_KEYSPACE, key),
+        ];
         self.step = RemoveStep::Commit;
         Ok(CommitMaterialize {
             writes: vec![row],
-            deletes: (!refused).then_some(base).into_iter().collect(),
+            deletes: rows.into_iter().filter(|_| !refused).collect(),
         })
     }
 }
@@ -194,8 +196,12 @@ mod tests {
         assert_eq!(commit.transaction(), TransactionMode::Write);
         let audit = IoCall::Write(vec![action_entry(&applied).unwrap()]);
         assert_eq!(commit.first(), Ok(Next::Call(audit)));
-        let base = (SYNC_BASE_KEYSPACE, base_key(folder().folder_id, "a.txt"));
-        let drop = IoCall::Delete(vec![base]);
+        let key = base_key(folder().folder_id, "a.txt");
+        let rows = vec![
+            (SYNC_BASE_KEYSPACE, key.clone()),
+            (SYNC_UPLOAD_KEYSPACE, key),
+        ];
+        let drop = IoCall::Delete(rows);
         assert_eq!(commit.next(IoResult::Done), Ok(Next::Call(drop)));
         assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(())));
         assert_eq!(remove.next(committed()), Ok(Next::Done(applied)));

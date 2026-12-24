@@ -29,6 +29,7 @@ use tracing::{info, warn};
 
 use super::COMMIT_ATTEMPTS;
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::checked_write::CheckedWrite;
 use crate::realm::mutate_placement::is_management;
 use crate::realm::write_stage::{WriteStage, WriteStep};
 use crate::sync::outbox::record::{
@@ -122,19 +123,16 @@ impl Operation for SetEmailOperation {
             return Err(SetEmailError::Unauthorized);
         }
         Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: self.config.auth_context.clone(),
-                path: policy_admin_path(self.config.actor.realm_id),
-                required_permission: Permission::WRITE,
-            },
+            self.check(),
         ))))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, SetEmailError> {
         if self.authorized {
             return result
-                .child::<Option<RealmEmailProfile>, SetEmailError>()?
-                .map(Next::Done);
+                .child::<Option<Option<RealmEmailProfile>>, SetEmailError>()??
+                .map(Next::Done)
+                .ok_or(SetEmailError::Unauthorized);
         }
         match result.child::<bool, AuthorizationError>()? {
             Ok(true) => {
@@ -159,10 +157,19 @@ impl SetEmailOperation {
         }
     }
 
+    fn check(&self) -> CheckPermissionsConfig {
+        CheckPermissionsConfig {
+            auth_context: self.config.auth_context.clone(),
+            path: policy_admin_path(self.config.actor.realm_id),
+            required_permission: Permission::WRITE,
+        }
+    }
+
     fn change(&self) -> IoCall {
         let config = Arc::clone(&self.config);
         let seed = self.config.actor.user_id.to_bytes();
-        let build = move || EmailWrite::new(Arc::clone(&config));
+        let check = Some(self.check());
+        let build = move || CheckedWrite::new(check.clone(), EmailWrite::new(Arc::clone(&config)));
         IoCall::retry_with(build, &seed)
     }
 }

@@ -1292,6 +1292,76 @@ async fn relay_preserves_origin() {
     );
 }
 
+/// A holder that publishes the event of another node has not applied it. Its next pass does, also
+/// when an own event of the holder follows on the topic first.
+#[tokio::test]
+async fn relayed_event_applies() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let doc = tempfile::tempdir().expect("doc dir");
+    let fixture = relay_fixture(&dir).await;
+    let service = DocumentSyncService::open_with_policy(
+        test_endpoint(32).await,
+        fixture.storage.clone(),
+        doc.path().join("document-sync"),
+        &[],
+        sync_options(),
+        fixture.realm_id,
+    )
+    .expect("the holder opens");
+    assert_eq!(service.local_node_id().ok(), Some(fixture.relay));
+    service
+        .ensure_sync_topics(&[fixture.topic], vec![fixture.origin.node_id])
+        .expect("topic genesis");
+    let holder = test_actor(32, fixture.origin.user_id, fixture.realm_id);
+    let own = |number: u64| {
+        let group_id = Ulid::from_parts(1_710 + number, 1);
+        let event = test_admin_event(
+            Ulid::from_parts(1_720 + number, 1),
+            AdminDocumentTarget::Group { group_id },
+            &holder,
+            1,
+            fixture.event.op.clone(),
+        );
+        (DocumentTarget::GroupAuthorization { group_id }, event, None)
+    };
+    let signature = sign_as_origin(&fixture.event, &fixture.placement);
+    let relayed = (
+        fixture.target.clone(),
+        fixture.event.clone(),
+        Some(signature),
+    );
+    let publish = async |(target, event, origin_signature)| {
+        let document = DocumentSyncPublish::AdminOperation {
+            target,
+            event: Box::new(event),
+            placement: fixture.placement,
+            allow_genesis: false,
+            origin_signature,
+        };
+        let published = service.publish_documents(vec![document], Vec::new()).await;
+        assert!(
+            matches!(published, DocumentNetEvent::DocumentsPublished { .. }),
+            "{published:?}"
+        );
+    };
+    publish(own(0)).await;
+    publish(relayed).await;
+    publish(own(1)).await;
+
+    let pass = service.reconcile_document_topics([fixture.topic]).await;
+    let applied = pass.expect("the pass runs").targets;
+    assert_eq!(applied, [fixture.target.clone(), own(1).0]);
+    let group = fixture.storage.clone();
+    let group = read_storage_value(&group, GROUP_KEYSPACE, fixture.target.storage_key()).await;
+    assert!(group.is_some(), "the holder lacks the group it published");
+
+    publish(own(2)).await;
+    let pass = service.reconcile_document_topics([fixture.topic]).await;
+    let applied = pass.expect("the pass runs").targets;
+    assert_eq!(applied, [], "an own event applied before its publish");
+    service.shutdown().await;
+}
+
 #[tokio::test]
 async fn rejects_user_relay() {
     let dir = tempfile::tempdir().expect("temp dir");

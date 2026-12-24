@@ -297,7 +297,8 @@ pub fn write_outcome(error: MetadataWriteError) -> CallEnd {
             CallEnd::None(unavailable(error.to_string()))
         }
         MetadataWriteError::Update(UpdateDocumentError::StorageError(_))
-        | MetadataWriteError::Undeliverable(_) => CallEnd::Maybe(error.to_string()),
+        | MetadataWriteError::Undeliverable(_)
+        | MetadataWriteError::Unreachable(_) => CallEnd::Maybe(error.to_string()),
         other => none(ErrorKind::Invalid, other.to_string()),
     }
 }

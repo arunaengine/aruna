@@ -527,6 +527,9 @@ async fn lost_eviction_replays() {
             )
         };
     let loser_actor = ::irokle::actor_id_for(topic_id, loser_peer);
+    // The event is relayed, so only a pass moves the cursor over it.
+    let pass = loser.reconcile_document_topics([topic_id]).await;
+    pass.expect("the losing chain reconciles");
     let stale = applied_cursor_clock(
         loser_node.storage(),
         topic_id,
@@ -539,7 +542,7 @@ async fn lost_eviction_replays() {
     .expect("cursor decodes");
     assert!(
         stale.get(&loser_actor) > 0,
-        "the loser's publish must leave a cursor covering its own chain"
+        "the loser's pass must leave a cursor covering its own chain"
     );
 
     // The loser's own event reports the lineage it was appended on only while that chain stands.
