@@ -2,22 +2,26 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use aruna::tasks::incoming::restore::start_task_queues;
+use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::document::DocumentTarget;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
-    DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
-    METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
-    REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    AUTH_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, GROUP_KEYSPACE,
+    MATERIALIZATION_JOB_KEYSPACE, METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE, REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::{
-    GraphLifecycleRecord, MetadataEffect, MetadataEventPayload, MetadataEventRecord,
+    GraphLifecycleRecord, MetadataEffect, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
+    MetadataQueryResults,
 };
+use aruna_core::operation::Operation;
 use aruna_core::placement::choose_origin_bucket;
 use aruna_core::placement::resolver::{
     PlacementResolutionContext, strategy_for_target, subject_bytes,
@@ -27,6 +31,7 @@ use aruna_core::storage_entries::{
     metadata_document_key, metadata_registry_key, pending_projection_key, registry_write_entries,
 };
 use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -37,8 +42,12 @@ use aruna_ops_data::metadata::create_document::{
 use aruna_ops_data::metadata::delete_document::DeleteDocumentOperation;
 use aruna_ops_data::metadata::get_document::{GetDocumentError, GetDocumentOperation};
 use aruna_ops_data::metadata::list_documents::ListDocumentsOperation;
+use aruna_ops_data::metadata::local_query::LocalQueryOperation;
 use aruna_ops_data::metadata::registry_cache::RegistryReadOperation;
-use aruna_ops_data::metadata::update_document::{UpdateDocumentConfig, UpdateDocumentOperation};
+use aruna_ops_data::metadata::update_document::{
+    UpdateDocumentConfig, UpdateDocumentError, UpdateDocumentOperation,
+};
+use aruna_ops_data::metadata::update_entry::UpdateEntryOperation;
 use aruna_p2p::NetHandle;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_scheduler::TaskHandle;
@@ -259,7 +268,7 @@ async fn metadata_roundtrip_works() -> Result<(), Box<dyn std::error::Error>> {
             actor: test.actor.clone(),
             group_id,
             document_id,
-            public: true,
+            public: Some(true),
             mutation: UpdateDocumentMutation::ReplaceRoCrate {
                 jsonld: updated_jsonld,
             },
@@ -303,6 +312,208 @@ async fn metadata_roundtrip_works() -> Result<(), Box<dyn std::error::Error>> {
         net_handle.shutdown().await;
     }
 
+    Ok(())
+}
+
+/// Runs an operation without its pauses.
+#[derive(Debug, PartialEq)]
+struct Unpaused<O>(O);
+
+impl<O: Operation> Operation for Unpaused<O> {
+    type Output = O::Output;
+    type Error = O::Error;
+
+    fn first(&mut self) -> Result<Next<O::Output>, O::Error> {
+        self.0.first()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<O::Output>, O::Error> {
+        match self.0.next(result)? {
+            Next::Call(IoCall::Delay(_)) => self.next(IoResult::Woke),
+            next => Ok(next),
+        }
+    }
+}
+
+/// Creates a private document and builds its graph.
+async fn built_document(
+    test: &TestContext,
+    path: &str,
+) -> Result<MetadataRegistryRecord, Box<dyn std::error::Error>> {
+    let group_id = Ulid::generate();
+    let (ids, now_ms) = (
+        &mut crate::fresh_ids(),
+        aruna_core::time::unix_timestamp_millis(),
+    );
+    let document_id =
+        mint_local_document(&test.config, &test.actor, group_id, path, ids, now_ms)?.as_ulid();
+    let create = CreateDocumentOperation::new(CreateDocumentConfig {
+        actor: test.actor.clone(),
+        group_id,
+        document_id,
+        document_path: path.to_string(),
+        public: false,
+        payload: CreateDocumentPayload::Scaffold {
+            name: "Crate 0".to_string(),
+            description: "Replaced by its tests".to_string(),
+            date_published: "2026-01-01".to_string(),
+            license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
+        },
+    });
+    let created = drive(create, test.context.as_ref()).await?;
+    replay_event_log(test.context.as_ref()).await?;
+    process_materialization_batch(test.context.as_ref()).await?;
+    Ok(created.record)
+}
+
+/// Replaces the crate of `record` by one with this name.
+async fn replace_crate(
+    test: &TestContext,
+    record: &MetadataRegistryRecord,
+    (public, name): (bool, &str),
+) -> Result<MetadataRegistryRecord, UpdateDocumentError> {
+    let graph_iri = &record.graph_iri;
+    let jsonld = format!(
+        r#"{{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
+            {{"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+              "conformsTo": {{"@id": "https://w3id.org/ro/crate/1.2"}},
+              "about": {{"@id": "{graph_iri}"}}}},
+            {{"@id": "{graph_iri}", "@type": "Dataset", "name": "{name}",
+              "description": "A revision", "datePublished": "2026-12-24",
+              "license": {{"@id": "https://creativecommons.org/licenses/by/4.0/"}}}}]}}"#
+    );
+    let update = UpdateDocumentOperation::new(UpdateDocumentConfig {
+        actor: test.actor.clone(),
+        group_id: record.group_id,
+        document_id: record.document_id,
+        public: Some(public),
+        mutation: UpdateDocumentMutation::ReplaceRoCrate { jsonld },
+        expected_revision: None,
+    });
+    let entry = UpdateEntryOperation::new(update, Some(test.actor.node_id));
+    drive(Unpaused(entry), test.context.as_ref()).await
+}
+
+// A crate that replaces another takes back all of it, also when the graph of the other one was not
+// built yet. An export shows one name of several, so the graph itself is asked.
+#[tokio::test]
+async fn replaced_words_go() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/replaced").await?;
+    replace_crate(&test, &record, (false, "Crate 1")).await?;
+    if let Err(error) = replace_crate(&test, &record, (true, "Crate 2")).await {
+        assert!(matches!(error, UpdateDocumentError::GraphPending { .. }));
+        process_materialization_batch(context).await?;
+        replace_crate(&test, &record, (true, "Crate 2")).await?;
+    }
+    process_materialization_batch(context).await?;
+
+    let snapshot = MetadataEffect::GraphSnapshot {
+        graph_iri: record.graph_iri,
+    };
+    let snapshot = aruna_runner::testing::send_metadata_effect(context, snapshot).await;
+    let Event::Metadata(MetadataEvent::GraphSnapshotResult { snapshot, .. }) = snapshot else {
+        panic!("the graph is there: {snapshot:?}");
+    };
+    let objects = snapshot.quads.iter().map(|quad| quad.object.0.as_str());
+    let names: Vec<&str> = objects.filter(|name| name.contains("Crate ")).collect();
+    assert_eq!(names, ["\"Crate 2\""]);
+    Ok(())
+}
+
+// The marker of a create stays while no holder can open its topic. Its graph is there, so it holds
+// back no change.
+#[tokio::test]
+async fn kept_marker_passes() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let record = built_document(&test, "datasets/kept-marker").await?;
+    let marker = StorageEffect::Write {
+        key_space: PENDING_PROJECTION_KEYSPACE,
+        key: pending_projection_key(record.document_id, record.last_event_id),
+        value: ByteView::from(Vec::new()),
+        txn_id: None,
+    };
+    test.context
+        .storage_handle
+        .send_storage_effect(marker)
+        .await;
+    replace_crate(&test, &record, (false, "Crate 1")).await?;
+    Ok(())
+}
+
+/// Stores the group, whose policies every read asks for.
+async fn seed_group(test: &TestContext, group_id: Ulid) -> Result<(), Box<dyn std::error::Error>> {
+    let Actor {
+        user_id, realm_id, ..
+    } = test.actor;
+    let rights = GroupAuthorizationDocument::default_group_doc(user_id, realm_id, group_id);
+    let group = Group {
+        display_name: "readers".to_string(),
+        group_id,
+        realm_id,
+        roles: rights.roles.keys().copied().collect(),
+        owner: user_id,
+    };
+    let key = ByteView::from(group_id.to_bytes());
+    let rows = vec![
+        (
+            GROUP_KEYSPACE,
+            key.clone(),
+            group.to_bytes(&test.actor)?.into(),
+        ),
+        (AUTH_KEYSPACE, key, rights.to_bytes(&test.actor)?.into()),
+    ];
+    aruna_runner::testing::write_entries(&test.context.storage_handle, rows).await;
+    Ok(())
+}
+
+/// The names of the crates that everybody may read.
+async fn open_names(test: &TestContext) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let sparql = "SELECT ?name WHERE { ?crate <http://schema.org/name> ?name }".to_string();
+    let query = LocalQueryOperation::new((test.actor.realm_id, None), None, sparql);
+    let MetadataQueryResults::Solutions(rows) = drive(query, test.context.as_ref()).await? else {
+        return Err("a selection answers with rows".into());
+    };
+    Ok(rows.into_iter().flat_map(BTreeMap::into_values).collect())
+}
+
+// A change that replaces the crate and opens the document lets everybody in once the new crate is
+// there, so nobody new reads the one before it.
+#[tokio::test]
+async fn readers_follow_content() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let record = built_document(&test, "datasets/opened").await?;
+    seed_group(&test, record.group_id).await?;
+
+    let updated = replace_crate(&test, &record, (true, "Crate 1")).await?;
+    assert!(updated.public, "the caller hears of the change it made");
+    let names = open_names(&test).await?;
+    assert!(names.is_empty(), "read before the new crate: {names:?}");
+
+    process_materialization_batch(test.context.as_ref()).await?;
+    assert_eq!(open_names(&test).await?, ["\"Crate 1\""]);
+    Ok(())
+}
+
+// The list of documents in memory may be older than the change that closed one of them. A query
+// then does not show the crate that came with that change.
+#[tokio::test]
+async fn closed_crate_hidden() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let record = built_document(&test, "datasets/closed").await?;
+    seed_group(&test, record.group_id).await?;
+    replace_crate(&test, &record, (true, "Crate 1")).await?;
+    process_materialization_batch(test.context.as_ref()).await?;
+    assert_eq!(open_names(&test).await?, ["\"Crate 1\""]);
+
+    replace_crate(&test, &record, (false, "Crate 2")).await?;
+    process_materialization_batch(test.context.as_ref()).await?;
+    let names = open_names(&test).await?;
+    assert!(
+        names.is_empty(),
+        "read after the document closed: {names:?}"
+    );
     Ok(())
 }
 
