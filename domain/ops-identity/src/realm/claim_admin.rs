@@ -322,7 +322,7 @@ mod tests {
     use super::{ClaimInitialError, ClaimInitialInput, ClaimInitialOperation, ClaimInitialResult};
     use crate::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
     use aruna_core::admin_documents::{
-        AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget, AdminRoleDefinition,
+        AdminDocumentOperation, AdminDocumentTarget, AdminRoleDefinition,
     };
     use aruna_core::calls::{IoCall, IoError, IoResult, Next};
     use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
@@ -330,7 +330,7 @@ mod tests {
     use aruna_core::keys::generate_signing_key;
     use aruna_core::keyspaces::{DOCUMENT_STATE_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
     use aruna_core::operation::{Operation, TransactionMode};
-    use aruna_core::reducer::AdminDocumentState;
+    use aruna_core::reducer::{AdminConflict, AdminConflictValue, AdminDocumentState};
     use aruna_core::structs::identity::auth::{Actor, Role};
     use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmId};
     use aruna_core::user::id::UserId;
@@ -415,24 +415,6 @@ mod tests {
         (auth_doc, role)
     }
 
-    fn realm_admin_event(
-        event_seed: u8,
-        actor: Actor,
-        op: AdminDocumentOperation,
-    ) -> AdminDocumentEvent {
-        AdminDocumentEvent {
-            event_id: Ulid::from_bytes([event_seed; 16]),
-            target: AdminDocumentTarget::Realm {
-                realm_id: actor.realm_id,
-            },
-            origin_node_id: actor.node_id,
-            origin_seq: 1,
-            observed: Default::default(),
-            actor,
-            op,
-        }
-    }
-
     #[test]
     fn writes_admin_state() {
         let realm_id = RealmId::from_bytes([2u8; 32]);
@@ -503,24 +485,17 @@ mod tests {
         let claiming_actor = actor(realm_id, 22, 23);
         let (auth_doc, role) = auth_and_role(realm_id);
         let mut previous_state = AdminDocumentState::new(AdminDocumentTarget::Realm { realm_id });
-        let mut first_role = AdminRoleDefinition::from(&role);
-        first_role.name = "first conflicted realm admin".to_string();
-        let mut second_role = AdminRoleDefinition::from(&role);
-        second_role.name = "second conflicted realm admin".to_string();
-        previous_state
-            .apply(&realm_admin_event(
-                24,
-                actor(realm_id, 25, 26),
-                AdminDocumentOperation::RealmRoleCreated { role: first_role },
-            ))
-            .unwrap();
-        previous_state
-            .apply(&realm_admin_event(
-                27,
-                actor(realm_id, 28, 29),
-                AdminDocumentOperation::RealmRoleCreated { role: second_role },
-            ))
-            .unwrap();
+        let path = super::realm_role_path(role.role_id);
+        let value = |seed| AdminConflictValue {
+            value: Some(format!("definition {seed}")),
+            dot: crate::tests::groups::dot(seed),
+        };
+        let values = vec![value(24), value(27)];
+        let conflict = AdminConflict {
+            path: path.clone(),
+            values,
+        };
+        previous_state.conflicts.insert(path, conflict);
 
         let mut operation = ClaimInitialOperation::new(ClaimInitialInput {
             actor: claiming_actor.clone(),

@@ -19,6 +19,8 @@ pub mod quarantine;
 pub mod reads;
 pub mod reconcile;
 pub mod registry;
+#[cfg(test)]
+mod rights_tests;
 pub mod validate;
 
 use byteview::ByteView;

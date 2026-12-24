@@ -347,7 +347,7 @@ pub fn outbox_drain_after() {
         role,
     });
     operation.step = Step::Write;
-    let written = ChildOutcome::new(Ok::<_, RealmRoleError>((auth_doc.clone(), true)));
+    let written = ChildOutcome::new(Ok::<_, RealmRoleError>(Some((auth_doc.clone(), true))));
     let Ok(Next::Then { output, calls }) = operation.next(IoResult::Child(written)) else {
         panic!("expected the document with the drain timer");
     };

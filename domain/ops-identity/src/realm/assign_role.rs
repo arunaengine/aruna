@@ -9,6 +9,7 @@ use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::AUTH_KEYSPACE;
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::reducer::overlay::settle_administrators;
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::storage_entries::{
     conflict_write_entries, reducer_state_entry, stale_conflict_deletes,
@@ -23,6 +24,7 @@ use thiserror::Error;
 
 use crate::admin_roles::{RoleScope, assign_roles};
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::checked_write::CheckedWrite;
 use crate::realm::AfterWrite;
 use crate::realm::write_stage::{WriteStage, WriteStep};
 use crate::sync::outbox::record::{new_identified_record, outbox_write_entry};
@@ -111,14 +113,7 @@ impl Operation for AssignRolesOperation {
             return Err(AssignRolesError::InvalidUserId);
         }
         Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: AuthContext::from(&self.input.actor),
-                path: format!(
-                    "/{}/admin/roles/{}",
-                    self.input.realm_id, self.input.user_id
-                ),
-                required_permission: Permission::WRITE,
-            },
+            self.check(),
         ))))
     }
 
@@ -131,12 +126,12 @@ impl Operation for AssignRolesOperation {
                 if !result.child::<bool, AuthorizationError>()?? {
                     return Err(AssignRolesError::Unauthorized);
                 }
-                self.step = Step::Write;
-                Ok(Next::Call(IoCall::child(RoleWrite::new(
-                    self.input.clone(),
-                ))))
+                Ok(Next::Call(self.change()))
             }
-            Step::Write => self.written(result),
+            Step::Write => {
+                let written = result.child::<Option<AssignedRoles>, AssignRolesError>()??;
+                self.written(written.ok_or(AssignRolesError::Unauthorized)?)
+            }
             Step::Announce => self.announced(result),
         }
     }
@@ -151,11 +146,27 @@ impl AssignRolesOperation {
         }
     }
 
+    fn change(&mut self) -> IoCall {
+        self.step = Step::Write;
+        let write = RoleWrite::new(self.input.clone());
+        IoCall::child(CheckedWrite::new(Some(self.check()), write))
+    }
+
+    fn check(&self) -> CheckPermissionsConfig {
+        CheckPermissionsConfig {
+            auth_context: AuthContext::from(&self.input.actor),
+            path: format!(
+                "/{}/admin/roles/{}",
+                self.input.realm_id, self.input.user_id
+            ),
+            required_permission: Permission::WRITE,
+        }
+    }
+
     fn written(
         &mut self,
-        result: IoResult,
+        (document, outbox): AssignedRoles,
     ) -> Result<Next<RealmAuthorizationDocument>, AssignRolesError> {
-        let (document, outbox) = result.child::<AssignedRoles, AssignRolesError>()??;
         match super::after_write(&self.input.actor, document.realm_id, outbox) {
             Some(AfterWrite::Drain(drain)) => Ok(Next::Then {
                 output: document,
@@ -298,6 +309,7 @@ impl RoleWrite {
                 role.assigned_users.remove(&self.input.user_id);
             }
         }
+        settle_administrators(&mut auth_doc.roles, &reducer_state);
         let narrowed = aruna_core::admin_documents::roles_narrowed(&roles_before, &auth_doc.roles);
 
         let key = (*auth_doc.realm_id.as_bytes()).into();

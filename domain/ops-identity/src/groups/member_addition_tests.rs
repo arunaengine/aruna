@@ -387,7 +387,7 @@ fn writes_reducer_conflicts() {
     // With admin events queued, the drain wake and the new member's notice follow.
     let mut checked = AddUserOperation::new(operation.input.clone());
     checked.step = Step::Write;
-    let written = ChildOutcome::new(Ok::<_, AddUserError>((updated_auth_doc, true, true)));
+    let written = ChildOutcome::new(Ok::<_, AddUserError>(Some((updated_auth_doc, true, true))));
     let Ok(Next::Then { calls, .. }) = checked.next(IoResult::Child(written)) else {
         panic!("expected the document with the calls after the write");
     };
@@ -432,7 +432,7 @@ fn conflict_skips_notification() {
     // A user who is no new member gets no notice; only the drain wake follows.
     let mut checked = AddUserOperation::new(input);
     checked.step = Step::Write;
-    let written = ChildOutcome::new(Ok::<_, AddUserError>((result, outbox, newly_added)));
+    let written = ChildOutcome::new(Ok::<_, AddUserError>(Some((result, outbox, newly_added))));
     let Ok(Next::Then { calls, .. }) = checked.next(IoResult::Child(written)) else {
         panic!("expected the drain wake after the write");
     };
@@ -701,7 +701,7 @@ fn calls_after_write(user_seed: u8) -> Vec<IoCall> {
         role_ids: HashSet::from([role_id]),
     });
     operation.step = Step::Write;
-    let written = ChildOutcome::new(Ok::<_, AddUserError>((auth_doc, true, true)));
+    let written = ChildOutcome::new(Ok::<_, AddUserError>(Some((auth_doc, true, true))));
     match operation.next(IoResult::Child(written)) {
         Ok(Next::Then { output, calls }) => {
             assert!(output.roles[&role_id].assigned_users.contains(&user_id));
