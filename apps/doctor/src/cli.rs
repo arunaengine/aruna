@@ -333,8 +333,8 @@ pub enum RealmCommands {
         #[arg(long)]
         confirm: Option<String>,
     },
-    /// Write the decided documents into a node, which can start afterwards. A run that is stopped
-    /// changes nothing.
+    /// Write the decided documents into a node. It can start once every node of the realm has taken
+    /// them. A run that is stopped changes nothing.
     Take {
         /// Folder of the stopped node after `export`.
         #[arg(long)]

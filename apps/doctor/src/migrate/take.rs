@@ -1,4 +1,4 @@
-//! Writes the documents that a realm decided on into one of its nodes, which can start afterwards.
+//! Writes the documents that a realm decided on into one of its nodes, before any of them starts.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -39,7 +39,7 @@ pub async fn take_decision(request: TakeRequest) -> Result<(), CliError> {
     let documents = take(&request).await?;
     println!(
         "The node holds the {documents} documents its realm decided on and announces them once it \
-         starts. It can start now."
+         starts. Start it only after every node of the realm has taken the decision."
     );
     Ok(())
 }
