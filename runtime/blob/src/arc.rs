@@ -22,6 +22,9 @@ pub(crate) type Files = BTreeMap<String, (String, Vec<u8>)>;
 
 pub(crate) type Pointers = std::collections::BTreeSet<String>;
 
+/// Paths a pushed commit may have. A snapshot stays within them, so its clone can be pushed.
+pub(crate) const MAX_PATHS: usize = 10_000;
+
 pub async fn convert(request: Value) -> std::io::Result<Value> {
     let mut process = Command::new("python3");
     process.args(["-c", include_str!("arc.py")]);
@@ -649,6 +652,13 @@ async fn snapshot_files(
     base: Option<&str>,
 ) -> std::io::Result<Result<(Files, Pointers), String>> {
     let (_, jsonld, objects) = source;
+    // Every layout adds at least two metadata files to the linked ones.
+    let paths = objects.len() + 2;
+    if paths > MAX_PATHS {
+        return Ok(Err(format!(
+            "a Git repository holds at most {MAX_PATHS} files, but this dataset needs {paths}"
+        )));
+    }
     let value: Value = serde_json::from_str(jsonld)?;
     if metadata_layout(&value) == Layout::RoCrate {
         return crate::rocrate::files(jsonld, objects).map(Ok);

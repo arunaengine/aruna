@@ -357,6 +357,52 @@ async fn follows_replaced_files() {
     assert_eq!(held(&refs).await, pointer(&"d".repeat(64)).trim_end());
 }
 
+/// A snapshot source with `count` linked files.
+fn many(count: usize) -> GitSnapshot {
+    let (live, linked) = stored();
+    let mut source = snapshot(live.to_string());
+    let object = |index: usize| LinkedObject {
+        entity: format!("data/{index}.csv"),
+        path: Some(format!("data/{index}.csv")),
+        ..linked.clone()
+    };
+    source.objects = (0..count).map(object).collect();
+    source
+}
+
+// Older repositories hold snapshots with more paths than a push may have.
+#[tokio::test]
+async fn reads_large_snapshots() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path();
+    git(path, &["init", "-q", "--initial-branch=main"]).await;
+    let source = many(9_999);
+    let files = files(&source.jsonld, &source.objects).expect("plain files");
+    let (aruna, _) = crate::arc::snapshot_commit(path, &source, &Refs::new(), files)
+        .await
+        .expect("commit");
+    let rocrate = read(path, &aruna).await.expect("tree is read");
+    assert!(rocrate.is_ok());
+}
+
+// A snapshot has to fit the paths a push may have, its two metadata files included.
+#[tokio::test]
+async fn refuses_large_snapshots() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path();
+    git(path, &["init", "-q", "--initial-branch=main"]).await;
+    let (aruna, _) = crate::arc::generate(path, many(9_998), &Refs::new())
+        .await
+        .expect("generate runs")
+        .expect("snapshot fits");
+    assert_eq!(tree(path, &aruna).await.len(), 10_000);
+    let error = crate::arc::generate(path, many(9_999), &Refs::new())
+        .await
+        .expect("generate runs")
+        .expect_err("one path too many");
+    assert!(error.contains("at most 10000 files"), "{error}");
+}
+
 #[tokio::test]
 async fn switches_arc_main() {
     let (directory, first) = repository().await;

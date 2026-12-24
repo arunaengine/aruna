@@ -86,7 +86,8 @@ https://node.example/api/v1/git/<document-id>.git
 | Distinct commits per push (new commits plus updated ref targets) | 128 |
 | Paths per tree | 10,000 |
 
-Store large files with Git LFS.
+Store large files with Git LFS. A dataset that needs more paths gets no snapshot, and the `error` of
+its repository status says so.
 
 ### Checks before a push becomes visible
 

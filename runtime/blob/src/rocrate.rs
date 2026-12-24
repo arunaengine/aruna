@@ -101,9 +101,6 @@ async fn tree_files(
         if let [_, "blob", oid, size] = fields[..] {
             rows.push((path, oid, size.parse::<u64>().map_err(|_| invalid())?));
         }
-        if rows.len() > 10_000 {
-            return Err(invalid());
-        }
     }
     let small: Vec<&str> = rows
         .iter()
