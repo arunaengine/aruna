@@ -538,7 +538,8 @@ bucket and the table's group.
 
 **Behavior**
 - The source is Parquet, Arrow IPC, CSV, TSV, JSON Lines or XLSX files, text also gzip or zstd
-  compressed, or an Iceberg table. The files of one source share a format and compression.
+  compressed, or an Iceberg table. The files of one source share a format and compression, CSV
+  and TSV files also their header line.
 - An XLSX file is read from its first sheet with cells, the first row naming the columns.
 - The job is pinned by the server to the table's node; a node without an executor refuses it.
 - The rows are sorted by `sort_by`, written in the table's schema with Bloom filters on `lookup`,

@@ -102,7 +102,7 @@ pub struct ImportPreview {
     pub selected_sheet: Option<String>,
     pub columns: Vec<TableColumn>,
     pub row_count: u64,
-    /// The first rows as JSON objects.
+    /// The first rows as JSON objects; a decimal of more than 15 digits is text.
     #[schema(value_type = Vec<Object>)]
     pub sample_rows: Vec<serde_json::Value>,
 }
