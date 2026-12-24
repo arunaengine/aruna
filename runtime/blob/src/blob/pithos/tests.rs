@@ -2,7 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{TestContext, failing_close, setup_two_backends, stream_from_bytes, test_user_id};
+use super::{
+    TestContext, failing_close, setup_blob_handle, setup_two_backends, stream_from_bytes,
+    test_user_id,
+};
 use crate::blob::BlobHandler;
 use crate::blob::pithos::{OBJECT_PATH, read};
 use aruna_core::errors::BlobError;
@@ -1156,7 +1159,7 @@ async fn copies_never_deadlock() {
     use crate::blob::pithos::{budget_permits, working_set};
 
     // Twice the copies whose reads fill the budget: each holds its read until its write ends.
-    let context = setup_two_backends().await;
+    let context = setup_blob_handle(1_000).await;
     let handler = context.blob_handle.handler.clone();
     let (source, seal) = unlocked_copy(&handler).await;
     let share = working_set(source.blob_size).div_ceil(1 << 20) as usize;
