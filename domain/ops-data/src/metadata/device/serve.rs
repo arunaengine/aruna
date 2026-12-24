@@ -712,6 +712,7 @@ enum BatchStep {
     Held,
     Write,
     Dots,
+    Applied,
     Update,
 }
 
@@ -757,6 +758,14 @@ impl Operation for DeviceBatchOperation {
             }
             BatchStep::Dots => match metadata_event(result)? {
                 MetadataEvent::ContainsDotResult { contains: true, .. } => self.next_dot(),
+                _ => Err(SyncRefusal::Unavailable),
+            },
+            // The device sends an edit again whose answer got lost. It must not be logged twice.
+            BatchStep::Applied => match metadata_event(result)? {
+                MetadataEvent::ContainsDotResult { contains: true, .. } => {
+                    Ok(Next::Done(self.record()?.clone()))
+                }
+                MetadataEvent::ContainsDotResult { .. } => self.update(),
                 _ => Err(SyncRefusal::Unavailable),
             },
             BatchStep::Update => match result.child::<Document, UpdateDocumentError>()? {
@@ -826,6 +835,7 @@ impl DeviceBatchOperation {
         }
         self.dots = (batch.base_clock.0.iter())
             .map(|(actor, counter)| (actor.0, *counter))
+            .chain([(batch.actor, batch.counter)])
             .collect();
         let auth = self.auth.as_ref().ok_or(IoError::Unfinished)?;
         let check = write_check(auth, &record.permission_path);
@@ -835,12 +845,14 @@ impl DeviceBatchOperation {
     }
 
     /// An edit whose dependencies never reached this holder would wait in its log forever; the
-    /// device retries it instead, or learns the dependency was refused.
+    /// device retries it instead, or learns the dependency was refused. The edit's own dot is last.
     fn next_dot(&mut self) -> BatchTurn {
-        let Some((actor, counter)) = self.dots.pop_front() else {
-            return self.update();
+        let dot = self.dots.pop_front();
+        self.step = match self.dots.is_empty() {
+            true => BatchStep::Applied,
+            false => BatchStep::Dots,
         };
-        self.step = BatchStep::Dots;
+        let (actor, counter) = dot.ok_or(IoError::Unfinished)?;
         Ok(Next::Call(metadata_call(MetadataEffect::ContainsDot {
             graph_iri: self.record()?.graph_iri.clone(),
             actor,

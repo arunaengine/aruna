@@ -4,6 +4,7 @@
 
 use crate::topology;
 use aruna_ops_data::metadata::forward::routed::export::RoutedExportOperation;
+use aruna_ops_data::metadata::forward::routed::write::ApplyBatchOperation;
 use aruna_runner::driver::drive;
 
 use std::time::Duration;
@@ -12,7 +13,9 @@ use crate::metadata_calls::get_metadata_routed;
 use crate::metadata_calls::route_metadata_update;
 use aruna_core::metadata::api::{RoCrateExportView, UpdateDocumentMutation};
 use aruna_core::structured_id::StructuredId;
+use aruna_ops_data::device::publish_queue::PublishKind;
 use aruna_ops_data::device::replica_store::read_replica;
+use aruna_ops_data::device::sync_status::read_publish_entries;
 use aruna_ops_data::metadata::api::export_types::{ExportMetadataRequest, GetVisibleRequest};
 use aruna_ops_data::metadata::create_document::mint_local_document;
 use aruna_ops_data::metadata::device::drain::drain_publish_queue;
@@ -305,5 +308,22 @@ async fn replacement_removes_scaffold() -> TestResult<()> {
         replaced,
     )
     .await?;
+
+    // An edit whose answer got lost is sent again, and the holder answers with the change it has.
+    let entries = drive(read_publish_entries(), &device.context).await?;
+    let sent = entries.into_iter().find_map(|entry| match entry.kind {
+        PublishKind::Edit {
+            batch, authored, ..
+        } => Some((batch, authored)),
+        PublishKind::Create => None,
+    });
+    let sent = sent.ok_or("the device keeps the edit it published")?;
+    let mut events = Vec::new();
+    for _ in 0..2 {
+        let target = (realm.realm_id, document_id);
+        let again = ApplyBatchOperation::new(target, sent.clone(), realm.bearer_token());
+        events.push(drive(again, &device.context).await?.last_event_id);
+    }
+    assert_eq!(events[0], events[1]);
     Ok(())
 }
