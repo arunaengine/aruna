@@ -1142,13 +1142,19 @@ impl RunTaskOperation {
                 .get(name)
                 .map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned())
         };
-        let exit_code = text("exit")
+        let mut exit_code = text("exit")
             .and_then(|code| code.parse().ok())
             .or(summary.exit_code);
+        let usage = text("usage").unwrap_or_default();
+        let noted = |name: &str| -> Option<i32> {
+            (usage.lines()).find_map(|line| line.strip_prefix(name)?.parse().ok())
+        };
         // The wrapper reports 0 for another code that the task accepts, and notes that one here.
-        let accepted_code = text("usage").and_then(|usage| {
-            (usage.lines()).find_map(|line| line.strip_prefix("exit_code ")?.parse().ok())
-        });
+        let mut accepted_code = noted("exit_code ");
+        // After a kill for lack of memory the result may lack a part, so no code is accepted.
+        if accepted_code.is_some() && noted("oom_kills ") > Some(0) {
+            (exit_code, accepted_code) = (Some(137), None);
+        }
         let tail = |name: &str, fallback: Option<&String>| {
             files
                 .get(name)

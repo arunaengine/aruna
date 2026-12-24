@@ -390,6 +390,27 @@ fn reports_failed_child() {
     );
 }
 
+// A tool that lost a process for lack of memory may have left a part of its result, so no code of
+// it is accepted and the task fails with the code of a kill.
+#[test]
+fn killed_tool_fails() {
+    let ran = projection(&Family::new([1; 32]), node(2), Vec::new());
+    for (kills, codes) in [(0, (Some(0), Some(1))), (2, (Some(137), None))] {
+        let usage = format!("memory_peak 2048\noom_kills {kills}\nexit_code 1\n");
+        let files = [("exit", "0\n"), ("usage", usage.as_str())];
+        let files = files.map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec()));
+        let mut task = RunTaskOperation::new(sample_run(), ingress(), Box::new(start_task()));
+        let _ = task
+            .collected(ChildSummary::from_projection(&ran), files.into())
+            .expect("an answer");
+        let TaskStep::Finished(ref finished) = task.step else {
+            panic!("expected a finished task, got {:?}", task.step);
+        };
+        assert_eq!((finished.exit_code, finished.accepted_code), codes);
+        assert_eq!(finished.usage, None);
+    }
+}
+
 /// Stores a control file of the sample task as its child job would.
 async fn store_control(
     context: &aruna_runner::driver::DriverContext,
