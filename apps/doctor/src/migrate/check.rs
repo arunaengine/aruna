@@ -125,7 +125,10 @@ fn write_result(request: CheckRequest) -> Result<(), BackupError> {
         let output = output.display();
         return Err(refused(format!("{output} exists already; name a new file")));
     }
-    check_target_path(&[&request.database_path], &output)?;
+    let others = [&request.craqle_path, &request.sync_path, &request.files_at];
+    let others = others.into_iter().flatten().map(PathBuf::as_path);
+    let folders: Vec<_> = others.chain([request.database_path.as_path()]).collect();
+    check_target_path(&folders, &output)?;
     let check = Check::read(request)?;
     let findings = check.findings();
     let file = File::create_new(&output)?;
