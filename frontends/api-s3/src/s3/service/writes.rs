@@ -30,6 +30,7 @@ use aruna_ops_data::s3::object::delete::bulk::{
     BulkDeleteEntry, BulkDeleteInput, BulkDeleteOperation,
 };
 use aruna_ops_data::s3::object::delete::{DeleteIfMatch, DeleteObjectOperation};
+use aruna_ops_data::s3::object::head::{HeadObjectInput, HeadObjectOperation};
 use aruna_ops_data::s3::object::member::read::{MemberPayload, MemberRequest};
 use aruna_ops_data::s3::object::member::write::CopyPath;
 use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectError, PutObjectOperation};
@@ -471,6 +472,19 @@ pub(super) async fn copy_object(
             (&source_key, source_version_id.is_some()),
         )
         .await?;
+    // A copied link answers the ETag it records, so its target must be readable, as for a HEAD.
+    let head = HeadObjectOperation::new(HeadObjectInput {
+        bucket: source_bucket.clone(),
+        key: source_key.clone(),
+        version_id: source_version_id,
+    });
+    let head = drive(head, &adapter.state)
+        .await
+        .map_err(IntoS3Error::into_s3_error)?;
+    if let Some(binding) = head.source_binding.as_ref() {
+        let reader = (&user_access, Some(&source_auth_context));
+        adapter.check_link(reader, &source_bucket, binding).await?;
+    }
     let dest_group_id = dest_bucket_info
         .as_ref()
         .map(|bucket_info| bucket_info.group_id)
