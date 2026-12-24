@@ -247,6 +247,7 @@ fn delete_covers_record() {
     let actor = actor();
     let mut stored = record(&actor);
     stored.updated_at_ms = fixed_ms() + 1_000;
+    stored.last_event_id = Ulid::from_parts(stored.updated_at_ms, 1);
     let rows = written(after_reads(
         &mut operation(&actor, &stored),
         &stored,
@@ -255,7 +256,12 @@ fn delete_covers_record() {
     ));
     let tombstone: GraphLifecycleRecord =
         postcard::from_bytes(rows_in(&rows, GRAPH_LIFECYCLE_KEYSPACE)[0]).unwrap();
-    assert_eq!(tombstone.updated_at_ms, stored.updated_at_ms);
+    assert!(tombstone.updated_at_ms >= stored.updated_at_ms);
+    let DocumentOutboxEvent::Upsert { change, .. } = &outboxes(&rows)[0].event else {
+        panic!("expected a lifecycle upsert");
+    };
+    let deleted = (change.current.generation, change.current.event_id);
+    assert!(deleted > (stored.updated_at_ms, stored.last_event_id));
 }
 
 // Every record of a document rides the bucket its create stamped, so the lifecycle
