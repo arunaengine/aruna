@@ -29,8 +29,11 @@ pub const DOCUMENT_LINK_KEYSPACE: &str = "metadata_document_links";
 /// entered again when the node holds the shard once more.
 pub const LEFT_RECORD_KEYSPACE: &str = "metadata_left_records";
 /// One small row per registry record by group and time of its last change, with its shard and
-/// whether everybody may read it. Lists by time and all counts rest on it.
+/// whether everybody may read it. Lists of one group by time and all counts rest on it.
 pub const GROUP_UPDATED_KEYSPACE: &str = "metadata_group_updated";
+/// One row without a value per registry record by the time of its last change, so the list of the
+/// latest documents of all groups reads no group on its own.
+pub const RECENT_INDEX_KEYSPACE: &str = "metadata_recent_index";
 /// The documents that claim a path, by group and path, each with the event that made the claim.
 /// A create claims its path as soon as this node accepts it.
 pub const PATH_CLAIM_KEYSPACE: &str = "metadata_path_claims";
@@ -714,6 +717,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     DOCUMENT_LINK_KEYSPACE,
     LEFT_RECORD_KEYSPACE,
     GROUP_UPDATED_KEYSPACE,
+    RECENT_INDEX_KEYSPACE,
     PATH_CLAIM_KEYSPACE,
     VISIBILITY_INDEX_KEYSPACE,
     VISIBILITY_STATE_KEYSPACE,

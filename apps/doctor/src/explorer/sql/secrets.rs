@@ -15,6 +15,7 @@ const SHOWN: &[&str] = &[
     names::GROUP_KEYSPACE,
     names::OWNER_INDEX_KEYSPACE,
     names::GROUP_UPDATED_KEYSPACE,
+    names::RECENT_INDEX_KEYSPACE,
     names::PATH_CLAIM_KEYSPACE,
     names::SUBJECT_INDEX_KEYSPACE,
     names::SUBJECT_CLAIMS_KEYSPACE,
