@@ -811,6 +811,245 @@ mod tests {
         }
     }
 
+    /// The first line of a node in a realm where all hold shard 1, and each of the others belongs to
+    /// one or two nodes. Nobody holds shard 9.
+    fn node(id: &str, form: Form) -> Line {
+        let held = [("a", vec![1, 2]), ("b", vec![1, 3]), ("c", vec![1, 3, 4])];
+        let holders = held.map(|(id, shards)| {
+            let shards = shards.into_iter().map(shard);
+            (id.to_string(), shards.collect())
+        });
+        Line::Node(NodeLine {
+            realm: "realm".to_string(),
+            node: id.to_string(),
+            form,
+            realm_nodes: ["a", "b", "c"].map(String::from).to_vec(),
+            holders: BTreeMap::from(holders),
+        })
+    }
+
+    fn entry(kind: &str, id: &str, place: Place, facts: &[(&str, &str)]) -> Line {
+        let facts = (facts.iter()).map(|(name, fact)| (name.to_string(), fact.to_string()));
+        Line::Entry(Entry {
+            kind: kind.to_string(),
+            id: id.to_string(),
+            place,
+            facts: facts.collect(),
+            own: BTreeMap::new(),
+        })
+    }
+
+    struct Folder(tempfile::TempDir);
+
+    impl Folder {
+        fn new() -> Self {
+            Self(tempfile::tempdir().unwrap())
+        }
+
+        fn write(&self, name: &str, lines: &[Line]) -> PathBuf {
+            let path = self.0.path().join(name);
+            let lines = lines
+                .iter()
+                .map(|line| serde_json::to_string(line).unwrap());
+            std::fs::write(&path, lines.collect::<Vec<_>>().join("\n")).unwrap();
+            path
+        }
+    }
+
+    #[test]
+    fn asks_only_holders() {
+        let folder = Folder::new();
+        let document = |id: &str, on: u32, event: &str| {
+            entry("document", id, Place::Shard(shard(on)), &[(NEWEST, event)])
+        };
+        let files = [
+            folder.write(
+                "one",
+                &[
+                    node("a", Form::Old),
+                    entry("bucket", "x", Place::Node, &[]),
+                    document("away", 4, "5"),
+                    document("both", 1, "5"),
+                    document("first", 2, "5"),
+                    document("lost", 1, "5"),
+                    document("nobody", 9, "5"),
+                    document("other", 1, "5"),
+                    Line::End,
+                ],
+            ),
+            folder.write(
+                "two",
+                &[
+                    node("b", Form::Old),
+                    document("both", 1, "5"),
+                    document("other", 1, "6"),
+                    Line::End,
+                ],
+            ),
+            folder.write(
+                "three",
+                &[
+                    node("c", Form::Old),
+                    document("both", 1, "5"),
+                    document("lost", 1, "5"),
+                    document("other", 1, "5"),
+                    Line::End,
+                ],
+            ),
+        ];
+
+        let found = Comparison::read(&files).unwrap();
+
+        let expected = [
+            "document away: missing on three, there on one; nobody can announce it, as no holder \
+             of its shard has it by the settings of one and two and three",
+            "document lost: missing on two, there on one and three",
+            "document nobody: nobody can announce it, as no holder of its shard has it by the \
+             settings of one and two and three",
+            "document other: newest event: 5 one and three, 6 two",
+        ];
+        assert_eq!(found.differences, expected);
+        let open = found.open_shards().unwrap().shards;
+        assert_eq!(open, [shard(1), shard(4)].into_iter().collect());
+        let text = found.to_string();
+        assert!(text.contains("not compared with the others: 1 bucket"));
+        assert!(text.ends_with("NO: something differs (4 document).\n"));
+
+        let two = Comparison::read(&files[..2]).unwrap();
+        assert!(two.notes[0].ends_with("are not here: c"), "{:?}", two.notes);
+        // The third node may have the document of its shard.
+        assert!(!two.differences.iter().any(|text| text.contains("away")));
+    }
+
+    #[test]
+    fn believes_any_node() {
+        let folder = Folder::new();
+        let document =
+            |id: &str, on: u32| entry("document", id, Place::Shard(shard(on)), &[(NEWEST, "5")]);
+        let settings = |epoch: &str| {
+            let facts = [("placement activations", epoch)];
+            entry("realm settings", "all", Place::Everywhere, &facts)
+        };
+        // The second node knows nothing yet of the shards that moved to it.
+        let mut two = node("b", Form::Old);
+        if let Line::Node(two) = &mut two {
+            two.holders.remove("b");
+        }
+        let one = [
+            node("a", Form::Old),
+            document("1", 1),
+            settings("1 aa"),
+            Line::End,
+        ];
+        let two = [two, document("2", 1), settings("1 bb"), Line::End];
+        let files = [folder.write("one", &one), folder.write("two", &two)];
+        let mut found = Comparison::read(&files).unwrap().differences;
+        let settings = found.pop().unwrap();
+        assert!(settings.ends_with(SETTLE_PLACEMENT), "{settings}");
+        let expected = [
+            "document 1: missing on two, there on one",
+            "document 2: missing on one, there on two",
+        ];
+        assert_eq!(found, expected);
+
+        // By the settings of the second node only the first one could announce the document.
+        let Ok(mut comparison) = Comparison::read(&files) else {
+            panic!("the files are readable");
+        };
+        comparison.nodes[1].line.holders.remove("c");
+        let entries = [None, NodeFile::open(&files[1]).unwrap().next];
+        let silent = comparison.silent_holders(&entries, &[0, 1], &shard(1));
+        assert!(silent.unwrap().ends_with("by the settings of two"));
+    }
+
+    #[test]
+    fn names_silent_authors() {
+        let folder = Folder::new();
+        let id = |id: &str, author: &str, event: &str| {
+            let facts = [(AUTHOR, author), (NEWEST, event)];
+            entry("persistent id", id, Place::Shard(shard(1)), &facts)
+        };
+        let one = [
+            node("a", Form::Old),
+            id("behind", "b", "6"),
+            id("fine", "a", "5"),
+            id("stranger", "z", "5"),
+            Line::End,
+        ];
+        let two = [
+            node("b", Form::Old),
+            id("behind", "b", "5"),
+            id("fine", "a", "5"),
+            id("stranger", "z", "5"),
+            Line::End,
+        ];
+        let files = [folder.write("one", &one), folder.write("two", &two)];
+        let found = Comparison::read(&files).unwrap().differences;
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].contains("newest event 6, since its author two lacks it"));
+        assert!(found[1].contains("its author z is no node of the realm"));
+    }
+
+    #[test]
+    fn expects_other_nodes() {
+        let folder = Folder::new();
+        let group =
+            |id: &str, record: &str| entry("group", id, Place::Everywhere, &[("record", record)]);
+        let write = |name: &str, node: Line, groups: &[(&str, &str)]| {
+            let groups = groups.iter().map(|(id, record)| group(id, record));
+            let lines: Vec<_> = [node]
+                .into_iter()
+                .chain(groups)
+                .chain([Line::End])
+                .collect();
+            folder.write(name, &lines)
+        };
+        let all = [("1", "1 aa"), ("2", "1 bb")];
+        let old = [
+            write("one", node("a", Form::Old), &all),
+            write("two", node("b", Form::Old), &[("2", "1 cc")]),
+        ];
+        // The second node lacked a group, and had an older record of the other one.
+        let new = write("new", node("b", Form::New), &all);
+        let found = Comparison::read(&[old[0].clone(), old[1].clone(), new.clone()]).unwrap();
+        assert_eq!(found.expected.len(), 2, "{found}");
+        // Without the first node nobody can explain the change.
+        let found = Comparison::read(&[old[1].clone(), new]).unwrap();
+        let expected = [
+            "group 1: is new on new and in no old file",
+            "group 2: changed on new: another content of record (before against after)",
+        ];
+        assert_eq!(found.differences, expected);
+    }
+
+    #[test]
+    fn refuses_odd_files() {
+        let folder = Folder::new();
+        let group = |id| entry("group", id, Place::Everywhere, &[]);
+        let good = folder.write("good", &[node("a", Form::Old), Line::End]);
+        let mut other = node("b", Form::Old);
+        if let Line::Node(node) = &mut other {
+            node.realm = "other".to_string();
+        }
+        let cases = [
+            (vec![node("b", Form::Old), group("1")], "did not finish"),
+            (vec![group("1"), Line::End], "does not begin with a node"),
+            (
+                vec![node("b", Form::Old), group("2"), group("1"), Line::End],
+                "not in order",
+            ),
+            (vec![other, Line::End], "of two realms"),
+            (vec![node("a", Form::Old), Line::End], "the same node"),
+        ];
+        for (lines, reason) in cases {
+            let odd = folder.write("odd", &lines);
+            let error = Comparison::read(&[good.clone(), odd]).err().unwrap();
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+        let error = Comparison::read(&[good]).err().unwrap();
+        assert!(error.to_string().contains("at least two"), "{error}");
+    }
+
     #[test]
     fn shards_survive_file() {
         let folder = tempfile::tempdir().unwrap();
