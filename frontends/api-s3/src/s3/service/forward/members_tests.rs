@@ -5,6 +5,7 @@
 
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
+use aruna_core::structs::storage::distribution::DataStrategy;
 use http::{Extensions, HeaderMap, Method, Uri};
 use s3s::dto::{ETag, ETagCondition, GetObjectInput, PutObjectInput, StreamingBlob};
 use s3s::{S3, S3Request};
@@ -1598,6 +1599,58 @@ async fn relay_replaces_metadata() {
     let (_, read) = read(&members, 1, "k/dst").await;
     let metadata = read.metadata.unwrap_or_default();
     assert_eq!(metadata.get("lab").map(String::as_str), Some("relay"));
+}
+
+/// Members whose node 2 holds a version of `q/src`, of which node 3 has only the record.
+async fn record_member(strategy: DataStrategy) -> (Members, String) {
+    let members = members(4, &["h", "p", "t"], 1).await;
+    put(&members, 2, "q/first", b"held").await;
+    let source = copy(&members, 2, ("q/first", "q/src"), Some(("lab", "spire")))
+        .await
+        .unwrap();
+    let version = source.version_id.unwrap();
+    members
+        .keep_record((2, 3, strategy), ("q/src", &version), b"held")
+        .await;
+    (members, version)
+}
+
+/// The HEAD answer of node `on` for one version of `q/src`.
+async fn head_version(members: &Members, on: usize, version: &str) -> s3s::dto::HeadObjectOutput {
+    let node = &members.nodes[on];
+    let input = s3s::dto::HeadObjectInput {
+        bucket: BUCKET.to_string(),
+        key: "q/src".to_string(),
+        version_id: Some(version.to_string()),
+        ..Default::default()
+    };
+    let head = request(
+        input,
+        Method::HEAD,
+        members.user_on(on),
+        node.bucket().await,
+    );
+    node.service.head_object(head).await.unwrap().output
+}
+
+// A member with only the record of a version answers its HEAD as the holder does, and from the
+// record alone while the holder's S3 endpoint is away.
+#[tokio::test]
+async fn record_answers_head() {
+    let (mut members, version) = record_member(DataStrategy::Stream).await;
+    let held = head_version(&members, 2, &version).await;
+    assert!(held.e_tag.is_some() && held.metadata.is_some());
+    let here = head_version(&members, 3, &version).await;
+    assert_eq!(here.e_tag, held.e_tag);
+    assert_eq!(here.content_length, Some(4));
+    assert_eq!(here.metadata, held.metadata);
+    assert_eq!(here.version_id, held.version_id);
+    assert!(here.last_modified.is_some());
+
+    members.nodes[2].stop().await;
+    let alone = head_version(&members, 3, &version).await;
+    assert_eq!(alone.content_length, Some(4));
+    assert_eq!(alone.version_id, held.version_id);
 }
 
 // A HEAD of a missing key the member keeps records of is a plain miss.

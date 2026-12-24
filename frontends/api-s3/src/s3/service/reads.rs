@@ -27,6 +27,7 @@ use aruna_core::structs::storage::backend_import::ObjectIfMatch;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
 use aruna_core::structs::storage::distribution::delegation::COPY_CONTEXT_HEADER;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
+use aruna_ops_data::distribution::held::record_only;
 use aruna_ops_data::s3::object::attributes::{
     GetAttributesInput, GetAttributesOperation, PartSelection,
 };
@@ -432,7 +433,8 @@ pub(super) async fn head_object(
         bucket: bucket.clone(),
         key: key.clone(),
         version_id,
-    });
+    })
+    .with_records();
 
     let result = match drive(operation, &adapter.state).await {
         Ok(result) => result,
@@ -457,6 +459,16 @@ pub(super) async fn head_object(
             };
         }
     };
+
+    // A record without bytes names no ETag, so the coordinator answers while it is reachable.
+    if stale.is_none() && (result.source_binding.as_ref()).is_some_and(record_only) {
+        let caller = (&user_access, bucket_info.as_ref());
+        let error = s3_error!(NoSuchVersion);
+        let read = adapter.missed_read(&req.extensions, caller, member_key, &error);
+        if let MemberRead::Remote { body, .. } = read.await? {
+            return Ok(forward::reads::forwarded_head(&body));
+        }
+    }
 
     // A link answers from its recorded target only to a caller who may read the target.
     if let Some(binding) = result.source_binding.as_ref() {
