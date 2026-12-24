@@ -27,6 +27,7 @@ use thiserror::Error;
 
 use crate::admin_roles::{RoleScope, create_role};
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::checked_write::CheckedWrite;
 use crate::auth::epoch_due::DueMarks;
 use crate::sync::notification_outbox::emit_notifications_effect;
 use crate::sync::outbox::record::{
@@ -184,11 +185,7 @@ impl Operation for AddRoleOperation {
     fn first(&mut self) -> Result<Next<(Group, GroupAuthorizationDocument)>, AddRoleError> {
         self.input.validate()?;
         Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: self.input.auth_context.clone(),
-                path: format!("/{}/g/{}/admin", self.input.realm_id, self.input.group_id),
-                required_permission: Permission::WRITE,
-            },
+            self.check(),
         ))))
     }
 
@@ -242,8 +239,18 @@ impl AddRoleOperation {
         let input = self.input.clone();
         let guard = self.guard;
         let seed = self.input.role.role_id.to_bytes();
-        let build = move || RoleAddition::new(input.clone(), guard);
+        let check = Some(self.check());
+        let build =
+            move || CheckedWrite::new(check.clone(), RoleAddition::new(input.clone(), guard));
         Next::Call(IoCall::retry_with(build, &seed))
+    }
+
+    fn check(&self) -> CheckPermissionsConfig {
+        CheckPermissionsConfig {
+            auth_context: self.input.auth_context.clone(),
+            path: format!("/{}/g/{}/admin", self.input.realm_id, self.input.group_id),
+            required_permission: Permission::WRITE,
+        }
     }
 
     fn announce(
@@ -260,7 +267,9 @@ impl AddRoleOperation {
         &mut self,
         result: IoResult,
     ) -> Result<Next<(Group, GroupAuthorizationDocument)>, AddRoleError> {
-        let added = result.child::<AddedRole, AddRoleError>()??;
+        let added = result
+            .child::<Option<AddedRole>, AddRoleError>()??
+            .ok_or(AddRoleError::Unauthorized)?;
         if added.2 {
             // A failed drain timer leaves the durable outbox retryable.
             let drain = IoCall::Effect(Box::new(schedule_drain_effect()));

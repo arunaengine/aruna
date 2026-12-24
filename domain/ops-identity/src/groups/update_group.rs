@@ -26,6 +26,7 @@ use thiserror::Error;
 use tracing::warn;
 
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::checked_write::CheckedWrite;
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
@@ -131,10 +132,7 @@ impl Operation for UpdateGroupOperation {
             return Err(UpdateGroupError::Unauthorized);
         }
         admin_change(&self.config)?;
-        Ok(self.check_permission(format!(
-            "/{}/g/{}/admin",
-            self.config.actor.realm_id, self.config.group_id
-        )))
+        Ok(self.check_permission())
     }
 
     fn next(&mut self, result: IoResult) -> UpdateTurn {
@@ -143,7 +141,10 @@ impl Operation for UpdateGroupOperation {
                 let allowed = result.child::<bool, AuthorizationError>()?;
                 self.handle_auth(allowed)
             }
-            UpdateGroupState::Write => result.child::<Group, UpdateGroupError>()?.map(Next::Done),
+            UpdateGroupState::Write => result
+                .child::<Option<Group>, UpdateGroupError>()??
+                .map(Next::Done)
+                .ok_or(UpdateGroupError::Unauthorized),
         }
     }
 }
@@ -156,22 +157,31 @@ impl UpdateGroupOperation {
         }
     }
 
-    fn check_permission(&self, path: String) -> Next<Group> {
-        Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: self.config.auth_context.clone(),
-                path,
-                required_permission: Permission::WRITE,
+    fn check_permission(&self) -> Next<Group> {
+        let check = CheckPermissionsOperation::new(self.check());
+        Next::Call(IoCall::child(check))
+    }
+
+    /// The right the current step asks for.
+    fn check(&self) -> CheckPermissionsConfig {
+        let (realm_id, group_id) = (self.config.actor.realm_id, self.config.group_id);
+        CheckPermissionsConfig {
+            auth_context: self.config.auth_context.clone(),
+            path: match self.state {
+                UpdateGroupState::AuthRealmAdmin => format!("/{realm_id}/admin/groups"),
+                _ => format!("/{realm_id}/g/{group_id}/admin"),
             },
-        )))
+            required_permission: Permission::WRITE,
+        }
     }
 
     /// The write reruns from its read after a lost commit, which also rereads the realm config.
     fn write(&mut self) -> Next<Group> {
+        let check = Some(self.check());
         self.state = UpdateGroupState::Write;
         let config = self.config.clone();
         let seed = self.config.actor.user_id.to_bytes();
-        let build = move || GroupUpdate::new(config.clone());
+        let build = move || CheckedWrite::new(check.clone(), GroupUpdate::new(config.clone()));
         Next::Call(IoCall::retry_with(build, &seed))
     }
 
@@ -182,8 +192,7 @@ impl UpdateGroupOperation {
             // group-admin check falls back to the realm group administration path.
             Ok(false) if self.state == UpdateGroupState::AuthGroupAdmin => {
                 self.state = UpdateGroupState::AuthRealmAdmin;
-                let path = format!("/{}/admin/groups", self.config.actor.realm_id);
-                Ok(self.check_permission(path))
+                Ok(self.check_permission())
             }
             Ok(false) => Err(UpdateGroupError::Unauthorized),
             Err(error) => {

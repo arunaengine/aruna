@@ -15,7 +15,7 @@ use aruna_core::storage_entries::{
     conflict_write_entries, reducer_state_entry, stale_conflict_deletes,
 };
 use aruna_core::structs::execution::notification::ResourceEvent;
-use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
+use aruna_core::structs::identity::auth::{Actor, Permission};
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -26,7 +26,8 @@ use std::collections::HashSet;
 use thiserror::Error;
 
 use crate::admin_roles::{RoleScope, assign_roles};
-use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::check_permissions::CheckPermissionsOperation;
+use crate::auth::checked_write::CheckedWrite;
 use crate::auth::epoch_due::DueMarks;
 use crate::sync::notification_outbox::emit_notifications_effect;
 use crate::sync::outbox::record::{
@@ -133,14 +134,7 @@ impl Operation for AddUserOperation {
             return Err(AddUserError::InvalidUserId);
         }
         Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: AuthContext::from(&self.input.actor),
-                path: format!(
-                    "/{}/g/{}/admin/users/{}",
-                    self.input.actor.realm_id, self.input.group_id, self.input.user_id
-                ),
-                required_permission: Permission::WRITE,
-            },
+            super::member_check(&self.input.actor, self.input.group_id, self.input.user_id),
         ))))
     }
 
@@ -173,7 +167,12 @@ impl AddUserOperation {
         self.step = Step::Write;
         let input = self.input.clone();
         let seed = self.input.user_id.to_bytes();
-        let build = move || MemberAddition::new(input.clone());
+        let check = Some(super::member_check(
+            &self.input.actor,
+            self.input.group_id,
+            self.input.user_id,
+        ));
+        let build = move || CheckedWrite::new(check.clone(), MemberAddition::new(input.clone()));
         Next::Call(IoCall::retry_with(build, &seed))
     }
 
@@ -181,7 +180,9 @@ impl AddUserOperation {
         &mut self,
         result: IoResult,
     ) -> Result<Next<GroupAuthorizationDocument>, AddUserError> {
-        let (auth_doc, outbox, newly_added) = result.child::<AddedMember, AddUserError>()??;
+        let (auth_doc, outbox, newly_added) = result
+            .child::<Option<AddedMember>, AddUserError>()??
+            .ok_or(AddUserError::Unauthorized)?;
         if outbox {
             // A failed drain timer leaves the durable outbox retryable.
             let drain = IoCall::Effect(Box::new(schedule_drain_effect()));
