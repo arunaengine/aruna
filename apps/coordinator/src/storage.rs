@@ -376,6 +376,12 @@ pub(crate) fn has_version(address: &str) -> bool {
     })
 }
 
+/// Whether an address names the node that holds its object.
+pub(crate) fn names_node(address: &str) -> bool {
+    (address.split_once('?'))
+        .is_some_and(|(_, query)| query.split('&').any(|pair| pair.starts_with("node=")))
+}
+
 /// Pins an unversioned `aruna://` or `s3://` address to `version` for later chunks.
 pub(crate) fn pin_version(address: &str, version: &str) -> String {
     if !served(address) || version.is_empty() || version.contains(['&', '?', '#']) {

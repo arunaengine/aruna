@@ -1123,7 +1123,7 @@ fn walk_output(
 }
 
 /// Matches a local output file by `(size, sha256)` against downloaded task outputs.
-fn match_fetched(local: &Path, fetched: &FetchedFiles) -> Option<String> {
+pub(crate) fn match_fetched(local: &Path, fetched: &FetchedFiles) -> Option<String> {
     let key = file_digest(local).ok()?;
     let guard = fetched.lock().unwrap_or_else(PoisonError::into_inner);
     guard.get(&key).cloned()

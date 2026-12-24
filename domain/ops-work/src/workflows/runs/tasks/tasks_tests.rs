@@ -545,6 +545,57 @@ fn secrets_keep_usage() {
     assert!(stored, "{:?}", output.destination);
 }
 
+// A staged file on another node is copied here before the child is submitted. A fault of the copy
+// lets the coordinator try again, a refusal ends the attempt for good.
+#[test]
+fn gathers_away_files() {
+    use aruna_workflow_contract::host::UploadReceipt;
+
+    let run = sample_run();
+    let version = Ulid::from_bytes([8; 16]);
+    let mut request = start_task();
+    let away = address_on("runs-area", "out.bam", Some(version), node(9));
+    request.staged_files[0].address = Some(away);
+    let copying = || {
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(request.clone()));
+        task.step = TaskStep::Queued;
+        let turn = task.next(IoResult::Woke);
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))), "{turn:?}");
+        assert_eq!(task.step, TaskStep::Gather(0));
+        task
+    };
+    let answer = |answer: HostRpcResult| child(Ok::<_, CatalogError>(answer));
+
+    let mut task = copying();
+    let here = "aruna://results/hello/out.bam".to_owned();
+    let receipt = UploadReceipt {
+        address: here.clone(),
+        size: 4,
+        version: None,
+        sha256: None,
+    };
+    let receipt = Some(receipt);
+    let _ = task
+        .next(answer(HostRpcResult::UploadAck { seq: 0, receipt }))
+        .expect("the child is prepared");
+    assert_eq!(task.request.staged_files[0].address, Some(here));
+    assert!(!matches!(task.step, TaskStep::Gather(_)), "{:?}", task.step);
+
+    let denied = ContractError::Denied {
+        message: "no".into(),
+    };
+    for (error, retryable) in [(denied, false), (ContractError::internal("down"), true)] {
+        let mut task = copying();
+        let _ = task
+            .next(answer(HostRpcResult::Failed(error)))
+            .expect("an answer");
+        let TaskStep::Finished(ref finished) = task.step else {
+            panic!("expected a refused task, got {:?}", task.step);
+        };
+        assert_eq!(finished.retryable, retryable);
+    }
+}
+
 /// What a task does with a refused child submission.
 #[derive(Debug, PartialEq)]
 enum Outcome {

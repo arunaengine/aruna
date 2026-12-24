@@ -87,18 +87,19 @@ async fn runs_mocked_tasks() {
         assert!(!task.task_key_seed.is_empty());
         assert!(task.spec_json["format"].is_u64(), "{}", task.spec_json);
     }
-    // The outputs of the greetings reach the collecting task through uploads.
+    // The outputs of the greetings reach the collecting task by their addresses on the node, as
+    // an upload could not carry a large one.
     let collect = (node.tasks.iter())
         .find(|task| task.step_id == "collect")
         .expect("collect");
-    let uploaded: Vec<_> = (collect.staged_files.iter())
+    let known: Vec<_> = (collect.staged_files.iter())
         .filter_map(|file| file.address.as_deref())
         .collect();
-    assert_eq!(uploaded.len(), 2, "{:?}", collect.staged_files);
+    assert_eq!(known.len(), 2, "{:?}", collect.staged_files);
     assert!(
-        uploaded
-            .iter()
-            .all(|address| address.starts_with("aruna-staging://"))
+        (known.iter()).all(|address| address.starts_with("aruna://object/run-life-")
+            && address.ends_with("?version=v1")),
+        "{known:?}"
     );
     assert!(
         node.pinned

@@ -21,7 +21,7 @@ use aruna_core::secrets::{
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::execution::job::identity::{JobId, RETENTION_MS};
 use aruna_core::structs::execution::job::input::{
-    InputContent, JobPayload, TaskSecretBinding, WORKFLOW_UNPROTECTED_TAG,
+    InputContent, JobPayload, TaskSecretBinding, WORKFLOW_UNPROTECTED_TAG, run_area_bucket,
 };
 use aruna_core::structs::execution::job::local::{JobErrorKind, JobRecord, WorkspaceMode};
 use aruna_core::structs::execution::workflow::{StoredWorkflowLanguage, WorkflowVisibility};
@@ -32,7 +32,7 @@ use aruna_core::structs::placement::policy::PlacementSubject;
 use aruna_core::structs::storage::node_info::{
     AdvertisementEpoch, NodeInfoDocument, NodeUrls, NodeUtilization, node_info_key,
 };
-use aruna_core::structs::storage::routing::RoutingSnapshot;
+use aruna_core::structs::storage::routing::{NodeRouting, RoutingSnapshot};
 use aruna_core::time::unix_timestamp_millis;
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
@@ -54,16 +54,22 @@ use aruna_ops_work::workflows::runs::log::{
     AppendLogOperation, LineageLogOperation, LoadLogOperation,
 };
 use aruna_ops_work::workflows::runs::plan::{COMPUTE_TO_DATA, DATA_TO_COMPUTE, PlanRunOperation};
-use aruna_ops_work::workflows::runs::reads::{ListRunsOperation, RunFilter, RunSnapshotOperation};
+use aruna_ops_work::workflows::runs::reads::{
+    GetTaskOperation, ListRunsOperation, RunFilter, RunSnapshotOperation,
+};
 use aruna_ops_work::workflows::runs::replica::{
     ReplicateLogOperation, UNREACHABLE, record_holders, replica_note,
 };
-use aruna_ops_work::workflows::runs::run::{PrepareRunOperation, Prepared};
+use aruna_ops_work::workflows::runs::run::{
+    AnswerCallOperation, CallNode, PrepareRunOperation, Prepared,
+};
 use aruna_ops_work::workflows::runs::tasks::{task_key_of, task_spec};
 use aruna_ops_work::workflows::runs::{ChangeRunOperation, RunChange};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::seed_bucket;
-use aruna_workflow_contract::host::{DirectInput, StartTask, TaskFolders, TaskResources};
+use aruna_workflow_contract::host::{
+    DirectInput, HostRpcRequest, StagedFile, StartTask, TaskFolders, TaskResources,
+};
 use aruna_workflow_contract::message::HostToCoordinator;
 use aruna_workflow_contract::preflight::{RunLogEntry, SourceFile, WorkflowGraph};
 use aruna_workflow_contract::{ContractError, PreflightKind, PreflightResult};
@@ -71,7 +77,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
-use crate::topology::{TestNode, TestResult, Topology};
+use crate::topology::{TestNode, TestResult, Topology, wait_until};
 
 const CWL: &str = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\n";
 const BIG_BYTES: usize = 1 << 20;
@@ -481,6 +487,131 @@ async fn replicates_workflow_run() -> TestResult<()> {
 
 /// Plans a multi-step workflow across a 3-node topology over real P2P input resolution:
 /// compute-to-data for bulk CPU, data-to-compute for GPU, and fan-in minimizing staged bytes.
+/// The first attempt of an alignment task, without inputs.
+fn align_task(task_id: u64) -> StartTask {
+    StartTask {
+        task_id: Some(task_id),
+        step_id: "align".into(),
+        name: format!("align-{task_id}"),
+        attempt: 1,
+        task_key_seed: format!("align-seed-{task_id}"),
+        spec_json: json!({}),
+        image: Some("tool:1".into()),
+        command_wrapper_bytes: b"#!/bin/sh\necho ok\n".to_vec(),
+        folders: TaskFolders {
+            work: "/work".into(),
+            control: "/control".into(),
+            home: "/home".into(),
+        },
+        direct_inputs: Vec::new(),
+        staged_files: Vec::new(),
+        expected_outputs: Vec::new(),
+        resources: TaskResources {
+            cpus: 2,
+            memory_bytes: None,
+            disk_bytes: None,
+            gpus: 0,
+            time_seconds: None,
+        },
+        site: None,
+        step_settings: None,
+        network_allowed: false,
+        secret_placeholders: Vec::new(),
+    }
+}
+
+// A task gets a file that an earlier task of its run left in the run area of a node, this one or
+// another. The child job has no token of the caller to read there, so it must not need one.
+#[tokio::test]
+async fn stages_earlier_outputs() -> TestResult<()> {
+    let realm = Topology::spawn(3, 0, 2).await?;
+    let group_id = realm.seed_group().await?;
+    // Only a holder of the group's records answers for its files.
+    let mut pair = realm.family_nodes();
+    if !record_holders(&realm.config, group_id, pair[0].node_id()).contains(&pair[1].node_id()) {
+        pair.reverse();
+    }
+    let (home, away) = (pair[0], pair[1]);
+    let (ctx, _) = attach_host(home, Value::Null);
+    let owner = realm.auth_context();
+    seed_bucket(&ctx, "results", group_id, realm.user_id, Vec::new()).await;
+    let workflow = drive(
+        CreateWorkflowOperation::new(&owner, home.node_id(), upload_workflow(group_id)),
+        &ctx,
+    )
+    .await?;
+    let request = RunRequest {
+        group_id,
+        workflow_id: workflow.workflow_id,
+        version: workflow.version,
+        values: json!({"message": "chain"}),
+        inputs: Vec::new(),
+        inputs_json: None,
+        output: Some(RunOutput {
+            bucket: "results".to_owned(),
+            prefix: "chain/".to_owned(),
+            node_id: None,
+            dataset_json: None,
+        }),
+        provenance_crate: false,
+        idempotency_key: None,
+        placement_site: None,
+        secrets: BTreeMap::new(),
+    };
+    let serving = (home.node_id(), realm.realm_id);
+    let run = drive(StartRunOperation::new(&owner, serving, request), &ctx)
+        .await?
+        .record;
+    for (task_id, node) in [(1, home), (2, away)] {
+        let bucket = run_area_bucket(group_id, node.node_id());
+        let context = node.context.as_ref();
+        seed_bucket(context, &bucket, group_id, realm.user_id, Vec::new()).await;
+        let key = format!("{}/tasks/sort-{task_id}-1/work/out.bam", run.run_id);
+        let version = seed_blob(&realm, node, group_id, &bucket, &key, SMALL_BYTES).await?;
+        let mut address = format!("aruna://{bucket}/{key}?version={version}");
+        if node.node_id() != home.node_id() {
+            address.push_str(&format!("&node={}", node.node_id()));
+        }
+        let task = StartTask {
+            staged_files: vec![StagedFile {
+                path: "out.bam".into(),
+                address: Some(address),
+                directory: false,
+                executable: false,
+                size: SMALL_BYTES as u64,
+            }],
+            ..align_task(task_id)
+        };
+        let call_node = CallNode {
+            node_id: home.node_id(),
+            realm_id: realm.realm_id,
+            routing: NodeRouting::default(),
+            ingress: IngressNode {
+                local: home.node_id(),
+                realm_id: realm.realm_id,
+                now_ms: unix_timestamp_millis(),
+                fresh: BTreeMap::new(),
+            },
+            disabled: BTreeSet::new(),
+        };
+        let start = HostRpcRequest::StartTask(Box::new(task));
+        let call = AnswerCallOperation::new(run.clone(), call_node, task_id, start);
+        let submitted = wait_until("the child job is stored", home.node_id(), || async {
+            let read = GetTaskOperation::new(&owner, run.run_id, task_id);
+            let task = drive(read, &ctx).await;
+            task.is_ok_and(|task| task.child_job_id.is_some())
+        });
+        // The child waits for an executor that this realm lacks, so only a refusal is answered.
+        tokio::select! {
+            answer = drive(call, &ctx) => {
+                return Err(format!("task {task_id} has no child job: {answer:?}").into());
+            }
+            stored = submitted => stored?,
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn plans_multi_node() -> TestResult<()> {
     let realm = Topology::spawn(3, 0, 2).await?;
@@ -666,19 +797,6 @@ async fn plans_multi_node() -> TestResult<()> {
         "remote pins carry signed read grants"
     );
     let child_req = StartTask {
-        task_id: Some(1),
-        step_id: "align".into(),
-        name: "align-1".into(),
-        attempt: 1,
-        task_key_seed: "align-seed".into(),
-        spec_json: json!({}),
-        image: Some("tool:1".into()),
-        command_wrapper_bytes: b"#!/bin/sh\necho ok\n".to_vec(),
-        folders: TaskFolders {
-            work: "/work".into(),
-            control: "/control".into(),
-            home: "/home".into(),
-        },
         direct_inputs: vec![DirectInput {
             path: "big.bin".into(),
             address: format!(
@@ -691,19 +809,7 @@ async fn plans_multi_node() -> TestResult<()> {
             aruna_id: None,
             endpoints: Vec::new(),
         }],
-        staged_files: Vec::new(),
-        expected_outputs: Vec::new(),
-        resources: TaskResources {
-            cpus: 2,
-            memory_bytes: None,
-            disk_bytes: None,
-            gpus: 0,
-            time_seconds: None,
-        },
-        site: None,
-        step_settings: None,
-        network_allowed: false,
-        secret_placeholders: Vec::new(),
+        ..align_task(1)
     };
     let spec = task_spec(&admitted.record, &child_req, &task_key_of("align-seed"))?;
     assert!(

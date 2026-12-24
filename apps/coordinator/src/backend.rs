@@ -12,7 +12,7 @@ use aruna_workflow_contract::host::{
     TaskFinished, TaskFolders, TaskOutput, TaskResources,
 };
 use aruna_workflow_contract::settings::ArunaStepSettings;
-use aruna_workflow_contract::{ContractError, HostRpcRequest, HostRpcResult};
+use aruna_workflow_contract::{ContractError, HostRpcRequest, HostRpcResult, MAX_UPLOAD_BYTES};
 use executor::manifest::Collected;
 use executor::wrapper::{self, Folders};
 use executor::{
@@ -23,6 +23,7 @@ use task_model::EnvironmentValue;
 
 use crate::composed::{StepMatch, settings_for};
 use crate::protocol::RpcClient;
+use crate::runner::match_fetched;
 use crate::storage::{self, served};
 
 /// Where the wrapper finds its folders inside the task container.
@@ -238,16 +239,23 @@ impl CoordinatorBackend {
             files.push((path, stdin.clone(), false));
         }
         for (index, (path, source, executable)) in files.into_iter().enumerate() {
-            let address = format!("{STAGING_SCHEME}{}/{index}", job.name);
-            let receipt = storage::upload_file(&self.rpc, &source, &address)
-                .await
-                .map_err(|error| stage_error(&path, error))?;
+            let size = std::fs::metadata(&source)?.len();
+            // The node still has what an earlier task of the run made.
+            let known = match_fetched(&source, &self.fetched);
+            let address = match known.filter(|address| reusable(address, size)) {
+                Some(address) => address,
+                None => {
+                    let address = format!("{STAGING_SCHEME}{}/{index}", job.name);
+                    let upload = storage::upload_file(&self.rpc, &source, &address).await;
+                    upload.map_err(|error| stage_error(&path, error))?.address
+                }
+            };
             staged.push(StagedFile {
                 path,
-                address: Some(receipt.address),
+                address: Some(address),
                 directory: false,
                 executable,
-                size: receipt.size,
+                size,
             });
         }
         Ok(staged)
@@ -534,6 +542,12 @@ fn extract_secrets(
         });
     }
     Ok((clean, found))
+}
+
+/// Whether a task gets the file at a known address from there. An older node takes none from
+/// another node, so one that an upload can carry still goes that way.
+fn reusable(address: &str, size: u64) -> bool {
+    size > MAX_UPLOAD_BYTES as u64 || !storage::names_node(address)
 }
 
 /// Lets the step's settings decide size, site and network where they say anything.
@@ -835,6 +849,18 @@ mod tests {
             EnvironmentValue::Literal(format!("Bearer {}", secret.placeholder)),
         );
         assert!(extract_secrets(&secrets, &partial).is_err());
+    }
+
+    // Only a file that no upload can carry is asked from another node, which an older one refuses.
+    #[test]
+    fn reuses_known_addresses() {
+        let (here, away) = (
+            "aruna://b/x.bam?version=v1",
+            "aruna://b/x.bam?version=v1&node=n",
+        );
+        let limit = MAX_UPLOAD_BYTES as u64;
+        assert!(reusable(here, 1) && reusable(here, limit + 1));
+        assert!(!reusable(away, limit) && reusable(away, limit + 1));
     }
 
     #[test]
