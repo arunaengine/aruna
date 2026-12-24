@@ -9,8 +9,11 @@ use super::control_plane::{
     parse_replication_init, read_replication_message, send_replication_message, validate_init_ack,
 };
 use super::frames::SliceReader;
+use super::group::GROUP_WRITE_CHUNK;
+use super::io::compose_chunk;
 use crate::bao_tree::{
-    BaoReadWriter, OpenDalWriter, RangeWriter, RecvStreamWrapper, SendStreamWrapper, StepReader,
+    BaoReadWriter, OpenDalWriter, RangeWriter, RecvStreamWrapper, SERVE_STEP, STORAGE_STEP,
+    SendStreamWrapper, StepReader,
 };
 use crate::error::BlobLibError;
 use crate::messages::{MessageType, ReplicationMessage};
@@ -28,7 +31,7 @@ use aruna_core::structs::storage::blob::{
 use aruna_core::structs::storage::encryption::{ReadLease, SealPlan};
 use aruna_core::structs::storage::format::{Compression, StoredFormat, StoredLayout};
 use bao_tree::io::fsm::{CreateOutboard, decode_ranges, encode_ranges_validated};
-use bao_tree::io::outboard::PreOrderOutboard;
+use bao_tree::io::outboard::{EmptyOutboard, PreOrderOutboard};
 use bao_tree::io::round_up_to_chunks;
 use bao_tree::{BaoTree, ByteRanges};
 use bytes::{Bytes, BytesMut};
@@ -58,7 +61,7 @@ static OUTBOARDS: LazyLock<StdMutex<OutboardCache>> = LazyLock::new(|| {
     StdMutex::new(LruCache::new(entries))
 });
 
-fn kept_outboard(blake3: [u8; 32], size: u64) -> Option<PreOrderOutboard<BytesMut>> {
+fn kept_outboard(blake3: [u8; 32], size: u64) -> Option<PreOrderOutboard<Bytes>> {
     let mut outboards = OUTBOARDS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -66,7 +69,7 @@ fn kept_outboard(blake3: [u8; 32], size: u64) -> Option<PreOrderOutboard<BytesMu
     Some(PreOrderOutboard {
         tree: BaoTree::new(size, BAO_BLOCK_SIZE),
         root: blake3.into(),
-        data: BytesMut::from(&data[..]),
+        data: data.clone(),
     })
 }
 
@@ -188,28 +191,29 @@ impl BlobHandler {
                 .stream_encoding(stream_id, reader, &mut outboard, range)
                 .await;
         }
-        let mut hashing = StepReader::new(&mut reader, size);
-        let mut outboard =
-            match PreOrderOutboard::<BytesMut>::create(&mut hashing, BAO_BLOCK_SIZE).await {
-                Ok(outboard) if outboard.root.as_bytes() == &expected_blake3 => {
-                    keep_outboard(expected_blake3, size, &outboard.data);
-                    outboard
-                }
-                Ok(_) => {
-                    self.quarantine_corrupt_blob(
-                        expected_blake3,
-                        &location.backend,
-                        "bao read source hash mismatch",
-                    )
-                    .await;
-                    return BlobEvent::Error(BlobError::IntegrityCheckFailed(
-                        "bao read source hash mismatch".to_string(),
-                    ));
-                }
-                Err(error) => {
-                    return BlobEvent::Error(BlobError::OutboardCreationFailed(error.to_string()));
-                }
-            };
+        // Handed over, so its last step is freed before the bytes are sent.
+        let hashing = StepReader::new(&mut reader, size, STORAGE_STEP);
+        let mut outboard = match PreOrderOutboard::<BytesMut>::create(hashing, BAO_BLOCK_SIZE).await
+        {
+            Ok(outboard) if outboard.root.as_bytes() == &expected_blake3 => {
+                keep_outboard(expected_blake3, size, &outboard.data);
+                outboard
+            }
+            Ok(_) => {
+                self.quarantine_corrupt_blob(
+                    expected_blake3,
+                    &location.backend,
+                    "bao read source hash mismatch",
+                )
+                .await;
+                return BlobEvent::Error(BlobError::IntegrityCheckFailed(
+                    "bao read source hash mismatch".to_string(),
+                ));
+            }
+            Err(error) => {
+                return BlobEvent::Error(BlobError::OutboardCreationFailed(error.to_string()));
+            }
+        };
         self.stream_encoding(stream_id, reader, &mut outboard, range)
             .await
     }
@@ -219,7 +223,7 @@ impl BlobHandler {
         &self,
         stream_id: Ulid,
         reader: R,
-        outboard: &mut PreOrderOutboard<BytesMut>,
+        outboard: &mut PreOrderOutboard<impl iroh_io::AsyncSliceReader>,
         range: Range<u64>,
     ) -> BlobEvent {
         let stream = match self.connection_handle(stream_id).await {
@@ -227,7 +231,7 @@ impl BlobHandler {
             Err(event) => return event,
         };
         let mut stream = stream.lock().await;
-        let reader = StepReader::new(reader, range.end);
+        let reader = StepReader::new(reader, range.end, SERVE_STEP);
         let ranges = round_up_to_chunks(&ByteRanges::from(range));
         let mut sender = SendStreamWrapper::new(&mut stream.0, self.transfer_idle_timeout());
         let result = encode_ranges_validated(reader, outboard, &ranges, &mut sender).await;
@@ -302,10 +306,9 @@ impl BlobHandler {
             let result: Result<(), BlobError> = async {
                 let mut stream = connection.stream.lock().await;
                 let receiver = RecvStreamWrapper::new(&mut stream.1, transfer_timeout);
-                let mut outboard = PreOrderOutboard {
+                let mut outboard = EmptyOutboard {
                     tree: BaoTree::new(size, BAO_BLOCK_SIZE),
                     root: expected_blake3.into(),
-                    data: BytesMut::new(),
                 };
                 let failed =
                     |error: std::io::Error| BlobError::IntegrityCheckFailed(error.to_string());
@@ -432,7 +435,7 @@ impl BlobHandler {
         size: u64,
         keep_alive: bool,
     ) -> Result<(), BlobEvent> {
-        let mut reader = StepReader::new(reader, size);
+        let mut reader = StepReader::new(reader, size, STORAGE_STEP);
         let mut outboard = PreOrderOutboard::<BytesMut>::create(&mut reader, BAO_BLOCK_SIZE)
             .await
             .map_err(|err| BlobEvent::Error(BlobError::OutboardCreationFailed(err.to_string())))?;
@@ -555,8 +558,12 @@ impl BlobHandler {
             false => location.blob_size,
         };
         // Reserve and record the destination before the replica is written.
-        let backend_root = match self.registry.config_for(&resolved.backend) {
-            Ok(config) => config.root.clone(),
+        let (backend_root, chunk) = match self.registry.config_for(&resolved.backend) {
+            Ok(config) => (
+                config.root.clone(),
+                // What is still unwritten at the end must fit into the sender's wait.
+                compose_chunk(&config.backend_type, size, true).unwrap_or(GROUP_WRITE_CHUNK),
+            ),
             Err(err) => return BlobEvent::Error(err),
         };
         let ulid = Ulid::generate();
@@ -625,7 +632,7 @@ impl BlobHandler {
         };
         let mut writer = match OpenDalWriter::new(
             &operator,
-            &storage_path,
+            (&storage_path, chunk),
             self.transfer_idle_timeout(),
             self.io_timeout(),
         )
@@ -645,10 +652,9 @@ impl BlobHandler {
                 return BlobEvent::Error(BlobError::OperatorCreationFailed(err.to_string()));
             }
         };
-        let mut ob = PreOrderOutboard {
+        let mut ob = EmptyOutboard {
             tree: BaoTree::new(size, BAO_BLOCK_SIZE),
             root,
-            data: BytesMut::new(),
         };
         let byte_ranges = ByteRanges::from(0..size);
         let chunk_ranges = round_up_to_chunks(&byte_ranges);
@@ -746,10 +752,9 @@ impl BlobHandler {
                 let mut stream = stream.lock().await;
                 let receiver = RecvStreamWrapper::new(&mut stream.1, idle);
                 let mut writer = BaoReadWriter::new(writer);
-                let mut outboard = PreOrderOutboard {
+                let mut outboard = EmptyOutboard {
                     tree: BaoTree::new(size, BAO_BLOCK_SIZE),
                     root,
-                    data: BytesMut::new(),
                 };
                 let ranges = round_up_to_chunks(&ByteRanges::from(0..size));
                 decode_ranges(receiver, ranges, &mut writer, &mut outboard)
@@ -902,7 +907,10 @@ mod tests {
         assert!(kept_outboard(blake3, 3000).is_none());
         keep_outboard(blake3, 3000, &created.data);
         let kept = kept_outboard(blake3, 3000).unwrap();
-        assert_eq!((kept.root, kept.data), (created.root, created.data));
+        assert_eq!(
+            (kept.root, &kept.data[..]),
+            (created.root, &created.data[..])
+        );
         // Another size is another object, never served the outboard of the first.
         assert!(kept_outboard(blake3, 2999).is_none());
         // Together they stay within the memory limit; the one used least recently goes first.
