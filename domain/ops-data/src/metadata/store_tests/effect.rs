@@ -199,7 +199,9 @@ async fn patch_reads_words() {
                 "input": {"@id": "#parameter"},
                 "additionalType": {"@id": "wfdesc:Workflow"},
                 "prov:wasDerivedFrom": {"@id": "https://example.org/flow"},
-                "schema:path": "s3://lab/flow.cwl"
+                "schema:path": "s3://lab/flow.cwl",
+                "conformsTo": {"@id": "https://example.org/profile"},
+                "http://schema.org/conformsTo": {"@id": "https://example.org/other"}
             })
         };
         let mut document: serde_json::Value = serde_json::from_str(source).expect("fixture");

@@ -57,8 +57,8 @@ pub fn craqle_patch_request(
             continue;
         }
         let listed = crate_term(version, property);
+        let predicate = listed.map_or_else(|| property_named_node(property), Ok)?;
         let property = normalize_property(property);
-        let predicate = listed.map_or_else(|| property_named_node(&property), Ok)?;
         replaced_predicates.push(predicate.clone());
         for object in property_value_terms(&property, property_value)? {
             additional_triples.push((predicate.clone(), object));
