@@ -7,7 +7,6 @@ use crate::auth::valid_revocation_expiry;
 use crate::document::DocumentTarget;
 use crate::id::NodeId;
 use crate::reducer::AdminDocumentState;
-use crate::reducer::paths::config_node_path;
 use crate::reducer::revocation::REVOCATIONS_PER_ORIGIN;
 use crate::structs::identity::auth::Role;
 use crate::structs::identity::realm::RealmId;
@@ -527,32 +526,20 @@ pub fn revocation_origin_full(
         && index.count(&event.origin_node_id) >= REVOCATIONS_PER_ORIGIN
 }
 
+/// Whether the origin of a token revocation was onboarded for what it had seen itself. A later
+/// removal does not matter: a valid revocation is never lost.
 pub fn revocation_origin_known(
     config: Option<&RealmConfigDocument>,
     state: Option<&AdminDocumentState>,
     event: &AdminDocumentEvent,
     realm_id: RealmId,
 ) -> bool {
-    if config.is_some_and(|config| {
-        config.realm_id == realm_id && origin_may_publish(config, &event.origin_node_id)
-    }) {
-        return true;
-    }
-
-    let Some(state) = state else {
-        return false;
-    };
-    let path = config_node_path(&event.origin_node_id);
-    state
-        .user_subject_ids
-        .get(&path)
-        .is_some_and(|version| event.observed.observes(&version.dot))
-        || state.conflicts.get(&path).is_some_and(|conflict| {
-            conflict
-                .values
-                .iter()
-                .any(|value| event.observed.observes(&value.dot))
-        })
+    let origin = &event.origin_node_id;
+    let seen = state.and_then(|state| state.node_seen(origin, &event.observed));
+    seen.unwrap_or_else(|| {
+        config
+            .is_some_and(|config| config.realm_id == realm_id && origin_may_publish(config, origin))
+    })
 }
 
 /// Publisher capability by node kind: a User node never originates a realm

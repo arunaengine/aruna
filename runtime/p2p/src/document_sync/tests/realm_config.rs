@@ -759,7 +759,7 @@ async fn cutoff_marks_due() {
     );
 
     let owner = UserId::local(Ulid::from_parts(1_644, 1), realm_id);
-    let cutoff = test_admin_event(
+    let mut cutoff = test_admin_event(
         Ulid::from_parts(1_645, 1),
         target,
         &actor,
@@ -770,6 +770,7 @@ async fn cutoff_marks_due() {
             token_owner: owner,
         },
     );
+    cutoff.observed.advance(actor.node_id, 2);
     apply_admin_operation(&storage, document_target.clone(), cutoff.clone())
         .await
         .expect("user cutoff applies");
@@ -988,23 +989,21 @@ async fn replicated_revocation_applies() {
     let token_hash = aruna_core::auth::bearer_token_hash("replicated-token");
     let expires_at = unix_timestamp_secs() + 600;
     for (index, seq) in [(1_632u64, 3u64), (1_633, 4)] {
-        apply_admin_operation(
-            &storage,
-            document_target.clone(),
-            test_admin_event(
-                Ulid::from_parts(index, 1),
-                target.clone(),
-                &actor,
-                seq,
-                AdminDocumentOperation::ConfigTokenRevoked {
-                    token_hash: token_hash.clone(),
-                    expires_at,
-                    token_owner: actor.user_id,
-                },
-            ),
-        )
-        .await
-        .expect("revocation replicates and applies");
+        let mut revocation = test_admin_event(
+            Ulid::from_parts(index, 1),
+            target.clone(),
+            &actor,
+            seq,
+            AdminDocumentOperation::ConfigTokenRevoked {
+                token_hash: token_hash.clone(),
+                expires_at,
+                token_owner: actor.user_id,
+            },
+        );
+        revocation.observed.advance(actor.node_id, seq - 1);
+        apply_admin_operation(&storage, document_target.clone(), revocation)
+            .await
+            .expect("revocation replicates and applies");
     }
 
     let config = stored_realm_config(&storage, realm_id).await;
@@ -1617,23 +1616,21 @@ async fn replicated_revocation_compacts() {
         (1_642u64, 3u64, expired.clone(), now - 1),
         (1_643, 4, live.clone(), now + 600),
     ] {
-        apply_admin_operation(
-            &storage,
-            document_target.clone(),
-            test_admin_event(
-                Ulid::from_parts(index, 1),
-                target.clone(),
-                &actor,
-                seq,
-                AdminDocumentOperation::ConfigTokenRevoked {
-                    token_hash,
-                    expires_at,
-                    token_owner: actor.user_id,
-                },
-            ),
-        )
-        .await
-        .expect("revocation replicates and applies");
+        let mut revocation = test_admin_event(
+            Ulid::from_parts(index, 1),
+            target.clone(),
+            &actor,
+            seq,
+            AdminDocumentOperation::ConfigTokenRevoked {
+                token_hash,
+                expires_at,
+                token_owner: actor.user_id,
+            },
+        );
+        revocation.observed.advance(actor.node_id, seq - 1);
+        apply_admin_operation(&storage, document_target.clone(), revocation)
+            .await
+            .expect("revocation replicates and applies");
     }
 
     let mut state = read_reducer_state(&storage, &target)
