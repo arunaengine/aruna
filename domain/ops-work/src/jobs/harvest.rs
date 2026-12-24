@@ -435,7 +435,7 @@ impl HarvestJobOperation {
             }
             0
         });
-        self.overall_max = self.overall_max.max(datestamp_ms);
+        self.overall_max = self.overall_max.max(datestamp_ms.min(self.now_ms));
         let actor = self
             .actor
             .clone()

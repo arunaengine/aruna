@@ -234,6 +234,18 @@ fn page_advances_window() {
 }
 
 #[test]
+fn future_datestamp_clamped() {
+    let mut operation = listing(source());
+    operation.next(gate_open()).unwrap();
+    let page = page_xml(&[("oai:1", "2099-01-01T00:00:00Z")], None);
+    operation.next(text(page)).unwrap();
+    operation.next(gate_open()).unwrap();
+    let applied = child::<_, HarvestFailure>(Ok(RecordApplied::Minted));
+    let cursor = saved_cursor(operation.next(applied));
+    assert_eq!(cursor.last_datestamp_ms, NOW_MS);
+}
+
+#[test]
 fn token_keeps_window() {
     let mut operation = listing(source());
     operation.next(gate_open()).unwrap();
