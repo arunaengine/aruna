@@ -1417,12 +1417,15 @@ async fn group_policy_stops() {
     stored["output"] = json!({ "bucket": "mcp-data", "format": "csv" });
     let mut report = query.clone();
     report["output"] = json!({ "bucket": "mcp-data", "key": "reports/a.csv", "format": "csv" });
+    let mut whole = query.clone();
+    whole["tables"] = json!({ "rows": { "prefix": "", "format": "csv" } });
     let calls = [
         (
             "inspect_file",
             json!({ "bucket": "mcp-data", "key": "rows.csv" }),
         ),
         ("query_sql", query),
+        ("query_sql", whole),
         ("query_sql", stored),
         ("query_sql", report),
     ];
@@ -1434,6 +1437,8 @@ async fn group_policy_stops() {
         "operation == \"mcp:query_sql\" && permission == \"write\"",
         // The result is judged where it is stored, not by its bucket.
         "permission == \"write\" && !path.contains(\"/reports/\")",
+        // An empty prefix names the bucket itself.
+        "path.endsWith(\"/\")",
     ] {
         let owner = fixture.actor.user_id;
         let mut group = GroupAuthorizationDocument::default_group_doc(owner, realm_id, group_id);
@@ -1445,9 +1450,10 @@ async fn group_policy_stops() {
     }
     let expected = [
         vec!["inspect_file"],
-        vec!["query_sql", "query_sql", "query_sql"],
+        vec!["query_sql", "query_sql", "query_sql", "query_sql"],
         vec!["query_sql", "query_sql"],
         vec!["query_sql"],
+        vec![],
     ];
     assert_eq!(answers, expected);
 

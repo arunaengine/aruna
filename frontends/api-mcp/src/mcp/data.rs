@@ -851,7 +851,10 @@ impl McpServer {
         let mut places: Vec<_> = (input.tables.values())
             .map(|source| match source {
                 TableSource::Key { key, .. } => Some(key.as_str()),
-                TableSource::Prefix { prefix, .. } => Some(prefix.as_str()),
+                // An empty prefix is the whole bucket.
+                TableSource::Prefix { prefix, .. } => {
+                    Some(prefix.as_str()).filter(|prefix| !prefix.is_empty())
+                }
                 TableSource::Table { .. } => None,
             })
             .collect();
