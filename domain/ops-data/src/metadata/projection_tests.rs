@@ -1760,3 +1760,76 @@ async fn owned_recovery_waits() {
     let result = drain_projection_queue(&context).await.expect("drain runs");
     assert_eq!(result.projected, 1);
 }
+
+// The create has a pending mint. An update reaches the outbox before that mint retries.
+#[tokio::test]
+async fn mint_preserves_update() {
+    let storage = MemoryStorage::open();
+    let context = test_context(storage.clone());
+    let event = create_event();
+    let live = realm_config(event.record.realm_id, &[node(1), node(2), node(3)]);
+    let create = stamped(event, &live);
+    let local = Some(create.node_id);
+    let mut holderless = live.clone();
+    holderless.nodes.clear();
+    store_realm_config(&storage, &holderless).await;
+    project_create_event(&context, create.clone(), local)
+        .await
+        .unwrap();
+    let document = create.record.document_id;
+    let marker = pending_projection_key(document, create.event_id);
+    assert!(pending_marker_exists(&storage, marker.to_vec()).await);
+
+    store_realm_config(&storage, &live).await;
+    let mut update = create.clone();
+    update.event_id = Ulid::from_parts(create.event_id.timestamp_ms() + 1, 7);
+    update.record.last_event_id = update.event_id;
+    update.record.updated_at_ms += 1;
+    update.occurred_at_ms += 1;
+    update.payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
+        jsonld: "{}".to_string(),
+    });
+    project_create_event(&context, update.clone(), local)
+        .await
+        .unwrap();
+    assert_eq!(outbox_rows(&storage).await[0].outbox_id, update.event_id);
+    project_create_event(&context, create, local).await.unwrap();
+    assert_eq!(outbox_rows(&storage).await.len(), 2);
+    assert!(!pending_marker_exists(&storage, marker.to_vec()).await);
+    let key = metadata_document_key(document).to_vec();
+    let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key)
+        .await
+        .unwrap();
+    let stored: MetadataRegistryRecord = decode(&row).unwrap();
+    assert_eq!(stored.updated_at_ms, update.record.updated_at_ms);
+}
+
+// Two holders change a document at the same time, and the older change arrives last. It names
+// other holders, but the entry stays that of the newer change, as on a node that saw them in order.
+#[tokio::test]
+async fn older_change_stays() {
+    let storage = MemoryStorage::open();
+    let context = test_context(storage.clone());
+    let create = create_event();
+    store_realm_config(&storage, &realm_config(create.record.realm_id, &[node(1)])).await;
+    let change = |age: u64, holder: u8| {
+        let mut change = create.clone();
+        change.event_id = Ulid::from_parts(create.event_id.timestamp_ms() + age, 7);
+        change.record.last_event_id = change.event_id;
+        change.record.updated_at_ms += age;
+        change.occurred_at_ms += age;
+        change.record.holder_node_ids = vec![node(holder)];
+        change.payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
+            jsonld: "{}".to_string(),
+        });
+        change
+    };
+    let (older, newer) = (change(1, 3), change(2, 2));
+    for event in [create.clone(), newer.clone(), older] {
+        project_create_event(&context, event, None).await.unwrap();
+    }
+    let key = metadata_document_key(create.record.document_id).to_vec();
+    let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key).await;
+    let stored: MetadataRegistryRecord = decode(&row.unwrap()).unwrap();
+    assert_eq!(stored.last_event_id, newer.event_id);
+}

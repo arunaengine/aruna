@@ -115,7 +115,10 @@ impl TransactionTracker {
             (
                 Some(TransactionEffect::Commit(txn_id)),
                 Event::Storage(StorageEvent::Error {
-                    error: StorageError::TransactionConflict | StorageError::TransactionNotFound,
+                    error:
+                        StorageError::TransactionConflict
+                        | StorageError::TransactionNotFound
+                        | StorageError::RolledBack(_),
                 }),
             ) => {
                 self.states.remove(&txn_id);

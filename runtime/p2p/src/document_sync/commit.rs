@@ -299,6 +299,11 @@ pub(in crate::document_sync) fn unknown_outcome(error: &NetError) -> bool {
     matches!(error, NetError::Storage(error) if !error.proves_no_commit())
 }
 
+/// Whether a commit was withdrawn because the storage did not get to it in time.
+pub(in crate::document_sync) fn waited_out(error: &NetError) -> bool {
+    matches!(error, NetError::Storage(StorageError::RolledBack(cause)) if **cause == StorageError::Timeout)
+}
+
 fn failed(error: impl std::fmt::Display) -> NetError {
     NetError::Bootstrap(error.to_string())
 }

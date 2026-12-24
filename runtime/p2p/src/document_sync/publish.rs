@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::commit::{EventRun, RunDocument, unknown_outcome};
+use super::commit::{EventRun, RunDocument, unknown_outcome, waited_out};
 use super::published::event_key;
 use super::{DocumentSyncService, PublishEventsOutcome, node_to_peer, persist_mode};
 use crate::error::{NetError, Result};
@@ -647,7 +647,8 @@ impl DocumentSyncService {
                     }
                     return;
                 }
-                Err(error) if unknown_outcome(&error) => {
+                // One that waited too long would wait as long again for each entry alone.
+                Err(error) if unknown_outcome(&error) || waited_out(&error) => {
                     for entry in run.entries {
                         progress.retry(entry.place, &error);
                     }
