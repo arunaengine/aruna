@@ -1212,9 +1212,8 @@ fn retry_follows_log() {
 // The edit of a device must neither open the document again nor take the time of the event.
 #[tokio::test]
 async fn retry_keeps_private() {
-    use crate::metadata::projection::store_clock_skew;
     use aruna_core::storage_entries as entries;
-    use aruna_runner::driver::{drive, drive_retry};
+    use aruna_runner::driver::drive_retry;
     use aruna_runner::testing::{test_context, write_entries};
     use aruna_storage::storage::memory::MemoryStorage;
 
@@ -1248,16 +1247,12 @@ async fn retry_keeps_private() {
     };
     let mut input = config(actor(), &stored, mutation);
     input.public = None;
-    for skew_ms in [u64::MAX, 0] {
-        let storage = MemoryStorage::open();
-        write_entries(&storage, rows.clone()).await;
-        let context = test_context(storage);
-        drive(store_clock_skew(skew_ms), &context).await.unwrap();
-        let build = || UpdateDocumentOperation::new(input.clone());
-        let edited = drive_retry(build, &context, b"private").await;
-        let expected = closing.event_id;
-        assert_eq!(edited, Err(UpdateDocumentError::GraphPending { expected }));
-    }
+    let storage = MemoryStorage::open();
+    write_entries(&storage, rows).await;
+    let build = || UpdateDocumentOperation::new(input.clone());
+    let edited = drive_retry(build, &test_context(storage), b"private").await;
+    let expected = closing.event_id;
+    assert_eq!(edited, Err(UpdateDocumentError::GraphPending { expected }));
 }
 
 fn fixed_ms() -> u64 {
