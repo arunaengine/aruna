@@ -112,10 +112,15 @@ impl RowPlan for QueuedApply<ApplyEventPlan> {
             ..DocumentReconcileResult::default()
         };
         // An own event from before a restore may replace newer content, which the marker brings back.
-        if let Some(marker) = self.dirty_marker(target) {
+        if let Some((space, key, mut value)) = self.dirty_marker(target) {
             let stored = rows.read(target.storage_keyspace(), target.storage_key())?;
             if (planned.writes.iter()).all(|(.., value)| Some(value) != stored.as_ref()) {
-                planned.writes.push(marker);
+                // An event may apply twice. A publish that saw the first marker clears only that one.
+                if let Some(waiting) = rows.read(space, key.clone())? {
+                    let hash = blake3::hash(&[waiting.as_ref(), value.as_ref()].concat());
+                    value = hash.as_bytes()[..16].to_vec().into();
+                }
+                planned.writes.push((space, key, value));
             }
         }
         self.queue(planned, result)
