@@ -265,10 +265,14 @@ impl Automation {
     /// Whether the service account or role needs synchronization with the current revision.
     pub fn needs_identity_sync(&self) -> bool {
         let has_role = self.account.is_some() && self.role_id.is_some();
-        if self.wants_account() != has_role {
-            return true;
+        if !self.wants_account() {
+            return has_role;
         }
-        self.wants_account() && self.identity_synced_revision < self.revision
+        // One that was paused without a role gets it back when it is resumed.
+        match has_role {
+            true => self.identity_synced_revision < self.revision,
+            false => self.lifecycle == Lifecycle::Active,
+        }
     }
 
     /// The human admin whose authority manages the service account and role.

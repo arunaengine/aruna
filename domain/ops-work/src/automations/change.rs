@@ -364,7 +364,7 @@ impl AutomationChange {
     pub fn moves_identity(&self) -> bool {
         matches!(
             self,
-            Self::Update { .. } | Self::Approve | Self::Pause(_) | Self::Resume | Self::Delete
+            Self::Update { .. } | Self::Approve | Self::Resume | Self::Delete
         )
     }
 
@@ -404,6 +404,7 @@ pub(crate) fn apply_change(
         ));
     }
     let previous_revision = auto.revision;
+    let keeps_identity = !change.moves_identity();
     match change {
         AutomationChange::Update {
             name,
@@ -524,6 +525,10 @@ pub(crate) fn apply_change(
     }
     auto.updated_at_ms = now_ms;
     auto.revision = auto.revision.saturating_add(1);
+    // Else the upkeep would write the account again and bring back what was taken from it.
+    if keeps_identity && auto.identity_synced_revision == previous_revision {
+        auto.identity_synced_revision = auto.revision;
+    }
     Ok(())
 }
 

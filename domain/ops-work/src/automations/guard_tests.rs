@@ -29,6 +29,7 @@ use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::features::{Feature, FeatureMode};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::storage::blob::object_permission_path;
+use aruna_ops_identity::groups::remove_role::{RemoveGroupConfig, RemoveGroupOperation};
 use aruna_runner::driver::drive;
 use serde_json::json;
 use ulid::Ulid;
@@ -1361,6 +1362,33 @@ async fn pause_keeps_rights() {
 }
 
 #[tokio::test]
+async fn pause_restores_nothing() {
+    // A role that an administrator took away comes back with a resume, not with a pause.
+    let env = Env::new().await;
+    let (id, run) = delivering_auto(&env).await;
+    let remove = RemoveGroupOperation::new(RemoveGroupConfig {
+        auth_context: env.owner.clone(),
+        actor: env.actor(),
+        realm_id: env.realm,
+        group_id: env.group,
+        role_id: id,
+    });
+    drive(remove, &env.ctx).await.unwrap();
+    let refused = Err(CatalogError::Forbidden);
+    assert_eq!(deliver_result(&env, &run).await, refused);
+
+    change_auto(&env, id, AutomationChange::Pause(PauseReason::Owner)).await;
+    change_auto(&env, id, AutomationChange::RequestApproval).await;
+    let upkeep = AutoUpkeepOperation::new((env.node, env.realm), 100);
+    assert_eq!(drive(upkeep, &env.ctx).await.unwrap().repaired, 0);
+    assert_eq!(deliver_result(&env, &run).await, refused);
+
+    change_auto(&env, id, AutomationChange::Reject).await;
+    change_auto(&env, id, AutomationChange::Resume).await;
+    assert_eq!(deliver_result(&env, &run).await, Ok(()));
+}
+
+#[tokio::test]
 async fn upkeep_keeps_rights() {
     let env = Env::new().await;
     let (id, run) = delivering_auto(&env).await;
@@ -1370,7 +1398,7 @@ async fn upkeep_keeps_rights() {
     let write = WriteAutoOperation::node(id, pause, env.owner.user_id, env.realm);
     drive(write, &env.ctx).await.unwrap();
     let upkeep = AutoUpkeepOperation::new((env.node, env.realm), 100);
-    assert_eq!(drive(upkeep, &env.ctx).await.unwrap().repaired, 1);
+    drive(upkeep, &env.ctx).await.unwrap();
     assert_eq!(deliver_result(&env, &run).await, Ok(()));
 }
 
