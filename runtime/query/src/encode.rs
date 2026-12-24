@@ -19,7 +19,7 @@ use datafusion::prelude::DataFrame;
 use futures::StreamExt;
 
 use crate::frames::WorkerReply;
-use crate::xlsx::{MAX_ROWS, SheetWriter, unique_names};
+use crate::xlsx::{MAX_ROWS, SheetWriter};
 
 /// Arrow bytes a whole-file inline format holds per byte of its cap before it stops reading.
 const HELD_FACTOR: u64 = 4;
@@ -167,13 +167,21 @@ pub(crate) async fn inline(frame: DataFrame, format: ResultFormat, cap: u64) -> 
     })
 }
 
-/// `schema` with a suffix on repeated names, when there are any: a JSON object keeps only one
-/// value per name.
+/// `schema` with a free suffix on repeated names, when there are any: a JSON object keeps only
+/// one value per name.
 fn distinct_names(schema: &Schema) -> Option<SchemaRef> {
     let names = schema.fields().iter().map(|field| field.name().clone());
-    let names: Vec<_> = names.collect();
-    let repeated = names.iter().collect::<HashSet<_>>().len() < names.len();
-    repeated.then(|| crate::import::renamed(schema, unique_names(names)))
+    let mut taken: HashSet<_> = names.clone().collect();
+    let repeated = taken.len() < names.len();
+    let mut seen = HashSet::new();
+    let names = names.map(|name| {
+        if seen.insert(name.clone()) {
+            return name;
+        }
+        let mut free = (2..).map(|number| format!("{name}_{number}"));
+        free.find(|free| taken.insert(free.clone())).unwrap_or(name)
+    });
+    repeated.then(|| crate::import::renamed(schema, names.collect()))
 }
 
 /// Has decimals written by `DecimalEncoder`, also those inside lists and structs.

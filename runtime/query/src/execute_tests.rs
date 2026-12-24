@@ -684,4 +684,14 @@ async fn keeps_repeated_columns() {
 
     assert_eq!(names, ["id", "id_2"]);
     assert_eq!(rows, serde_json::json!([{"id": 1, "id_2": 2}]));
+
+    // A name that a column has already goes to no other column.
+    let text = "SELECT x.id, y.id, 99 AS id_2, 7 AS \" n\" FROM ids x JOIN ids y \
+                ON x.id + 1 = y.id ORDER BY x.id LIMIT 1";
+    let (names, rows) = json_rows(&worker, text, Vec::new()).await;
+    assert_eq!(names, ["id", "id_3", "id_2", " n"]);
+    assert_eq!(
+        rows,
+        serde_json::json!([{"id": 1, "id_3": 2, "id_2": 99, " n": 7}])
+    );
 }
