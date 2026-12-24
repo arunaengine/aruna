@@ -186,6 +186,89 @@ async fn merges_converge() {
 }
 
 #[tokio::test]
+async fn patch_reads_words() {
+    // An entity sent alone gives the data it gives inside a full crate of the same version, and
+    // the id that was sent removes it again.
+    let cases = [
+        ("1.2", ROCRATE_12, "./flow.cwl"),
+        ("1.3", ROCRATE_13, "wfdesc:flow/1"),
+    ];
+    for (version, source, id) in cases {
+        let graph_iri = format!("urn:fixture:aruna:rocrate:{version}");
+        let entity = |path: &str| {
+            serde_json::json!({
+                "@id": id,
+                "@type": ["File", "ComputationalWorkflow"],
+                "name": "flow",
+                "localPath": path,
+                "input": {"@id": "#parameter"},
+                "additionalType": {"@id": "wfdesc:Workflow"},
+                "isBasedOn": {"@id": id},
+                "prov:wasDerivedFrom": {"@id": "https://example.org/flow"},
+                "schema:path": "s3://lab/flow.cwl",
+                "conformsTo": {"@id": "https://example.org/profile"},
+                "http://schema.org/conformsTo": {"@id": "https://example.org/other"}
+            })
+        };
+        let mut document: serde_json::Value = serde_json::from_str(source).expect("fixture");
+        document["@graph"][1]["hasPart"] = serde_json::json!({"@id": id});
+        let entities = document["@graph"].as_array_mut().expect("graph");
+        entities.push(entity("old.cwl"));
+        let (_storage_dir, storage) = auth_storage();
+        let (_metadata_dir, handle) = memory_handle(storage);
+        let request = ApplyRoCrateRequest {
+            graph_iri: graph_iri.clone(),
+            jsonld: document.to_string(),
+            policy: MetadataGraphPolicy {
+                public: true,
+                permission_paths: Vec::new(),
+            },
+            durability: MetadataRequestDurability::Durable,
+            deterministic_actor: None,
+        };
+        send_metadata_effect(&handle, MetadataEffect::ApplyRoCrate { request }).await;
+        let mut expected = graph_state(&handle, &graph_iri).await;
+        for (_, _, object) in &mut expected {
+            *object = object.replace("old.cwl", "new.cwl");
+        }
+
+        let plan = MetadataEffect::PlanBatch {
+            graph_iri: graph_iri.clone(),
+            actor: [2u8; 32],
+            counter: 1,
+            source: MetadataBatchSource::UpsertDataEntity {
+                jsonld: entity("new.cwl").to_string(),
+            },
+        };
+        let event = send_metadata_effect(&handle, plan).await;
+        let Event::Metadata(MetadataEvent::BatchPlanned { batch, .. }) = event else {
+            panic!("expected a planned batch, got {event:?}");
+        };
+        assert!(merge_into(&handle, &graph_iri, &batch).await);
+
+        assert_eq!(
+            graph_state(&handle, &graph_iri).await,
+            expected,
+            "{version}"
+        );
+
+        let plan = MetadataEffect::PlanBatch {
+            graph_iri: graph_iri.clone(),
+            actor: [2u8; 32],
+            counter: 2,
+            source: MetadataBatchSource::RemoveDataEntity { id: id.to_string() },
+        };
+        let event = send_metadata_effect(&handle, plan).await;
+        let Event::Metadata(MetadataEvent::BatchPlanned { batch, .. }) = event else {
+            panic!("expected a planned removal, got {event:?}");
+        };
+        assert!(merge_into(&handle, &graph_iri, &batch).await);
+        let state = graph_state(&handle, &graph_iri).await;
+        assert!(state.iter().all(|(held, ..)| !held.contains("flow")));
+    }
+}
+
+#[tokio::test]
 async fn patch_keeps_rest() {
     // A patch replaces the properties it names; the entity keeps the ones it leaves out.
     let graph_iri = "urn:fixture:aruna:rocrate:1.2";

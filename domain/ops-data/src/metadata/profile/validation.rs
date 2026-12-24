@@ -973,11 +973,16 @@ fn profile_from_iri(iri: &str) -> Option<Ulid> {
 
 fn profile_shapes(dataset: &Dataset) -> Result<Vec<String>, String> {
     let mut candidates = HashSet::new();
+    // A media type has no case and may carry parameters such as a charset.
+    let turtle = |format: &str| {
+        let kind = format.split(';').next().unwrap_or_default();
+        kind.trim().eq_ignore_ascii_case("text/turtle")
+    };
     for predicate in [SCHEMA_ENCODING_FORMAT, HTTPS_ENCODING_FORMAT] {
         let predicate = NamedNode::new_unchecked(predicate);
         for quad in dataset.quads_for_predicate(&predicate) {
             if quad.graph_name.is_default_graph()
-                && matches!(quad.object, oxrdf::TermRef::Literal(value) if value.value() == "text/turtle")
+                && matches!(quad.object, oxrdf::TermRef::Literal(value) if turtle(value.value()))
             {
                 candidates.insert(quad.subject.into_owned());
             }

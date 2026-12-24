@@ -110,6 +110,30 @@ fn reapplies_select_limit() {
 }
 
 #[test]
+fn unlimited_merge_refused() {
+    // Each node stays within the row limit and only the merged rows exceed it.
+    let part = |node: &str, rows: usize| {
+        let row = |index| solution_row(&[("s", &format!("<urn:{node}{index}>"))]);
+        MetadataQueryResults::Solutions((0..rows).map(row).collect())
+    };
+    let merged = |extra: usize, limit: Option<usize>| {
+        let parts = vec![part("a", QUERY_MAX_ROWS), part("b", extra)];
+        let merged = aggregate_query_results(parts, MetadataQueryForm::Select, limit)?;
+        let MetadataQueryResults::Solutions(rows) = merged else {
+            panic!("expected solutions");
+        };
+        Ok::<_, MetadataApiError>(rows.len())
+    };
+    assert_eq!(merged(0, None), Ok(QUERY_MAX_ROWS));
+    assert_eq!(merged(1, Some(QUERY_MAX_ROWS)), Ok(QUERY_MAX_ROWS));
+    let refused = merged(1, None);
+    assert!(
+        matches!(refused, Err(MetadataApiError::InvalidQuery(_))),
+        "{refused:?}"
+    );
+}
+
+#[test]
 fn reads_outermost_limit() {
     assert_eq!(
         query_select_limit("SELECT ?s WHERE { ?s ?p ?o } LIMIT 5"),
@@ -554,11 +578,15 @@ fn unordered_runs_once() {
 #[test]
 fn failed_fetch_unavailable() {
     let query = ordered_query("SELECT DISTINCT ?s WHERE { ?s ?p ?o } ORDER BY ?s LIMIT 1");
-    let (fetched, runs) = run_fetch(&query.unwrap().unwrap(), Some(1), |_| {
-        Err(MetadataError::Backend("storage".to_string()))
-    });
-    assert_eq!(runs.len(), 1);
-    assert_eq!(fetched, Err(MetadataReadError::Unavailable));
+    let query = query.unwrap().unwrap();
+    for error in [
+        MetadataError::Backend("storage".to_string()),
+        MetadataError::TimedOut("too slow".to_string()),
+    ] {
+        let (fetched, runs) = run_fetch(&query, Some(1), |_| Err(error.clone()));
+        assert_eq!(runs.len(), 1);
+        assert_eq!(fetched, Err(MetadataReadError::Unavailable));
+    }
 }
 
 /// Runs a partition like craqle, which refuses results over its row limit instead of cutting them.

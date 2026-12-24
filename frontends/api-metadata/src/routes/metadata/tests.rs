@@ -741,6 +741,60 @@ async fn rocrate_routes_work() {
 }
 
 #[tokio::test]
+async fn upsert_keeps_rest() {
+    // Omitted properties stay, a null or empty one goes, and the text of both routes says so.
+    let test = setup_state().await;
+    let (group, auth) = (test.group_id, test.auth.clone());
+    let document_id =
+        create_linking_doc(&test, auth, group, "datasets/up", "Upsert", true, &[]).await;
+    drain_metadata_background(test.state.as_ref()).await;
+    for entity in [
+        json!({"@id": "./a.raw", "@type": "File", "name": "old", "description": "kept",
+            "encodingFormat": "text/plain", "keywords": "raw"}),
+        json!({"@id": "./a.raw", "@type": "File", "name": "new",
+            "encodingFormat": null, "keywords": []}),
+    ] {
+        let _ = add_data_entity(
+            State(test.state.clone()),
+            RealmAuth(test.auth.clone()),
+            Extension(None),
+            Path(document_id.clone()),
+            JsonBody(entity),
+        )
+        .await
+        .unwrap();
+        drain_metadata_background(test.state.as_ref()).await;
+    }
+    let (_, Json(exported)) = export_metadata_rocrate(
+        State(test.state),
+        Extension(None),
+        Extension(None),
+        Path(document_id),
+        Query(RoCrateExportParams::default()),
+    )
+    .await
+    .unwrap();
+    let exported = projected(exported).rocrate;
+    let file = (exported["@graph"].as_array().unwrap().iter())
+        .find(|entity| entity["name"] == "new")
+        .unwrap();
+    assert_eq!(file["description"], "kept");
+    assert_eq!(
+        (file.get("encodingFormat"), file.get("keywords")),
+        (None, None)
+    );
+
+    let openapi = serde_json::to_value(aruna_api::openapi::ApiDoc::openapi()).unwrap();
+    for kind in ["data", "contextual"] {
+        let path = format!("/metadata/{{document_id}}/rocrate/entities/{kind}");
+        let text = openapi["paths"][path]["post"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("omitted properties stay"), "{kind}: {text}");
+    }
+}
+
+#[tokio::test]
 async fn data_entity_removal() {
     // A removal at the read revision drops the file; one at an older revision answers 412, and
     // the root or a missing entity is refused with nothing changed.

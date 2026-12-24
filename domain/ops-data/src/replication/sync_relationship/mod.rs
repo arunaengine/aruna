@@ -62,6 +62,8 @@ pub enum SyncRelationshipError {
     Duplicate,
     #[error("sync relationship creation was rolled back")]
     RolledBack,
+    #[error("a bucket stored on several nodes cannot be the source or target of a sync")]
+    Distributed,
     #[error(transparent)]
     Io(IoError),
 }
