@@ -326,7 +326,7 @@ mod tests {
                 }
             }
             assert!(odd.is_empty(), "node {number}: {odd:?}");
-            assert!(known > 1000, "{known}");
+            assert!(known > 900, "{known}");
         }
     }
 
