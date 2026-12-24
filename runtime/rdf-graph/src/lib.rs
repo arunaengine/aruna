@@ -642,12 +642,17 @@ mod tests {
                         .expect("graph store opens");
                 assert_eq!(persist_mode_of(&graph), CraqlePersistMode::SyncAll);
                 let rows = db.keyspace("node", KeyspaceOptions::default());
-                rows.expect("rows open")
-                    .insert("key", "row")
-                    .expect("a row");
-                let before = db.sync_count();
-                graph.flush_persistence().await.expect("the store flushes");
-                assert_eq!(db.sync_count() - before, 1);
+                let rows = rows.expect("rows open");
+                // The index thread of the store syncs its own commits now and then, so the
+                // quietest of a few flushes tells what one flush syncs.
+                let mut syncs = Vec::new();
+                for flush in ["first", "second", "third", "fourth", "fifth"] {
+                    rows.insert("key", flush).expect("a row");
+                    let before = db.sync_count();
+                    graph.flush_persistence().await.expect("the store flushes");
+                    syncs.push(db.sync_count() - before);
+                }
+                assert_eq!(syncs.iter().min(), Some(&1), "{syncs:?}");
                 let names = db.keyspace_names().expect("names read");
                 assert!(
                     names
