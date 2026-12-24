@@ -332,23 +332,11 @@ pub(crate) fn put_held(
     bytes: Bytes,
 ) -> IoCall {
     let name = held_bucket(applet.group_id, applet.host_node);
-    put_named(node, auth, (&name, bucket), key, bytes)
-}
-
-/// The child that writes `bytes` at `key` of the bucket `name` on this node; callers authorize.
-pub(crate) fn put_named(
-    node: &GitNode,
-    auth: &AuthContext,
-    (name, bucket): (&str, BucketInfo),
-    key: String,
-    bytes: Bytes,
-) -> IoCall {
     let sha256 = hex::encode(sha2::Sha256::digest(&bytes));
-    let size = bytes.len() as u64;
-    let body = BackendStream::once(bytes);
+    let object = (key, bytes.len() as u64, Some(sha256.as_str()));
     let scope = (node.node(), &node.routing);
-    let write = put(scope, auth, (name, bucket), (key, size, &sha256), body);
-    IoCall::child(write)
+    let body = BackendStream::once(bytes);
+    IoCall::child(put(scope, auth, (&name, bucket), object, body))
 }
 
 pub(crate) fn git_error(error: GitError) -> AppletError {
