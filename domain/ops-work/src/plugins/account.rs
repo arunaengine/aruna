@@ -3,10 +3,11 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::errors::AuthorizationError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, USER_KEYSPACE,
@@ -31,6 +32,9 @@ use aruna_ops_identity::users::account_status::{
     AccountStatusConfig, AccountStatusOperation, REALM_ADMIN_ROLE,
 };
 use aruna_ops_identity::users::install_account::{owns_install, read_user_call, read_user_result};
+use aruna_ops_identity::users::service_account::check::{
+    ServiceCheckConfig, ServiceCheckError, ServiceCheckOperation,
+};
 use aruna_ops_identity::users::service_account::create::{
     CreateServiceConfig, CreateServiceOperation,
 };
@@ -650,15 +654,16 @@ impl Operation for RealmAdmin {
     }
 }
 
-/// Whether an approved account is active, and who changes it: its approver, or the group's
-/// administrator with the smallest id where the account only loses rights and the approver is
-/// no administrator any more.
+/// Whether an approved account is active, and who changes it: its approver, or, where the account
+/// only loses rights, the first who may of the approver and the group's administrators by id.
 #[derive(Debug, PartialEq)]
 pub(crate) struct AccountStanding {
     pub account: UserId,
     pub group_id: GroupId,
     pub approver: Option<Actor>,
     pub wanted: bool,
+    /// Whether the account is active and who is still to ask, once the rows are read.
+    pub asking: Option<(Option<bool>, VecDeque<Actor>)>,
 }
 
 impl Operation for AccountStanding {
@@ -673,21 +678,47 @@ impl Operation for AccountStanding {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, AccountError> {
-        let [user, group] = values::<2>(result)?;
-        let active = stored_user(user)?.map(|user| !user.is_deactivated());
-        let mut actor = self.approver.take();
-        if let Some(actor) = actor.as_mut().filter(|_| !self.wanted) {
-            let group = stored_auth(group)?;
-            let admins: Vec<UserId> = (group.iter().flat_map(|group| group.roles.values()))
-                .filter(|role| role.name == "admin")
-                .flat_map(|role| role.assigned_users.iter().copied())
-                .filter(|user_id| user_id.realm_id == actor.realm_id)
-                .collect();
-            if !admins.contains(&actor.user_id) {
-                actor.user_id = admins.into_iter().min().unwrap_or(actor.user_id);
+        let (active, people) = match self.asking.take() {
+            None => {
+                let [user, group] = values::<2>(result)?;
+                let active = stored_user(user)?.map(|user| !user.is_deactivated());
+                let group = stored_auth(group)?.filter(|_| !self.wanted);
+                let mut people = VecDeque::new();
+                if let (Some(approver), Some(group)) = (&self.approver, group) {
+                    let admins: BTreeSet<UserId> = (group.roles.into_values())
+                        .filter(|role| role.name == "admin")
+                        .flat_map(|role| role.assigned_users)
+                        .collect();
+                    let users = std::iter::once(approver.user_id).chain(admins);
+                    people.extend(users.map(|user_id| Actor {
+                        user_id,
+                        ..approver.clone()
+                    }));
+                }
+                (active, people)
             }
-        }
-        Ok(Next::Done((active, actor)))
+            Some((active, mut people)) => {
+                let allowed = result.child::<bool, AuthorizationError>()?;
+                let actor = people.pop_front();
+                if allowed.map_err(|error| AccountError(error.to_string()))? {
+                    return Ok(Next::Done((active, actor)));
+                }
+                (active, people)
+            }
+        };
+        let Some(actor) = people.front() else {
+            if active == Some(true) && !self.wanted {
+                return Err(refused("no administrator of the group may change it"));
+            }
+            return Ok(Next::Done((active, self.approver.take())));
+        };
+        let check = ServiceCheckOperation::new(ServiceCheckConfig {
+            auth_context: AuthContext::from(actor),
+            group_id: self.group_id,
+            target: None,
+        });
+        self.asking = Some((active, people));
+        Ok(Next::Call(mapped_child(check, ServiceCheckError::allowed)))
     }
 }
 

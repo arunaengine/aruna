@@ -26,6 +26,7 @@ use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::blob::group_permission_path;
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
+use aruna_core::user::validation::SERVICE_GROUP_ATTRIBUTE;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::seed_bucket;
 use aruna_storage::storage::memory::MemoryStorage;
@@ -187,12 +188,22 @@ impl Env {
         GroupAuthorizationDocument::from_bytes(&row.unwrap()).unwrap()
     }
 
-    /// Makes `stranger` the group's only administrator in place of `owner`.
-    async fn replace_admin(&self) {
+    /// Makes `admins` the group's only administrators in place of `owner`; a role takes the
+    /// admin path away from `denied`.
+    async fn replace_admins(&self, admins: &[UserId], denied: UserId) {
         let mut auth = self.group_auth().await;
         for role in auth.roles.values_mut().filter(|role| role.name == "admin") {
-            role.assigned_users = HashSet::from([self.stranger.user_id]);
+            role.assigned_users = admins.iter().copied().collect();
         }
+        let role_id = Ulid::from_bytes([45; 16]);
+        let path = format!("/{}/g/{}/admin", self.realm, self.group);
+        let role = Role {
+            role_id,
+            name: "blocked".into(),
+            permissions: HashMap::from([(path, Permission::DENY)]),
+            assigned_users: HashSet::from([denied]),
+        };
+        auth.roles.insert(role_id, role);
         let row = auth.to_bytes(&self.actor()).unwrap();
         self.write_row(AUTH_KEYSPACE, self.group.to_bytes().to_vec(), row)
             .await;
@@ -655,14 +666,26 @@ async fn delete_blocked_active() {
 
 #[tokio::test]
 async fn delete_without_approver() {
-    // Taking an automation's rights away works after its approver lost the admin role, for an
-    // administrator, for a member who may delete it, and for a delete whose cleanup was lost.
+    // After its approver left, an automation loses its rights through the first administrator who
+    // may change accounts, also when a member deletes it and after a lost cleanup.
     let env = Env::new().await;
     let mut ids = Vec::new();
     for _ in 0..3 {
         ids.push(env.create_active(env.base_spec()).await.automation_id);
     }
-    env.replace_admin().await;
+    let [service, denied] = [4_u128, 5].map(|id| UserId::local(Ulid::from(id), env.realm));
+    let user = User {
+        user_id: service,
+        name: "robot".into(),
+        subject_ids: Vec::new(),
+        alias_user_ids: HashSet::new(),
+        attributes: HashMap::from([(SERVICE_GROUP_ATTRIBUTE.into(), env.group.to_string())]),
+    };
+    let row = user.to_bytes(&env.actor()).unwrap();
+    env.write_row(USER_KEYSPACE, service.to_bytes().to_vec(), row)
+        .await;
+    let admins = [service, denied, env.stranger.user_id];
+    env.replace_admins(&admins, denied).await;
     for (id, asker) in ids.iter().zip([&env.stranger, &env.member]) {
         let change = AutomationChange::Delete;
         let delete = ChangeAutomationOperation::new(asker, (*id, None), change, env.node);
@@ -672,8 +695,12 @@ async fn delete_without_approver() {
     let user = env.member.user_id;
     let lost = WriteAutoOperation::node(ids[2], AutomationChange::Delete, user, env.realm);
     drive(lost, &env.ctx).await.unwrap();
-    let upkeep = AutoUpkeepOperation::new((env.node, env.realm), 100);
-    assert_eq!(drive(upkeep, &env.ctx).await.unwrap().repaired, 1);
+    let upkeep = || AutoUpkeepOperation::new((env.node, env.realm), 100);
+    env.replace_admins(&admins[..2], denied).await;
+    assert_eq!(drive(upkeep(), &env.ctx).await.unwrap().repaired, 0);
+    assert!(env.group_auth().await.roles.contains_key(&ids[2]));
+    env.replace_admins(&admins, denied).await;
+    assert_eq!(drive(upkeep(), &env.ctx).await.unwrap().repaired, 1);
 
     let auth = env.group_auth().await;
     for id in ids {

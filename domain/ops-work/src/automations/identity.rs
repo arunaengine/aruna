@@ -59,6 +59,7 @@ impl Operation for SyncIdentityOperation {
             group_id: self.auto.group_id,
             approver: self.actor.clone(),
             wanted: self.auto.wants_account(),
+            asking: None,
         })))
     }
 
