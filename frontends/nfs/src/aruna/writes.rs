@@ -332,6 +332,9 @@ impl ArunaNfsBackend {
             stage,
         };
         let mut close = VfsCloseOperation::new(input).with_instance(slot.instance_id);
+        if !slot.write {
+            close = close.with_reader();
+        }
         if let Some(put) = marker {
             close = close.with_parent_marker(put);
         }

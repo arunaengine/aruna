@@ -10,6 +10,7 @@ use super::super::mutate::tests::{prepared, put_done, stored};
 use super::super::path::marker_key;
 use super::super::recovery_tests::{binding, host};
 use super::*;
+use aruna_core::calls::ChildOutcome;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::storage::vfs::{
     ExclusiveCreate, HandleKind, LiveHandle, VfsRecord, decode_handle_id,
@@ -322,6 +323,40 @@ fn reader_close_keeps() {
     operation.first().unwrap();
     let turn = operation.next(vfs(VfsEvent::Closed(summary(1))));
     assert_eq!(turn, Ok(Next::Done(CloseOutcome::Closed)));
+}
+
+#[test]
+fn refused_reader_keeps() {
+    // A reader without write rights leaves a restored checkpoint in place, with its own key or
+    // another one; a writer that lost its rights still has it retained.
+    for (access_key, reader) in [("KEY9", true), ("KEY1", true), ("KEY1", false)] {
+        let input = CloseInput {
+            context: VfsAccessContext {
+                access_key: access_key.to_string(),
+                ..context()
+            },
+            scope: scope(),
+            open_id: id(22),
+            publish: Some((publish_input(), prepared("p/a"))),
+            stage: Some(stage()),
+        };
+        let mut operation = VfsCloseOperation::new(input);
+        if reader {
+            operation = operation.with_reader();
+        }
+        operation.first().unwrap();
+        let last = CloseSummary {
+            remaining_opens: 0,
+            ..summary(0)
+        };
+        operation.next(vfs(VfsEvent::Closed(last))).unwrap();
+        let refused = Err::<Published, _>(VfsError::ReadOnly);
+        let turn = operation.next(IoResult::Child(ChildOutcome::new(refused)));
+        match reader {
+            true => assert_eq!(turn, Ok(Next::Done(CloseOutcome::Closed))),
+            false => assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_))))),
+        }
+    }
 }
 
 /// Runs one stage move against `row` as it reads and answers the row it writes.

@@ -4,9 +4,11 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use aruna_api::routes::storage::nfs::StagePage;
 use aruna_nfs::types::share;
+use aruna_nfs::{IoState, NfsBackend, NfsStat4, ObjectRef, OwnerKey, ShareRequest};
 use aruna_ops_data::vfs::recovery::{ColdStart, ColdStartOperation};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_smb::status;
@@ -402,7 +404,7 @@ fn checkpoints(stage_dir: &Path) -> TestResult<Vec<(PathBuf, Ulid)>> {
 
 /// Opens a fresh file server state on the seed's stage folder, as a restarted node does, and
 /// runs the startup recovery against the seed's storage.
-async fn cold_start(mounts: &Mounts, stage_dir: &Path) -> TestResult<ColdStart> {
+async fn cold_start(mounts: &Mounts, stage_dir: &Path) -> TestResult<(DriverContext, ColdStart)> {
     let vfs = VfsHandle::open(VfsConfig {
         stage_dir: stage_dir.to_path_buf(),
         node_stage_bytes: 1 << 30,
@@ -414,7 +416,8 @@ async fn cold_start(mounts: &Mounts, stage_dir: &Path) -> TestResult<ColdStart> 
     };
     let cold =
         ColdStartOperation::new().with_admission(mounts.seed.realm_id, mounts.seed.net.node_id());
-    Ok(drive(cold, &context).await?)
+    let report = drive(cold, &context).await?;
+    Ok((context, report))
 }
 
 async fn recovery_steps(mounts: &Mounts) -> TestResult<()> {
@@ -439,7 +442,7 @@ async fn recovery_steps(mounts: &Mounts) -> TestResult<()> {
         "one stage was written"
     );
 
-    let report = cold_start(mounts, &stage_dir).await?;
+    let (_, report) = cold_start(mounts, &stage_dir).await?;
     assert!(
         report.corrupt.is_empty(),
         "intact checkpoints recover: {report:?}"
@@ -452,11 +455,65 @@ async fn recovery_steps(mounts: &Mounts) -> TestResult<()> {
     for (path, _) in checkpoints(&stage_dir)? {
         std::fs::write(path, b"not a checkpoint")?;
     }
-    let report = cold_start(mounts, &stage_dir).await?;
+    let (_, report) = cold_start(mounts, &stage_dir).await?;
     assert!(
         report.corrupt.contains(&stage_id),
         "startup fails closed: {report:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reader_keeps_stage() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = reader_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// After a restart a file still holds a writer's acknowledged, unpublished bytes. Reading it
+/// through a read-only mount succeeds and leaves them in the folder.
+async fn reader_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.nfs.ok_or("no NFS listener")?;
+    let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let mut writer = nfs_client::plain(address).await?;
+    let root = writer.export_root(&mount.mount_id).await?;
+    let staged = b"acknowledged before the restart".to_vec();
+    let (stateid, file) = writer.open(&root, "draft.bin", CREATOR).await?;
+    writer.write(&file, &stateid, &staged, FILE_SYNC).await?;
+    let (context, report) = cold_start(mounts, &stage_dir).await?;
+    assert_eq!(report.restored, 1, "{report:?}");
+
+    let (_, mount) = mounts.bind_ro_host(&HostKey::generate()?).await?;
+    let (backend, caller) = mounts.nfs_caller(Arc::new(context), &mount).await?;
+    let root = ObjectRef {
+        mount_id: caller.export.mount_id,
+        object_id: caller.export.root,
+    };
+    let owner = OwnerKey {
+        client_id: 1,
+        owner: b"reader"[..].into(),
+    };
+    let request = ShareRequest {
+        owner: owner.clone(),
+        access: share::READ,
+        deny: 0,
+    };
+    let state = IoState::Open {
+        owner: owner.clone(),
+        lock_owner: None,
+    };
+    let failed = |status: NfsStat4| format!("the NFS call failed: {status:?}");
+    for _ in 0..2 {
+        let found = backend.lookup(&caller, root, "draft.bin").await;
+        let object = found.map_err(failed)?;
+        let opened = backend.open(&caller, object, &request).await;
+        opened.map_err(failed)?;
+        let read = backend.read(&caller, object, &state, 0, 1024).await;
+        assert_eq!(read.map_err(failed)?.data, staged);
+        assert_eq!(backend.close(&caller, object, &owner).await, Ok(()));
+    }
     Ok(())
 }
 

@@ -837,6 +837,8 @@ pub struct VfsCloseOperation {
     keep_dirty: bool,
     /// Keeps a delete obligation pending while surviving opens still defer final deletion.
     keep_delete: bool,
+    /// The open never wrote, so a refusal of its rights says nothing about the staged bytes.
+    reader: bool,
     /// The definitive final delete refusal the close reports after clearing the disposition.
     failure: Option<VfsError>,
     /// The disposition owner's live mount binding, checked before its host.
@@ -929,6 +931,7 @@ impl VfsCloseOperation {
             instance_id: None,
             keep_dirty: false,
             keep_delete: false,
+            reader: false,
             failure: None,
             owner_binding: None,
             checkpoint: None,
@@ -959,6 +962,12 @@ impl VfsCloseOperation {
     /// Keeps a durable delete obligation pending while another live open still defers deletion.
     pub fn with_keep_delete(mut self) -> Self {
         self.keep_delete = true;
+        self
+    }
+
+    /// The open only read: staged bytes it may not publish stay in place for their writer.
+    pub fn with_reader(mut self) -> Self {
+        self.reader = true;
         self
     }
 
@@ -1402,6 +1411,9 @@ impl VfsCloseOperation {
         match result.child::<Published, VfsError>()? {
             Ok(published) => Ok(Next::Done(CloseOutcome::Published(published))),
             Err(VfsError::QuotaExceeded) => self.quota_blocked(),
+            Err(VfsError::Denied | VfsError::ReadOnly) if self.reader => {
+                Ok(Next::Done(CloseOutcome::Closed))
+            }
             // With no durable checkpoint to keep, the refused publication is the close's error.
             Err(error) if self.input.stage.is_none() => Err(error),
             Err(
