@@ -156,8 +156,8 @@ pub(super) struct Check {
     holders: BTreeMap<String, ShardSet>,
     held: ShardSet,
     entries: BTreeMap<(&'static str, String), Held>,
-    /// What is wrong and where, with the number of cases and the first of them.
-    findings: BTreeMap<(&'static str, String), (Weight, u64, String)>,
+    /// What is wrong and where.
+    findings: BTreeMap<(&'static str, String), Finding>,
     /// The documents by the id the graph store gives their graph.
     graphs: HashMap<[u8; 16], String>,
     /// The short names of the stored copies in order, and of those whose file is not as it should be.
@@ -234,15 +234,7 @@ impl Check {
     }
 
     fn findings(&self) -> Vec<Finding> {
-        let findings = self.findings.iter();
-        let findings = findings.map(|((what, at), (weight, number, first))| Finding {
-            weight: *weight,
-            what: what.to_string(),
-            at: at.clone(),
-            number: *number,
-            first: first.clone(),
-        });
-        findings.collect()
+        self.findings.values().cloned().collect()
     }
 
     fn open(request: CheckRequest) -> Result<Self, BackupError> {
@@ -322,8 +314,8 @@ impl Check {
             }
         }
         if let Some(first) = first.as_ref().filter(|_| self.node.is_untouched()) {
-            let found = (Weight::Unchecked, unreadable, first.clone());
-            self.findings.insert((OTHER_ROWS, name.to_string()), found);
+            let found = self.find(Weight::Unchecked, OTHER_ROWS, name, first);
+            found.number = unreadable;
         } else if let Some(first) = first {
             self.problems.push(format!(
                 "{unreadable} rows of the keyspace {name} have an unknown form, the first one is \
@@ -519,13 +511,11 @@ impl Check {
         }
         let changes = self.config.placement_transitions.iter();
         let changes = changes.filter(|change| !change.is_terminal());
-        let changes = changes.map(|change| {
-            let (shards, told) = self.tell_change(change);
-            let id = change.plan.transition_id.to_string();
-            ((OPEN_CHANGES, id), (Weight::Lost, shards, told))
-        });
-        let changes: Vec<_> = changes.collect();
-        self.findings.extend(changes);
+        let changes = changes.map(|change| (change.plan.transition_id, self.tell_change(change)));
+        for (id, (shards, told)) in changes.collect::<Vec<_>>() {
+            let found = self.find(Weight::Lost, OPEN_CHANGES, &id.to_string(), &told);
+            found.number = shards;
+        }
         for token in self.config.revoked_tokens.clone() {
             // The migration lets each entry end a week later, as this release reads it.
             let ends = match self.node.form() {
@@ -593,11 +583,7 @@ impl Check {
             if (state.as_ref()).is_some_and(|state| state.administrator_role(*role_id, None)) {
                 continue;
             }
-            let found = self
-                .findings
-                .entry((NO_DEFINITION, "this node".to_string()));
-            let (_, number, roles) = found.or_insert_with(|| (weight, 0, String::new()));
-            *number += 1;
+            let roles = &mut self.find(weight, NO_DEFINITION, "this node", "").first;
             // There are few of them, so each one is named.
             let comma = if roles.is_empty() { "" } else { ", " };
             roles.push_str(&format!("{comma}role {role_id} ({name}) of {of}"));
@@ -790,13 +776,14 @@ impl Check {
         let folder = self.folders.entry(root.clone());
         if !*folder.or_insert_with(|| root.is_dir()) {
             let at = root.display().to_string();
-            self.find(Weight::Unchecked, NO_FOLDER, &storage, &at);
+            self.find_case(Weight::Unchecked, (NO_FOLDER, &storage), (&at, key));
             return Ok(());
         }
         let file = root.join(location.get_storage_path().map_err(RowError::unreadable)?);
         if let Some(fault) = self.file_fault(&file, location)? {
             self.lost_copies.push(copy);
-            self.find(Weight::Lost, fault, &storage, &file.display().to_string());
+            let file = file.display().to_string();
+            self.find_case(Weight::Lost, (fault, &storage), (&file, key));
         }
         Ok(())
     }
@@ -1047,9 +1034,29 @@ impl Check {
         }
     }
 
-    fn find(&mut self, weight: Weight, what: &'static str, at: &str, first: &str) {
+    fn find(&mut self, weight: Weight, what: &'static str, at: &str, first: &str) -> &mut Finding {
+        self.find_case(weight, (what, at), (first, first.as_bytes()))
+    }
+
+    /// Adds a case with an `id` that stays, although `first` may tell it in other words later.
+    fn find_case(
+        &mut self,
+        weight: Weight,
+        (what, at): (&'static str, &str),
+        (first, id): (&str, &[u8]),
+    ) -> &mut Finding {
         let found = self.findings.entry((what, at.to_string()));
-        found.or_insert_with(|| (weight, 0, first.to_string())).1 += 1;
+        let found = found.or_insert_with(|| Finding {
+            weight,
+            what: what.to_string(),
+            at: at.to_string(),
+            number: 0,
+            first: first.to_string(),
+            cases: 0,
+        });
+        found.number += 1;
+        found.cases = found.cases.wrapping_add(short_name(id));
+        found
     }
 
     fn entry(&mut self, kind: &'static str, id: &str, place: Place) -> &mut Held {

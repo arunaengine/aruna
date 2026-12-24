@@ -383,8 +383,9 @@ impl Comparison {
                 same.find(|old| (&old.what, &old.at) == (&finding.what, &finding.at))
             });
             let mut text = format!("{}, {finding}", node.name);
-            let is_known = known.is_some_and(|old| old.number >= finding.number)
-                && finding.what != NO_DEFINITION;
+            // The same cases, and none of them worse than before.
+            let is_known =
+                known.is_some_and(|old| (old.weight, old.cases) == (finding.weight, finding.cases));
             if is_known {
                 text.push_str(". It was so before the migration");
             } else if [NO_FILE, NO_FOLDER].contains(&finding.what.as_str()) {
@@ -728,6 +729,8 @@ pub(super) struct Finding {
     pub(super) at: String,
     pub(super) number: u64,
     pub(super) first: String,
+    /// One sum over the hashes of all cases, so that another case is another sum.
+    pub(super) cases: u64,
 }
 
 impl Display for Finding {
