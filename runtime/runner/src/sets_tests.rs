@@ -191,8 +191,10 @@ async fn sets_match_order() {
     assert!(failed > 30, "too few walks failed: {failed}");
 }
 
-/// Graph calls that take these times, as members of one set; answers when each ended.
+/// Graph calls that take these times on a paused clock, as members of one set; answers when each
+/// ended.
 async fn graph_ends(times: &[u64], limit: usize) -> Vec<Duration> {
+    tokio::time::pause();
     let context = test_context(MemoryStorage::open());
     let started = Instant::now();
     let ends = Arc::new(Mutex::new(vec![Duration::ZERO; times.len()]));
@@ -226,12 +228,13 @@ async fn graph_ends(times: &[u64], limit: usize) -> Vec<Duration> {
             .all(|result| matches!(result, GroupResult::Done(_)))
     );
     drop(run);
+    tokio::time::resume();
     Arc::into_inner(ends).unwrap().into_inner().unwrap()
 }
 
 // Graph calls that run at once end together, so the members ask storage together again. One
 // slow call holds the others for a short time only.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn slow_call_passed() {
     let together = graph_ends(&[5, 20, 10], 8).await;
     let ends: Vec<_> = together.iter().map(Duration::as_millis).collect();
