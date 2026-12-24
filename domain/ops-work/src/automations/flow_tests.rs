@@ -11,7 +11,7 @@ use aruna_core::automation::scope::{Audience, Scope};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE};
+use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE, USER_KEYSPACE};
 use aruna_core::plugin_runs::{SourceEvent, journal_entries};
 use aruna_core::structs::execution::workflow_run::{
     AutomationOrigin, CacheScope, RunState, WorkflowRunRecord,
@@ -22,6 +22,7 @@ use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::{
     RealmAuthorizationDocument, RealmConfigDocument, RealmId,
 };
+use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::blob::group_permission_path;
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
@@ -31,9 +32,12 @@ use aruna_storage::storage::memory::MemoryStorage;
 use byteview::ByteView;
 use ulid::Ulid;
 
-use super::change::{AutomationChange, CreateAutomationOperation, NewAutomation};
+use super::change::{
+    AutomationChange, CreateAutomationOperation, NewAutomation, WriteAutoOperation,
+};
 use super::lifecycle::ChangeAutomationOperation;
 use super::reads::ListAutosOperation;
+use super::upkeep::AutoUpkeepOperation;
 use super::{AutomationAccessOperation, AutomationError, Need, automation_auth};
 
 pub(super) struct Env {
@@ -176,6 +180,22 @@ impl Env {
             grp.to_bytes(&act).unwrap(),
         )
         .await;
+    }
+
+    async fn group_auth(&self) -> GroupAuthorizationDocument {
+        let row = self.read_row(AUTH_KEYSPACE, &self.group.to_bytes()).await;
+        GroupAuthorizationDocument::from_bytes(&row.unwrap()).unwrap()
+    }
+
+    /// Makes `stranger` the group's only administrator in place of `owner`.
+    async fn replace_admin(&self) {
+        let mut auth = self.group_auth().await;
+        for role in auth.roles.values_mut().filter(|role| role.name == "admin") {
+            role.assigned_users = HashSet::from([self.stranger.user_id]);
+        }
+        let row = auth.to_bytes(&self.actor()).unwrap();
+        self.write_row(AUTH_KEYSPACE, self.group.to_bytes().to_vec(), row)
+            .await;
     }
 
     pub(super) async fn set_features(&self, autos: bool, applets: bool) {
@@ -631,4 +651,35 @@ async fn delete_blocked_active() {
     .await
     .unwrap();
     assert_eq!(deleted.lifecycle, Lifecycle::Removed);
+}
+
+#[tokio::test]
+async fn delete_without_approver() {
+    // Taking an automation's rights away works after its approver lost the admin role, for an
+    // administrator, for a member who may delete it, and for a delete whose cleanup was lost.
+    let env = Env::new().await;
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(env.create_active(env.base_spec()).await.automation_id);
+    }
+    env.replace_admin().await;
+    for (id, asker) in ids.iter().zip([&env.stranger, &env.member]) {
+        let change = AutomationChange::Delete;
+        let delete = ChangeAutomationOperation::new(asker, (*id, None), change, env.node);
+        let deleted = drive(delete, &env.ctx).await.map(|auto| auto.role_id);
+        assert_eq!(deleted, Ok(None));
+    }
+    let user = env.member.user_id;
+    let lost = WriteAutoOperation::node(ids[2], AutomationChange::Delete, user, env.realm);
+    drive(lost, &env.ctx).await.unwrap();
+    let upkeep = AutoUpkeepOperation::new((env.node, env.realm), 100);
+    assert_eq!(drive(upkeep, &env.ctx).await.unwrap().repaired, 1);
+
+    let auth = env.group_auth().await;
+    for id in ids {
+        assert!(!auth.roles.contains_key(&id));
+        let account = UserId::new(id, env.realm).to_bytes();
+        let row = env.read_row(USER_KEYSPACE, &account).await.unwrap();
+        assert!(User::from_bytes(&row).unwrap().is_deactivated());
+    }
 }

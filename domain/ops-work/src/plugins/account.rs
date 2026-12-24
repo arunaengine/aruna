@@ -650,6 +650,47 @@ impl Operation for RealmAdmin {
     }
 }
 
+/// Whether an approved account is active, and who changes it: its approver, or the group's
+/// administrator with the smallest id where the account only loses rights and the approver is
+/// no administrator any more.
+#[derive(Debug, PartialEq)]
+pub(crate) struct AccountStanding {
+    pub account: UserId,
+    pub group_id: GroupId,
+    pub approver: Option<Actor>,
+    pub wanted: bool,
+}
+
+impl Operation for AccountStanding {
+    type Output = (Option<bool>, Option<Actor>);
+    type Error = AccountError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, AccountError> {
+        Ok(Next::Call(read_call(vec![
+            user_row(self.account),
+            group_auth_row(self.group_id),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, AccountError> {
+        let [user, group] = values::<2>(result)?;
+        let active = stored_user(user)?.map(|user| !user.is_deactivated());
+        let mut actor = self.approver.take();
+        if let Some(actor) = actor.as_mut().filter(|_| !self.wanted) {
+            let group = stored_auth(group)?;
+            let admins: Vec<UserId> = (group.iter().flat_map(|group| group.roles.values()))
+                .filter(|role| role.name == "admin")
+                .flat_map(|role| role.assigned_users.iter().copied())
+                .filter(|user_id| user_id.realm_id == actor.realm_id)
+                .collect();
+            if !admins.contains(&actor.user_id) {
+                actor.user_id = admins.into_iter().min().unwrap_or(actor.user_id);
+            }
+        }
+        Ok(Next::Done((active, actor)))
+    }
+}
+
 /// Whether this node holds every account and group write the install record names.
 #[derive(Debug, PartialEq)]
 pub(crate) struct PrerequisitesHeld(Vec<Prerequisite>);
