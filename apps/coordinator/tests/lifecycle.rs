@@ -233,6 +233,7 @@ outputs:
     let finished = drive_run(&mut host, &mut node, None).await;
     assert!(finished.success, "the run failed: {:?}", finished.error);
     assert_eq!(finished.final_summary_json["outputs"]["code"], 1);
+    assert_eq!(finished.final_summary_json["failed_tasks"], 0);
     let codes = (node.events.iter()).filter_map(|event| match event {
         LiveWorkflowEvent::TaskChanged(change) if change.state == TaskState::Finished => {
             Some(change.exit_code)

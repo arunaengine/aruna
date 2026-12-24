@@ -166,7 +166,7 @@ async fn prepare_and_run(
     }
     let nodes = &run.execution.graph.nodes;
     let failed = (nodes.iter())
-        .filter(|node| node.exit_code.is_some_and(|code| code != 0))
+        .filter(|node| node.accepted != Some(true) && node.exit_code.is_some_and(|code| code != 0))
         .count();
     Ok(Ran {
         error: run.execution.error.as_ref().map(ToString::to_string),
