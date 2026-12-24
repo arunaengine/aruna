@@ -50,6 +50,7 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::format::StoredLayout;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_core::structs::storage::usage::DIRTY_PREFIX;
 use aruna_core::types::RoleId;
 use aruna_core::user::id::UserId;
 use blake3::Hasher;
@@ -213,10 +214,16 @@ impl Check {
             holders: self.holders,
         }))?;
         let (mut kinds, mut shards) = (BTreeMap::new(), BTreeMap::new());
-        for ((kind, id), held) in self.entries {
+        for ((kind, id), mut held) in self.entries {
             // Only rows that are left over name such a document, which the findings tell.
             if kind == "document" && held.facts.is_empty() {
                 continue;
+            }
+            // Whoever became a holder of a deleted document later got only its deletion.
+            if held.has("delete") && !held.has("record") {
+                let facts = held.facts.iter_mut();
+                let facts = facts.filter(|(name, ..)| !["delete", NEWEST].contains(&&**name));
+                facts.for_each(|(_, is_own, _)| *is_own = true);
             }
             let entry = held.into_entry(kind, id);
             KindSum::add(&mut kinds, &entry);
@@ -382,9 +389,11 @@ impl Check {
                 self.user(user_id).count("logins", key, value);
             }
             names::USER_KEYSPACE => {
-                let user = encoded(&decode::<User>(value)?)?;
+                let mut user: User = decode(value)?;
+                // Their order means nothing, and the decision of the realm sorts them.
+                user.subject_ids.sort();
                 let user_id = UserId::from_storage_key(key)?;
-                self.user(user_id).count("record", key, &user);
+                self.user(user_id).count("record", key, &encoded(&user)?);
             }
             names::VAULT_REVISION_KEYSPACE | names::USER_KEY_KEYSPACE => {
                 let (user_id, revision_id) = parse_watch_key(key)?;
@@ -945,6 +954,11 @@ impl Check {
         // The other rows only mark a root as checked.
         let is_root = name == names::SOURCE_ROOT_KEYSPACE && key.len() == ROOT_KEY_BYTES;
         match kind {
+            // A mark that the node still has to count something anew.
+            Kind::Keep if name == names::NODE_STATS_KEYSPACE && key.starts_with(DIRTY_PREFIX) => {
+                let held = self.entry(CHANGED_KEYSPACE, "marks in usage_node_stats", Place::Node);
+                held.number("rows", 1);
+            }
             Kind::Keep if !MORE_ROWS.contains(&name) => {
                 let held = self.entry("keyspace", id, Place::Node);
                 held.count_own("rows", key, value);
