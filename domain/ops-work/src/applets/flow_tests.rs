@@ -139,3 +139,10 @@ async fn drafts_notices_caps() {
         "{applet_cap:?}"
     );
 }
+
+// A purge that runs or counters that are rebuilt pass by themselves, so the visitor may try again.
+#[test]
+fn busy_storage_passes() {
+    let error = super::release::git_error(aruna_ops_data::git::GitError::Unavailable);
+    assert!(matches!(error, AppletError::Unavailable(_)), "{error:?}");
+}

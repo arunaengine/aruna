@@ -347,6 +347,7 @@ pub(crate) fn git_error(error: GitError) -> AppletError {
         GitError::Authorization(_) => AppletError::Forbidden,
         GitError::Refused(reason) => AppletError::Invalid(reason),
         GitError::WriteRefused(reason) => AppletError::Conflict(reason),
+        error @ GitError::Unavailable => AppletError::Unavailable(error.to_string()),
         other => AppletError::Storage(other.to_string()),
     }
 }
