@@ -1198,7 +1198,7 @@ fn open_marker(
     key: Option<String>,
     id: Option<Ulid>,
 ) -> ServerResult<(Option<String>, Option<Ulid>)> {
-    match key.as_deref().filter(|key| is_sealed(key)) {
+    match key.as_deref().filter(|key| id.is_none() && is_sealed(key)) {
         Some(sealed) => open_cursor(sealed).ok_or(ServerError::BadRequest),
         None => Ok((key, id)),
     }

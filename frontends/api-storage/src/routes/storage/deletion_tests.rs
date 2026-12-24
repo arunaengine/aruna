@@ -171,6 +171,16 @@ mod coverage {
         }
     }
 
+    #[test]
+    fn marker_keeps_key() {
+        // A key of a file may look like a sealed marker, but only a marker comes without an id.
+        let key = "~_workspace_export_2026_12_24_unprocessed_measurements_backup".to_string();
+        assert!(is_sealed(&key));
+        let marker = (Some(key), Some(Ulid::from_bytes([1; 16])));
+        let opened = open_marker(marker.0.clone(), marker.1);
+        assert_eq!(opened.ok(), Some(marker));
+    }
+
     #[tokio::test]
     async fn hides_denied_keys() {
         // Keys below a denied folder are neither counted nor named by a marker, and the pages
