@@ -371,6 +371,11 @@ fn keeps_an_administrator() {
     assert!(error.contains("would have no administrator"), "{error}");
     let nodes = [removing(1, 1), removing(2, 1)];
     Decision::new(&nodes, node(1)).unwrap();
+    // Each node had one with an active account, also if it switched the other one off.
+    let mut nodes = [removing(1, 1), removing(2, 2)];
+    nodes[0].states.push(switched(user(1), 1, Some("true")));
+    nodes[1].states.push(switched(user(2), 2, Some("true")));
+    assert!(Decision::new(&nodes, node(1)).is_err());
 
     // One of them gets the role again beside the removal by the other node. The user stays the last
     // administrator, and the list says so.
