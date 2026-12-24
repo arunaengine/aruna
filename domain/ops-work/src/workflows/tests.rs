@@ -47,7 +47,7 @@ use super::tools::{
 use super::versions::{GetVersionOperation, ListVersionsOperation};
 
 const CWL: &str = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\n";
-const COMPOSED: &str = "uwe_version: \"1\"\nsteps:\n  first:\n    tool: reverse\n";
+pub(super) const COMPOSED: &str = "uwe_version: \"1\"\nsteps:\n  first:\n    tool: reverse\n";
 
 /// A coordinator that answers from the request alone and counts what it was asked.
 #[derive(Default)]
@@ -168,7 +168,10 @@ pub(super) fn answer(kind: PreflightKind) -> Result<PreflightResult, WorkflowErr
             PreflightResult::LowerComposed(lowering)
         }
         PreflightKind::ExtractTools { entrypoint, .. } => PreflightResult::ExtractTools {
-            tools: vec![reverse_tool(&entrypoint)],
+            tools: vec![reverse_tool(&match entrypoint.as_str() {
+                "packed.cwl" => format!("{entrypoint}#reverse"),
+                _ => entrypoint,
+            })],
         },
         PreflightKind::SuggestTools {
             catalog_tools,
@@ -370,7 +373,7 @@ impl Fixture {
             .collect()
     }
 
-    async fn tool(
+    pub(super) async fn tool(
         &self,
         auth: &AuthContext,
         group_id: Ulid,
@@ -1010,6 +1013,27 @@ async fn manages_catalog_tools() {
         .await
         .is_ok()
     );
+}
+
+// A tool of a packed CWL document keeps the file, and its own name behind it.
+#[tokio::test]
+async fn packed_tools_kept() {
+    let fixture = fixture().await;
+    let source = ExtractSource::Files {
+        files: vec![SourceFile {
+            path: "packed.cwl".into(),
+            content: b"$graph: []".to_vec(),
+            executable: false,
+        }],
+        entrypoint: "packed.cwl".into(),
+        language: StoredWorkflowLanguage::Cwl,
+    };
+    let extract = ExtractToolsOperation::new(&fixture.alice, fixture.group_a, source, false);
+    let shown = drive(extract, &fixture.context).await.unwrap();
+    let tool = &shown.tools[0];
+    let address = &tool.definition["source"]["address"];
+    assert_eq!(address, "reverse/1/packed.cwl#reverse");
+    assert_eq!(tool.record.files[0].path, "reverse/1/packed.cwl");
 }
 
 #[tokio::test]

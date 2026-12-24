@@ -145,7 +145,7 @@ impl CreateAutomationOperation {
 
     /// Refuses table bucket writes once the caller is authorized, before anything is written.
     fn check_tables(&mut self) -> Result<Next<Automation>, AutomationError> {
-        match RefuseTablesOperation::new(&self.input.spec) {
+        match RefuseTablesOperation::new(&self.input.spec, (self.input.group_id, self.local)) {
             Some(check) => {
                 self.step = CreateStep::Tables;
                 Ok(Next::Call(IoCall::child(check)))

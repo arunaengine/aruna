@@ -176,3 +176,32 @@ fn numbering_keeps_extension() {
     assert_eq!(numbered_key(".env", 1), ".env (1)");
     assert_eq!(numbered_key("in/a.tar.gz", 3), "in/a.tar (3).gz");
 }
+
+// Only the scripts of runs at the root of a whole shared bucket are hidden: paths that merely look
+// alike are the users' own, and a link into the folder shows it.
+#[test]
+fn only_scripts_hidden() {
+    let bucket = "shared".to_string();
+    let whole = ShareTarget::Bucket {
+        bucket: bucket.clone(),
+    };
+    for key in [".aruna/scripts/", ".aruna/scripts/run/script.sh"] {
+        assert!(hidden_key(&whole, key), "{key}");
+        let folder = ShareTarget::Folder {
+            bucket: bucket.clone(),
+            prefix: ".aruna/scripts/".to_string(),
+        };
+        assert!(!hidden_key(&folder, key), "{key}");
+    }
+    for key in [
+        ".aruna",
+        ".aruna/",
+        ".aruna/notes.txt",
+        ".aruna/scripts",
+        ".aruna/scripts-old/a.sh",
+        ".aruna-notes",
+        "data/.aruna/scripts/run/script.sh",
+    ] {
+        assert!(!hidden_key(&whole, key), "{key}");
+    }
+}

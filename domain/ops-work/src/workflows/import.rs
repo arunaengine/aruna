@@ -313,6 +313,31 @@ pub fn catalog_tools(tools: &[ToolRecord]) -> Result<(Vec<Value>, WorkflowSource
     Ok((definitions, WorkflowSource { files }))
 }
 
+/// What a composed workflow runs from: its lowered wir, and beside it the scripts of the lowering
+/// and the files of the tools its steps use, which the wir names; `None` when it did not lower.
+pub fn lowered_source(
+    lowering: &ComposedLowering,
+    mut tool_files: WorkflowSource,
+) -> Result<Option<WorkflowSource>, CatalogError> {
+    let Some(wir) = &lowering.wir_json else {
+        return Ok(None);
+    };
+    let used: Vec<String> = (lowering.graph.nodes.iter())
+        .filter_map(|node| {
+            Some(format!(
+                "{}/{}/",
+                node.tool.as_ref()?,
+                node.version.as_ref()?
+            ))
+        })
+        .collect();
+    let named = |file: &SourceFile| used.iter().any(|folder| file.path.starts_with(folder));
+    tool_files.files.retain(named);
+    tool_files.files.extend(lowering.files.iter().cloned());
+    tool_files.files.push(text_file(WIR_ENTRY, to_text(wir)?));
+    Ok(Some(tool_files))
+}
+
 /// Resolves a source to files and checks them: a composed text is lowered with the group's
 /// tools, any other workflow is checked and inspected. Images are pinned on this node's backend.
 #[derive(Debug, PartialEq)]
