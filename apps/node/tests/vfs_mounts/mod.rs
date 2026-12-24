@@ -35,6 +35,7 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use ulid::Ulid;
 
 use crate::shared::spawn_vfs_seed;
 use crate::shared::{S3Credentials, SeedNode, TestResult, create_bearer_token};
@@ -309,6 +310,13 @@ impl Mounts {
     pub(crate) async fn exists(&self, key: &str) -> bool {
         let head = self.s3.head_object().bucket(BUCKET).key(key).send().await;
         head.is_ok()
+    }
+
+    /// The time in milliseconds the current version of `key` was made at.
+    pub(crate) async fn version_time(&self, key: &str) -> TestResult<u64> {
+        let head = self.s3.head_object().bucket(BUCKET).key(key).send().await?;
+        let version = head.version_id().ok_or("the head names no version")?;
+        Ok(Ulid::from_string(version)?.timestamp_ms())
     }
 
     /// Revokes the S3 key pair through `DELETE /access/credentials/{key}`.

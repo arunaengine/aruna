@@ -338,6 +338,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NfsClient<S> {
         results.handle()
     }
 
+    /// The modify time of one handle in milliseconds.
+    pub(crate) async fn modified(&mut self, handle: &[u8]) -> TestResult<u64> {
+        let compound = self.sequenced().putfh(handle);
+        let compound = compound.op(NfsOp4::Getattr, ask_modified);
+        let mut results = self.run_sequenced(compound).await?;
+        results.next(NfsOp4::Putfh)?;
+        results.next(NfsOp4::Getattr)?;
+        results.modified()
+    }
+
     /// The names of one small directory with their modify times in milliseconds.
     pub(crate) async fn listed(&mut self, directory: &[u8]) -> TestResult<Vec<(String, u64)>> {
         let compound = self.sequenced().putfh(directory);

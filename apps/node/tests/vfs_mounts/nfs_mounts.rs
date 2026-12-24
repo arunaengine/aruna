@@ -231,3 +231,37 @@ async fn renamed_steps(mounts: &Mounts) -> TestResult<()> {
     assert_eq!(names.map(|(name, _)| name).collect::<Vec<_>>(), ["a", "b"]);
     Ok(())
 }
+
+// An overwritten file shows the time of its current version, alone and in its folder.
+#[tokio::test]
+async fn nfs_overwrite_time() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = overwrite_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn overwrite_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.nfs.ok_or("no NFS listener")?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let mut client = nfs_client::plain(address).await?;
+    let root = client.export_root(&mount.mount_id).await?;
+    mounts.put("x.txt", b"first").await?;
+    let file = client.lookup(&root, "x.txt").await?;
+    let created = client.modified(&file).await?;
+    let mut changed = created;
+    while changed <= created {
+        mounts.put("x.txt", b"other").await?;
+        changed = mounts.version_time("x.txt").await?;
+    }
+    assert_eq!(client.modified(&file).await?, changed);
+    let listed = client.listed(&root).await?;
+    assert_eq!(listed, [("x.txt".to_string(), changed)]);
+    // A write over NFS publishes a version of its own.
+    let (stateid, file) = client.open(&root, "x.txt", CREATOR).await?;
+    client.write(&file, &stateid, b"third", UNSTABLE).await?;
+    client.close(&file, &stateid).await?;
+    let published = mounts.version_time("x.txt").await?;
+    assert_eq!(client.modified(&file).await?, published);
+    Ok(())
+}

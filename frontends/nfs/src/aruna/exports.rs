@@ -286,6 +286,7 @@ impl ArunaNfsBackend {
                 kind: summary.kind,
                 size: summary.logical_size,
                 change: summary.change,
+                version_id: summary.base_version,
             });
         }
         let kinds = match kind {
@@ -302,6 +303,7 @@ impl ArunaNfsBackend {
                         kind,
                         size: opened.size,
                         change: opened.change,
+                        version_id: None,
                     });
                 }
                 Err(VfsError::IsDirectory | VfsError::NotDirectory) => continue,
@@ -382,33 +384,32 @@ impl ArunaNfsBackend {
         object: ObjectRef,
     ) -> Result<ObjectAttributes, NfsStat4> {
         let located = self.locate(binding, object).await?;
-        let time = identity_time(located.identity.as_ref(), binding.created_at_ms);
+        let identity = located.identity.as_ref();
         if let Some(summary) = &located.detached {
             let facts = (summary.kind, summary.logical_size, summary.change);
+            let time = shown_time(summary.base_version, identity, binding.created_at_ms);
             return Ok(object_attributes(binding, object.object_id, facts, time));
         }
         let admitted = object_key(&located.key, located.kind);
         self.authorize(binding, VfsAccess::Head, admitted, None)
             .await
             .map_err(status_of)?;
-        let identity = located.identity.as_ref();
         self.implicit_shows(binding, &located.key, identity)
             .await
             .map_err(|error| lookup_status(&error))?;
-        let (size, change) = match located.kind {
-            HandleKind::Directory => (0, self.change_of(binding, &located.key).await?),
-            HandleKind::File => {
-                let identity = located.identity.as_ref();
-                match self.instance_at(binding, &located.key, identity).await? {
-                    Some(summary) => (summary.logical_size, summary.change),
-                    None => {
-                        let (_, size) = self.head_info(binding, &located.key).await?;
-                        (size, self.change_of(binding, &located.key).await?)
-                    }
+        let (version_id, size, change) = match located.kind {
+            HandleKind::Directory => (None, 0, self.change_of(binding, &located.key).await?),
+            HandleKind::File => match self.instance_at(binding, &located.key, identity).await? {
+                Some(summary) => (summary.base_version, summary.logical_size, summary.change),
+                None => {
+                    let (version_id, size) = self.head_info(binding, &located.key).await?;
+                    let change = self.change_of(binding, &located.key).await?;
+                    (version_id, size, change)
                 }
-            }
+            },
         };
         let facts = (located.kind, size, change);
+        let time = shown_time(version_id, identity, binding.created_at_ms);
         Ok(object_attributes(binding, object.object_id, facts, time))
     }
 
@@ -530,7 +531,8 @@ impl ArunaNfsBackend {
                 let name = entry.name.clone();
                 self.tables.lock().cookies.insert(cookie, name);
                 let probe = &claimed.probe;
-                let time = identity_time(Some(&probe.identity), binding.created_at_ms);
+                let version_id = probe.version_id.or(entry.version_id);
+                let time = shown_time(version_id, Some(&probe.identity), binding.created_at_ms);
                 let facts = (probe.kind, probe.size, probe.change);
                 entries.push(DirectoryEntry {
                     name: entry.name,
@@ -572,6 +574,8 @@ pub(super) struct Probe {
     pub kind: HandleKind,
     pub size: u64,
     pub change: u64,
+    /// The base version of an open instance.
+    pub version_id: Option<Ulid>,
 }
 
 /// A durable handle of a name together with what it was allocated for.
@@ -679,8 +683,13 @@ pub(super) fn status_of(error: VfsError) -> NfsStat4 {
     vfs_status(&error)
 }
 
-/// The creation time an identity carries in its ULID, or `fallback_ms` without one.
-fn identity_time(identity: Option<&HandleIdentity>, fallback_ms: u64) -> NfsTime {
+/// The time of a version, else the creation time an identity carries in its ULID, or
+/// `fallback_ms` without one.
+fn shown_time(
+    version_id: Option<Ulid>,
+    identity: Option<&HandleIdentity>,
+    fallback_ms: u64,
+) -> NfsTime {
     let id = match identity {
         Some(HandleIdentity::File(FileIdentity::Committed { life_id }))
         | Some(HandleIdentity::Directory(DirectoryWitness::Marker { life_id }))
@@ -693,7 +702,7 @@ fn identity_time(identity: Option<&HandleIdentity>, fallback_ms: u64) -> NfsTime
         }
         None => None,
     };
-    let millis = id.map_or(fallback_ms, |id| id.timestamp_ms());
+    let millis = (version_id.or(id)).map_or(fallback_ms, |id| id.timestamp_ms());
     NfsTime {
         seconds: i64::try_from(millis / 1000).unwrap_or(i64::MAX),
         nanos: u32::try_from(millis % 1000).unwrap_or(0) * 1_000_000,
