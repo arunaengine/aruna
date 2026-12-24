@@ -230,3 +230,173 @@ fn read_graphs(old: &OldNode) -> Result<CraqleNode, BackupError> {
     let opened = CraqleNode::open_shared(shared, options);
     opened.map_err(|error| std::io::Error::other(error).into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::OldFolder;
+    use super::*;
+    use crate::bundle::tests::insert;
+    use crate::copy::tests::node_rows;
+    use crate::tests::fixtures::{named_kind, open_database};
+    use aruna_core::keyspaces::{
+        EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE, METADATA_CHECKPOINT_KEYSPACE, PATH_CLAIM_KEYSPACE,
+    };
+    use serde::Serialize;
+
+    /// The payloads that no release writes since 3.0.0-alpha.134, at their stored numbers.
+    #[derive(Serialize)]
+    enum OldEdit {
+        _Scaffold,
+        _RoCrate,
+        ReplaceRoCrate { jsonld: String },
+        UpsertDataEntity { jsonld: String },
+        UpsertContextualEntity { jsonld: String },
+    }
+
+    /// The create of a document that has a graph, with its key.
+    fn first_create(old: &OldFolder) -> (Vec<u8>, OldEvent) {
+        let rows = node_rows(&old.from);
+        let creates = rows
+            .iter()
+            .filter(|((space, _), _)| space == EVENT_LOG_KEYSPACE);
+        let mut creates = creates.map(|((_, key), value)| (key.clone(), value));
+        let (key, value) = creates
+            .find(|(key, _)| {
+                let document = (DOCUMENT_INDEX_KEYSPACE.to_string(), key[..16].to_vec());
+                rows.contains_key(&document)
+            })
+            .unwrap();
+        (key, decode(value).unwrap())
+    }
+
+    /// Adds `edit` to the document of `event`, `later` milliseconds after it.
+    fn add_edit(old: &OldFolder, event: &OldEvent, later: u64, edit: OldEdit) -> Vec<u8> {
+        let event_id = Ulid::from_parts(event.event_id.timestamp_ms() + later, 1);
+        let row = (
+            event_id,
+            &event.record,
+            event.user_id,
+            event.node_id,
+            edit,
+            event.occurred_at_ms + later,
+        );
+        let key = document_event_key(event.record.document_id, event_id).to_vec();
+        let value = postcard::to_allocvec(&row).unwrap();
+        insert(&open_database(&old.from), EVENT_LOG_KEYSPACE, &key, &value);
+        key
+    }
+
+    #[test]
+    fn events_keep_content() {
+        for number in 1..=3 {
+            let old = OldFolder::new(named_kind(), number);
+            let before = node_rows(&old.from);
+            let new = old.step(EVENT_LOG_KEYSPACE);
+            assert_eq!(new.unreadable, Vec::<String>::new());
+            assert_eq!(new.notes, Vec::<String>::new());
+            let (mut creates, mut later) = (0, 0);
+            for ((space, key), value) in &before {
+                if space != EVENT_LOG_KEYSPACE {
+                    continue;
+                }
+                let row =
+                    |space: &str, key: &[u8]| new.rows.get(&(space.to_string(), key.to_vec()));
+                let is_create = row(EVENT_LOG_KEYSPACE, key).is_none();
+                let written = row(EVENT_LOG_KEYSPACE, if is_create { &key[..16] } else { key });
+                let written = written.expect("each event has its row");
+                // Only the number of the payload may differ, and creates kept theirs.
+                assert_eq!(written.len(), value.len());
+                let differing = value.iter().zip(written).filter(|(old, new)| old != new);
+                let differing: Vec<_> = differing.map(|(old, new)| (*old, *new)).collect();
+                if is_create {
+                    creates += 1;
+                    assert_eq!(differing, []);
+                    assert_eq!(row(EVENT_SIZE_KEYSPACE, key), None);
+                } else {
+                    later += 1;
+                    assert!(matches!(differing[..], [(5, 2) | (6, 3)]), "{differing:?}");
+                    let size = before.get(&(EVENT_SIZE_KEYSPACE.to_string(), key.clone()));
+                    assert_eq!(row(EVENT_SIZE_KEYSPACE, key), size);
+                }
+            }
+            assert!(creates > 60 && later > 0, "{creates} {later}");
+        }
+    }
+
+    #[test]
+    fn waiting_creates_claim() {
+        for (number, waiting) in [(1, 0), (2, 1), (3, 3)] {
+            let new = OldFolder::new(named_kind(), number).step(EVENT_LOG_KEYSPACE);
+            let claims = new
+                .rows
+                .keys()
+                .filter(|(space, _)| space == PATH_CLAIM_KEYSPACE);
+            assert_eq!(claims.count(), waiting, "node {number}");
+        }
+    }
+
+    #[test]
+    fn old_edits_restate() {
+        let old = OldFolder::new(named_kind(), 1);
+        let (_, event) = first_create(&old);
+        let jsonld = || "{}".to_string();
+        let edits = [
+            OldEdit::ReplaceRoCrate { jsonld: jsonld() },
+            OldEdit::UpsertDataEntity { jsonld: jsonld() },
+            OldEdit::UpsertContextualEntity { jsonld: jsonld() },
+        ];
+        let edits = (1..)
+            .zip(edits)
+            .map(|(later, edit)| add_edit(&old, &event, later, edit));
+        let edits: Vec<_> = edits.collect();
+
+        let new = old.step(EVENT_LOG_KEYSPACE);
+
+        assert_eq!(new.unreadable, Vec::<String>::new());
+        assert!(new.notes[0].starts_with("3 edits"), "{:?}", new.notes);
+        for (number, key) in edits.into_iter().enumerate() {
+            let log = (EVENT_LOG_KEYSPACE.to_string(), key.clone());
+            let event: MetadataEventRecord = decode(&new.rows[&log]).unwrap();
+            let MetadataEventPayload::Checkpoint { snapshot } = event.payload else {
+                panic!("an old edit became {:?}", event.payload);
+            };
+            // The first one holds the state, which the others do not change.
+            assert_eq!(snapshot.is_some(), number == 0);
+            assert!(snapshot.is_none_or(|snapshot| !snapshot.quads.is_empty()));
+            let marker = (METADATA_CHECKPOINT_KEYSPACE.to_string(), key);
+            assert_eq!(new.rows.get(&marker), Some(&Vec::new()));
+        }
+    }
+
+    #[test]
+    fn refuses_odd_events() {
+        let old = OldFolder::new(named_kind(), 1);
+        let (key, mut event) = first_create(&old);
+        let value = node_rows(&old.from)[&(EVENT_LOG_KEYSPACE.to_string(), key.clone())].clone();
+        // The same event under the key of a later one, and a second create.
+        let mut other = key.clone();
+        other[31] ^= 1;
+        insert(
+            &open_database(&old.from),
+            EVENT_LOG_KEYSPACE,
+            &other,
+            &value,
+        );
+        let odd = old.step(EVENT_LOG_KEYSPACE).unreadable;
+        assert!(odd[0].contains("its key names another event"), "{odd:?}");
+
+        event.event_id = Ulid::from_bytes(*other.last_chunk().unwrap());
+        let second = [
+            postcard::to_allocvec(&event.event_id).unwrap(),
+            value[27..].to_vec(),
+        ];
+        insert(
+            &open_database(&old.from),
+            EVENT_LOG_KEYSPACE,
+            &other,
+            &second.concat(),
+        );
+        let odd = old.step(EVENT_LOG_KEYSPACE).unreadable;
+        assert!(odd[0].contains("a create already"), "{odd:?}");
+    }
+}
