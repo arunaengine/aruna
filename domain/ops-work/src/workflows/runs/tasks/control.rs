@@ -28,6 +28,9 @@ pub const TAIL_BYTES: u64 = 64 * 1024;
 /// The control files the uwe wrapper writes, read back after an attempt.
 const CONTROL_FILES: [&str; 6] = ["exit", "start", "end", "manifest", "stdout", "stderr"];
 
+/// Stands beside the control files read when the list of results is longer than [`CONTROL_LIMIT`].
+pub(super) const LONG_LIST: &str = "long list";
+
 #[derive(Debug, PartialEq)]
 enum ControlStep {
     Bucket,
@@ -36,7 +39,7 @@ enum ControlStep {
 }
 
 /// Reads the wrapper's control files of one attempt from the run's area; a missing file is left
-/// out, and the two output streams keep only their tails.
+/// out, and the two output streams keep only their tails. An unread exit code or list is an error.
 #[derive(Debug, PartialEq)]
 pub struct ControlFilesOperation {
     run_id: Ulid,
@@ -126,6 +129,7 @@ impl Operation for ControlFilesOperation {
                     | GetObjectError::NoSuchVersion
                     | GetObjectError::InvalidRange,
                 ) => self.get_next(),
+                Err(error) if matches!(name, "exit" | "manifest") => Err(unread(name, error)),
                 Err(error) => {
                     warn!(%error, run = %self.run_id, file = name, "a control file was not read");
                     self.get_next()
@@ -136,6 +140,14 @@ impl Operation for ControlFilesOperation {
                     Event::Job(JobEvent::CollectedUpTo(Ok(Some(bytes)))) => {
                         self.files.insert(name.to_owned(), bytes);
                     }
+                    Event::Job(JobEvent::CollectedUpTo(Ok(None))) if name == "manifest" => {
+                        self.files.insert(LONG_LIST.to_owned(), Vec::new());
+                    }
+                    Event::Job(JobEvent::CollectedUpTo(Err(error)))
+                        if matches!(name, "exit" | "manifest") =>
+                    {
+                        return Err(unread(name, error));
+                    }
                     Event::Job(JobEvent::CollectedUpTo(_)) => {}
                     _ => return Err(crate::workflows::unexpected("JobEvent::CollectedUpTo")),
                 }
@@ -143,4 +155,8 @@ impl Operation for ControlFilesOperation {
             }
         }
     }
+}
+
+fn unread(name: &str, error: impl std::fmt::Display) -> CatalogError {
+    CatalogError::Storage(format!("the control file `{name}` was not read: {error}"))
 }

@@ -78,6 +78,53 @@ fn work_output(node_id: NodeId, bucket: &str, key: &str) -> OutputObject {
     }
 }
 
+/// The bucket of `run`'s area, and a control file in it as a read finds it.
+fn run_bucket(run: &WorkflowRunRecord) -> BucketInfo {
+    BucketInfo {
+        group_id: run.group_id,
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: run.created_by,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    }
+}
+
+fn control_object() -> aruna_ops_data::s3::object::get::GetObjectResult {
+    use aruna_core::stream::BackendStream;
+    use aruna_core::structs::storage::multipart::MultipartChecksumType;
+    use aruna_core::structs::storage::object_read::ObjectInfo;
+    use aruna_ops_data::s3::object::get::GetObjectResult;
+
+    GetObjectResult {
+        blob: BackendStream::empty(),
+        location: None,
+        metadata: Default::default(),
+        info: ObjectInfo {
+            size: 3,
+            version_created_at: None,
+            etag: None,
+            checksum_type: MultipartChecksumType::FullObject,
+            hashes: Default::default(),
+            composite_hashes: Default::default(),
+            part_count: None,
+        },
+        source_metadata: None,
+        source_binding: None,
+        last_refresh: None,
+        version_id: None,
+        resolved_version_id: None,
+        resolved_range: None,
+        source_policies: Vec::new(),
+        served_source: None,
+        reference_bound: true,
+        holder_encrypted: false,
+    }
+}
+
 // The child asks for the task's GPUs, pins its site and node as required labels, reads an input
 // on another node there, and keeps its work folder in the run area of the node that runs it.
 #[test]
@@ -403,53 +450,19 @@ fn reads_long_list() {
     use aruna_core::bucket_read::GetBucketError;
     use aruna_core::effects::Effect;
     use aruna_core::jobs::{JobEffect, JobEvent};
-    use aruna_core::stream::BackendStream;
-    use aruna_core::structs::storage::multipart::MultipartChecksumType;
-    use aruna_core::structs::storage::object_read::ObjectInfo;
-    use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectResult};
+    use aruna_ops_data::s3::object::get::GetObjectError;
 
-    let found = || GetObjectResult {
-        blob: BackendStream::empty(),
-        location: None,
-        metadata: Default::default(),
-        info: ObjectInfo {
-            size: 3,
-            version_created_at: None,
-            etag: None,
-            checksum_type: MultipartChecksumType::FullObject,
-            hashes: Default::default(),
-            composite_hashes: Default::default(),
-            part_count: None,
-        },
-        source_metadata: None,
-        source_binding: None,
-        last_refresh: None,
-        version_id: None,
-        resolved_version_id: None,
-        resolved_range: None,
-        source_policies: Vec::new(),
-        served_source: None,
-        reference_bound: true,
-        holder_encrypted: false,
-    };
     let run = sample_run();
     let mut read = ControlFilesOperation::new(&run, "results".into(), "control/".into());
     read.first().unwrap();
-    let bucket = BucketInfo {
-        group_id: run.group_id,
-        created_at: std::time::SystemTime::UNIX_EPOCH,
-        created_by: run.created_by,
-        cors_configuration: None,
-        storage_routing: Vec::new(),
-        placement_policies: Vec::new(),
-        placement_policy_generation: 0,
-        compression: Default::default(),
-        distribution: None,
-    };
-    let mut next = read.next(child(Ok::<_, GetBucketError>(bucket))).unwrap();
+    let mut next = read
+        .next(child(Ok::<_, GetBucketError>(run_bucket(&run))))
+        .unwrap();
     let mut limits = Vec::new();
     while let Next::Call(_) = next {
-        let collect = read.next(child(Ok::<_, GetObjectError>(found()))).unwrap();
+        let collect = read
+            .next(child(Ok::<_, GetObjectError>(control_object())))
+            .unwrap();
         let Next::Call(IoCall::Effect(effect)) = collect else {
             panic!("a found control file is read: {collect:?}");
         };
@@ -490,6 +503,63 @@ fn refuses_long_list() {
         let named = error.is_some_and(|error| error.contains("list of the step's results"));
         assert_eq!(named, refused, "{size}: {:?}", task.step);
     }
+}
+
+// A step whose list of results or exit code cannot be read ends with an error, never as a success
+// without results: a failed read may be tried again, a list that is too long may not.
+#[test]
+fn refuses_unread_list() {
+    use aruna_core::bucket_read::GetBucketError;
+    use aruna_core::jobs::JobEvent;
+    use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectResult};
+
+    let run = sample_run();
+    let ran = projection(&Family::new([1; 32]), node(2), Vec::new());
+    let collected = |bytes| IoResult::Event(Box::new(Event::Job(JobEvent::CollectedUpTo(bytes))));
+    // Ends the task whose control file `name` answers the read as `answer` says.
+    let ended = |name: &str, answer: Result<IoResult, GetObjectError>| {
+        let mut answer = Some(answer);
+        let mut read = ControlFilesOperation::new(&run, "results".into(), "control/".into());
+        read.first().unwrap();
+        let mut next = read.next(child(Ok::<_, GetBucketError>(run_bucket(&run))));
+        for file in ["exit", "start", "end", "manifest", "stdout", "stderr"] {
+            if !matches!(next, Ok(Next::Call(_))) {
+                break;
+            }
+            let answer = match file == name {
+                true => answer.take().unwrap(),
+                false => Ok(collected(Ok(Some(b"0".to_vec())))),
+            };
+            next = match answer {
+                Ok(bytes) => {
+                    let found = Ok::<_, GetObjectError>(control_object());
+                    read.next(child(found)).unwrap();
+                    read.next(bytes)
+                }
+                Err(error) => read.next(child(Err::<GetObjectResult, _>(error))),
+            };
+        }
+        let files = next.map(|next| match next {
+            Next::Done(files) => files,
+            other => panic!("the control files are read: {other:?}"),
+        });
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start_task()));
+        task.step = TaskStep::Control(Box::new(ChildSummary::from_projection(&ran)));
+        let stored = task.next(child(files));
+        match &task.step {
+            TaskStep::Finished(finished) => Some((finished.error.clone()?, finished.retryable)),
+            step => panic!("the step ended as {step:?}: {stored:?}"),
+        }
+    };
+    for name in ["manifest", "exit"] {
+        let failed = GetObjectError::HoldersUnavailable;
+        for answer in [Err(failed), Ok(collected(Err("disk".into())))] {
+            let (error, retryable) = ended(name, answer).expect("an unread file is an error");
+            assert!(error.contains(name) && retryable, "{error}");
+        }
+    }
+    let (error, retryable) = ended("manifest", Ok(collected(Ok(None)))).expect("too long");
+    assert!(error.contains("list of the step's results") && !retryable);
 }
 
 // A step that ended with 0 but whose child failed, such as over too many files, still shows its
