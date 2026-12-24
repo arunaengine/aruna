@@ -64,7 +64,7 @@ impl Operation for DocumentGroupsOperation {
         let (rows, more) = result.page()?;
         let (mut last, mut found) = (None::<GroupId>, 0);
         for (key, row) in &rows {
-            if last.is_some_and(|group_id| key.starts_with(&group_id.to_bytes())) {
+            if last.is_some_and(|group_id| key.starts_with(group_id.to_bytes().as_slice())) {
                 continue;
             }
             let record: MetadataRegistryRecord = decode(row)?;

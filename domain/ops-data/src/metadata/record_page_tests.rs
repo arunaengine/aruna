@@ -289,9 +289,9 @@ async fn cursor_outlives_changes() {
         let once: std::collections::BTreeSet<_> = seen.iter().copied().collect();
         assert_eq!(once.len(), seen.len(), "none twice: {seen:?}");
         assert!(changed.len() > 5);
-        let steady = (1..=30).filter(|id| !changed.contains(id));
+        let mut steady = (1..=30).filter(|id| !changed.contains(id));
         assert!(
-            steady.into_iter().all(|id| once.contains(&id)),
+            steady.all(|id| once.contains(&id)),
             "none missing: {seen:?}"
         );
     }
