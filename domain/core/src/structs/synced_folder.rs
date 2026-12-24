@@ -586,8 +586,8 @@ pub struct SyncPull {
     pub target_key: String,
     /// A local delete asks for a delete marker instead of a version.
     pub deleted: bool,
-    /// The realm head a two-way delete was planned against; the marker is written only while
-    /// it is still the head.
+    /// The realm head a two-way delete or upload was planned against, or the nil id for a key
+    /// without one; the marker or version is written only while that still holds.
     pub expected_head: Option<Ulid>,
 }
 
@@ -670,7 +670,7 @@ pub enum SyncRefusal {
     /// The target key belongs to a range of a distributed bucket that this node does not
     /// coordinate; the named coordinator node takes the pull.
     Coordinator(crate::id::NodeId),
-    /// The realm head moved since the device planned this delete, so it was not applied.
+    /// The realm head moved since the device planned this request, so it was not applied.
     HeadChanged,
 }
 

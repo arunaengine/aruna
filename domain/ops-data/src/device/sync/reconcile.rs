@@ -480,11 +480,15 @@ impl ReconcileFolderOperation {
         local: Option<&Observed>,
         base: Option<&SyncBase>,
     ) -> Result<bool, ReconcileError> {
-        // A two-way delete is planned only when the remote head matches the synced base.
-        let remote_version = base
-            .filter(|_| deleted && self.input.folder.mode == FolderMode::TwoWay)
-            .and_then(|base| base.synced.as_ref())
-            .map(|synced| synced.remote_version_id);
+        // A two-way delete is planned only when the remote head matches the synced base; an
+        // upload names the head this pass listed, or the nil id for a key without one.
+        let synced = base.and_then(|base| base.synced.as_ref());
+        let listed = self.input.remote.get(relative);
+        let remote_version = match deleted {
+            true => synced.map(|synced| synced.remote_version_id),
+            false => Some(listed.map_or(Ulid::nil(), |head| head.version_id)),
+        }
+        .filter(|_| self.input.folder.mode == FolderMode::TwoWay);
         let upload = SyncUpload {
             folder_id: self.input.folder.folder_id,
             relative: relative.to_string(),
@@ -978,7 +982,7 @@ pub(super) mod pure_tests {
             blake3: Some([5u8; 32]),
             size: local.size,
             local_version: local.version_id,
-            remote_version: None,
+            remote_version: Some(Ulid::nil()),
             queued_at_ms: 1,
             state: UploadState::Failed {
                 reason: reason.to_string(),
@@ -1099,6 +1103,31 @@ pub(super) mod pure_tests {
             operation.push_upload(0, "paper.txt", true, None, Some(&synced)),
             Ok(true)
         );
+    }
+
+    #[test]
+    fn upload_names_head() {
+        // A two-way upload names the head or delete marker it was planned on, or that there was
+        // none. An upload-only folder publishes over any head.
+        let version = Ulid::from_bytes([4u8; 16]);
+        let local = observed("5-2-2-2");
+        for (remote, named) in [
+            (Some(head(version, false)), version),
+            (Some(head(version, true)), version),
+            (None, Ulid::nil()),
+        ] {
+            for (mode, named) in [
+                (FolderMode::TwoWay, Some(named)),
+                (FolderMode::UploadOnly, None),
+            ] {
+                let (mut operation, _) = operation(None, None, remote.clone());
+                operation.input.folder.mode = mode;
+                let queued = operation.push_upload(0, "paper.txt", false, Some(&local), None);
+                assert_eq!(queued, Ok(true));
+                let row = SyncUpload::from_bytes(&operation.writes[0].2).expect("row decodes");
+                assert_eq!(row.remote_version, named);
+            }
+        }
     }
 
     #[test]
