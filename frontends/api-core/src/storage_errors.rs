@@ -115,6 +115,18 @@ impl From<SuccessorError> for ServerError {
                 ServerError::ServiceUnavailableReason("placement_subject_drift".to_string())
             }
             SuccessorError::Gate(error) => ServerError::from(error),
+            SuccessorError::QuotaExceeded { .. } => ServerError::Refused(
+                http::StatusCode::FORBIDDEN,
+                "quota_exceeded",
+                error.to_string(),
+            ),
+            SuccessorError::Distribution(error)
+            | SuccessorError::Purge(PurgeFenceError::Distribution(error)) => {
+                ServerError::from(error)
+            }
+            SuccessorError::Purge(error @ PurgeFenceError::Suspended) => {
+                ServerError::ServiceUnavailableReason(error.to_string())
+            }
             other => ServerError::InternalError(other.into()),
         }
     }
@@ -434,18 +446,6 @@ impl From<QuarantineAdminError> for ServerError {
     }
 }
 
-/// A refusal never names a policy, a ref or a node; only its retryability is
-/// disclosed.
-pub fn policy_denied() -> ServerError {
-    ServerError::BadRequestReason("placement_policy_denied".to_string())
-}
-
-/// A group-owned rule governs only its owner's buckets. The reason is readable
-/// because the caller supplied the reference or already reads the default.
-pub fn foreign_policy() -> ServerError {
-    ServerError::BadRequestReason(
-        "a placement policy owned by another group cannot govern this bucket".to_string(),
-    )
 /// The answer to a refused object write over REST and MCP.
 pub fn put_server_error(error: PutObjectError) -> ServerError {
     match error {
@@ -523,4 +523,39 @@ pub fn put_server_error(error: PutObjectError) -> ServerError {
     }
 }
 
+/// A refusal never names a policy, a ref or a node; only its retryability is
+/// disclosed.
+pub fn policy_denied() -> ServerError {
+    ServerError::BadRequestReason("placement_policy_denied".to_string())
+}
+
+/// A group-owned rule governs only its owner's buckets. The reason is readable
+/// because the caller supplied the reference or already reads the default.
+pub fn foreign_policy() -> ServerError {
+    ServerError::BadRequestReason(
+        "a placement policy owned by another group cannot govern this bucket".to_string(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aruna_ops_data::distribution::guard::GuardError;
+
+    // A full quota is not a changed file: portals answer a 409 here with "reopen and choose again".
+    #[test]
+    fn maps_successor_refusals() {
+        let quota = ServerError::from(SuccessorError::QuotaExceeded { limit: 1, usage: 2 });
+        assert_eq!(quota.status_code(), 403);
+        assert!(quota.public_message().contains("2 bytes would exceed"));
+        let moved = GuardError::RecordMissing(ulid::Ulid::from_bytes([3; 16]));
+        for error in [
+            SuccessorError::Purge(PurgeFenceError::Suspended),
+            SuccessorError::Purge(PurgeFenceError::Distribution(moved)),
+            SuccessorError::Distribution(GuardError::Unreadable("busy".to_string())),
+        ] {
+            let answer = ServerError::from(error);
+            assert_eq!(answer.status_code(), 503, "{answer:?}");
+        }
+    }
 }

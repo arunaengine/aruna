@@ -159,7 +159,7 @@ pub enum SuccessorError {
     QuotaGate(#[from] QuotaGateError),
     /// The successor books its own bytes, so a mint that would push the owning
     /// group past its hard ceiling is refused before the counters commit.
-    #[error("group quota ceiling {limit} exceeded by {usage} bytes")]
+    #[error("group storage quota exceeded: {usage} bytes would exceed limit of {limit} bytes")]
     QuotaExceeded { limit: u64, usage: u64 },
     #[error("mutation {0} is recorded with different parameters")]
     MutationConflict(Ulid),
