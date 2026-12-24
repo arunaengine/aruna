@@ -399,9 +399,9 @@ fn error_text<T, E: std::fmt::Display>(outcome: Result<T, E>) -> Option<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jobs::repository::test_support::first_rows;
     use aruna_core::calls::ChildOutcome;
     use aruna_core::document::{DocumentReconcileResult, DocumentTarget, order_entry_key};
-    use aruna_core::events::{GroupEvent, GroupResult, StorageEvent};
     use aruna_core::id::NodeId;
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::types::Value;
@@ -648,21 +648,7 @@ mod tests {
     }
 
     fn first_entry(entry: (Key, Value)) -> IoResult {
-        first_entries(vec![vec![entry]])
-    }
-
-    /// The answer to an order read: the first rows of each document asked about.
-    fn first_entries(pages: Vec<Vec<(Key, Value)>>) -> IoResult {
-        let results = pages.into_iter().map(|values| {
-            let next_start_after = None;
-            GroupResult::Done(Box::new(Event::Storage(StorageEvent::IterResult {
-                values,
-                next_start_after,
-            })))
-        });
-        IoResult::Group(GroupEvent::Finished {
-            results: results.collect(),
-        })
+        first_rows(vec![vec![entry]])
     }
 
     fn order_read(batch: &AppliedSync) -> Turn {
@@ -701,7 +687,7 @@ mod tests {
             let pages = vec![vec![entry(0, 4, &row)], vec![entry(1, 0, &gone)]];
             let owner = Key::from(gone.id.to_bytes().to_vec());
             let owners = IoCall::Read(vec![(APPLIED_SYNC_KEYSPACE, owner)]);
-            assert_eq!(drain.next(first_entries(pages)), Ok(Next::Call(owners)));
+            assert_eq!(drain.next(first_rows(pages)), Ok(Next::Call(owners)));
             drain
         };
         let mut drain = checked();
@@ -712,7 +698,7 @@ mod tests {
         );
         let again = orders_read([documents[1]]);
         assert_eq!(drain.next(IoResult::Done), Ok(Next::Call(again)));
-        let own = first_entries(vec![vec![entry(1, 3, &row)]]);
+        let own = first_rows(vec![vec![entry(1, 3, &row)]]);
         assert_eq!(drain.next(own), after_project(&row));
         let settled = drain.next(child::<_, AfterSyncError>(Ok(MetadataTimings::default())));
         let Ok(Next::Call(IoCall::Delete(deleted))) = settled else {

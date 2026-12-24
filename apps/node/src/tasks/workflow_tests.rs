@@ -2212,8 +2212,9 @@ async fn heartbeat_consumed_once() {
     backend.reconcile_started.notified().await;
     assert_eq!(backend.submits.lock().unwrap().len(), 1);
     let taken_over = lose_claim(&context, job_id, token).await;
+    skip_heartbeat().await;
 
-    // The heartbeat notices the rotated token at its next real interval; the
+    // The heartbeat notices the rotated token at its next interval; the
     // claim-loss path must consume that completion exactly once.
     tokio::time::timeout(Duration::from_secs(3 * JOB_HEARTBEAT_MS / 1_000), run)
         .await
@@ -2278,6 +2279,7 @@ async fn heartbeat_failure_stops() {
     let run = tokio::spawn(run_execution_job(ctx, record, CancellationToken::new()));
     backend.image_started.notified().await;
     let taken_over = lose_claim(&context, job_id, token).await;
+    skip_heartbeat().await;
 
     tokio::time::timeout(Duration::from_secs(3 * JOB_HEARTBEAT_MS / 1_000), run)
         .await

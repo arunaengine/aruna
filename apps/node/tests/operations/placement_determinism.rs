@@ -36,12 +36,11 @@ use aruna_ops_identity::sync::replicate_documents::{
 use aruna_ops_work::node::info::flows::SeedInfoOperation;
 use aruna_runner::driver::node_facts;
 use aruna_runner::driver::{drive, drive_retry};
-use aruna_test_harness::documents::sync_topics;
 use ulid::Ulid;
 
 use crate::convergence;
 use crate::topology::store_realm_config;
-use crate::topology::{TestNode, spawn_replicas};
+use crate::topology::{TestNode, join_topic, settle_replicas, spawn_replicas};
 use convergence::wait_for_convergence;
 
 // #261 Definition of Done: placement policy converges over the real admin topic, every node
@@ -498,27 +497,7 @@ async fn install_realm_config(
     seed_config_topic(nodes, realm_id, &config).await?;
     // Config apply hook: restore shared topics and converge shard membership
     // before the fixture starts publishing or changing placement.
-    for _ in 0..5 {
-        for node in nodes {
-            aruna_runner::driver::drive(
-                aruna_ops_identity::shard::restore::RestoreTopicsOperation::new(
-                    node.net.node_id(),
-                    realm_id,
-                ),
-                &node.context,
-            )
-            .await
-            .expect("shard topics restore");
-        }
-        let mut retry = false;
-        for node in nodes {
-            retry |= aruna_runner::driver::drive(aruna_ops_identity::placement::process_placements::ReconcilePlacementsOperation::new(realm_id, node.net.node_id(), true), &node.context).await.unwrap_or_else(|_| aruna_ops_identity::placement::process_placements::PlacementReconcileOutcome::storage_failure())
-            .retry_scheduled;
-        }
-        if !retry {
-            break;
-        }
-    }
+    settle_replicas(nodes, realm_id).await;
     Ok(())
 }
 
@@ -573,7 +552,7 @@ async fn seed_config_topic(
         }
     }
 
-    sync_topics(nodes[0].context.as_ref(), vec![topic], Vec::new()).await?;
+    join_topic(&nodes[0], topic).await?;
     Ok(())
 }
 

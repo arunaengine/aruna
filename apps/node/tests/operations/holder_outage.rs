@@ -352,6 +352,7 @@ async fn turn_with_outage(
         .position(|node| node.node_id() == dead)
         .expect("the dead holder is a fixture node");
     let dead_node = realm.nodes.remove(index);
+    realm.limit_dials(dead).await;
     stop_node(&dead_node).await;
     for node in &realm.nodes {
         let config = read_realm_config(node, realm.realm_id).await?;
