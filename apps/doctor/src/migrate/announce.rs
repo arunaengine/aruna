@@ -804,4 +804,4 @@ fn is_stored(
 
 #[cfg(test)]
 #[path = "announce_tests.rs"]
-mod tests;
+pub(in crate::migrate) mod tests;
