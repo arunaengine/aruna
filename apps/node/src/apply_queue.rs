@@ -102,11 +102,12 @@ impl ApplyQueue {
             PassEnd::Applied { left, failed } => {
                 self.broken = None;
                 self.share = (self.share.map(|share| share * 2)).filter(|share| *share < SHARE_END);
-                for topic_id in &topics {
-                    match failed.contains(topic_id) {
-                        true => self.fail(*topic_id, now),
-                        false => drop(self.failed.remove(topic_id)),
-                    }
+                for topic_id in topics.iter().filter(|topic_id| !failed.contains(topic_id)) {
+                    self.failed.remove(topic_id);
+                }
+                // A topic that this pass woke may be among them.
+                for topic_id in failed {
+                    self.fail(topic_id, now);
                 }
                 self.put_back(left);
             }
@@ -203,6 +204,20 @@ mod tests {
         }
         assert_eq!(seen, topics(0..200).into_iter().collect());
         assert_eq!(sizes[..5], [1, 2, 4, 8, 16]);
+    }
+
+    // A pass wakes topics that waited for one it applied. One of them that fails gets its next try as
+    // well, although the pass was not started with it.
+    #[test]
+    fn woken_topic_retries() {
+        let (mut queue, now) = (ApplyQueue::default(), Instant::now());
+        queue.add(topics([1]), now);
+        assert_eq!(queue.next(now), NextPass::Run(topics([1])));
+        queue.finished(topics([1]), applied(Vec::new(), topics([2])), now);
+        let NextPass::Wait(pause) = queue.next(now) else {
+            panic!("the failed topic is forgotten");
+        };
+        assert_eq!(queue.next(now + pause), NextPass::Run(topics([2])));
     }
 
     // Another writer always comes first on the rows of topic 77. All others apply meanwhile, and
