@@ -1106,29 +1106,31 @@ fn dirty_delete_seals() {
 
 #[test]
 fn later_copy_apart() {
-    // The instance rests on the copy of an earlier queued close, which may still go to recovery,
-    // so the copy of a later close gets a stage of its own.
-    let mut op = EnqueueCloseOperation::new(serving(), sample_record(None), 500);
-    op.seed(55);
-    op.first().unwrap();
-    op.next(IoResult::Values(vec![None, boot_value(4)]))
-        .unwrap();
-    let permit_id = Ulid::from_parts(30, 30);
-    op.next(vfs_result(VfsEvent::PermitAcquired { permit_id }))
-        .unwrap();
-    let mut found = sealed_instance();
-    found.sealed_edit = Some(1);
-    let earlier = found.stage_id;
-    let Ok(Next::Call(IoCall::Effect(effect))) = op.next(answered(Some(found))) else {
-        panic!("the later edits are copied");
-    };
-    let Effect::Vfs(effect) = *effect else {
-        panic!("expected a file server call");
-    };
-    assert!(matches!(
-        *effect,
-        VfsEffect::BeginCheckpoint { stage_id, generation: 1, .. } if Some(stage_id) != earlier
-    ));
+    // The instance rests on the copy of an earlier queued close, which goes when that close ends,
+    // so a later close gets a copy of its own, with edits made since the first copy or without.
+    for sealed_edit in [1, 2] {
+        let mut op = EnqueueCloseOperation::new(serving(), sample_record(None), 500);
+        op.seed(55);
+        op.first().unwrap();
+        op.next(IoResult::Values(vec![None, boot_value(4)]))
+            .unwrap();
+        let permit_id = Ulid::from_parts(30, 30);
+        op.next(vfs_result(VfsEvent::PermitAcquired { permit_id }))
+            .unwrap();
+        let mut found = sealed_instance();
+        found.sealed_edit = Some(sealed_edit);
+        let earlier = found.stage_id;
+        let Ok(Next::Call(IoCall::Effect(effect))) = op.next(answered(Some(found))) else {
+            panic!("the close names the earlier copy at edit {sealed_edit}");
+        };
+        let Effect::Vfs(effect) = *effect else {
+            panic!("expected a file server call");
+        };
+        assert!(matches!(
+            *effect,
+            VfsEffect::BeginCheckpoint { stage_id, generation: 1, .. } if Some(stage_id) != earlier
+        ));
+    }
 }
 
 #[test]

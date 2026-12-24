@@ -171,20 +171,7 @@ impl EnqueueCloseOperation {
                     return self.insert_record();
                 }
                 let base = stage_base_of(&summary, self.record.version_id)?;
-                // A live row of an NFS handle may name this stage, so the queued copy gets its own.
-                let own = summary.stage_id.filter(|_| summary.handle_id.is_none());
-                if let Some(stage_id) = own
-                    && summary.sealed_edit == Some(summary.edit_generation)
-                {
-                    self.record.sealed_checkpoint = Some(SealedClose {
-                        stage_id,
-                        generation: summary.generation,
-                        logical_size: summary.logical_size,
-                        base,
-                        handle_id: summary.handle_id,
-                    });
-                    return self.insert_record();
-                }
+                // Another row may name the checkpoint of the instance, so this close gets its own.
                 let (stage_id, generation) = (self.ids.mint(self.now_ms), 1);
                 self.publish_base = Some(base);
                 self.summary = Some(summary);
