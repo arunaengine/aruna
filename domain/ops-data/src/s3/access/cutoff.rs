@@ -139,7 +139,10 @@ impl CutoffSweepOperation {
         let now = self.config.now;
         let mut writes = Vec::new();
         for (key, value) in self.links.take(result)? {
-            let link = ShareLink::from_bytes(&value)?;
+            // A link in an older form opens nowhere and must not keep the others open.
+            let Ok(link) = ShareLink::from_bytes(&value) else {
+                continue;
+            };
             let cutoff = (self.cutoffs.as_ref())
                 .and_then(|config| config.user_cutoff(&link.created_by, now));
             if link.active(now) && link.cut_off(cutoff) {

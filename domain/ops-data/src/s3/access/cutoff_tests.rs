@@ -192,6 +192,9 @@ async fn closes_cut_links() {
     for link in &links {
         writes.extend(save_rows(link).unwrap());
     }
+    // A link in an older form cannot be read and must not keep the others open.
+    let older = (vec![0u8; 16].into(), b"older form".to_vec().into());
+    writes.push((SHARE_LINK_KEYSPACE, older.0, older.1));
     let effect = StorageEffect::BatchWrite {
         writes,
         txn_id: None,
