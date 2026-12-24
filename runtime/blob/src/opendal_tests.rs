@@ -1303,6 +1303,16 @@ async fn refused_files_denied() {
     assert_eq!(found, std::array::from_fn::<_, 6, _>(|_| denied()));
 }
 
+// A file that is gone for the GET after its HEAD is missing, not a broken read.
+#[tokio::test]
+async fn vanished_file_missing() {
+    for kind in [SourceConnectorKind::Http, SourceConnectorKind::S3] {
+        let access = refusing_access(kind, 200, 404).await;
+        let read = read_staging_source(&test_guard(), &access, None, None).await;
+        assert_eq!(read.err(), Some(StagingSourceError::NotFound));
+    }
+}
+
 // The import skips a folder the account may not list and goes on with the next one.
 #[tokio::test]
 async fn refused_folder_denied() {

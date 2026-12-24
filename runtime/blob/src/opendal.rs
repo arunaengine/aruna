@@ -279,13 +279,13 @@ pub(crate) async fn read_staging_source(
         true => read_metadata(stream.metadata().await.ok(), metadata),
         false => metadata,
     };
-    // A file the HEAD shows may still refuse its GET, such as an archived one.
+    // A file the HEAD shows may still refuse its GET, such as an archived one, or be gone.
     let first = stream.next().await;
     if let Some(Err(error)) = &first
         && let Some(error) = provider_error(error)
-        && error.kind() == opendal::ErrorKind::PermissionDenied
+        && let opendal::ErrorKind::PermissionDenied | opendal::ErrorKind::NotFound = error.kind()
     {
-        return Err(refusal(error));
+        return Err(bound_read_error(error));
     }
     let stream = futures::stream::iter(first).chain(stream);
 
