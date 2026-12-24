@@ -29,7 +29,17 @@ async fn shared_node_scenario() -> TestResult<()> {
         run_step("attributes_report_simple", attributes_report_simple(&seed)).await?;
         run_step(
             "attributes_report_multipart",
-            attributes_report_multipart(&seed),
+            attributes_report_multipart(
+                &seed,
+                "s3-attributes-multipart",
+                Some(ChecksumType::Composite),
+            ),
+        )
+        .await?;
+        // A client that names no type gets the same checksum, sent and answered with its suffix.
+        run_step(
+            "multipart_type_unnamed",
+            attributes_report_multipart(&seed, "s3-attributes-unnamed", None),
         )
         .await?;
         Ok(())
@@ -97,7 +107,11 @@ async fn attributes_report_simple(seed: &SeedNode) -> TestResult<()> {
     .await
 }
 
-async fn attributes_report_multipart(seed: &SeedNode) -> TestResult<()> {
+async fn attributes_report_multipart(
+    seed: &SeedNode,
+    bucket: &str,
+    named: Option<ChecksumType>,
+) -> TestResult<()> {
     async {
         let bearer = create_bearer_token(
             seed.context.as_ref(),
@@ -106,7 +120,7 @@ async fn attributes_report_multipart(seed: &SeedNode) -> TestResult<()> {
             seed.capabilities.clone(),
         )
         .await?;
-        let group = create_group_http(&seed.base_url, &bearer, "s3-attributes-multipart").await?;
+        let group = create_group_http(&seed.base_url, &bearer, bucket).await?;
         let endpoint = seed
             .s3
             .as_ref()
@@ -114,7 +128,6 @@ async fn attributes_report_multipart(seed: &SeedNode) -> TestResult<()> {
         let credentials = create_s3_credentials(&seed.base_url, &bearer, &group.group_id).await?;
         let s3 = s3_client(endpoint, &credentials);
 
-        let bucket = "s3-attributes-multipart";
         let key = "docs/multipart.bin";
         let part_one = vec![7u8; 5 * 1024 * 1024];
         let part_two = vec![9u8; 4 * 1024];
@@ -132,7 +145,7 @@ async fn attributes_report_multipart(seed: &SeedNode) -> TestResult<()> {
             .bucket(bucket)
             .key(key)
             .checksum_algorithm(ChecksumAlgorithm::Sha256)
-            .checksum_type(ChecksumType::Composite)
+            .set_checksum_type(named.clone())
             .send()
             .await?;
         let upload_id = create
@@ -179,7 +192,7 @@ async fn attributes_report_multipart(seed: &SeedNode) -> TestResult<()> {
                     .set_parts(Some(completed_parts))
                     .build(),
             )
-            .checksum_type(ChecksumType::Composite)
+            .set_checksum_type(named)
             .checksum_sha256(&composite_sha256)
             .send()
             .await?;
