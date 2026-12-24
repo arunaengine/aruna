@@ -6,43 +6,55 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use aruna_core::applet::record::{Access, Applet, SubmissionFile, applet_key};
 use aruna_core::automation::firing::{Firing, FiringState, StageState, TriggerPayload};
-use aruna_core::automation::keys::active_key;
-use aruna_core::automation::record::{Spec, Stage, StageKind, Trigger, When};
+use aruna_core::automation::keys::{active_key, kept_key};
+use aruna_core::automation::record::{
+    Automation, KeptEvent, PauseReason, Spec, Stage, StageKind, Trigger, When,
+};
 use aruna_core::automation::scope::{Audience, Scope};
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::job_request::SubmitJobError;
 use aruna_core::keyspaces::{
-    APPLETS_KEYSPACE, AUTOMATION_INTENTS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, REALM_CONFIG_KEYSPACE,
-    RUN_IDEMPOTENCY_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
+    APPLETS_KEYSPACE, AUTOMATION_INTENTS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, AUTOMATIONS_KEYSPACE,
+    REALM_CONFIG_KEYSPACE, RUN_IDEMPOTENCY_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
 };
 use aruna_core::operation::Operation;
+use aruna_core::plugin_runs::SourceEvent;
 use aruna_core::structs::execution::job::identity::{JobId, RETENTION_MS};
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::local::{WorkspaceMode, user_dedup_key};
 use aruna_core::structs::execution::workflow_run::{
     RunKeyRecord, RunState, WorkflowRunRecord, WorkflowRunSpec, run_key, run_key_row,
 };
+use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::features::{Feature, FeatureMode};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::structs::storage::blob::object_permission_path;
+use aruna_ops_identity::groups::remove_role::{RemoveGroupConfig, RemoveGroupOperation};
 use aruna_runner::driver::drive;
 use serde_json::json;
 use ulid::Ulid;
 
-use super::AutomationError;
+use super::change::{AutomationChange, WriteAutoOperation};
 use super::check::{CheckAutoOperation, render_trigger_stage};
 use super::control::{CancelFiringOperation, ResolveStageOperation};
 use super::copy_stage::{call_intent, stage_intent_id};
 use super::firing_reads::GetFiringOperation;
 use super::flow_tests::Env;
+use super::lifecycle::ChangeAutomationOperation;
 use super::run_stage::{StartStageRun, parse_inputs, render_json, run_idempotency_key};
 use super::runner::StepFiringsOperation;
-use super::start::new_firing_rows;
+use super::start::{StartEventsOperation, StartManualOperation, new_firing_rows};
+use super::upkeep::AutoUpkeepOperation;
+use super::{AutomationError, automation_auth_for};
 use crate::applets::AppletError;
 use crate::jobs::store::mutation_error::JobMutationError;
 use crate::jobs::submit::SubmitJobSpec;
 use crate::jobs::submit::local::{DedupJobOperation, SubmitLocalOperation};
 use crate::plugins::intents::{IntentRecord, IntentState, intent_key, settled_row_in};
+use crate::workflows::CatalogError;
 use crate::workflows::runs::admit::{ReconcileRunOperation, ReconciledRun};
+use crate::workflows::runs::cancel::CancelRunOperation;
+use crate::workflows::runs::data::ObjectAccessOperation;
 
 fn run_spec(wf_id: Ulid) -> Spec {
     let stage = Stage {
@@ -1293,4 +1305,206 @@ async fn isolates_sibling_stages() {
     assert_eq!(par_after.stages[1].state, StageState::Succeeded);
     assert_eq!(par_after.stages[2].state, StageState::Succeeded);
     assert!(par_after.stages[2].receipt.notified.unwrap_or(0) >= 1);
+}
+
+async fn change_auto(env: &Env, id: Ulid, change: AutomationChange) -> Automation {
+    let op = ChangeAutomationOperation::new(&env.owner, (id, None), change, env.node);
+    drive(op, &env.ctx).await.unwrap()
+}
+
+async fn step_firings(env: &Env) {
+    drive(StepFiringsOperation::new((env.node, env.realm)), &env.ctx)
+        .await
+        .unwrap();
+}
+
+async fn read_firing(env: &Env, id: Ulid) -> Firing {
+    let get = GetFiringOperation::new(&env.owner, id, env.node);
+    drive(get, &env.ctx).await.unwrap().0
+}
+
+/// An active automation that may write its results bucket, with the rights its runs act with.
+async fn delivering_auto(env: &Env) -> (Ulid, AuthContext) {
+    let mut spec = run_spec(Ulid::from_bytes([63; 16]));
+    let results = object_permission_path(env.realm, env.group, env.node, "out", "runs");
+    spec.scope.write = vec![format!("{results}/**")];
+    let auto = env.create_active(spec.clone()).await;
+    let run = automation_auth_for(&auto, &spec, env.realm).unwrap();
+    (auto.automation_id, run)
+}
+
+/// The check that a started run passes before a task writes, and before its results arrive.
+async fn deliver_result(env: &Env, run: &AuthContext) -> Result<(), CatalogError> {
+    let target = ("out", "runs/result.txt");
+    let check = ObjectAccessOperation::new(run, env.node, target, Permission::WRITE);
+    drive(check, &env.ctx).await.map(|_| ())
+}
+
+#[tokio::test]
+async fn pause_keeps_rights() {
+    let env = Env::new().await;
+    let (id, run) = delivering_auto(&env).await;
+    assert_eq!(deliver_result(&env, &run).await, Ok(()));
+
+    change_auto(&env, id, AutomationChange::Pause(PauseReason::Owner)).await;
+    assert_eq!(deliver_result(&env, &run).await, Ok(()), "paused");
+
+    // A new approval that is asked for during the pause does not end the runs either.
+    change_auto(&env, id, AutomationChange::RequestApproval).await;
+    let upkeep = AutoUpkeepOperation::new((env.node, env.realm), 100);
+    drive(upkeep, &env.ctx).await.unwrap();
+    assert_eq!(deliver_result(&env, &run).await, Ok(()), "waiting");
+
+    let deleted = change_auto(&env, id, AutomationChange::Delete).await;
+    assert_eq!(deleted.role_id, None);
+    let refused = deliver_result(&env, &run).await;
+    assert_eq!(refused, Err(CatalogError::Forbidden));
+}
+
+#[tokio::test]
+async fn pause_restores_nothing() {
+    // A role that an administrator took away comes back with a resume, not with a pause.
+    let env = Env::new().await;
+    let (id, run) = delivering_auto(&env).await;
+    let remove = RemoveGroupOperation::new(RemoveGroupConfig {
+        auth_context: env.owner.clone(),
+        actor: env.actor(),
+        realm_id: env.realm,
+        group_id: env.group,
+        role_id: id,
+    });
+    drive(remove, &env.ctx).await.unwrap();
+    let refused = Err(CatalogError::Forbidden);
+    assert_eq!(deliver_result(&env, &run).await, refused);
+
+    let edit = || AutomationChange::Update {
+        name: None,
+        description: Some("edited".into()),
+        spec: None,
+        workflow_id: None,
+    };
+    change_auto(&env, id, AutomationChange::Pause(PauseReason::Owner)).await;
+    change_auto(&env, id, edit()).await;
+    change_auto(&env, id, AutomationChange::RequestApproval).await;
+    change_auto(&env, id, edit()).await;
+    let upkeep = AutoUpkeepOperation::new((env.node, env.realm), 100);
+    assert_eq!(drive(upkeep, &env.ctx).await.unwrap().repaired, 0);
+    assert_eq!(deliver_result(&env, &run).await, refused);
+
+    change_auto(&env, id, AutomationChange::Reject).await;
+    change_auto(&env, id, AutomationChange::Resume).await;
+    assert_eq!(deliver_result(&env, &run).await, Ok(()));
+}
+
+#[tokio::test]
+async fn upkeep_keeps_rights() {
+    let env = Env::new().await;
+    let (id, run) = delivering_auto(&env).await;
+
+    // The matcher pauses a too long chain without a change of the account; the upkeep follows.
+    let pause = AutomationChange::Pause(PauseReason::ChainDepth);
+    let write = WriteAutoOperation::node(id, pause, env.owner.user_id, env.realm);
+    drive(write, &env.ctx).await.unwrap();
+    let upkeep = AutoUpkeepOperation::new((env.node, env.realm), 100);
+    drive(upkeep, &env.ctx).await.unwrap();
+    assert_eq!(deliver_result(&env, &run).await, Ok(()));
+}
+
+#[tokio::test]
+async fn paused_runs_cancel() {
+    let env = Env::new().await;
+    let local = (env.node, env.realm);
+    let wf_id = Ulid::from_bytes([63; 16]);
+    let mut spec = run_spec(wf_id);
+    let mut second = spec.stages[0].clone();
+    second.name = "run2".into();
+    spec.stages.push(second);
+    let auto = env.create_active(spec.clone()).await;
+    let child = |byte, node_id| {
+        let mut run = env.sample_run(Ulid::from_bytes([byte; 16]), wf_id, RunState::Running, None);
+        run.created_by = auto.account.unwrap();
+        run.node_id = node_id;
+        run
+    };
+    let away = iroh::SecretKey::from_bytes(&[8; 32]).public();
+    let (single, near, far) = (child(153, env.node), child(154, env.node), child(155, away));
+    for run in [&single, &near, &far] {
+        let row = run.to_bytes().unwrap();
+        env.write_row(WORKFLOW_RUN_KEYSPACE, run_key(run.run_id), row)
+            .await;
+    }
+    let mut firing = manual_firing(Ulid::from_bytes([156; 16]), &auto, &spec, &env, 10);
+    for (stage, run) in firing.stages.iter_mut().zip([&near, &far]) {
+        stage.state = StageState::Running;
+        stage.receipt.workflow_run_id = Some(run.run_id);
+    }
+    write_firing(&env, &firing).await;
+    let pause = AutomationChange::Pause(PauseReason::Owner);
+    change_auto(&env, auto.automation_id, pause).await;
+
+    // A person stops one workflow run, then the whole automation run.
+    let stop = CancelRunOperation::new(&env.owner, single.run_id, local);
+    let stopped = drive(stop, &env.ctx).await.unwrap();
+    assert!(!matches!(stopped.state, RunState::Running));
+    let cancel = CancelFiringOperation::new(&env.owner, firing.firing_id, local);
+    let cancelling = drive(cancel, &env.ctx).await.unwrap();
+    assert!(cancelling.stages[0].receipt.cancel_sent);
+    assert!(!cancelling.stages[1].receipt.cancel_sent);
+
+    // The child that could not be stopped at once is stopped by the next tick.
+    let row = child(155, env.node).to_bytes().unwrap();
+    env.write_row(WORKFLOW_RUN_KEYSPACE, run_key(far.run_id), row)
+        .await;
+    step_firings(&env).await;
+    let retried = read_firing(&env, firing.firing_id).await;
+    assert!(
+        retried.stages[1].receipt.cancel_sent,
+        "{:?}",
+        retried.stages[1].error
+    );
+}
+
+#[tokio::test]
+async fn paused_starts_nothing() {
+    let env = Env::new().await;
+    let auto = env.create_active(env.base_spec()).await;
+    let id = auto.automation_id;
+    let waiting = manual_firing(Ulid::from_bytes([157; 16]), &auto, &auto.spec, &env, 10);
+    write_firing(&env, &waiting).await;
+    change_auto(&env, id, AutomationChange::Pause(PauseReason::Owner)).await;
+
+    let start = StartManualOperation::new(&env.owner, id, env.node, "{}".into());
+    let by_hand = drive(start, &env.ctx).await;
+    assert!(
+        matches!(by_hand, Err(AutomationError::Conflict(_))),
+        "{by_hand:?}"
+    );
+    let version = Ulid::from_bytes([158; 16]);
+    let place = (env.realm, env.group, env.node);
+    let kept = KeptEvent {
+        event_id: Ulid::from_bytes([159; 16]),
+        automation_id: id,
+        event: SourceEvent::data_uploaded(place, ("raw", "a.csv"), version, None, 1),
+        reason: "paused".into(),
+        kept_at_ms: 1,
+        payload: waiting.trigger.clone(),
+    };
+    let row = kept.to_bytes().unwrap();
+    env.write_row(AUTOMATIONS_KEYSPACE, kept_key(id, kept.event_id), row)
+        .await;
+    let replay = StartEventsOperation::new(&env.owner, id, env.node, vec![kept.event_id]);
+    let by_event = drive(replay, &env.ctx).await;
+    assert!(
+        matches!(by_event, Err(AutomationError::Conflict(_))),
+        "{by_event:?}"
+    );
+    step_firings(&env).await;
+    let held = read_firing(&env, waiting.firing_id).await;
+    assert_eq!(held.stages[0].state, StageState::Ready);
+
+    // The stage that waited goes on once the automation is resumed.
+    change_auto(&env, id, AutomationChange::Resume).await;
+    step_firings(&env).await;
+    let done = read_firing(&env, waiting.firing_id).await;
+    assert_eq!(done.state, FiringState::Succeeded);
 }
