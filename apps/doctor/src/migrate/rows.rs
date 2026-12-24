@@ -4,12 +4,15 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::repair::node_layout::open_stopped;
+use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, SYNC_SPACE_PREFIX};
+use aruna_core::types::{Key, KeySpace, Value};
 use blake3::Hasher;
 use byteview::ByteView;
 use commonstorage::backup::{BackupError, RowWriter};
 use commonstorage::{Database, Durability, KeyspaceOptions, OpenOptions, Readable, Snapshot};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -49,6 +52,7 @@ impl<'a> Run<'a> {
             count.read += 1;
             match visit(&mut self.new, &key, &value) {
                 Ok(Fate::Kept) => count.kept += 1,
+                Ok(Fate::Unread) => count.unread += 1,
                 Ok(Fate::Rewritten) => count.rewritten += 1,
                 Ok(Fate::Dropped) => count.dropped += 1,
                 Err(RowError::Stopped(error)) => return Err(error),
@@ -138,7 +142,7 @@ impl OldNode {
     }
 
     /// The rows of the keyspace `name` in the order of their keys.
-    fn rows(
+    pub(super) fn rows(
         &self,
         name: &str,
     ) -> Result<impl Iterator<Item = Result<(ByteView, ByteView), BackupError>>, BackupError> {
@@ -205,6 +209,14 @@ impl NewRows {
         Ok(())
     }
 
+    /// Writes a row that the code of the node made.
+    pub(super) fn write_entry(
+        &mut self,
+        (space, key, value): (KeySpace, Key, Value),
+    ) -> Result<(), BackupError> {
+        self.write(space, &key, &value)
+    }
+
     /// Syncs and closes the new database, and answers what it has to hold.
     pub(super) fn finish(self) -> Result<Vec<Written>, BackupError> {
         let mut written = Vec::new();
@@ -226,6 +238,8 @@ pub(super) struct RowCount {
     name: String,
     read: u64,
     kept: u64,
+    /// Kept without a look at the value.
+    unread: u64,
     rewritten: u64,
     dropped: u64,
     unreadable: u64,
@@ -315,6 +329,8 @@ impl Tally {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Fate {
     Kept,
+    /// Kept without a look at the value, since this command does not know its form.
+    Unread,
     Rewritten,
     Dropped,
 }
@@ -328,4 +344,33 @@ pub(super) enum RowError {
     /// The run cannot go on.
     #[error(transparent)]
     Stopped(#[from] BackupError),
+}
+
+impl RowError {
+    pub(super) fn unreadable(reason: impl ToString) -> Self {
+        Self::Unreadable(reason.to_string())
+    }
+}
+
+impl From<ConversionError> for RowError {
+    fn from(error: ConversionError) -> Self {
+        Self::unreadable(error)
+    }
+}
+
+impl From<postcard::Error> for RowError {
+    fn from(error: postcard::Error) -> Self {
+        Self::unreadable(error)
+    }
+}
+
+/// Reads a stored value that holds a `T` and nothing after it.
+pub(super) fn decode<T: DeserializeOwned>(value: &[u8]) -> Result<T, RowError> {
+    match postcard::take_from_bytes(value)? {
+        (row, []) => Ok(row),
+        (_, rest) => Err(RowError::unreadable(format!(
+            "{} bytes follow its value",
+            rest.len()
+        ))),
+    }
 }
