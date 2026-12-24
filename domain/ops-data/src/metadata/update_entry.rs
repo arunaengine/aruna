@@ -68,8 +68,12 @@ impl Operation for UpdateEntryOperation {
             return self.first();
         }
         let updated = result.child::<MetadataRegistryRecord, UpdateDocumentError>()?;
-        // A caller that names its base retries on its own.
-        let waits = self.operation.config.expected_revision.is_none() && self.waits < GRAPH_WAITS;
+        // A caller that names its base retries on its own. A checkpoint runs within a build, which
+        // its wait would hold up; the next build checks the window again.
+        let config = &self.operation.config;
+        let waits = config.expected_revision.is_none()
+            && !matches!(config.mutation, UpdateDocumentMutation::Checkpoint)
+            && self.waits < GRAPH_WAITS;
         if waits && matches!(updated, Err(UpdateDocumentError::GraphPending { .. })) {
             let wait = FIRST_WAIT * 2u32.pow(self.waits);
             self.waits += 1;
@@ -654,9 +658,12 @@ mod tests {
         }
         assert_eq!(entry.next(refused()), Err(pending()));
 
-        let mut named = UpdateEntryOperation::new(planned(removal(), Some(expected())), node);
-        named.first().unwrap();
-        assert_eq!(named.next(refused()), Err(pending()));
+        let named = planned(removal(), Some(expected()));
+        for unwaited in [named, planned(UpdateDocumentMutation::Checkpoint, None)] {
+            let mut entry = UpdateEntryOperation::new(unwaited, node);
+            entry.first().unwrap();
+            assert_eq!(entry.next(refused()), Err(pending()));
+        }
     }
 
     fn update(

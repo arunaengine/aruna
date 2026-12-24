@@ -401,13 +401,12 @@ fn update_plans_outside() {
     );
 }
 
-// The row holds back the readers of the newest event until its graph is there. An update that
-// names no visibility keeps what the event says and holds its own readers back too.
+// The row holds back the readers of the newest event until its graph is there. An update holds its
+// own readers back too, and one that names no visibility keeps a closed document closed.
 #[test]
 fn waiting_readers_kept() {
     let mut stored = record(&actor());
     for (newest, asked, kept) in [
-        (true, None, true),
         (false, None, false),
         (true, Some(false), false),
         (false, Some(true), true),
@@ -466,13 +465,7 @@ fn logged_close_stays() {
     let closing = update_event(&rows, |payload| {
         matches!(payload, MetadataEventPayload::ApplyBatch { .. })
     });
-    let edit = UpdateDocumentMutation::ApplyBatch {
-        batch: Box::new(batch(&stored)),
-        authored: MetadataBatchSource::RemoveDataEntity {
-            id: "./a".to_string(),
-        },
-    };
-    for mutation in [UpdateDocumentMutation::Checkpoint, edit] {
+    for mutation in unnamed_changes(&stored) {
         let mut update = commit(&stored, mutation);
         update.config.public = None;
         update.snapshot = Some(None);
@@ -488,6 +481,38 @@ fn logged_close_stays() {
         update.next(logged(&closing)).unwrap();
         assert!(!update.update_event().unwrap().record.public);
     }
+}
+
+/// The changes that name no visibility: a checkpoint and the edit of a device.
+fn unnamed_changes(record: &MetadataRegistryRecord) -> [UpdateDocumentMutation; 2] {
+    let edit = UpdateDocumentMutation::ApplyBatch {
+        batch: Box::new(batch(record)),
+        authored: MetadataBatchSource::RemoveDataEntity {
+            id: "./a".to_string(),
+        },
+    };
+    [UpdateDocumentMutation::Checkpoint, edit]
+}
+
+// The change that opens a document is logged, but its graph is not built yet. A change that names
+// no visibility waits for it, as its own graph would show everybody the content from before.
+#[test]
+fn logged_opening_waits() {
+    let stored = record(&actor());
+    let mut opening = create_event(&stored);
+    opening.record.public = true;
+    let answers = unnamed_changes(&stored).map(|mutation| {
+        let mut update = commit(&stored, mutation);
+        update.config.public = None;
+        update.snapshot = Some(None);
+        update.first().unwrap();
+        let read = update.next(IoResult::Values(vec![encoded(&stored)]));
+        assert!(matches!(read, Ok(Next::Call(_))));
+        update.next(logged(&opening)).err()
+    });
+    let expected = opening.event_id;
+    let pending = || Some(UpdateDocumentError::GraphPending { expected });
+    assert_eq!(answers, [pending(), pending()]);
 }
 
 #[test]
