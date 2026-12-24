@@ -2147,19 +2147,20 @@ async fn torn_size_joins() {
     assert!(matches!(error, BackendError::InvalidSpec(_)));
 }
 
+/// What the exec of a helper that ended with `code` answers.
+fn ended(code: &str) -> Result<(), BackendError> {
+    let status = json!({
+        "status": "Failure", "reason": "NonZeroExitCode",
+        "message": format!("command terminated with non-zero exit code {code}"),
+        "details": {"causes": [{"reason": "ExitCode", "message": code}]}
+    });
+    exec_result(serde_json::from_value(status).expect("an exec status"))
+}
+
 // The helper's own exit code for a missing output is a fact about the task; any other failed
 // exec may pass.
 #[tokio::test]
 async fn missing_output_permanent() {
-    let ended = |code: &str| {
-        let status = json!({
-            "status": "Failure", "reason": "NonZeroExitCode",
-            "message": format!("command terminated with non-zero exit code {code}"),
-            "details": {"causes": [{"reason": "ExitCode", "message": code}]}
-        });
-        exec_result(serde_json::from_value(status).expect("an exec status"))
-    };
-
     let (mut reader, join) = exec(b"", ended("3"));
     let Err(error) = read_size("/out/result.txt", &mut reader, join).await else {
         panic!("a missing output must fail");
@@ -2174,6 +2175,16 @@ async fn missing_output_permanent() {
         panic!("a failed exec must fail");
     };
     assert!(error.retryable(), "{error}");
+}
+
+// A folder over the limits of a listing stays over them, so its job fails and names them.
+#[test]
+fn large_listing_permanent() {
+    let error = ended("4").expect_err("a listing over its limits must fail");
+    assert!(!error.retryable(), "{error}");
+    let message = error.to_string();
+    assert!(message.contains("100000 files"), "{message}");
+    assert!(message.contains("16 MiB"), "{message}");
 }
 
 #[test]
