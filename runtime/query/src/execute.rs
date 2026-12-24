@@ -388,8 +388,13 @@ pub(crate) async fn read_files(
                 .file_extension("");
             let options = options.file_compression_type(compression);
             check_headers(context, &urls, &options).await?;
-            let first = urls.first().ok_or_else(|| refused("no file"))?;
-            let schema = csv_schema(context, first, &options).await?;
+            let mut schema = Schema::empty();
+            for url in &urls {
+                schema = csv_schema(context, url, &options).await?;
+                if !schema.fields().is_empty() {
+                    break;
+                }
+            }
             context.read_csv(urls, options.schema(&schema)).await
         }
         FileFormat::JsonLines => {

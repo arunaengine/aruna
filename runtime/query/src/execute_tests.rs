@@ -642,6 +642,20 @@ async fn reads_cut_cells() {
 }
 
 #[tokio::test]
+async fn skips_empty_files() {
+    // The columns come from the first file that has some.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let files = [("part/1.csv", ""), ("part/2.csv", "a,b\n1,2\n")];
+    let table = text_table(&worker, "part", FileFormat::Csv, &files).await;
+
+    let (_, rows) = json_rows(&worker, "SELECT a, b FROM part", vec![table]).await;
+
+    assert_eq!(rows, serde_json::json!([{"a": 1, "b": 2}]));
+}
+
+#[tokio::test]
 async fn refuses_other_headers() {
     // CSV is read by position, so a file with its columns in another order would swap values.
     let spill = tempfile::tempdir().unwrap();
