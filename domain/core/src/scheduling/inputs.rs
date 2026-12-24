@@ -108,6 +108,8 @@ pub struct PlanRequest {
     pub resources: EffectiveResources,
     /// The group the job runs for, which a backend's allow-list must name.
     pub group_id: GroupId,
+    /// The container image as the job names it.
+    pub image: String,
     pub executor_constraint: Option<String>,
     /// A backend name the request is pinned to; names are node-local, so one name matches it
     /// on every node unless a node label pins the node too.

@@ -11,7 +11,9 @@ use aruna_core::compute::identity::BackendConfigRecord;
 use aruna_core::compute::offer::ExecutorOffer;
 use aruna_core::compute::{ExecutorKind, NetworkAccess};
 use aruna_core::operation::Operation;
-use aruna_core::scheduling::eligibility::{RejectionVerdict, backend_verdict, hosts_session};
+use aruna_core::scheduling::eligibility::{
+    RejectionVerdict, backend_verdict, hosts_session, takes_image,
+};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::ExecutionSpec;
 use aruna_core::structs::execution::job::local::{JobError, JobRecord, LocalAdmission};
@@ -39,13 +41,16 @@ pub(crate) fn session_network(spec: &ExecutionSpec) -> Option<NetworkAccess> {
     })
 }
 
-/// Why `offer` cannot take the run now, by the rules planning applies: session support,
+/// Why `offer` cannot take the run now, by the rules planning applies: session support, image,
 /// envelope, group allow-list, walltime maximum and suitability.
 pub fn backend_refusal(offer: &ExecutorOffer, spec: &ExecutionSpec) -> Option<RejectionVerdict> {
     let caps = offer.caps();
     let network = session_network(spec);
     if network.is_some_and(|network| !hosts_session(offer.kind(), caps.session, network)) {
         return Some(RejectionVerdict::Session);
+    }
+    if !takes_image(offer.kind(), &spec.image) {
+        return Some(RejectionVerdict::UnpinnedImage);
     }
     // Docker grants an explicit request as asked, so the envelope is enforced here.
     if !caps.limits.fits(&effective_resources(spec)) {

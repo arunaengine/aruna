@@ -4,6 +4,7 @@
 
 use super::scheduler::quote;
 use super::*;
+use crate::executor::apptainer::tests::disk_request;
 use aruna_core::compute::{AttemptRef, TaskInput};
 use bytes::Bytes;
 use std::os::unix::fs::PermissionsExt;
@@ -107,6 +108,14 @@ fn spec(context: &FenceContext) -> TaskSpec {
     let data = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"data"))]);
     spec.inputs = vec![TaskInput::from_stream("/in/data.txt", 4, Box::pin(data))];
     spec
+}
+
+#[test]
+fn offers_no_disk() {
+    // The backend refuses every task with a disk size, so its offer must not take one.
+    let limits = Fixture::new().backend.capabilities().limits;
+    assert!(limits.fits(&disk_request(0)));
+    assert!(!limits.fits(&disk_request(1)));
 }
 
 #[tokio::test]

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::compute::backend::{Suitability, WorkloadSuitability};
-use crate::compute::{ExecutorKind, NetworkAccess};
+use crate::compute::{ExecutorKind, NetworkAccess, digest_pinned};
 use crate::scheduling::inputs::{PlanRequest, TargetCandidate};
 use crate::structs::placement::policy::{
     PlacementDecision, PlacementPolicyRef, PlacementSubject, evaluate_placement,
@@ -50,6 +50,8 @@ pub enum RejectionVerdict {
     BackendName,
     /// The request is pinned to another node, as a table write is to its table's owner.
     TargetNode,
+    /// The backend runs only images named by their digest.
+    UnpinnedImage,
 }
 
 /// Bounded, serializable projection of a [`PlacementDecision`] for audit.
@@ -107,6 +109,9 @@ impl RejectionVerdict {
             }
             RejectionVerdict::BackendName => "no backend of that name".to_string(),
             RejectionVerdict::TargetNode => "the run is pinned to another node".to_string(),
+            RejectionVerdict::UnpinnedImage => {
+                "the backend needs an image named by its digest".to_string()
+            }
         }
     }
 }
@@ -117,6 +122,12 @@ impl RejectionVerdict {
 pub fn hosts_session(kind: &str, session: bool, network: NetworkAccess) -> bool {
     session
         || (network == NetworkAccess::Open && ExecutorKind::from_wire(kind) != ExecutorKind::Docker)
+}
+
+/// Whether a backend of `kind` runs `image`. Slurm's compute nodes pull the image themselves,
+/// so that backend refuses every one without a digest.
+pub fn takes_image(kind: &str, image: &str) -> bool {
+    ExecutorKind::from_wire(kind) != ExecutorKind::Slurm || digest_pinned(image)
 }
 
 /// Why a backend's operator settings exclude a run: an allow-list without its group, a declared
@@ -186,6 +197,9 @@ pub fn screen(request: &PlanRequest, candidate: &TargetCandidate) -> Option<Reje
     let capability = &candidate.capability;
     if request.session && !hosts_session(&capability.kind, capability.session, request.network) {
         return Some(RejectionVerdict::Session);
+    }
+    if !takes_image(&capability.kind, &request.image) {
+        return Some(RejectionVerdict::UnpinnedImage);
     }
     let walltime_ms = request.resources.max_walltime_ms;
     if let Some(verdict) = backend_verdict(
