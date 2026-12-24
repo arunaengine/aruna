@@ -551,16 +551,26 @@ fn reusable(address: &str, size: u64) -> bool {
 }
 
 /// Puts a copy in the place of each output that is a link to a file, as a node takes no links.
+/// The task fails when that is not possible, else its result would lack the file unseen.
 const FOLLOW: &str = r#"follow() {
+    if [ -d "$1" ] && [ ! -L "$1" ]; then
+        for entry in "$1"/* "$1"/.*; do
+            case $entry in */. | */..) ;; *) follow "$entry" ;; esac
+        done
+    fi
     [ -L "$1" ] && [ -f "$1" ] || return 0
-    { cp -L "$1" "$1.uwe" && mv -f "$1.uwe" "$1"; } || rm -f "$1.uwe"
+    copy=$1.uwe
+    while [ -e "$copy" ] || [ -L "$copy" ]; do copy=$copy~; done
+    cp -L -- "$1" "$copy" && mv -f -- "$copy" "$1" && return 0
+    rm -f -- "$copy"
+    echo "no copy of the linked output $1 could take its place" >&2
+    lost=1
 }
+lost=
 while IFS= read -r line; do
     follow "${line#* }"
-    case $line in
-        directory*) find "${line#* }" -type l | while IFS= read -r link; do follow "$link"; done ;;
-    esac
-done < "$control/manifest"
+done < "$control/manifest" 2>> "$control/stderr" || lost=1
+[ -z "$lost" ] || echo 1 > "$control/exit" || exit 1
 "#;
 
 /// The script that runs a task and collects its outputs.
@@ -890,6 +900,54 @@ mod tests {
     // file of its own once the task ended; other links stay.
     #[test]
     fn follows_output_links() {
+        let root = run_script(LINKING, &["a b.bam", "-d.bam", "out", "none*"]);
+        let file = |name: &str| {
+            let path = root.path().join("work").join(name);
+            let kind = std::fs::symlink_metadata(&path)
+                .expect("a file")
+                .file_type();
+            (
+                kind.is_file(),
+                std::fs::read_to_string(&path).expect("text"),
+            )
+        };
+        for name in ["a b.bam", "-d.bam", "out/deep/.y.bam", "inputs/x.bam"] {
+            assert_eq!(file(name), (true, "reads".into()), "{name}");
+        }
+        assert_eq!(file("a b.bam.uwe"), (true, "mine".into()));
+        assert!(!file("kept.bam").0, "no output, so it stays a link");
+        let manifest = std::fs::read_to_string(root.path().join("control/manifest"));
+        assert_eq!(
+            manifest.expect("a manifest"),
+            "file a b.bam\nfile -d.bam\ndirectory out\n"
+        );
+        let control = |name: &str| std::fs::read_to_string(root.path().join("control").join(name));
+        assert_eq!(control("exit").expect("a code"), "0\n");
+        assert_eq!(control("stderr").expect("a text"), "");
+    }
+
+    const LINKING: &str = "ln -s inputs/x.bam 'a b.bam' && ln -s inputs/x.bam kept.bam && \
+                           ln -s inputs/x.bam ./-d.bam && printf mine > 'a b.bam.uwe' && \
+                           mkdir -p out/deep && ln -s ../../inputs/x.bam out/deep/.y.bam";
+
+    // The node skips a link, so a copy that fails, as on a full disk, must fail the task. No user
+    // can read this target, also not root.
+    #[test]
+    fn lost_copies_fail() {
+        let tool = "mkdir -p out/deep && ln -s /proc/self/mem out/deep/y.bam && echo made > z.txt";
+        let root = run_script(tool, &["out", "z.txt"]);
+        let control = |name: &str| std::fs::read_to_string(root.path().join("control").join(name));
+        assert_eq!(control("exit").expect("a code"), "1\n");
+        let errors = control("stderr").expect("a text");
+        assert!(
+            errors.contains("no copy of the linked output out/deep/y.bam"),
+            "{errors}"
+        );
+        assert!(!root.path().join("work/out/deep/y.bam.uwe").exists());
+    }
+
+    /// Runs a task script with `tool` as its program in a new folder, which it returns.
+    fn run_script(tool: &str, outputs: &[&str]) -> tempfile::TempDir {
         let root = tempfile::tempdir().expect("a folder");
         let at = |name: &str| root.path().join(name).to_string_lossy().into_owned();
         let (work, control, home) = (at("work"), at("control"), at("home"));
@@ -897,12 +955,12 @@ mod tests {
         std::fs::write(root.path().join("work/inputs/x.bam"), "reads").expect("writes");
         let mut spec = plain_spec();
         spec.format = task_model::FORMAT;
-        spec.arguments = ["sh", "-c", LINKING].map(String::from).to_vec();
-        spec.outputs = ["a b.bam", "out", "none*"]
+        spec.arguments = ["sh", "-c", tool].map(String::from).to_vec();
+        spec.outputs = (outputs.iter())
             .map(|pattern| task_model::OutputRule {
-                pattern: pattern.into(),
+                pattern: pattern.to_string(),
             })
-            .to_vec();
+            .collect();
         let folders = Folders {
             work: &work,
             control: &control,
@@ -916,29 +974,8 @@ mod tests {
         let ended = ended.expect("sh runs");
         let errors = String::from_utf8_lossy(&ended.stderr).into_owned();
         assert!(ended.status.success() && errors.is_empty(), "{errors}");
-        let file = |name: &str| {
-            let path = root.path().join("work").join(name);
-            let kind = std::fs::symlink_metadata(&path)
-                .expect("a file")
-                .file_type();
-            (
-                kind.is_file(),
-                std::fs::read_to_string(&path).expect("text"),
-            )
-        };
-        for name in ["a b.bam", "out/deep/y.bam", "inputs/x.bam"] {
-            assert_eq!(file(name), (true, "reads".into()), "{name}");
-        }
-        assert!(!file("kept.bam").0, "no output, so it stays a link");
-        let manifest = std::fs::read_to_string(root.path().join("control/manifest"));
-        assert_eq!(
-            manifest.expect("a manifest"),
-            "file a b.bam\ndirectory out\n"
-        );
+        root
     }
-
-    const LINKING: &str = "ln -s inputs/x.bam 'a b.bam' && ln -s inputs/x.bam kept.bam && \
-                           mkdir -p out/deep && ln -s ../../inputs/x.bam out/deep/y.bam";
 
     #[test]
     fn encodes_child_address() {
