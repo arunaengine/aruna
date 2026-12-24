@@ -37,12 +37,12 @@ const ROW_FORMAT: u8 = 1;
 
 /// Craqle's version 2 applied topic cursor, checked by version, topic and checksum.
 #[derive(Serialize, Deserialize)]
-struct CursorPayload {
+pub(crate) struct CursorPayload {
     version: u8,
     topic: TopicId,
     epoch: u64,
-    genesis: OpId,
-    clock: ActorClock,
+    pub(crate) genesis: OpId,
+    pub(crate) clock: ActorClock,
     target: Option<ActorClock>,
 }
 
@@ -52,7 +52,7 @@ pub(crate) struct GraphMeta {
     pub(crate) policy: GraphPolicy,
     policy_tag: PolicyTag,
     pub(crate) clock: VectorClock,
-    irokle_topic: Option<[u8; 32]>,
+    pub(crate) irokle_topic: Option<[u8; 32]>,
     rocrate_context: Option<String>,
     rocrate_license: Option<String>,
     rocrate_license_digest: Option<[u8; 32]>,
@@ -444,7 +444,7 @@ fn encode_cursor(payload: CursorPayload) -> Result<Vec<u8>, ExplorerError> {
         .map_err(|error| ExplorerError::Decode(format!("applied cursor: {error}")))
 }
 
-fn decode_cursor(topic: &TopicId, bytes: &[u8]) -> Result<CursorPayload, ExplorerError> {
+pub(crate) fn decode_cursor(topic: &TopicId, bytes: &[u8]) -> Result<CursorPayload, ExplorerError> {
     let envelope: CursorEnvelope = postcard::from_bytes(bytes)
         .map_err(|error| ExplorerError::Decode(format!("applied cursor: {error}")))?;
     let payload = postcard::to_allocvec(&envelope.payload)

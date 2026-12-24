@@ -57,7 +57,8 @@ pub(super) fn event_observes_dot(event: &AdminDocumentEvent, dot: &AdminDocument
         || (event.origin_node_id == dot.origin_node_id && event.origin_seq > dot.origin_seq)
 }
 
-pub(super) fn operation_paths(op: &AdminDocumentOperation) -> Vec<String> {
+/// The places in the state of a document that `op` sets.
+pub fn operation_paths(op: &AdminDocumentOperation) -> Vec<String> {
     match op {
         AdminDocumentOperation::GroupRoleAdded { role_id }
         | AdminDocumentOperation::GroupRoleCreated {
