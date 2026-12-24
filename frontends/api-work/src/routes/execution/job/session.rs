@@ -387,7 +387,8 @@ like cancel.
 
 **Behavior**
 - 202 means the cell was queued, not that it ran. Outputs arrive on the event stream.
-- A submit resets the session's idle timer.
+- A submit resets the session's idle timer. While a cell is queued or running the session stays
+  open up to its walltime; the full idle wait starts again when the kernel is done.
 - The node forwards the code unchanged and never interprets it. Cell traffic creates no job record.
 
 **Limits**

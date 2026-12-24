@@ -419,9 +419,10 @@ each object it writes, and a role DENY or a request policy on the bucket still r
 
 - A submission tagged `aruna-engine.org/session` with value `notebook` starts an interactive
   session. It names a `runtime` from the session catalog instead of an image, runs inside an
-  existing workspace bucket, and stays running until the caller ends it, the idle wait passes, the
-  walltime is reached, or it is cancelled. `session_idle_after_ms` asks for a shorter idle wait
-  than the realm's; the executing node clamps it, so a longer request never extends the session.
+  existing workspace bucket, and stays running until the caller ends it, the idle wait passes with
+  no cell queued or running, the walltime is reached, or it is cancelled. `session_idle_after_ms`
+  asks for a shorter idle wait than the realm's; the executing node clamps it, so a longer request
+  never extends the session.
   Omitted resource limits default to 2 CPU cores and 4 GB RAM (4,000,000,000 bytes).
 - `session_mount` picks the slice of the workspace bucket the kernel sees as a folder: `prefix`
   is a folder in the bucket (an empty string is the whole bucket) and `path` a folder below the

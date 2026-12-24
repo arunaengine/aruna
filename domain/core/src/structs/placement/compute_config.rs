@@ -23,8 +23,8 @@ pub const WITNESS_DELAY_MS: u64 = 30_000;
 /// How long a witness waits for a launch to produce a receipt, and how long an
 /// executor node may stay silent, before the round plans again: 5 minutes.
 pub const CATCH_UP_MS: u64 = 300_000;
-/// How long an interactive session may stay without a cell submit before the
-/// node ends it: 30 minutes.
+/// How long an interactive session may stay without a queued or running cell
+/// before the node ends it: 30 minutes.
 pub const IDLE_AFTER_MS: u64 = 1_800_000;
 /// Groups one realm gives an explicit compute quota.
 pub const MAX_COMPUTE_QUOTAS: usize = 256;
@@ -88,8 +88,8 @@ pub struct RealmComputeConfig {
     /// without a receipt, and how long an executor node may stay silent.
     #[serde(rename = "catch_up_after_ms")]
     pub catch_up_ms: u64,
-    /// How long an interactive session job may stay without a cell submit
-    /// before the executing node ends it. A submit resets the wait.
+    /// How long an interactive session job may stay without a queued or running
+    /// cell before the executing node ends it. A submit resets the wait.
     #[serde(rename = "session_idle_after_ms")]
     pub session_idle_ms: u64,
 }
