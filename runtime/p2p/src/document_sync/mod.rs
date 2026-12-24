@@ -315,6 +315,13 @@ struct PeerSelection {
     round: u64,
 }
 
+impl PeerSelection {
+    /// The round to move on from, `None` where every peer was taken and none waits for its turn.
+    fn turn(&self) -> Option<u64> {
+        self.truncated.then_some(self.round)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ShardPublisherPolicy {
     current: BTreeSet<::irokle::ActorId>,

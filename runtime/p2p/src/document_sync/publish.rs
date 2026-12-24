@@ -151,9 +151,9 @@ impl DocumentSyncService {
                         error: error.to_string(),
                     };
                 }
-                let round = selection.round;
+                let turn = selection.turn();
                 let result = self.sync_topic(topic_id, selection).await;
-                if let Err(error) = self.advance_cursor(topic_id, round) {
+                if let Err(error) = self.advance_cursor(topic_id, turn) {
                     return DocumentNetEvent::Error {
                         target: None,
                         error: error.to_string(),

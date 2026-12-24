@@ -8,6 +8,7 @@ use super::super::{
     InboundSyncBudget, OUTBOUND_PEER_LIMIT, PeerSelection, SYNC_FANOUT_KEYSPACE, SYNC_STREAM_BYTES,
     select_sync_peers,
 };
+use super::publish_runs::{create_shards, runs_on, shard_topic};
 use super::*;
 use crate::document_sync::cursor::advance_cursor;
 use crate::document_sync::cursor::current_cursor;
@@ -224,6 +225,42 @@ fn sync_peers_rotate() {
     let second = select_sync_peers((1u8..=32).map(peer), peer(0), b"document-sync-subject", 1);
 
     assert!(second.peers.iter().any(|peer| !first.peers.contains(peer)));
+}
+
+// A round that takes every peer leaves nothing to turn and writes no cursor. Once peers are left
+// out, each round moves on, also a failed one, until all of them had their turn.
+#[tokio::test]
+async fn whole_rounds_unsaved() {
+    let (_dir, storage) = test_storage();
+    let service = runs_on(storage, FjallPersistPolicy::Buffer).await;
+    create_shards(&service, 1);
+    let topic_id = shard_topic(0);
+    let limit = u8::try_from(OUTBOUND_PEER_LIMIT).expect("a small limit");
+    let genesis = service.topic_genesis(topic_id).expect("genesis reads");
+    let genesis = genesis.expect("the topic stands");
+    let round = || current_cursor(&service.fanout_cursors, topic_id, genesis);
+    for peers in [0, limit] {
+        let nodes = (1..=peers).map(node);
+        service.refresh_peer_candidates(nodes).expect("peers known");
+        for _ in 0..2 {
+            service.deliver_documents(vec![topic_id], Vec::new()).await;
+            service.sync_document_event(topic_id, Vec::new()).await;
+        }
+        let key = topic_cursor_key(topic_id);
+        let written = service.fanout_cursors.contains_key(key);
+        assert!(!written.expect("cursor reads"), "{peers} peers");
+    }
+    let nodes = (1..=limit + 1).map(node);
+    service.refresh_peer_candidates(nodes).expect("peers known");
+    let mut seen = BTreeSet::new();
+    for turn in 0..2 {
+        assert_eq!(round().expect("cursor reads"), turn);
+        let selection = service.sync_peer_selection(&[], &topic_id);
+        seen.extend(selection.expect("peers selected").peers);
+        service.deliver_documents(vec![topic_id], Vec::new()).await;
+    }
+    assert_eq!(seen.len(), usize::from(limit) + 1);
+    service.shutdown().await;
 }
 
 #[test]
