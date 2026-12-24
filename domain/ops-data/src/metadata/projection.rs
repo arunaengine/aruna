@@ -715,8 +715,7 @@ impl ProjectEventsOperation {
             (current.event.record.updated_at_ms, current.event.event_id)
                 > (record.updated_at_ms, record.last_event_id)
         });
-        let holders_changed = (current.registry.as_ref())
-            .is_some_and(|record| record.holder_node_ids != current.event.record.holder_node_ids);
+        let holders_changed = holders_changed(current);
         current.needs_projection = current.registry.is_none()
             || event_is_newer
             || holders_changed
@@ -750,8 +749,7 @@ impl ProjectEventsOperation {
     }
 
     fn authored_change(&self, current: &Current) -> bool {
-        let holders_changed = (current.registry.as_ref())
-            .is_some_and(|record| record.holder_node_ids != current.event.record.holder_node_ids);
+        let holders_changed = holders_changed(current);
         self.authored_here(&current.event)
             && (current.registry.is_none()
                 || current.needs_materialization
@@ -872,11 +870,10 @@ impl ProjectEventsOperation {
             })
             .flatten();
         let audit = audit_record(&event, message.as_deref());
-        // A newer entry can arrive before its event; it keeps all but the holders. While the graph
-        // of an older private change is built, it lets nobody new in either.
+        // A newer entry can arrive before its event, and it stays. While the graph of an older
+        // private change is built, it lets nobody new in either.
         let record = match &current.registry {
             Some(newer) if newer.freshness() > event.record.freshness() => MetadataRegistryRecord {
-                holder_node_ids: event.record.holder_node_ids.clone(),
                 public: newer.public && (event.record.public || !current.needs_materialization),
                 ..newer.clone()
             },
@@ -1584,6 +1581,16 @@ impl ProjectionRunOperation {
     pub fn new(local_node: Option<NodeId>) -> Self {
         Self { local_node }
     }
+}
+
+/// Whether the entry lists other holders than its event. The entry of a newer event keeps its own,
+/// so an older one is not planned again each time it arrives.
+fn holders_changed(current: &Current) -> bool {
+    let event = &current.event;
+    (current.registry.as_ref()).is_some_and(|stored| {
+        (stored.updated_at_ms, stored.last_event_id) <= (event.record.updated_at_ms, event.event_id)
+            && stored.holder_node_ids != event.record.holder_node_ids
+    })
 }
 
 fn exceeds_clock_skew(event: &MetadataEventRecord, now_ms: u64, max_skew_ms: u64) -> bool {

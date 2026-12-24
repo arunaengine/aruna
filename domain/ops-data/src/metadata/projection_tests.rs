@@ -299,7 +299,8 @@ async fn newer_event_stays() {
 }
 
 // The entry travels on its own topic, so a newer one can be there before any event of its
-// document. An older event leaves it as it is, and one with other holders changes only these.
+// document. An older event leaves it as it is, also one with other holders. Only another list in an
+// event of the same age counts, and once.
 #[tokio::test]
 async fn newer_entry_stays() {
     let created = create_event();
@@ -317,17 +318,23 @@ async fn newer_entry_stays() {
         .unwrap();
     assert_eq!(stored().await, newer);
 
-    let mut moved = created;
-    moved.record.holder_node_ids = vec![node(4)];
-    let expected = MetadataRegistryRecord {
-        holder_node_ids: vec![node(4)],
-        ..newer.clone()
+    let project = async |event: &MetadataEventRecord| {
+        project_create_events(&context, vec![event.clone()], None).await
     };
+    let mut moved = created.clone();
+    moved.record.holder_node_ids = vec![node(4)];
+    for _ in 0..2 {
+        assert_eq!(project(&moved).await, Ok(0));
+        assert_eq!(stored().await, newer);
+    }
+
+    let mut same = private_change(&created);
+    assert_eq!(project(&same).await, Ok(1));
+    assert_eq!(stored().await, newer);
+    same.record.holder_node_ids = vec![node(4)];
     for projected in [1, 0] {
-        let events = vec![moved.clone()];
-        let count = project_create_events(&context, events, None).await;
-        assert_eq!(count, Ok(projected));
-        assert_eq!(stored().await, expected);
+        assert_eq!(project(&same).await, Ok(projected));
+        assert_eq!(stored().await, same.record);
     }
 }
 
