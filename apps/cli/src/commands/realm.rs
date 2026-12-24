@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{Context, resolve_group};
+use super::{Context, list_groups, resolve_group};
 use crate::args::{GroupsCommand, RealmCommand};
 use crate::error::CliError;
 use serde::{Deserialize, Serialize};
@@ -66,15 +66,12 @@ pub async fn groups(
     let api = context.api()?;
     match command {
         None => {
-            let list: GroupList = api
-                .get("access/groups", &[("limit", "1000".to_string())])
-                .await?;
-            let rows = list
-                .groups
+            let groups = list_groups(&api).await?;
+            let rows = groups
                 .iter()
                 .map(|group| vec![group.group_id.clone(), group.display_name.clone()])
                 .collect();
-            context.out.listing(&list.groups, &["GROUP", "NAME"], rows)
+            context.out.listing(&groups, &["GROUP", "NAME"], rows)
         }
         Some(GroupsCommand::Members { group }) => {
             let group_id = resolve_group(&api, &group).await?;
@@ -141,17 +138,6 @@ struct NodeDocument {
 struct NodeUrls {
     api: Option<String>,
     s3: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct GroupList {
-    groups: Vec<Group>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct Group {
-    group_id: String,
-    display_name: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
