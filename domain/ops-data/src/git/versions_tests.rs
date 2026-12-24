@@ -146,6 +146,15 @@ fn compares_stored_paths() {
 }
 
 #[test]
+fn copies_full_term() {
+    // A crate without an own context term exports the path under its full IRI.
+    let id = "https://w3id.org/aruna/data/ab";
+    let stored = serde_json::json!({"@graph": [{"@id": id, "@type": "File",
+        "https://w3id.org/ro/terms#localPath": "data/a.csv"}]});
+    assert_eq!(copied(stored)["@graph"][0]["@id"], "data/a.csv");
+}
+
+#[test]
 fn conflict_names() {
     let id = Ulid::from(7);
     let parsed = parse_conflict(&format!("refs/conflicts/heads/draft/x/{id}"), "abc");

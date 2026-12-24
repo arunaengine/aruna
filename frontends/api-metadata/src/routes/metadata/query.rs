@@ -72,7 +72,7 @@ both answer 404.
                 "DocumentSelectLocal" = (
                     summary = "Run a document-scoped query only on the current node",
                     value = json!({
-                        "query": "SELECT ?file ?name WHERE { ?file a <http://schema.org/File> ; <http://schema.org/name> ?name . } LIMIT 10",
+                        "query": "SELECT ?file ?name WHERE { ?file a <http://schema.org/MediaObject> ; <http://schema.org/name> ?name . } LIMIT 10",
                         "mode": "local"
                     })
                 )
