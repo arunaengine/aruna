@@ -61,8 +61,8 @@ pub(super) struct RealmCut {
     /// The nodes that had a part in it, each with the sum of the states it held.
     pub(super) nodes: Vec<(NodeId, [u8; 32])>,
     pub(super) events: Vec<Signed<StateEvent>>,
-    /// The saves of vaults that a later save replaced on any node.
-    pub(super) replaced_saves: BTreeSet<Vec<u8>>,
+    /// The saves of vaults that nobody needs any more, as a holder of their shard proves.
+    pub(super) replaced_saves: Vec<DocumentTarget>,
 }
 
 impl RealmCut {
@@ -125,12 +125,29 @@ fn decide(request: &DecideRequest) -> Result<usize, BackupError> {
         realm_id: nodes[0].realm_id,
         nodes: members,
         events,
-        replaced_saves: (nodes.into_iter())
-            .flat_map(|node| node.replaced_saves)
-            .collect(),
+        replaced_saves: proven_saves(&nodes, &decision.states)?,
     };
     cut.write(&request.output)?;
     Ok(cut.events.len())
+}
+
+/// The replaced saves of vaults. Only a node that holds their shard by the decided `states` can
+/// publish the later save, so the word of another one counts for nothing.
+fn proven_saves(
+    nodes: &[NodeStates],
+    states: &[AdminDocumentState],
+) -> Result<Vec<DocumentTarget>, BackupError> {
+    let config = states.iter().find_map(whole_config);
+    let config = config.ok_or_else(|| refused("the decision holds no settings".to_string()))?;
+    let mut proven = Vec::new();
+    for node in nodes {
+        for save in &node.replaced_saves {
+            if holds(&config, save, node.node_id)? {
+                proven.push(save.clone());
+            }
+        }
+    }
+    Ok(proven)
 }
 
 /// The key of the realm and the id of the node that holds it.

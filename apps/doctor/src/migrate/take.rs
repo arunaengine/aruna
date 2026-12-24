@@ -30,7 +30,7 @@ use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::storage::worker::FjallStorage;
 use commonstorage::backup::BackupError;
 use commonstorage::{Database, OpenOptions, Readable};
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use ulid::Ulid;
 
@@ -123,8 +123,9 @@ async fn take(request: &TakeRequest) -> Result<usize, BackupError> {
 /// the next save, and would bring back what the user deleted since.
 fn replaced_rows(
     node: &Database,
-    saves: &BTreeSet<Vec<u8>>,
+    saves: &[DocumentTarget],
 ) -> Result<Vec<(KeySpace, Key)>, BackupError> {
+    let saves: HashSet<_> = saves.iter().collect();
     let mut found = Vec::new();
     for space in [
         VAULT_REVISION_KEYSPACE,
@@ -143,9 +144,7 @@ fn replaced_rows(
                 }
                 _ => decode::<DocumentOutboxRecord>(&value).map(|row| row.target),
             };
-            let target = target.map_err(std::io::Error::other)?;
-            let is_save = matches!(target, DocumentTarget::VaultRevision { .. });
-            if is_save && saves.contains(&target.storage_key()[..]) {
+            if saves.contains(&target.map_err(std::io::Error::other)?) {
                 found.push((space, Key::from(&key[..])));
             }
         }

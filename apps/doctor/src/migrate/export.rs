@@ -10,23 +10,27 @@ use crate::merge::refused;
 use crate::repair::node_layout::open_stopped;
 use crate::repair::node_state;
 use aruna_core::admin_documents::AdminDocumentTarget;
+use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE,
-    REALM_CONFIG_KEYSPACE, USER_KEYSPACE, VAULT_RETIRED_KEYSPACE,
+    REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE, USER_KEYSPACE, VAULT_RETIRED_KEYSPACE,
 };
 use aruna_core::reducer::{AdminDocumentState, decode_reducer_state};
 use aruna_core::storage_entries::reducer_state_key;
+use aruna_core::structs::execution::notification_watch::parse_watch_key;
 use aruna_core::structs::identity::auth::Role;
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::node_layout::MIGRATION_ROW;
 use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmId};
+use aruna_core::sync_checks::check_vault_record;
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
 use commonstorage::backup::BackupError;
 use commonstorage::{Database, OpenOptions, Readable};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use ulid::Ulid;
@@ -55,8 +59,8 @@ pub(super) struct NodeStates {
     pub(super) roles: Vec<(AdminDocumentTarget, Vec<Role>)>,
     /// Changes that did not reach every node.
     pub(super) open_changes: Vec<OpenChange>,
-    /// The saves of vaults that a later save replaced here, by the keys of their rows.
-    pub(super) replaced_saves: Vec<Vec<u8>>,
+    /// The saves of vaults that nobody needs any more, as this node proves.
+    pub(super) replaced_saves: Vec<DocumentTarget>,
 }
 
 pub async fn export_states(request: ExportRequest) -> Result<(), CliError> {
@@ -107,9 +111,7 @@ impl NodeStates {
             states,
             roles,
             open_changes: serde_json::from_slice(&open).map_err(std::io::Error::from)?,
-            replaced_saves: (rows(VAULT_RETIRED_KEYSPACE)?.into_iter())
-                .map(|(key, _)| key)
-                .collect(),
+            replaced_saves: replaced_saves(node, state.realm_id)?,
         };
         let mut documents: Vec<_> = (node.roles.iter())
             .map(|(target, _)| target.clone())
@@ -200,6 +202,35 @@ pub(super) fn read_checked<T: DeserializeOwned>(
         ));
     }
     decode(value).map_err(|error| broken(&error.to_string()))
+}
+
+/// The saves of vaults that were replaced on this node, if it announces a valid later save or the
+/// deletion of the same vault. Otherwise the replaced save may be the last one that anybody has.
+fn replaced_saves(node: &Database, realm_id: RealmId) -> Result<Vec<DocumentTarget>, BackupError> {
+    let (read, mut latest) = (node.snapshot(), BTreeMap::new());
+    let outbox = node.existing_keyspace(SYNC_OUTBOX_KEYSPACE)?;
+    for row in outbox.iter().flat_map(|rows| read.iter(rows)) {
+        let (_, value) = row.into_inner()?;
+        let record: DocumentOutboxRecord = decode(&value).map_err(unreadable)?;
+        if let DocumentOutboxEvent::Upsert { bytes, change } = &record.event
+            && let Ok(Some(save)) = check_vault_record(&record.target, bytes, change, realm_id)
+        {
+            let last = latest.entry(save.user_id).or_insert(save.revision_id);
+            *last = save.revision_id.max(*last);
+        }
+    }
+    let mut replaced = Vec::new();
+    for (key, _) in rows_of(node, VAULT_RETIRED_KEYSPACE)? {
+        let (user_id, revision_id) = parse_watch_key(&key).map_err(unreadable)?;
+        if latest.get(&user_id).is_some_and(|last| *last > revision_id) {
+            replaced.push(DocumentTarget::VaultRevision {
+                realm_id,
+                user_id,
+                revision_id,
+            });
+        }
+    }
+    Ok(replaced)
 }
 
 type Row = (Vec<u8>, Vec<u8>);
