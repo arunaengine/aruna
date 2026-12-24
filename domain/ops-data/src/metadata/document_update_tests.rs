@@ -966,6 +966,29 @@ fn device_revision_advances() {
     }
 }
 
+// An event that came since the change was planned is the newest of the log, so the change is
+// planned again after it.
+#[test]
+fn later_event_replans() {
+    let record = record(&actor());
+    let later = MetadataEventRecord {
+        event_id: Ulid::from_parts(fixed_ms() + 1, 1),
+        node_id: iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
+        ..create_event(&record)
+    };
+    let sizes = [create_event(&record), later].map(|event| {
+        let entries = aruna_core::storage_entries::logged_event_entries(&event).unwrap();
+        (entries[1].1.clone(), entries[1].2.clone())
+    });
+    let mut commit = commit(&record, upsert());
+    to_sidecars(&mut commit, &record).unwrap();
+    commit
+        .next(IoResult::Values(sidecars(&record, first_budget(&record))))
+        .unwrap();
+    let refused = commit.next(page(sizes.to_vec(), None));
+    assert_eq!(refused, Err(IoError::Conflict.into()));
+}
+
 fn fixed_ms() -> u64 {
     1_700_000_000_000
 }
