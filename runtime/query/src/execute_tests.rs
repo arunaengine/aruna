@@ -6,7 +6,10 @@
 use std::io::Write as _;
 
 use aruna_core::query::{QueryCredential, ResultFormat};
-use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::array::{
+    ArrayRef, Date32Array, Decimal128Array, Int64Array, RecordBatch, StringArray, StructArray,
+    TimestampMicrosecondArray,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
@@ -854,4 +857,50 @@ async fn stores_empty_text() {
             .unwrap();
         assert_eq!(stored.as_ref(), header.as_bytes());
     }
+}
+
+#[tokio::test]
+async fn formats_typed_stats() {
+    // Bounds read as in the rows, never as the number Parquet keeps inside, also in a struct.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let days: ArrayRef = Arc::new(Date32Array::from(vec![19_723, 19_724]));
+    let amounts = Decimal128Array::from(vec![1234, 5678]);
+    let amounts = amounts.with_precision_and_scale(10, 2).unwrap();
+    let times: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![0, 1_500_000]));
+    let runs = StructArray::try_from(vec![("at", times)]).unwrap();
+    let batch = RecordBatch::try_from_iter([
+        ("day", days),
+        ("amount", Arc::new(amounts)),
+        ("run", Arc::new(runs)),
+    ]);
+    let batch = batch.unwrap();
+    let file = encode_all(&batch.schema(), &[batch], ResultFormat::Parquet).unwrap();
+    let store = worker.store("data").unwrap();
+    let path = Path::from("runs/typed.parquet");
+    store.put(&path, file.into()).await.unwrap();
+    let task = QueryTask::Inspect {
+        file: input(path.as_ref(), FileFormat::Parquet, FileCompression::None),
+        offset: 0,
+        rows: 1,
+    };
+
+    let Ok(QueryOutput::Inspected(report)) = run(&worker, &task).await else {
+        panic!("expected a report")
+    };
+
+    let stats = report.row_groups[0].columns.iter();
+    let bounds: Vec<_> = stats
+        .map(|stats| (stats.min.as_deref(), stats.max.as_deref()))
+        .collect();
+    assert_eq!(
+        bounds,
+        [
+            (Some("2024-01-01"), Some("2024-01-02")),
+            (Some("12.34"), Some("56.78")),
+            (Some("1970-01-01T00:00:00"), Some("1970-01-01T00:00:01.500")),
+        ]
+    );
+    assert_eq!(report.rows[0]["day"], "2024-01-01");
 }
