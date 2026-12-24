@@ -925,7 +925,7 @@ async fn stale_delete_preserves() {
     );
     write_document_lifecycle(&storage, &stale_delete).await;
 
-    delete_registry_record(&storage, group_id, document_id)
+    delete_registry_record(&storage, &stale_delete)
         .await
         .expect("stale registry delete is fenced");
 
@@ -1157,7 +1157,7 @@ async fn matching_tombstone_deletes() {
 }
 
 #[tokio::test]
-async fn delete_requires_tombstone() {
+async fn older_delete_skips() {
     let (_dir, storage) = test_storage();
     let group_id = Ulid::from_parts(30, 1);
     let document_id = Ulid::from_parts(31, 1);
@@ -1170,9 +1170,11 @@ async fn delete_requires_tombstone() {
     );
     write_registry_record(&storage, &record).await;
 
-    delete_registry_record(&storage, group_id, document_id)
+    let (event_id, after_id) = (Ulid::from_parts(33, 1), Ulid::from_parts(31, 1));
+    let older = metadata_delete_lifecycle(group_id, document_id, 99, event_id, after_id);
+    delete_registry_record(&storage, &older)
         .await
-        .expect("registry delete skips without tombstone");
+        .expect("a delete older than the entry is skipped");
 
     let primary = read_registry_record(
         &storage,

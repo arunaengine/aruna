@@ -26,6 +26,7 @@ use crate::structs::identity::realm::{RealmAuthorizationDocument, RealmConfigDoc
 use crate::structs::identity::user::User;
 use crate::types::RoleId;
 use crate::user::id::UserId;
+use crate::user::validation::DEACTIVATED_ATTRIBUTE;
 use ulid::Ulid;
 
 pub fn overlay_group_state(group: &mut Group, reducer_state: &AdminDocumentState) {
@@ -435,8 +436,18 @@ pub fn materialize_user_operation(
         }
         _ => {}
     }
+    hold_account_status(&mut user, reducer_state);
 
     user
+}
+
+/// Keeps `user` switched off while changes of its status contradict, whichever change came last.
+/// Everything that writes an account after a change applies this.
+pub fn hold_account_status(user: &mut User, reducer_state: &AdminDocumentState) {
+    if let Some(status) = reducer_state.contradicted_status() {
+        user.attributes
+            .insert(DEACTIVATED_ATTRIBUTE.to_string(), status);
+    }
 }
 
 fn overlay_group_roles(group: &mut Group, reducer_state: &AdminDocumentState) {

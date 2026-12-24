@@ -439,9 +439,7 @@ impl From<ActionError> for ServerError {
     fn from(error: ActionError) -> Self {
         match error {
             ActionError::NotFound => ServerError::NotFound,
-            ActionError::NoRemoteVersion | ActionError::ExpectedMissing => {
-                ServerError::BadRequestReason(error.to_string())
-            }
+            ActionError::ExpectedMissing => ServerError::BadRequestReason(error.to_string()),
             ActionError::RemoteUnavailable | ActionError::Unavailable => {
                 ServerError::ServiceUnavailableReason(error.to_string())
             }

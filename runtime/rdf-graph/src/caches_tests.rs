@@ -151,16 +151,6 @@ fn upsert_replaces_existing() {
 }
 
 #[test]
-fn upsert_discards_cache() {
-    let records = (0..REGISTRY_CANDIDATE_LIMIT)
-        .map(|index| record(&format!("datasets/{index}")))
-        .collect();
-    let cache = filled(records);
-    cache.upsert_at(&[record("datasets/overflow")], None);
-    assert!(fresh(&cache).is_none());
-}
-
-#[test]
 fn upsert_filled_cache() {
     let cache = VisibilityCache::new();
     cache.upsert_at(&[record("datasets/a")], None);
@@ -175,6 +165,55 @@ fn stale_cache_callback() {
     cache.remove_registry_record(raced.document_id);
     cache.upsert_at(std::slice::from_ref(&raced), Some(generation));
     assert!(fresh(&cache).is_some_and(|records| records.is_empty()));
+}
+
+// A change of another document moves the generation. The document that became private meanwhile
+// must still lose its readers in the cache, and an equally old row must not bring them back.
+#[test]
+fn late_row_counts() {
+    let open = record("datasets/late");
+    let cache = filled(vec![open.clone()]);
+    let generation = cache.current_generation();
+    cache.upsert_at(&[record("datasets/other")], None);
+    let closed = MetadataRegistryRecord {
+        public: !open.public,
+        updated_at_ms: open.updated_at_ms + 1,
+        ..open.clone()
+    };
+    cache.upsert_at(std::slice::from_ref(&closed), Some(generation));
+    let cached = || {
+        let records = fresh(&cache).expect("cache entry");
+        let record = (records.iter()).find(|record| record.document_id == open.document_id);
+        record.expect("the document").public
+    };
+    assert_eq!(cached(), closed.public);
+    let held = MetadataRegistryRecord {
+        public: open.public,
+        ..closed.clone()
+    };
+    cache.upsert_at(&[held], Some(generation));
+    assert_eq!(cached(), closed.public);
+}
+
+// The commit that opened a document may reach the cache after a later change closed it again.
+#[test]
+fn older_row_waits() {
+    let held = record("datasets/reopened");
+    let opened = MetadataRegistryRecord {
+        public: !held.public,
+        ..held.clone()
+    };
+    let later = MetadataRegistryRecord {
+        updated_at_ms: held.updated_at_ms + 1,
+        ..held.clone()
+    };
+    let cache = filled(vec![held]);
+    let cached = || fresh(&cache).expect("cache entry")[0].clone();
+    cache.upsert_at(std::slice::from_ref(&opened), None);
+    assert_eq!(cached(), opened, "the same change with its graph");
+    cache.upsert_at(std::slice::from_ref(&later), None);
+    cache.upsert_at(&[opened], None);
+    assert_eq!(cached(), later);
 }
 
 #[test]
@@ -245,32 +284,18 @@ fn store_prunes_expired() {
     assert_eq!(deleted(&cache, "urn:graph:new"), Some(false));
 }
 
+// A read that runs while a document is deleted asks this state again, so a refresh of a large
+// realm must not push the deletion out.
 #[test]
 fn refresh_keeps_tombstone() {
-    let cache = VisibilityCache::new();
-    let old = (0..REGISTRY_CANDIDATE_LIMIT)
-        .map(|index| (format!("urn:graph:old:{index}"), false))
-        .collect();
-    assert!(cache.refresh_if_current(old, cache.current_generation()));
-    let tombstone = vec![("urn:graph:deleted".to_string(), true)];
-    assert!(cache.refresh_if_current(tombstone, cache.current_generation()));
-    assert_eq!(deleted(&cache, "urn:graph:deleted"), Some(true));
-    assert_eq!(
-        locked(&cache.lifecycle_deleted).len(),
-        REGISTRY_CANDIDATE_LIMIT
-    );
-}
-
-#[test]
-fn eviction_keeps_tombstone() {
     let gone = record("datasets/deleted");
     let cache = VisibilityCache::new();
     cache.store_lifecycle_deleted(gone.graph_iri.clone(), true);
-    let current = (0..REGISTRY_CANDIDATE_LIMIT)
+    let current = (0..2_000)
         .map(|index| (format!("urn:graph:current:{index}"), false))
         .collect();
     assert!(cache.refresh_if_current(current, cache.current_generation()));
-    assert!(cache.lifecycle_deleted_any(&gone.graph_iri).is_none());
+    assert_eq!(deleted(&cache, &gone.graph_iri), Some(true));
 }
 
 #[test]

@@ -10,6 +10,7 @@ use crate::plugins::check::RunScope;
 use crate::plugins::install::InstallError;
 use crate::plugins::install::InstallRequest;
 use crate::plugins::install::new_record;
+use crate::plugins::rows::Row;
 use crate::plugins::rows::StoreError;
 use crate::plugins::rows::decode;
 use crate::plugins::rows::read_rows;
@@ -19,9 +20,11 @@ use crate::plugins::rules::RuleError;
 use crate::plugins::rules::RuleGuard;
 use crate::plugins::submit::CopyRequest;
 use crate::plugins::work::row_of;
+use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::install_work::WorkRow;
 use aruna_core::install_work::index_key;
 use aruna_core::keyspaces::PLUGIN_WORK_KEYSPACE;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_installs::PluginInstall;
 use aruna_core::secrets::SecretConsumer;
 use aruna_core::secrets::SecretName;
@@ -137,4 +140,51 @@ pub async fn edit_work(
     change(&mut row);
     drive(write_rows(vec![row_of(key, &row)?]), ctx).await?;
     Ok(Some(row))
+}
+
+/// Runs `operation` and stores rows of another change right after its first call.
+#[derive(Debug, PartialEq)]
+pub struct ChangedAfter<O> {
+    operation: O,
+    rows: Option<Vec<Row>>,
+    answer: Option<IoResult>,
+}
+
+impl<O> ChangedAfter<O> {
+    pub fn new(operation: O, rows: Vec<Row>) -> Self {
+        Self {
+            operation,
+            rows: Some(rows),
+            answer: None,
+        }
+    }
+}
+
+impl<O: Operation> Operation for ChangedAfter<O> {
+    type Output = O::Output;
+    type Error = O::Error;
+
+    fn seed(&mut self, entropy: u128) {
+        self.operation.seed(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.operation.stamp(now_ms);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        self.operation.transaction()
+    }
+
+    fn first(&mut self) -> Result<Next<O::Output>, O::Error> {
+        self.operation.first()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<O::Output>, O::Error> {
+        if let Some(rows) = self.rows.take() {
+            self.answer = Some(result);
+            return Ok(Next::Call(IoCall::child(write_rows(rows))));
+        }
+        self.operation.next(self.answer.take().unwrap_or(result))
+    }
 }

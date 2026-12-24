@@ -421,7 +421,8 @@ impl PublishInterestOperation {
             // Watch-interest digests ride one shared realm topic; steady-state digest
             // publishers must not fork genesis.
             allow_genesis: false,
-        });
+        })
+        .strict();
         Ok(Next::Call(IoCall::child(replicate)))
     }
 

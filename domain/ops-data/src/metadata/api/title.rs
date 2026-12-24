@@ -9,26 +9,25 @@ use aruna_core::operation::Operation;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 
 use super::MetadataApiError;
-use crate::metadata::deletion_guard::metadata_call;
+use crate::metadata::visible_scope::checked_call;
 
 /// The title of one document. A node without a graph store gives none; a graph that cannot
-/// be described falls back to the document path, as an unnamed root does.
+/// be described, or closed meanwhile, falls back to the document path, as an unnamed root does.
 #[derive(Debug, PartialEq)]
 pub struct DocumentTitleOperation {
-    graph_iri: String,
-    document_path: String,
+    record: MetadataRegistryRecord,
 }
 
 impl DocumentTitleOperation {
     pub fn new(record: &MetadataRegistryRecord) -> Self {
         Self {
-            graph_iri: record.graph_iri.clone(),
-            document_path: record.document_path.clone(),
+            record: record.clone(),
         }
     }
 
     fn path(&self) -> Option<String> {
-        (!self.document_path.is_empty()).then(|| self.document_path.clone())
+        let path = &self.record.document_path;
+        (!path.is_empty()).then(|| path.clone())
     }
 }
 
@@ -38,10 +37,11 @@ impl Operation for DocumentTitleOperation {
 
     fn first(&mut self) -> Result<Next<Option<String>>, MetadataApiError> {
         let effect = MetadataEffect::DescribeTitle {
-            graph_iri: self.graph_iri.clone(),
-            document_path: self.document_path.clone(),
+            graph_iri: self.record.graph_iri.clone(),
+            document_path: self.record.document_path.clone(),
         };
-        Ok(Next::Call(metadata_call(effect)))
+        let records = std::slice::from_ref(&self.record);
+        Ok(Next::Call(checked_call(effect, records)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Option<String>>, MetadataApiError> {
@@ -59,14 +59,11 @@ impl Operation for DocumentTitleOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metadata::visible_scope::call_tests::record;
     use aruna_core::calls::IoCall;
-    use ulid::Ulid;
 
     fn title() -> DocumentTitleOperation {
-        DocumentTitleOperation {
-            graph_iri: MetadataRegistryRecord::graph_iri_for(Ulid::from_parts(3, 3)),
-            document_path: "datasets/notes".to_string(),
-        }
+        DocumentTitleOperation::new(&record(3))
     }
 
     fn answer(event: MetadataEvent) -> IoResult {
@@ -97,7 +94,7 @@ mod tests {
             graph_iri: None,
             error: MetadataError::GraphNotFound,
         });
-        let path = Some("datasets/notes".to_string());
+        let path = Some("datasets/3".to_string());
         assert_eq!(title().next(refused), Ok(Next::Done(path)));
     }
 }

@@ -158,7 +158,7 @@ pub enum TransactionMode {
     #[default]
     None,
     /// Every storage call runs in one write transaction, committed with the outcome and aborted
-    /// on an error.
+    /// on an error. A child operation runs outside of it, so a check in a child does not hold here.
     Write,
     /// Reads and pages run in one read-only snapshot; writes, deletes and syncs run on their own.
     ReadSnapshot,

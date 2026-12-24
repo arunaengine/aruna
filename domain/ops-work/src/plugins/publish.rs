@@ -342,12 +342,9 @@ impl Operation for PublishEntryOperation {
         if self.config.auth_context.realm_id != self.config.actor.realm_id {
             return Err(EntryError::Unauthorized);
         }
-        let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
-            auth_context: self.config.auth_context.clone(),
-            path: policy_admin_path(self.config.actor.realm_id),
-            required_permission: Permission::WRITE,
-        });
-        Ok(Next::Call(IoCall::child(check)))
+        let reads = self.check().reads();
+        let reads = reads.map_err(|_| EntryError::Unauthorized)?;
+        Ok(Next::Call(IoCall::Read(reads)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, EntryError> {
@@ -398,11 +395,19 @@ impl PublishEntryOperation {
         }
     }
 
+    fn check(&self) -> CheckPermissionsConfig {
+        CheckPermissionsConfig {
+            auth_context: self.config.auth_context.clone(),
+            path: policy_admin_path(self.config.actor.realm_id),
+            required_permission: Permission::WRITE,
+        }
+    }
+
+    /// Decides on rows of this transaction, so a right lost before the commit stops the write.
     fn authorized(&mut self, result: IoResult) -> Result<IoCall, EntryError> {
-        match result.child::<bool, AuthorizationError>()? {
+        match self.check().allowed(result.values()?) {
             Ok(true) => {}
             Ok(false) => return Err(EntryError::Unauthorized),
-            Err(AuthorizationError::StorageError(error)) => return Err(error.into()),
             Err(error) => {
                 warn!(%error, "Plugin publish authorization check failed");
                 return Err(EntryError::Unauthorized);

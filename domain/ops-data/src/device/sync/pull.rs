@@ -6,14 +6,17 @@
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::events::PeerRequestError;
 use aruna_core::id::NodeId;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
 use aruna_core::structs::synced_folder::{SyncPull, SyncPullAck, SyncPullStatus, SyncRefusal};
 use tracing::warn;
 
-use aruna_core::metadata::protocol::{MetadataTransportMessage, transport_message_kind};
-use aruna_ops_identity::forward::transport::{peer_answer, peer_call};
+use aruna_core::metadata::protocol::{
+    MetadataTransportMessage, peer_reply, transport_message_kind,
+};
+use aruna_ops_identity::forward::transport::peer_call;
 
 /// Delay before the first poll; it doubles up to [`PULL_POLL_AFTER`], so a small file settles
 /// within a few quick polls.
@@ -52,6 +55,8 @@ pub struct PullWalk {
     moves: u32,
     /// The pending call is a request, whose failure ends the pull, and not a poll.
     requesting: bool,
+    /// The last call got no answer from the node.
+    unanswered: bool,
     ask_again: bool,
     delay: Duration,
 }
@@ -65,6 +70,7 @@ impl PullWalk {
             watch: Progress::default(),
             moves: 0,
             requesting: true,
+            unanswered: false,
             ask_again: false,
             delay: Duration::ZERO,
         }
@@ -72,6 +78,10 @@ impl PullWalk {
 
     pub fn node_id(&self) -> NodeId {
         self.node_id
+    }
+
+    pub fn unanswered(&self) -> bool {
+        self.unanswered
     }
 
     /// Asks the node for the pull.
@@ -95,10 +105,12 @@ impl PullWalk {
 
     /// Takes the answer to the pending call. A lost poll is one more poll without new bytes.
     pub fn answered(&mut self, result: IoResult) -> Result<PullStep, IoError> {
-        let status = match peer_answer(result)? {
+        let reply = peer_reply(self.node_id, result)?;
+        self.unanswered = (reply.as_ref()).is_err_and(PeerRequestError::is_unreachable);
+        let status = match reply {
             Ok(MetadataTransportMessage::ForwardedSyncPull { status }) => Ok(status),
             Ok(other) => Err(transport_message_kind(&other).to_string()),
-            Err(error) => Err(error),
+            Err(error) => Err(format!("{error:?}")),
         };
         Ok(match (status, self.requesting) {
             (Ok(status), _) => self.status(status),

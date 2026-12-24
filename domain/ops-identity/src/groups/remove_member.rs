@@ -17,7 +17,7 @@ use aruna_core::storage_entries::{
     conflict_write_entries, reducer_state_entry, stale_conflict_deletes,
 };
 use aruna_core::structs::execution::notification::ResourceEvent;
-use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
+use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -28,7 +28,8 @@ use std::collections::HashSet;
 use thiserror::Error;
 
 use crate::admin_roles::RoleScope;
-use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::check_permissions::CheckPermissionsOperation;
+use crate::auth::checked_write::CheckedWrite;
 use crate::groups::fenced_stage::{FencedStage, FencedStep};
 use crate::sync::notification_outbox::emit_notifications_effect;
 use crate::sync::outbox::record::{
@@ -118,14 +119,7 @@ impl Operation for RemoveFromOperation {
             return Ok(self.change());
         }
         Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: AuthContext::from(&self.input.actor),
-                path: format!(
-                    "/{}/g/{}/admin/users/{}",
-                    self.input.actor.realm_id, self.input.group_id, self.input.user_id
-                ),
-                required_permission: Permission::WRITE,
-            },
+            super::member_check(&self.input.actor, self.input.group_id, self.input.user_id),
         ))))
     }
 
@@ -135,8 +129,9 @@ impl Operation for RemoveFromOperation {
     ) -> Result<Next<GroupAuthorizationDocument>, RemoveFromError> {
         if self.authorized {
             return result
-                .child::<GroupAuthorizationDocument, RemoveFromError>()?
-                .map(Next::Done);
+                .child::<Option<GroupAuthorizationDocument>, RemoveFromError>()??
+                .map(Next::Done)
+                .ok_or(RemoveFromError::Unauthorized);
         }
         if !result.child::<bool, AuthorizationError>()?? {
             return Err(RemoveFromError::Unauthorized);
@@ -157,7 +152,11 @@ impl RemoveFromOperation {
         self.authorized = true;
         let input = self.input.clone();
         let seed = self.input.user_id.to_bytes();
-        let build = move || MemberRemoval::new(input.clone());
+        let leaves = self.input.actor.user_id == self.input.user_id;
+        let check = (!leaves).then(|| {
+            super::member_check(&self.input.actor, self.input.group_id, self.input.user_id)
+        });
+        let build = move || CheckedWrite::new(check.clone(), MemberRemoval::new(input.clone()));
         Next::Call(IoCall::retry_with(build, &seed))
     }
 }
