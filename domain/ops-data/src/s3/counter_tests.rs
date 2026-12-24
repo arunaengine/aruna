@@ -19,6 +19,7 @@ use aruna_core::keyspaces::{
     S3_BUCKET_KEYSPACE, SYNC_OUTBOX_KEYSPACE, UPLOAD_KEYSPACE,
 };
 use aruna_core::operation_check::sample_events;
+use aruna_core::placement::plan_target_placement;
 use aruna_core::row_plan::PlanOperation;
 use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::execution::source_connector::SourceConnectorKind;
@@ -26,6 +27,9 @@ use aruna_core::structs::execution::staging::{
     PortableSourceDescriptor, StagingStrategy, VersionSourceBinding,
 };
 use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::realm::RealmNodeKind;
+use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::structs::placement::transition::PlacementActivation;
 use aruna_core::structs::storage::blob::{
     BackendRef, BlobHeadKey, BucketInfo, CurrentVersionPointer,
 };
@@ -1440,7 +1444,6 @@ async fn announced_usage(ctx: &DriverContext) -> (Vec<u8>, DocumentChange) {
 // leads to one new announcement. When that one comes back itself, nothing follows any more.
 #[tokio::test]
 async fn returned_usage_settles() {
-    use aruna_core::structs::identity::realm::RealmNodeKind;
     let (realm_id, node_id, group_id) = (RealmId([4; 32]), node(1), Ulid::from_bytes([5; 16]));
     let ctx = DriverContext::storage_and_tasks(MemoryStorage::open());
     let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
@@ -1453,11 +1456,9 @@ async fn returned_usage_settles() {
         user_id: UserId::nil(realm_id),
         realm_id,
     };
-    let install = async |config: &RealmConfigDocument| {
-        let key = realm_id.as_bytes().to_vec();
-        let row = config.to_bytes(&actor).unwrap();
-        write_stat(&ctx, REALM_CONFIG_KEYSPACE, key, row).await;
-    };
+    let key = realm_id.as_bytes().to_vec();
+    let row = config.to_bytes(&actor).unwrap();
+    write_stat(&ctx, REALM_CONFIG_KEYSPACE, key, row).await;
     write_counters(&ctx, usage_group_key(group_id), logical(7)).await;
     write_node_stat(&ctx, dirty_group_key(group_id), vec![1]).await;
     let publish = async || {
@@ -1473,13 +1474,6 @@ async fn returned_usage_settles() {
         let apply = snapshot_apply((node_id, node_id), (realm_id, target), event, series);
         drive(PlanOperation::new(apply), &ctx).await.unwrap();
     };
-    // Without a place for the snapshot nothing is announced, and the marker keeps asking for it.
-    let mut waiting = config.clone();
-    waiting.candidate_maps.push(config.freeze_map(1));
-    install(&waiting).await;
-    let failed = publish_usage_snapshots(&ctx, node_id, realm_id, false).await;
-    assert!(failed.is_err());
-    install(&config).await;
     assert_eq!(publish().await, [group_id]);
 
     let (bytes, mut change) = announced_usage(&ctx).await;
@@ -1731,6 +1725,74 @@ async fn failure_preserves_markers() {
             .await
             .is_some()
     );
+}
+
+// A group whose bucket has no place neither holds up the others nor sends them out again, and it
+// goes out itself as soon as the bucket has one.
+#[tokio::test]
+async fn refused_group_waits() {
+    let ctx = DriverContext::storage_and_tasks(MemoryStorage::open());
+    let (node_id, realm_id) = (node(1), RealmId([9; 32]));
+    let target = |group_id| DocumentTarget::NodeUsage {
+        realm_id,
+        node_id,
+        group_id: Some(group_id),
+    };
+    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    config.seed_default_placement();
+    config.ensure_node(node_id, RealmNodeKind::Server);
+    // Three groups in the order of their ids, each in a bucket of its own.
+    let mut groups: Vec<(Ulid, PlacementRef)> = Vec::new();
+    for group_id in (1..=u8::MAX).map(|seed| Ulid::from_bytes([seed; 16])) {
+        let plan = plan_target_placement(&config, &target(group_id), Default::default());
+        let placement = plan.unwrap().unwrap().placement;
+        if groups.len() < 3 && groups.iter().all(|(_, used)| *used != placement) {
+            groups.push((group_id, placement));
+            write_counters(&ctx, usage_group_key(group_id), logical(7)).await;
+            write_node_stat(&ctx, dirty_group_key(group_id), vec![1]).await;
+        }
+    }
+    config.candidate_maps.push(config.freeze_map(1));
+    let [first, refused, last] = [0, 1, 2].map(|index| groups[index].0);
+
+    for (placed, published, announced) in [
+        (vec![0, 2], vec![first, refused, last], vec![first, last]),
+        (vec![], vec![refused], vec![first, last]),
+        (vec![1], vec![refused], vec![first, refused, last]),
+    ] {
+        for index in placed {
+            config.placement_activations.push(PlacementActivation {
+                strategy_id: groups[index].1.strategy_id,
+                shard: groups[index].1.shard,
+                activation_epoch: 1,
+                candidate_map_epoch: 1,
+                transition_id: None,
+            });
+        }
+        let actor = Actor {
+            node_id,
+            user_id: UserId::nil(realm_id),
+            realm_id,
+        };
+        let key = realm_id.as_bytes().to_vec();
+        let row = config.to_bytes(&actor).unwrap();
+        write_stat(&ctx, REALM_CONFIG_KEYSPACE, key, row).await;
+
+        let run = publish_usage_snapshots(&ctx, node_id, realm_id, false).await;
+        assert_eq!(run.unwrap().groups, published);
+        let rows = scan_prefix(&ctx.storage_handle, SYNC_OUTBOX_KEYSPACE, b"").await;
+        let targets = (rows.iter()).map(|(_, row)| {
+            let record: DocumentOutboxRecord = postcard::from_bytes(row).unwrap();
+            record.target
+        });
+        let targets: HashSet<_> = targets.collect();
+        assert_eq!(targets, announced.iter().copied().map(target).collect());
+        assert_eq!(rows.len(), announced.len());
+        for (group_id, _) in &groups {
+            let marker = read_node_stat(&ctx, dirty_group_key(*group_id)).await;
+            assert_eq!(marker.is_some(), !announced.contains(group_id));
+        }
+    }
 }
 
 #[tokio::test]
