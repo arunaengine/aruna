@@ -41,7 +41,7 @@ use aruna_ops_data::s3::object::pages::listing_path;
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_workflow_contract::preflight::{
-    ComposedLowering, Severity, SourceFile, WorkflowGraph, WorkflowSource, check_path,
+    ComposedLowering, NodeKind, Severity, SourceFile, WorkflowGraph, WorkflowSource, check_path,
 };
 use aruna_workflow_contract::{PreflightKind, PreflightResult};
 use serde_json::Value;
@@ -321,7 +321,8 @@ pub fn place_steps(graph: &mut WorkflowGraph, places: &StepPlaces) {
 
 /// The step graph of a composed text, whose steps all lie in the composed file.
 pub fn composed_graph(mut graph: WorkflowGraph) -> GraphView {
-    for step in graph.nodes.iter_mut().filter(|node| node.line.is_some()) {
+    let steps = (graph.nodes.iter_mut()).filter(|node| node.kind == NodeKind::Step);
+    for step in steps {
         step.file = Some(COMPOSED_ENTRY.into());
     }
     GraphView {

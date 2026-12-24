@@ -151,7 +151,7 @@ pub(super) fn answer(kind: PreflightKind) -> Result<PreflightResult, WorkflowErr
                         tool: Some("reverse".into()),
                         version: Some("1".into()),
                         file: None,
-                        line: Some(3),
+                        line: None,
                     }],
                     edges: vec![GraphEdge {
                         from: "input:text".into(),
@@ -787,7 +787,7 @@ async fn lowers_composed_workflows() {
     assert_eq!(step.tool.as_deref(), Some("reverse"));
     assert_eq!(
         (step.file.as_deref(), step.line),
-        (Some(COMPOSED_ENTRY), Some(3))
+        (Some(COMPOSED_ENTRY), None)
     );
     let upload = AddVersionOperation::new(
         (&fixture.alice, fixture.node),

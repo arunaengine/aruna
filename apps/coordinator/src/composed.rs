@@ -459,12 +459,18 @@ pub fn step_line(text: &str, step: &str, key: Option<&str>) -> Option<u32> {
         .iter()
         .position(|line| indent(line) == 0 && opens(line, "steps"))?;
     let mut found = None;
+    let mut step_depth = None;
     for (number, line) in lines.iter().enumerate().skip(steps + 1) {
-        if !line.trim().is_empty() && !line.trim_start().starts_with('#') && indent(line) == 0 {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let current = indent(line);
+        if current == 0 {
             break;
         }
-        if indent(line) > 0 && opens(line, step) {
-            found = Some((number, indent(line)));
+        // A step may hold a key with the name of another step.
+        if current == *step_depth.get_or_insert(current) && opens(line, step) {
+            found = Some((number, current));
             break;
         }
     }
