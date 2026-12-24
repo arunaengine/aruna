@@ -628,7 +628,7 @@ fn export_failed(error: JobError) -> (FinalizeOperation, Result<Next<()>, IoErro
     finalize.stamp(NOW);
     finalize.exit_code = Some(0);
     finalize.step = Step::Export { until_stop: true };
-    let next = finalize.next(child(Err::<Vec<OutputObject>, _>(error)));
+    let next = finalize.next(child(Err::<Captured, _>(error)));
     (finalize, next)
 }
 
@@ -678,6 +678,32 @@ fn failed_export_judged() {
     );
 }
 
+// A run with more files than one job keeps stores the kept ones, makes no table and fails.
+#[test]
+fn excess_fails_job() {
+    let mut finalize = FinalizeOperation::new(with_output(), FinalizeGoal::Walltime);
+    finalize.stamp(NOW);
+    finalize.exit_code = Some(0);
+    finalize.control = Some(control());
+    let end = Task::Finish(Finish::Execution);
+    finalize.plan = VecDeque::from([Task::Store, Task::Table, end]);
+    finalize.step = Step::Export { until_stop: true };
+    let error = JobError::permanent("too many files");
+    let captured = Captured {
+        outputs: Vec::new(),
+        excess: Some(error.clone()),
+    };
+    let exported = child(Ok::<_, JobError>(captured));
+    assert_eq!(finalize.next(exported), Ok(read_job()));
+    assert!(is_child(&finalize.next(job_read(record()))));
+    let digest = child(Ok::<_, JobError>([5u8; 32]));
+    let result = digested(Some(0));
+    assert_eq!(
+        finalize.next(digest),
+        Ok(end_of_output(RunEnding::Fail { error, result }))
+    );
+}
+
 // A cancel intent stored meanwhile also ends a failed export as cancelled.
 #[test]
 fn export_sees_intent() {
@@ -694,7 +720,7 @@ fn cancel_export_stops() {
     let mut finalize = FinalizeOperation::new(with_output(), FinalizeGoal::Cancel);
     finalize.stamp(NOW);
     finalize.step = Step::Export { until_stop: false };
-    let failed = child(Err::<Vec<OutputObject>, _>(JobError::permanent("denied")));
+    let failed = child(Err::<Captured, _>(JobError::permanent("denied")));
     assert_eq!(finalize.next(failed), Ok(cancelling()));
 }
 

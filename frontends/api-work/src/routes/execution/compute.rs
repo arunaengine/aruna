@@ -93,8 +93,8 @@ pub struct ComputeConfigBody {
     pub group_quotas: Vec<GroupQuotaBody>,
     #[serde(rename = "catch_up_after_ms")]
     pub catch_up_ms: u64,
-    /// How long an interactive session job may stay without a cell submit
-    /// before the executing node ends it.
+    /// How long an interactive session job may stay without a queued or running
+    /// cell before the executing node ends it.
     #[serde(rename = "session_idle_after_ms")]
     pub session_idle_ms: u64,
 }
@@ -192,7 +192,7 @@ pub struct DrainResponse {
   unconfigured link, how long an availability sample counts for ranking, the per-rank delay of the
   leaderless witness schedule, how long a launch may stay without a receipt or an executor node may
   stay silent before the round plans again, how long an interactive session job may stay without a
-  cell submit, and the standing compute quotas new admissions are decided against.
+  queued or running cell, and the standing compute quotas new admissions are decided against.
 - A node-local read of the replicated realm configuration, so a change written on another node can
   be missing here until it arrives.
 - An unset quota dimension is unbounded, never zero, and a group entry replaces the realm default
@@ -272,7 +272,7 @@ node serves the call and every other node relays it to one.
   receipt and how long an executor node may stay silent before the round plans again, and zero
   would make every launch look overdue at once.
 - `session_idle_after_ms` must be greater than zero: it is how long an interactive session job may
-  stay without a cell submit before the executing node ends it."#,
+  stay without a queued or running cell before the executing node ends it."#,
     request_body(
         content = ComputeConfigBody,
         description = "The complete compute configuration to store",

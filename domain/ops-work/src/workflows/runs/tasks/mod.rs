@@ -33,6 +33,7 @@ use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, Outpu
 use crate::jobs::route::JobRouteError;
 use crate::jobs::store::mutation_error::JobMutationError;
 use crate::jobs::store::row_calls;
+use crate::jobs::workflow::outputs::CONTROL_LIMIT;
 use crate::workflows::CatalogError;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::NetEffect;
@@ -1090,7 +1091,21 @@ impl RunTaskOperation {
 
     /// The answer of an ended child, from the wrapper's control files where they exist and the
     /// child's own result where they do not.
-    fn collected(&mut self, summary: ChildSummary, files: BTreeMap<String, Vec<u8>>) -> TaskNext {
+    fn collected(
+        &mut self,
+        mut summary: ChildSummary,
+        files: BTreeMap<String, Vec<u8>>,
+    ) -> TaskNext {
+        // A list of results too long to read must never count as a step without results.
+        let control = self.request.folders.control.trim_end_matches('/');
+        let list = format!("{control}/manifest");
+        let unread = |file: &OutputObject| file.container_path == list && file.size > CONTROL_LIMIT;
+        if !summary.failed && summary.outputs.iter().any(unread) {
+            summary.failed = true;
+            summary.error = Some(format!(
+                "the list of the step's results is longer than {CONTROL_LIMIT} bytes"
+            ));
+        }
         let text = |name: &str| {
             files
                 .get(name)
@@ -1099,11 +1114,11 @@ impl RunTaskOperation {
         let exit_code = text("exit")
             .and_then(|code| code.parse().ok())
             .or(summary.exit_code);
-        let tail = |name: &str, fallback: Option<&String>| {
-            files
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| fallback.cloned().unwrap_or_default().into_bytes())
+        let has_secrets = !self.request.secret_placeholders.is_empty();
+        let tail = |name: &str, fallback: Option<&String>| match (has_secrets, files.get(name)) {
+            (true, _) => Vec::new(),
+            (false, Some(bytes)) => bytes.clone(),
+            (false, None) => fallback.cloned().unwrap_or_default().into_bytes(),
         };
         // A failed child that left no exit code of its own ran no script to its end.
         if summary.failed && (!files.contains_key("exit") || exit_code == Some(0)) {
@@ -1112,6 +1127,8 @@ impl RunTaskOperation {
             task.child_job_id = Some(summary.job_id);
             task.error = Some(error.clone());
             task.finished_at_ms = Some(self.now_ms);
+            task.stdout_tail = tail("stdout", summary.stdout.as_ref());
+            task.stderr_tail = tail("stderr", summary.stderr.as_ref());
             let finished = TaskFinished {
                 exit_code: exit_code.filter(|code| *code != 0),
                 error: Some(error),
@@ -1147,21 +1164,14 @@ impl RunTaskOperation {
             (INLINE_DIR_BYTES, DIR_PAGE_BYTES),
         )?;
         let seconds = |name: &str| text(name).and_then(|value| value.parse::<f64>().ok());
-        let has_secrets = !self.request.secret_placeholders.is_empty();
         let finished = TaskFinished {
             exit_code,
             error: None,
             retryable: false,
             cancelled: false,
             outputs,
-            stdout_tail: match has_secrets {
-                true => Vec::new(),
-                false => tail("stdout", summary.stdout.as_ref()),
-            },
-            stderr_tail: match has_secrets {
-                true => Vec::new(),
-                false => tail("stderr", summary.stderr.as_ref()),
-            },
+            stdout_tail: tail("stdout", summary.stdout.as_ref()),
+            stderr_tail: tail("stderr", summary.stderr.as_ref()),
             started: seconds("start"),
             ended: seconds("end"),
             usage: None,
@@ -1173,6 +1183,8 @@ impl RunTaskOperation {
         let mut task = self.record(state);
         task.child_job_id = Some(summary.job_id);
         task.exit_code = exit_code;
+        // Such as a work folder with more files than the child kept.
+        task.error = summary.error.filter(|_| summary.failed);
         task.started_at_ms = finished.started.map(|seconds| (seconds * 1000.0) as u64);
         task.finished_at_ms = Some(self.now_ms);
         task.stdout_tail = finished.stdout_tail.clone();

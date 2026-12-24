@@ -152,12 +152,15 @@ impl From<PlacementSelector> for SelectorBody {
 **Authentication**: realm bearer token. A realm-wide rule (no `owner_group_id`) needs WRITE on the
 realm-configuration path `/{realm_id}/admin/config`; a group-owned rule needs WRITE on
 `/{realm_id}/g/{owner_group_id}/admin`. The check runs inside the operation before anything else is
-read, and every verifier re-runs the same check against its own replicated view.
+read, and every node re-runs the same check against its own replicated view when it first accepts
+the rule.
 
 **Behavior**
 - A definition is immutable: omitting `policy_id` mints one, and republishing an id with the same
   selectors returns the stored document unchanged. The owner is part of the definition, so binding
   a rule to a group mints a different digest and therefore a different reference.
+- A rule that a node has accepted stays valid there when its author later loses that right or its
+  publisher leaves the realm. A node that receives the rule only after that refuses it.
 - A group-owned rule may only be referenced by that group's own buckets and objects; a reference
   from another group's bucket is refused.
 - The document is committed on a holder of the bucket its id resolves to; when this node holds none,
@@ -251,9 +254,10 @@ that needs no realm-configuration permission.
 **Behavior**
 - Both the id and the `digest` of the definition are required, because an id alone could be answered
   with other bytes.
-- The document is read from this node when it holds a replica and otherwise fetched from the holders
-  the policy id resolves to, and it is only returned after its original publication verified against
-  this node's replicated realm view, so a relay cannot present itself as the author."#,
+- The document is read from this node when it holds a replica or accepted the rule before, and
+  otherwise fetched from the holders the policy id resolves to. It is only returned after the
+  signature of its original publication verified, a fetched one also against this node's replicated
+  realm view, so a relay cannot present itself as the author."#,
     params(
         ("policy_id" = String, Path, description = "ULID of the policy"),
         ("digest" = String, Query, description = "Lowercase hex of the 32-byte definition digest")
