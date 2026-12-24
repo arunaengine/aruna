@@ -11,7 +11,7 @@ use irokle::{EventEnvelope, PayloadBatch};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
-use crate::admin_documents::AdminDocumentEvent;
+use crate::admin_documents::{AdminDocumentEvent, KnownClocks};
 use crate::document_apply::ApplyError;
 use crate::effects::Effect;
 use crate::errors::ConversionError;
@@ -522,6 +522,13 @@ impl DocumentOutboxEvent {
             event: Box::new(event),
             origin_signature: None,
         }
+    }
+
+    /// Admin record originated by this node for a change other documents decide about, with what
+    /// its author knew of them.
+    pub fn known_admin(mut event: AdminDocumentEvent, known_clocks: &KnownClocks) -> Self {
+        event.known_clocks = Some(known_clocks.clone());
+        Self::admin(event)
     }
 
     /// Admin record accepted from another origin, kept exactly as signed.

@@ -4,6 +4,7 @@
 
 use super::UserWritten;
 use super::{Step, UpdateUserError, UpdateUserInput, UpdateUserOperation, UserWrite};
+use crate::auth::known_clocks::clock_reads;
 use aruna_core::admin_documents::{AdminDocumentClock, AdminDocumentDot, AdminDocumentTarget};
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::document::{
@@ -139,13 +140,16 @@ fn write(input: UpdateUserInput) -> UserWrite {
     UserWrite::new(input, target)
 }
 
-/// The transaction of `input` answered with the stored `user` and these other rows.
+/// The transaction of `input` answered with the stored `user`, its state, its revision and the
+/// realm config, nothing known of the realm, and then the rows of an alias or a subject.
 fn read_user(input: UpdateUserInput, user: &User, rows: Vec<Option<Value>>) -> (UserWrite, Turn) {
     let mut operation = write(input);
     operation.first().unwrap();
     let owner = actor(user.user_id.realm_id, user.user_id);
     let mut values = vec![Some(user.to_bytes(&owner).unwrap().into())];
     values.extend(rows);
+    // Nothing is known of the realm.
+    values.splice(4..4, [None, None]);
     let turn = operation.next(IoResult::Values(values));
     (operation, turn)
 }
@@ -247,7 +251,7 @@ fn updates_user_attributes() {
     let Ok(Next::Call(IoCall::Read(reads))) = operation.first() else {
         panic!("expected the user reads");
     };
-    assert_eq!(reads.len(), 4);
+    assert_eq!(reads.len(), 6);
     assert_eq!(reads[0].0, USER_KEYSPACE);
     assert_eq!(reads[0].1.as_ref(), user_id.to_bytes().as_slice());
     assert_eq!(reads[1].0, DOCUMENT_STATE_KEYSPACE);
@@ -255,9 +259,12 @@ fn updates_user_attributes() {
     assert_eq!(reads[2].0, SYNC_REVISION_KEYSPACE);
     assert_eq!(reads[2].1, sync_revision_key(&document));
     assert_eq!(reads[3].0, REALM_CONFIG_KEYSPACE);
+    assert_eq!(reads[4..], clock_reads(realm_id));
 
     let values = vec![
         Some(original.to_bytes(&actor(realm_id, user_id)).unwrap().into()),
+        None,
+        None,
         None,
         None,
         None,
@@ -345,7 +352,7 @@ fn writes_sync_sidecar() {
     operation.first().unwrap();
     let owner = actor(realm_id, user_id);
     let stored = stored_user(user_id).to_bytes(&owner).unwrap().into();
-    let rows = vec![Some(stored), None, previous, None];
+    let rows = vec![Some(stored), None, previous, None, None, None];
     let writes = writes(operation.next(IoResult::Values(rows)));
     let updated = User::from_bytes(row(&writes, USER_KEYSPACE)).unwrap();
     assert_eq!(updated.name, "Alice Updated");
@@ -388,6 +395,8 @@ fn audit_shares_transaction() {
     operation.first().unwrap();
     let values = vec![
         Some(original.to_bytes(&actor(realm_id, user_id)).unwrap().into()),
+        None,
+        None,
         None,
         None,
         None,

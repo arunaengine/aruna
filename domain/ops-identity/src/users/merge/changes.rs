@@ -23,6 +23,7 @@ use aruna_core::user::validation::{
 use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 
+use crate::auth::known_clocks::known_clocks;
 use crate::realm::ensure_config::overlay_reducer_state;
 use crate::users::update_user::local_sync_change;
 use aruna_core::placement::target_placement_ref;
@@ -65,6 +66,10 @@ impl MergeUsersOperation {
         let mut plans = plan::hand_over(&all_roles, &others, self.survivor_id(), self.merged_id())?;
         let realm_plan = plans.remove(0);
         let subjects = documents.merged.subject_ids.clone();
+        self.batch.known_clocks = known_clocks(
+            documents.config_state.clone(),
+            documents.realm_state.clone(),
+        )?;
         self.stage_users(&mut documents, &mut outcome)?;
         self.stage_claims(&subjects, claims)?;
         self.stage_realm(&mut documents, &mut outcome, realm_plan)?;

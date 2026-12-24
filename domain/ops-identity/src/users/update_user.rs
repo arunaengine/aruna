@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::admin_documents::{
-    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget, KnownClocks,
 };
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{
@@ -27,7 +27,7 @@ use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::placement::record::PlacementRef;
-use aruna_core::types::{Key, KeySpace};
+use aruna_core::types::{GroupId, Key, KeySpace, Value};
 use aruna_core::user::id::UserId;
 use aruna_core::user::validation::{
     UserAttributeError, counted_attributes, is_reserved_attribute, validate_attribute_count,
@@ -40,6 +40,7 @@ use ulid::Ulid;
 
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
 use crate::auth::epoch_due::DueMarks;
+use crate::auth::known_clocks::{clock_reads, group_read, known_clocks, with_group};
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
@@ -332,6 +333,8 @@ pub struct UserWrite {
 #[derive(Debug, PartialEq)]
 enum Stage {
     Read,
+    /// The state of the group that owns the service account, beside the rows read before.
+    Group(Vec<Option<Value>>, GroupId),
     Write,
     Delete,
     Fence,
@@ -365,11 +368,18 @@ impl Operation for UserWrite {
                 let IoResult::Values(values) = result else {
                     return Err(UpdateUserError::NotFinished);
                 };
-                let mut values = values.into_iter();
-                let mut take = || values.next().flatten();
-                let (user, reducer, revision, config) = (take(), take(), take(), take());
-                let extra: Vec<_> = values.collect();
-                self.emit_write_user(user, reducer, revision, config, &extra)
+                let user = values.first().cloned().flatten();
+                let user = user.map(|user| User::from_bytes(&user)).transpose()?;
+                if let Some(group_id) = user.as_ref().and_then(User::service_group) {
+                    self.stage = Stage::Group(values, group_id);
+                    return Ok(Next::Call(IoCall::Read(vec![group_read(group_id)])));
+                }
+                self.change_user(values, None)
+            }
+            Stage::Group(ref mut values, group_id) => {
+                let values = std::mem::take(values);
+                let [group] = aruna_core::rows::values::<1>(result)?;
+                self.change_user(values, Some((group_id, group)))
             }
             Stage::Write if !self.deletes.is_empty() => {
                 result.done()?;
@@ -428,6 +438,7 @@ impl UserWrite {
         let document_target = DocumentTarget::User {
             user_id: target_user_id,
         };
+        let [nodes, rights] = clock_reads(self.input.actor.realm_id);
         Ok(Next::Call(IoCall::Read(
             vec![
                 (USER_KEYSPACE, ByteView::from(target_user_id.to_bytes())),
@@ -437,6 +448,8 @@ impl UserWrite {
                     REALM_CONFIG_KEYSPACE,
                     ByteView::from(*self.input.actor.realm_id.as_bytes()),
                 ),
+                nodes,
+                rights,
             ]
             .into_iter()
             .chain(self.input.alias.map(|change| {
@@ -457,13 +470,34 @@ impl UserWrite {
         )))
     }
 
+    /// Writes the change from the rows of [`Self::reads`] and the state of the owning group.
+    fn change_user(
+        &mut self,
+        values: Vec<Option<Value>>,
+        group: Option<(GroupId, Option<Value>)>,
+    ) -> Result<Next<UserWritten>, UpdateUserError> {
+        let mut values = values.into_iter();
+        let mut take = || values.next().flatten();
+        let (user, reducer, revision, config) = (take(), take(), take(), take());
+        let known = known_clocks(take(), take())?;
+        let known = match group {
+            Some((group_id, group)) => with_group(known, group_id, group)?,
+            None => known,
+        };
+        let extra: Vec<_> = values.collect();
+        self.emit_write_user([user, reducer, revision, config], &extra, &known)
+    }
+
     fn emit_write_user(
         &mut self,
-        user_value: Option<ByteView>,
-        reducer_state_value: Option<ByteView>,
-        revision_value: Option<ByteView>,
-        realm_config_value: Option<ByteView>,
+        [
+            user_value,
+            reducer_state_value,
+            revision_value,
+            realm_config_value,
+        ]: [Option<ByteView>; 4],
         extra: &[Option<ByteView>],
+        known: &KnownClocks,
     ) -> Result<Next<UserWritten>, UpdateUserError> {
         let (alias_rows, subject_rows) = extra.split_at(usize::from(self.input.alias.is_some()));
         let claims_value = alias_rows.first().cloned().flatten();
@@ -597,7 +631,7 @@ impl UserWrite {
                 self.input.actor.node_id,
                 document_target.clone(),
                 Vec::new(),
-                DocumentOutboxEvent::admin(event.clone()),
+                DocumentOutboxEvent::known_admin(event.clone(), known),
                 placement,
                 false,
             )

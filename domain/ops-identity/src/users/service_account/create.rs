@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget};
+use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget, KnownClocks};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use thiserror::Error;
 
 use super::check::{ServiceCheckConfig, ServiceCheckError, ServiceCheckOperation};
+use crate::auth::known_clocks::{clock_reads, group_read, known_clocks, with_group};
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
@@ -186,15 +187,20 @@ impl Operation for ServiceWrite {
     }
 
     fn first(&mut self) -> ServiceTurn {
-        let key = ByteView::from(*self.config.actor.realm_id.as_bytes());
-        Ok(Next::Call(IoCall::Read(vec![(REALM_CONFIG_KEYSPACE, key)])))
+        let realm_id = self.config.actor.realm_id;
+        let config = (REALM_CONFIG_KEYSPACE, ByteView::from(*realm_id.as_bytes()));
+        let [nodes, rights] = clock_reads(realm_id);
+        let group = group_read(self.config.group_id);
+        Ok(Next::Call(IoCall::Read(vec![config, nodes, rights, group])))
     }
 
     fn next(&mut self, result: IoResult) -> ServiceTurn {
         match self.stage {
             Stage::Config => {
-                let [value] = values::<1>(result)?;
-                self.handle_config(value)
+                let [value, nodes, rights, group] = values::<4>(result)?;
+                let known = known_clocks(nodes, rights)?;
+                let known = with_group(known, self.config.group_id, group)?;
+                self.handle_config(value, &known)
             }
             Stage::Write => {
                 result.done()?;
@@ -235,7 +241,11 @@ impl ServiceWrite {
         }
     }
 
-    fn handle_config(&mut self, value: Option<aruna_core::types::Value>) -> ServiceTurn {
+    fn handle_config(
+        &mut self,
+        value: Option<aruna_core::types::Value>,
+        known: &KnownClocks,
+    ) -> ServiceTurn {
         let config = value
             .as_deref()
             .map(RealmConfigDocument::from_bytes)
@@ -243,11 +253,15 @@ impl ServiceWrite {
         if (self.guard).is_some_and(|guard| !guard.admits(config.as_ref())) {
             return Err(CreateServiceError::Superseded);
         }
-        self.write_user(config.as_ref())
+        self.write_user(config.as_ref(), known)
     }
 
     /// Writes the record, its sync revision and the admin events other nodes replay.
-    fn write_user(&mut self, config: Option<&RealmConfigDocument>) -> ServiceTurn {
+    fn write_user(
+        &mut self,
+        config: Option<&RealmConfigDocument>,
+        known: &KnownClocks,
+    ) -> ServiceTurn {
         let group = self.config.group_id.to_string();
         let mut user = User {
             user_id: self.config.user_id,
@@ -306,7 +320,7 @@ impl ServiceWrite {
                 actor.node_id,
                 document_target.clone(),
                 Vec::new(),
-                DocumentOutboxEvent::admin(event),
+                DocumentOutboxEvent::known_admin(event, known),
                 placement,
                 true,
             )

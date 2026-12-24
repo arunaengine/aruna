@@ -10,11 +10,11 @@ use aruna_core::document::DocumentOutboxEvent;
 use aruna_core::document::DocumentTarget;
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE};
+use aruna_core::keyspaces::AUTH_KEYSPACE;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::storage_entries::{
-    conflict_write_entries, reducer_state_entry, reducer_state_key, stale_conflict_deletes,
+    conflict_write_entries, reducer_state_entry, stale_conflict_deletes,
 };
 use aruna_core::structs::identity::auth::{Actor, Role};
 use aruna_core::structs::identity::realm::RealmAuthorizationDocument;
@@ -105,14 +105,9 @@ impl Operation for ClaimInitialOperation {
     }
 
     fn first(&mut self) -> ClaimTurn {
-        let target = AdminDocumentTarget::Realm {
-            realm_id: self.input.actor.realm_id,
-        };
-        let auth_key = ByteView::from(*self.input.actor.realm_id.as_bytes());
-        Ok(Next::Call(IoCall::Read(vec![
-            (AUTH_KEYSPACE, auth_key),
-            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
-        ])))
+        Ok(Next::Call(crate::realm::authorization_reads(
+            self.input.actor.realm_id,
+        )))
     }
 
     fn next(&mut self, result: IoResult) -> ClaimTurn {
@@ -128,7 +123,7 @@ impl ClaimInitialOperation {
     pub fn new(input: ClaimInitialInput) -> Self {
         Self {
             input,
-            write: WriteStage::default(),
+            write: WriteStage::with_clocks(),
             claimed: None,
         }
     }
@@ -217,7 +212,7 @@ impl ClaimInitialOperation {
                 self.input.actor.node_id,
                 document_target.clone(),
                 Vec::new(),
-                DocumentOutboxEvent::admin(event.clone()),
+                DocumentOutboxEvent::known_admin(event.clone(), &self.write.known_clocks),
                 // No realm config in reach here; the stage-2 topic flip resolves
                 // the real ref for this target.
                 aruna_core::structs::placement::record::PlacementRef::NIL,
@@ -530,7 +525,8 @@ mod tests {
         });
         assert_eq!(operation.transaction(), TransactionMode::Write);
         operation.first().unwrap();
-        let read = IoResult::Values(vec![Some(auth_doc.to_bytes(&actor).unwrap().into()), None]);
+        let document = Some(auth_doc.to_bytes(&actor).unwrap().into());
+        let read = IoResult::Values(vec![document, None, None]);
         assert!(matches!(
             operation.next(read),
             Ok(Next::Call(IoCall::Write(_)))

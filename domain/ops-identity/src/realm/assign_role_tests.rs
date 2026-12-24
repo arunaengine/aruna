@@ -240,10 +240,11 @@ fn writes_assignment_atomically() {
     let target = AdminDocumentTarget::Realm { realm_id };
     let mut operation = RoleWrite::new(input);
 
-    assert!(matches!(operation.first(), Ok(Next::Call(IoCall::Read(reads))) if reads.len() == 2));
+    assert!(matches!(operation.first(), Ok(Next::Call(IoCall::Read(reads))) if reads.len() == 3));
     let turn = operation.next(IoResult::Values(vec![
         Some(auth_doc.to_bytes(&actor).unwrap().into()),
         Some(postcard::to_allocvec(&previous_state).unwrap().into()),
+        None,
     ]));
     let (updated_auth_doc, reducer_state, outbox_records) = match turn {
         Ok(Next::Call(IoCall::Write(writes))) => {

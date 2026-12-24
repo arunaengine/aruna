@@ -489,6 +489,16 @@ pub enum AdminDocumentTarget {
     },
 }
 
+impl AdminDocumentTarget {
+    /// Whether other documents decide about a change of this one, so that it names their clocks.
+    pub fn names_clocks(&self) -> bool {
+        match self {
+            Self::Group { .. } | Self::Realm { .. } | Self::User { .. } => true,
+            Self::RealmConfig { .. } | Self::Distribution { .. } => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminRoleDefinition {
     pub role_id: RoleId,

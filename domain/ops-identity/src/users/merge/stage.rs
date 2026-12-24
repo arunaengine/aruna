@@ -4,7 +4,7 @@
 
 use super::MergeError;
 use aruna_core::admin_documents::{
-    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget, KnownClocks,
 };
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::ConversionError;
@@ -159,6 +159,8 @@ pub(super) struct Batch {
     pub(super) writes: Vec<(KeySpace, Key, Value)>,
     pub(super) deletes: Vec<(KeySpace, Key)>,
     pub(super) fence: WriteFence,
+    /// What this node knew of the realm before the merge.
+    pub(super) known_clocks: KnownClocks,
 }
 
 impl Batch {
@@ -178,12 +180,17 @@ impl Batch {
         ));
         let generation = self.fence.generation(&realm_id, &placement);
         for event in &change.events {
+            let event_id = event.event_id;
+            let event = match event.target.names_clocks() {
+                true => DocumentOutboxEvent::known_admin(event.clone(), &self.known_clocks),
+                false => DocumentOutboxEvent::admin(event.clone()),
+            };
             let record = new_identified_record(
-                event.event_id,
+                event_id,
                 node_id,
                 document.clone(),
                 Vec::new(),
-                DocumentOutboxEvent::admin(event.clone()),
+                event,
                 placement,
                 false,
             )
