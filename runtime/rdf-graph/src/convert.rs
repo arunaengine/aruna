@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::entity_patch::craqle_patch_request;
+use aruna_core::entity_patch::{craqle_patch_request, normalize_entity_id};
 use aruna_core::id::NodeId;
 use aruna_core::metadata::{
     MetadataBatch, MetadataBatchSource, MetadataCrateRequest, MetadataDot, MetadataError,
@@ -239,7 +239,7 @@ pub(crate) fn plan_batch(
             MetadataBatchSource::RemoveDataEntity { id } => {
                 let request = RemoveEntityRequest {
                     graph: graph.clone(),
-                    entity_id: id.clone(),
+                    entity_id: normalize_entity_id(id),
                 };
                 node.plan_remove_data(auth, &request)
             }

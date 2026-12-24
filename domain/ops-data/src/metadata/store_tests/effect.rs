@@ -187,7 +187,8 @@ async fn merges_converge() {
 
 #[tokio::test]
 async fn patch_reads_words() {
-    // An entity sent alone gives the data it gives inside a full crate of the same version.
+    // An entity sent alone gives the data it gives inside a full crate of the same version, and
+    // the id that was sent removes it again.
     let cases = [
         ("1.2", ROCRATE_12, "./flow.cwl"),
         ("1.3", ROCRATE_13, "wfdesc:flow/1"),
@@ -250,6 +251,20 @@ async fn patch_reads_words() {
             expected,
             "{version}"
         );
+
+        let plan = MetadataEffect::PlanBatch {
+            graph_iri: graph_iri.clone(),
+            actor: [2u8; 32],
+            counter: 2,
+            source: MetadataBatchSource::RemoveDataEntity { id: id.to_string() },
+        };
+        let event = send_metadata_effect(&handle, plan).await;
+        let Event::Metadata(MetadataEvent::BatchPlanned { batch, .. }) = event else {
+            panic!("expected a planned removal, got {event:?}");
+        };
+        assert!(merge_into(&handle, &graph_iri, &batch).await);
+        let state = graph_state(&handle, &graph_iri).await;
+        assert!(state.iter().all(|(held, ..)| !held.contains("flow")));
     }
 }
 

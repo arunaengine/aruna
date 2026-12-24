@@ -356,7 +356,8 @@ fn normalize_term(term: &str) -> String {
     normalize_property(term)
 }
 
-fn normalize_entity_id(id: &str) -> String {
+/// The id under which an entity sent as `id` is stored.
+pub fn normalize_entity_id(id: &str) -> String {
     // A full crate expands a known prefix also when a path follows, as in `prov:a/b`.
     if let Some((_, local)) = id.split_once(':')
         && !local.starts_with("//")
