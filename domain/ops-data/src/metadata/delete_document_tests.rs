@@ -262,6 +262,8 @@ fn delete_covers_record() {
     };
     let deleted = (change.current.generation, change.current.event_id);
     assert!(deleted > (stored.updated_at_ms, stored.last_event_id));
+    let id_ms = change.current.event_id.timestamp_ms();
+    assert_eq!(id_ms, stored.updated_at_ms + 1);
 }
 
 // Every record of a document rides the bucket its create stamped, so the lifecycle
