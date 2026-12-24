@@ -8,7 +8,7 @@ mod support;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use aruna_core::query::{FileCompression, FileFormat, IcebergInput, QueryError, QueryOutput};
 use aruna_query::job::{
@@ -337,4 +337,47 @@ async fn ingest_without_sort() {
     let output = Arc::new(InMemory::new());
     let written = run_job(&spec, inputs, output.clone()).await.unwrap();
     assert_eq!(ids(output.as_ref(), &written[0].path).await, [3, 1, 2]);
+}
+
+#[tokio::test]
+async fn ingest_keeps_text() {
+    // Digits ingested into a text column keep their zeros; a number column still gets numbers.
+    // The first column has no name, for which an upload would say `col_1`.
+    let inputs = Arc::new(InMemory::new());
+    inputs
+        .put(&Path::from("query/f0"), ",col_1,id\n0,00123,07\n".into())
+        .await
+        .unwrap();
+    let schema = serde_json::json!({ "type": "struct", "schema-id": 0, "fields": [
+        { "id": 1, "name": "id", "required": false, "type": "long" },
+        { "id": 2, "name": "col_1", "required": false, "type": "string" }
+    ]});
+    let spec = JobSpec {
+        protocol: JOB_PROTOCOL,
+        inputs: vec![input(0, 1, "v1")],
+        task: JobTask::Ingest {
+            source: JobTable {
+                alias: "incoming".to_string(),
+                source: JobSource::Files {
+                    indexes: vec![0],
+                    format: FileFormat::Csv,
+                    compression: FileCompression::None,
+                },
+            },
+            sort_by: Vec::new(),
+            lookup: Vec::new(),
+            target_bytes: 256 << 20,
+            schema: Some(schema.to_string()),
+        },
+    };
+    let output = Arc::new(InMemory::new());
+    let written = run_job(&spec, inputs, output.clone()).await.unwrap();
+    let path = written[0].path.as_str();
+    assert_eq!(ids(output.as_ref(), path).await, [7]);
+    let bytes = output.get(&Path::from(path)).await.unwrap().bytes().await;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes.unwrap()).unwrap();
+    let batch = reader.build().unwrap().next().unwrap().unwrap();
+    let barcode = batch.column_by_name("col_1").unwrap();
+    let barcode = barcode.as_any().downcast_ref::<StringArray>().unwrap();
+    assert_eq!(barcode.value(0), "00123");
 }
