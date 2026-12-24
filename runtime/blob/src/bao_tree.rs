@@ -20,6 +20,12 @@ use tokio::io::{
 use tokio::time::timeout;
 use tracing::debug;
 
+/// Bytes a transfer reads from its backend at once. Blocks on the wire are smaller, and one
+/// request for each would be slow.
+pub const STORAGE_STEP: usize = 64 << 20;
+/// The same for a read a person waits for: the line is quiet while the backend answers.
+pub const SERVE_STEP: usize = 16 << 20;
+
 fn idle_timeout_error(action: &'static str, timeout: Duration) -> io::Error {
     io::Error::new(
         io::ErrorKind::TimedOut,
@@ -329,11 +335,12 @@ impl AsyncSliceWriter for OpenDalWriter {
 impl OpenDalWriter {
     pub async fn new(
         operator: &Operator,
-        storage_path: &str,
+        (storage_path, chunk): (&str, usize),
         idle_timeout: Duration,
         control_timeout: Duration,
     ) -> Result<Self, BlobLibError> {
-        let writer = timeout(control_timeout, operator.writer(storage_path))
+        let writer = operator.writer_with(storage_path).chunk(chunk);
+        let writer = timeout(control_timeout, writer.into_future())
             .await
             .map_err(|_| {
                 BlobLibError::IoError(io::Error::new(
@@ -463,6 +470,51 @@ impl AsyncSliceReader for OpenDalReader {
     }
 }
 
+/// Reads `source` up to `end` in steps of `size` bytes and answers single blocks from them.
+pub struct StepReader<R> {
+    source: R,
+    end: u64,
+    size: usize,
+    start: u64,
+    step: Bytes,
+}
+
+impl<R> StepReader<R> {
+    pub fn new(source: R, end: u64, size: usize) -> Self {
+        Self {
+            source,
+            end,
+            size,
+            start: 0,
+            step: Bytes::new(),
+        }
+    }
+}
+
+impl<R: AsyncSliceReader> AsyncSliceReader for StepReader<R> {
+    async fn read_at(&mut self, offset: u64, len: usize) -> io::Result<Bytes> {
+        self.read_exact_at(offset, len).await
+    }
+
+    async fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Bytes> {
+        let held = self.start + self.step.len() as u64;
+        if offset < self.start || offset + len as u64 > held {
+            let left = self.end.saturating_sub(offset).min(self.size as u64);
+            self.step = Bytes::new();
+            self.step = (self.source)
+                .read_exact_at(offset, len.max(left as usize))
+                .await?;
+            self.start = offset;
+        }
+        let at = (offset - self.start) as usize;
+        Ok(self.step.slice(at..at + len))
+    }
+
+    async fn size(&mut self) -> io::Result<u64> {
+        self.source.size().await
+    }
+}
+
 /// Random-access reader over one regular file. A device serves its own
 /// observations from the owner's filesystem, so the bao encoder needs a reader
 /// that is not backed by the blob store at all.
@@ -528,11 +580,42 @@ impl OpenDalReader {
 
 #[cfg(test)]
 mod tests {
-    use super::{BaoReadWriter, OpenDalWriter, RangeWriter, idle_timeout_error, with_idle_timeout};
-    use iroh_io::AsyncSliceWriter;
+    use super::{
+        BaoReadWriter, OpenDalWriter, RangeWriter, StepReader, idle_timeout_error,
+        with_idle_timeout,
+    };
+    use bytes::Bytes;
+    use iroh_io::{AsyncSliceReader, AsyncSliceWriter};
     use std::io;
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
+
+    /// Notes each read that reaches its bytes.
+    struct NotedReader(Bytes, Vec<(u64, usize)>);
+
+    impl AsyncSliceReader for NotedReader {
+        async fn read_at(&mut self, offset: u64, len: usize) -> io::Result<Bytes> {
+            self.1.push((offset, len));
+            self.0.read_at(offset, len).await
+        }
+
+        async fn size(&mut self) -> io::Result<u64> {
+            self.0.size().await
+        }
+    }
+
+    // Small blocks share one read of the source, and it stops at the end asked for.
+    #[tokio::test]
+    async fn blocks_share_reads() {
+        let data = Bytes::from_iter(0..100u8);
+        let mut source = NotedReader(data.clone(), Vec::new());
+        let mut reader = StepReader::new(&mut source, 60, 50);
+        for block in [0..20, 20..40, 40..80, 0..10] {
+            let read = reader.read_exact_at(block.start as u64, block.len()).await;
+            assert_eq!(read.unwrap(), data.slice(block));
+        }
+        assert_eq!(source.1, [(0, 50), (40, 40), (0, 50)]);
+    }
 
     // Verified chunks cover more than the range; only the range is passed on, in order.
     #[tokio::test]
@@ -637,7 +720,7 @@ mod tests {
         .unwrap();
         let mut writer = OpenDalWriter::new(
             &operator,
-            "blob.bin",
+            ("blob.bin", 1024),
             Duration::from_secs(30),
             Duration::from_secs(30),
         )
@@ -664,7 +747,7 @@ mod tests {
         .unwrap();
         let mut writer = OpenDalWriter::new(
             &operator,
-            "blob.bin",
+            ("blob.bin", 1024),
             Duration::from_secs(30),
             Duration::from_secs(30),
         )

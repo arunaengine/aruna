@@ -9,7 +9,7 @@ use aruna_core::structs::execution::job::identity::JobState;
 use aruna_core::structs::execution::job::input::{
     ExecutionSpec, InputSelection, InputSource, JobPayload, OutputDestination,
 };
-use aruna_core::structs::execution::job::local::{JobRecord, JobResultPayload};
+use aruna_core::structs::execution::job::local::{JobErrorKind, JobRecord, JobResultPayload};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_ops_work::jobs::lifecycle::report::FamilyReport;
@@ -259,9 +259,9 @@ pub(super) fn project_task(
     }
 }
 
-/// Map an internal job state onto its TES external state. `Failed` splits on
-/// evidence: a non-zero container exit is an executor error; post-processing and
-/// evidence-free failures are system errors. `Indeterminate` maps to TES `UNKNOWN`.
+/// Map an internal job state onto its TES external state. `Failed` splits on evidence: a
+/// non-zero exit, or a permanent error without an exit code, is an executor error; all else is
+/// a system error, post-processing included. `Indeterminate` maps to TES `UNKNOWN`.
 pub(super) fn tes_state(record: &JobRecord) -> TesState {
     if record.cancel_requested && !record.state.is_terminal() {
         return TesState::Canceling;
@@ -274,13 +274,19 @@ pub(super) fn tes_state(record: &JobRecord) -> TesState {
         JobState::AwaitingKey => TesState::Paused,
         JobState::Indeterminate => TesState::Unknown,
         JobState::Succeeded => TesState::Complete,
-        JobState::Failed => match &record.result {
-            Some(JobResultPayload::Execution {
-                exit_code: Some(code),
-                ..
-            }) if *code != 0 => TesState::ExecutorError,
-            _ => TesState::SystemError,
-        },
+        JobState::Failed => {
+            let code = match &record.result {
+                Some(JobResultPayload::Execution { exit_code, .. }) => *exit_code,
+                _ => None,
+            };
+            let error = record.last_error.as_ref();
+            let permanent = error.is_some_and(|error| error.kind == JobErrorKind::Permanent);
+            match code {
+                Some(code) if code != 0 => TesState::ExecutorError,
+                None if permanent => TesState::ExecutorError,
+                _ => TesState::SystemError,
+            }
+        }
         JobState::Cancelled => TesState::Canceled,
         JobState::NotRun => TesState::SystemError,
     }

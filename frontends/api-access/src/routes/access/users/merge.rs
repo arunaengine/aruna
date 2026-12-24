@@ -110,6 +110,8 @@ that account. Both prove control; a matching email or name is never enough.
   `aruna-engine.org/merged.<ulid>`. Secondaries of the other account move to the primary too, so a
   secondary never points at another secondary.
 - The other account's sign-ins move to the primary: its next sign-in opens the primary.
+- Its linked logins of other realms move too. An account links one login per realm, so a login of
+  a realm the primary already has one of is unlinked and can be linked again.
 - Its group and realm roles move to the primary. A role is added only where it grants the primary
   more than its own roles; the primary never loses a role. A deny of the other account that
   overlaps a moved grant moves with it, and one that would also cut the primary's own access
@@ -133,6 +135,12 @@ that account. Both prove control; a matching email or name is never enough.
   `POST /access/users/me/keys`. The merge then accepts the other account's vault when every saved
   payload of it is also a current payload of the caller's vault; otherwise it answers 409, code
   `vault_present`. The copy left on the other account stays sealed and unreachable.
+- Named secrets of the other account (`/access/users/me/secrets`) do not move. While it still
+  holds one, the merge answers 409, code `secrets_present`: first store a copy of each in the
+  caller's account, then delete the originals in the other account, the one to be merged.
+- Sealed key copies of encrypted buckets stay with the other account. The copied vault opens them
+  for the primary once it is a key holder itself, by a moved group admin role or by a grant. The
+  creator right and the grants of the other account do not move.
 - Service accounts and deactivated accounts are never merged. At most 6 attempts per minute."#,
     request_body(
         content = MergeAccountRequest,
@@ -147,7 +155,7 @@ that account. Both prove control; a matching email or name is never enough.
         (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "A login is too old, the other token is invalid or of another realm, both name the same account, or an account is deactivated or a service account (code `merge_refused`)", body = ErrorResponse),
         (status = 404, description = "This node holds no record of one of the accounts", body = ErrorResponse),
-        (status = 409, description = "The other account holds a vault the caller's vault does not hold unchanged (code `vault_present`), or a role of it denies part of what it hands over and part of the caller's own access (code `role_conflict`, naming the role)", body = ErrorResponse),
+        (status = 409, description = "The other account holds a vault the caller's vault does not hold unchanged (code `vault_present`), or still holds named secrets (code `secrets_present`), or a role of it denies part of what it hands over and part of the caller's own access (code `role_conflict`, naming the role)", body = ErrorResponse),
         (status = 502, description = "The call was passed on but its answer was lost, so it may have been applied (code `relay_failed`)", body = ErrorResponse),
         (status = 503, description = "Storage or the vault holders were unavailable, or a document moved during the merge; retry. Code `not_coordinator` when the call reached a node that does not run merges, `no_management_node` when it could not be passed on", body = ErrorResponse)
     ),

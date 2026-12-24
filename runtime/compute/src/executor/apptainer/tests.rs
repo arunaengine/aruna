@@ -4,6 +4,7 @@
 
 use super::*;
 use aruna_core::compute::{AttemptRef, NOBODY, TaskInput};
+use aruna_core::structs::execution::job::family::EffectiveResources;
 use tempfile::tempdir;
 
 #[tokio::test]
@@ -307,6 +308,27 @@ fn test_backend(root: &Path) -> ApptainerBackend {
         ..Default::default()
     })
     .unwrap()
+}
+
+#[test]
+fn offers_no_disk() {
+    // The backend refuses every task with a disk size, so its offer must not take one.
+    let root = tempdir().unwrap();
+    let limits = test_backend(root.path()).capabilities().limits;
+    assert!(limits.fits(&disk_request(0)));
+    assert!(!limits.fits(&disk_request(1)));
+}
+
+/// A request for one core and `disk_bytes` of disk.
+pub(super) fn disk_request(disk_bytes: u64) -> EffectiveResources {
+    EffectiveResources {
+        cpu_cores: 1,
+        ram_bytes: 1,
+        disk_bytes,
+        max_walltime_ms: 1,
+        preemptible: false,
+        gpus: 0,
+    }
 }
 
 fn live_record() -> ProcessRecord {

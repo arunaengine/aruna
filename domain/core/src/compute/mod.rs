@@ -232,6 +232,17 @@ pub struct ExecutionTargetId {
     pub executor_kind: String,
 }
 
+/// Whether `image` names its content by a sha256 digest instead of a movable tag.
+pub fn digest_pinned(image: &str) -> bool {
+    image
+        .rsplit_once("@sha256:")
+        .is_some_and(|(repository, digest)| {
+            !repository.is_empty()
+                && digest.len() == 64
+                && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
 /// Static ceilings of one backend. These are hard eligibility limits: a request
 /// that cannot fit is not schedulable here. `None` means unmeasured, so it never
 /// filters a backend out.

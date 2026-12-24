@@ -83,6 +83,8 @@ async fn install_group_docs(
     drive(install, context).await.unwrap()
 }
 
+use aruna_core::events::MetadataAnswer;
+use aruna_core::metadata::protocol::encode_message;
 use aruna_core::structs::identity::realm::{RealmNodeKind, TokenRevocation};
 use ulid::Ulid;
 
@@ -177,6 +179,41 @@ fn ignores_forged_origins() {
     // A copy is stored under the trimmed clock, so nothing forged is kept.
     let accepted = answer(&[1, 2], &[(1, 4), (7, u64::MAX)]);
     assert_eq!(accepted.clock, clock(&[(1, 4)]));
+}
+
+// A merge between the two reads of a realm node pairs the new owner's configuration with the old
+// owner's profile. The device installs neither and asks again at its next fetch.
+#[test]
+fn refuses_foreign_profile() {
+    let [old, new] = [1, 2].map(|seed: u128| UserId::local(Ulid::from(seed), realm()));
+    let mut config = config(&[2]);
+    config.ensure_node(node(1), RealmNodeKind::User { owner: new });
+    let profile = User {
+        user_id: old,
+        name: "Merged Account".to_string(),
+        subject_ids: Vec::new(),
+        alias_user_ids: Default::default(),
+        attributes: Default::default(),
+    };
+    let mut documents = answer(&[2], &[]).documents;
+    documents.realm_config = config.to_bytes(&owner_actor()).unwrap();
+    documents.owner = Some(profile.to_bytes(&owner_actor()).unwrap());
+    let message = MetadataTransportMessage::FetchedRealmDocuments {
+        result: Ok(documents),
+    };
+    let answer = MetadataAnswer {
+        peer: node(2),
+        elapsed: Duration::ZERO,
+        result: Ok(encode_message(&message).unwrap()),
+    };
+    let event = Event::Net(NetEvent::MetadataAnswer(Box::new(answer)));
+
+    let ids = Some((node(1), realm()));
+    let mut fetch = fetch_from_peers(ids, old, vec![node(2)], Duration::from_secs(1));
+    fetch.first().unwrap();
+    fetch.next(IoResult::Values(vec![None])).unwrap();
+    let turn = fetch.next(IoResult::Event(Box::new(event)));
+    assert_eq!(turn, Ok(Next::Done(false)));
 }
 
 // One refusal round proves nothing, two report removal, and a working fetch clears it.

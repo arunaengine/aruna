@@ -415,6 +415,19 @@ fn pins_restricted_previews() {
     }
 }
 
+// Slurm takes only an image named by its digest, so steps that differ in this alone are previewed
+// one by one.
+#[test]
+fn previews_each_image() {
+    let reads = pin("reads", 1, node(2));
+    let mut pinned = task(2, "call", &[&reads]);
+    pinned["task"]["image"] = json!(format!("tool@sha256:{}", "a".repeat(64)));
+    let graph = json!({"nodes": [task(1, "align", &[&reads]), pinned], "edges": []});
+    let mut planning = operation(vec![reads]);
+    planning.simulated(&graph, &[]).unwrap();
+    assert_eq!(planning.previews.len(), 1, "the second image waits");
+}
+
 // Vault secret bindings propagate onto preview specs and keys, and fall back to runtime placement
 // when simulation cannot identify per-task secret bindings.
 #[test]

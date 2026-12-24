@@ -3,13 +3,18 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use aruna_core::query::{ColumnInfo, QueryError, QueryOutput, ResultFormat};
-use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::array::{Array, RecordBatch};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
+use datafusion::arrow::error::ArrowError;
+use datafusion::arrow::json::writer::{LineDelimited, NullableEncoder};
+use datafusion::arrow::json::{Encoder, EncoderFactory, EncoderOptions, WriterBuilder};
+use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::prelude::DataFrame;
 use futures::StreamExt;
 
@@ -104,9 +109,17 @@ pub(crate) fn columns(schema: &Schema) -> Vec<ColumnInfo> {
 
 /// One JSON object per row of `batch`.
 pub(crate) fn json_lines(batch: &RecordBatch) -> Result<Vec<Vec<u8>>, QueryError> {
+    let named = distinct_names(&batch.schema())
+        .map(|schema| RecordBatch::try_new(schema, batch.columns().to_vec()))
+        .transpose()
+        .map_err(failed)?;
     let mut buffer = Vec::new();
-    let mut writer = datafusion::arrow::json::LineDelimitedWriter::new(&mut buffer);
-    writer.write(batch).map_err(failed)?;
+    let mut writer = WriterBuilder::new()
+        .with_encoder_factory(Arc::new(DecimalEncoders))
+        .build::<_, LineDelimited>(&mut buffer);
+    writer
+        .write(named.as_ref().unwrap_or(batch))
+        .map_err(failed)?;
     writer.finish().map_err(failed)?;
     drop(writer);
     Ok((buffer.split(|byte| *byte == b'\n'))
@@ -134,7 +147,8 @@ pub(crate) fn encode_all(
 /// that would not, so the node knows the whole answer before it sends a header.
 pub(crate) async fn inline(frame: DataFrame, format: ResultFormat, cap: u64) -> WorkerReply {
     let schema = Arc::new(frame.schema().as_arrow().clone());
-    let columns = columns(&schema);
+    let named = (format == ResultFormat::Json).then(|| distinct_names(&schema));
+    let columns = columns(named.flatten().as_ref().unwrap_or(&schema));
     let mut fit = InlineFit::new(format, &schema, cap)?;
     let mut stream = frame.execute_stream().await.map_err(failed)?;
     while let Some(batch) = stream.next().await {
@@ -151,6 +165,63 @@ pub(crate) async fn inline(frame: DataFrame, format: ResultFormat, cap: u64) -> 
         row_count,
         truncated,
     })
+}
+
+/// `schema` with a free suffix on repeated names, when there are any: a JSON object keeps only
+/// one value per name.
+fn distinct_names(schema: &Schema) -> Option<SchemaRef> {
+    let names = schema.fields().iter().map(|field| field.name().clone());
+    let mut taken: HashSet<_> = names.clone().collect();
+    let repeated = taken.len() < names.len();
+    let mut seen = HashSet::new();
+    let names = names.map(|name| {
+        if seen.insert(name.clone()) {
+            return name;
+        }
+        let mut free = (2..).map(|number| format!("{name}_{number}"));
+        free.find(|free| taken.insert(free.clone())).unwrap_or(name)
+    });
+    repeated.then(|| crate::import::renamed(schema, names.collect()))
+}
+
+/// Has decimals written by `DecimalEncoder`, also those inside lists and structs.
+#[derive(Debug)]
+struct DecimalEncoders;
+
+impl EncoderFactory for DecimalEncoders {
+    fn make_default_encoder<'a>(
+        &self,
+        _field: &'a FieldRef,
+        array: &'a dyn Array,
+        _options: &'a EncoderOptions,
+    ) -> Result<Option<NullableEncoder<'a>>, ArrowError> {
+        if !array.data_type().is_decimal() {
+            return Ok(None);
+        }
+        let numbers = ArrayFormatter::try_new(array, &FormatOptions::new())?;
+        let encoder = Box::new(DecimalEncoder(numbers));
+        Ok(Some(NullableEncoder::new(encoder, array.nulls().cloned())))
+    }
+}
+
+/// Writes a decimal as a number, or as text when it has more digits than a 64-bit float keeps:
+/// readers of JSON parse a number into such a float and would change its last digits.
+struct DecimalEncoder<'a>(ArrayFormatter<'a>);
+
+impl Encoder for DecimalEncoder<'_> {
+    fn encode(&mut self, index: usize, out: &mut Vec<u8>) {
+        let number = self.0.value(index).to_string();
+        // Zeros that pad a fraction are left out; every other digit can make a parser round.
+        let short = match number.contains('.') {
+            true => number.trim_end_matches('0').trim_end_matches('.'),
+            false => &number,
+        };
+        let digits = short.trim_start_matches(['-', '0']).bytes();
+        match digits.filter(u8::is_ascii_digit).count() > f64::DIGITS as usize {
+            true => out.extend(format!("\"{number}\"").into_bytes()),
+            false => out.extend(short.bytes()),
+        }
+    }
 }
 
 /// The bytes a format writer produced since they were last taken.

@@ -43,7 +43,9 @@ use registry::BackendRegistry;
 #[cfg(test)]
 mod tests;
 
-pub const BAO_BLOCK_SIZE: BlockSize = BlockSize::from_chunk_log(16); // 2^16 bytes
+/// 1 MiB. A reader gets a file block by block, and on a slow line an S3 answer that waits for a
+/// larger block is cut as idle.
+pub const BAO_BLOCK_SIZE: BlockSize = BlockSize::from_chunk_log(10);
 
 type SharedBiStream = Arc<Mutex<BiStream>>;
 

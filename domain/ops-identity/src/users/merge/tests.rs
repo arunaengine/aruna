@@ -12,8 +12,10 @@ use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTa
 use aruna_core::events::{Event, SubOperationEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, ONBOARDING_KEYSPACE, SUBJECT_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    AUTH_KEYSPACE, FEDERATION_KEYSPACE, ONBOARDING_KEYSPACE, SUBJECT_INDEX_KEYSPACE,
+    SYNC_OUTBOX_KEYSPACE,
 };
+use aruna_core::link::alias_claims_key;
 use aruna_core::operation::Operation;
 use aruna_core::reducer::AdminDocumentState;
 use aruna_core::storage_entries::reducer_state_entry;
@@ -421,7 +423,18 @@ fn cut_off(operation: &mut MergeUsersOperation, realm: Option<Value>) -> Turn {
     if operation.state != MergeState::RecheckVault {
         return turn;
     }
-    operation.next(vault(Ok(Vec::new())))
+    operation.next(vault(Ok(Vec::new()))).unwrap();
+    no_secrets(operation)
+}
+
+/// Answers the read of the merged account's named secrets with none.
+fn no_secrets(operation: &mut MergeUsersOperation) -> Turn {
+    assert_eq!(operation.state, MergeState::CheckSecrets);
+    operation.next(read(vec![None])).unwrap();
+    operation.next(IoResult::Page {
+        rows: Vec::new(),
+        next: None,
+    })
 }
 
 /// Answers the cutoff only, up to the vault read that follows it.
@@ -475,6 +488,8 @@ fn late_save_refused() {
     let mut operation = staged(checked.vault);
     let unchanged = operation.next(vault(Ok(vec![[1u8; 32]])));
     assert!(matches!(unchanged, Ok(Next::Call(IoCall::Read(_)))));
+    let clean = no_secrets(&mut operation);
+    assert!(matches!(clean, Ok(Next::Call(IoCall::Read(_)))));
     assert_eq!(operation.state, MergeState::ReadDocuments);
 }
 
@@ -583,12 +598,18 @@ fn repeat_cuts_off() {
     assert_eq!(outcome.subjects, 0);
 }
 
-/// Drives a full merge: B holds a subject, a group role, a device and a secondary of its own.
+/// Drives a full merge: B holds a subject, a group role, a device, a secondary of its own and
+/// linked logins of two realms, one of which A has a login of already.
 #[test]
 fn merge_moves_everything() {
     let (a, b, c) = (id(1), id(2), id(3));
-    let survivor = user(1, &["subject-a"]);
+    let foreign =
+        |seed: u8, realm: u8| UserId::new(Ulid::from_bytes([seed; 16]), RealmId([realm; 32]));
+    let (moved, own, freed) = (foreign(1, 1), foreign(3, 2), foreign(2, 2));
+    let mut survivor = user(1, &["subject-a"]);
+    survivor.alias_user_ids.insert(own);
     let mut merged = user(2, &["subject-b"]);
+    merged.alias_user_ids.extend([moved, freed]);
     merged
         .attributes
         .insert("orcid".to_string(), "0000-0002-1825-0097".to_string());
@@ -649,7 +670,9 @@ fn merge_moves_everything() {
             next: None,
         })
         .unwrap();
-    // Group state, the secondary's row, state and revision, then the subject's claims and index.
+    // Group state, the secondary's row, state and revision, then the subject's claims and index
+    // and the claims of each linked login.
+    let linked: Value = postcard::to_allocvec(&BTreeSet::from([b])).unwrap().into();
     let staged = operation.next(read(vec![
         None,
         bytes(&secondary),
@@ -657,6 +680,8 @@ fn merge_moves_everything() {
         None,
         None,
         Some(subject_index_value(b)),
+        Some(linked.clone()),
+        Some(linked),
     ]));
     let rows = writes(&staged);
     // The merge moves the devices and touches no enrollment secret.
@@ -689,6 +714,17 @@ fn merge_moves_everything() {
         written(&rows, SUBJECT_INDEX_KEYSPACE, b"subject-b"),
         &subject_index_value(a)
     );
+    // A linked login opens A from now on; one of a realm A has a login of is free again.
+    assert_eq!(a_after.alias_user_ids, HashSet::from([moved, own]));
+    assert!(b_after.alias_user_ids.is_empty());
+    let claims = written(&rows, FEDERATION_KEYSPACE, &alias_claims_key(&moved));
+    let claims: BTreeSet<UserId> = postcard::from_bytes(claims).unwrap();
+    assert_eq!(claims, BTreeSet::from([a]));
+    let freed = (
+        FEDERATION_KEYSPACE,
+        ByteView::from(alias_claims_key(&freed)),
+    );
+    assert!(operation.batch.deletes.contains(&freed));
 
     let group_target = DocumentTarget::GroupAuthorization { group_id };
     let group_after = GroupAuthorizationDocument::from_bytes(written(

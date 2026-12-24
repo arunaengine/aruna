@@ -943,6 +943,15 @@ fn maps_states() {
         output_digest: None,
     });
     assert_eq!(tes_state(&record), TesState::ExecutorError);
+    // A job that broke its limits has no exit code, and its error is permanent.
+    record.last_error = Some(JobError::permanent("backend failure: oom-killed"));
+    if let Some(JobResultPayload::Execution { exit_code, .. }) = &mut record.result {
+        *exit_code = None;
+    }
+    assert_eq!(tes_state(&record), TesState::ExecutorError);
+    record.last_error = Some(JobError::retryable("node lost"));
+    assert_eq!(tes_state(&record), TesState::SystemError);
+    record.last_error = Some(JobError::permanent("output copy failed"));
     if let Some(JobResultPayload::Execution { exit_code, .. }) = &mut record.result {
         *exit_code = Some(0);
     }

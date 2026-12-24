@@ -4,9 +4,9 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::encryption::{
-    EncryptionStatus, RecoveryView, UnlockView, blob_refusal, change_bucket, current_status,
-    holder_report, is_holder, key_refusal, not_encrypted, read_snapshot, refused, settings_refusal,
-    unlock_view,
+    EncryptionStatus, RecoveryView, UnlockView, blob_refusal, change_bucket, copy_owners,
+    current_status, holder_report, is_holder, key_refusal, not_encrypted, read_snapshot, refused,
+    settings_refusal, unlock_view,
 };
 use super::super::routing::ensure_group_admin;
 use crate::auth::UnrestrictedAuth;
@@ -156,6 +156,8 @@ pub struct CopiesQuery {
 pub struct CopyView {
     pub bucket_id: String,
     pub generation: u64,
+    /// The account the copy is sealed to: the caller, or an account merged into the caller's.
+    pub user_id: String,
     /// The key directory record the copy is sealed to.
     pub key_record: String,
     /// The vault slot of that user key.
@@ -622,15 +624,16 @@ pub async fn remove_holder(
 **Authentication**: realm bearer token without path restrictions of a current key holder.
 
 **Behavior**
-- Only copies of the requested `generation`. A generation without a copy for the caller
-  returns an empty list.
-- The copies are sealed; only the caller's vault opens them."#,
+- Only copies of the requested `generation`, sealed to the caller or to an account merged into
+  the caller's. A generation without such a copy returns an empty list.
+- The copies are sealed; only the caller's vault opens them. The seal of a copy is bound to its
+  `user_id`, so open it with that id also when it is not the caller's own."#,
     params(
         ("bucket" = String, Path, description = "Bucket name as used on the S3 surface, without a leading slash"),
         CopiesQuery
     ),
     responses(
-        (status = 200, description = "The caller's copies", body = CopiesResponse, example = json!({ "copies": [{ "bucket_id": "01JAMXQ7B1D7Q8E7Q2F3R8Z9KC", "generation": 1, "key_record": "01JAMXT2V4W6X8Y0Z2A4B6C8DE", "key_id": "laptop", "enc": "qL3UuCZ0XkWbQZ2yZ8m1qL3UuCZ0XkWbQZ2yZ8m1qL0=", "ciphertext": "c2VhbGVkIGtleSBieXRlcw==", "created_at_ms": 1790000000000_u64 }] })),
+        (status = 200, description = "The caller's copies", body = CopiesResponse, example = json!({ "copies": [{ "bucket_id": "01JAMXQ7B1D7Q8E7Q2F3R8Z9KC", "generation": 1, "user_id": "01JAMXS1P3T9V6Q8W2Y4Z7B5CD@realm", "key_record": "01JAMXT2V4W6X8Y0Z2A4B6C8DE", "key_id": "laptop", "enc": "qL3UuCZ0XkWbQZ2yZ8m1qL3UuCZ0XkWbQZ2yZ8m1qL0=", "ciphertext": "c2VhbGVkIGtleSBieXRlcw==", "created_at_ms": 1790000000000_u64 }] })),
         (status = 403, description = "The caller holds no key of this bucket", body = ErrorResponse),
         (status = 404, description = "Bucket not found on this node", body = ErrorResponse)
     ),
@@ -643,13 +646,15 @@ pub async fn my_copies(
     Query(query): Query<CopiesQuery>,
 ) -> ServerResult<Json<CopiesResponse>> {
     let snapshot = holder_snapshot(&state, &auth, &bucket).await?;
+    let owners = copy_owners(&state, auth.user_id).await?;
     let copies = snapshot
         .copies
         .iter()
-        .filter(|copy| copy.user_id == auth.user_id && copy.key.generation == query.generation)
+        .filter(|copy| owners.contains(&copy.user_id) && copy.key.generation == query.generation)
         .map(|copy| CopyView {
             bucket_id: copy.key.bucket_id.to_string(),
             generation: copy.key.generation,
+            user_id: copy.user_id.to_string(),
             key_record: copy.key_record.to_string(),
             key_id: copy.key_id.clone(),
             enc: BASE64_STANDARD.encode(copy.enc),
