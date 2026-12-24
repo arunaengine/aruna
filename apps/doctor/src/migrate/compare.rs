@@ -1,20 +1,770 @@
-//! Compares the files that `check` wrote on the nodes of one realm.
+//! Compares the files that `check` wrote: those of the nodes of one realm with each other, and that
+//! of a node with the one from before its migration.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::check::{CHANGED_KEYSPACE, NO_DEFINITION, NO_FILE, NO_FOLDER, OPEN_CHANGES, row_hash};
 use crate::error::CliError;
 use crate::merge::refused;
 use aruna_core::placement::cover::ShardSet;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::placement::record::PlacementRef;
 use commonstorage::backup::BackupError;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
+use std::collections::BTreeMap;
+use std::fmt::{self, Display, Formatter};
 use std::fs::File;
-use std::io::{BufReader, Write};
+use std::io::{BufRead, BufReader, Lines, Write};
 use std::path::{Path, PathBuf};
+use ulid::Ulid;
 
-pub async fn compare_nodes(files: Vec<PathBuf>) -> Result<(), CliError> {
-    let files = files.len();
-    Err(refused(format!("this build cannot compare {files} files yet")).into())
+/// The facts that tell who can announce an entry.
+pub(super) const NEWEST: &str = "newest event";
+pub(super) const AUTHOR: &str = "author";
+/// The kinds that the realm settles as a whole, so that no holder announces them.
+const SETTLED: [&str; 2] = ["group", "user"];
+
+/// What the operator has to do before the migration if the nodes still move shards.
+const SETTLE_PLACEMENT: &str = "All nodes of the old release have to run until their placement \
+                                changes are finished or aborted and their settings are equal";
+
+/// One `compare` invocation.
+#[derive(Clone, Debug)]
+pub struct CompareRequest {
+    pub files: Vec<PathBuf>,
+    /// The new file for the shards whose holders differ.
+    pub shards: Option<PathBuf>,
+}
+
+pub async fn compare_nodes(request: CompareRequest) -> Result<(), CliError> {
+    let compare = move || -> Result<Comparison, BackupError> {
+        if let Some(shards) = &request.shards
+            && shards.try_exists()?
+        {
+            let shards = shards.display();
+            return Err(refused(format!("{shards} exists already; name a new file")));
+        }
+        let comparison = Comparison::read(&request.files)?;
+        if let Some(shards) = &request.shards {
+            comparison.open_shards()?.write(shards)?;
+        }
+        Ok(comparison)
+    };
+    let comparison = tokio::task::spawn_blocking(compare).await??;
+    print!("{comparison}");
+    match comparison.differences.len() {
+        0 => Ok(()),
+        found => Err(refused(format!("the answer is no, with {found} differences")).into()),
+    }
+}
+
+/// What the files have in common and what not, in words.
+pub(super) struct Comparison {
+    nodes: Vec<Node>,
+    /// What must not be.
+    pub(super) differences: Vec<String>,
+    /// What the migration or the settings of the realm explain.
+    pub(super) expected: Vec<String>,
+    /// What the operator has to know, though it changes no answer.
+    pub(super) notes: Vec<String>,
+    /// How many entries of each kind only one node has by design.
+    single: BTreeMap<String, u64>,
+    /// How many differences each kind has.
+    kinds: BTreeMap<String, u64>,
+    /// Whether some files were not checked.
+    is_partial: bool,
+    open: ShardSet,
+}
+
+/// One file as the comparison names it.
+struct Node {
+    name: String,
+    line: NodeLine,
+}
+
+impl Comparison {
+    pub(super) fn read(files: &[PathBuf]) -> Result<Self, BackupError> {
+        let mut files: Vec<NodeFile> =
+            (files.iter().map(|path| NodeFile::open(path))).collect::<Result<_, _>>()?;
+        let mut comparison = Self::new(&files)?;
+        // The files have the same order, so one entry of each is enough.
+        while let Some(name) = files.iter().filter_map(NodeFile::name).min() {
+            let entries: Vec<_> =
+                (files.iter_mut().map(|file| file.take(&name))).collect::<Result<_, _>>()?;
+            comparison.add(&name, &entries);
+        }
+        for number in 0..files.len() {
+            comparison.add_findings(number, &files);
+        }
+        Ok(comparison)
+    }
+
+    /// Refuses files that say nothing about each other.
+    fn new(files: &[NodeFile]) -> Result<Self, BackupError> {
+        let [first, _, ..] = files else {
+            return Err(refused("name at least two files to compare".to_string()));
+        };
+        for (number, file) in files.iter().enumerate() {
+            if file.line.realm != first.line.realm {
+                return Err(refused(format!(
+                    "{} and {} are of two realms",
+                    first.name, file.name
+                )));
+            }
+            let is_same = |other: &&NodeFile| {
+                (&other.line.node, other.line.form) == (&file.line.node, file.line.form)
+            };
+            if let Some(other) = files[..number].iter().find(is_same) {
+                return Err(refused(format!(
+                    "{} and {} are of the same node at the same time",
+                    other.name, file.name
+                )));
+            }
+        }
+        let nodes = files.iter().map(|file| Node {
+            name: file.name.clone(),
+            line: file.line.clone(),
+        });
+        let mut comparison = Self {
+            nodes: nodes.collect(),
+            differences: Vec::new(),
+            expected: Vec::new(),
+            notes: Vec::new(),
+            single: BTreeMap::new(),
+            kinds: BTreeMap::new(),
+            is_partial: false,
+            open: ShardSet::default(),
+        };
+        for form in [Form::Old, Form::New] {
+            let present = comparison.of_form(form);
+            if present.len() < 2 {
+                continue;
+            }
+            let nodes = |number: &usize| &comparison.nodes[*number].line;
+            let absent = first.line.realm_nodes.iter();
+            let absent = absent.filter(|id| !present.iter().any(|one| nodes(one).node == **id));
+            let absent: Vec<_> = absent.map(|id| short(id)).collect();
+            if !absent.is_empty() {
+                comparison.notes.push(format!(
+                    "the realm has nodes whose files {form} are not here: {}",
+                    absent.join(", ")
+                ));
+            }
+        }
+        Ok(comparison)
+    }
+
+    /// Compares what each file holds of the entry `name`.
+    fn add(&mut self, name: &EntryName, entries: &[Option<Entry>]) {
+        for new in self.of_form(Form::New) {
+            if let Some(old) = self.before(new) {
+                self.compare_times(name, entries, old, new);
+            }
+        }
+        for form in [Form::Old, Form::New] {
+            let present = self.of_form(form);
+            if present.len() > 1 {
+                self.compare_holders(name, entries, &present);
+            }
+        }
+    }
+
+    /// Compares an entry of one node before and after its migration.
+    fn compare_times(
+        &mut self,
+        name: &EntryName,
+        entries: &[Option<Entry>],
+        old: usize,
+        new: usize,
+    ) {
+        let node = self.nodes[new].name.clone();
+        let found = (&entries[old], &entries[new]);
+        if name.kind == CHANGED_KEYSPACE {
+            let rows = |entry: &Option<Entry>| {
+                let rows = entry.as_ref().and_then(|entry| entry.own.get("rows"));
+                rows.cloned().unwrap_or_else(|| "0".to_string())
+            };
+            let (before, after) = (rows(found.0), rows(found.1));
+            if before != after {
+                self.expected.push(format!(
+                    "{}: {before} rows before and {after} on {node}, as this release keeps them \
+                     in another form or not at all",
+                    name.id
+                ));
+            }
+            return;
+        }
+        // A node that lacked something gets it from another one.
+        let is_known = entries[new].as_ref().is_some_and(|new| {
+            let mut others = self.of_form(Form::Old).into_iter();
+            others.any(|other| {
+                (entries[other].as_ref()).is_some_and(|other| other.facts == new.facts)
+            }) && !new.facts.is_empty()
+        });
+        match found {
+            (Some(_), None) => self.differ(name, format!("is gone on {node}")),
+            (None, Some(_)) if is_known => {
+                let text =
+                    format!("{name}: new on {node}, which lacked it, and as on another node");
+                self.expected.push(text);
+            }
+            (None, Some(_)) => self.differ(name, format!("is new on {node} and in no old file")),
+            (Some(old), Some(new)) => {
+                let has_own = old.own == new.own;
+                if old.facts != new.facts && is_known {
+                    let text = format!("{name}: changed on {node}, and now as on another node");
+                    self.expected.push(text);
+                }
+                let names = ["before".to_string(), "after".to_string()];
+                let mut changes = Vec::new();
+                if old.facts != new.facts && !is_known {
+                    changes = tell_facts(&names, &[&old.facts, &new.facts]);
+                }
+                if !has_own {
+                    changes.extend(tell_facts(&names, &[&old.own, &new.own]));
+                }
+                if !changes.is_empty() {
+                    self.differ(name, format!("changed on {node}: {}", changes.join("; ")));
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Compares an entry on all nodes of `present` that have to hold it.
+    fn compare_holders(&mut self, name: &EntryName, entries: &[Option<Entry>], present: &[usize]) {
+        let Some(first) = present.iter().find_map(|node| entries[*node].as_ref()) else {
+            return;
+        };
+        let has_place = |node: &&usize| match &first.place {
+            Place::Everywhere => true,
+            Place::Shard(placement) => self.is_holder(**node, present, placement),
+            Place::Node => false,
+        };
+        let holders: Vec<usize> = present.iter().filter(has_place).copied().collect();
+        if first.place == Place::Node {
+            let number = present.iter().filter(|node| entries[**node].is_some());
+            *self.single.entry(name.kind.clone()).or_default() += number.count() as u64;
+            return;
+        }
+        let names = |nodes: &[usize]| {
+            let names = nodes.iter().map(|node| self.nodes[*node].name.clone());
+            names.collect::<Vec<_>>()
+        };
+        let (there, missing): (Vec<usize>, Vec<usize>) =
+            holders.iter().partition(|node| entries[**node].is_some());
+        let mut faults = Vec::new();
+        if !missing.is_empty() {
+            let other = present.iter().filter(|node| entries[**node].is_some());
+            let other: Vec<usize> = other.copied().collect();
+            faults.push(format!(
+                "missing on {}, there on {}",
+                joined(&names(&missing)),
+                joined(&names(&other))
+            ));
+        }
+        let facts: Vec<_> = (there.iter())
+            .filter_map(|node| entries[*node].as_ref().map(|entry| &entry.facts))
+            .collect();
+        faults.extend(tell_facts(&names(&there), &facts));
+        if name.kind == "realm settings" && faults.iter().any(|fault| fault.contains("placement")) {
+            faults.push(SETTLE_PLACEMENT.to_string());
+        }
+        if let Place::Shard(placement) = first.place
+            && !SETTLED.contains(&name.kind.as_str())
+        {
+            if !faults.is_empty() {
+                self.open.insert(placement);
+            }
+            faults.extend(self.silent_holders(entries, present, &placement));
+        }
+        faults.extend(self.silent_author(entries, present));
+        if !faults.is_empty() {
+            self.differ(name, faults.join("; "));
+        }
+    }
+
+    /// Whether `node` has to hold the shard by the settings of any node of `present`, since their
+    /// settings may differ.
+    fn is_holder(&self, node: usize, present: &[usize], placement: &PlacementRef) -> bool {
+        let id = &self.nodes[node].line.node;
+        (present.iter()).any(|teller| {
+            let held = self.nodes[*teller].line.holders.get(id);
+            held.is_some_and(|held| held.contains(placement))
+        })
+    }
+
+    /// Only a holder can announce an entry. Tells by whose settings no holder has it. A holder whose
+    /// file is not here may have it.
+    fn silent_holders(
+        &self,
+        entries: &[Option<Entry>],
+        present: &[usize],
+        placement: &PlacementRef,
+    ) -> Option<String> {
+        let lacks = |id: &String| {
+            let mut nodes = present.iter();
+            let node = nodes.find(|node| self.nodes[**node].line.node == *id);
+            node.is_some_and(|node| entries[*node].is_none())
+        };
+        let tellers = present.iter().map(|teller| &self.nodes[*teller]);
+        let tellers = tellers.filter(|teller| {
+            let holders = teller.line.holders.iter();
+            let mut holders = holders.filter(|(_, held)| held.contains(placement));
+            holders.all(|(id, _)| lacks(id))
+        });
+        let tellers: Vec<_> = tellers.map(|teller| teller.name.clone()).collect();
+        (!tellers.is_empty()).then(|| {
+            format!(
+                "nobody can announce it, as no holder of its shard has it by the settings of {}",
+                joined(&tellers)
+            )
+        })
+    }
+
+    /// Some entries count only from the node that wrote them. Tells if that one lacks the newest
+    /// event, since then nobody can announce it.
+    fn silent_author(&self, entries: &[Option<Entry>], present: &[usize]) -> Option<String> {
+        let event = |node: usize| entries[node].as_ref()?.facts.get(NEWEST);
+        let newest = (present.iter().copied()).max_by_key(|node| event(*node))?;
+        let author = entries[newest].as_ref()?.facts.get(AUTHOR)?;
+        let at = (present.iter()).find(|node| self.nodes[**node].line.node == *author);
+        let reason = match at {
+            Some(at) if event(*at) == event(newest) => return None,
+            Some(at) => format!("its author {} lacks it", self.nodes[*at].name),
+            None if self.nodes[newest].line.realm_nodes.contains(author) => return None,
+            None => format!("its author {} is no node of the realm", short(author)),
+        };
+        let event = event(newest)?;
+        Some(format!(
+            "nobody can announce its newest event {event}, since {reason}"
+        ))
+    }
+
+    /// Adds what `check` found on one node, unless the node was so before its migration.
+    fn add_findings(&mut self, number: usize, files: &[NodeFile]) {
+        let node = &self.nodes[number];
+        let is_before = |other: &Node| other.line.node == node.line.node;
+        if node.line.form == Form::Old
+            && self.nodes.iter().filter(|other| is_before(other)).count() > 1
+        {
+            return;
+        }
+        let before = self.before(number).map(|old| &files[old].findings);
+        for finding in &files[number].findings {
+            let known = before.and_then(|before| {
+                let mut same = before.iter();
+                same.find(|old| (&old.what, &old.at) == (&finding.what, &finding.at))
+            });
+            let mut text = format!("{}, {finding}", node.name);
+            let is_known = known.is_some_and(|old| old.number >= finding.number)
+                && finding.what != NO_DEFINITION;
+            if is_known {
+                text.push_str(". It was so before the migration");
+            } else if finding.what == OPEN_CHANGES {
+                text.push_str(&format!(". {SETTLE_PLACEMENT}"));
+            } else if [NO_FILE, NO_FOLDER].contains(&finding.what.as_str()) {
+                text.push_str(". If the files lie elsewhere, run `check` with --files-at");
+            }
+            // A backup holds no files, but a folder that was there before is lost.
+            let is_lost = finding.what == NO_FOLDER && before.is_some();
+            if (finding.weight == Weight::Lost || is_lost) && !is_known {
+                self.differences.push(text);
+                *self.kinds.entry("gap".to_string()).or_default() += 1;
+            } else {
+                self.is_partial |= finding.weight == Weight::Unchecked;
+                self.notes.push(text);
+            }
+        }
+    }
+
+    fn differ(&mut self, name: &EntryName, text: String) {
+        self.differences.push(format!("{name}: {text}"));
+        *self.kinds.entry(name.kind.clone()).or_default() += 1;
+    }
+
+    fn of_form(&self, form: Form) -> Vec<usize> {
+        let nodes = self.nodes.iter().enumerate();
+        let nodes = nodes.filter(|(_, node)| node.line.form == form);
+        nodes.map(|(number, _)| number).collect()
+    }
+
+    /// The file of the same node from before its migration.
+    fn before(&self, new: usize) -> Option<usize> {
+        let new = &self.nodes[new].line;
+        let is_old = |old: &Node| old.line.form == Form::Old && new.form == Form::New;
+        (self.nodes.iter()).position(|old| is_old(old) && old.line.node == new.node)
+    }
+
+    /// The shards whose holders differ, which only the files of several nodes tell.
+    fn open_shards(&self) -> Result<OpenShards, BackupError> {
+        let has_nodes = |form| self.of_form(form).len() > 1;
+        if !has_nodes(Form::Old) && !has_nodes(Form::New) {
+            return Err(refused(
+                "the shards need the files of several nodes".to_string(),
+            ));
+        }
+        Ok(OpenShards {
+            realm: self.nodes[0].line.realm.clone(),
+            shards: self.open.clone(),
+        })
+    }
+}
+
+impl Display for Comparison {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        writeln!(f, "Compared, realm {}:", self.nodes[0].line.realm)?;
+        for Node { name, line } in &self.nodes {
+            writeln!(f, "- {name}: node {}, {}", short(&line.node), line.form)?;
+        }
+        let single = self.single.iter();
+        let single: Vec<_> = single
+            .map(|(kind, number)| format!("{kind} {number}"))
+            .collect();
+        let single = (!single.is_empty()).then(|| {
+            let single = single.join(", ");
+            format!("each belongs to one node and was not compared with the others: {single}")
+        });
+        let expected: Vec<_> = self.expected.iter().chain(&single).collect();
+        let parts = [
+            ("Expected:", expected),
+            ("To know:", self.notes.iter().collect()),
+            ("Differences:", self.differences.iter().collect()),
+        ];
+        for (title, texts) in parts {
+            if !texts.is_empty() {
+                writeln!(f, "\n{title}")?;
+            }
+            for text in texts {
+                writeln!(f, "- {text}")?;
+            }
+        }
+        let kinds = self.kinds.iter();
+        let kinds: Vec<_> = kinds
+            .map(|(kind, number)| format!("{kind} {number}"))
+            .collect();
+        match (kinds.is_empty(), self.is_partial) {
+            (false, _) => writeln!(f, "\nNO: something differs ({}).", kinds.join(", ")),
+            (true, false) => writeln!(f, "\nYES: nothing is missing, and nothing differs."),
+            (true, true) => writeln!(
+                f,
+                "\nYES, but some files were not checked: nothing else is missing or differs."
+            ),
+        }
+    }
+}
+
+type Facts = BTreeMap<String, String>;
+
+/// Names the facts that differ, with the nodes or times of each value.
+fn tell_facts(names: &[String], facts: &[&Facts]) -> Vec<String> {
+    let mut all: Vec<_> = facts.iter().flat_map(|facts| facts.keys()).collect();
+    all.sort_unstable();
+    all.dedup();
+    let mut texts = Vec::new();
+    for fact in all {
+        let mut values: Vec<(Option<&String>, Vec<String>)> = Vec::new();
+        for (name, facts) in names.iter().zip(facts) {
+            let value = facts.get(fact);
+            match values.iter_mut().find(|(known, _)| *known == value) {
+                Some((_, names)) => names.push(name.clone()),
+                None => values.push((value, vec![name.clone()])),
+            }
+        }
+        if values.len() < 2 {
+            continue;
+        }
+        // Rows are a number and a sum, which tells nobody anything.
+        let number = |value: &Option<&String>| {
+            let value = value.map_or("none", |value| value.as_str());
+            value.split(' ').next().unwrap_or_default().to_string()
+        };
+        let mut numbers: Vec<_> = values.iter().map(|(value, _)| number(value)).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        let told = values.iter().map(|(value, names)| match numbers.len() {
+            1 => joined(names),
+            _ => format!("{} {}", number(value), joined(names)),
+        });
+        let told: Vec<_> = told.collect();
+        texts.push(match numbers.len() {
+            1 => format!("another content of {fact} ({})", told.join(" against ")),
+            _ => format!("{fact}: {}", told.join(", ")),
+        });
+    }
+    texts
+}
+
+fn joined(names: &[String]) -> String {
+    names.join(" and ")
+}
+
+/// The first characters of a node id, as the portal shows them.
+fn short(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+/// A file of `check`, read entry by entry.
+struct NodeFile {
+    name: String,
+    line: NodeLine,
+    lines: Lines<BufReader<File>>,
+    next: Option<Entry>,
+    findings: Vec<Finding>,
+}
+
+impl NodeFile {
+    fn open(path: &Path) -> Result<Self, BackupError> {
+        let name = path.file_stem().unwrap_or(path.as_os_str());
+        let mut file = Self {
+            name: name.to_string_lossy().into_owned(),
+            line: NodeLine::default(),
+            lines: BufReader::new(File::open(path)?).lines(),
+            next: None,
+            findings: Vec::new(),
+        };
+        let Line::Node(line) = file.read_line()? else {
+            return Err(file.odd("it does not begin with a node"));
+        };
+        file.line = line;
+        file.advance()?;
+        Ok(file)
+    }
+
+    fn name(&self) -> Option<EntryName> {
+        self.next.as_ref().map(Entry::name)
+    }
+
+    /// The next entry, if it is the one of `name`.
+    fn take(&mut self, name: &EntryName) -> Result<Option<Entry>, BackupError> {
+        if self.name().as_ref() != Some(name) {
+            return Ok(None);
+        }
+        let entry = self.next.take();
+        self.advance()?;
+        if self.name().is_some_and(|next| next <= *name) {
+            return Err(self.odd("its entries are not in order"));
+        }
+        Ok(entry)
+    }
+
+    /// Reads up to the next entry, or to the end.
+    fn advance(&mut self) -> Result<(), BackupError> {
+        loop {
+            match self.read_line()? {
+                Line::Entry(entry) => {
+                    self.next = Some(entry);
+                    return Ok(());
+                }
+                Line::Finding(finding) => self.findings.push(finding),
+                Line::Kind(_) | Line::Shard(_) => {}
+                Line::Node(_) => return Err(self.odd("it holds two nodes")),
+                Line::End => return Ok(()),
+            }
+        }
+    }
+
+    fn read_line(&mut self) -> Result<Line, BackupError> {
+        let Some(line) = self.lines.next().transpose()? else {
+            return Err(self.odd("its end is missing, so `check` did not finish"));
+        };
+        let line = serde_json::from_str(&line);
+        line.map_err(|error| self.odd(&format!("a line is unreadable: {error}")))
+    }
+
+    fn odd(&self, reason: &str) -> BackupError {
+        refused(format!("{} is no result of `check`: {reason}", self.name))
+    }
+}
+
+/// One line of the file that `check` writes. The node comes first, then its entries in the order of
+/// kind and id, then everything else.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Line {
+    Node(NodeLine),
+    Entry(Entry),
+    Finding(Finding),
+    /// The sums are for people. `compare` reads the entries.
+    Kind(KindSum),
+    Shard(ShardSum),
+    /// A file without it is not complete.
+    End,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct NodeLine {
+    pub(super) realm: String,
+    pub(super) node: String,
+    pub(super) form: Form,
+    /// The nodes that hold documents by the settings of the realm.
+    pub(super) realm_nodes: Vec<String>,
+    /// The shards of each node by the settings that this node has.
+    pub(super) holders: BTreeMap<String, ShardSet>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Form {
+    /// Release 3.0.0-alpha.159 after the first step.
+    #[default]
+    Old,
+    New,
+}
+
+impl Display for Form {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Old => "before the migration",
+            Self::New => "after the migration",
+        })
+    }
+}
+
+/// What a node holds of one group, document, bucket and so on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Entry {
+    pub(super) kind: String,
+    pub(super) id: String,
+    pub(super) place: Place,
+    /// Equal on every node that has to hold the entry. Rows are their number and one sum over all.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) facts: BTreeMap<String, String>,
+    /// Only about this node.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) own: BTreeMap<String, String>,
+}
+
+impl Entry {
+    fn name(&self) -> EntryName {
+        EntryName {
+            kind: self.kind.clone(),
+            id: self.id.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct EntryName {
+    kind: String,
+    id: String,
+}
+
+impl Display for EntryName {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.kind, self.id)
+    }
+}
+
+/// Which nodes have to hold an entry.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Place {
+    Everywhere,
+    Shard(PlacementRef),
+    Node,
+}
+
+/// References of one node that lead nowhere, or something it could not look at.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Finding {
+    pub(super) weight: Weight,
+    pub(super) what: String,
+    pub(super) at: String,
+    pub(super) number: u64,
+    pub(super) first: String,
+}
+
+impl Display for Finding {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let Self {
+            what,
+            at,
+            number,
+            first,
+            ..
+        } = self;
+        let link = match what.as_str() {
+            NO_DEFINITION => ": ",
+            _ => ", the first is ",
+        };
+        write!(f, "{at}, {what}: {number}{link}{first}")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Weight {
+    /// Something is missing.
+    Lost,
+    Unchecked,
+    /// A row too many, which harms nobody.
+    Left,
+}
+
+/// All entries of one kind in short, over the facts that nodes have in common.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(super) struct KindSum {
+    kind: String,
+    entries: u64,
+    #[serde(serialize_with = "write_sum", skip_deserializing)]
+    sum: u128,
+}
+
+impl KindSum {
+    pub(super) fn add(kinds: &mut BTreeMap<String, Self>, entry: &Entry) {
+        let kind = kinds.entry(entry.kind.clone()).or_default();
+        kind.kind.clone_from(&entry.kind);
+        kind.entries += 1;
+        for (name, fact) in &entry.facts {
+            let name = format!("{}/{name}", entry.id);
+            kind.sum ^= row_hash(name.as_bytes(), fact.as_bytes());
+        }
+    }
+}
+
+/// All documents of one shard in short: their newest events with the state of their persistent ids,
+/// and the clocks and quads of their graphs. Equal on all holders of the shard.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(super) struct ShardSum {
+    strategy: Ulid,
+    shard: u32,
+    documents: u64,
+    #[serde(serialize_with = "write_sum", skip_deserializing)]
+    documents_sum: u128,
+    quads: u64,
+    #[serde(serialize_with = "write_sum", skip_deserializing)]
+    graphs_sum: u128,
+}
+
+impl ShardSum {
+    pub(super) fn add(shards: &mut BTreeMap<(Ulid, u32), Self>, entry: &Entry) {
+        let Place::Shard(placement) = &entry.place else {
+            return;
+        };
+        let shard = shards.entry((placement.strategy_id, placement.shard));
+        let shard = shard.or_default();
+        (shard.strategy, shard.shard) = (placement.strategy_id, placement.shard);
+        let quads = entry.facts.get("quads");
+        let quads = quads.and_then(|quads| quads.split(' ').next()?.parse::<u64>().ok());
+        shard.documents += u64::from(entry.kind == "document");
+        shard.quads += quads.unwrap_or_default();
+        for (name, fact) in &entry.facts {
+            let sum = match (entry.kind.as_str(), name.as_str()) {
+                ("document" | "persistent id", NEWEST) | ("persistent id", "state") => {
+                    &mut shard.documents_sum
+                }
+                (_, "quads" | "graph clock") => &mut shard.graphs_sum,
+                _ => continue,
+            };
+            let name = format!("{}/{}/{name}", entry.kind, entry.id);
+            *sum ^= row_hash(name.as_bytes(), fact.as_bytes());
+        }
+    }
+}
+
+fn write_sum<S: Serializer>(sum: &u128, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&format_args!("{sum:032x}"))
 }
 
 /// The shards whose holders do not hold the same documents, so that each of them announces all it
@@ -53,18 +803,258 @@ pub(super) fn read_shards(path: &Path, realm: &RealmId) -> Result<OpenShards, Ba
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aruna_core::structs::placement::record::PlacementRef;
-    use ulid::Ulid;
+
+    fn shard(shard: u32) -> PlacementRef {
+        PlacementRef {
+            strategy_id: Ulid::from_bytes([3; 16]),
+            shard,
+        }
+    }
+
+    /// The first line of a node in a realm where all hold shard 1, and each of the others belongs to
+    /// one or two nodes. Nobody holds shard 9.
+    fn node(id: &str, form: Form) -> Line {
+        let held = [("a", vec![1, 2]), ("b", vec![1, 3]), ("c", vec![1, 3, 4])];
+        let holders = held.map(|(id, shards)| {
+            let shards = shards.into_iter().map(shard);
+            (id.to_string(), shards.collect())
+        });
+        Line::Node(NodeLine {
+            realm: "realm".to_string(),
+            node: id.to_string(),
+            form,
+            realm_nodes: ["a", "b", "c"].map(String::from).to_vec(),
+            holders: BTreeMap::from(holders),
+        })
+    }
+
+    fn entry(kind: &str, id: &str, place: Place, facts: &[(&str, &str)]) -> Line {
+        let facts = (facts.iter()).map(|(name, fact)| (name.to_string(), fact.to_string()));
+        Line::Entry(Entry {
+            kind: kind.to_string(),
+            id: id.to_string(),
+            place,
+            facts: facts.collect(),
+            own: BTreeMap::new(),
+        })
+    }
+
+    struct Folder(tempfile::TempDir);
+
+    impl Folder {
+        fn new() -> Self {
+            Self(tempfile::tempdir().unwrap())
+        }
+
+        fn write(&self, name: &str, lines: &[Line]) -> PathBuf {
+            let path = self.0.path().join(name);
+            let lines = lines
+                .iter()
+                .map(|line| serde_json::to_string(line).unwrap());
+            std::fs::write(&path, lines.collect::<Vec<_>>().join("\n")).unwrap();
+            path
+        }
+    }
+
+    #[test]
+    fn asks_only_holders() {
+        let folder = Folder::new();
+        let document = |id: &str, on: u32, event: &str| {
+            entry("document", id, Place::Shard(shard(on)), &[(NEWEST, event)])
+        };
+        let files = [
+            folder.write(
+                "one",
+                &[
+                    node("a", Form::Old),
+                    entry("bucket", "x", Place::Node, &[]),
+                    document("away", 4, "5"),
+                    document("both", 1, "5"),
+                    document("first", 2, "5"),
+                    document("lost", 1, "5"),
+                    document("nobody", 9, "5"),
+                    document("other", 1, "5"),
+                    Line::End,
+                ],
+            ),
+            folder.write(
+                "two",
+                &[
+                    node("b", Form::Old),
+                    document("both", 1, "5"),
+                    document("other", 1, "6"),
+                    Line::End,
+                ],
+            ),
+            folder.write(
+                "three",
+                &[
+                    node("c", Form::Old),
+                    document("both", 1, "5"),
+                    document("lost", 1, "5"),
+                    document("other", 1, "5"),
+                    Line::End,
+                ],
+            ),
+        ];
+
+        let found = Comparison::read(&files).unwrap();
+
+        let expected = [
+            "document away: missing on three, there on one; nobody can announce it, as no holder \
+             of its shard has it by the settings of one and two and three",
+            "document lost: missing on two, there on one and three",
+            "document nobody: nobody can announce it, as no holder of its shard has it by the \
+             settings of one and two and three",
+            "document other: newest event: 5 one and three, 6 two",
+        ];
+        assert_eq!(found.differences, expected);
+        let open = found.open_shards().unwrap().shards;
+        assert_eq!(open, [shard(1), shard(4)].into_iter().collect());
+        let text = found.to_string();
+        assert!(text.contains("not compared with the others: bucket 1"));
+        assert!(text.ends_with("NO: something differs (document 4).\n"));
+
+        let two = Comparison::read(&files[..2]).unwrap();
+        assert!(two.notes[0].ends_with("are not here: c"), "{:?}", two.notes);
+        // The third node may have the document of its shard.
+        assert!(!two.differences.iter().any(|text| text.contains("away")));
+    }
+
+    #[test]
+    fn believes_any_node() {
+        let folder = Folder::new();
+        let document =
+            |id: &str, on: u32| entry("document", id, Place::Shard(shard(on)), &[(NEWEST, "5")]);
+        let settings = |epoch: &str| {
+            let facts = [("placement activations", epoch)];
+            entry("realm settings", "all", Place::Everywhere, &facts)
+        };
+        // The second node knows nothing yet of the shards that moved to it.
+        let mut two = node("b", Form::Old);
+        if let Line::Node(two) = &mut two {
+            two.holders.remove("b");
+        }
+        let one = [
+            node("a", Form::Old),
+            document("1", 1),
+            settings("1 aa"),
+            Line::End,
+        ];
+        let two = [two, document("2", 1), settings("1 bb"), Line::End];
+        let files = [folder.write("one", &one), folder.write("two", &two)];
+        let mut found = Comparison::read(&files).unwrap().differences;
+        let settings = found.pop().unwrap();
+        assert!(settings.ends_with(SETTLE_PLACEMENT), "{settings}");
+        let expected = [
+            "document 1: missing on two, there on one",
+            "document 2: missing on one, there on two",
+        ];
+        assert_eq!(found, expected);
+
+        // By the settings of the second node only the first one could announce the document.
+        let Ok(mut comparison) = Comparison::read(&files) else {
+            panic!("the files are readable");
+        };
+        comparison.nodes[1].line.holders.remove("c");
+        let entries = [None, NodeFile::open(&files[1]).unwrap().next];
+        let silent = comparison.silent_holders(&entries, &[0, 1], &shard(1));
+        assert!(silent.unwrap().ends_with("by the settings of two"));
+    }
+
+    #[test]
+    fn names_silent_authors() {
+        let folder = Folder::new();
+        let id = |id: &str, author: &str, event: &str| {
+            let facts = [(AUTHOR, author), (NEWEST, event)];
+            entry("persistent id", id, Place::Shard(shard(1)), &facts)
+        };
+        let one = [
+            node("a", Form::Old),
+            id("behind", "b", "6"),
+            id("fine", "a", "5"),
+            id("stranger", "z", "5"),
+            Line::End,
+        ];
+        let two = [
+            node("b", Form::Old),
+            id("behind", "b", "5"),
+            id("fine", "a", "5"),
+            id("stranger", "z", "5"),
+            Line::End,
+        ];
+        let files = [folder.write("one", &one), folder.write("two", &two)];
+        let found = Comparison::read(&files).unwrap().differences;
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].contains("newest event 6, since its author two lacks it"));
+        assert!(found[1].contains("its author z is no node of the realm"));
+    }
+
+    #[test]
+    fn expects_other_nodes() {
+        let folder = Folder::new();
+        let group =
+            |id: &str, record: &str| entry("group", id, Place::Everywhere, &[("record", record)]);
+        let write = |name: &str, node: Line, groups: &[(&str, &str)]| {
+            let groups = groups.iter().map(|(id, record)| group(id, record));
+            let lines: Vec<_> = [node]
+                .into_iter()
+                .chain(groups)
+                .chain([Line::End])
+                .collect();
+            folder.write(name, &lines)
+        };
+        let all = [("1", "1 aa"), ("2", "1 bb")];
+        let old = [
+            write("one", node("a", Form::Old), &all),
+            write("two", node("b", Form::Old), &[("2", "1 cc")]),
+        ];
+        // The second node lacked a group, and had an older record of the other one.
+        let new = write("new", node("b", Form::New), &all);
+        let found = Comparison::read(&[old[0].clone(), old[1].clone(), new.clone()]).unwrap();
+        assert_eq!(found.expected.len(), 2, "{found}");
+        // Without the first node nobody can explain the change.
+        let found = Comparison::read(&[old[1].clone(), new]).unwrap();
+        let expected = [
+            "group 1: is new on new and in no old file",
+            "group 2: changed on new: another content of record (before against after)",
+        ];
+        assert_eq!(found.differences, expected);
+    }
+
+    #[test]
+    fn refuses_odd_files() {
+        let folder = Folder::new();
+        let group = |id| entry("group", id, Place::Everywhere, &[]);
+        let good = folder.write("good", &[node("a", Form::Old), Line::End]);
+        let mut other = node("b", Form::Old);
+        if let Line::Node(node) = &mut other {
+            node.realm = "other".to_string();
+        }
+        let cases = [
+            (vec![node("b", Form::Old), group("1")], "did not finish"),
+            (vec![group("1"), Line::End], "does not begin with a node"),
+            (
+                vec![node("b", Form::Old), group("2"), group("1"), Line::End],
+                "not in order",
+            ),
+            (vec![other, Line::End], "of two realms"),
+            (vec![node("a", Form::Old), Line::End], "the same node"),
+        ];
+        for (lines, reason) in cases {
+            let odd = folder.write("odd", &lines);
+            let error = Comparison::read(&[good.clone(), odd]).err().unwrap();
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+        let error = Comparison::read(&[good]).err().unwrap();
+        assert!(error.to_string().contains("at least two"), "{error}");
+    }
 
     #[test]
     fn shards_survive_file() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("shards.json");
         let realm = RealmId::from_bytes([7; 32]);
-        let shard = |shard| PlacementRef {
-            strategy_id: Ulid::from_bytes([3; 16]),
-            shard,
-        };
         let shards = [shard(3), shard(17)].into_iter().collect();
         let open = OpenShards {
             realm: realm.to_string(),
