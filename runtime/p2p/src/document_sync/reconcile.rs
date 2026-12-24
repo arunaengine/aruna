@@ -85,16 +85,10 @@ impl DocumentSyncService {
                             DocumentEvent::TYPE_ID
                         )));
                     }
-                    let history_cutoff = if verified_topics.contains(&topic_id) {
-                        Some(
-                            self.node
-                                .storage()
-                                .actor_clock(&topic_id)
-                                .map_err(|error| NetError::Bootstrap(error.to_string()))?,
-                        )
-                    } else {
-                        None
-                    };
+                    let verified = verified_topics.contains(&topic_id);
+                    let history_cutoff = verified
+                        .then(|| self.history_cutoff(topic_id))
+                        .transpose()?;
                     policies.push((
                         topic_id,
                         ShardPublisherPolicy {
@@ -311,6 +305,30 @@ impl DocumentSyncService {
 }
 
 impl DocumentSyncService {
+    /// The clock up to which a topic's history counts from any author. For an author outside the set
+    /// installed before, it stays where that set had it: what came since waits or was refused.
+    fn history_cutoff(&self, topic_id: ::irokle::TopicId) -> Result<::irokle::ActorClock> {
+        let clock = (self.node.storage().actor_clock(&topic_id))
+            .map_err(|error| NetError::Bootstrap(error.to_string()))?;
+        let policies = self.shard_publishers.read();
+        let Some(ShardPublisherPolicy {
+            current,
+            history_cutoff: Some(before),
+        }) = policies.get(&topic_id)
+        else {
+            return Ok(clock);
+        };
+        let mut cutoff = ::irokle::ActorClock::default();
+        for (actor_id, actor_seq) in clock.iter() {
+            let kept = match current.contains(actor_id) {
+                true => *actor_seq,
+                false => before.get(actor_id).min(*actor_seq),
+            };
+            cutoff.observe(*actor_id, kept);
+        }
+        Ok(cutoff)
+    }
+
     /// The holder set of a shard topic with the topic's members. A member that the set does not name
     /// may have learned first that it holds the shard, so what it publishes waits for the next set
     /// instead of being refused for good.

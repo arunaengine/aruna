@@ -93,6 +93,20 @@ fn hand_over(from: &DocumentSyncService, to: &DocumentSyncService, topic_id: ::i
     received.expect("the history is taken");
 }
 
+/// Installs the holder set of `topic_id`, whose history was compared with the other holders.
+async fn install_set(
+    service: &DocumentSyncService,
+    topic_id: ::irokle::TopicId,
+    (members, publishers): (&[NodeId], &[NodeId]),
+) {
+    let (none, topics) = (BTreeSet::new(), BTreeSet::from([topic_id]));
+    let (members, publishers) = (members.to_vec(), publishers.to_vec());
+    let set = service
+        .reconcile_shard_membership(&[topic_id], members, publishers, &none, &topics)
+        .await;
+    set.expect("the holder set installs");
+}
+
 async fn holds_event(storage: &StorageHandle, create: &MetadataEventRecord) -> bool {
     let key = event_log_key(create.record.document_id, create.event_id);
     let row = read_storage_value(storage, EVENT_LOG_KEYSPACE, key).await;
@@ -131,30 +145,20 @@ async fn early_holder_waits() {
     hand_over(&service, &early, topic_id);
     let (create, document) = written_document(91);
     publish_one(&early, document).await;
-    let install = async |publishers: &[NodeId]| {
-        let (none, verified) = (BTreeSet::new(), BTreeSet::from([topic_id]));
-        let (topics, members) = ([topic_id], nodes.to_vec());
-        let set = service.reconcile_shard_membership(
-            &topics,
-            members,
-            publishers.to_vec(),
-            &none,
-            &verified,
-        );
-        set.await.expect("the holder set installs");
-    };
+    // The same set installed again must not let the document in as history either.
+    for _ in 0..2 {
+        install_set(&service, topic_id, (&nodes, &nodes[1..])).await;
+        hand_over(&early, &service, topic_id);
+        let pass = service.reconcile_document_topics([topic_id]).await;
+        pass.expect("the pass runs");
+        let refused = quarantine_rows(&storage).await;
+        assert!(refused.is_empty(), "refused for good: {refused:?}");
+        assert!(!holds_event(&storage, &create).await, "let in too early");
+    }
 
-    install(&nodes[1..]).await;
-    hand_over(&early, &service, topic_id);
+    install_set(&service, topic_id, (&nodes, &nodes)).await;
     let pass = service.reconcile_document_topics([topic_id]).await;
-    pass.expect("the first pass runs");
-    let refused = quarantine_rows(&storage).await;
-    assert!(refused.is_empty(), "refused for good: {refused:?}");
-    assert!(!holds_event(&storage, &create).await);
-
-    install(&nodes).await;
-    let pass = service.reconcile_document_topics([topic_id]).await;
-    pass.expect("the second pass runs");
+    pass.expect("the last pass runs");
     let present = holds_event(&storage, &create).await;
     early.shutdown().await;
     service.shutdown().await;
