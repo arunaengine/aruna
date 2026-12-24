@@ -239,7 +239,7 @@ fn host_name() -> String {
         .unwrap_or_else(|| "unknown-host".to_string())
 }
 
-/// The scheme, host and port of the API base, where a node serves its portal.
+/// The scheme, host and port of the API base, the stored website when a login names none.
 pub fn origin(base: &str) -> String {
     url::Url::parse(base)
         .map(|url| url.origin().ascii_serialization())

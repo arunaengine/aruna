@@ -2,9 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{Context, resolve_group};
+use super::{Context, account, resolve_group};
 use crate::args::{BucketsCommand, CredentialCommand, ShareArgs, ShareMode};
 use crate::client::Api;
+use crate::config::Profile;
 use crate::error::{CliError, s3_error};
 use crate::output::human_size;
 use crate::remote::{self, BucketHit, BucketPage, RemotePath};
@@ -313,10 +314,12 @@ pub async fn share(context: &mut Context<'_>, args: ShareArgs) -> Result<(), Cli
     if let Some(password) = &args.password {
         body["password"] = password.clone().into();
     }
+    // Asked first, as the token of a created share is shown only once.
+    let website = share_website(&api, &profile).await?;
     let created: ShareDetails = share_request(&node_api, &body).await?;
     let link = format!(
         "{}/s/{}#{}",
-        profile.website.trim_end_matches('/'),
+        website.trim_end_matches('/'),
         placement.node_id,
         created.token
     );
@@ -326,6 +329,27 @@ pub async fn share(context: &mut Context<'_>, args: ShareArgs) -> Result<(), Cli
             .json(&serde_json::json!({ "share": created.share, "url": link })),
         false => context.out.line(link),
     }
+}
+
+/// The website given at login, else the portal the realm publishes. The API serves no share page.
+async fn share_website(api: &Api, profile: &Profile) -> Result<String, CliError> {
+    if profile.website != account::origin(&profile.api) {
+        return Ok(profile.website.clone());
+    }
+    let portal = match api.get::<Value>("system/realm/descriptor", &[]).await {
+        Ok(descriptor) => descriptor["payload"]["portal_url"]
+            .as_str()
+            .map(String::from),
+        Err(CliError::Api(error)) if error.status == 404 => None,
+        Err(error) => return Err(error),
+    };
+    Ok(portal.unwrap_or_else(|| {
+        eprintln!(
+            "note: the realm publishes no portal address, so the link uses the API's; \
+             sign in again with --website <url> to name the portal"
+        );
+        profile.website.clone()
+    }))
 }
 
 async fn share_request(api: &Api, body: &Value) -> Result<ShareDetails, CliError> {

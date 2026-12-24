@@ -248,6 +248,56 @@ async fn data_round_trip() -> TestResult<()> {
     result
 }
 
+/// The printed share link of `bucket` without its secret part.
+async fn share_page(config: &Path, bucket: &str) -> TestResult<String> {
+    let link = cli(config, &["share", bucket]).await?;
+    Ok(link.split('#').next().unwrap_or_default().to_string())
+}
+
+#[tokio::test]
+async fn share_names_portal() -> TestResult<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config");
+    let (seed, group, token) = signed_in(&config, "cli-share").await?;
+    let s3 = s3_endpoint(&seed)?;
+    let result = async {
+        let create = ["buckets", "create", "cli-share", "--group", &group];
+        cli(
+            &config,
+            &[&["--s3-endpoint", s3.as_str()][..], &create].concat(),
+        )
+        .await?;
+        // A realm without federation settings names no portal.
+        let page = share_page(&config, "cli-share").await?;
+        assert!(page.starts_with(&format!("{}/s/", seed.base_url)), "{page}");
+
+        reqwest::Client::new()
+            .put(format!("{}/api/v1/system/realm/federation", seed.base_url))
+            .bearer_auth(&token)
+            .header("If-None-Match", "*")
+            .json(&serde_json::json!({
+                "name": "Example realm",
+                "api_url": "https://api.example.org/api/v1",
+                "portal_url": "https://portal.example.org/"
+            }))
+            .send()
+            .await?
+            .error_for_status()?;
+        let page = share_page(&config, "cli-share").await?;
+        assert!(page.starts_with("https://portal.example.org/s/"), "{page}");
+
+        let own = ["--website", "https://www.example.org/"];
+        let login = ["--api", &seed.base_url, "login", "--token", &token];
+        cli(&config, &[&login[..], &own].concat()).await?;
+        let page = share_page(&config, "cli-share").await?;
+        assert!(page.starts_with("https://www.example.org/s/"), "{page}");
+        Ok(())
+    }
+    .await;
+    seed.shutdown().await;
+    result
+}
+
 /// An API where every task has ended, in the state its id names.
 async fn ended_tasks() -> TestResult<String> {
     use axum::{Json, Router, extract::Path, routing::get};
