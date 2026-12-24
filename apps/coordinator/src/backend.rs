@@ -157,7 +157,7 @@ impl CoordinatorBackend {
             outbox: "",
             owner: "",
         };
-        let script = wrapper::wrapper(&clean, &folders);
+        let script = task_script(&clean, &folders);
         let settings = settings_for(&self.steps, &name.step).map_err(ExecutorError::Unsupported)?;
         let placement = job.placement;
         let mut resources = TaskResources {
@@ -550,6 +550,25 @@ fn reusable(address: &str, size: u64) -> bool {
     size > MAX_UPLOAD_BYTES as u64 || !storage::names_node(address)
 }
 
+/// Puts a copy in the place of each output that is a link to a file, as a node takes no links.
+const FOLLOW: &str = r#"follow() {
+    [ -L "$1" ] && [ -f "$1" ] || return 0
+    { cp -L "$1" "$1.uwe" && mv -f "$1.uwe" "$1"; } || rm -f "$1.uwe"
+}
+while IFS= read -r line; do
+    follow "${line#* }"
+    case $line in
+        directory*) find "${line#* }" -type l | while IFS= read -r link; do follow "$link"; done ;;
+    esac
+done < "$control/manifest"
+"#;
+
+/// The script that runs a task and collects its outputs.
+fn task_script(spec: &task_model::TaskSpec, folders: &Folders<'_>) -> String {
+    let end = format!("echo '{}'\n", wrapper::ENDED);
+    wrapper::wrapper(spec, folders).replacen(&end, &format!("{FOLLOW}{end}"), 1)
+}
+
 /// Lets the step's settings decide size, site and network where they say anything.
 fn apply_settings(
     settings: &ArunaStepSettings,
@@ -786,15 +805,8 @@ mod tests {
         assert!(isolated);
     }
 
-    #[test]
-    fn extracts_secret_env() {
-        let secret = SecretPlaceholder {
-            name: "TOKEN".into(),
-            placeholder: "__ARUNA_SECRET_abc_TOKEN__".into(),
-            env_name: None,
-        };
-        let secrets = [secret.clone()];
-        let mut spec = task_model::TaskSpec {
+    fn plain_spec() -> task_model::TaskSpec {
+        task_model::TaskSpec {
             format: 1,
             namespace: String::new(),
             image: None,
@@ -809,7 +821,18 @@ mod tests {
             replaces_entrypoint: false,
             run_as: None,
             success_codes: Default::default(),
+        }
+    }
+
+    #[test]
+    fn extracts_secret_env() {
+        let secret = SecretPlaceholder {
+            name: "TOKEN".into(),
+            placeholder: "__ARUNA_SECRET_abc_TOKEN__".into(),
+            env_name: None,
         };
+        let secrets = [secret.clone()];
+        let mut spec = plain_spec();
         spec.environment.insert(
             "TOKEN".into(),
             EnvironmentValue::Literal(secret.placeholder.clone()),
@@ -862,6 +885,60 @@ mod tests {
         assert!(reusable(here, 1) && reusable(here, limit + 1));
         assert!(!reusable(away, limit) && reusable(away, limit + 1));
     }
+
+    // A node takes no links, so an output that is one, or lies in an output folder as one, is a
+    // file of its own once the task ended; other links stay.
+    #[test]
+    fn follows_output_links() {
+        let root = tempfile::tempdir().expect("a folder");
+        let at = |name: &str| root.path().join(name).to_string_lossy().into_owned();
+        let (work, control, home) = (at("work"), at("control"), at("home"));
+        std::fs::create_dir_all(root.path().join("work/inputs")).expect("makes a folder");
+        std::fs::write(root.path().join("work/inputs/x.bam"), "reads").expect("writes");
+        let mut spec = plain_spec();
+        spec.format = task_model::FORMAT;
+        spec.arguments = ["sh", "-c", LINKING].map(String::from).to_vec();
+        spec.outputs = ["a b.bam", "out", "none*"]
+            .map(|pattern| task_model::OutputRule {
+                pattern: pattern.into(),
+            })
+            .to_vec();
+        let folders = Folders {
+            work: &work,
+            control: &control,
+            home: &home,
+            outbox: "",
+            owner: "",
+        };
+        let script = root.path().join("task.sh");
+        std::fs::write(&script, task_script(&spec, &folders)).expect("writes the script");
+        let ended = std::process::Command::new("sh").arg(&script).output();
+        let ended = ended.expect("sh runs");
+        let errors = String::from_utf8_lossy(&ended.stderr).into_owned();
+        assert!(ended.status.success() && errors.is_empty(), "{errors}");
+        let file = |name: &str| {
+            let path = root.path().join("work").join(name);
+            let kind = std::fs::symlink_metadata(&path)
+                .expect("a file")
+                .file_type();
+            (
+                kind.is_file(),
+                std::fs::read_to_string(&path).expect("text"),
+            )
+        };
+        for name in ["a b.bam", "out/deep/y.bam", "inputs/x.bam"] {
+            assert_eq!(file(name), (true, "reads".into()), "{name}");
+        }
+        assert!(!file("kept.bam").0, "no output, so it stays a link");
+        let manifest = std::fs::read_to_string(root.path().join("control/manifest"));
+        assert_eq!(
+            manifest.expect("a manifest"),
+            "file a b.bam\ndirectory out\n"
+        );
+    }
+
+    const LINKING: &str = "ln -s inputs/x.bam 'a b.bam' && ln -s inputs/x.bam kept.bam && \
+                           mkdir -p out/deep && ln -s ../../inputs/x.bam out/deep/y.bam";
 
     #[test]
     fn encodes_child_address() {
