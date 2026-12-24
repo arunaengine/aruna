@@ -77,8 +77,10 @@ pub fn job_manifest(
             json!({"name":"marker","configMap":{"name":marker_name(&name)}}),
             json!({"name":"tools","emptyDir":{}}),
         ]);
-        // Copied inputs come from the workspace, also next to mounted ones.
-        for input in &layout.files {
+        // Copied inputs come from the workspace, also next to mounted ones. An output folder shows
+        // its own already, where a task may replace them, which a mounted file does not allow.
+        let shown = |path: &Path| (layout.output_parents.iter()).any(|out| path.starts_with(out));
+        for input in layout.files.iter().filter(|input| !shown(&input.path)) {
             mounts.push(json!({
                 "name":"workspace",
                 "mountPath":input.path,

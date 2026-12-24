@@ -756,6 +756,28 @@ fn skips_data_mount() {
 }
 
 #[test]
+fn replaces_folder_inputs() {
+    // A task may replace a file of its work folder, like the script of a WDL task, which no
+    // mount of its own allows; other inputs stay read-only mounts.
+    let mut spec = TaskSpec::new(context().attempt, "registry.example/task:latest");
+    for path in ["/uwe/task.sh", "/uwe/work/.wdl/command.sh"] {
+        spec.inputs.push(TaskInput::from_bytes(path, "echo"));
+    }
+    spec.output_paths.push("/uwe/work/**".to_string());
+    let layout = StageLayout::from_spec(&spec).unwrap();
+    let job = job_manifest(&context(), &spec, &config(), &layout).unwrap();
+    let pod = job.spec.unwrap().template.spec.unwrap();
+    let mounts = pod.containers[0].volume_mounts.clone().unwrap();
+    let shown: Vec<_> = (mounts.iter())
+        .filter_map(|mount| Some((mount.sub_path.as_deref()?, mount.read_only)))
+        .collect();
+    assert_eq!(
+        shown,
+        [("uwe/task.sh", Some(true)), ("uwe/work", Some(false))]
+    );
+}
+
+#[test]
 fn mounts_scratch_dir() {
     // Mounted jobs get a writable working directory instead of a workspace.
     let mut spec = TaskSpec::new(context().attempt, "registry.example/task:latest");
