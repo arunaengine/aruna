@@ -878,8 +878,8 @@ fn table_writes_checked() {
         spec: Some(lake_spec()),
         workflow_id: None,
     };
-    let mut update =
-        ChangeAutomationOperation::new(&auth, (Ulid::from_bytes([8; 16]), Some(1)), change, node);
+    let id = (Ulid::from_bytes([8; 16]), Some(1));
+    let mut update = ChangeAutomationOperation::new(&auth, id, change, node);
     update.first().unwrap();
     let current = Automation {
         automation_id: Ulid::from_bytes([8; 16]),
@@ -902,11 +902,22 @@ fn table_writes_checked() {
         identity_synced_revision: 0,
         workflow_id: None,
     };
-    update
-        .next(IoResult::Child(ChildOutcome::new(
-            Ok::<_, AutomationError>(current),
-        )))
-        .unwrap();
+    let read = |auto: &Automation| {
+        IoResult::Child(ChildOutcome::new(Ok::<_, AutomationError>(auto.clone())))
+    };
+    update.next(read(&current)).unwrap();
     assert_eq!(update.next(config()), Ok(Next::Call(check())));
     assert_eq!(update.next(refused()), Err(lake_refused()));
+
+    // A draft from before the check is refused when it is sent for approval.
+    let stored = Automation {
+        spec: lake_spec(),
+        ..current
+    };
+    let mut request =
+        ChangeAutomationOperation::new(&auth, id, AutomationChange::RequestApproval, node);
+    request.first().unwrap();
+    request.next(read(&stored)).unwrap();
+    assert_eq!(request.next(config()), Ok(Next::Call(check())));
+    assert_eq!(request.next(refused()), Err(lake_refused()));
 }
