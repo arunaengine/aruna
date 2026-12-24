@@ -280,11 +280,11 @@ fn bounded_pass_ends() {
     assert_eq!(left, vec![other_topic(), config_topic()]);
 }
 
-// A topic that holds more events is left for the next pass, unless its cursor stayed: then a
-// pass at once would read the same events again.
+// A topic that holds more events is left for the next pass, unless one of its events failed: then
+// a pass at once would find that event again.
 #[test]
 fn unread_events_left() {
-    for (held, expected) in [(false, vec![config_topic()]), (true, Vec::new())] {
+    for (failed, expected) in [(false, vec![config_topic()]), (true, Vec::new())] {
         let mut pass = loading(&[config_topic()]);
         let unread = ReconcileBatch {
             more: true,
@@ -293,7 +293,7 @@ fn unread_events_left() {
         pass.next(batch_answer(Some(unread))).unwrap();
         pass.next(child(BatchOutcome::default())).unwrap();
         let outcome = CreateBatchOutcome {
-            held: held.then(config_topic).into_iter().collect(),
+            failed_topics: failed.then(config_topic).into_iter().collect(),
             ..CreateBatchOutcome::default()
         };
         assert_eq!(topics_left(&mut pass, outcome), expected);
@@ -437,13 +437,25 @@ fn releases_satisfied_topics() {
 
 #[test]
 fn defers_crossing_topic() {
-    let mut pass = applying();
+    let mut pass = loading(&[config_topic()]);
+    let unread = ReconcileBatch {
+        more: true,
+        ..batch()
+    };
+    pass.next(batch_answer(Some(unread))).unwrap();
     let outcome = BatchOutcome {
         cross_topic: BTreeSet::from([dependency()]),
         ..BatchOutcome::default()
     };
     let deferred = DeferredTopics::from([(dependency(), BTreeSet::from([config_topic()]))]);
     assert_eq!(pass.next(child(outcome)), deferred_write(&deferred));
+    assert_eq!(
+        pass.next(IoResult::Done),
+        creates_plan(Vec::new(), Vec::new())
+    );
+    // The page behind the event that waits does not wait for another topic.
+    let left = topics_left(&mut pass, CreateBatchOutcome::default());
+    assert_eq!(left, vec![config_topic()]);
 }
 
 #[test]

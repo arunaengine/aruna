@@ -347,6 +347,10 @@ impl ReconcileTopicsOperation {
             for dependency in outcome.cross_topic {
                 self.defer(dependency, topic_id);
             }
+            // The pages behind the event may hold others that wait for nothing.
+            if self.unfinished.remove(&topic_id) {
+                self.result.left.push(topic_id);
+            }
             // Registry capacity limits retry discovery, not whether an unresolved topic is safe
             // to mark as applied.
             return self.next_topic();
@@ -457,6 +461,9 @@ impl ReconcileTopicsOperation {
             warn!(%error, "A replicated event failed; its topic waits for the next pass");
             self.result.failed.get_or_insert(error);
         }
+        // A pass at once would find the event that failed again. A topic whose event only waits has
+        // its next page with the next batch.
+        (self.result.left).retain(|topic_id| !outcome.failed_topics.contains(topic_id));
         self.result.failed_topics.extend(outcome.failed_topics);
         for note in outcome.notes {
             warn!(topic_id = %note.topic, document_id = %note.document_id, "{}", note.message);
@@ -464,8 +471,6 @@ impl ReconcileTopicsOperation {
         for (dependency, topic_id) in outcome.deferred {
             self.defer(dependency, topic_id);
         }
-        // A topic whose cursor stayed waits; another pass at once would only find the same events.
-        (self.result.left).retain(|topic_id| !outcome.held.contains(topic_id));
         self.result.targets.extend(outcome.applied);
         for (target, record) in outcome.accepted {
             self.result.targets.push(target);

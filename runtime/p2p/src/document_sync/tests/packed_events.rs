@@ -930,3 +930,109 @@ async fn member_change_passes() {
     service.shutdown().await;
     assert!(caught_up, "a change of members holds the cursor back");
 }
+
+// An update waits for its create, which is in a later page or never comes. The documents behind it
+// arrive all the same, the create as well, and the cursor moves on only once nothing waits.
+#[tokio::test]
+async fn waiting_page_progresses() {
+    let topic = packed_topic(SHARDS[0]);
+    for comes in [true, false] {
+        let sender = packed_node(91, &[node(92)]).await.0;
+        let (service, storage) = packed_node(92, &[node(91)]).await;
+        sender.ensure_sync_topics(&[topic], Vec::new()).unwrap();
+        let create = created(SHARDS[0], 1);
+        let update = updated(&create, 1);
+        let first = vec![publishable(lifecycle_event(&update))];
+        let others = (2..=1_024).chain([if comes { 1 } else { 1_025 }]);
+        let last = others.map(|number| publishable(lifecycle_event(&created(SHARDS[0], number))));
+        for documents in [first, last.collect()] {
+            let event = sender.publish_documents(documents, Vec::new()).await;
+            assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+        }
+        exchange(&sender, &service, &[topic], || false);
+        sender.shutdown().await;
+        // A pass names the topic only while it reads something new. The next trigger starts again.
+        for _trigger in 0..2 {
+            let mut left = vec![topic];
+            for _pass in 0..4 {
+                let pass = service.reconcile_document_topics(left).await.unwrap();
+                assert!(pass.failed.is_none());
+                left = pass.left;
+            }
+            assert!(left.is_empty(), "the passes end");
+            assert_eq!(cursor_advanced(&service, topic).await, comes);
+        }
+        for number in 2..=1_024 {
+            let row = row_of(&storage, &logged(&created(SHARDS[0], number))).await;
+            assert!(row.is_some(), "document {number}");
+        }
+        assert_eq!(row_of(&storage, &logged(&create)).await.is_some(), comes);
+        assert_eq!(row_of(&storage, &logged(&update)).await.is_some(), comes);
+        service.shutdown().await;
+    }
+}
+
+// The create of an update on the second page comes with the third one, and the first page waits for
+// good. The maintenance starts the scan again, which then finds the update. What the node publishes
+// itself between two passes changes nothing.
+#[tokio::test]
+async fn retries_middle_page() {
+    for receiver_restored in [false, true] {
+        let topic = packed_topic(SHARDS[0]);
+        let sender = packed_node(91, &[node(92)]).await.0;
+        let (service, storage) = match receiver_restored {
+            true => restored_node(92, &[node(91)]).await,
+            false => packed_node(92, &[node(91)]).await,
+        };
+        sender.ensure_sync_topics(&[topic], Vec::new()).unwrap();
+        let create = created(SHARDS[0], 1);
+        let update = updated(&create, 1);
+        let waiting = updated(&created(SHARDS[0], 2), 1);
+        for (page, first) in (1..).zip([&waiting, &update, &create]) {
+            let others = (1..=512).map(|number| created(SHARDS[0], page * 1_000 + number));
+            let records = std::iter::once(first.clone()).chain(others);
+            let payloads = records.map(|record| payload(&lifecycle_event(&record)));
+            append_pack(&sender, topic, payloads.collect());
+        }
+        // What the receiver wrote before its restore comes back behind the page that waits.
+        let mut before = created(SHARDS[0], 3);
+        before.node_id = service.local_node_id().unwrap();
+        if receiver_restored {
+            let writer = packed_node(92, &[node(91)]).await.0;
+            exchange(&sender, &writer, &[topic], || false);
+            let documents = vec![publishable(lifecycle_event(&before))];
+            let event = writer.publish_documents(documents, Vec::new()).await;
+            assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+            exchange(&writer, &sender, &[topic], || false);
+            writer.shutdown().await;
+        }
+        exchange(&sender, &service, &[topic], || false);
+        sender.shutdown().await;
+        for restarted in [false, true] {
+            let mut left = vec![topic];
+            for pass in 0..5 {
+                // A scan that has not reached the end yet goes on.
+                if pass < 3 {
+                    service.restart_scans();
+                }
+                left = service.reconcile_document_topics(left).await.unwrap().left;
+                let mut own = created(SHARDS[0], 10 + pass + 5 * u64::from(restarted));
+                own.node_id = service.local_node_id().unwrap();
+                let own = vec![publishable(lifecycle_event(&own))];
+                let event = service.publish_documents(own, Vec::new()).await;
+                assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+            }
+            assert!(
+                left.is_empty(),
+                "the passes end, restored {receiver_restored}"
+            );
+            assert!(row_of(&storage, &logged(&create)).await.is_some());
+            let returned = row_of(&storage, &logged(&before)).await.is_some();
+            assert_eq!(returned, receiver_restored, "what it wrote before");
+            let applied = row_of(&storage, &logged(&update)).await.is_some();
+            assert_eq!(applied, restarted, "the update on the second page");
+            assert!(!cursor_advanced(&service, topic).await);
+        }
+        service.shutdown().await;
+    }
+}
