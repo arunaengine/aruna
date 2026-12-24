@@ -1,22 +1,505 @@
-//! Reads a migrated node completely and writes what it holds into one file, which `compare` puts
-//! beside those of the other nodes.
+//! Reads a stopped node completely and writes what it holds into one file, which `compare` puts
+//! beside those of the other nodes, or beside that of the same node before its migration.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::check_form;
+use super::compare::{
+    AUTHOR, Entry, Finding, Form, KindSum, Line, NEWEST, NodeLine, Place, ShardSum, Weight,
+};
+use super::kinds::{Kind, kind_of};
+use super::rows::{OldNode, RowError, decode};
+use crate::bundle::{check_target_path, node_id};
 use crate::error::CliError;
 use crate::merge::refused;
-use std::path::PathBuf;
+use crate::repair::cursor_repair::{GraphRow, graph_clock, graph_meta};
+use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
+use aruna_core::admin_documents::AdminDocumentTarget;
+use aruna_core::auth::LASTING_GRANT_SECS;
+use aruna_core::document::{
+    DocumentChange, DocumentSyncRevision, DocumentTarget, ShardManifestEntry,
+};
+use aruna_core::git::GitRecord;
+use aruna_core::id::NodeId;
+use aruna_core::keyspaces as names;
+use aruna_core::metadata::{MetadataDeleteRecord, MetadataRawRevision};
+use aruna_core::placement::cover::{ShardSet, document_shard};
+use aruna_core::placement::resolver::PlacementResolutionContext;
+use aruna_core::placement::{resolve_shard_holders, target_placement_ref};
+use aruna_core::reducer::AdminDocumentState;
+use aruna_core::repository::link::RepositoryLink;
+use aruna_core::storage_entries::{
+    create_event_key, document_event_key, metadata_document_key, metadata_registry_key,
+    reducer_state_key, registry_index_entries, shard_manifest_key,
+};
+use aruna_core::structs::execution::notification_watch::parse_watch_key;
+use aruna_core::structs::identity::auth::Role;
+use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
+use aruna_core::structs::identity::node_layout::MIGRATION_ROW;
+use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmConfigDocument};
+use aruna_core::structs::identity::user::User;
+use aruna_core::structs::persistent_id::PersistentIdMapping;
+use aruna_core::structs::placement::policy::document::PlacementPolicyDocument;
+use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::structs::storage::blob::{
+    BackendLocation, BackendRef, BlobHeadKey, BlobLocationKey, BlobVersion, BlobVersionState,
+    BucketInfo, CurrentVersionPointer, VersionKey,
+};
+use aruna_core::structs::storage::format::StoredLayout;
+use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_core::types::RoleId;
+use aruna_core::user::id::UserId;
+use blake3::Hasher;
+use byteview::ByteView;
+use commonstorage::backup::BackupError;
+use commonstorage::{Database, OpenOptions, Readable, Snapshot};
+use craqle::{Dot, VectorClock};
+use serde::Serialize;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{BufWriter, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use ulid::Ulid;
+
+/// The rows between two lines about the progress.
+const PROGRESS_ROWS: u64 = 1_000_000;
+/// The kind of the keyspaces that the migration drops, joins or fills.
+pub(super) const CHANGED_KEYSPACE: &str = "keyspace of another form";
+/// The keyspaces whose rows get another form one by one, so that their number stays.
+const SAME_NUMBER: [&str; 7] = [
+    names::NOTIFICATION_INBOX_KEYSPACE,
+    names::NOTIFICATION_OUTBOX_KEYSPACE,
+    names::OBJECT_METADATA_KEYSPACE,
+    names::ABE_REKEY_KEYSPACE,
+    names::STORAGE_BACKEND_KEYSPACE,
+    names::BACKEND_INDEX_KEYSPACE,
+    names::SCHEDULE_INDEX_KEYSPACE,
+];
+
+/// The bytes of the key of a source root.
+const ROOT_KEY_BYTES: usize = 48;
 
 /// One `check` invocation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct CheckRequest {
-    /// Folder of the stopped, migrated node.
+    /// Folder of the stopped node, before or after its migration.
     pub database_path: PathBuf,
+    /// Metadata folder of a node before its migration; defaults to `<database_path>/craqle`.
+    pub craqle_path: Option<PathBuf>,
+    /// Its document sync database; defaults to `<database_path>/document-sync`.
+    pub sync_path: Option<PathBuf>,
     /// The new file for the result; without it the result is printed.
     pub output: Option<PathBuf>,
+    /// Where the files of the default storage lie, if not at the path their rows name.
+    pub files_at: Option<PathBuf>,
+    /// Reads each stored file to compare its hash.
+    pub hash_files: bool,
 }
 
 pub async fn check_node(request: CheckRequest) -> Result<(), CliError> {
-    let folder = request.database_path.display();
-    Err(refused(format!("this build cannot check {folder} yet")).into())
+    let write = move || write_result(request);
+    Ok(tokio::task::spawn_blocking(write).await??)
+}
+
+fn write_result(request: CheckRequest) -> Result<(), BackupError> {
+    let Some(output) = request.output.clone() else {
+        return Check::read(request)?.write(std::io::stdout().lock());
+    };
+    // Told before the node is read, which may take long.
+    if output.try_exists()? {
+        let output = output.display();
+        return Err(refused(format!("{output} exists already; name a new file")));
+    }
+    check_target_path(&[&request.database_path], &output)?;
+    let check = Check::read(request)?;
+    let findings = check.findings();
+    let file = File::create_new(&output)?;
+    check.write(BufWriter::new(&file))?;
+    file.sync_all()?;
+    if !findings.is_empty() {
+        println!("Found on this node alone:");
+    }
+    for finding in findings {
+        println!("- {finding}");
+    }
+    println!(
+        "{} holds the result. Put it beside the others with `compare`.",
+        output.display()
+    );
+    Ok(())
+}
+
+/// One pass over a node. It keeps an entry for each group, user, document and bucket, and eight
+/// bytes for each stored copy and version.
+pub(super) struct Check {
+    node: Arc<StoppedNode>,
+    request: CheckRequest,
+    config: RealmConfigDocument,
+    /// The shards of each node by the settings this node has, and its own ones.
+    holders: BTreeMap<String, ShardSet>,
+    held: ShardSet,
+    entries: BTreeMap<(&'static str, String), Held>,
+    /// What is wrong and where, with the number of cases and the first of them.
+    findings: BTreeMap<(&'static str, String), (Weight, u64, String)>,
+    /// The documents by the id the graph store gives their graph.
+    graphs: HashMap<[u8; 16], String>,
+    /// The short names of the stored copies in order, and of those whose file is not as it should be.
+    copies: Vec<u64>,
+    lost_copies: Vec<u64>,
+    versions: Vec<u64>,
+    /// Whether the folder of a storage is there.
+    folders: BTreeMap<PathBuf, bool>,
+    problems: Vec<String>,
+}
+
+impl Check {
+    pub(super) fn read(request: CheckRequest) -> Result<Self, BackupError> {
+        let mut check = Self::open(request)?;
+        let mut names = check.node.names()?;
+        // A version is read after the copies it names, and a graph after its document.
+        names.sort_by_key(|name| match name.as_str() {
+            names::BLOB_LOCATIONS_KEYSPACE | names::PENDING_LOCATION_KEYSPACE => 0,
+            names::BLOB_HEAD_KEYSPACE => 2,
+            name if name.starts_with(names::GRAPH_SPACE_PREFIX) => 3,
+            _ => 1,
+        });
+        for name in names {
+            check.read_keyspace(&name)?;
+        }
+        if !check.problems.is_empty() {
+            let problems = check.problems.join("\n- ");
+            return Err(refused(format!(
+                "this node cannot be checked:\n- {problems}"
+            )));
+        }
+        check.find_gaps();
+        Ok(check)
+    }
+
+    /// Writes the result line by line, as [`Line`] describes it.
+    pub(super) fn write(self, mut output: impl Write) -> Result<(), BackupError> {
+        let findings = self.findings();
+        let node = NodeId::from_bytes(self.node.id()).map_err(std::io::Error::other)?;
+        let others = self.config.nodes.iter();
+        let others = others.filter(|other| other.kind.is_sync_eligible());
+        let mut write = |line: &Line| -> Result<(), BackupError> {
+            serde_json::to_writer(&mut output, line).map_err(std::io::Error::from)?;
+            Ok(output.write_all(b"\n")?)
+        };
+        write(&Line::Node(NodeLine {
+            realm: self.config.realm_id.to_string(),
+            node: node.to_string(),
+            form: self.node.form(),
+            realm_nodes: others.map(|other| other.node_id.clone()).collect(),
+            holders: self.holders,
+        }))?;
+        let (mut kinds, mut shards) = (BTreeMap::new(), BTreeMap::new());
+        for ((kind, id), held) in self.entries {
+            // Only rows that are left over name such a document, which the findings tell.
+            if kind == "document" && held.facts.is_empty() {
+                continue;
+            }
+            let entry = held.into_entry(kind, id);
+            KindSum::add(&mut kinds, &entry);
+            ShardSum::add(&mut shards, &entry);
+            write(&Line::Entry(entry))?;
+        }
+        for finding in findings {
+            write(&Line::Finding(finding))?;
+        }
+        let kinds = kinds.into_values().map(Line::Kind);
+        let shards = shards.into_values().map(Line::Shard);
+        for line in kinds.chain(shards).chain([Line::End]) {
+            write(&line)?;
+        }
+        Ok(output.flush()?)
+    }
+
+    fn findings(&self) -> Vec<Finding> {
+        let findings = self.findings.iter();
+        let findings = findings.map(|((what, at), (weight, number, first))| Finding {
+            weight: *weight,
+            what: what.to_string(),
+            at: at.clone(),
+            number: *number,
+            first: first.clone(),
+        });
+        findings.collect()
+    }
+
+    fn open(request: CheckRequest) -> Result<Self, BackupError> {
+        let node = StoppedNode::open(&request)?;
+        let config = node
+            .rows(names::REALM_CONFIG_KEYSPACE)?
+            .next()
+            .transpose()?;
+        let Some((_, config)) = config else {
+            return Err(refused("the node holds no settings of a realm".to_string()));
+        };
+        let config: RealmConfigDocument = decode(&config).map_err(|error| {
+            refused(format!(
+                "the settings of the realm have an unknown form: {error}"
+            ))
+        })?;
+        let shards = config.strategies.iter().flat_map(|strategy| {
+            (0..strategy.shard_count).map(|shard| PlacementRef {
+                strategy_id: strategy.strategy_id,
+                shard,
+            })
+        });
+        let mut holders = BTreeMap::<String, ShardSet>::new();
+        for shard in shards {
+            for holder in resolve_shard_holders(&config, &shard) {
+                holders.entry(holder.to_string()).or_default().insert(shard);
+            }
+        }
+        let id = NodeId::from_bytes(node.id()).map_err(std::io::Error::other)?;
+        Ok(Self {
+            held: holders.get(&id.to_string()).cloned().unwrap_or_default(),
+            holders,
+            node: Arc::new(node),
+            request,
+            config,
+            entries: BTreeMap::new(),
+            findings: BTreeMap::new(),
+            graphs: HashMap::new(),
+            copies: Vec::new(),
+            lost_copies: Vec::new(),
+            versions: Vec::new(),
+            folders: BTreeMap::new(),
+            problems: Vec::new(),
+        })
+    }
+
+    fn read_keyspace(&mut self, name: &str) -> Result<(), BackupError> {
+        let Some(kind) = kind_of(name) else {
+            let problem = format!("this command does not know the keyspace {name}");
+            self.problems.push(problem);
+            return Ok(());
+        };
+        let (mut rows, mut unreadable, mut first) = (0, 0, None);
+        let node = self.node.clone();
+        for row in node.rows(name)? {
+            let (key, value) = row?;
+            rows += 1;
+            if u64::is_multiple_of(rows, PROGRESS_ROWS) {
+                eprintln!("{name}: {rows} rows read");
+            }
+            match self.read_row(name, kind, &key, &value) {
+                Ok(()) => {}
+                Err(RowError::Stopped(error)) => return Err(error),
+                Err(RowError::Unreadable(error)) => {
+                    unreadable += 1;
+                    first.get_or_insert_with(|| format!("{}: {error}", hex::encode(&key)));
+                }
+            }
+        }
+        if let Some(first) = first {
+            self.problems.push(format!(
+                "{unreadable} rows of the keyspace {name} have an unknown form, the first one is \
+                 {first}"
+            ));
+        }
+        match name {
+            names::BLOB_LOCATIONS_KEYSPACE | names::PENDING_LOCATION_KEYSPACE => {
+                self.copies.sort_unstable();
+                self.lost_copies.sort_unstable();
+            }
+            names::BLOB_VERSIONS_KEYSPACE => self.versions.sort_unstable(),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn entry(&mut self, kind: &'static str, id: &str, place: Place) -> &mut Held {
+        let entry = self.entries.entry((kind, id.to_string()));
+        entry.or_insert_with(|| Held::new(place))
+    }
+
+}
+
+/// The databases of a stopped node, open only for reads and locked meanwhile.
+enum StoppedNode {
+    /// Release 3.0.0-alpha.159 after the first step of its migration.
+    Old(Box<OldNode>, [u8; 32]),
+    New(Database, Snapshot, [u8; 32]),
+}
+
+type NodeRows<'a> = Box<dyn Iterator<Item = Result<(ByteView, ByteView), BackupError>> + 'a>;
+
+impl StoppedNode {
+    fn open(request: &CheckRequest) -> Result<Self, BackupError> {
+        let root = &request.database_path;
+        let main = open_stopped(root, OpenOptions::new().read_only(true))?;
+        refuse_newer(stored_layout(&main)?)?;
+        let names = main.keyspace_names()?;
+        if (names.iter()).any(|name| name.starts_with(names::GRAPH_SPACE_PREFIX)) {
+            let (node, snapshot) = (node_id(&main)?, main.snapshot());
+            return Ok(Self::New(main, snapshot, node));
+        }
+        check_form(&main, root)?;
+        let node = node_id(&main)?;
+        let craqle = (request.craqle_path.clone()).unwrap_or_else(|| root.join("craqle"));
+        let sync = (request.sync_path.clone()).unwrap_or_else(|| root.join("document-sync"));
+        let old = OldNode::open(main, &sync, &craqle.join("store"))?;
+        Ok(Self::Old(Box::new(old), node))
+    }
+
+    fn form(&self) -> Form {
+        match self {
+            Self::Old(..) => Form::Old,
+            Self::New(..) => Form::New,
+        }
+    }
+
+    fn id(&self) -> &[u8; 32] {
+        match self {
+            Self::Old(_, node) | Self::New(_, _, node) => node,
+        }
+    }
+
+    fn names(&self) -> Result<Vec<String>, BackupError> {
+        match self {
+            Self::Old(old, _) => old.names(),
+            Self::New(database, ..) => Ok(database.keyspace_names()?),
+        }
+    }
+
+    fn get(&self, name: &str, key: &[u8]) -> Result<Option<ByteView>, BackupError> {
+        match self {
+            Self::Old(old, _) => old.get(name, key),
+            Self::New(database, snapshot, _) => match database.existing_keyspace(name)? {
+                Some(rows) => Ok(snapshot.get(&rows, key)?),
+                None => Ok(None),
+            },
+        }
+    }
+
+    /// The rows of the keyspace `name`, read from the database as the caller asks for them.
+    fn rows<'a>(&'a self, name: &'a str) -> Result<NodeRows<'a>, BackupError> {
+        Ok(match self {
+            Self::Old(old, _) => Box::new(old.rows(name)?),
+            Self::New(database, snapshot, _) => {
+                let rows = database.existing_keyspace(name)?;
+                let rows = rows.map(|rows| snapshot.iter(&rows));
+                Box::new((rows.into_iter().flatten()).map(|row| Ok(row.into_inner()?)))
+            }
+        })
+    }
+}
+
+/// What the node holds of one group, document, bucket and so on.
+struct Held {
+    place: Place,
+    /// The name of a fact, whether it is about this node alone, and the fact.
+    facts: Vec<(Cow<'static, str>, bool, Fact)>,
+    links: u64,
+    listed: u8,
+    /// Whether the node still has to enter the document or to build its graph.
+    is_open: bool,
+    /// The time and id of the newest event in the log of a document.
+    newest: Option<(u64, Ulid)>,
+}
+
+enum Fact {
+    /// The number of rows and one sum over all of them, in any order.
+    Rows(u64, u128),
+    Number(u64),
+    Text(String),
+}
+
+impl Held {
+    fn new(place: Place) -> Self {
+        Self {
+            place,
+            facts: Vec::new(),
+            links: 0,
+            listed: 0,
+            is_open: false,
+            newest: None,
+        }
+    }
+
+    /// Adds one row to a fact that is the same on every node with the entry.
+    fn count(&mut self, name: &'static str, key: &[u8], value: &[u8]) {
+        self.add_row(Cow::Borrowed(name), false, key, value);
+    }
+
+    /// Adds one row to a fact about this node alone.
+    fn count_own(&mut self, name: &'static str, key: &[u8], value: &[u8]) {
+        self.add_row(Cow::Borrowed(name), true, key, value);
+    }
+
+    fn add_row(&mut self, name: Cow<'static, str>, is_own: bool, key: &[u8], value: &[u8]) {
+        let hash = row_hash(key, value);
+        match self.fact(&name) {
+            Some(Fact::Rows(rows, sum)) => {
+                *rows += 1;
+                *sum = sum.wrapping_add(hash);
+            }
+            _ => self.facts.push((name, is_own, Fact::Rows(1, hash))),
+        }
+    }
+
+    fn number(&mut self, name: &'static str, more: u64) {
+        match self.fact(name) {
+            Some(Fact::Number(number)) => *number += more,
+            _ => self.facts.push((name.into(), true, Fact::Number(more))),
+        }
+    }
+
+    fn fact(&mut self, name: &str) -> Option<&mut Fact> {
+        let mut facts = self.facts.iter_mut();
+        let found = facts.find(|(found, ..)| *found == name);
+        found.map(|(_, _, fact)| fact)
+    }
+
+    fn into_entry(mut self, kind: &str, id: String) -> Entry {
+        if self.links > 0 {
+            self.number("links", self.links);
+        }
+        let (mut facts, mut own) = (BTreeMap::new(), BTreeMap::new());
+        for (name, is_own, fact) in self.facts {
+            let text = match fact {
+                Fact::Rows(rows, sum) => format!("{rows} {sum:032x}"),
+                Fact::Number(number) => number.to_string(),
+                Fact::Text(text) => text,
+            };
+            let facts = if is_own { &mut own } else { &mut facts };
+            facts.insert(name.into_owned(), text);
+        }
+        Entry {
+            kind: kind.to_string(),
+            id,
+            place: self.place,
+            facts,
+            own,
+        }
+    }
+}
+
+/// The value as this release writes it, which orders each map.
+fn encoded(value: &impl Serialize) -> Result<Vec<u8>, RowError> {
+    Ok(postcard::to_allocvec(value)?)
+}
+
+pub(super) fn row_hash(key: &[u8], value: &[u8]) -> u128 {
+    let mut hasher = Hasher::new();
+    // The length tells `ab` with `c` from `a` with `bc`.
+    hasher.update(&(key.len() as u64).to_be_bytes());
+    hasher.update(key);
+    hasher.update(value);
+    u128::from_be_bytes(short_hash(&hasher))
+}
+
+fn short_hash<const BYTES: usize>(hasher: &Hasher) -> [u8; BYTES] {
+    let mut hash = [0; BYTES];
+    hasher.finalize_xof().fill(&mut hash);
+    hash
+}
+
+fn too_short() -> RowError {
+    RowError::unreadable("it is too short")
 }
