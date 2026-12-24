@@ -41,6 +41,7 @@ use tracing::warn;
 use ulid::Ulid;
 
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::checked_write::CheckedWrite;
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
@@ -140,32 +141,28 @@ impl Operation for MutatePlacementOperation {
     }
 
     fn first(&mut self) -> PlacementTurn {
-        let Some(auth_context) = self.auth_context.clone() else {
+        let Some(check) = self.check() else {
             return self.run_write();
         };
-        if auth_context.realm_id != self.actor.realm_id {
+        if check.auth_context.realm_id != self.actor.realm_id {
             return Err(MutatePlacementError::Unauthorized {
                 node_id: self.actor.node_id,
             });
         }
-        Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context,
-                path: policy_admin_path(self.actor.realm_id),
-                required_permission: Permission::WRITE,
-            },
-        ))))
+        let check = CheckPermissionsOperation::new(check);
+        Ok(Next::Call(IoCall::child(check)))
     }
 
     fn next(&mut self, result: IoResult) -> PlacementTurn {
-        if self.checked {
-            return result
-                .child::<RealmConfigDocument, MutatePlacementError>()?
-                .map(Next::Done);
-        }
         let unauthorized = MutatePlacementError::Unauthorized {
             node_id: self.actor.node_id,
         };
+        if self.checked {
+            return result
+                .child::<Option<RealmConfigDocument>, MutatePlacementError>()??
+                .map(Next::Done)
+                .ok_or(unauthorized);
+        }
         match result.child::<bool, AuthorizationError>()? {
             Ok(true) => self.run_write(),
             Ok(false) => Err(unauthorized),
@@ -208,6 +205,14 @@ impl MutatePlacementOperation {
         }
     }
 
+    fn check(&self) -> Option<CheckPermissionsConfig> {
+        Some(CheckPermissionsConfig {
+            auth_context: self.auth_context.clone()?,
+            path: policy_admin_path(self.actor.realm_id),
+            required_permission: Permission::WRITE,
+        })
+    }
+
     /// The write transaction of the mutations.
     fn write(&self) -> PlacementWrite {
         PlacementWrite {
@@ -227,7 +232,8 @@ impl MutatePlacementOperation {
 
     fn run_write(&mut self) -> PlacementTurn {
         self.checked = true;
-        Ok(Next::Call(IoCall::child(self.write())))
+        let write = CheckedWrite::new(self.check(), self.write());
+        Ok(Next::Call(IoCall::child(write)))
     }
 }
 
