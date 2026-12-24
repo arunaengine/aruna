@@ -205,18 +205,6 @@ impl DockerBackend {
         ))
     }
 
-    /// Whether the node shall keep this container, whose program ended with an error. One that
-    /// the node stopped itself, such as that of an ended session, is no failure.
-    fn keep_container(&self, status: &AttemptStatus) -> bool {
-        let ended = matches!(
-            status.phase,
-            AttemptPhase::Exited {
-                code: 0 | 137 | 143
-            }
-        );
-        self.config.keep_failed && status.is_terminal() && !ended
-    }
-
     async fn ensure_image(
         &self,
         image: &str,
@@ -1109,7 +1097,6 @@ impl ExecutorBackend for DockerBackend {
                     "cannot tombstone a live attempt".to_string(),
                 ));
             }
-            Ok(status) if self.keep_container(&status) => {}
             Ok(_) => match self.force_remove(&context.attempt).await? {
                 RemoveOutcome::Removed | RemoveOutcome::Gone => {}
                 RemoveOutcome::Foreign => {
@@ -1134,12 +1121,7 @@ impl ExecutorBackend for DockerBackend {
         let attempt = &context.attempt;
         attempt.validate().map_err(BackendError::InvalidSpec)?;
         if self.config.keep_failed {
-            match self.status_attempt(attempt).await {
-                Ok(status) if self.keep_container(&status) => return Ok(()),
-                Ok(_) => {}
-                Err(BackendError::NotFound(_)) => return Ok(()),
-                Err(error) => return Err(error),
-            }
+            return Ok(());
         }
         match self.force_remove(attempt).await? {
             RemoveOutcome::Removed | RemoveOutcome::Gone => Ok(()),
