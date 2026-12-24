@@ -382,7 +382,8 @@ impl RawExportOperation {
         if let Err(pending) = embedded::<(), Option<ExportMetadataResult>>(turn) {
             return Ok(pending);
         }
-        let mut raw = RawDisplayOperation::new(self.request.document_id);
+        let record = self.record.as_ref().ok_or(MetadataApiError::NotFound)?;
+        let mut raw = RawDisplayOperation::of_record(record);
         let turn = raw.first().map_err(raw_error)?;
         self.stage = RawStage::Raw(raw);
         self.raw_turn(turn)

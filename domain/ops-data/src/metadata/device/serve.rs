@@ -581,7 +581,7 @@ impl Operation for ReadGraphOperation {
                 MetadataEvent::GraphSnapshotResult { snapshot, .. } => {
                     self.snapshot = Some(*snapshot);
                     self.step = GraphStep::Raw;
-                    let raw = RawDisplayOperation::new(self.document_id);
+                    let raw = RawDisplayOperation::of_record(self.record()?);
                     Ok(Next::Call(IoCall::child(raw)))
                 }
                 other => {

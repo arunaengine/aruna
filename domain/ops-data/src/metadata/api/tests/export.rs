@@ -103,6 +103,47 @@ async fn raw_export_fenced() {
     assert!(matches!(fenced, Err(MetadataApiError::NotFound)));
 }
 
+// A received change is logged before its document's row names it. Until then the raw view shows
+// the text that the readers of the row may read.
+#[tokio::test]
+async fn raw_follows_row() {
+    let test = metadata_test();
+    let record = public_record(Ulid::generate(), Ulid::generate());
+    let text = |name: &str| {
+        format!(
+            r#"{{"@context":"https://w3id.org/ro/crate/1.1/context","@graph":[],"name":"{name}"}}"#
+        )
+    };
+    let authored = |name| MetadataEventPayload::RoCrate { jsonld: text(name) };
+    seed_raw_document(&test, &record, authored("open")).await;
+    let mut closed = record.clone();
+    closed.public = false;
+    closed.updated_at_ms += 1;
+    closed.last_event_id = record.last_event_id.increment().expect("a later event");
+    let received = MetadataEventRecord {
+        event_id: closed.last_event_id,
+        record: closed,
+        user_id: UserId::local(Ulid::generate(), TEST_REALM_ID),
+        node_id: iroh::SecretKey::from_bytes(&[8u8; 32]).public(),
+        payload: authored("secret"),
+        occurred_at_ms: 2,
+    };
+    let logged = aruna_core::storage_entries::create_event_entry(&received);
+    write_entry(&test, logged.expect("event entry encodes")).await;
+
+    let export = ExportOperation::new(TEST_REALM_ID, raw_request(record.document_id));
+    let shown = drive(export, &test.context).await.expect("a raw view");
+    let ExportMetadataResult::Raw { raw, .. } = shown else {
+        panic!("expected the raw view, got {shown:?}");
+    };
+    assert_eq!(raw.revision.winning_event_id, record.last_event_id);
+    assert!(
+        !raw.revision.jsonld.contains("secret"),
+        "{}",
+        raw.revision.jsonld
+    );
+}
+
 #[tokio::test]
 async fn raw_renders_scaffold() {
     // A document created from fields has no raw revision: its raw view waits for the graph like
