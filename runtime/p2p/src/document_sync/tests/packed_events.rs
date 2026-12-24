@@ -718,3 +718,40 @@ async fn relayed_eviction_applies() {
     }
     assert_eq!((covered, present), (true, true));
 }
+
+// A target of a moving shard learns first that it became a holder, and publishes. A node that still
+// has it as a mere member must not refuse its document for good.
+#[tokio::test]
+async fn early_holder_waits() {
+    let topic = packed_topic(SHARDS[0]);
+    let nodes = [91, 92].map(node);
+    let early = packed_node(91, &nodes[1..]).await.0;
+    let (service, storage) = packed_node(92, &nodes[..1]).await;
+    let peers = vec![nodes[0]];
+    service.ensure_sync_topics(&[topic], peers).unwrap();
+    exchange(&service, &early, &[topic], || false);
+    let create = created(SHARDS[0], 1);
+    let document = publishable(lifecycle_event(&create));
+    let event = early.publish_documents(vec![document], Vec::new()).await;
+    assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+    let install = async |publishers: &[NodeId]| {
+        let (none, verified) = (BTreeSet::new(), BTreeSet::from([topic]));
+        let (topics, members, publishers) = ([topic], nodes.to_vec(), publishers.to_vec());
+        let set =
+            service.reconcile_shard_membership(&topics, members, publishers, &none, &verified);
+        set.await.expect("the holder set installs");
+    };
+
+    install(&nodes[1..]).await;
+    exchange(&early, &service, &[topic], || false);
+    service.reconcile_document_topics([topic]).await.unwrap();
+    assert!(refused(&storage).await.is_empty(), "refused for good");
+    assert!(row_of(&storage, &logged(&create)).await.is_none());
+
+    install(&nodes).await;
+    service.reconcile_document_topics([topic]).await.unwrap();
+    let present = row_of(&storage, &logged(&create)).await.is_some();
+    early.shutdown().await;
+    service.shutdown().await;
+    assert!(present, "the document of the new holder is missing");
+}
