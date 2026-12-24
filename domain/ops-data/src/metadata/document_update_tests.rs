@@ -823,7 +823,7 @@ fn checks_expected_revision() {
 }
 
 // An entry can arrive before its event. A change with an older base conflicts with it, and one
-// that names no base is planned again behind it.
+// that names no base is planned again behind it, once this holder has all of a closed document.
 #[test]
 fn newer_row_conflicts() {
     let old = record(&actor());
@@ -831,24 +831,27 @@ fn newer_row_conflicts() {
     (row.last_event_id, row.updated_at_ms) =
         (Ulid::from_parts(fixed_ms() + 1_000, 1), fixed_ms() + 1_000);
     let (expected, current) = (old.last_event_id, row.last_event_id);
-    for (base, refused) in [
-        (
-            Some(expected),
-            UpdateDocumentError::RevisionConflict { expected, current },
-        ),
-        (None, IoError::Conflict.into()),
+    let revision = UpdateDocumentError::RevisionConflict { expected, current };
+    let pending = || UpdateDocumentError::GraphPending { expected: current };
+    let conflict = UpdateDocumentError::from(IoError::Conflict);
+    for (planned, public, base, answer) in [
+        (&old, false, Some(expected), Some(revision)),
+        (&old, false, None, Some(pending())),
+        (&row, false, None, Some(pending())),
+        (&old, true, None, Some(conflict)),
+        (&row, true, None, None),
     ] {
-        let mut write = commit(&old, replace(&old, "Edit"));
+        let row = MetadataRegistryRecord {
+            public,
+            ..row.clone()
+        };
+        let mut write = commit(planned, replace(planned, "Edit"));
         write.config.expected_revision = base;
         to_sidecars(&mut write, &row).unwrap();
         let sidecars = sidecars(&old, first_budget(&old));
         write.next(IoResult::Values(sidecars)).unwrap();
-        assert_eq!(write.next(sizes(&old)), Err(refused));
+        assert_eq!(write.next(sizes(&old)).err(), answer);
     }
-    let edit = replace(&row, "Edit");
-    let mut again = UpdateDocumentOperation::new(config(actor(), &row, edit));
-    to_plan(&mut again, &row).unwrap();
-    assert!(again.event_id > current);
 }
 
 #[test]

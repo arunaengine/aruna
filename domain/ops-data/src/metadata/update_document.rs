@@ -1131,6 +1131,10 @@ impl UpdateCommitOperation {
         {
             return Err(UpdateDocumentError::RevisionConflict { expected, current });
         }
+        // What this holder does not have yet of a closed document, no change here can take back.
+        if current > logged && self.stored.as_ref().is_some_and(|row| !row.public) {
+            return Err(UpdateDocumentError::GraphPending { expected: current });
+        }
         // A later event came since the change was planned, which then has to follow that one.
         if self.event_id <= current {
             return Err(IoError::Conflict.into());
