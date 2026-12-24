@@ -26,6 +26,7 @@ use crate::structs::identity::realm::{RealmAuthorizationDocument, RealmConfigDoc
 use crate::structs::identity::user::User;
 use crate::types::RoleId;
 use crate::user::id::UserId;
+use crate::user::validation::DEACTIVATED_ATTRIBUTE;
 use ulid::Ulid;
 
 pub fn overlay_group_state(group: &mut Group, reducer_state: &AdminDocumentState) {
@@ -434,6 +435,11 @@ pub fn materialize_user_operation(
             }
         }
         _ => {}
+    }
+    // Contradicting changes never switch an account on, whichever change came last.
+    if let Some(status) = reducer_state.contradicted_status() {
+        user.attributes
+            .insert(DEACTIVATED_ATTRIBUTE.to_string(), status);
     }
 
     user
