@@ -211,12 +211,15 @@ fn open_hides_ended() {
         operation.next(read_result(&revoked)),
         Err(ShareError::Unavailable)
     );
-    let mut unknown = open(&link(ShareMode::Read), None);
-    unknown.first().unwrap();
-    assert_eq!(
-        unknown.next(IoResult::Values(vec![None])),
-        Err(ShareError::Unavailable)
-    );
+    // An unknown link and one whose row cannot be read.
+    for row in [None, Some(vec![0xff; 3].into())] {
+        let mut unknown = open(&link(ShareMode::Read), None);
+        unknown.first().unwrap();
+        assert_eq!(
+            unknown.next(IoResult::Values(vec![row])),
+            Err(ShareError::Unavailable)
+        );
+    }
     // A visit token cannot reopen a link to skip its password.
     let own = link(ShareMode::Read);
     let mut replay = OpenShareOperation::new(OpenShareConfig {

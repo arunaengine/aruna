@@ -514,6 +514,56 @@ fn observed_name_name() {
     assert!(state.conflicts.is_empty());
 }
 
+// Two changes of an account's status that did not see each other leave it switched off, by an
+// administrator before its install. A later change that saw both settles it for good.
+#[test]
+fn contradicted_status_off() {
+    let status = |origin, observed: &[u8], value: Option<&str>| {
+        let key = DEACTIVATED_ATTRIBUTE.to_string();
+        let clock = (observed.iter()).fold(AdminDocumentClock::default(), |clock, seen| {
+            clock.with_observed(node(*seen), 1)
+        });
+        let operation = match value {
+            Some(value) => AdminDocumentOperation::UserAttributeSet {
+                key,
+                value: value.to_string(),
+            },
+            None => AdminDocumentOperation::UserAttributeRemoved { key },
+        };
+        event(origin, node(origin), 1, clock, operation)
+    };
+    let (admin, install) = (Some("true"), Some(STOPPED_BY_INSTALL));
+    for (one, other, expected) in [
+        (admin, install, admin),
+        (admin, None, admin),
+        (install, None, install),
+    ] {
+        for values in [[one, other], [other, one]] {
+            let mut state = user_state();
+            let mut user = None;
+            let mut change = |user: Option<User>, event: AdminDocumentEvent| {
+                assert_eq!(state.apply(&event), Ok(AdminApplyStatus::Applied));
+                materialize_user_operation(user_id(), user.as_ref(), &state, &event)
+            };
+            for (origin, value) in (1u8..).zip(values) {
+                user = Some(change(user, status(origin, &[], value)));
+            }
+            let stored = |user: &User| user.attributes.get(DEACTIVATED_ATTRIBUTE).cloned();
+            let mut user = user.expect("a stored account");
+            assert_eq!(stored(&user).as_deref(), expected, "{values:?}");
+
+            // An account that was stored as active before is put right with its next change.
+            user.attributes.clear();
+            let user = change(Some(user), set_name(3, 3, "Alice"));
+            assert_eq!(stored(&user).as_deref(), expected, "{values:?}");
+            let user = change(Some(user), status(4, &[1, 2], None));
+            assert!(!user.is_deactivated(), "{values:?}");
+            let user = change(Some(user), set_name(5, 5, "Bob"));
+            assert!(!user.is_deactivated(), "settled before: {values:?}");
+        }
+    }
+}
+
 #[test]
 fn concurrent_name_recorded() {
     let mut state = user_state();

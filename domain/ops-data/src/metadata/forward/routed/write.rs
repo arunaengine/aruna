@@ -181,6 +181,8 @@ pub struct ApplyBatchOperation {
     frame: Vec<u8>,
     holders: VecDeque<NodeId>,
     asked: Option<NodeId>,
+    /// Whether the edit itself failed at a holder, not only the way to it.
+    refused: bool,
     detail: String,
 }
 
@@ -204,6 +206,7 @@ impl ApplyBatchOperation {
             frame: Vec::new(),
             holders: VecDeque::new(),
             asked: None,
+            refused: false,
             detail: "the document's bucket has no reachable holder".to_string(),
         }
     }
@@ -229,7 +232,8 @@ impl ApplyBatchOperation {
 
     fn ask(&mut self) -> Result<Next<MetadataRegistryRecord>, MetadataWriteError> {
         let Some(holder) = self.holders.pop_front() else {
-            return Err(undeliverable(std::mem::take(&mut self.detail)));
+            let detail = std::mem::take(&mut self.detail);
+            return Err(self.undelivered(detail));
         };
         self.asked = Some(holder);
         Ok(Next::Call(peer_call(
@@ -251,6 +255,7 @@ impl ApplyBatchOperation {
             Ok(MetadataTransportMessage::ForwardedApplyBatch {
                 result: Err(SyncRefusal::Unavailable),
             }) => {
+                self.refused = true;
                 self.detail = format!("{holder}: holder could not apply the device edit");
                 self.ask()
             }
@@ -258,17 +263,26 @@ impl ApplyBatchOperation {
                 result: Err(refusal),
             }) => Err(batch_refusal(refusal)),
             Ok(other) => Err(unexpected_response(other)),
-            Err(PeerRequestError::NotSent(error)) => {
-                warn!(holder = %holder, error = %error, "Failed to forward a device edit to holder");
-                self.detail = format!("{holder}: {error}");
+            Err(failure @ PeerRequestError::NotSent(_)) => {
+                warn!(holder = %holder, error = ?failure, "Failed to forward a device edit to holder");
+                self.refused |= !failure.is_unreachable();
+                self.detail = format!("{holder}: {failure:?}");
                 self.ask()
             }
             Err(error) => {
                 warn!(holder = %holder, error = ?error, "Failed to forward a device edit to holder");
-                Err(undeliverable(format!(
+                Err(self.undelivered(format!(
                     "forward to holder `{holder}` may have applied the device edit before failing; refusing to replay it: {error:?}"
                 )))
             }
+        }
+    }
+
+    /// The edit reached nobody only if no holder refused it.
+    fn undelivered(&self, detail: String) -> MetadataWriteError {
+        match self.refused || self.asked.is_none() {
+            true => MetadataWriteError::Undeliverable(detail),
+            false => MetadataWriteError::Unreachable(detail),
         }
     }
 }

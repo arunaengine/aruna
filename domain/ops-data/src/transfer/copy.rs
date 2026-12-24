@@ -44,7 +44,7 @@ use aruna_core::structs::storage::global_id::GlobalId;
 use aruna_core::structs::storage::origin::{OriginVersion, VersionOrigin};
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_core::structs::storage::routing::{NodeRouting, RoutingSnapshot, resolve_backend};
-use aruna_core::types::GroupId;
+use aruna_core::types::{GroupId, Key};
 use aruna_core::user::id::UserId;
 use aruna_ops_identity::groups::routing::{BucketRules, RoutingInputsError, SnapshotOperation};
 use aruna_ops_identity::placement::policy::gate::{GateContext, GateContextError, GateOperation};
@@ -387,10 +387,11 @@ impl CopyObjectOperation {
     }
 }
 
-/// Reads a copy source a member streams to the destination's coordinator; the conditions are
-/// checked before any byte moves.
+/// Reads a copy source a member streams to the destination's coordinator; the encryption of both
+/// buckets and the conditions are checked before any byte moves.
 #[derive(Debug, PartialEq)]
 pub struct ReadCopyOperation {
+    buckets: [String; 2],
     read: Option<ReadSourceOperation>,
     conditions: CopySourceConditions,
 }
@@ -400,11 +401,28 @@ impl Operation for ReadCopyOperation {
     type Error = CopyObjectError;
 
     fn first(&mut self) -> CopyTurn<GetObjectResult> {
-        let read = self.read.take().ok_or(IoError::Unfinished)?;
-        Ok(Next::Call(IoCall::child(read)))
+        let settings = (self.buckets.iter()).map(|bucket| {
+            (
+                BUCKET_ENCRYPTION_KEYSPACE,
+                Key::from(bucket.as_bytes().to_vec()),
+            )
+        });
+        Ok(Next::Call(IoCall::Read(settings.collect())))
     }
 
     fn next(&mut self, result: IoResult) -> CopyTurn<GetObjectResult> {
+        if let Some(read) = self.read.take() {
+            let mut rows = result.values()?.into_iter();
+            let mut encrypted = || {
+                BucketEncryption::from_row(rows.next().flatten().as_deref())
+                    .map(|settings| settings.is_encrypted())
+                    .map_err(|error| CopyObjectError::Get(GetObjectError::ConversionError(error)))
+            };
+            if encrypted()? && !encrypted()? {
+                return Err(CopyObjectError::EncryptionDowngrade);
+            }
+            return Ok(Next::Call(IoCall::child(read)));
+        }
         let source = result.child::<GetObjectResult, GetObjectError>()??;
         let (location, metadata) = (source.location.as_ref(), source.source_metadata.as_ref());
         let modified = source_modified(source.info.version_created_at, location, metadata);
@@ -417,11 +435,13 @@ impl Operation for ReadCopyOperation {
 impl ReadCopyOperation {
     pub fn new(
         input: GetObjectInput,
+        dest_bucket: &str,
         restrictions: Option<Vec<PathRestriction>>,
         conditions: &CopySourceConditions,
         token: Option<TokenRead>,
     ) -> Self {
         Self {
+            buckets: [input.bucket.clone(), dest_bucket.to_string()],
             read: Some(ReadSourceOperation::new(input, restrictions, token)),
             conditions: conditions.clone(),
         }
@@ -514,6 +534,9 @@ impl Operation for CopyBytesOperation {
             }
             BytesStep::Source => {
                 let source = result.child::<GetObjectResult, GetObjectError>()??;
+                if source.holder_encrypted && !self.dest_encrypted && !self.allow_downgrade {
+                    return Err(CopyObjectError::EncryptionDowngrade);
+                }
                 let etag = source_etag(source.location.as_ref(), source.source_metadata.as_ref())
                     .or_else(|| source.info.etag.clone());
                 let modified = source_modified(

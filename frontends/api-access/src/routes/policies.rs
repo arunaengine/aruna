@@ -10,8 +10,8 @@ use crate::routes::access::groups::refuse_group_edit;
 use crate::server::state::ServerState;
 use aruna_core::request_policy::{
     CompiledPolicySet, MAX_EXPRESSION_BYTES, POLICIES_PER_SCOPE, PolicyDecision, PolicyKind,
-    PolicyRequest, PolicySession, PolicyTraceEntry, RequestPolicy, analyze_policy_source,
-    policy_set_hash,
+    PolicyRequest, PolicyRequestExtras, PolicySession, PolicyTraceEntry, RequestPolicy,
+    analyze_policy_source, policy_request_with, policy_set_hash,
 };
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_ops_identity::document_repository::GetConfigOperation;
@@ -229,7 +229,7 @@ pub enum PolicyResultDoc {
                         "name": "no-admin-writes",
                         "kind": "deny",
                         "when": null,
-                        "expression": "permission == 'write' && path.contains('/admin/')",
+                        "expression": "permission == 'write' && path.contains('/admin/') && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')",
                         "enabled": true
                     }
                 ],
@@ -263,6 +263,8 @@ node serves it, and every other node relays the call to one.
   one, and the stored order is the evaluation order.
 - When `expected_hash` is sent it is compared inside the write transaction, and a set changed in the
   meantime is rejected without writing.
+- A set that would deny the caller the next change of this same set is refused, because no route
+  could take it back. An expression that fails to evaluate, as with a misspelled variable, denies.
 - The new set takes effect here on commit and reaches the rest of the realm afterwards as a single
   last-writer-wins value, so other nodes keep enforcing their previous set until it arrives, and
   concurrent writes on two nodes resolve to one of them rather than merging.
@@ -280,7 +282,7 @@ node serves it, and every other node relays the call to one.
                     "name": "no-admin-writes",
                     "kind": "deny",
                     "when": "operation == 'rest'",
-                    "expression": "permission == 'write' && path.contains('/admin/')",
+                    "expression": "permission == 'write' && path.contains('/admin/') && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')",
                     "enabled": true
                 }
             ],
@@ -299,14 +301,14 @@ node serves it, and every other node relays the call to one.
                         "name": "no-admin-writes",
                         "kind": "deny",
                         "when": "operation == 'rest'",
-                        "expression": "permission == 'write' && path.contains('/admin/')",
+                        "expression": "permission == 'write' && path.contains('/admin/') && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')",
                         "enabled": true
                     }
                 ],
                 "set_hash": "beef76d4eb9ae51b89f1c27e62159a872a97c26c104ce407023bafa148821158"
             })
         ),
-        (status = 400, description = "Malformed body, unknown policy kind, malformed policy or hash, or a set that breaks the size or compile limits", body = ErrorResponse),
+        (status = 400, description = "Malformed body, unknown policy kind, malformed policy or hash, or a set that breaks the size or compile limits or would deny the caller the next change of it", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or the caller may not write the realm configuration", body = ErrorResponse),
         (status = 404, description = "This node holds no configuration document for its realm", body = ErrorResponse),
         (status = 409, description = "The stored set no longer matches `expected_hash` and nothing was written; re-read the set and retry", body = ErrorResponse),
@@ -321,19 +323,15 @@ pub async fn set_realm_policies(
     JsonBody(request): JsonBody<SetPoliciesRequest>,
 ) -> ServerResult<(StatusCode, Json<PoliciesResponse>)> {
     // Request policies live at this boundary; the operation only checks roles.
-    ensure_permission(
-        &state,
-        &auth,
-        format!("/{}/admin/config", state.get_realm_id()),
-        Permission::WRITE,
-    )
-    .await?;
+    let path = format!("/{}/admin/config", state.get_realm_id());
+    ensure_permission(&state, &auth, path.clone(), Permission::WRITE).await?;
 
     let policies = request
         .policies
         .iter()
         .map(to_request_policy)
         .collect::<ServerResult<Vec<_>>>()?;
+    refuse_lockout(&policies, &auth, &path)?;
 
     let expected_hash = request
         .expected_hash
@@ -399,7 +397,7 @@ which the group's built-in `user` and `admin` roles both grant.
                         "name": "read-only-group",
                         "kind": "deny",
                         "when": null,
-                        "expression": "permission == 'write'",
+                        "expression": "permission == 'write' && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')",
                         "enabled": true
                     }
                 ],
@@ -434,6 +432,8 @@ pub async fn get_group_policies(
   one, and the stored order is the evaluation order.
 - When `expected_hash` is sent it is compared inside the write transaction, and a set changed in the
   meantime is rejected without writing.
+- A set that would deny the caller the next change of this same set is refused, because no route
+  could take it back. An expression that fails to evaluate, as with a misspelled variable, denies.
 - The set takes effect here on commit and rides the group's authorization document to the rest of
   the realm afterwards as a single last-writer-wins value.
 - Because policies only deny, a group set can restrict the group's own members further but can never
@@ -452,7 +452,7 @@ pub async fn get_group_policies(
                 {
                     "name": "read-only-group",
                     "kind": "deny",
-                    "expression": "permission == 'write'",
+                    "expression": "permission == 'write' && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')",
                     "enabled": true
                 }
             ],
@@ -471,14 +471,14 @@ pub async fn get_group_policies(
                         "name": "read-only-group",
                         "kind": "deny",
                         "when": null,
-                        "expression": "permission == 'write'",
+                        "expression": "permission == 'write' && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')",
                         "enabled": true
                     }
                 ],
                 "set_hash": "beef76d4eb9ae51b89f1c27e62159a872a97c26c104ce407023bafa148821158"
             })
         ),
-        (status = 400, description = "Malformed body, malformed group id, unknown policy kind, malformed hash, or a set that breaks the size or compile limits", body = ErrorResponse),
+        (status = 400, description = "Malformed body, malformed group id, unknown policy kind, malformed hash, or a set that breaks the size or compile limits or would deny the caller the next change of it", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or the caller may not write this group's configuration", body = ErrorResponse),
         (status = 404, description = "This node holds no authorization document for the group", body = ErrorResponse),
         (status = 409, description = "The stored set no longer matches `expected_hash` and nothing was written, or this node is a device where group changes are made through the realm", body = ErrorResponse),
@@ -502,6 +502,8 @@ pub async fn set_group_policies(
         .iter()
         .map(to_request_policy)
         .collect::<ServerResult<Vec<_>>>()?;
+    let path = format!("/{}/g/{group_id}/admin/config", state.get_realm_id());
+    refuse_lockout(&policies, &auth, &path)?;
 
     let expected_hash = request
         .expected_hash
@@ -566,7 +568,7 @@ additionally requires READ on that group's configuration path.
                         "name": "no-admin-writes",
                         "kind": "deny",
                         "when": null,
-                        "expression": "permission == 'write' && path.contains('/admin/')",
+                        "expression": "permission == 'write' && path.contains('/admin/') && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')",
                         "enabled": true
                     },
                     {
@@ -575,7 +577,7 @@ additionally requires READ on that group's configuration path.
                         "name": "read-only-group",
                         "kind": "deny",
                         "when": null,
-                        "expression": "permission == 'write'",
+                        "expression": "permission == 'write' && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')",
                         "enabled": true
                     }
                 ]
@@ -636,7 +638,7 @@ compiling caller-supplied expressions to policy authors.
         example = json!({
             "kind": "deny",
             "when": "operation == 'rest'",
-            "expression": "permission == 'write' && path.contains('/admin/')"
+            "expression": "permission == 'write' && path.contains('/admin/') && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')"
         })
     ),
     responses(
@@ -905,6 +907,18 @@ fn parse_kind(kind: &str) -> ServerResult<PolicyKind> {
         _ => Err(ServerError::BadRequestMessage(format!(
             "unknown policy kind `{kind}`"
         ))),
+    }
+}
+
+/// Refuses a set that denies the caller the next change of it, as no route could take it back.
+fn refuse_lockout(policies: &[RequestPolicy], auth: &AuthContext, path: &str) -> ServerResult<()> {
+    let extras = PolicyRequestExtras::rest();
+    let request = policy_request_with(path, &Permission::WRITE, Some(auth), extras);
+    match candidate_set(policies)?.evaluate(&request) {
+        PolicyDecision::Allowed => Ok(()),
+        PolicyDecision::Denied { name, reason, .. } => Err(ServerError::BadRequestMessage(
+            format!("policy `{name}` would deny your next change of this policy set: {reason}"),
+        )),
     }
 }
 

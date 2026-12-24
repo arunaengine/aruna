@@ -310,12 +310,14 @@ impl PublishEventsOutcome {
     }
 }
 
-/// The ops one publish batch left on a topic: the lineage they were confirmed on and the last op
-/// of each actor, which the cursor advance checks still stand before it covers them.
+/// The applied ops one publish batch left on a topic: the lineage they were confirmed on, the last
+/// op of each actor, which the cursor advance checks still stand before it covers them, and the
+/// position of each op. A relayed event is not among them, since only a pass applies it here.
 #[derive(Debug, Default)]
 struct PublishedOps {
     lineage: [u8; 32],
     tips: BTreeMap<::irokle::ActorId, (u64, ::irokle::OpId)>,
+    applied: BTreeSet<(::irokle::ActorId, u64)>,
 }
 
 impl PublishedOps {
@@ -324,8 +326,10 @@ impl PublishedOps {
         if self.lineage != lineage {
             self.lineage = lineage;
             self.tips.clear();
+            self.applied.clear();
         }
         let body = &op.signed.body;
+        self.applied.insert((body.actor_id, body.actor_seq));
         let tip = self
             .tips
             .entry(body.actor_id)
@@ -341,6 +345,7 @@ impl PublishedOps {
             *self = later;
             return;
         }
+        self.applied.extend(later.applied);
         for (actor_id, op) in later.tips {
             let tip = self.tips.entry(actor_id).or_insert(op);
             *tip = op.max(*tip);

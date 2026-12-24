@@ -546,6 +546,7 @@ fn fill_rejects_unexpected() {
         source_policies: Vec::new(),
         served_source: None,
         reference_bound: true,
+        holder_encrypted: false,
     };
     op.next(IoResult::Child(ChildOutcome::new(Ok::<
         GetObjectResult,

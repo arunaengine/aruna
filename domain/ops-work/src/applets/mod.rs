@@ -56,6 +56,9 @@ pub enum AppletError {
     /// A visitor, a guest or the whole applet used up a cap.
     #[error("{0}")]
     Limited(String),
+    /// A hand-in is larger than the applet takes.
+    #[error("{0}")]
+    TooLarge(String),
     /// Another node decides about this applet; writes go there.
     #[error("the applet is hosted on node {0}")]
     Elsewhere(NodeId),

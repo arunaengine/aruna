@@ -10,6 +10,7 @@ use std::time::SystemTime;
 
 use crate::convergence::wait_for_convergence;
 use aruna::tasks::incoming::folder_pass::{reconcile_folder, reconcile_folders};
+use aruna_api::routes::device::dto::{EntryStateName, entry_view};
 use aruna_clock::testing::poll_until;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::effects::StorageEffect;
@@ -25,7 +26,7 @@ use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_core::structs::storage::routing::RoutingSnapshot;
 use aruna_core::structs::synced_folder::{
     ActionKind, ActionOutcome, ActionScope, EntryState, FolderMode, FolderState, ORIGIN_DEVICE_TAG,
-    RemoteBinding, SyncBase, SyncPull, SyncPullAck, SyncPullStatus, SyncRefusal,
+    RemoteBinding, SyncBase, SyncPull, SyncPullAck, SyncPullStatus, SyncRefusal, SyncedFolder,
 };
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
@@ -1189,22 +1190,52 @@ async fn refuses_foreign_bucket() -> TestResult<()> {
 #[tokio::test]
 async fn resolves_conflicts() -> TestResult<()> {
     let realm = Topology::spawn(MANAGEMENT_NODES, USER_NODES, REPLICATION_FACTOR).await?;
+    let device = realm.user_node();
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("paper.txt");
+    let (_, action) = conflicting_edits(&realm, root.path()).await?;
+    let applied = drive(
+        apply_action(device.context.node_and_realm(), action.clone()),
+        &device.context,
+    )
+    .await?;
+    assert_eq!(applied.outcome, ActionOutcome::Applied);
+    assert_eq!(std::fs::read(&file)?, b"the realm's edit");
+
+    // The same request twice must not replace the new bytes again.
+    let replayed = drive(
+        apply_action(device.context.node_and_realm(), action),
+        &device.context,
+    )
+    .await?;
+    assert_eq!(replayed.outcome, ActionOutcome::Stale);
+    assert_eq!(std::fs::read(&file)?, b"the realm's edit");
+    Ok(())
+}
+
+/// Both sides change `paper.txt` before one pass, and the realm gets the owner's edit. Answers the
+/// folder and the replace action for the entry as the owner saw it. Only the passes of the test
+/// run: one of the device's own timer would settle the conflict before the owner answers.
+async fn conflicting_edits(
+    realm: &Topology,
+    root: &std::path::Path,
+) -> TestResult<(SyncedFolder, ApplyActionInput)> {
     let group_id = realm.seed_group().await?;
     let device = realm.user_node();
     let server = realm.node(0);
     create_bucket(&server.context, group_id, realm.user_id).await?;
 
-    let root = tempfile::tempdir()?;
-    let file = root.path().join("paper.txt");
+    let file = root.join("paper.txt");
     std::fs::write(&file, b"first")?;
-    let folder = bind(&realm, root.path(), group_id).await?;
+    realm.hold_tasks(device.node_id()).await;
+    let folder = bind(realm, root, group_id).await?;
     reconcile_folder(&device.context, &folder).await?;
-    await_uploads(&realm).await?;
+    await_uploads(realm).await?;
 
     // Both sides move before the next pass.
     std::fs::write(&file, b"the owner's own edit")?;
     put_object(
-        &realm,
+        realm,
         &server.context,
         group_id,
         "paper.txt",
@@ -1222,21 +1253,26 @@ async fn resolves_conflicts() -> TestResult<()> {
         return Err(format!("both sides changed: {:?}", base.entry).into());
     };
     assert_eq!(
-        std::fs::read(root.path().join(&conflicted_copy))?,
+        std::fs::read(root.join(&conflicted_copy))?,
         b"the realm's edit"
     );
-    await_uploads(&realm).await?;
+    await_uploads(realm).await?;
     assert_eq!(
-        read_object(&realm, &server.context, group_id, "paper.txt").await?,
+        read_object(realm, &server.context, group_id, "paper.txt").await?,
         b"the owner's own edit",
         "a local edit always becomes the next realm version"
     );
 
+    // The portal sends back what it is shown, here after the owner's own edit is confirmed.
+    let base = entry_of(&device.context, folder.folder_id, "paper.txt").await?;
     let local = base.local.clone().ok_or("the entry names its local side")?;
+    let shown = entry_view("paper.txt".to_string(), base);
+    assert_eq!(shown.state, EntryStateName::Conflict);
+    let version = shown.remote.and_then(|side| side.version_id);
     let expected = ExpectedEntry {
-        fingerprint: local.fingerprint.clone().ok_or("a local fingerprint")?,
+        fingerprint: local.fingerprint.ok_or("a local fingerprint")?,
         blake3: local.blake3.ok_or("a local hash")?,
-        remote_version: None,
+        remote_version: version.map(|version| version.parse()).transpose()?,
     };
     let action = ApplyActionInput {
         folder_id: folder.folder_id,
@@ -1247,22 +1283,47 @@ async fn resolves_conflicts() -> TestResult<()> {
         expected: Some(expected),
         actor: realm.user_id,
     };
-    let applied = drive(
-        apply_action(device.context.node_and_realm(), action.clone()),
-        &device.context,
-    )
-    .await?;
-    assert_eq!(applied.outcome, ActionOutcome::Applied);
-    assert_eq!(std::fs::read(&file)?, b"the realm's edit");
+    Ok((folder, action))
+}
 
-    // The same request twice must not replace the new bytes again.
-    let replayed = drive(
-        apply_action(device.context.node_and_realm(), action),
-        &device.context,
-    )
-    .await?;
-    assert_eq!(replayed.outcome, ActionOutcome::Stale);
+/// An owner may answer a conflict after a pass settled it. The answer names the version the
+/// owner chose or nothing is replaced, and later passes publish the choice instead of undoing it.
+#[tokio::test]
+async fn keeps_chosen_version() -> TestResult<()> {
+    let realm = Topology::spawn(MANAGEMENT_NODES, USER_NODES, REPLICATION_FACTOR).await?;
+    let device = realm.user_node();
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("paper.txt");
+    let (folder, mut action) = conflicting_edits(&realm, root.path()).await?;
+    let shown = entry_of(&device.context, folder.folder_id, "paper.txt").await?;
+    let EntryState::Conflict { remote_version, .. } = shown.entry else {
+        return Err(format!("the conflict is reported: {:?}", shown.entry).into());
+    };
+    reconcile_folder(&device.context, &folder).await?;
+    let settled = entry_of(&device.context, folder.folder_id, "paper.txt").await?;
+    assert_eq!(settled.entry, EntryState::InSync);
+
+    let apply = async |action: ApplyActionInput| {
+        let apply = apply_action(device.context.node_and_realm(), action);
+        drive(apply, &device.context).await
+    };
+    assert_eq!(apply(action.clone()).await?.outcome, ActionOutcome::Stale);
+    assert_eq!(std::fs::read(&file)?, b"the owner's own edit");
+
+    let expected = action.expected.as_mut().ok_or("the shown bytes")?;
+    expected.remote_version = Some(remote_version);
+    assert_eq!(apply(action).await?.outcome, ActionOutcome::Applied);
+    for _ in 0..2 {
+        assert_eq!(std::fs::read(&file)?, b"the realm's edit");
+        reconcile_folder(&device.context, &folder).await?;
+        await_uploads(&realm).await?;
+    }
     assert_eq!(std::fs::read(&file)?, b"the realm's edit");
+    let server = &realm.node(0).context;
+    assert_eq!(
+        read_object(&realm, server, folder.group_id, "paper.txt").await?,
+        b"the realm's edit"
+    );
     Ok(())
 }
 

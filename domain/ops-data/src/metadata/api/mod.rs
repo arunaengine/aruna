@@ -171,7 +171,9 @@ impl From<aruna_core::calls::IoError> for MetadataApiError {
 
 fn map_event_error(error: MetadataError) -> MetadataApiError {
     match error {
-        MetadataError::GraphNotFound => MetadataApiError::ServiceUnavailable,
+        MetadataError::GraphNotFound | MetadataError::LocalUnavailable(_) => {
+            MetadataApiError::ServiceUnavailable
+        }
         other => MetadataApiError::Internal(other.to_string()),
     }
 }

@@ -799,11 +799,12 @@ for.
 
 **Behavior**
 - `replace_local` writes the remote version over the local file, but only while the file still
-  carries exactly the bytes `expected` names.
+  carries exactly the bytes `expected` names. The version is the `remote_version` of `expected`,
+  else the one the entry waits on. Without either the answer is 412.
 - `keep_local` publishes the local bytes as the next realm version and clears the pending state;
   in a `download_only` folder it only clears the pending state.
 - `remove_local` moves the file into the folder's `.aruna/trash/` directory; nothing is ever
-  unlinked. The answer names the entry as `local_deleted` without a local side.
+  unlinked.
 - `resolve` accepts the current state without touching either side.
 - Every action leaves an audit row, committed with the state it changed.
 
@@ -882,9 +883,6 @@ async fn act_on_entry(
         ));
     }
     let context = state.get_ctx();
-    let before = drive(read_entry(folder_id, &path), &context)
-        .await
-        .map_err(ServerError::from)?;
     let action = apply_action(
         context.node_and_realm(),
         ApplyActionInput {
@@ -903,17 +901,22 @@ async fn act_on_entry(
             "the file changed since the owner saw it".to_string(),
         ));
     }
-    // A removal drops the entry's row with the file, so its answer builds on the row before it.
-    let base = match record.trashed_to {
-        Some(_) => SyncBase {
+    // The entry of a file that is in the trash is gone, so the answer tells what became of it.
+    if record.trashed_to.is_some() {
+        let removed = SyncBase {
+            synced: None,
+            local_version_id: None,
+            synced_at_ms: record.at_ms,
             entry: EntryState::LocalDeleted,
+            pending_at: None,
             local: None,
-            ..before
-        },
-        None => drive(read_entry(folder_id, &path), &context)
-            .await
-            .map_err(ServerError::from)?,
-    };
+            remote: None,
+        };
+        return Ok(Json(entry_view(path, removed)));
+    }
+    let base = drive(read_entry(folder_id, &path), &context)
+        .await
+        .map_err(ServerError::from)?;
     Ok(Json(entry_view(path, base)))
 }
 

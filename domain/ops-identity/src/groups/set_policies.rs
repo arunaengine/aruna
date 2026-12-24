@@ -26,6 +26,7 @@ use thiserror::Error;
 use crate::auth::check_permissions::{
     CheckPermissionsConfig, CheckPermissionsOperation, check_verdict,
 };
+use crate::auth::checked_write::CheckedWrite;
 use crate::groups::fenced_stage::{FencedStage, FencedStep};
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
@@ -108,11 +109,7 @@ impl Operation for SetGroupOperation {
             return Err(SetGroupError::Unauthorized);
         }
         Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: self.config.auth_context.clone(),
-                path: self.admin_config_path(),
-                required_permission: Permission::WRITE,
-            },
+            self.check(),
         ))))
     }
 
@@ -122,8 +119,9 @@ impl Operation for SetGroupOperation {
     ) -> Result<Next<GroupAuthorizationDocument>, SetGroupError> {
         if self.authorized {
             return result
-                .child::<GroupAuthorizationDocument, SetGroupError>()?
-                .map(Next::Done);
+                .child::<Option<GroupAuthorizationDocument>, SetGroupError>()??
+                .map(Next::Done)
+                .ok_or(SetGroupError::Unauthorized);
         }
         let verdict = result.child::<bool, AuthorizationError>()?;
         if !check_verdict(verdict, "Group policy")? {
@@ -142,17 +140,23 @@ impl SetGroupOperation {
         }
     }
 
-    fn admin_config_path(&self) -> String {
-        format!(
-            "/{}/g/{}/admin/config",
-            self.config.actor.realm_id, self.config.group_id
-        )
+    fn check(&self) -> CheckPermissionsConfig {
+        CheckPermissionsConfig {
+            auth_context: self.config.auth_context.clone(),
+            path: format!(
+                "/{}/g/{}/admin/config",
+                self.config.actor.realm_id, self.config.group_id
+            ),
+            required_permission: Permission::WRITE,
+        }
     }
 
     fn change(&self) -> IoCall {
         let config = self.config.clone();
         let seed = self.config.group_id.to_bytes();
-        let build = move || GroupPoliciesWrite::new(config.clone());
+        let check = Some(self.check());
+        let build =
+            move || CheckedWrite::new(check.clone(), GroupPoliciesWrite::new(config.clone()));
         IoCall::retry_with(build, &seed)
     }
 }

@@ -7,6 +7,7 @@ use aruna_core::git::{GitSnapshot, LfsObject, LinkedObject, MAX_GIT_BYTES, Merge
 use aruna_core::repo_layout::{
     ARUNA_FILE, CRATE_FILE, INVESTIGATION, Layout, metadata_layout, metadata_text,
 };
+use aruna_core::structs::checksum::{HASH_SHA256, Hasher};
 use aruna_core::structs::storage::dataset_location::DatasetLocation;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -20,6 +21,9 @@ use ulid::Ulid;
 pub(crate) type Files = BTreeMap<String, (String, Vec<u8>)>;
 
 pub(crate) type Pointers = std::collections::BTreeSet<String>;
+
+/// Paths a pushed commit may have. A snapshot stays within them, so its clone can be pushed.
+pub(crate) const MAX_PATHS: usize = 10_000;
 
 pub async fn convert(request: Value) -> std::io::Result<Value> {
     let mut process = Command::new("python3");
@@ -95,9 +99,13 @@ pub async fn generate(
         Ok(converted) => converted,
         Err(error) => return Ok(Err(error)),
     };
-    snapshot_commit(directory, &source, refs, (files, pointers))
-        .await
-        .map(Ok)
+    let (aruna, main) = snapshot_commit(directory, &source, refs, (files, pointers)).await?;
+    let Some(main) = main else {
+        return Ok(Ok((aruna, None)));
+    };
+    Ok(pushable(directory, main)
+        .await?
+        .map(|main| (aruna, Some(main))))
 }
 
 /// Commits `files` on `aruna` and, when main must follow, merges them into main.
@@ -127,7 +135,9 @@ pub(crate) async fn snapshot_commit(
     let main = match main.as_deref() {
         None => Some(commit.clone()),
         Some(main) if previous.as_deref() == Some(main) => Some(commit.clone()),
-        Some(main) => match reconcile(directory, main, &files, &pointers).await? {
+        Some(main) => match reconcile(directory, main, previous.as_deref(), &files, &pointers)
+            .await?
+        {
             Some(tree) => {
                 let message = format!("Merge Aruna metadata into main{trailer}");
                 let parents = [main, commit.as_str()];
@@ -156,14 +166,14 @@ pub async fn edit(
         Ok(converted) => converted,
         Err(error) => return Ok(Err(error)),
     };
-    Ok(Ok(
-        match reconcile(directory, head, &files, &pointers).await? {
-            Some(tree) => {
-                commit_tree(directory, &tree, &[head], message, source.occurred_at_ms).await?
-            }
-            None => head.to_string(),
-        },
-    ))
+    match reconcile(directory, head, None, &files, &pointers).await? {
+        Some(tree) => {
+            let commit =
+                commit_tree(directory, &tree, &[head], message, source.occurred_at_ms).await?;
+            pushable(directory, commit).await
+        }
+        None => Ok(Ok(head.to_string())),
+    }
 }
 
 /// Commits `files` on top of `head`: each path gets its bytes as a regular file, `None` removes
@@ -320,7 +330,7 @@ pub async fn merge(
             Ok(converted) => converted,
             Err(error) => return Ok(MergeOutcome::Failed(error)),
         };
-        if let Some(resolved) = reconcile(directory, &tree, &files, &pointers).await? {
+        if let Some(resolved) = reconcile(directory, &tree, None, &files, &pointers).await? {
             tree = resolved;
         }
     }
@@ -424,6 +434,16 @@ fn workbook(path: &str) -> bool {
     name.starts_with("isa.") && name.ends_with(".xlsx")
 }
 
+/// The object an LFS pointer names, or the bytes a client committed without Git LFS.
+fn content(file: &[u8]) -> LfsObject {
+    LfsObject::from_pointer(file).unwrap_or_else(|| LfsObject {
+        oid: (Hasher::new_with_bytes(file).to_map().get(HASH_SHA256))
+            .map(hex::encode)
+            .unwrap_or_default(),
+        size: file.len() as u64,
+    })
+}
+
 fn entities(value: &Value) -> Vec<String> {
     let mut graph: Vec<_> = value["@graph"]
         .as_array()
@@ -437,9 +457,11 @@ fn entities(value: &Value) -> Vec<String> {
 
 /// Brings graph changes onto a client-edited main without replacing equivalent client files.
 /// Workbooks change only when their ISA meaning differs from the graph's generated ARC.
+/// A file main still holds as the `previous` snapshot wrote it is no client file.
 async fn reconcile(
     directory: &Path,
     main: &str,
+    previous: Option<&str>,
     files: &Files,
     pointers: &std::collections::BTreeSet<String>,
 ) -> std::io::Result<Option<String>> {
@@ -459,9 +481,14 @@ async fn reconcile(
             .as_ref()
             .and_then(|value| value.get("rocrate"))
             .is_some_and(|value| entities(value) == entities(&derived));
+    let written = match previous {
+        Some(previous) if plain => crate::rocrate::pointer_files(directory, previous).await?,
+        _ => BTreeMap::new(),
+    };
     let mut overlay = Files::new();
     for (path, entry) in files {
-        let isa = workbook(path) || path == "LICENSE";
+        let linked = plain && pointers.contains(path);
+        let isa = !linked && (workbook(path) || path == "LICENSE");
         let derived = pointers.contains(path)
             || matches!(
                 path.as_str(),
@@ -474,11 +501,30 @@ async fn reconcile(
             .await
             .ok();
         // A plain RO-Crate keeps its client files at the paths its entities name.
-        if plain && pointers.contains(path) && existing.is_some() {
+        if linked
+            && let Some(held) = existing.as_deref().map(content)
+            && (written.get(path) != Some(&held) || held == content(&entry.1))
+        {
             continue;
         }
         if existing.as_deref() != Some(entry.1.as_slice()) {
-            overlay.insert(path.clone(), entry.clone());
+            let mut entry = entry.clone();
+            if linked {
+                let tracked = command(
+                    directory,
+                    &["ls-tree", main, "--", &format!(":(literal){path}")],
+                )
+                .await?;
+                // A file too large to read is a client's: Aruna wrote only a small pointer.
+                if existing.is_none() && !tracked.is_empty() {
+                    continue;
+                }
+                // A client may have made the replaced file executable.
+                if tracked.starts_with(b"100755") {
+                    entry.0 = "100755".into();
+                }
+            }
+            overlay.insert(path.clone(), entry);
         }
     }
     if let Some((mode, generated)) = files.get(".gitattributes") {
@@ -626,6 +672,10 @@ async fn snapshot_files(
     base: Option<&str>,
 ) -> std::io::Result<Result<(Files, Pointers), String>> {
     let (_, jsonld, objects) = source;
+    // Every layout adds at least two metadata files to the linked ones.
+    if let Err(error) = within_limit(objects.len() + 2) {
+        return Ok(Err(error));
+    }
     let value: Value = serde_json::from_str(jsonld)?;
     if metadata_layout(&value) == Layout::RoCrate {
         return crate::rocrate::files(jsonld, objects).map(Ok);
@@ -641,6 +691,22 @@ async fn snapshot_files(
         }
         (converted, _) => converted,
     })
+}
+
+/// The new commit, or an `Err` value when it has too many files, those of clients included.
+async fn pushable(directory: &Path, commit: String) -> std::io::Result<Result<String, String>> {
+    let listing = command(directory, &["ls-tree", "-r", "-z", "--name-only", &commit]).await?;
+    let paths = listing.iter().filter(|byte| **byte == 0).count();
+    Ok(within_limit(paths).map(|()| commit))
+}
+
+fn within_limit(paths: usize) -> Result<(), String> {
+    if paths > MAX_PATHS {
+        return Err(format!(
+            "a Git repository holds at most {MAX_PATHS} files, but this dataset needs {paths}"
+        ));
+    }
+    Ok(())
 }
 
 /// The author's message, or the default one, followed by the revision `trailer`.

@@ -7,13 +7,16 @@ use crate::auth::RealmAuth;
 use crate::error::JsonBody;
 use crate::metadata::model::{CreateMetadataRequest, CreateRoCrateRequest};
 use crate::routes::metadata::documents::create_metadata_document;
+use crate::server::state::ServerState;
 use crate::tests::distributed::{bucket_info, write};
 use crate::tests::metadata_fixtures::drain_metadata_background;
 use crate::tests::metadata_state::TestState;
 use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
+use aruna_core::structs::identity::auth::AuthContext;
 use axum::extract::State;
 use axum::{Extension, Json};
-use serde_json::json;
+use serde_json::{Value, json};
+use std::sync::Arc;
 use ulid::Ulid;
 
 /// An ordinary bucket of the node's group.
@@ -41,7 +44,23 @@ pub async fn describe_parts(
     public: bool,
     parts: &[(&str, &str)],
 ) -> Ulid {
-    let ids: Vec<_> = parts.iter().map(|(id, _)| json!({ "@id": id })).collect();
+    let entities = (parts.iter())
+        .map(|(id, kind)| json!({ "@id": id, "@type": kind }))
+        .collect();
+    let owner = (&test.state, &test.auth, test.group_id);
+    describe_entities(owner, path, public, entities).await
+}
+
+/// A dataset of a node's group at `path` whose root names each of `entities` as a part.
+pub async fn describe_entities(
+    owner: (&Arc<ServerState>, &AuthContext, Ulid),
+    path: &str,
+    public: bool,
+    entities: Vec<Value>,
+) -> Ulid {
+    let ids: Vec<_> = (entities.iter())
+        .map(|entity| json!({ "@id": entity["@id"] }))
+        .collect();
     let mut graph = vec![
         json!({
             "@id": "ro-crate-metadata.json",
@@ -59,27 +78,23 @@ pub async fn describe_parts(
             "hasPart": ids
         }),
     ];
-    graph.extend(
-        parts
-            .iter()
-            .map(|(id, kind)| json!({ "@id": id, "@type": kind })),
-    );
+    graph.extend(entities);
     let rocrate = json!({ "@context": "https://w3id.org/ro/crate/1.2/context", "@graph": graph });
-    store_document(test, path, public, rocrate).await
+    store_document(owner, path, public, rocrate).await
 }
 
 async fn store_document(
-    test: &TestState,
+    (state, auth, group_id): (&Arc<ServerState>, &AuthContext, Ulid),
     path: &str,
     public: bool,
-    rocrate: serde_json::Value,
+    rocrate: Value,
 ) -> Ulid {
     let (_, Json(created)) = create_metadata_document(
-        State(test.state.clone()),
-        RealmAuth(test.auth.clone()),
+        State(state.clone()),
+        RealmAuth(auth.clone()),
         Extension(None),
         JsonBody(CreateMetadataRequest::RoCrate(CreateRoCrateRequest {
-            group_id: test.group_id.to_string(),
+            group_id: group_id.to_string(),
             path: path.to_string(),
             public,
             rocrate,
@@ -89,6 +104,6 @@ async fn store_document(
     )
     .await
     .unwrap();
-    drain_metadata_background(test.state.as_ref()).await;
+    drain_metadata_background(state).await;
     Ulid::from_string(&created.summary.document_id).unwrap()
 }

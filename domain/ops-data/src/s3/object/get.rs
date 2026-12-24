@@ -112,6 +112,8 @@ pub struct GetObjectResult {
     /// True when the served bytes are bound by materialized storage, enforced digests, or an
     /// upstream `If-Match`-enforcing source validator.
     pub reference_bound: bool,
+    /// The bytes came from another member, whose bucket is encrypted.
+    pub holder_encrypted: bool,
 }
 
 impl GetObjectResult {
@@ -1657,6 +1659,7 @@ impl GetObjectOperation {
             source_policies: self.source_policies.clone(),
             served_source: None,
             reference_bound: true,
+            holder_encrypted: false,
         }))
     }
 
@@ -1843,6 +1846,7 @@ impl GetObjectOperation {
             served_source: (self.source_binding.as_ref())
                 .and_then(|binding| binding.source_at(self.source_slot)),
             reference_bound: self.reference_bound,
+            holder_encrypted: false,
         }))
     }
 }

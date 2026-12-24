@@ -349,7 +349,7 @@ fn graph_answer(result: IoResult) -> Result<MetadataEvent, MetadataError> {
 }
 
 // The guard answers as the effect would, so callers read one event either way.
-fn answer(result: Result<MetadataEvent, MetadataError>) -> Event {
+pub(super) fn answer(result: Result<MetadataEvent, MetadataError>) -> Event {
     Event::Metadata(result.unwrap_or_else(|error| MetadataEvent::Error {
         graph_iri: None,
         error,

@@ -439,12 +439,12 @@ pub async fn test_add_role() {
 
     // With admin events queued, only the drain wake follows; no member is new.
     checked.step = crate::groups::add_role::Step::Write;
-    let written = ChildOutcome::new(Ok::<_, AddRoleError>((
+    let written = ChildOutcome::new(Ok::<_, AddRoleError>(Some((
         mutated_group.clone(),
         mutated_auth_doc.clone(),
         true,
         Vec::<aruna_core::user::id::UserId>::new(),
-    )));
+    ))));
     let Ok(Next::Then { output, calls }) = checked.next(IoResult::Child(written)) else {
         panic!("expected the change with the drain wake");
     };

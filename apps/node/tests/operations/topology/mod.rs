@@ -896,19 +896,20 @@ impl Topology {
         Ok(())
     }
 
-    /// Suspends background task execution and placement timer runs on `node_id` while
-    /// keeping its network and stores active for realm config replication.
+    /// Suspends background task execution, placement timer runs and folder passes on `node_id`
+    /// while keeping its network and stores active for realm config replication.
     pub async fn hold_tasks(&self, node_id: NodeId) {
         let Some(task_handle) = &self.find(node_id).context.task_handle else {
             return;
         };
         task_handle.clear_inbound_handler().await;
-        let _ = task_handle
-            .abort_running_handlers(TaskKey::SyncPlacements {
-                realm_id: self.realm_id,
-                node_id,
-            })
-            .await;
+        let placements = TaskKey::SyncPlacements {
+            realm_id: self.realm_id,
+            node_id,
+        };
+        for running in [placements, TaskKey::ReconcileSyncedFolders] {
+            let _ = task_handle.abort_running_handlers(running).await;
+        }
     }
 
     /// Re-installs the inbound task handler on `node_id` after [`Topology::hold_tasks`].

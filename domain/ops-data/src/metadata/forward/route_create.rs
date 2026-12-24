@@ -53,6 +53,8 @@ pub struct RouteCreateOperation {
     frame: Vec<u8>,
     holders: VecDeque<NodeId>,
     asked: usize,
+    /// Holders without any answer.
+    silent: usize,
     failures: Vec<String>,
     ids: IdMint,
     now_ms: u64,
@@ -115,6 +117,7 @@ impl RouteCreateOperation {
             frame: Vec::new(),
             holders: VecDeque::new(),
             asked: 0,
+            silent: 0,
             failures: Vec::new(),
             ids: IdMint::default(),
             now_ms: 0,
@@ -206,7 +209,7 @@ impl RouteCreateOperation {
                 detail = %detail,
                 "Metadata write reached a non-holder and no holder accepted the forward"
             );
-            return Err(MetadataWriteError::Undeliverable(detail));
+            return Err(self.undelivered(detail));
         };
         let request = metadata_request(peer, self.frame.clone(), FORWARD_CREATE_TIMEOUT);
         let effect = Effect::Net(NetEffect::MetadataRequest(Box::new(request)));
@@ -225,6 +228,8 @@ impl RouteCreateOperation {
             ));
         };
         let MetadataAnswer { result, .. } = *answer;
+        let silent = (result.as_ref()).is_err_and(PeerRequestError::is_unreachable);
+        self.silent += usize::from(silent);
         let message = match result.map(|bytes| decode_message(&bytes)) {
             Ok(Ok(message)) => message,
             Err(PeerRequestError::NotSent(error)) => {
@@ -232,12 +237,17 @@ impl RouteCreateOperation {
                 self.failures.push(format!("{holder}: {error}"));
                 return self.ask_next();
             }
-            Ok(Err(error)) => return Err(possibly_applied(holder, &error.to_string())),
+            Ok(Err(error)) => {
+                let detail = possibly_applied(holder, &error.to_string());
+                return Err(MetadataWriteError::Undeliverable(detail));
+            }
             Err(PeerRequestError::Failed(error)) => {
-                return Err(possibly_applied(holder, &error.to_string()));
+                let detail = possibly_applied(holder, &error.to_string());
+                return Err(self.undelivered(detail));
             }
             Err(PeerRequestError::TimedOut) => {
-                return Err(possibly_applied(holder, "no answer in time"));
+                let detail = possibly_applied(holder, "no answer in time");
+                return Err(self.undelivered(detail));
             }
         };
         match message {
@@ -274,6 +284,15 @@ impl RouteCreateOperation {
         }
     }
 
+    /// The create reached nobody only if every holder asked so far was silent.
+    fn undelivered(&self, detail: String) -> MetadataWriteError {
+        let answered = self.asked - self.holders.len();
+        match self.silent > 0 && self.silent == answered {
+            true => MetadataWriteError::Unreachable(detail),
+            false => MetadataWriteError::Undeliverable(detail),
+        }
+    }
+
     /// Checks the record the answering holder returns.
     fn created(&mut self, response: MetadataTransportMessage) -> RouteTurn {
         match response {
@@ -305,11 +324,11 @@ impl RouteCreateOperation {
 }
 
 /// A forward that may have reached the holder is never replayed.
-fn possibly_applied(holder: NodeId, error: &str) -> MetadataWriteError {
+fn possibly_applied(holder: NodeId, error: &str) -> String {
     warn!(holder = %holder, error = %error, "Failed to forward a metadata write to holder");
-    MetadataWriteError::Undeliverable(format!(
+    format!(
         "forward to holder `{holder}` may have applied the metadata write before failing; refusing to replay it: {error}"
-    ))
+    )
 }
 
 #[cfg(test)]

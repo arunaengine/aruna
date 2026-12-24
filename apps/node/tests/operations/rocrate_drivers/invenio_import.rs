@@ -636,7 +636,7 @@ async fn add_note(fixture: &Fixture, name: &str) -> Result<Ulid, Box<dyn std::er
             actor: fixture.actor.clone(),
             group_id: fixture.group_id,
             document_id: doc_id(1),
-            public: false,
+            public: Some(false),
             mutation: UpdateDocumentMutation::UpsertContextualEntity {
                 jsonld: note.to_string(),
             },
