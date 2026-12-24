@@ -37,6 +37,7 @@ use aruna_core::structs::execution::notification_watch::parse_watch_key;
 use aruna_core::structs::identity::auth::Role;
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::node_layout::MIGRATION_ROW;
+use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmConfigDocument};
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::persistent_id::PersistentIdMapping;
@@ -246,12 +247,14 @@ impl Check {
 
     fn open(request: CheckRequest) -> Result<Self, BackupError> {
         let node = StoppedNode::open(&request)?;
-        let config = node
-            .rows(names::REALM_CONFIG_KEYSPACE)?
-            .next()
-            .transpose()?;
-        let Some((_, config)) = config else {
-            return Err(refused("the node holds no settings of a realm".to_string()));
+        let state = node.get(names::NODE_STATE_KEYSPACE, names::NODE_STATE_KEY)?;
+        let state = state.map(|state| decode::<PersistedNodeState>(&state));
+        let state = state.transpose().map_err(std::io::Error::other)?;
+        let config = state.map(|state| node.get(names::REALM_CONFIG_KEYSPACE, &state.realm_id.0));
+        let Some(config) = config.transpose()?.flatten() else {
+            return Err(refused(
+                "the node holds no settings of its realm".to_string(),
+            ));
         };
         let config: RealmConfigDocument =
             decode_short(&config, 6, node.is_untouched()).map_err(|error| {
@@ -346,6 +349,9 @@ impl Check {
         value: &[u8],
     ) -> Result<(), RowError> {
         match name {
+            names::REALM_CONFIG_KEYSPACE if key != self.config.realm_id.0 => {
+                return Err(RowError::unreadable("it is not of the realm of this node"));
+            }
             names::REALM_CONFIG_KEYSPACE => return self.add_settings(),
             names::AUTH_KEYSPACE => match <[u8; 16]>::try_from(key) {
                 Ok(group) => {
@@ -493,8 +499,10 @@ impl Check {
 
     /// Adds each part of the settings and each revoked token.
     fn add_settings(&mut self) -> Result<(), RowError> {
-        let settings = serde_json::to_value(&self.config).map_err(RowError::unreadable)?;
+        let settings = serde_json::to_value(lasting(&self.config)).map_err(RowError::unreadable)?;
+        let floor = self.config.revocation_floor;
         let held = self.entry("realm settings", "all", Place::Everywhere);
+        held.number("revocation floor", floor);
         for (part, value) in settings.as_object().into_iter().flatten() {
             // Every node moves the floor on its own, and the tokens follow.
             if part.starts_with("revo") {
@@ -1327,6 +1335,24 @@ fn decode_short<T: DeserializeOwned>(
         true => decode(&[value, &vec![0; added]].concat()).map_err(|_| error),
         false => Err(error),
     })
+}
+
+/// The settings without the ended moves of shards and the maps that only those name, since each node
+/// clears both away by itself.
+fn lasting(config: &RealmConfigDocument) -> RealmConfigDocument {
+    let mut config = config.clone();
+    config
+        .placement_transitions
+        .retain(|change| !change.is_terminal());
+    let targets = config.placement_transitions.iter();
+    let targets = targets.map(|change| change.plan.target_map_epoch);
+    let active = config.placement_activations.iter();
+    let active = active.map(|activation| activation.candidate_map_epoch);
+    let used: BTreeSet<_> = (targets.chain(active).chain(config.newest_map_epoch())).collect();
+    config
+        .candidate_maps
+        .retain(|map| used.contains(&map.epoch));
+    config
 }
 
 /// Shard numbers in short: `0-5 7`.
