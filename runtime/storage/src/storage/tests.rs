@@ -943,8 +943,8 @@ async fn started_txn(
     }
 }
 
-// The worker retry may commit a timed-out commit ahead of its queued original, so it
-// must never run before effects the owner awaited, and the original must stay inert.
+// A commit that ran into the time limit still waits in the queue. Nothing commits ahead of it, and
+// in its turn it ends the transaction, whose caller cleaned up long ago.
 #[tokio::test(start_paused = true)]
 async fn retry_keeps_order() {
     let dir = tempdir().unwrap();
@@ -973,25 +973,22 @@ async fn retry_keeps_order() {
             .send_storage_effect(StorageEffect::CommitTransaction { txn_id })
             .await,
         Event::Storage(StorageEvent::Error {
-            error: StorageError::Timeout
+            error: StorageError::RolledBack(_)
         })
     ));
-    assert!(handle.commit_unknown(txn_id));
-    assert!(matches!(
-        handle
-            .send_storage_effect(StorageEffect::AbortTransaction { txn_id })
-            .await,
-        Event::Storage(StorageEvent::Error {
-            error: StorageError::TransactionConflict
-        })
-    ));
+    assert!(!handle.commit_unknown(txn_id));
     assert_eq!(handle.in_flight(), 2, "blocker and commit stay queued");
 
     serve_next(&mut storage, &receivers.foreground);
-    assert!(storage.txns.is_empty(), "retry commits after the blocker");
-    assert_eq!(handle.pending_transactions(), 0);
+    assert_eq!(
+        storage.txns.len(),
+        1,
+        "nothing commits ahead of the original"
+    );
+    assert_eq!(handle.pending_transactions(), 1);
     assert_eq!(handle.in_flight(), 1, "original commit is still queued");
     serve_next(&mut storage, &receivers.foreground);
+    assert!(storage.txns.is_empty());
     assert_eq!(handle.in_flight(), 0);
     assert_eq!(handle.pending_transactions(), 0);
     assert!(matches!(
@@ -1003,7 +1000,7 @@ async fn retry_keeps_order() {
     serve_next(&mut storage, &receivers.foreground);
     assert!(matches!(
         read.await,
-        Event::Storage(StorageEvent::ReadResult { value: Some(_), .. })
+        Event::Storage(StorageEvent::ReadResult { value: None, .. })
     ));
 }
 

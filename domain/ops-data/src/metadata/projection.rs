@@ -1045,9 +1045,15 @@ impl ProjectEventsOperation {
             self.writes.extend(audited_entries(&source)?);
         }
         let audit = (!current.audited).then(|| event_audit(&event, message.as_deref()));
-        let record = match self.has_graph(&event) {
-            true => event.record.clone(),
-            false => {
+        // An older event may still owe its outbox row or its job, but the newer entry stays.
+        let newer = (current.registry.as_ref()).filter(|stored| {
+            (stored.updated_at_ms, stored.last_event_id)
+                > (event.record.updated_at_ms, event.event_id)
+        });
+        let record = match (newer, self.has_graph(&event)) {
+            (Some(stored), _) => stored.clone(),
+            (None, true) => event.record.clone(),
+            (None, false) => {
                 let stored = current.registry.as_ref().or(current.moved.as_ref());
                 held_record(stored, &event.record)
             }
