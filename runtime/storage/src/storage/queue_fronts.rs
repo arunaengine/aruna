@@ -5,8 +5,9 @@
 
 use aruna_core::effects::StorageEffect;
 use aruna_core::keyspaces::{
-    APPLIED_SYNC_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
-    PENDING_PROJECTION_KEYSPACE, SCHEDULE_INDEX_KEYSPACE,
+    APPLIED_SYNC_KEYSPACE, LINK_CHANGE_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE,
+    MATERIALIZATION_JOB_KEYSPACE, PENDING_PROJECTION_KEYSPACE, SCHEDULE_INDEX_KEYSPACE,
+    SYNC_OUTBOX_KEYSPACE,
 };
 use aruna_core::structs::execution::job::identity::{
     DUE_INDEX_PREFIX, EXTERNAL_DUE_PREFIX, LEASE_INDEX_PREFIX,
@@ -16,7 +17,7 @@ use parking_lot::Mutex;
 
 /// The queues whose drains start at the front: keyspace and prefix. No prefix starts another
 /// one of the same keyspace.
-const QUEUES: [(&str, &[u8]); 7] = [
+const QUEUES: [(&str, &[u8]); 9] = [
     (SCHEDULE_INDEX_KEYSPACE, DUE_INDEX_PREFIX),
     (SCHEDULE_INDEX_KEYSPACE, EXTERNAL_DUE_PREFIX),
     (SCHEDULE_INDEX_KEYSPACE, LEASE_INDEX_PREFIX),
@@ -24,6 +25,8 @@ const QUEUES: [(&str, &[u8]); 7] = [
     (MATERIALIZATION_CAPTURE_KEYSPACE, b""),
     (PENDING_PROJECTION_KEYSPACE, b""),
     (APPLIED_SYNC_KEYSPACE, b""),
+    (SYNC_OUTBOX_KEYSPACE, b""),
+    (LINK_CHANGE_KEYSPACE, b""),
 ];
 
 /// The front of a queue without rows. A row stored behind it is still found, since a scan has no
