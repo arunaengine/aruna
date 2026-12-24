@@ -151,16 +151,6 @@ fn upsert_replaces_existing() {
 }
 
 #[test]
-fn upsert_discards_cache() {
-    let records = (0..REGISTRY_CANDIDATE_LIMIT)
-        .map(|index| record(&format!("datasets/{index}")))
-        .collect();
-    let cache = filled(records);
-    cache.upsert_at(&[record("datasets/overflow")], None);
-    assert!(fresh(&cache).is_none());
-}
-
-#[test]
 fn upsert_filled_cache() {
     let cache = VisibilityCache::new();
     cache.upsert_at(&[record("datasets/a")], None);
@@ -294,32 +284,18 @@ fn store_prunes_expired() {
     assert_eq!(deleted(&cache, "urn:graph:new"), Some(false));
 }
 
+// A read that runs while a document is deleted asks this state again, so a refresh of a large
+// realm must not push the deletion out.
 #[test]
 fn refresh_keeps_tombstone() {
-    let cache = VisibilityCache::new();
-    let old = (0..REGISTRY_CANDIDATE_LIMIT)
-        .map(|index| (format!("urn:graph:old:{index}"), false))
-        .collect();
-    assert!(cache.refresh_if_current(old, cache.current_generation()));
-    let tombstone = vec![("urn:graph:deleted".to_string(), true)];
-    assert!(cache.refresh_if_current(tombstone, cache.current_generation()));
-    assert_eq!(deleted(&cache, "urn:graph:deleted"), Some(true));
-    assert_eq!(
-        locked(&cache.lifecycle_deleted).len(),
-        REGISTRY_CANDIDATE_LIMIT
-    );
-}
-
-#[test]
-fn eviction_keeps_tombstone() {
     let gone = record("datasets/deleted");
     let cache = VisibilityCache::new();
     cache.store_lifecycle_deleted(gone.graph_iri.clone(), true);
-    let current = (0..REGISTRY_CANDIDATE_LIMIT)
+    let current = (0..2_000)
         .map(|index| (format!("urn:graph:current:{index}"), false))
         .collect();
     assert!(cache.refresh_if_current(current, cache.current_generation()));
-    assert!(cache.lifecycle_deleted_any(&gone.graph_iri).is_none());
+    assert_eq!(deleted(&cache, &gone.graph_iri), Some(true));
 }
 
 #[test]

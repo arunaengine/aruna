@@ -1,19 +1,23 @@
-//! Tests visible document listing: lifecycle filters, scan caps, policy visibility and order.
+//! Tests visible document listing: lifecycle filters, large realms, policy visibility and order.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::export::{seed_registry_cache, write_entry, write_pending_marker};
+use super::export::{seed_policy_docs, seed_registry_cache, write_entry, write_pending_marker};
 use super::*;
 use crate::metadata::api::export::VisibleRecordOperation;
 use crate::metadata::live_records::LiveRecordsOperation;
+use crate::metadata::local_query::LocalQueryOperation;
+use crate::metadata::text_search::LocalSearchOperation;
 use aruna_core::keyspaces::DOCUMENT_LIFECYCLE_KEYSPACE;
 use aruna_core::keyspaces::GRAPH_LIFECYCLE_KEYSPACE;
 use aruna_core::metadata::GraphLifecycleRecord;
 use aruna_core::metadata::MetadataLifecycleRecord;
 use aruna_core::storage_entries::document_lifecycle_key;
 use aruna_core::storage_entries::graph_lifecycle_key;
+use aruna_core::storage_entries::registry_write_entries;
 use aruna_core::structured_id::StructuredId;
 use aruna_runner::driver::drive;
+use aruna_runner::testing::write_entries;
 
 #[tokio::test]
 async fn filters_graph_delete() {
@@ -157,68 +161,82 @@ async fn foreign_lifecycle_rejected() {
     );
 }
 
-#[tokio::test]
-async fn group_scan_capped() {
-    // Without the visibility cache the listing scans storage directly, and
-    // must refuse rather than hand back a truncated group.
-    let test = metadata_test();
-    let group_id = Ulid::generate();
-    let first = public_record(group_id, Ulid::generate());
-    let second = public_record(group_id, Ulid::generate());
-    for record in [&first, &second] {
-        for entry in aruna_core::storage_entries::registry_write_entries(record)
-            .expect("registry entries encode")
-        {
-            write_entry(&test, entry).await;
-        }
+/// Stores `documents` listed documents, `deleted` deletion marks and `pending` creates that wait
+/// for their projection, spread over `groups` groups.
+async fn seed_realm(test: &MetadataTest, [documents, deleted, pending, groups]: [usize; 4]) {
+    let groups: Vec<_> = (0..groups).map(|_| Ulid::generate()).collect();
+    for group_id in &groups {
+        seed_policy_docs(test, *group_id).await;
     }
-    let context = DriverContext {
-        storage_handle: test.context.storage_handle.clone(),
-        net_handle: None,
-        blob_handle: None,
-        graph_handle: None,
-        task_handle: None,
-        compute_handle: None,
-        outbound_handle: None,
-        vfs_handle: None,
-        jobs_runtime: None,
-        query_handle: None,
+    let record = |index: usize| {
+        let document_id = Ulid::from_parts(1_700_000_000_000 + index as u64, index as u128);
+        public_record(groups[index % groups.len()], document_id)
     };
-
-    let within = drive(GroupRecordsOperation::new(group_id, 2), &context)
-        .await
-        .expect("group scan succeeds");
-    let over = drive(GroupRecordsOperation::new(group_id, 1), &context).await;
-
-    assert_eq!(within.len(), 2);
-    assert!(matches!(over, Err(MetadataApiError::ServiceUnavailable)));
+    let mut entries = Vec::new();
+    for index in 0..documents {
+        entries.extend(registry_write_entries(&record(index)).expect("registry entries"));
+    }
+    for index in documents..documents + deleted {
+        let gone = record(index);
+        let (realm_id, group_id) = (gone.realm_id, gone.group_id);
+        let mark =
+            GraphLifecycleRecord::deleted(gone.graph_iri, realm_id, group_id, gone.document_id, 2);
+        entries.push(graph_lifecycle_entry(&mark).expect("lifecycle entry"));
+    }
+    write_entries(&test.context.storage_handle, entries).await;
+    for index in documents + deleted..documents + deleted + pending {
+        write_pending_marker(test, &record(index)).await;
+    }
 }
 
+// A realm may hold more documents, deletion marks, waiting creates or groups than one read takes.
+// Search, query and listing still answer.
 #[tokio::test]
-async fn pending_scan_capped() {
-    // The pending-projection sweep is bounded by the candidate budget so a
-    // large backlog cannot be silently cut short.
-    let test = metadata_test();
-    let group_id = Ulid::generate();
-    let first = public_record(group_id, Ulid::generate());
-    let second = public_record(group_id, Ulid::generate());
-    write_pending_marker(&test, &first).await;
-    write_pending_marker(&test, &second).await;
-
-    let within = drive(
-        PendingRecordsOperation::new(Some(group_id), 2),
-        &test.context,
-    )
-    .await
-    .expect("pending scan succeeds");
-    let over = drive(
-        PendingRecordsOperation::new(Some(group_id), 1),
-        &test.context,
-    )
-    .await;
-
-    assert_eq!(within.get(&group_id).map(Vec::len), Some(2));
-    assert!(matches!(over, Err(MetadataApiError::ServiceUnavailable)));
+async fn large_realm_answers() {
+    let many = REGISTRY_CANDIDATE_LIMIT + 1;
+    let mut failed = Vec::new();
+    for amounts in [
+        [many, 0, 0, 1],
+        [1, many, 0, 1],
+        [1, 0, many, 1],
+        [many, 0, 0, many],
+    ] {
+        let test = metadata_test();
+        seed_realm(&test, amounts).await;
+        let caller = (TEST_REALM_ID, None);
+        let search = ("data".to_string(), 5);
+        let search = LocalSearchOperation::new(caller.clone(), (None, None), search, None);
+        let search = drive(search, &test.context).await;
+        failed.extend(
+            search
+                .err()
+                .map(|error| (amounts, "search", error.to_string())),
+        );
+        let query = "SELECT ?s WHERE { ?s ?p ?o }".to_string();
+        let query = drive(LocalQueryOperation::new(caller, None, query), &test.context).await;
+        failed.extend(
+            query
+                .err()
+                .map(|error| (amounts, "query", error.to_string())),
+        );
+        let list = ListVisibleOperation::new(
+            TEST_REALM_ID,
+            ListVisibleRequest {
+                group_id: None,
+                path_prefix: None,
+                include_summary: false,
+                limit: Some(MAX_METADATA_LIMIT),
+                offset: None,
+                order: MetadataListOrder::Recent,
+                auth: None,
+            },
+        );
+        match drive(list, &test.context).await {
+            Ok(page) => assert_eq!(page.total_estimate, Some(amounts[0] + amounts[2])),
+            Err(error) => failed.push((amounts, "list", error.to_string())),
+        }
+    }
+    assert_eq!(failed, Vec::new());
 }
 
 // The page window must not truncate the estimate, and paging must not move it.
@@ -413,22 +431,6 @@ fn pending_holds_readers() {
     let mut records = Vec::new();
     merge_pending_records(&mut records, vec![update]);
     assert!(records.is_empty());
-}
-
-#[test]
-fn policy_scope_limit() {
-    let within = (0..REGISTRY_CANDIDATE_LIMIT)
-        .map(|_| Ulid::generate())
-        .collect();
-    assert!(check_policy_limit(within).is_ok());
-
-    let over = (0..=REGISTRY_CANDIDATE_LIMIT)
-        .map(|_| Ulid::generate())
-        .collect();
-    assert!(matches!(
-        check_policy_limit(over),
-        Err(MetadataApiError::ServiceUnavailable)
-    ));
 }
 
 #[test]

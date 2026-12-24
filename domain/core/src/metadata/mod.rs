@@ -290,7 +290,7 @@ pub struct MetadataMergedRevision {
     pub findings: u32,
 }
 
-/// Most registry records one metadata read may take as candidates.
+/// Most graphs a caller may name in one metadata read, and the rows per page of a full scan.
 pub const REGISTRY_CANDIDATE_LIMIT: usize = 1024;
 /// Most solution rows one metadata query returns.
 pub const QUERY_MAX_ROWS: usize = 10_000;

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aruna_core::metadata::{MetadataQueryResults, REGISTRY_CANDIDATE_LIMIT};
+use aruna_core::metadata::MetadataQueryResults;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::GroupId;
 use lru::LruCache;
@@ -40,30 +40,20 @@ struct RegistryEntry {
 }
 
 impl RegistryEntry {
-    fn snapshot(&mut self) -> Option<Arc<Vec<MetadataRegistryRecord>>> {
-        if self.records.len() > REGISTRY_CANDIDATE_LIMIT {
-            return None;
-        }
+    fn snapshot(&mut self) -> Arc<Vec<MetadataRegistryRecord>> {
         let records = &self.records;
         let snapshot =
             (self.snapshot).get_or_insert_with(|| Arc::new(records.values().cloned().collect()));
-        Some(snapshot.clone())
+        snapshot.clone()
     }
 
-    fn group_snapshot(&mut self, group_id: GroupId) -> Option<Arc<Vec<MetadataRegistryRecord>>> {
-        if let Some(records) = self.group_snapshots.get(&group_id) {
-            return (records.len() <= REGISTRY_CANDIDATE_LIMIT).then(|| records.clone());
-        }
-        let mut group_records = Vec::new();
-        for record in (self.records.values()).filter(|record| record.group_id == group_id) {
-            if group_records.len() == REGISTRY_CANDIDATE_LIMIT {
-                return None;
-            }
-            group_records.push(record.clone());
-        }
-        let records = Arc::new(group_records);
-        self.group_snapshots.insert(group_id, records.clone());
-        Some(records)
+    fn group_snapshot(&mut self, group_id: GroupId) -> Arc<Vec<MetadataRegistryRecord>> {
+        let records = &self.records;
+        let snapshot = self.group_snapshots.entry(group_id).or_insert_with(|| {
+            let group = (records.values()).filter(|record| record.group_id == group_id);
+            Arc::new(group.cloned().collect())
+        });
+        snapshot.clone()
     }
 }
 
@@ -97,10 +87,9 @@ impl VisibilityCache {
     pub(crate) fn registry_records_any(&self) -> Option<(Arc<Vec<MetadataRegistryRecord>>, bool)> {
         let now = Instant::now();
         let mut registry = locked(&self.registry);
-        registry.as_mut().and_then(|entry| {
-            let fresh = entry.expires_at > now;
-            entry.snapshot().map(|records| (records, fresh))
-        })
+        registry
+            .as_mut()
+            .map(|entry| (entry.snapshot(), entry.expires_at > now))
     }
 
     pub(crate) fn records_group_any(
@@ -109,12 +98,9 @@ impl VisibilityCache {
     ) -> Option<(Arc<Vec<MetadataRegistryRecord>>, bool)> {
         let now = Instant::now();
         let mut registry = locked(&self.registry);
-        registry.as_mut().and_then(|entry| {
-            let fresh = entry.expires_at > now;
-            entry
-                .group_snapshot(group_id)
-                .map(|records| (records, fresh))
-        })
+        registry
+            .as_mut()
+            .map(|entry| (entry.group_snapshot(group_id), entry.expires_at > now))
     }
 
     /// Stores a full fill unless anything changed since `fill_generation`.
@@ -124,10 +110,7 @@ impl VisibilityCache {
         lifecycle_entries: Vec<(String, bool)>,
         fill_generation: u64,
     ) -> bool {
-        if records.len() > REGISTRY_CANDIDATE_LIMIT
-            || lifecycle_entries.len() > REGISTRY_CANDIDATE_LIMIT
-            || self.current_generation() != fill_generation
-        {
+        if self.current_generation() != fill_generation {
             return false;
         }
         let map: BTreeMap<_, _> = (records.iter())
@@ -161,8 +144,7 @@ impl VisibilityCache {
         let mut lifecycle = locked(&self.lifecycle_deleted);
         self.advance_generation();
         let now = Instant::now();
-        let protected = HashSet::from([graph_iri.clone()]);
-        Self::trim(&mut lifecycle, &protected, now);
+        lifecycle.retain(|_, entry| entry.expires_at > now);
         let expires_at = now + VISIBILITY_CACHE_TTL;
         lifecycle.insert(
             graph_iri,
@@ -180,8 +162,7 @@ impl VisibilityCache {
         entries: Vec<(String, bool)>,
         fill_generation: u64,
     ) -> bool {
-        if self.current_generation() != fill_generation || entries.len() > REGISTRY_CANDIDATE_LIMIT
-        {
+        if self.current_generation() != fill_generation {
             return false;
         }
         let mut lifecycle = locked(&self.lifecycle_deleted);
@@ -197,10 +178,6 @@ impl VisibilityCache {
         entries: Vec<(String, bool)>,
         now: Instant,
     ) {
-        let protected = (entries.iter())
-            .map(|(graph_iri, _)| graph_iri.clone())
-            .collect::<HashSet<_>>();
-        Self::trim(lifecycle, &protected, now);
         let expires_at = now + VISIBILITY_CACHE_TTL;
         for (graph_iri, deleted) in entries {
             lifecycle.insert(
@@ -212,29 +189,6 @@ impl VisibilityCache {
             );
         }
         lifecycle.retain(|_, entry| entry.expires_at > now);
-    }
-
-    fn trim(
-        lifecycle: &mut HashMap<String, DeletedEntry>,
-        protected: &HashSet<String>,
-        now: Instant,
-    ) {
-        lifecycle.retain(|_, entry| entry.expires_at > now);
-        let protected_count = (lifecycle.keys())
-            .filter(|graph_iri| protected.contains(*graph_iri))
-            .count();
-        let available = REGISTRY_CANDIDATE_LIMIT.saturating_sub(protected.len());
-        let remove_count = (lifecycle.len())
-            .saturating_sub(protected_count)
-            .saturating_sub(available);
-        let evicted = (lifecycle.keys())
-            .filter(|graph_iri| !protected.contains(*graph_iri))
-            .take(remove_count)
-            .cloned()
-            .collect::<Vec<_>>();
-        for graph_iri in evicted {
-            lifecycle.remove(&graph_iri);
-        }
     }
 
     /// Keeps the cached registry usable under writes; an older row never replaces a newer one. Once
@@ -263,13 +217,6 @@ impl VisibilityCache {
             })
         };
         let updates: Vec<_> = updates.iter().filter(counts).collect();
-        let new_records = (updates.iter())
-            .filter(|update| !entry.records.contains_key(&update.document_id))
-            .count();
-        if entry.records.len().saturating_add(new_records) > REGISTRY_CANDIDATE_LIMIT {
-            *registry = None;
-            return;
-        }
         let mut touched_groups = HashSet::new();
         for update in updates {
             entry.records.insert(update.document_id, update.clone());

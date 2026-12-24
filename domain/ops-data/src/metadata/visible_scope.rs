@@ -47,7 +47,7 @@ impl DeletedGraphsOperation {
             space: GRAPH_LIFECYCLE_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
-            limit: REGISTRY_CANDIDATE_LIMIT.saturating_add(1),
+            limit: REGISTRY_CANDIDATE_LIMIT,
         }))
     }
 }
@@ -63,11 +63,6 @@ impl Operation for DeletedGraphsOperation {
     fn next(&mut self, result: IoResult) -> Turn<DeletedGraphs> {
         let (rows, next) = result.page()?;
         self.pages += 1;
-        if self.deleted.len().saturating_add(rows.len()) > REGISTRY_CANDIDATE_LIMIT {
-            return Err(MetadataError::Backend(
-                "metadata lifecycle candidate limit exceeded".to_string(),
-            ));
-        }
         for (_, value) in rows {
             let record: GraphLifecycleRecord = postcard::from_bytes(&value)
                 .map_err(|error| MetadataError::Backend(error.to_string()))?;
