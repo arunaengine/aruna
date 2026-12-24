@@ -13,7 +13,7 @@ use aruna_core::metadata::{
     MetadataCrateRequest, MetadataEffect, MetadataEvent, MetadataGraphPolicy,
     MetadataRequestDurability,
 };
-use aruna_core::storage_entries::materialization_status_entry;
+use aruna_core::storage_entries::{materialization_status_entry, registry_write_entries};
 use aruna_core::testing::batch_payload;
 use aruna_runner::driver::drive;
 
@@ -147,6 +147,33 @@ async fn raw_follows_row() {
         !raw.revision.jsonld.contains("secret"),
         "{}",
         raw.revision.jsonld
+    );
+}
+
+// The entry of a change that opens a document may come before the change. The raw view then shows
+// no text from before it.
+#[tokio::test]
+async fn entry_precedes_open() {
+    let test = metadata_test();
+    let mut row = public_record(Ulid::generate(), Ulid::generate());
+    row.public = false;
+    let private = r#"{"@context":"https://w3id.org/ro/crate/1.1/context","@graph":[]}"#;
+    let payload = MetadataEventPayload::RoCrate {
+        jsonld: private.to_string(),
+    };
+    seed_raw_document(&test, &row, payload).await;
+    row.last_event_id = row.last_event_id.increment().expect("a later event");
+    row.updated_at_ms += 1;
+    row.public = true;
+    for entry in registry_write_entries(&row).expect("registry entries encode") {
+        write_entry(&test, entry).await;
+    }
+
+    let export = ExportOperation::new(TEST_REALM_ID, raw_request(row.document_id));
+    let shown = drive(export, &test.context).await;
+    assert!(
+        matches!(shown, Err(MetadataApiError::ServiceUnavailable)),
+        "{shown:?}"
     );
 }
 
