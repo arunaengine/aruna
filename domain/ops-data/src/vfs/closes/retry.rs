@@ -6,15 +6,15 @@
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::VFS_WATCH_KEYSPACE;
+use aruna_core::keyspaces::{NFS_STATE_KEYSPACE, VFS_WATCH_KEYSPACE};
 use aruna_core::operation::Operation;
 use aruna_core::stream::{BackendStream, ByteStream};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::structs::storage::vfs::{
     BucketScope, DetachReason, EnrolledHostRecord, NfsMountBinding, NfsMountTarget, NfsStageRecord,
-    PendingCloseRecord, PublishAttempt, ReceiptChange, StageBase, StageDisposition, StageOwner,
-    StageScope, VfsBootState, VfsKey, VfsReceipt, encode_token,
+    PendingCloseRecord, PublishAttempt, ReceiptChange, SealedClose, StageBase, StageDisposition,
+    StageOwner, StageScope, VfsBootState, VfsKey, VfsReceipt, encode_token,
 };
 use aruna_core::types::Value;
 use aruna_core::vfs_effects::{ByteRange, InstanceSummary, VfsEffect, VfsEvent, VfsProtocol};
@@ -31,6 +31,7 @@ use crate::s3::object::put::prepare::{
 use crate::s3::object::put::{
     PutObjectConfig, PutObjectError, PutObjectOperation, PutObjectResult, RowFence,
 };
+use crate::vfs::handles::Held;
 use crate::vfs::io::{
     InstanceTarget, LookupInstanceOperation, chunked, collect_call, collected, range_read,
 };
@@ -44,8 +45,8 @@ use crate::vfs::publish::{
 };
 use crate::vfs::stages::LiveStageOperation;
 use crate::vfs::{
-    VfsError, head_of, live_life, name_reads, record_of, state_read, state_row, token_of,
-    unexpected, vfs_call, vfs_event, watch_key,
+    VfsError, head_of, live_life, name_reads, record_of, state_key, state_read, state_row,
+    token_of, unexpected, vfs_call, vfs_event, watch_key,
 };
 
 /// Outcome of one retry pass over a single pending SMB close record.
@@ -90,6 +91,8 @@ pub struct RetryCloseOperation {
     outcome: Option<Result<CloseOutcome, VfsError>>,
     next_at_ms: u64,
     lost_lease: bool,
+    /// The permit under which a live instance whose base is gone leaves its name.
+    held: Held,
 }
 
 impl RetryCloseOperation {
@@ -125,6 +128,7 @@ impl RetryCloseOperation {
             outcome: None,
             next_at_ms: now_ms,
             lost_lease: false,
+            held: Held::default(),
         }
     }
 }
@@ -162,6 +166,8 @@ impl Operation for RetryCloseOperation {
             RetryCloseStep::OpenCheckpoint => self.keep_stream(result),
             RetryCloseStep::SavePrior => self.run_publish(result),
             RetryCloseStep::Close => self.end_close(result),
+            RetryCloseStep::Permit => self.recheck_instance(result),
+            RetryCloseStep::Recheck => self.recheck_sealed(result),
             RetryCloseStep::CheckStage => self.read_head(result),
             RetryCloseStep::ReadHead => self.authorize_sealed(result),
             RetryCloseStep::AuthorizeSealed => self.prepare_sealed(result),
@@ -178,8 +184,18 @@ impl Operation for RetryCloseOperation {
             RetryCloseStep::SyncRetained => {
                 result.done()?;
                 // Keep the checkpoint file intact on disk for the durable retained stage row.
-                self.record.sealed_checkpoint = None;
+                match self.record.sealed_checkpoint.take() {
+                    Some(sealed) if self.held.permit.is_some() => self.detach_instance(&sealed),
+                    _ => self.end_or_cleanup(Ok(CloseOutcome::Closed)),
+                }
+            }
+            RetryCloseStep::Detached => {
+                vfs_event(result)?;
                 self.end_or_cleanup(Ok(CloseOutcome::Closed))
+            }
+            RetryCloseStep::Released => {
+                vfs_event(result)?;
+                self.finish_attempt()
             }
             RetryCloseStep::OwnerMount => self.check_mount(result),
             RetryCloseStep::OwnerHost => self.check_host(result),
@@ -201,7 +217,9 @@ impl Operation for RetryCloseOperation {
     }
 
     fn abort(&mut self) -> Vec<IoCall> {
-        super::abort_draft(&mut self.temp_draft)
+        let mut calls = super::abort_draft(&mut self.temp_draft);
+        calls.extend(self.held.release());
+        calls
     }
 
     fn stamp(&mut self, now_ms: u64) {
@@ -505,22 +523,60 @@ impl RetryCloseOperation {
         }
     }
 
-    /// Ends the close and clears the prior attempt when it succeeded.
+    /// Ends the close and clears the prior attempt when it succeeded. A refusal that may be for
+    /// good, as another version replaced the base, is checked first.
     fn end_close(&mut self, result: IoResult) -> RetryCloseTurn {
         let close_result = result.child::<CloseOutcome, VfsError>()?;
         if close_result.is_ok() {
             self.record.prior_publish = None;
         }
+        let sealed = self.record.sealed_checkpoint.is_some() && self.live_stage.is_none();
+        if sealed && matches!(close_result, Err(VfsError::Conflict)) {
+            let scope = self.record.scope.clone();
+            let permit = VfsEffect::AcquirePermit { scope };
+            return self.call(RetryCloseStep::Permit, vfs_call(permit));
+        }
         self.end_or_cleanup(close_result)
+    }
+
+    /// Looks the instance up again under the permit, which keeps new writers from joining it.
+    fn recheck_instance(&mut self, result: IoResult) -> RetryCloseTurn {
+        self.held.permit_taken(result)?;
+        let lookup = VfsEffect::LookupById {
+            scope: self.record.scope.clone(),
+            instance_id: self.record.instance_id,
+        };
+        self.call(RetryCloseStep::Recheck, vfs_call(lookup))
+    }
+
+    /// Reads the head only while the sealed bytes are all the instance holds: a writer or newer
+    /// edits end with a close of their own.
+    fn recheck_sealed(&mut self, result: IoResult) -> RetryCloseTurn {
+        let found = match vfs_event(result)? {
+            VfsEvent::Instance(found) => found,
+            other => return Err(unexpected(&other)),
+        };
+        let sealed = self.record.sealed_checkpoint.as_ref();
+        let sealed = sealed.ok_or(VfsError::Conflict)?;
+        let whole = found.filter(|found| {
+            found.writer_count == 0
+                && found.detached.is_none()
+                && found.identity == self.record.identity
+                && found.stage_id == Some(sealed.stage_id)
+                && found.generation == sealed.generation
+                && found.sealed_edit == Some(found.edit_generation)
+        });
+        let Some(found) = whole else {
+            return self.end_or_cleanup(Err(VfsError::Conflict));
+        };
+        self.record.key = found.key;
+        self.read_name()
     }
 
     /// Reads the name head once the sealed checkpoint is intact on disk.
     fn read_head(&mut self, result: IoResult) -> RetryCloseTurn {
         match vfs_event(result) {
-            Ok(VfsEvent::StageChecked { valid: true, .. }) => {
-                let reads = name_reads(&self.record.scope.bucket, &self.record.key)?;
-                self.call(RetryCloseStep::ReadHead, IoCall::Read(reads))
-            }
+            Ok(VfsEvent::StageChecked { valid: true, .. }) => self.read_name(),
             Ok(VfsEvent::StageChecked { valid: false, size }) => {
                 error!(
                     bucket = %self.record.scope.bucket,
@@ -538,10 +594,23 @@ impl RetryCloseOperation {
         }
     }
 
+    /// Reads the head and token of the name and the row recovery may keep of the stage already.
+    fn read_name(&mut self) -> RetryCloseTurn {
+        let scope = self.record.scope.clone();
+        let mut reads = name_reads(&scope.bucket, &self.record.key)?;
+        if let Some(sealed) = &self.record.sealed_checkpoint {
+            let kept = VfsKey::RetainedStage(scope, sealed.stage_id);
+            reads.push((NFS_STATE_KEYSPACE, state_key(&kept)?));
+        }
+        self.call(RetryCloseStep::ReadHead, IoCall::Read(reads))
+    }
+
     /// Authorizes publishing the sealed checkpoint while its base holds, or retains it.
     fn authorize_sealed(&mut self, result: IoResult) -> RetryCloseTurn {
-        let [head, watch] = aruna_core::rows::values::<2>(result)?;
-        let (head, watch) = (head_of(head.as_ref())?, token_of(watch.as_ref())?);
+        let mut rows = result.values()?.into_iter();
+        let mut row = || rows.next().flatten();
+        let (head, watch) = (head_of(row().as_ref())?, token_of(row().as_ref())?);
+        let kept = record_of::<NfsStageRecord>(row().as_ref())?;
         let sealed = self
             .record
             .sealed_checkpoint
@@ -560,7 +629,15 @@ impl RetryCloseOperation {
             }
         };
         if !holds {
-            return self.retain_sealed();
+            // A later close of the same stage kept newer edits, which hold these bytes too.
+            return match kept.is_some_and(|kept| kept.generation > sealed.generation) {
+                true => self.end_or_cleanup(Ok(CloseOutcome::Closed)),
+                false => self.retain_sealed(),
+            };
+        }
+        // The refusal had another cause, so the live instance publishes on a later try.
+        if self.held.permit.is_some() {
+            return self.end_or_cleanup(Err(VfsError::Conflict));
         }
         let context = smb_context(self.serving, &self.record, self.now_ms);
         let mut request = VfsRequest::new(
@@ -983,6 +1060,18 @@ impl RetryCloseOperation {
         self.call(RetryCloseStep::RetainStage, IoCall::Write(vec![row]))
     }
 
+    /// Takes the instance off its name once recovery keeps its bytes; its readers stay served.
+    fn detach_instance(&mut self, sealed: &SealedClose) -> RetryCloseTurn {
+        let retain = VfsEffect::RetainInstance {
+            scope: self.record.scope.clone(),
+            instance_id: self.record.instance_id,
+            stage_id: sealed.stage_id,
+            generation: sealed.generation,
+            reason: DetachReason::LostLife,
+        };
+        self.call(RetryCloseStep::Detached, vfs_call(retain))
+    }
+
     fn finish_sealed(&mut self, outcome: CloseOutcome) -> RetryCloseTurn {
         self.end_or_cleanup(Ok(outcome))
     }
@@ -1221,6 +1310,9 @@ impl RetryCloseOperation {
     }
 
     fn finish_attempt(&mut self) -> RetryCloseTurn {
+        if let Some(release) = self.held.release().pop() {
+            return self.call(RetryCloseStep::Released, release);
+        }
         if self.lost_lease {
             return Ok(Next::Done(RetryCloseOutcome::Skipped));
         }
@@ -1297,6 +1389,8 @@ enum RetryCloseStep {
     OpenCheckpoint,
     SavePrior,
     Close,
+    Permit,
+    Recheck,
     CheckStage,
     ReadHead,
     AuthorizeSealed,
@@ -1308,6 +1402,8 @@ enum RetryCloseStep {
     SettleSealed,
     RetainStage,
     SyncRetained,
+    Detached,
+    Released,
     OwnerMount,
     OwnerHost,
     PrepareDeleteMarker,

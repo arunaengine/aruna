@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use aruna_api::routes::storage::nfs::StagePage;
 use aruna_nfs::types::share;
 use aruna_ops_data::vfs::recovery::{ColdStart, ColdStartOperation};
 use aruna_runner::driver::{DriverContext, drive};
@@ -456,5 +457,72 @@ async fn recovery_steps(mounts: &Mounts) -> TestResult<()> {
         report.corrupt.contains(&stage_id),
         "startup fails closed: {report:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn replaced_base_frees() -> TestResult<()> {
+    let mounts = Mounts::start(true, None).await?;
+    let result = replaced_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// Whether a fresh SMB reader of `name` gets `data`.
+async fn smb_shows(client: &mut SmbClient, name: &str, data: &[u8]) -> bool {
+    let access = READ_DATA | READ_ATTRIBUTES;
+    let Ok(file) = client.open(name, access, FILE_OPEN, NOT_DIRECTORY).await else {
+        return false;
+    };
+    let read = client.read_all(file, data.len()).await;
+    client.close(file).await.is_ok() && read.is_ok_and(|read| read == data)
+}
+
+/// An SMB edit whose file S3 replaced meanwhile is refused and kept for recovery; the share then
+/// shows the S3 version, and the next edit of the file is saved again.
+async fn replaced_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.smb.ok_or("no SMB listener")?;
+    let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    mounts.put("shared.txt", b"first version").await?;
+    let mut client = SmbClient::login(address, &mounts.keys, BUCKET).await?;
+    let file = client
+        .open("shared.txt", WRITER, FILE_OPEN, NOT_DIRECTORY)
+        .await?;
+    let newer = b"NEWER version";
+    mounts.put("shared.txt", newer).await?;
+    client.write(file, 0, b"EDIT!").await?;
+    assert!(
+        client.close(file).await.is_err(),
+        "the close reports the refused edit"
+    );
+    let client = tokio::sync::Mutex::new(client);
+    let shared = &client;
+    wait_until(
+        "the share shows the version S3 wrote",
+        WAIT_CAP,
+        move || async move { smb_shows(&mut *shared.lock().await, "shared.txt", newer).await },
+    )
+    .await?;
+    let route = format!(
+        "{}/api/v1/data/buckets/{BUCKET}/nfs/stages?access_key={}",
+        mounts.seed.base_url, mounts.keys.access_key_id
+    );
+    let request = reqwest::Client::new().get(route).bearer_auth(&mounts.token);
+    let kept: StagePage = answered(request, StatusCode::OK).await?.json().await?;
+    let kept: Vec<_> = (kept.items.iter())
+        .map(|stage| (stage.key.as_str(), stage.reason.as_deref()))
+        .collect();
+    assert_eq!(kept, [("shared.txt", Some("lost_life"))]);
+    let files = checkpoints(&stage_dir)?;
+    let (path, _) = files.first().ok_or("the edit left no checkpoint")?;
+    assert_eq!(std::fs::read(path)?, b"EDIT! version");
+
+    let mut client = client.into_inner();
+    let file = client
+        .open("shared.txt", WRITER, FILE_OPEN, NOT_DIRECTORY)
+        .await?;
+    client.write(file, 0, b"SAVED").await?;
+    client.close(file).await?;
+    assert_eq!(mounts.get("shared.txt").await?, b"SAVED version");
     Ok(())
 }

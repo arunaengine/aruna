@@ -18,8 +18,8 @@ use aruna_core::structs::storage::multipart::MultipartChecksumType;
 use aruna_core::structs::storage::object_read::ObjectInfo;
 use aruna_core::structs::storage::routing::{NodeRouting, RoutingSnapshot};
 use aruna_core::structs::storage::vfs::{
-    BucketScope, FileIdentity, HandleIdentity, HandleKind, PendingCloseRecord, PublishAttempt,
-    SealedClose, StageBase, VfsBootState, VfsRecord,
+    BucketScope, DetachReason, FileIdentity, HandleIdentity, HandleKind, NfsStageRecord,
+    PendingCloseRecord, PublishAttempt, SealedClose, StageBase, VfsBootState, VfsRecord,
 };
 use aruna_core::types::{Key, Value};
 use aruna_core::user::id::UserId;
@@ -1983,4 +1983,172 @@ fn keeps_refused_handoff() {
         }
         other => panic!("expected RetainedPending with RetainInstance, got {other:?}"),
     }
+}
+
+/// The instance of a queued close whose sealed bytes are all it holds, over the committed life 11
+/// at version 12.
+fn sealed_instance() -> InstanceSummary {
+    let life_id = Ulid::from_parts(11, 11);
+    InstanceSummary {
+        identity: HandleIdentity::File(FileIdentity::Committed { life_id }),
+        base_version: Some(Ulid::from_parts(12, 12)),
+        stage_id: Some(Ulid::from_parts(70, 70)),
+        generation: 1,
+        sealed_edit: Some(2),
+        ..sample_summary(true)
+    }
+}
+
+/// The queued close of `sealed_instance`.
+fn sealed_record() -> PendingCloseRecord {
+    PendingCloseRecord {
+        identity: sealed_instance().identity,
+        sealed_checkpoint: Some(SealedClose {
+            stage_id: Ulid::from_parts(70, 70),
+            generation: 1,
+            logical_size: 4,
+            base: StageBase::Committed {
+                version_id: Ulid::from_parts(12, 12),
+                life_id: Ulid::from_parts(11, 11),
+            },
+            handle_id: None,
+        }),
+        ..sample_record(None)
+    }
+}
+
+fn answered<T: Send + std::fmt::Debug + PartialEq + 'static>(value: T) -> IoResult {
+    IoResult::Child(ChildOutcome::new(Ok::<T, VfsError>(value)))
+}
+
+/// The head of the file at `version` of its life, with no token and what recovery keeps of it.
+fn head_rows(version: u64, kept: Option<Value>) -> IoResult {
+    let version = Ulid::from_parts(version, u128::from(version));
+    let life = Some(Ulid::from_parts(11, 11));
+    let head = CurrentVersionPointer::new(version).with_life(life);
+    let head = Value::from(head.to_bytes().unwrap());
+    IoResult::Values(vec![Some(head), None, kept])
+}
+
+type RetryTurn = Result<Next<RetryCloseOutcome>, VfsError>;
+
+/// Runs a retry of `sealed_record` until its instance, now `found`, is looked up again after the
+/// publication was refused with a conflict.
+fn refused_retry(found: InstanceSummary) -> (RetryCloseOperation, RetryTurn) {
+    let record = sealed_record();
+    let mut op = RetryCloseOperation::new(serving(), NodeRouting::default(), record.clone(), 900);
+    op.first().unwrap();
+    op.next(answered(Some(record.clone()))).unwrap();
+    op.next(IoResult::Values(vec![boot_value(4)])).unwrap();
+    op.next(answered(Some(sealed_instance()))).unwrap();
+    for (key, size) in [("", 0), ("file.txt", 4)] {
+        let prepared = Ok::<_, PreparePutError>(sample_prepared(&record, key, size));
+        op.next(IoResult::Child(ChildOutcome::new(prepared)))
+            .unwrap();
+    }
+    let stream = aruna_core::stream::BackendStream::empty();
+    op.next(vfs_result(VfsEvent::CheckpointStream(stream)))
+        .unwrap();
+    op.next(answered(2_u64)).unwrap();
+    let refused = Err::<CloseOutcome, _>(VfsError::Conflict);
+    let turn = op.next(IoResult::Child(ChildOutcome::new(refused)));
+    let scope = record.scope.clone();
+    let permit = VfsEffect::AcquirePermit { scope };
+    assert_eq!(turn, Ok(Next::Call(vfs_call(permit))));
+    let permit_id = Ulid::from_parts(80, 80);
+    op.next(vfs_result(VfsEvent::PermitAcquired { permit_id }))
+        .unwrap();
+    let turn = op.next(vfs_result(VfsEvent::Instance(Some(found))));
+    (op, turn)
+}
+
+/// Ends a retry that gives its permit back before it changes its row.
+fn released_retry(mut op: RetryCloseOperation, turn: RetryTurn) -> RetryCloseOperation {
+    let permit_id = Ulid::from_parts(80, 80);
+    let release = VfsEffect::ReleasePermit { permit_id };
+    assert_eq!(turn, Ok(Next::Call(vfs_call(release))));
+    let turn = op.next(vfs_result(VfsEvent::Done));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    op
+}
+
+#[test]
+fn lost_base_retains() {
+    // Another version replaced the base, so no retry can pass: recovery keeps the bytes first,
+    // then the instance leaves the name and the queued close ends.
+    let (mut op, turn) = refused_retry(sealed_instance());
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
+    let Ok(Next::Call(IoCall::Write(rows))) = op.next(head_rows(13, None)) else {
+        panic!("the sealed bytes are kept for recovery");
+    };
+    let kept = NfsStageRecord::from_bytes(rows[0].2.as_ref()).unwrap();
+    assert_eq!((kept.key.as_str(), kept.generation), ("file.txt", 1));
+    assert_eq!(op.next(IoResult::Done), Ok(Next::Call(IoCall::Sync)));
+    let retain = VfsEffect::RetainInstance {
+        scope: sealed_record().scope,
+        instance_id: 9,
+        stage_id: Ulid::from_parts(70, 70),
+        generation: 1,
+        reason: DetachReason::LostLife,
+    };
+    let turn = op.next(IoResult::Done);
+    assert_eq!(turn, Ok(Next::Call(vfs_call(retain))));
+    let turn = op.next(vfs_result(VfsEvent::Done));
+    let turn = released_retry(op, turn).next(answered(()));
+    assert_eq!(turn, Ok(Next::Done(RetryCloseOutcome::Ended)));
+}
+
+#[test]
+fn passing_conflict_waits() {
+    // While the base holds, a writer joined or newer edits exist, the close stays queued.
+    let (mut op, turn) = refused_retry(sealed_instance());
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
+    let turn = op.next(head_rows(12, None));
+    let mut waiting = vec![(op, turn)];
+    let (mut joined, mut edited) = (sealed_instance(), sealed_instance());
+    (joined.open_count, joined.writer_count) = (1, 1);
+    edited.edit_generation += 1;
+    waiting.extend([joined, edited].map(refused_retry));
+    for (op, turn) in waiting {
+        let turn = released_retry(op, turn).next(answered(3_u64));
+        assert!(matches!(
+            turn,
+            Ok(Next::Done(RetryCloseOutcome::Pending { .. }))
+        ));
+    }
+}
+
+#[test]
+fn newer_edits_win() {
+    // A later close of the same instance kept its newer generation and freed the name; the
+    // earlier close ends without putting its older bytes in that row.
+    let record = sealed_record();
+    let (mut op, turn) = refused_retry(sealed_instance());
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
+    let Ok(Next::Call(IoCall::Write(rows))) = op.next(head_rows(13, None)) else {
+        panic!("the sealed bytes are kept for recovery");
+    };
+    let mut newer = NfsStageRecord::from_bytes(rows[0].2.as_ref()).unwrap();
+    newer.generation = 2;
+    let newer = Value::from(newer.to_bytes().unwrap());
+
+    let mut op = RetryCloseOperation::new(serving(), NodeRouting::default(), record.clone(), 900);
+    op.first().unwrap();
+    op.next(answered(Some(record))).unwrap();
+    op.next(IoResult::Values(vec![boot_value(4)])).unwrap();
+    op.next(answered(None::<InstanceSummary>)).unwrap();
+    let checked = VfsEvent::StageChecked {
+        valid: true,
+        size: 4,
+    };
+    op.next(vfs_result(checked)).unwrap();
+    let turn = op.next(head_rows(13, Some(newer)));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(op.next(answered(())), Ok(Next::Call(IoCall::Sync)));
+    let remove = VfsEffect::RemoveCheckpoint {
+        stage_id: Ulid::from_parts(70, 70),
+        generation: 1,
+    };
+    let turn = op.next(IoResult::Done);
+    assert_eq!(turn, Ok(Next::Call(vfs_call(remove))));
 }
