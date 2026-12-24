@@ -16,10 +16,12 @@ use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     BUCKET_AUDIT_KEYSPACE, BUCKET_HOLDER_KEYSPACE, BUCKET_KEY_KEYSPACE, KEY_COPY_KEYSPACE,
+    USER_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::values;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::encryption::{
     BucketHolder, BucketKeyError, BucketKeyRecord, BucketKeyRef, HolderOrigin, KeyState, KeyTicket,
     SealedCopy, UnlockStatus, deadline_after,
@@ -129,6 +131,7 @@ impl Operation for UnlockBucketOperation {
             implicit: false,
             max: None,
             private_key: Some(private_key),
+            owners: Vec::new(),
             record: None,
             ticket: None,
             intent: None,
@@ -303,6 +306,8 @@ struct UnlockIntent {
     implicit: bool,
     max: Option<Duration>,
     private_key: Option<SharedSecret>,
+    /// Accounts whose copies are still to be looked for, the caller last.
+    owners: Vec<UserId>,
     record: Option<BucketKeyRecord>,
     ticket: Option<KeyTicket>,
     intent: Option<BucketAuditRecord>,
@@ -335,7 +340,7 @@ impl Operation for UnlockIntent {
     fn next(&mut self, result: IoResult) -> IntentTurn {
         match self.step {
             IntentStep::ReadBucket => self.read_key(result.values()?),
-            IntentStep::ReadKey => self.check_holder(values::<2>(result)?),
+            IntentStep::ReadKey => self.check_holder(values::<3>(result)?),
             IntentStep::ReadCopy => self.copy_read(result.page()?.0),
             IntentStep::PrepareKey => self.prepared(result.event()?),
             IntentStep::WriteIntent => {
@@ -396,12 +401,13 @@ impl UnlockIntent {
         let reads = vec![
             (BUCKET_KEY_KEYSPACE, key.key().into()),
             (BUCKET_HOLDER_KEYSPACE, grant.into()),
+            (USER_KEYSPACE, caller.to_bytes().into()),
         ];
         self.call(IntentStep::ReadKey, IoCall::Read(reads))
     }
 
     /// The generation must still be needed, and the caller must hold it now.
-    fn check_holder(&mut self, [record, grant]: [Option<Value>; 2]) -> IntentTurn {
+    fn check_holder(&mut self, [record, grant, user]: [Option<Value>; 3]) -> IntentTurn {
         let record = record
             .map(|value| BucketKeyRecord::from_bytes(&value))
             .transpose()?
@@ -417,8 +423,18 @@ impl UnlockIntent {
         if !(explicit || self.implicit) {
             return Err(UnlockError::NotHolder);
         }
-        let prefix = SealedCopy::user_prefix(record.key, self.input.caller);
+        let user = user.map(|value| User::from_bytes(&value)).transpose()?;
+        self.owners = user.map(|user| user.merged_user_ids()).unwrap_or_default();
+        self.owners.push(self.input.caller);
         self.record = Some(record);
+        self.read_copy()
+    }
+
+    /// Only a holder with a copy of this generation can have opened its key. The vault of an
+    /// account merged into the caller came along, so a copy sealed to that account counts too.
+    fn read_copy(&mut self) -> IntentTurn {
+        let owner = self.owners.pop().ok_or(UnlockError::NoCopy)?;
+        let prefix = SealedCopy::user_prefix(self.input.key, owner);
         let page = IoCall::Page {
             space: KEY_COPY_KEYSPACE,
             prefix: prefix.into(),
@@ -428,10 +444,9 @@ impl UnlockIntent {
         self.call(IntentStep::ReadCopy, page)
     }
 
-    /// Only a holder with a copy of this generation can have opened its key.
     fn copy_read(&mut self, rows: Vec<(Key, Value)>) -> IntentTurn {
         if rows.is_empty() {
-            return Err(UnlockError::NoCopy);
+            return self.read_copy();
         }
         let record = self.record.take().ok_or(UnlockError::NotFinished)?;
         let private_key = self.private_key.take().ok_or(UnlockError::NotFinished)?;

@@ -4,9 +4,9 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::encryption::{
-    EncryptionStatus, RecoveryView, UnlockView, blob_refusal, change_bucket, current_status,
-    holder_report, is_holder, key_refusal, not_encrypted, read_snapshot, refused, settings_refusal,
-    unlock_view,
+    EncryptionStatus, RecoveryView, UnlockView, blob_refusal, change_bucket, copy_owners,
+    current_status, holder_report, is_holder, key_refusal, not_encrypted, read_snapshot, refused,
+    settings_refusal, unlock_view,
 };
 use super::super::routing::ensure_group_admin;
 use crate::auth::UnrestrictedAuth;
@@ -622,8 +622,8 @@ pub async fn remove_holder(
 **Authentication**: realm bearer token without path restrictions of a current key holder.
 
 **Behavior**
-- Only copies of the requested `generation`. A generation without a copy for the caller
-  returns an empty list.
+- Only copies of the requested `generation`, sealed to the caller or to an account merged into
+  the caller's. A generation without such a copy returns an empty list.
 - The copies are sealed; only the caller's vault opens them."#,
     params(
         ("bucket" = String, Path, description = "Bucket name as used on the S3 surface, without a leading slash"),
@@ -643,10 +643,11 @@ pub async fn my_copies(
     Query(query): Query<CopiesQuery>,
 ) -> ServerResult<Json<CopiesResponse>> {
     let snapshot = holder_snapshot(&state, &auth, &bucket).await?;
+    let owners = copy_owners(&state, auth.user_id).await?;
     let copies = snapshot
         .copies
         .iter()
-        .filter(|copy| copy.user_id == auth.user_id && copy.key.generation == query.generation)
+        .filter(|copy| owners.contains(&copy.user_id) && copy.key.generation == query.generation)
         .map(|copy| CopyView {
             bucket_id: copy.key.bucket_id.to_string(),
             generation: copy.key.generation,

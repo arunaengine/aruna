@@ -40,6 +40,7 @@ use aruna_ops_data::s3::unlock_limit::{UnlockLimitError, UnlockLimitInput, Unloc
 use aruna_ops_data::transfer::key_status::{
     AbeSnapshot, KeySnapshot, KeyStatusError, KeyStatusOperation,
 };
+use aruna_ops_identity::users::read_document::{ReadUserError, ReadUserOperation};
 use aruna_runner::driver::{DriverContext, drive};
 use axum::Json;
 use axum::extract::{Path, State};
@@ -471,6 +472,18 @@ pub(crate) async fn holder_report(
     ))
 }
 
+/// The accounts whose sealed copies the vault of `user` opens: its own and those merged into it.
+pub(crate) async fn copy_owners(state: &ServerState, user: UserId) -> ServerResult<Vec<UserId>> {
+    let mut owners = match drive(ReadUserOperation::new(user), &state.get_ctx()).await {
+        Ok(record) => record.merged_user_ids(),
+        // A user of another realm has no record here.
+        Err(ReadUserError::NotFound) => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    owners.push(user);
+    Ok(owners)
+}
+
 /// Whether `user` holds implicit or explicit key authority of the bucket now.
 pub(crate) fn is_holder(snapshot: &KeySnapshot, user: UserId) -> bool {
     let creator = snapshot.info.as_ref().map(|info| info.created_by);
@@ -627,8 +640,15 @@ pub(crate) async fn current_status(
     group_id: GroupId,
     caller: UserId,
 ) -> ServerResult<EncryptionStatus> {
-    let snapshot = read_snapshot(state, &bucket, group_id).await?;
+    let mut snapshot = read_snapshot(state, &bucket, group_id).await?;
     let report = holder_report(state, &snapshot).await;
+    // The status shows a copy the caller's vault opens as the caller's own.
+    let owners = copy_owners(state, caller).await?;
+    for copy in &mut snapshot.copies {
+        if owners.contains(&copy.user_id) {
+            copy.user_id = caller;
+        }
+    }
     Ok(build_status(
         bucket,
         &snapshot,

@@ -138,6 +138,9 @@ that account. Both prove control; a matching email or name is never enough.
 - Named secrets of the other account (`/access/users/me/secrets`) do not move. While it still
   holds one, the merge answers 409, code `secrets_present`: store them in the caller's account
   and delete them there first.
+- Sealed key copies of encrypted buckets stay with the other account. The copied vault opens them
+  for the primary once it is a key holder itself, by a moved group admin role or by a grant. The
+  creator right and the grants of the other account do not move.
 - Service accounts and deactivated accounts are never merged. At most 6 attempts per minute."#,
     request_body(
         content = MergeAccountRequest,
