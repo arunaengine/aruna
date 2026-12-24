@@ -637,7 +637,8 @@ impl ApplyBatchOperation {
         installed: Result<bool, String>,
     ) -> BatchNext {
         match (installed, event) {
-            (Ok(true), DocumentEvent::AdminState { target, state, .. }) => {
+            // Also when it was here already: a pass may have stopped before it released what waited.
+            (Ok(_), DocumentEvent::AdminState { target, state, .. }) => {
                 let dependencies = stated_dependencies(&state.payload.state);
                 self.outcome.satisfied.extend(dependencies);
                 self.outcome.applied_targets.push(target);

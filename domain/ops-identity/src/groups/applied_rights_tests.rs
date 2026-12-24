@@ -9,6 +9,7 @@ use std::sync::Arc;
 use aruna_core::admin_documents::{
     AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
 };
+use aruna_core::auth::bearer_token_hash;
 use aruna_core::document::{
     BatchEvent, DocumentEvent, DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget,
 };
@@ -32,6 +33,8 @@ use aruna_storage::storage::memory::MemoryStorage;
 use byteview::ByteView;
 use ulid::Ulid;
 
+use super::named_clocks_tests::{ACCOUNT_CHANGES, by_topic, service_account};
+use crate::auth::revoke_token::{RevokeTokenAdmission, RevokeTokenConfig, RevokeTokenOperation};
 use crate::document_repository::GetConfigOperation;
 use crate::groups::add_member::{AddUserInput, AddUserOperation};
 use crate::groups::add_role::{AddRoleConfig, AddRoleOperation};
@@ -520,6 +523,32 @@ async fn restored_node_counts() {
     assert_eq!(group_admins(&restored, group_id).await, members);
 }
 
+// A revocation that expired before it was sent has a number like every change, and what comes after
+// it names that number. So it still goes out, or the later changes would wait for ever.
+#[tokio::test]
+async fn expired_revocation_sent() {
+    let (base, _, second, ..) = two_nodes().await;
+    let remote = copy_of(&base).await;
+    for (token, now) in [("stale", 1_000), ("fresh", 3_000)] {
+        let revoke = RevokeTokenOperation::new(RevokeTokenConfig {
+            actor: second.clone(),
+            token_hash: bearer_token_hash(token),
+            expires_at: now + 1_000,
+            token_owner: second.user_id,
+            admission: RevokeTokenAdmission::SelfService,
+            now,
+        });
+        drive(revoke, &remote).await.unwrap();
+    }
+    let records = sent(&base, &remote);
+    let context = copy_of(&base).await;
+    receive(&context, batch(second.realm_id, &records, 2)).await;
+    let realm_id = second.realm_id;
+    let target = AdminDocumentTarget::RealmConfig { realm_id };
+    let made = state_of(&remote, &target).await.clock;
+    assert!(state_of(&context, &target).await.clock.covers(&made));
+}
+
 // A change of a node that already knew of its removal counts nowhere, not even where the removal
 // has not arrived: there it waits first.
 #[tokio::test]
@@ -776,6 +805,8 @@ fn rights(context: &DriverContext, group_id: GroupId, realm_id: RealmId) -> Vec<
 #[tokio::test]
 async fn local_change_checked() {
     let (base, first, case) = local_case().await;
+    let account = service_account(&first, &case, "first");
+    drive(account, &base).await.unwrap();
     let (group_id, realm_id) = (case.group_id, first.realm_id);
     let elsewhere = Actor {
         node_id: case.actor.node_id,
@@ -797,15 +828,22 @@ async fn local_change_checked() {
         },
         ..case
     };
-    for ((name, change), realm) in (GROUP_CHANGES.iter().map(|change| (change, false)))
-        .chain(REALM_CHANGES.iter().map(|change| (change, true)))
-    {
-        let loss = if realm { &from_realm } else { &from_group };
+    let of_group = GROUP_CHANGES
+        .iter()
+        .map(|change| (change, vec![&from_group]));
+    let of_realm = REALM_CHANGES
+        .iter()
+        .map(|change| (change, vec![&from_realm]));
+    let both = || vec![&from_group, &from_realm];
+    let of_account = ACCOUNT_CHANGES.iter().map(|change| (change, both()));
+    for ((name, change), losses) in of_group.chain(of_realm).chain(of_account) {
         let mut refused = false;
         for at in 0.. {
             let context = copy_of(&base).await;
             let lose = async {
-                receive(&context, batch(realm_id, loss, 2)).await;
+                for loss in &losses {
+                    receive(&context, batch(realm_id, loss, 2)).await;
+                }
             };
             let running = change(&context, &case);
             let ran = run_between(&context.storage_handle, at, running, lose).await;
@@ -815,9 +853,10 @@ async fn local_change_checked() {
             };
             refused |= !changed;
             let other = copy_of(&base).await;
-            receive(&other, batch(realm_id, loss, 2)).await;
-            let records = sent(&base, &context);
-            if !records.is_empty() {
+            for loss in &losses {
+                receive(&other, batch(realm_id, loss, 2)).await;
+            }
+            for records in by_topic(sent(&base, &context), &case) {
                 let applied = receive(&other, batch(realm_id, &records, 1)).await;
                 let reasons: Vec<_> = applied.rejections.iter().map(|one| &one.reason).collect();
                 assert!(reasons.is_empty(), "{name} at call {at}: {reasons:?}");

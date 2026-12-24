@@ -549,6 +549,7 @@ pub fn validate_admin_event(
     cache: &mut Option<Arc<ConfigSnapshot>>,
 ) -> Step<AdminEventValidation> {
     let reject = |reason: &str| Ok(AdminEventValidation::Rejected(reason.to_string()));
+    let invalid = |reason: &str| Ok(AdminEventValidation::Invalid(reason.to_string()));
     let (target, event) = (&plan.target, &plan.event);
 
     let admission = validate_admin_envelope(plan);
@@ -559,20 +560,26 @@ pub fn validate_admin_event(
     let family = AdminOperationFamily::of(&event.op);
 
     if !family_matches_targets(family, target, &event.target) {
-        return reject("operation, sync target, and admin event target do not match");
+        return invalid("operation, sync target, and admin event target do not match");
     }
     if let Err(reason) = validate_event_scope(event) {
-        return reject(&reason);
+        return invalid(&reason);
     }
     if event.actor.realm_id != plan.realm_id {
-        return reject("admin event belongs to another realm");
+        return invalid("admin event belongs to another realm");
     }
 
-    if let Err(reason) = validate_shape(family, event, rows.now_ms() / 1_000) {
-        return reject(&reason);
-    }
+    let mut shape = validate_shape(family, event, rows.now_ms() / 1_000);
     if event.known_clocks.is_some() != event.target.names_clocks() {
-        return reject("admin event does not name what its target is judged by");
+        shape = Err("admin event does not name what its target is judged by".to_string());
+    }
+    if let Err(reason) = shape {
+        // The clock must not pass events that are not here yet.
+        let state = reducer_state(rows, &event.target)?;
+        if family != AdminOperationFamily::Distribution && !observed_here(state.as_ref(), plan) {
+            return Ok(AdminEventValidation::Waiting);
+        }
+        return reject(&reason);
     }
 
     let previous_state = match family {

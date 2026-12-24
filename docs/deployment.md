@@ -1106,6 +1106,8 @@ they refuse a folder without a node database, such as an empty one, and write no
 `heartbeat repair-floor` refuses it too; it replaces an unreadable heartbeat floor row, which stops
 the node's heartbeats, with a value from the wall clock that is safe when the host clock is about
 right.
+`topic purge` also refuses while the topic holds changes of users, groups or the realm that the
+node has not sent yet, and names their events. Start the node and let it send them first.
 
 #### Rolling back
 
@@ -1473,7 +1475,7 @@ dashboard in
 | `ArunaRecoveryStalled` | Remote recovery is not converged and made no progress for 10 minutes. | Peer reachability, `startup.recovery.degraded` events; do not restart only because peers are down |
 | `ArunaRecoveryStopped` | The recovery driver stopped on an error or panic and runs again only after a restart. | The `startup.recovery.degraded` event; restart once its cause is fixed |
 | `ArunaOutboxCapped` | A durable queue reached its depth scan ceiling, so its depth is a lower bound. | Peer reachability, `pipeline.drain.summary` events; panel "Document Sync Outbox Depth Capped". Never delete the outbox |
-| `ArunaOutboxOld` | A durable queue holds records older than 15 minutes. | Peer reachability, `pipeline.drain.summary` events; panel "Document Sync Outbox Oldest Age". In the queue `admin_waiting_events` a change of rights, of a group or of a user waits for an event it names; `aruna-doctor report` lists it. If the node it names is lost for good, make the change again |
+| `ArunaOutboxOld` | A durable queue holds records older than 15 minutes. | Peer reachability, `pipeline.drain.summary` events; panel "Document Sync Outbox Oldest Age". In the queue `admin_waiting_events` a change of rights, of a group or of a user waits for an event it names; `aruna-doctor report` lists it. If the node it names is lost for good, make the change again on another node; the node that made it would name the same event again |
 | `ArunaDeliveryOld` | Another node has not confirmed events of this node for 15 minutes, so documents have fewer copies than wanted. | That every node of the realm runs and is reachable; `aruna_queue_depth{queue="document_sync_delivery"}` counts the pairs of a node and a topic that wait |
 | `ArunaQueueProbeDown` | The queue depth probe fails, so the backlog alerts are blind. | Storage worker, ops listener; panel "Document Sync Outbox Probe" |
 | `ArunaQueueProbeStale` | The queue probe reports success but has not refreshed for 10 minutes. | Queue lag sampler in the log; restart the node if it stopped |

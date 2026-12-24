@@ -324,7 +324,8 @@ fn updates_user_attributes() {
 
     // With admin events queued, the outbox drain wakes after the commit.
     checked.step = Step::Write;
-    let written = ChildOutcome::new(Ok::<_, UpdateUserError>((updated.clone(), true)));
+    let written = Some((updated.clone(), true));
+    let written = ChildOutcome::new(Ok::<_, UpdateUserError>(written));
     let Ok(Next::Then { output, calls }) = checked.next(IoResult::Child(written)) else {
         panic!("expected the user with the drain wake");
     };

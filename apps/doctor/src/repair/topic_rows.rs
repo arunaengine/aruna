@@ -71,7 +71,7 @@ pub(super) fn topic_rows(
     db: &Database,
     topics: &[TopicId],
     rows: InfoRows<'_>,
-    queued: impl Fn(&DocumentOutboxRecord) -> bool,
+    mut queued: impl FnMut(&DocumentOutboxRecord) -> bool,
 ) -> Result<InfoCleanup, ExplorerError> {
     let read = db.snapshot();
     let mut cleanup = InfoCleanup {

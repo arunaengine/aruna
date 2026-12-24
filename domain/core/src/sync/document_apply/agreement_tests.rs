@@ -57,6 +57,8 @@ struct Lie {
     ahead: Option<(usize, usize, bool)>,
     /// Gives the number a second time, to an event that names one that never comes.
     twice: bool,
+    /// Names the known clocks where none belong, or none where they do.
+    malformed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -99,11 +101,13 @@ fn lie() -> impl Strategy<Value = Lie> {
     let clock = || (0..SUBJECTS.len(), 0..NODES);
     let less = prop::option::weighted(0.6, (clock(), 1..6u64));
     let ahead = prop::option::weighted(0.3, (clock(), any::<bool>()));
-    (0..HONEST, less, ahead, prop::bool::weighted(0.3)).prop_map(|(view, less, ahead, twice)| Lie {
+    let odd = (prop::bool::weighted(0.3), prop::bool::weighted(0.2));
+    (0..HONEST, less, ahead, odd).prop_map(|(view, less, ahead, (twice, malformed))| Lie {
         view,
         less: less.map(|((clock, origin), by)| (clock, origin, by)),
         ahead: ahead.map(|((clock, origin), never)| (clock, origin, never)),
         twice,
+        malformed,
     })
 }
 
@@ -373,6 +377,9 @@ impl World {
         if founds && change == Change::Node(DISHONEST, Some(true)) {
             return;
         }
+        if lie.malformed {
+            known = known.is_none().then(KnownClocks::default);
+        }
         let op = operation(change);
         let event = self.event(
             DISHONEST,
@@ -527,17 +534,8 @@ impl World {
         }
     }
 
-    /// A new node gets the documents as node 0 has them now, signed with the realm key, but not the
-    /// events that led to them. What node 0 did not take in yet comes before and after.
-    fn join(&mut self) {
-        // Of two names given side by side the state says none, so node 0 decides before it signs.
-        if self.state(0, Subject::Group).undecided().is_some() {
-            self.make(0, 0, Change::Name(Subject::Group, 0));
-        }
-        let (first, arrived) = &self.nodes[0];
-        let (_, waiting) = self.rules.expected(arrived);
-        let taken: BTreeSet<usize> = arrived.difference(&waiting).copied().collect();
-        let mut joining = PassNode::default();
+    /// The documents as node 0 has them now, signed with the realm key, each as it comes in its topic.
+    fn signed_states(&self) -> Vec<(irokle::TopicId, BatchEvent)> {
         let states = SUBJECTS.iter().rev().map(|subject| {
             let (target, placement) = document(*subject);
             let state = StateEvent {
@@ -561,7 +559,21 @@ impl World {
             };
             (topic, event)
         });
-        let states: Vec<_> = states.collect();
+        states.collect()
+    }
+
+    /// A new node gets the documents as node 0 has them now, signed with the realm key, but not the
+    /// events that led to them. What node 0 did not take in yet comes before and after.
+    fn join(&mut self) {
+        // Of two names given side by side the state says none, so node 0 decides before it signs.
+        if self.state(0, Subject::Group).undecided().is_some() {
+            self.make(0, 0, Change::Name(Subject::Group, 0));
+        }
+        let (first, arrived) = &self.nodes[0];
+        let (_, waiting) = self.rules.expected(arrived);
+        let taken: BTreeSet<usize> = arrived.difference(&waiting).copied().collect();
+        let mut joining = PassNode::default();
+        let states = self.signed_states();
         assert!(!first.rows.is_empty());
         self.nodes.push((PassNode::default(), taken.clone()));
         let node = self.nodes.len() - 1;
@@ -653,6 +665,39 @@ fn unseen_group_refused() {
     let renamed = world.rules.sent.len() - 1;
     world.give(0, &[renamed], false);
     assert_eq!(world.rules.sent[renamed].verdict, Some(false));
+}
+
+// A node that stops after it stored the state of a document, but before it released what waited for
+// it, does that after its start.
+#[test]
+fn stopped_state_releases() {
+    let mut world = World::new();
+    let mut node = PassNode::default();
+    for (topic, event) in world.signed_states() {
+        node.topics.entry(topic).or_default().push(event);
+    }
+    node.pass();
+    world.make(0, 0, Change::Name(Subject::Group, 7));
+    let (topic, renamed) = world.arrival(world.rules.sent.len() - 1);
+    let mut waiting = PassNode::default();
+    waiting.topics.entry(topic).or_default().push(renamed);
+    waiting.pass();
+
+    let of_space = |rows: &Stored, wanted| -> Stored {
+        let rows = rows.iter().filter(|((space, _), _)| *space == wanted);
+        rows.map(|(row, value)| (row.clone(), value.clone()))
+            .collect()
+    };
+    let waits = of_space(&waiting.rows, ADMIN_WAITING_KEYSPACE);
+    assert_eq!(waits.len(), 1);
+    node.rows.extend(waits);
+    node.rows
+        .retain(|(space, _), _| *space != APPLIED_OPS_KEYSPACE);
+    node.pass();
+    assert!(of_space(&node.rows, ADMIN_WAITING_KEYSPACE).is_empty());
+    world.nodes.push((node, BTreeSet::new()));
+    let state = world.state(world.nodes.len() - 1, Subject::Group);
+    assert_eq!(state.materialized_group_name().as_deref(), Some("group 7"));
 }
 
 proptest! {

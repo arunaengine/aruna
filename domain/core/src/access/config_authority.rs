@@ -19,7 +19,7 @@ use crate::structs::placement::record::{
 #[derive(Debug, PartialEq, Eq)]
 pub enum AdminEventValidation {
     Accepted,
-    /// The event does not stand as one of its origin, so it says nothing about that node.
+    /// The event is not one its origin made for this document, so it says nothing about that node.
     Invalid(String),
     /// The origin made the event, but it counts on no node.
     Rejected(String),

@@ -131,6 +131,7 @@ impl Rules {
                 })
             })
         };
+        let malformed = event.known_clocks.is_some() == (*subject == Subject::Config);
         let known = event.known_clocks.clone().unwrap_or_default();
         let nodes = match subject {
             Subject::Config => &event.observed,
@@ -141,6 +142,9 @@ impl Rules {
             || !here(Subject::Rights, &known.rights)
         {
             return None;
+        }
+        if malformed {
+            return Some(false);
         }
         let Some(change) = *change else {
             return Some(true);

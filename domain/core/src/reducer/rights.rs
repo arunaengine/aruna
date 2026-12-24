@@ -9,11 +9,12 @@ use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 use super::paths::{
-    CONFIG_NODE_PREFIX, GROUP_OWNER_PATH, config_node_path, decode_node_kind, event_observes_dot,
-    group_role_path, group_user_path, parse_group_assignment, parse_group_role,
+    CONFIG_NODE_PREFIX, GROUP_OWNER_PATH, JOB_FAMILY_PATH, config_node_path, decode_node_kind,
+    event_observes_dot, group_role_path, group_user_path, parse_group_assignment, parse_group_role,
     parse_realm_assignment, parse_realm_role, realm_role_path, realm_user_path,
     role_definition_value,
 };
+use super::placement::PLACEMENT_STRATEGY_PREFIX;
 use super::{AdminAttributeVersion, AdminDocumentState};
 use crate::admin_documents::{
     AdminDocumentClock, AdminDocumentDot, AdminDocumentEvent, AdminDocumentOperation,
@@ -104,6 +105,13 @@ impl AdminDocumentState {
     ) -> Option<JoinRequest> {
         let request = self.value_known(&request_path(request_id), Some(known))??;
         serde_json::from_str(&request).ok()
+    }
+
+    /// The value of `path` as the author of `event` had seen it, with their own events before.
+    pub(super) fn value_seen(&self, event: &AdminDocumentEvent, path: &str) -> Option<String> {
+        let mut known = event.observed.clone();
+        known.advance(event.origin_node_id, event.origin_seq.saturating_sub(1));
+        self.value_known(path, Some(&known))?
     }
 
     /// The events of this realm config that added, changed or removed a node. Replaced ones are
@@ -209,10 +217,17 @@ impl AdminDocumentState {
             .map(|(user, _)| *user)
     }
 
-    /// Keeps the versions of a role, an assignment or a node that `event` replaces at `path`,
-    /// before it does. Events that did not know of each other can replace the same version.
+    /// Keeps the versions of a role, an assignment, a node or a placement strategy that `event`
+    /// replaces at `path`, before it does. Events that did not know of each other can replace the
+    /// same version.
     pub(super) fn keep_replaced(&mut self, event: &AdminDocumentEvent, path: &str, removal: bool) {
-        let kept = ["group.roles.", "realm.roles.", CONFIG_NODE_PREFIX];
+        let kept = [
+            "group.roles.",
+            "realm.roles.",
+            CONFIG_NODE_PREFIX,
+            PLACEMENT_STRATEGY_PREFIX,
+            JOB_FAMILY_PATH,
+        ];
         if !kept.iter().any(|prefix| path.starts_with(prefix)) {
             return;
         }

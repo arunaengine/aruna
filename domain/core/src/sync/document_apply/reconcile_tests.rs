@@ -157,6 +157,14 @@ fn holds_reconcile_scope() {
     assert_eq!(pass.hold_scope(), Some(HoldScope::DocumentReconcile));
 }
 
+// Whatever kept a ready event waiting, a pass over no topics releases it.
+#[test]
+fn empty_pass_releases() {
+    let mut pass = ReconcileTopicsOperation::new(realm(), Vec::new());
+    pass.first().unwrap();
+    assert_eq!(pass.next(child(work(&[]))), ready_search());
+}
+
 #[test]
 fn plans_requested_topics() {
     let topics = vec![config_topic(), other_topic(), config_topic()];
@@ -509,6 +517,18 @@ fn defers_crossing_topic() {
     };
     let deferred = DeferredTopics::from([(dependency(), BTreeSet::from([config_topic()]))]);
     assert_eq!(pass.next(child(outcome)), deferred_write(&deferred));
+}
+
+// Also an event that came beside a document that has to wait makes others ready.
+#[test]
+fn deferred_topic_releases() {
+    let mut pass = applying();
+    let outcome = BatchOutcome {
+        cross_topic: BTreeSet::from([dependency()]),
+        took_in: true,
+        ..BatchOutcome::default()
+    };
+    assert_eq!(pass.next(child(outcome)), ready_search());
 }
 
 #[test]

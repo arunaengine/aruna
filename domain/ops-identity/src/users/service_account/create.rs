@@ -13,7 +13,7 @@ use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::rows::values;
 use aruna_core::storage_entries::{reducer_state_entry, sync_revision_entry};
 use aruna_core::structs::identity::admin_audit::{AdminAuditAction, AdminAuditRecord};
-use aruna_core::structs::identity::auth::{Actor, AuthContext};
+use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -25,6 +25,8 @@ use std::collections::HashMap;
 use thiserror::Error;
 
 use super::check::{ServiceCheckConfig, ServiceCheckError, ServiceCheckOperation};
+use crate::auth::check_permissions::CheckPermissionsConfig;
+use crate::auth::checked_write::CheckedWrite;
 use crate::auth::known_clocks::{clock_reads, group_read, known_clocks, with_group};
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
@@ -119,7 +121,10 @@ impl Operation for CreateServiceOperation {
 
     fn next(&mut self, result: IoResult) -> ServiceTurn {
         if self.authorized {
-            return result.child::<User, CreateServiceError>()?.map(Next::Done);
+            let created = result.child::<Option<User>, CreateServiceError>()??;
+            return created
+                .map(Next::Done)
+                .ok_or(CreateServiceError::Unauthorized);
         }
         let checked = result.child::<Option<User>, ServiceCheckError>()?;
         if !ServiceCheckError::allowed(checked)? {
@@ -128,7 +133,13 @@ impl Operation for CreateServiceOperation {
         self.authorized = true;
         let (config, guard) = (self.config.clone(), self.guard);
         let seed = self.config.user_id.to_bytes();
-        let build = move || ServiceWrite::new(config.clone(), guard);
+        let check = Some(CheckPermissionsConfig {
+            auth_context: self.config.auth_context.clone(),
+            path: super::group_admin_path(self.config.actor.realm_id, self.config.group_id),
+            required_permission: Permission::WRITE,
+        });
+        let build =
+            move || CheckedWrite::new(check.clone(), ServiceWrite::new(config.clone(), guard));
         Ok(Next::Call(IoCall::retry_with(build, &seed)))
     }
 }

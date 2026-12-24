@@ -10,8 +10,8 @@ use crate::reducer::paths::{
     placement_strategy_value, strategy_binding_value,
 };
 use crate::reducer::placement::{
-    activation_path, candidate_map_path, placement_node_path, placement_override_path,
-    placement_strategy_path, strategy_binding_path,
+    activation_path, candidate_map_path, decode_placement_strategy, placement_node_path,
+    placement_override_path, placement_strategy_path, strategy_binding_path,
 };
 use crate::structs::identity::realm::RealmId;
 use crate::structs::placement::record::MAX_SHARD_COUNT;
@@ -50,21 +50,18 @@ impl AdminDocumentState {
                 {
                     return Err(AdminDocumentError::InvalidShardCount);
                 }
-                if self
-                    .materialized_strategies()
-                    .get(&strategy.strategy_id)
-                    .is_some_and(|current| current.shard_count != strategy.shard_count)
+                // Judged by what the author had seen, or nodes would answer each in its own way.
+                let path = placement_strategy_path(&strategy.strategy_id);
+                let seen = self.value_seen(event, &path);
+                if (seen.as_deref().and_then(decode_placement_strategy))
+                    .is_some_and(|seen| seen.shard_count != strategy.shard_count)
                 {
                     return Err(AdminDocumentError::ShardCountChanged);
                 }
-                self.apply_value(
-                    event,
-                    placement_strategy_path(&strategy.strategy_id),
-                    Some(placement_strategy_value(strategy)),
-                );
+                self.apply_value(event, path, Some(placement_strategy_value(strategy)));
             }
             AdminDocumentOperation::PlacementStrategyRemoved { strategy_id } => {
-                if self.materialized_family_strategy() == Some(*strategy_id) {
+                if self.value_seen(event, JOB_FAMILY_PATH) == Some(strategy_id.to_string()) {
                     return Err(AdminDocumentError::JobFamilyRemoved);
                 }
                 self.apply_value(event, placement_strategy_path(strategy_id), None);
@@ -76,9 +73,8 @@ impl AdminDocumentState {
                 if strategy_id.is_nil() {
                     return Err(AdminDocumentError::NilJobFamily);
                 }
-                if self
-                    .materialized_family_strategy()
-                    .is_some_and(|current| current != *strategy_id)
+                if (self.value_seen(event, JOB_FAMILY_PATH))
+                    .is_some_and(|seen| seen != strategy_id.to_string())
                 {
                     return Err(AdminDocumentError::JobFamilyChanged);
                 }

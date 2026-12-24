@@ -252,9 +252,11 @@ impl Operation for ReconcileTopicsOperation {
 type PassNext = Result<Next<DocumentReconcileResult>, ApplyError>;
 
 impl ReconcileTopicsOperation {
+    /// A pass over no topics releases the waiting events that are ready by now.
     pub fn new(realm_id: RealmId, topics: Vec<irokle::TopicId>) -> Self {
         Self {
             realm_id,
+            took_in: topics.is_empty(),
             topics,
             reload_peers: false,
             bounded: false,
@@ -266,7 +268,6 @@ impl ReconcileTopicsOperation {
             cursor_writes: Vec::new(),
             rejections: Vec::new(),
             saved_deferred: Vec::new(),
-            took_in: false,
             ready: ReadyEvents::default(),
             followups: None,
             stage: Stage::Planning,
@@ -370,6 +371,7 @@ impl ReconcileTopicsOperation {
             .append(&mut outcome.graph_tombstones);
         self.pending_creates.append(&mut outcome.pending_creates);
         self.late_events.append(&mut outcome.late_events);
+        self.took_in |= outcome.took_in;
         if !outcome.cross_topic.is_empty() {
             remove_deferred_topic(&mut self.work.deferred, topic_id);
             for dependency in outcome.cross_topic {
@@ -379,7 +381,6 @@ impl ReconcileTopicsOperation {
             // to mark as applied.
             return self.next_topic();
         }
-        self.took_in |= outcome.took_in;
         let write = (APPLIED_OPS_KEYSPACE, key, value);
         // The cursors of a pass move in its last commit. A pass that ends before repeats their
         // events, which every apply allows, and a slow disk syncs once instead of per topic.

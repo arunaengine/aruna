@@ -755,6 +755,8 @@ fn schedule_sync_maintenance(
                 return;
             };
             coalescer.trigger_all(context.clone());
+            // Whatever kept a waiting admin event that is ready, it is released here.
+            reconcile_inbound_topics(&context, Vec::new()).await;
             cycle = cycle.saturating_add(1);
             run_maintenance(&context, "periodic", cycle).await;
         }
