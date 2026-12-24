@@ -516,10 +516,13 @@ async fn lost_eviction_replays() {
             )
         };
     let loser_actor = ::irokle::actor_id_for(topic_id, loser_peer);
+    // The event is relayed, so only a pass applies it.
+    let pass = loser.reconcile_document_topics([topic_id]).await;
+    pass.expect("the losing chain reconciles");
     let stale = loser.applied_test_clock(topic_id).await;
     assert!(
         stale.get(&loser_actor) > 0,
-        "the loser's publish must count as applied"
+        "the loser's pass must count the event as applied"
     );
     // A pass may have stored what the publish applied in its cursor as well.
     let stale = applied_cursor_value(loser_node.storage(), topic_id, genesis(loser_node), &stale);

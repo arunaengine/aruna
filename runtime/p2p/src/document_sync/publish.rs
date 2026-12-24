@@ -462,6 +462,7 @@ impl DocumentSyncService {
                             allow_genesis,
                             may_create_topic: false,
                             expected,
+                            relayed: false,
                             row: None,
                             event: Err(error),
                         };
@@ -473,6 +474,12 @@ impl DocumentSyncService {
                     placement,
                     origin_signature,
                 }
+            }
+        };
+        let author = match &event {
+            DocumentEvent::AdminOperation { event, .. } => event.origin_node_id,
+            DocumentEvent::Upsert { change, .. } | DocumentEvent::Delete { change, .. } => {
+                change.current.actor
             }
         };
         let topic_id = (event.target()).sync_topic_id(self.realm_id, &event.placement());
@@ -493,6 +500,7 @@ impl DocumentSyncService {
             // publish onto a genesis-less shard defers the outbox record.
             may_create_topic: !event.target().uses_shard_topic(),
             expected,
+            relayed: node_to_peer(&author) != self.node.peer_id(),
             row: row.map(|row| (row, event.placement())),
             event: encoded,
         }
@@ -625,6 +633,7 @@ impl DocumentSyncService {
             let (key, _) = entry.event.as_ref().ok()?;
             Some(RunDocument {
                 place: *place,
+                relayed: entry.relayed,
                 key: key.clone(),
                 row: entry.row.clone(),
             })
@@ -856,6 +865,8 @@ struct PublishEntry {
     may_create_topic: bool,
     /// The lineage the caller bound the event to.
     expected: Option<[u8; 32]>,
+    /// Whether another node wrote the event, as with one that is relayed or outlived its history.
+    relayed: bool,
     /// The outbox row that goes with the commit of the event, and the placement of the event.
     row: Option<(SettledRow, PlacementRef)>,
     /// The key the published op is recorded under, and the encoded event.
