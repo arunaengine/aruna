@@ -470,13 +470,15 @@ impl ExtractToolsOperation {
                 Some((file, &address[file.path.len()..]))
             });
             if let Some((file, name)) = found {
-                let path = format!("{id}/{version}/{}", file.path);
-                definition["source"]["address"] = Value::String(format!("{path}{name}"));
-                files.push(StoredFile {
-                    path,
+                let place = |file: &SourceFile| format!("{id}/{version}/{}", file.path);
+                let address = format!("{}{name}", place(file));
+                definition["source"]["address"] = Value::String(address);
+                let needed = needed_files(source, file).into_iter();
+                files.extend(needed.map(|file| StoredFile {
+                    path: place(file),
                     content: file.content.clone(),
                     executable: file.executable,
-                });
+                }));
             }
             let stamp = (self.auth.user_id, self.now_ms);
             records.push(record_of(self.group_id, &definition, files, stamp)?);
@@ -837,6 +839,35 @@ fn named(definition: &Value) -> Result<(String, String, String), CatalogError> {
             .ok_or_else(|| CatalogError::Invalid(format!("a tool definition needs its {field}")))
     };
     Ok((text("id")?, text("version")?, text("title")?))
+}
+
+/// The files that the tool in `main` runs with: itself, each file that one of them names, such as
+/// a script or an import, and the `nextflow.config` beside it, which Nextflow reads unasked.
+/// Imports of Nextflow and Python leave the ending of the file out.
+fn needed_files<'a>(source: &'a WorkflowSource, main: &'a SourceFile) -> Vec<&'a SourceFile> {
+    let mut needed = vec![main];
+    if let Some(stem) = main.path.strip_suffix(".nf") {
+        let folder = stem.rfind('/').map_or("", |end| &stem[..=end]);
+        needed.extend(source.file(&format!("{folder}nextflow.config")));
+    }
+    let mut read = 0;
+    while let Some(text) = needed.get(read).map(|file| &file.content) {
+        read += 1;
+        let text = String::from_utf8_lossy(text);
+        let word = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-');
+        let words: BTreeSet<&str> = text.split(|c| !word(c)).collect();
+        for file in &source.files {
+            let name = file.path.rsplit('/').next().unwrap_or_default();
+            let import = [".nf", ".py"]
+                .iter()
+                .find_map(|ending| name.strip_suffix(ending));
+            let named = words.contains(name) || import.is_some_and(|name| words.contains(name));
+            if named && needed.iter().all(|known| known.path != file.path) {
+                needed.push(file);
+            }
+        }
+    }
+    needed
 }
 
 fn curation_of(definition: &Value) -> ToolCuration {
