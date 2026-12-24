@@ -17,6 +17,7 @@ use thiserror::Error;
 use ulid::Ulid;
 
 use aruna_core::document::DocumentTarget;
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::identity::user::User;
 
 use crate::shares::rules::{ShareRuleError, required_permission, validate_link, visit_expiry};
@@ -167,6 +168,8 @@ impl Operation for CreateShareOperation {
 
 #[derive(Clone, PartialEq)]
 pub struct OpenShareConfig {
+    /// The realm whose configuration holds the creator's cutoff.
+    pub realm_id: RealmId,
     pub token: ShareToken,
     pub password: Option<String>,
     /// Unix seconds.
@@ -199,7 +202,7 @@ pub struct OpenedShare {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenState {
     Load,
-    /// Reads the creator's account; a deactivated creator ends the link before any password.
+    /// Reads the creator's account and cutoff; either ends the link before any password.
     CheckCreator,
     LogOpen,
     LogWrong,
@@ -261,24 +264,31 @@ impl OpenShareOperation {
         let creator = DocumentTarget::User {
             user_id: link.created_by,
         };
+        let realm = DocumentTarget::RealmConfig {
+            realm_id: self.config.realm_id,
+        };
         self.link = Some(link);
         self.state = OpenState::CheckCreator;
-        Ok(Next::Call(rows::read_row(
-            creator.storage_keyspace(),
-            creator.storage_key(),
-        )))
+        let reads = [creator, realm].map(|row| (row.storage_keyspace(), row.storage_key()));
+        Ok(Next::Call(IoCall::Read(reads.to_vec())))
     }
 
-    fn creator_read(&mut self, value: Option<Value>) -> Result<Next<OpenedShare>, ShareError> {
+    fn creator_read(&mut self, result: IoResult) -> Result<Next<OpenedShare>, ShareError> {
+        let [user, config] = rows::values::<2>(result)?;
         // An account without a user document counts as active, as everywhere else.
-        let user = value.map(|bytes| User::from_bytes(&bytes)).transpose()?;
-        if user.is_some_and(|user| user.is_deactivated()) {
-            return Err(ShareError::Unavailable);
-        }
+        let user = user.map(|bytes| User::from_bytes(&bytes)).transpose()?;
+        let config = config
+            .map(|bytes| RealmConfigDocument::from_bytes(&bytes))
+            .transpose()?;
         let link = self
             .link
             .take()
             .ok_or(ShareError::UnexpectedEvent("creator"))?;
+        let cutoff =
+            config.and_then(|config| config.user_cutoff(&link.created_by, self.config.now));
+        if link.cut_off(cutoff) || user.is_some_and(|user| user.is_deactivated()) {
+            return Err(ShareError::Unavailable);
+        }
         self.admit(link)
     }
 
@@ -314,7 +324,7 @@ impl Operation for OpenShareOperation {
                 let link = parse_link(result.value()?, self.config.token.share_id())?;
                 self.loaded(link)
             }
-            OpenState::CheckCreator => self.creator_read(result.value()?),
+            OpenState::CheckCreator => self.creator_read(result),
             OpenState::LogOpen => {
                 logged(result.event()?)?;
                 (self.opened.take().map(Next::Done)).ok_or(ShareError::NotFinished)
