@@ -239,12 +239,15 @@ impl ArunaNfsBackend {
         };
         // Unstable bytes without a checkpoint leave the name inside the close, under the same
         // state lock, so no writer of another mount joins them in between.
-        let mut close = VfsCloseOperation::new(input)
-            .with_detach_unstable()
-            .with_instance(slot.instance_id);
+        let mut close = VfsCloseOperation::new(input).with_instance(slot.instance_id);
+        if slot.write {
+            close = close.with_detach_unstable();
+        }
         if let Some(put) = self.marker_template(binding).await? {
             close = close.with_parent_marker(put);
         }
+        // An open that only read leaves waiting changes to their writer.
+        let stage = stage.filter(|_| slot.write);
         let stage = match drive(close, &self.context).await {
             Ok(CloseOutcome::Pending) => stage,
             // An earlier attempt ended the open; a live checkpoint of this binding stays.

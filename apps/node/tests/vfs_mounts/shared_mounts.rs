@@ -473,7 +473,7 @@ async fn reader_keeps_stage() -> TestResult<()> {
 }
 
 /// After a restart a file still holds a writer's acknowledged, unpublished bytes. Reading it
-/// through a read-only mount succeeds and leaves them in the folder.
+/// through a read-only mount leaves them in the folder, also when the mount is revoked.
 async fn reader_steps(mounts: &Mounts) -> TestResult<()> {
     let address = mounts.nfs.ok_or("no NFS listener")?;
     let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
@@ -486,7 +486,7 @@ async fn reader_steps(mounts: &Mounts) -> TestResult<()> {
     let (context, report) = cold_start(mounts, &stage_dir).await?;
     assert_eq!(report.restored, 1, "{report:?}");
 
-    let (_, mount) = mounts.bind_ro_host(&HostKey::generate()?).await?;
+    let (host, mount) = mounts.bind_ro_host(&HostKey::generate()?).await?;
     let (backend, caller) = mounts.nfs_caller(Arc::new(context), &mount).await?;
     let root = ObjectRef {
         mount_id: caller.export.mount_id,
@@ -506,15 +506,20 @@ async fn reader_steps(mounts: &Mounts) -> TestResult<()> {
         lock_owner: None,
     };
     let failed = |status: NfsStat4| format!("the NFS call failed: {status:?}");
-    for _ in 0..2 {
+    for revoked in [false, false, true] {
         let found = backend.lookup(&caller, root, "draft.bin").await;
         let object = found.map_err(failed)?;
         let opened = backend.open(&caller, object, &request).await;
         opened.map_err(failed)?;
         let read = backend.read(&caller, object, &state, 0, 1024).await;
         assert_eq!(read.map_err(failed)?.data, staged);
+        if revoked {
+            mounts.revoke_host(&host.host_id).await?;
+        }
         assert_eq!(backend.close(&caller, object, &owner).await, Ok(()));
     }
+    let kept = kept_stages(mounts).await?;
+    assert!(kept.is_empty(), "the bytes left the folder: {kept:?}");
     Ok(())
 }
 
