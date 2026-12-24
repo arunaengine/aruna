@@ -505,16 +505,20 @@ async fn reconcile(
         }
         if existing.as_deref() != Some(entry.1.as_slice()) {
             let mut entry = entry.clone();
-            // A client may have made the replaced file executable.
-            if linked
-                && command(
+            if linked {
+                let tracked = command(
                     directory,
                     &["ls-tree", main, "--", &format!(":(literal){path}")],
                 )
-                .await?
-                .starts_with(b"100755")
-            {
-                entry.0 = "100755".into();
+                .await?;
+                // A file too large to read is a client's: Aruna wrote only a small pointer.
+                if existing.is_none() && !tracked.is_empty() {
+                    continue;
+                }
+                // A client may have made the replaced file executable.
+                if tracked.starts_with(b"100755") {
+                    entry.0 = "100755".into();
+                }
             }
             overlay.insert(path.clone(), entry);
         }

@@ -355,6 +355,16 @@ async fn follows_replaced_files() {
     live["@graph"][2]["name"] = json!("sixth.csv");
     advance(&live, &replaced, &mut refs).await;
     assert_eq!(held(&refs).await, pointer(&"d".repeat(64)).trim_end());
+
+    // Bytes over the read limit are a client's as well: small in a push, too large to compare.
+    let large = "0".repeat(aruna_core::git::MAX_GIT_BYTES + 1);
+    let pushed = commit(path, &[("data/c.csv", large.as_str())], &[]).await;
+    refs.insert("refs/heads/main".into(), pushed);
+    live["@graph"][2]["name"] = json!("seventh.csv");
+    advance(&live, &replaced, &mut refs).await;
+    let file = format!("{}:data/c.csv", refs["refs/heads/main"]);
+    let size = git(path, &["cat-file", "-s", &file]).await;
+    assert_eq!(size, large.len().to_string());
 }
 
 // A linked LICENSE is a file like any other here, and a file a client made executable stays so.
