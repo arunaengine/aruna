@@ -785,13 +785,21 @@ fn plan_rows(
                         plan.deletes.extend(job.link_deletes);
                         plan.writes.extend(job.raw_state_write);
                     } else if job.merge
-                        && current.is_some_and(|current| current.event_id > status.event_id)
+                        && let Some(current) = current
+                        && current.event_id > status.event_id
                     {
-                        // A late merge keeps the newer status but stores the graph it published.
+                        // A late merge keeps the newer event but stores the graph it published.
+                        let status = Status {
+                            context_digest: status.context_digest,
+                            dataset_digest: status.dataset_digest,
+                            ..current.clone()
+                        };
                         ready = (job.raw_state_write.is_some()).then_some(status.document_id);
                         plan.writes.extend(job.iri_index_writes);
                         plan.deletes.extend(job.link_deletes);
                         plan.writes.extend(job.raw_state_write);
+                        plan.writes.push(materialization_status_entry(&status)?);
+                        planned.insert(status.document_id, status);
                     }
                 }
                 plan.deletes

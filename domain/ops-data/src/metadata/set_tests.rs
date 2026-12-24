@@ -13,7 +13,7 @@ use aruna_core::keyspaces::{
     DATA_LINK_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, LINK_CHANGE_KEYSPACE,
     PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE,
 };
-use aruna_core::metadata::api::{ExportMetadataResult, RoCrateExportView};
+use aruna_core::metadata::api::{ExportMetadataResult, MetadataRawView, RoCrateExportView};
 use aruna_core::metadata::{
     GraphLifecycleRecord, MetadataBatch, MetadataBatchSource, MetadataDot, MetadataQuadOp,
     MetadataQueryResults, MetadataSearchHit,
@@ -39,6 +39,7 @@ use aruna_test_harness::metadata::export_rocrate_jsonld;
 use super::tests::{create_event, node};
 use super::*;
 use crate::metadata::after_sync::AfterSyncOperation;
+use crate::metadata::api::MetadataApiError;
 use crate::metadata::api::export::ExportOperation;
 use crate::metadata::api::export_types::ExportMetadataRequest;
 use crate::metadata::deletion_guard::PruneGraphsOperation;
@@ -157,6 +158,30 @@ impl Node {
     async fn open(&self) {
         let scope = (REALM, Ulid::from_parts(7, 1), node(9));
         seed_open_access(&self.context, scope, "/denied", None, Vec::new()).await;
+    }
+
+    /// What everybody gets of a document.
+    async fn export(
+        &self,
+        document_id: Ulid,
+        view: RoCrateExportView,
+    ) -> Result<ExportMetadataResult, MetadataApiError> {
+        let request = ExportMetadataRequest {
+            document_id,
+            auth: None,
+            view,
+            limit: None,
+            offset: None,
+            after: None,
+        };
+        drive(ExportOperation::new(REALM, request), &self.context).await
+    }
+
+    async fn raw(&self, document_id: Ulid) -> Option<MetadataRawView> {
+        match self.export(document_id, RoCrateExportView::Raw).await {
+            Ok(ExportMetadataResult::Raw { raw, .. }) => Some(raw),
+            _ => None,
+        }
     }
 
     /// What everybody finds by the mention of a thing.
@@ -442,6 +467,53 @@ async fn sets_match_single() {
         deleted > 5 && failed > 5 && merged > 5,
         "{deleted} deleted, {failed} failed, {merged} merged"
     );
+}
+
+// The merges reach a node after everything else, each after the graph with the later ones was
+// built. Its graphs, raw revisions and answers to a search are those of a node that got them in
+// their order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_merges_match() {
+    let is_merge = |change: &Change| {
+        matches!(change, Change::Event(event)
+            if matches!(event.payload, MetadataEventPayload::ApplyBatch { .. }))
+    };
+    let mut found = 0;
+    for seed in 1..=6 {
+        let changes = random_changes(seed);
+        let (merges, others): (Vec<_>, Vec<_>) = changes.iter().cloned().partition(is_merge);
+        let mut late = vec![others];
+        late.extend(merges.into_iter().rev().map(|merge| vec![merge]));
+        let ordered = [changes.clone()];
+        let mut expected = None;
+        for (parts, stages) in [(&ordered[..], true), (&late[..], true), (&late[..], false)] {
+            let node = Node::new();
+            for part in parts {
+                node.receive(part).await;
+                node.follow_up(part).await;
+                let pass = || match stages {
+                    true => Pass::new(true),
+                    false => Pass::ahead(),
+                };
+                node.work_off(pass).await;
+            }
+            node.open().await;
+            let (mut documents, mut hits) = (Vec::new(), Vec::new());
+            for document_id in documents_of(&changes) {
+                documents.push((node.graph(document_id).await, node.raw(document_id).await));
+            }
+            for turn in 1..=30 {
+                hits.push(node.found(turn).await);
+            }
+            found += hits.iter().flatten().count();
+            let (same, same_hits) =
+                expected.get_or_insert_with(|| (documents.clone(), hits.clone()));
+            let at = format!("seed {seed}, {} parts, staged {stages}", parts.len());
+            assert_eq!(&hits, same_hits, "{at}");
+            assert_eq!(&documents, same, "{at}");
+        }
+    }
+    assert!(found > 5, "{found} found");
 }
 
 /// Three documents, and a newer version of the one in the middle.
@@ -763,25 +835,14 @@ async fn uncached_row_counts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_view_waits() {
     let changes = revisions(&[true, false]);
-    let (node, realm_id) = revised_node(&changes[..1]).await;
+    let (node, _) = revised_node(&changes[..1]).await;
     node.receive(&changes[1..]).await;
-    let view = || {
-        let request = ExportMetadataRequest {
-            document_id: document(1),
-            auth: None,
-            view: RoCrateExportView::Raw,
-            limit: None,
-            offset: None,
-            after: None,
-        };
-        drive(ExportOperation::new(realm_id, request), &node.context)
-    };
-    let Ok(ExportMetadataResult::Raw { raw, .. }) = view().await else {
-        panic!("everybody may read the first revision");
-    };
+    let raw = node.raw(document(1)).await;
+    let raw = raw.expect("everybody may read the first revision");
     assert!(raw.revision.jsonld.contains("open 1"));
     assert!(node.follow_up(&changes[1..]).await);
-    assert!(view().await.is_err(), "the document is private now");
+    let raw = node.raw(document(1)).await;
+    assert_eq!(raw, None, "the document is private now");
 }
 
 /// Four due documents, one of them broken and one with a further revision, and their run.
@@ -1034,6 +1095,20 @@ async fn late_merge_lookup() {
             .map(|(_, posting)| LinkPosting::from_bytes(&posting).unwrap().cursor)
             .collect();
         assert_eq!(links, [newest; 2]);
+    }
+}
+
+// The status names the newest event with the graph as the late merge left it, so the raw view
+// knows which event it shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_merge_status() {
+    for pass in [|| Pass::new(true), Pass::ahead] {
+        let raw = late_node(pass).await.raw(document(1)).await;
+        let raw = raw.expect("everybody may read the document");
+        let shown = [2, 3].map(|turn| raw.revision.jsonld.contains(&thing(turn)));
+        assert_eq!(shown, [true, true]);
+        assert_eq!(raw.projection_state, MaterializationState::Materialized);
+        assert_eq!(raw.projected_event_id, Some(Ulid::from_parts(1_003, 1)));
     }
 }
 
