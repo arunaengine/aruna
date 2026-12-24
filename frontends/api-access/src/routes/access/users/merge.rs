@@ -136,8 +136,8 @@ that account. Both prove control; a matching email or name is never enough.
   payload of it is also a current payload of the caller's vault; otherwise it answers 409, code
   `vault_present`. The copy left on the other account stays sealed and unreachable.
 - Named secrets of the other account (`/access/users/me/secrets`) do not move. While it still
-  holds one, the merge answers 409, code `secrets_present`: store them in the caller's account
-  and delete them there first.
+  holds one, the merge answers 409, code `secrets_present`: first store a copy of each in the
+  caller's account, then delete the originals in the other account, the one to be merged.
 - Sealed key copies of encrypted buckets stay with the other account. The copied vault opens them
   for the primary once it is a key holder itself, by a moved group admin role or by a grant. The
   creator right and the grants of the other account do not move.

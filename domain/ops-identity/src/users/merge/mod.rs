@@ -127,7 +127,8 @@ pub enum MergeError {
     #[error("the other account holds a vault that differs from this account's; copy it here first")]
     VaultPresent,
     #[error(
-        "the other account still holds named secrets; store them here and delete them there first"
+        "the other account still holds named secrets; store copies in this account, then delete \
+         the originals in the other account"
     )]
     SecretsPresent,
     #[error("the vault of the other account could not be read: {0}")]
