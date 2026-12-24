@@ -30,6 +30,7 @@ async fn release_renamed(
         version_id,
         version,
         has_blob: context.blob_handle.is_some(),
+        purged: false,
     };
     drive(ReleaseRenamedOperation::new(file), context)
         .await
@@ -90,6 +91,7 @@ fn file() -> ReleaseFile {
         version_id: VERSION,
         version: "v1".to_string(),
         has_blob: true,
+        purged: false,
     }
 }
 
@@ -130,6 +132,7 @@ fn unnamed_unversioned_stays() {
         version_id: Ulid::from_parts(9, 9),
         version: String::new(),
         has_blob: true,
+        purged: false,
     };
     let mut release = ReleaseRenamedOperation::new(file);
     assert_eq!(release.first(), Ok(Next::Done(true)));
@@ -149,6 +152,46 @@ fn changed_row_kept() {
     drop.first().unwrap();
     let answer = IoResult::Values(vec![Some(Value::from(vec![3]))]);
     assert_eq!(drop.next(answer), Ok(Next::Done(true)));
+}
+
+#[test]
+fn purged_row_waits() {
+    // The row of a purged file waits for what the provider shows at its path.
+    let purged = ReleaseFile {
+        purged: true,
+        ..file()
+    };
+    let stat = |location: Option<BackendLocation>| BlobEvent::ExternalStat {
+        version: location.is_some().then(|| "v0".to_string()),
+        etag: None,
+        location,
+    };
+    let failed = BlobEvent::Error(BlobError::ReadError("timed out".to_string()));
+    for (event, answered) in [
+        (stat(Some(old())), true),
+        (failed, false),
+        (stat(None), true),
+    ] {
+        let mut settle = SettleRowOperation::new(&purged, vec![2], true);
+        let look = Effect::blob(BlobEffect::StatExternal {
+            resolved: ResolvedBackend::new(old().backend, None),
+            path: old().backend_path,
+            created_by: old().created_by,
+        });
+        assert_eq!(settle.first(), Ok(Next::Call(look.into())));
+        let turn = settle.next(IoResult::Event(Box::new(Event::blob(event))));
+        match answered {
+            true => assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_))))),
+            false => assert_eq!(turn, Ok(Next::Done(false))),
+        }
+    }
+    // The rows of a renamed file and of a folder go without a look at their path.
+    let mut folder = purged;
+    folder.location.backend_path = "raw/".to_string();
+    for file in [file(), folder] {
+        let mut settle = SettleRowOperation::new(&file, vec![2], true);
+        assert!(matches!(settle.first(), Ok(Next::Call(IoCall::Child(_)))));
+    }
 }
 
 fn setup() -> (TempDir, DriverContext) {
@@ -463,6 +506,29 @@ async fn keeps_tombstones() {
 }
 
 #[tokio::test]
+async fn purged_tombstone_retried() {
+    // The file is gone, but nothing told what its path holds now, so the release looks again.
+    let (_dir, context) = setup();
+    let claim = claim_key(&old(), "v1").unwrap();
+    let index: Key = [&IMPORT.to_bytes()[..], &claim[..]].concat().into();
+    assert!(claimed(&context, (&claim, &index), Some(TOMBSTONE)).await);
+    renamed_row(&context, IMPORT).await;
+    let purged = ReleaseFile {
+        purged: true,
+        ..file()
+    };
+    let release = || drive(ReleaseRenamedOperation::new(purged.clone()), &context);
+    assert!(!release().await.unwrap());
+    assert!(row(&context, IMPORT).await.is_some());
+    // A row that names another version by now is not this file's to drop.
+    let other = ImportedObject::written(Ulid::from_parts(9, 9), "in/a.csv".to_string(), 3, None);
+    let key = object_key(IMPORT, &old().backend_path);
+    let space = IMPORTED_OBJECT_KEYSPACE;
+    put(&context, space, key, other.to_bytes().unwrap()).await;
+    assert!(release().await.unwrap());
+}
+
+#[tokio::test]
 async fn finishes_sent_deletes() {
     // A delete that was sent keeps its claim until it is finished, also when a version now
     // reads the path; without the blob storage it waits.
@@ -527,6 +593,26 @@ async fn drops_unchanged_row() {
     // A second drop finds no row and takes nothing more.
     assert!(drop_row(&context, observed, true).await);
     assert_eq!(counted(&context).await, Some((3, 7)));
+}
+
+#[tokio::test]
+async fn left_file_recorded() {
+    // Another file at the path keeps the row, which an import would else register as new, and
+    // the count takes its size. Once that file is gone too, the row and its count go.
+    let (_dir, context) = setup();
+    renamed_row(&context, IMPORT).await;
+    counts_files(&context, 4, 10).await;
+    for (left, after) in [(Some(5), (4, 12)), (None, (3, 7))] {
+        let observed = row(&context, IMPORT).await.unwrap();
+        let mut drop = DropRowOperation::new(&file(), observed, true);
+        drop.left = left;
+        assert!(drive(drop, &context).await.unwrap());
+        let row = row(&context, IMPORT).await;
+        let row = row.map(|row| ImportedObject::from_bytes(&row).unwrap());
+        let found = row.map(|row| (row.version_id, row.size));
+        assert_eq!(found, left.map(|size| (VERSION, size)));
+        assert_eq!(counted(&context).await, Some(after));
+    }
 }
 
 #[tokio::test]

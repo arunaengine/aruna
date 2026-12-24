@@ -316,8 +316,8 @@ impl ImportObjectOperation {
             },
             ..ImportedObject::new(version_id, &self.object)
         });
-        // Aruna's own write that lost its head returns only if no delete removed it on purpose.
-        match self.keyed() {
+        // A recorded file whose key lost its head returns only if no delete removed it on purpose.
+        match self.headless() {
             Some(kept) => {
                 self.step = Step::Trail;
                 let trail = TrailOperation::new(&run.rule, run.incarnation, &self.key, kept);
@@ -327,11 +327,10 @@ impl ImportObjectOperation {
         }
     }
 
-    /// The version of Aruna's own write whose key lost its head.
-    fn keyed(&self) -> Option<Ulid> {
-        (self.row.as_ref())
-            .filter(|row| row.key.is_some() && self.head.is_none())
-            .map(|row| row.version_id)
+    /// The recorded version of a key that lost its head.
+    fn headless(&self) -> Option<Ulid> {
+        let row = self.row.as_ref().filter(|_| self.head.is_none());
+        row.map(|row| row.version_id)
     }
 
     fn hash(&mut self) -> Turn {
@@ -386,7 +385,7 @@ impl ImportObjectOperation {
                 None => shared_guards(&run, &self.object.key),
             },
             retired: Vec::new(),
-            trail: self.keyed(),
+            trail: self.headless(),
             keep_row: false,
             copy_index,
         };
