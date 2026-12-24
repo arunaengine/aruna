@@ -240,6 +240,24 @@ fn delete_writes_tombstones() {
     assert_eq!(document.peers, vec![actor.node_id]);
 }
 
+// The clock of this node is behind the last change. The delete covers that change all the same, so
+// that no holder keeps the row for a newer one.
+#[test]
+fn delete_covers_record() {
+    let actor = actor();
+    let mut stored = record(&actor);
+    stored.updated_at_ms = fixed_ms() + 1_000;
+    let rows = written(after_reads(
+        &mut operation(&actor, &stored),
+        &stored,
+        None,
+        None,
+    ));
+    let tombstone: GraphLifecycleRecord =
+        postcard::from_bytes(rows_in(&rows, GRAPH_LIFECYCLE_KEYSPACE)[0]).unwrap();
+    assert_eq!(tombstone.updated_at_ms, stored.updated_at_ms);
+}
+
 // Every record of a document rides the bucket its create stamped, so the lifecycle
 // tombstones land on the document's own topic and the registry one on the registry's.
 #[test]
