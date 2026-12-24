@@ -1141,9 +1141,19 @@ async fn run_app_connection(
 ) {
     let mut timers = ConnectionTimers::new();
     let mut seen_frames = stream_frames(&conn);
+    let mut aged_frames = seen_frames;
     loop {
         tokio::select! {
             _ = &mut timers.lifetime => {
+                // A cut copy starts again from zero, so data that still flows keeps an old
+                // connection for one more idle period.
+                let frames = stream_frames(&conn);
+                if frames > aged_frames {
+                    aged_frames = frames;
+                    let next = tokio::time::Instant::now() + INBOUND_IDLE_TIMEOUT;
+                    timers.lifetime.as_mut().reset(next);
+                    continue;
+                }
                 conn.close(0u32.into(), b"inbound lifetime");
                 return;
             }
@@ -1629,6 +1639,44 @@ mod tests {
             _ = &mut timers.lifetime => {}
             _ = std::future::ready(()) => panic!("lifetime must fire despite activity"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lifetime_spares_transfers() {
+        // A cut copy starts again from its first byte, so a transfer longer than the lifetime
+        // would never end.
+        use crate::test_support::test_endpoint;
+        use tokio::io::AsyncReadExt;
+
+        let (dialer, acceptor) = (test_endpoint(1).await, test_endpoint(2).await);
+        let accepting = async { acceptor.accept().await.unwrap().await.unwrap() };
+        let sockets = acceptor.bound_sockets().into_iter();
+        let address =
+            iroh::EndpointAddr::from_parts(acceptor.id(), sockets.map(iroh::TransportAddr::Ip));
+        let dialing = dialer.connect(address, Alpn::DocumentSync.as_bytes());
+        let (accepted, dialed) = tokio::join!(accepting, dialing);
+        let dialed = dialed.unwrap();
+        let (stream_tx, mut stream_rx) = mpsc::channel(1);
+        let metrics = PeerMetrics::default();
+        let serving = tokio::spawn(async move {
+            run_app_connection(accepted, Alpn::Bao, stream_tx, peer(1), &metrics).await;
+        });
+
+        let (mut send, _recv) = dialed.open_bi().await.unwrap();
+        send.write_all(b"data").await.unwrap();
+        let (_, mut inbound, _) = stream_rx.recv().await.unwrap();
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < INBOUND_CONNECTION_LIFETIME + INBOUND_IDLE_TIMEOUT * 3 {
+            let read = inbound.1.read_exact(&mut [0; 4]).await;
+            assert!(read.is_ok(), "cut after {:?}: {read:?}", started.elapsed());
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            _ = send.write_all(b"data").await;
+        }
+
+        // Without data the old connection still closes.
+        serving.await.unwrap();
+        let closed = dialed.closed().await.to_string();
+        assert!(closed.contains("inbound"), "{closed}");
     }
 
     #[tokio::test]

@@ -183,12 +183,12 @@ fn pressure(capability: &ExecutorCapability, now_ms: u64, stale_after_ms: u64) -
         .unwrap_or(UNKNOWN_PERMILLE)
 }
 
-/// `None` when either half of the ratio is unmeasured, so an unknown dimension
-/// neither raises nor lowers the pressure of a known one.
+/// `None` when either half of the ratio is unmeasured or the backend offers none of it,
+/// so such a dimension neither raises nor lowers the pressure of a known one.
 fn used_permille(free: Option<u64>, ceiling: Option<u64>) -> Option<u32> {
     let (free, ceiling) = (free?, ceiling?);
     if ceiling == 0 {
-        return Some(UNKNOWN_PERMILLE);
+        return None;
     }
     let free = u128::from(free.min(ceiling)) * 1_000 / u128::from(ceiling);
     Some(UNKNOWN_PERMILLE - free as u32)

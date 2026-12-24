@@ -615,7 +615,7 @@ impl Operation for ApplyRecordOperation {
                         self.step = ApplyStep::CreateStored(document_id);
                         Ok(Next::Call(Self::registry_call(document_id)))
                     }
-                    Err(error) => Err(write_failure(error)),
+                    Err(error) => self.unwritten(error),
                 }
             }
             ApplyStep::CreateStored(document_id) => {
@@ -626,7 +626,9 @@ impl Operation for ApplyRecordOperation {
                 Ok(Next::Call(call))
             }
             ApplyStep::CreateUpdate => {
-                update_result(result)?.map_err(write_failure)?;
+                if let Err(error) = update_result(result)? {
+                    return self.unwritten(error);
+                }
                 let document_id = self.row()?.meta_resource_id;
                 self.finish_live(document_id, RecordApplied::Minted)
             }
@@ -660,7 +662,7 @@ impl Operation for ApplyRecordOperation {
                     self.row()?.predecessors.push(document_id);
                     self.mint()
                 }
-                Err(error) => Err(write_failure(error)),
+                Err(error) => self.unwritten(error),
             },
             // Prove the harvested document is gone before its provenance may go terminal. An
             // empty local read is not evidence of absence, since the create may still be queued
@@ -761,6 +763,21 @@ impl ApplyRecordOperation {
         row.meta_resource_id = document_id;
         row.state = HarvestRecordState::Live;
         self.write_row(ApplyStep::Final(applied))
+    }
+
+    /// A record the crate check refuses is left out, so it cannot hold back the ones after it.
+    fn unwritten(&self, error: MetadataWriteError) -> ApplyTurn {
+        match classify_metadata(error) {
+            MetadataFailure::Validation(violations) => {
+                warn!(
+                    identifier = %self.record.header.identifier,
+                    ?violations,
+                    "Skipping a harvested record the crate check refuses"
+                );
+                Ok(Next::Done(RecordApplied::Skipped))
+            }
+            failure => Err(class_failure(failure)),
+        }
     }
 
     /// Allocates a document id through the realm config; see [`ApplyStep::MintPending`].
@@ -1038,7 +1055,11 @@ fn read_failure(error: StorageReadError) -> HarvestFailure {
 }
 
 fn write_failure(error: MetadataWriteError) -> HarvestFailure {
-    match classify_metadata(error) {
+    class_failure(classify_metadata(error))
+}
+
+fn class_failure(failure: MetadataFailure) -> HarvestFailure {
+    match failure {
         MetadataFailure::Retryable(message) => retryable(format!("harvest apply: {message}")),
         MetadataFailure::Permanent(message) => {
             permanent(format!("harvest apply failed: {message}"))

@@ -106,7 +106,12 @@ impl JobReportOperation {
         if self.query.last_key.as_ref().is_some_and(too_long) {
             return Ok(Next::Done(JobReportLookup::CursorConflict));
         }
-        if !record.state.is_terminal() {
+        // Another node may still run a session that gave up here, so only its end is final.
+        let ended = match &record.payload {
+            JobPayload::Execution(_) => record.state.is_terminal(),
+            _ => record.is_settled(),
+        };
+        if !ended {
             return Ok(Next::Done(JobReportLookup::Pending(record.state)));
         }
         let finished_at_ms = record.finished_at_ms.unwrap_or(record.updated_at_ms);

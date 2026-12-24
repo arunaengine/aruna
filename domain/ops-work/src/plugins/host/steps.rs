@@ -20,7 +20,7 @@ use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_plugin_contract::calls::{Document, ErrorKind, FilePage, HostError, Listing};
 use aruna_plugin_contract::connection::Method;
 use aruna_plugin_contract::permission::Permission;
-use craqle::GraphId;
+use craqle::{GraphId, RoCrateVersion};
 use oxrdf::Term;
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -593,7 +593,8 @@ pub(crate) fn named_objects(
     (graph, file): (&str, &Value),
 ) -> Result<NamedObjects, HostError> {
     let realm_id = scope.realm_id;
-    let converted = craqle_patch_request(&GraphId::new(graph), &file.to_string());
+    let version = RoCrateVersion::default();
+    let converted = craqle_patch_request(&GraphId::new(graph), version, &file.to_string());
     let converted =
         converted.map_err(|error| HostError::new(ErrorKind::Invalid, error.to_string()))?;
     let entity = converted.entity;

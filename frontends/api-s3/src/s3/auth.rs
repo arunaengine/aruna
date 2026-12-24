@@ -288,6 +288,14 @@ impl S3Access for AuthProvider {
                 Err(error) => return Err(map_authorize_error(error)),
             }
         }
+        // The tags are answered from a HEAD, so a policy that denies a HEAD denies them too.
+        if operation_name == "GetObjectTagging" {
+            let head = request_extras(cx, "HeadObject");
+            let permission = &required_permission;
+            let admit =
+                AuthorizeOperation::new(self.realm_id, &auth_context, &path, permission, head);
+            (drive(admit, self.driver_ctx.as_ref()).await).map_err(map_authorize_error)?;
+        }
 
         if let Some(token_hash) = session_token_hash {
             let config = TouchS3Config {

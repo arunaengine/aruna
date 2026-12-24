@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::egress::EgressPolicy;
 use aruna_core::extra_roots::ExtraRoots;
 use aruna_core::structs::identity::auth::NodeCapabilities;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -11,11 +12,12 @@ use std::time::Duration;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The client the assistant proxy and the ChatGPT login flow share. A server
-/// node resolves through [`PublicDns`], so a stored base URL cannot reach a
-/// private address; a user node deliberately may build local providers.
+/// node resolves through [`PublicDns`], so a stored base URL cannot reach an
+/// address `policy` refuses; a user node deliberately may build local providers.
 pub fn outbound_client(
     node_capabilities: &NodeCapabilities,
     roots: &ExtraRoots,
+    policy: &EgressPolicy,
 ) -> Option<reqwest::Client> {
     let client = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
@@ -24,7 +26,7 @@ pub fn outbound_client(
     let client = if matches!(node_capabilities, NodeCapabilities::User { .. }) {
         client
     } else {
-        client.no_proxy().dns_resolver(PublicDns)
+        client.no_proxy().dns_resolver(PublicDns(policy.clone()))
     };
     client.build().ok()
 }
@@ -33,11 +35,12 @@ pub fn outbound_client(
 /// address is public. The check runs at the connection boundary, so a name that
 /// later starts resolving to a private address is refused on the next connect.
 #[derive(Debug)]
-struct PublicDns;
+struct PublicDns(EgressPolicy);
 
 impl Resolve for PublicDns {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
+        let policy = self.0.clone();
         Box::pin(async move {
             let addresses = tokio::net::lookup_host((host.as_str(), 0))
                 .await
@@ -46,7 +49,7 @@ impl Resolve for PublicDns {
             if addresses.is_empty()
                 || addresses
                     .iter()
-                    .any(|address| !public_address(address.ip()))
+                    .any(|address| !public_address(&policy, address.ip()))
             {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -59,11 +62,13 @@ impl Resolve for PublicDns {
     }
 }
 
-pub fn public_address(address: IpAddr) -> bool {
-    match address {
+/// Whether a server node may connect to `address`: public, and allowed by the node's `policy`.
+pub fn public_address(policy: &EgressPolicy, address: IpAddr) -> bool {
+    let public = match address {
         IpAddr::V4(address) => public_ipv4(address),
         IpAddr::V6(address) => public_ipv6(address),
-    }
+    };
+    public && policy.check(address).is_ok()
 }
 
 fn public_ipv4(address: Ipv4Addr) -> bool {
@@ -101,8 +106,10 @@ mod tests {
 
     #[test]
     fn classifies_public_addresses() {
-        assert!(public_address("8.8.8.8".parse().unwrap()));
-        assert!(public_address("2001:4860:4860::8888".parse().unwrap()));
+        let public =
+            |address: &str| public_address(&EgressPolicy::strict(), address.parse().unwrap());
+        assert!(public("8.8.8.8"));
+        assert!(public("2001:4860:4860::8888"));
         for address in [
             "127.0.0.1",
             "100.64.0.1",
@@ -112,14 +119,24 @@ mod tests {
             "2001:db8::1",
             "::ffff:127.0.0.1",
         ] {
-            assert!(!public_address(address.parse().unwrap()), "{address}");
+            assert!(!public(address), "{address}");
+        }
+    }
+
+    // The screen of the node's other connections holds here too, with the operator's own list.
+    #[tokio::test]
+    async fn dns_rejects_denied() {
+        let policy = EgressPolicy::strict().with_deny(vec!["9.9.9.0/24".parse().unwrap()]);
+        for address in ["168.63.129.16", "192.88.99.1", "9.9.9.9"] {
+            let resolved = PublicDns(policy.clone()).resolve(address.parse().unwrap());
+            assert!(resolved.await.is_err(), "{address}");
         }
     }
 
     #[tokio::test]
     async fn dns_rejects_localhost() {
         assert!(
-            PublicDns
+            PublicDns(EgressPolicy::strict())
                 .resolve("localhost".parse().unwrap())
                 .await
                 .is_err()

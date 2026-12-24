@@ -2898,7 +2898,7 @@ async fn replication_close_fails() {
     let (operator, aborts) = failing_close::operator_with_aborts();
     let mut writer = crate::bao_tree::OpenDalWriter::new(
         &operator,
-        "obj/replica",
+        ("obj/replica", 1024),
         Duration::from_secs(5),
         Duration::from_secs(5),
     )
@@ -3198,7 +3198,7 @@ async fn replication_cleanup_error() {
     let (operator, delete_calls) = failing_cleanup::operator_with_deletes();
     let writer = crate::bao_tree::OpenDalWriter::new(
         &operator,
-        "obj/replica",
+        ("obj/replica", 1024),
         Duration::from_secs(5),
         Duration::from_secs(5),
     )

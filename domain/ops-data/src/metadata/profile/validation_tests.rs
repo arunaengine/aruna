@@ -142,6 +142,22 @@ fn root_from_descriptor() {
 }
 
 #[test]
+fn shapes_format_spelling() {
+    // A format with a parameter or other case still names a rule file.
+    for format in ["text/turtle", "text/turtle; charset=utf-8", "Text/Turtle"] {
+        let graph = serde_json::json!([
+            {"@id": "ro-crate-metadata.json", "@type": "CreativeWork", "about": {"@id": "./"}},
+            {"@id": "./", "@type": ["Dataset", DX_PROFILE]},
+            {"@id": "#shapes", "@type": "File", "encodingFormat": format, "text": "rules"}
+        ]);
+        let context = "https://w3id.org/ro/crate/1.2/context";
+        let jsonld = serde_json::json!({"@context": context, "@graph": graph}).to_string();
+        let (data, _) = data_graph(&jsonld).unwrap();
+        assert_eq!(profile_shapes(&data).unwrap(), ["rules"], "{format}");
+    }
+}
+
+#[test]
 fn keeps_untagged_writable() {
     // A node without an evaluator must still accept an untagged crate.
     let untagged = crate_with_tag(None);
