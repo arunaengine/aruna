@@ -242,14 +242,14 @@ pub struct ComposedLowering {
     pub diagnostics: Vec<Diagnostic>,
     pub graph: WorkflowGraph,
     pub wir_json: Option<Value>,
+    /// Scripts that lowering made around tools, which the wir names from its own folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<SourceFile>,
     /// The `aruna` settings of each step that has them, by step id.
     pub step_settings: BTreeMap<String, ArunaStepSettings>,
     /// uwe's report of the graph check, per node and edge.
     pub check_json: Option<Value>,
 }
-    /// Scripts that lowering made around tools, which the wir names from its own folder.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub files: Vec<SourceFile>,
 
 /// The answer to a preflight request. uwe-typed parts travel as JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
