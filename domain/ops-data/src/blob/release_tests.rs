@@ -185,9 +185,13 @@ fn purged_row_waits() {
             false => assert_eq!(turn, Ok(Next::Done(false))),
         }
     }
-    // The row of a renamed file goes without a look at its path.
-    let mut settle = SettleRowOperation::new(&file(), vec![2], true);
-    assert!(matches!(settle.first(), Ok(Next::Call(IoCall::Child(_)))));
+    // The rows of a renamed file and of a folder go without a look at their path.
+    let mut folder = purged;
+    folder.location.backend_path = "raw/".to_string();
+    for file in [file(), folder] {
+        let mut settle = SettleRowOperation::new(&file, vec![2], true);
+        assert!(matches!(settle.first(), Ok(Next::Call(IoCall::Child(_)))));
+    }
 }
 
 fn setup() -> (TempDir, DriverContext) {

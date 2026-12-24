@@ -1014,8 +1014,10 @@ impl Operation for SettleRowOperation {
 
 impl SettleRowOperation {
     fn new(file: &ReleaseFile, observed: Vec<u8>, counted: bool) -> Self {
-        // Without backend versions the delete leaves nothing at the path.
-        let looks = file.purged && !file.version.is_empty();
+        // Without backend versions the delete leaves nothing at the path. A folder also answers
+        // for its children, so its row always goes.
+        let folder = file.location.backend_path.ends_with('/');
+        let looks = file.purged && !file.version.is_empty() && !folder;
         Self {
             stat: looks.then(|| BlobEffect::StatExternal {
                 resolved: ResolvedBackend::new(file.location.backend.clone(), None),
