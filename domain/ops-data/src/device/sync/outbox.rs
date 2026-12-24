@@ -707,18 +707,22 @@ mod tests {
     use ulid::Ulid;
 
     use super::{
-        DrainOperation, EntryState, ForwardOutcome, ForwardUploadOperation, Operation,
-        SettleUploadOperation, StoreUploadOperation, SyncPullAck, SyncUpload, SyncedBytes,
-        UploadQueue, UploadState, base_entry, drain_sync_outbox, folder_scope,
+        DrainOperation, Effect, EntryState, ForwardOutcome, ForwardUploadOperation, IoCall,
+        IoResult, Next, Operation, SettleUploadOperation, StoreUploadOperation, SyncPullAck,
+        SyncUpload, SyncedBytes, UploadQueue, UploadState, base_entry, drain_sync_outbox,
+        folder_scope,
     };
     use crate::device::publish_queue::DrainOutcome;
+    use crate::device::sync::remove::RemoveEntryOperation;
     use crate::device::sync::repository::requeued;
     use crate::device::sync::repository::{base_key, upload_entry};
     use crate::tests::device::{context, read_value, store_folder, write_rows};
+    use aruna_core::events::{Event, LocalFileEvent};
     use aruna_core::keyspaces::{SYNC_BASE_KEYSPACE, SYNC_UPLOAD_KEYSPACE};
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::synced_folder::{
-        FolderState, Observed, RemoteHead, SyncAction, SyncBase, SyncedFolder, decide,
+        ActionKind, ActionOutcome, ActionScope, FolderState, Observed, RemoteHead, SyncAction,
+        SyncActionRecord, SyncBase, SyncedFolder, WriteGuard, decide,
     };
     use aruna_runner::driver::{DriverContext, drive};
 
@@ -1094,6 +1098,75 @@ mod tests {
         assert_eq!(
             decide(policy, Some(&local), Some(&base), Some(&head)),
             SyncAction::Upload { deleted: false }
+        );
+    }
+
+    // The owner removes a file whose edit is on its way. The late answer must not bring the entry
+    // back, or the next pass would take the missing file for a deletion and pass it on.
+    #[tokio::test]
+    async fn removal_ends_upload() {
+        let (_tempdir, context) = context().await;
+        let context = Arc::new(context);
+        let folder = SyncedFolder {
+            propagate_deletes: true,
+            ..folder(Ulid::generate())
+        };
+        let edit = upload(folder.folder_id);
+        store(&context, &edit).await;
+        let guard = WriteGuard::MatchesBase {
+            fingerprint: edit.fingerprint.clone(),
+            blake3: [5; 32],
+        };
+        let record = SyncActionRecord {
+            action_id: Ulid::generate(),
+            folder_id: folder.folder_id,
+            kind: ActionKind::RemoveLocal,
+            scope: ActionScope::AllPending,
+            actor: folder.created_by,
+            at_ms: 1,
+            before: None,
+            after: None,
+            outcome: ActionOutcome::Applied,
+            trashed_to: None,
+            entries: 1,
+        };
+        let relative = edit.relative.clone();
+        let mut remove = RemoveEntryOperation::new(folder.clone(), relative, guard, record);
+        remove.first().unwrap();
+        let moved = Event::LocalFile(LocalFileEvent::Moved {
+            to: ".aruna/trash/notes.txt".to_string(),
+        });
+        let commit = remove.next(IoResult::Event(Box::new(moved)));
+        let Ok(Next::Call(IoCall::Child(mut commit))) = commit else {
+            panic!("the removal commits its rows");
+        };
+        let mut effects = commit.start();
+        while let Some(Effect::Storage(effect)) = effects.pop() {
+            effects = commit.step(context.storage_handle.send_storage_effect(effect).await);
+        }
+
+        let ack = SyncPullAck {
+            version_id: Ulid::generate(),
+            already_applied: true,
+        };
+        settle_upload(&context, &edit, &ack).await;
+        let key = base_key(edit.folder_id, &edit.relative);
+        let row = read_value(&context, SYNC_BASE_KEYSPACE, key, None).await;
+        let base = row.map(|row| SyncBase::from_bytes(&row).unwrap());
+        let head = RemoteHead {
+            relative: edit.relative,
+            version_id: ack.version_id,
+            size: 1,
+            blake3: edit.blake3,
+            modified_at_ms: None,
+            deleted: false,
+        };
+        assert_eq!(
+            decide(folder.policy(), None, base.as_ref(), Some(&head)),
+            SyncAction::Materialize {
+                remote_version: ack.version_id,
+                guard: WriteGuard::MustNotExist,
+            }
         );
     }
 
