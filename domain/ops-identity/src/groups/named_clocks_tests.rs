@@ -167,6 +167,17 @@ async fn arrived_account_stays() {
     assert!(CreateServiceOperation::is_conflict(&refused), "{refused}");
     let rows = [&base, &context].map(|context| MemoryStorage::rows(&context.storage_handle));
     assert!(rows[0] == rows[1], "nothing was written");
+    let off = AccountStatusOperation::new(AccountStatusConfig {
+        actor: first.clone(),
+        auth_context: AuthContext::from(&first),
+        target: account(&case),
+        active: false,
+        now: 1,
+    });
+    drive(off, &context).await.unwrap();
+    let again = service_account(&case.actor, &case, "first");
+    let refused = drive(again, &context).await.unwrap_err();
+    assert!(CreateServiceOperation::is_conflict(&refused), "{refused}");
 
     let user_id = account(&case);
     let target = AdminDocumentTarget::User { user_id };

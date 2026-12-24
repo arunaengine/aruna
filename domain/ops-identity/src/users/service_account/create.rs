@@ -270,11 +270,12 @@ impl ServiceWrite {
         if (self.guard).is_some_and(|guard| !guard.admits(config.as_ref())) {
             return Err(CreateServiceError::Superseded);
         }
-        // Another node may have created the account meanwhile, and its state must stay. If only a
-        // part of that creation is here, another try finds the rest.
+        // Another node may have created the account meanwhile, and its state must stay. The caller
+        // looks again if only a part of that creation is here or the account was switched off.
         if let Some(user) = user.map(|bytes| User::from_bytes(&bytes)).transpose()? {
             let ours = (Some(self.config.group_id), self.config.install);
-            return match (user.service_group(), user.install()) == ours {
+            let is_ready = (user.service_group(), user.install()) == ours && !user.is_deactivated();
+            return match is_ready {
                 true => Ok(Next::Done(user)),
                 false => Err(IoError::Conflict.into()),
             };
