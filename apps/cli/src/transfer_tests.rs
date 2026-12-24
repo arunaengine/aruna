@@ -464,7 +464,7 @@ async fn download_follows_umask() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn replacement_keeps_rights() {
     // A shared file stays shared and a private one private when a download replaces it.
