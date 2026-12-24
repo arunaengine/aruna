@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::super::admin_events::OpenChange;
 use super::super::kinds::{Kind, kind_of};
 use super::super::rows::{NewRows, RowCount, Run};
 use super::super::tests::OldFolder;
@@ -10,10 +11,7 @@ use super::*;
 use crate::bundle::tests::insert;
 use crate::copy::tests::{NodeRows, database_rows, node_rows};
 use crate::tests::fixtures::{named_kind, open_database};
-use aruna_core::admin_documents::{
-    AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
-};
-use aruna_core::document::{AppliedStep, DocumentEvent};
+use aruna_core::document::{AppliedStep, DocumentEvent, DocumentOutboxRecord};
 use aruna_core::document_apply::create::CreateBatchPlan;
 use aruna_core::document_apply::events::{ApplyEventPlan, ApplyOutcome};
 use aruna_core::document_apply::followups::FollowUpNode;
@@ -23,6 +21,7 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::placement::cover::ShardSet;
 use aruna_core::row_plan::PlanOperation;
+use aruna_core::storage_entries::reducer_state_key;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::user::vault::head_rows;
 use aruna_core::structs::placement::transition::{
@@ -755,8 +754,8 @@ async fn no_proof_stays() {
     assert_eq!(proven[1], 0);
 }
 
-// The old outbox goes, since its documents are announced. A change that no announcement holds stops
-// the command: one of a document that the node lacks, and one of rights.
+// The old outbox goes, since its documents are announced and its changes of rights are listed. A
+// change that neither of both gets stops the command.
 #[test]
 fn open_rows_checked() {
     let renewed = |folder: &OldFolder| {
@@ -766,10 +765,10 @@ fn open_rows_checked() {
         let unreadable = run.counts.iter().filter_map(RowCount::problem);
         assert_eq!(unreadable.count(), 0);
         assert!(run.new.finish().unwrap().is_empty());
-        run.problems
+        (run.problems, run.open_changes)
     };
     for folder in old_nodes() {
-        assert_eq!(renewed(&folder), Vec::<String>::new());
+        assert_eq!(renewed(&folder), (Vec::new(), Vec::new()));
     }
     let folder = OldFolder::new(named_kind(), 1);
     let rows = node_rows(&folder.from);
@@ -785,41 +784,34 @@ fn open_rows_checked() {
     let log = database.keyspace(EVENT_LOG_KEYSPACE, KeyspaceOptions::default());
     log.unwrap().remove(logged).unwrap();
     drop(database);
-    let problems = renewed(&folder);
+    let (problems, _) = renewed(&folder);
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].starts_with("1 changes of documents that this node lacks"));
 
-    let user_id = UserId::nil(RealmId::from_bytes([1; 32]));
-    let (id, node_id) = (Ulid::from_parts(9, 9), open.node_id);
-    let renamed = AdminDocumentEvent {
-        event_id: id,
-        target: AdminDocumentTarget::User { user_id },
-        origin_node_id: node_id,
-        origin_seq: 1,
-        observed: AdminDocumentClock::default(),
-        actor: Actor {
-            node_id,
-            user_id,
-            realm_id: user_id.realm_id,
-        },
-        op: AdminDocumentOperation::UserNameSet {
-            name: "another name".to_string(),
-        },
-    };
-    let (event, target) = (
-        DocumentOutboxEvent::admin(renamed),
-        DocumentTarget::User { user_id },
-    );
-    let nil = PlacementRef::NIL;
-    let record = new_identified_record(id, node_id, target, Vec::new(), event, nil, false);
-    let (space, key, value) = outbox_write_entry(&record).unwrap();
-    insert(&open_database(&folder.from), space, &key, &value);
-    let problems = renewed(&folder);
-    assert_eq!(problems.len(), 2, "{problems:?}");
-    assert!(problems[0].starts_with("1 changes of rights"));
+    // This node was stopped before it sent its changes of rights.
+    let folder = OldFolder::new(named_kind(), 5);
+    let (problems, unsent) = renewed(&folder);
+    assert_eq!(problems, Vec::<String>::new());
+    assert_eq!(unsent.len(), 256);
     assert!(
-        problems
+        unsent
             .iter()
-            .all(|text| text.contains("Start all nodes of the old release"))
+            .all(|change| change.cause == OpenCause::Unsent)
     );
+    // Without the state of a document, nobody is known to hold its changes.
+    let node = folder.open().node;
+    let own = unsent.iter().find(|change| change.node_id == node).unwrap();
+    let database = open_database(&folder.from);
+    let states = database.keyspace(DOCUMENT_STATE_KEYSPACE, KeyspaceOptions::default());
+    let state = reducer_state_key(&own.target);
+    states.unwrap().remove(state).unwrap();
+    drop(database);
+    let (problems, listed) = renewed(&folder);
+    let is_lost = |change: &&OpenChange| change.target == own.target && change.node_id == node;
+    let lost = unsent.iter().filter(is_lost).count();
+    assert_eq!((problems.len(), listed.len()), (lost, unsent.len() - lost));
+    let named = format!("number {} of node {node}, did not reach", own.sequence);
+    assert!(problems.iter().any(|text| text.contains(&named)));
+    let way_out = "Start all nodes of the old release";
+    assert!(problems.iter().all(|text| text.contains(way_out)));
 }

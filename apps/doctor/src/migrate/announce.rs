@@ -3,12 +3,14 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::admin_events::{OldOutboxEvent, OldOutboxRecord, OpenCause};
 use super::compare::OpenShards;
 use super::events::EventReader;
 use super::rows::{Fate, NewRows, OldNode, RowError, Run, decode};
+use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::document::{
-    DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentOutboxRecord,
-    DocumentSyncRevision, DocumentTarget, ShardManifestEntry,
+    DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentSyncRevision, DocumentTarget,
+    ShardManifestEntry,
 };
 use aruna_core::git::{GitPackRecord, GitRecord, record_change};
 use aruna_core::id::NodeId;
@@ -87,37 +89,51 @@ pub(super) fn announce_documents(run: &mut Run<'_>) -> Result<(), BackupError> {
     Ok(())
 }
 
-/// Drops the old outbox rows, whose documents are announced anyway. A change that no announcement
-/// holds stops the migration.
+/// Drops the old outbox rows. Their documents are announced anyway, and their changes of rights are
+/// listed for the decision over the realm. A change that neither of both gets stops the migration.
 pub(super) fn renew_outbox(run: &mut Run<'_>, name: &str) -> Result<(), BackupError> {
     let old = run.old;
     // The other keyspace only names the rows of revoked tokens.
     let is_outbox = name == SYNC_OUTBOX_KEYSPACE;
-    let (mut rights, mut strays) = (0_u64, 0_u64);
+    let (mut open, mut lost, mut strays) = (Vec::new(), Vec::new(), 0_u64);
     run.each_row(name, |_, _, value| {
         if !is_outbox {
             return Ok(Fate::Dropped);
         }
-        let record: DocumentOutboxRecord = decode(value)?;
+        let record: OldOutboxRecord = decode(value)?;
         match &record.event {
-            DocumentOutboxEvent::AdminOperation { .. } => rights += 1,
-            DocumentOutboxEvent::Upsert { change, .. } | DocumentOutboxEvent::Delete { change } => {
+            OldOutboxEvent::AdminOperation { event, .. } => {
+                let changes = if event.is_held(old)? {
+                    &mut open
+                } else {
+                    &mut lost
+                };
+                changes.push(event.open(OpenCause::Unsent));
+            }
+            OldOutboxEvent::Upsert { change, .. } | OldOutboxEvent::Delete { change } => {
                 strays += u64::from(!is_stored(old, &record.target, change)?);
             }
         }
         Ok(Fate::Dropped)
     })?;
-    for (count, what) in [
-        (rights, "of rights, groups, users or settings did not reach"),
-        (strays, "of documents that this node lacks did not reach"),
-    ] {
-        if count > 0 {
-            run.problems.push(format!(
-                "{count} changes {what} the other nodes. Start all nodes of the old release again \
-                 and wait until the keyspace {name} is empty"
-            ));
-        }
-    }
+    run.open_changes.extend(open);
+    let lost = lost.iter().map(|change| {
+        format!(
+            "The change {} of {}, number {} of node {}, did not reach",
+            change.kind,
+            rights_name(&change.target),
+            change.sequence,
+            change.node_id
+        )
+    });
+    let strays = (strays > 0)
+        .then(|| format!("{strays} changes of documents that this node lacks did not reach"));
+    run.problems.extend(lost.chain(strays).map(|what| {
+        format!(
+            "{what} the other nodes. Start all nodes of the old release again and wait until the \
+             keyspace {name} is empty"
+        )
+    }));
     Ok(())
 }
 
@@ -632,6 +648,17 @@ fn name_of(target: &DocumentTarget) -> String {
             format!("{watch_id} of user {owner}")
         }
         _ => format!("{target:?}"),
+    }
+}
+
+/// The document of a change of rights, by the id that an operator knows.
+fn rights_name(target: &AdminDocumentTarget) -> String {
+    match target {
+        AdminDocumentTarget::Group { group_id } => format!("group {group_id}"),
+        AdminDocumentTarget::User { user_id } => format!("user {user_id}"),
+        AdminDocumentTarget::Realm { .. } => "the rights of the realm".to_string(),
+        AdminDocumentTarget::RealmConfig { .. } => "the settings of the realm".to_string(),
+        AdminDocumentTarget::Distribution { set_id, .. } => format!("distributed bucket {set_id}"),
     }
 }
 
