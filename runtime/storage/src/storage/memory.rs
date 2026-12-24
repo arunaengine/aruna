@@ -17,6 +17,7 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::StorageEvent;
 use aruna_core::handle::CommitPart;
 use aruna_core::keyspaces::{NODE_STATS_KEYSPACE, USAGE_PREIMAGE_KEYSPACE};
+use aruna_core::node::state::{author_series_row, decode_series};
 use aruna_core::structs::storage::usage::{
     USAGE_COMPLETE_KEY, USAGE_SHADOW_PREFIX, dirty_share_key, usage_shadow_key,
 };
@@ -60,12 +61,15 @@ impl MemoryStorage {
     /// The store a restart finds: the committed rows of `ended` behind a new handle, without its
     /// open transactions. `ended` keeps none of them.
     pub fn reopen(ended: &StorageHandle) -> StorageHandle {
-        let handle = Self::open();
+        let mut handle = Self::open();
         if let (Some(ended), Some(opened)) = (&ended.memory, &handle.memory) {
             let mut ended = ended.0.lock();
             ended.attached.clear();
             let rows = std::mem::take(&mut ended.rows);
             let mut opened = opened.0.lock();
+            let (space, key) = author_series_row();
+            let row = rows.get(space, &key, rows.sequence);
+            handle.author_series = decode_series(row.as_deref()).expect("the series decodes");
             (opened.rows, opened.database) = (rows, ended.database.clone());
         }
         handle

@@ -64,6 +64,7 @@ fn small_handle(capacity: usize) -> (StorageHandle, super::handle::StorageReceiv
         secret_key: std::sync::Arc::new(std::sync::OnceLock::new()),
         vault_key: std::sync::Arc::new(std::sync::OnceLock::new()),
         database: std::sync::Arc::new(std::sync::OnceLock::new()),
+        author_series: 0,
         realm_keys: std::sync::Arc::new(std::sync::OnceLock::new()),
         range_indexes: std::sync::Arc::new(std::sync::OnceLock::new()),
         policies: std::sync::Arc::new(super::policies::PolicyPrograms::default()),
@@ -581,6 +582,31 @@ async fn failed_enqueue_balances() {
     assert_eq!(handle.in_flight(), 0);
 }
 
+// The handle knows the series of the node from the row that a restore wrote before the start.
+#[tokio::test]
+async fn opening_reads_series() {
+    every_kind(async |kind| {
+        let dir = tempdir().expect("temp dir");
+        for series in [0, 7u32] {
+            let db = database(kind, dir.path());
+            let (space, key) = aruna_core::node::state::author_series_row();
+            let options = commonstorage::KeyspaceOptions::default();
+            let rows = db.keyspace(space, options).unwrap();
+            let mut txn = db.transaction().unwrap();
+            if series > 0 {
+                txn.insert(&rows, key.to_vec(), series.to_be_bytes().to_vec());
+            }
+            txn.commit().unwrap();
+            // An open keyspace keeps the database locked.
+            drop((rows, db));
+            let handle = open_kind(kind, dir.path());
+            assert_eq!(handle.author_series(), series);
+            handle.close().await;
+        }
+    })
+    .await;
+}
+
 #[test]
 fn worker_exit_latches() {
     let dir = tempdir().expect("temp dir");
@@ -599,6 +625,7 @@ fn worker_exit_latches() {
         secret_key: _,
         vault_key: _,
         database: _,
+        author_series: _,
         realm_keys: _,
         range_indexes: _,
         policies: _,
