@@ -510,6 +510,7 @@ impl World {
             }
         }
         self.join();
+        self.check_joined();
         // At the end every node gets the rest, each in another order.
         for node in 0..self.nodes.len() {
             let missing =
@@ -532,6 +533,32 @@ impl World {
         for node in 1..self.nodes.len() {
             assert_eq!(self.agreed(node), self.agreed(0), "node {node} agrees");
         }
+    }
+
+    /// The states of all nodes joined say what one node says that took in all their events.
+    fn check_joined(&mut self) {
+        let taken = |(_, arrived): &(PassNode, BTreeSet<usize>)| {
+            let (_, waiting) = self.rules.expected(arrived);
+            arrived.difference(&waiting).copied().collect::<Vec<_>>()
+        };
+        let taken: BTreeSet<usize> = self.nodes.iter().flat_map(taken).collect();
+        let nodes = self.nodes.len();
+        let joined = SUBJECTS.map(|subject| {
+            let states = (0..nodes).map(|node| self.state(node, subject));
+            let mut states: Vec<_> = states.collect();
+            let joined = AdminDocumentState::joined(&states);
+            for _ in 0..nodes {
+                states.rotate_left(1);
+                assert_eq!(AdminDocumentState::joined(&states), joined, "any order");
+            }
+            joined
+        });
+        self.nodes.push(Default::default());
+        self.give(nodes, &Vec::from_iter(taken), false);
+        for (subject, joined) in SUBJECTS.into_iter().zip(joined) {
+            assert_eq!(joined, Some(self.state(nodes, subject)), "{subject:?}");
+        }
+        self.nodes.pop();
     }
 
     /// The documents as node 0 has them now, signed with the realm key, each as it comes in its topic.

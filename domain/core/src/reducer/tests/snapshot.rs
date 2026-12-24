@@ -110,6 +110,24 @@ fn keeps_highest_snapshot() {
     assert_eq!(state.clock, AdminDocumentClock::default());
 }
 
+// The highest revision of all nodes counts, and two of one number still end the set.
+#[test]
+fn joined_views_agree() {
+    let state = |snapshot: &DistributionSnapshot| {
+        let mut state = AdminDocumentState::new(target());
+        state.apply(&published(1, 1, snapshot.clone(), 1)).unwrap();
+        state
+    };
+    let first = created();
+    let second = settings(&first, true);
+    let third = settings(&second, false);
+    let states = [&first, &second, &third].map(state);
+    assert_eq!(super::joined::joined(&states.each_ref()), states[2]);
+    let other = state(&settings(&first, false));
+    let joined = super::joined::joined(&[&states[1], &other, &states[0]]);
+    assert!(joined.distribution_view().unwrap().conflicted());
+}
+
 #[test]
 fn reused_ids_apply() {
     // Event ids carry no authority: a foreign event cannot shadow the publisher's next one.

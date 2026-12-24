@@ -21,6 +21,7 @@ use crate::user::id::UserId;
 use crate::user::validation::UserAttributeError;
 
 mod apply;
+mod join;
 pub mod overlay;
 pub mod paths;
 pub mod placement;

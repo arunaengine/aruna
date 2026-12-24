@@ -32,7 +32,7 @@ use crate::types::RoleId;
 use crate::user::id::UserId;
 
 /// Replaced versions of a path lie below `replaced/<path>/`, by the id of the event that wrote them.
-const REPLACED_PREFIX: &str = "replaced/";
+pub(super) const REPLACED_PREFIX: &str = "replaced/";
 
 /// What an author had seen of the document; without a clock, everything the state holds.
 type Known<'a> = Option<&'a AdminDocumentClock>;
@@ -252,6 +252,26 @@ impl AdminDocumentState {
             };
             self.user_subject_ids.insert(key, kept);
         }
+    }
+
+    /// Keeps the replaced version at `path` with everything that replaced it on any of `states`.
+    pub(super) fn join_replaced(&mut self, path: &str, states: &[Self]) {
+        let kept = (states.iter()).filter_map(|state| state.user_subject_ids.get(path));
+        let mut versions = kept
+            .filter_map(|kept| serde_json::from_str::<RightsVersion>(kept.value.as_deref()?).ok());
+        let Some(mut version) = versions.next() else {
+            return;
+        };
+        version
+            .replaced_by
+            .extend(versions.flat_map(|version| version.replaced_by));
+        (version.replaced_by).sort_by_key(|replacement| replacement.dot);
+        (version.replaced_by).dedup_by_key(|replacement| replacement.dot);
+        let kept = AdminAttributeVersion {
+            value: serde_json::to_string(&version).ok(),
+            dot: version.dot,
+        };
+        self.user_subject_ids.insert(path.to_string(), kept);
     }
 
     /// Whether this state recorded anything about `user` in the role.

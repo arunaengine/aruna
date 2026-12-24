@@ -48,6 +48,7 @@ use ulid::Ulid;
 
 use crate::tests::reducer::*;
 mod group;
+mod joined;
 mod placement;
 mod realm_config;
 mod revocation;
