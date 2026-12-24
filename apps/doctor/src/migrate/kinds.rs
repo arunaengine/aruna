@@ -24,7 +24,7 @@ pub(super) enum Kind {
     Rights,
     /// They get another form or place.
     Step(Step),
-    /// They are left out, since no code reads them any more.
+    /// They are left out: no code reads them any more, or they are true only of the old history.
     Drop,
     /// No server of the release has such rows: it did not know them, or its first step moved them, or
     /// only the devices of users have them.
@@ -78,6 +78,7 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         names::SYNC_OUTBOX_KEYSPACE | names::OUTBOX_INDEX_KEYSPACE => {
             Kind::Step(announce::renew_outbox)
         }
+        names::SHARD_MANIFEST_KEYSPACE => Kind::Step(announce::keep_listed),
         names::SYNC_QUARANTINE_KEYSPACE | names::QUARANTINE_USAGE_KEYSPACE => {
             Kind::Step(sync_store::report_refused)
         }
@@ -85,7 +86,9 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         "metadata_create_acceptance"
         | "metadata_holders"
         | "metadata_raw_budgets"
-        | "metadata_updated_index" => Kind::Drop,
+        | "metadata_updated_index"
+        // A stored proof would count for the new history too, though nobody compared that.
+        | names::SHARD_VERIFICATION_KEYSPACE => Kind::Drop,
         "group_storage_backend_secret"
         | "source_connector_secret"
         | names::DEVICE_GRAPH_KEYSPACE
@@ -146,8 +149,6 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         | names::WRITE_FENCE_KEYSPACE
         | names::PLACEMENT_POLICY_KEYSPACE
         | names::POLICY_CACHE_KEYSPACE
-        | names::SHARD_MANIFEST_KEYSPACE
-        | names::SHARD_VERIFICATION_KEYSPACE
         | names::TASK_TIMER_KEYSPACE
         | names::USER_SESSION_KEYSPACE
         | names::USER_OWNER_KEYSPACE

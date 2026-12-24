@@ -11,7 +11,7 @@ use crate::copy::tests::{NodeRows, database_rows, node_rows};
 use crate::repair::node_layout::open_stopped;
 use crate::tests::fixtures::{built_kinds, named_kind, open_database, write_realm_node};
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, JOB_KEYSPACE, NODE_STATE_KEYSPACE, RECENT_INDEX_KEYSPACE,
+    AUTH_KEYSPACE, JOB_KEYSPACE, NODE_STATE_KEYSPACE, RECENT_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
 use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, encode_layout};
 use commonstorage::backup::BackupError;
@@ -138,7 +138,10 @@ fn keeps_named_rows() {
         let mut kept = before;
         kept.retain(|(name, _), _| matches!(kind_of(name), Some(Kind::Keep | Kind::Rights)));
         assert!(kept.keys().any(|(name, _)| name == AUTH_KEYSPACE));
-        assert_eq!(node_rows(&old.to), kept);
+        // The node announces its own usage, info and watch interest.
+        let mut written = node_rows(&old.to);
+        written.retain(|(name, _), _| name != SYNC_OUTBOX_KEYSPACE);
+        assert_eq!(written, kept);
         assert!(!leftovers(old.from.parent().unwrap()));
     }
 }

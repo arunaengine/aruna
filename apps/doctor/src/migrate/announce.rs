@@ -335,6 +335,181 @@ impl<'a> Announcer<'a> {
         Ok(())
     }
 
+    /// Announces a document that the shard manifest names, except the events of live documents.
+    fn announce_listed(
+        &mut self,
+        new: &mut NewRows,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), RowError> {
+        let ShardManifestEntry { target, revision } = decode(value)?;
+        let placement = listed_placement(key).ok_or_else(|| RowError::unreadable("a short key"))?;
+        if key != shard_manifest_key(&placement, &target).as_ref() {
+            return Err(RowError::unreadable("its key names another document"));
+        }
+        if is_retired(self.old, &target)? {
+            return Ok(());
+        }
+        if !self.holds(&placement)? {
+            self.left += 1;
+            return Ok(());
+        }
+        let Some((kind, change, bytes)) = self.listed_event(&target, revision, placement)? else {
+            return Ok(());
+        };
+        if change.current != revision || change.placement != placement {
+            return Err(RowError::unreadable("its document has another revision"));
+        }
+        let author = revision.actor;
+        let announces = match target {
+            // Receivers take these from nobody but their author.
+            DocumentTarget::PersistentIdMapping { .. }
+            | DocumentTarget::RepositoryLink { .. }
+            | DocumentTarget::PlacementPolicy { .. } => {
+                let has_author = self.holders(&placement)?.contains(&author);
+                if !has_author {
+                    self.lose((kind, author), &target);
+                }
+                has_author && author == self.node
+            }
+            _ => self.announces(author, &placement)?,
+        };
+        if !announces {
+            return Ok(());
+        }
+        let event = match bytes {
+            Some(bytes) => DocumentOutboxEvent::Upsert { bytes, change },
+            None => DocumentOutboxEvent::Delete { change },
+        };
+        self.write(new, (kind, revision.event_id), target, event)
+    }
+
+    /// The kind, change and content of a listed document, checked as every receiver checks them.
+    fn listed_event(
+        &self,
+        target: &DocumentTarget,
+        revision: DocumentSyncRevision,
+        placement: PlacementRef,
+    ) -> Result<Option<ListedEvent>, RowError> {
+        if let DocumentTarget::MetadataDocumentLifecycle { document_id } = target {
+            let change = DocumentChange {
+                base: None,
+                current: revision,
+                kind: DocumentChangeKind::Delete,
+                placement,
+            };
+            let deletion = self.deletion(*document_id)?;
+            return Ok(deletion.map(|bytes| ("deletions", change, Some(bytes))));
+        }
+        let stored = (self.old).get(target.storage_keyspace(), &target.storage_key())?;
+        let Some(bytes) = stored else {
+            // Only a removed link has no row. Its revision says that it was removed.
+            let change = (self.old).get(SYNC_REVISION_KEYSPACE, &sync_revision_key(target))?;
+            let change = change.ok_or_else(|| RowError::unreadable("its document has no row"))?;
+            let change: DocumentChange = decode(&change)?;
+            validate_link(target, None, &change).map_err(RowError::unreadable)?;
+            return Ok(Some(("removed links", change, None)));
+        };
+        let (kind, change) = listed_change(target, &bytes, (self.realm, placement))?;
+        Ok(Some((kind, change, Some(bytes.to_vec()))))
+    }
+
+    /// Announces a watch or its removal, which only the node that wrote it may do.
+    fn announce_watch(
+        &mut self,
+        new: &mut NewRows,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), RowError> {
+        let watch = key.strip_prefix(WATCH_SUBSCRIPTIONS_KEYSPACE.as_bytes());
+        let Some(watch) = watch.and_then(|watch| watch.strip_prefix(&[0])) else {
+            return Ok(());
+        };
+        let (owner, watch_id) = parse_watch_key(watch)?;
+        let target = DocumentTarget::WatchSubscription { owner, watch_id };
+        let change: DocumentChange = decode(value)?;
+        let event = match change.kind {
+            DocumentChangeKind::Upsert => {
+                let bytes = self.old.get(WATCH_SUBSCRIPTIONS_KEYSPACE, watch)?;
+                let bytes = bytes.ok_or_else(|| RowError::unreadable("its watch has no row"))?;
+                let bytes = bytes.to_vec();
+                validate_watch_upsert(&target, &bytes, &change).map_err(RowError::unreadable)?;
+                DocumentOutboxEvent::Upsert { bytes, change }
+            }
+            DocumentChangeKind::Delete => {
+                validate_watch_delete(&target, &change).map_err(RowError::unreadable)?;
+                DocumentOutboxEvent::Delete { change }
+            }
+        };
+        let author = change.current.actor;
+        if author == self.node {
+            return self.write(new, ("watches", change.current.event_id), target, event);
+        }
+        if !(self.config.node_kind(&author)).is_some_and(|kind| kind.is_sync_eligible()) {
+            self.lose(("watches", author), &target);
+        }
+        Ok(())
+    }
+
+    /// Announces what this node tells of itself, since a start alone publishes none of it again.
+    fn announce_own(
+        &mut self,
+        new: &mut NewRows,
+        (name, key): (&str, &[u8]),
+        value: &[u8],
+    ) -> Result<(), RowError> {
+        let (realm_id, node_id) = (self.realm, self.node);
+        let (target, checked) = match name {
+            NODE_STATS_KEYSPACE if usage_node_id(key) == Some(node_id) => {
+                let group_id = usage_group_id(key);
+                let target = DocumentTarget::NodeUsage {
+                    realm_id,
+                    node_id,
+                    group_id,
+                };
+                let checked = validate_usage_upsert(&target, value);
+                (target, checked)
+            }
+            NODE_INFO_KEYSPACE if key == node_id.as_bytes() => {
+                let target = DocumentTarget::NodeInfo { realm_id, node_id };
+                let checked = validate_node_upsert(&target, value).map(|_| ());
+                (target, checked)
+            }
+            WATCH_INTEREST_KEYSPACE if interest_node_id(key) == Some(node_id) => {
+                let target = DocumentTarget::WatchInterest { realm_id, node_id };
+                let checked = validate_watch_interest(&target, value);
+                (target, checked)
+            }
+            _ => return Ok(()),
+        };
+        checked.map_err(RowError::unreadable)?;
+        if target.storage_key().as_ref() != key {
+            return Err(RowError::unreadable("its key names another realm"));
+        }
+        // As old as the last word of this node, so that all it publishes later comes after it.
+        let made_ms = match self.old.get(NODE_INFO_KEYSPACE, node_id.as_bytes())? {
+            Some(info) => NodeInfoDocument::from_bytes(&info)?.updated_at_ms,
+            None => 0,
+        };
+        let hash = blake3::hash(&[name.as_bytes(), key, value].concat());
+        let hash = (hash.as_bytes().first_chunk()).map_or(0, |hash| u128::from_be_bytes(*hash));
+        let event_id = Ulid::from_parts(made_ms, hash);
+        let change = DocumentChange {
+            base: None,
+            current: DocumentSyncRevision {
+                generation: made_ms,
+                event_id,
+                actor: node_id,
+                updated_at_ms: made_ms,
+            },
+            kind: DocumentChangeKind::Upsert,
+            placement: PlacementRef::NIL,
+        };
+        let bytes = value.to_vec();
+        let event = DocumentOutboxEvent::Upsert { bytes, change };
+        self.write(new, ("facts about this node", event_id), target, event)
+    }
+
     /// The stored lifecycle of a deleted document. That of a live one still has its old form.
     fn deletion(&self, document_id: Ulid) -> Result<Option<Vec<u8>>, RowError> {
         let key = document_lifecycle_key(document_id);
@@ -444,3 +619,161 @@ impl<'a> Announcer<'a> {
     }
 }
 
+/// The ids by which an operator finds a document that only its author may announce.
+fn name_of(target: &DocumentTarget) -> String {
+    match target {
+        DocumentTarget::PersistentIdMapping { document_id } => document_id.to_string(),
+        DocumentTarget::PlacementPolicy { policy_id } => policy_id.to_string(),
+        DocumentTarget::RepositoryLink {
+            document_id,
+            link_id,
+        } => format!("{link_id} of document {document_id}"),
+        DocumentTarget::WatchSubscription { owner, watch_id } => {
+            format!("{watch_id} of user {owner}")
+        }
+        _ => format!("{target:?}"),
+    }
+}
+
+/// The kind of a document, its change, and its content unless it was removed.
+type ListedEvent = (&'static str, DocumentChange, Option<Vec<u8>>);
+
+/// The change that a stored document derives, after the checks of a receiver.
+fn listed_change(
+    target: &DocumentTarget,
+    bytes: &[u8],
+    (realm, placement): (RealmId, PlacementRef),
+) -> Result<(&'static str, DocumentChange), RowError> {
+    let (kind, change, checked) = match target {
+        DocumentTarget::PersistentIdMapping { document_id } => {
+            let mapping: PersistentIdMapping = decode(bytes)?;
+            let change = persistent_id_change(&mapping, placement);
+            let checked = validate_pid_mapping(*document_id, &mapping, &change);
+            ("persistent ids", change, checked)
+        }
+        DocumentTarget::PlacementPolicy { policy_id } => {
+            let policy: PlacementPolicyDocument = decode(bytes)?;
+            let change = placement_policy_change(&policy, placement);
+            let checked = validate_policy_document(*policy_id, realm, &policy, &change);
+            ("placement policies", change, checked)
+        }
+        DocumentTarget::RepositoryLink { .. } => {
+            let change = decode::<RepositoryLink>(bytes)?.sync_change(placement);
+            let checked = validate_link(target, Some(bytes), &change);
+            ("repository links", change, checked)
+        }
+        DocumentTarget::GitRecord {
+            document_id,
+            event_id,
+        } => {
+            let record: GitRecord = decode(bytes)?;
+            let is_named = (record.document_id, record.event_id) == (*document_id, *event_id);
+            let fits = is_named && record.realm_id == realm && record.validate();
+            ("Git records", record_change(&record), fitting(fits))
+        }
+        DocumentTarget::GitPack {
+            document_id,
+            sha256,
+        } => {
+            let pack: GitPackRecord = decode(bytes)?;
+            let fits = pack.document_id == *document_id && pack.valid(sha256);
+            ("Git packs", pack.change(), fitting(fits))
+        }
+        DocumentTarget::VaultRevision { .. } | DocumentTarget::UserKey { .. } => {
+            let (kind, change) = match target {
+                DocumentTarget::UserKey { .. } => {
+                    ("user keys", decode::<UserKeyRecord>(bytes)?.sync_change())
+                }
+                _ => ("vault saves", decode::<VaultRevision>(bytes)?.sync_change()),
+            };
+            check_vault_record(target, bytes, &change, realm).map_err(RowError::unreadable)?;
+            (kind, change, Ok(()))
+        }
+        // Rights travel as state events of their own, and the others are in no shard manifest.
+        DocumentTarget::Group { .. }
+        | DocumentTarget::GroupAuthorization { .. }
+        | DocumentTarget::RealmAuthorization { .. }
+        | DocumentTarget::RealmConfig { .. }
+        | DocumentTarget::User { .. }
+        | DocumentTarget::MetadataRegistry { .. }
+        | DocumentTarget::MetadataCreateEvent { .. }
+        | DocumentTarget::MetadataDocumentLifecycle { .. }
+        | DocumentTarget::MetadataGraphLifecycle { .. }
+        | DocumentTarget::NodeUsage { .. }
+        | DocumentTarget::WatchInterest { .. }
+        | DocumentTarget::WatchSubscription { .. }
+        | DocumentTarget::NodeInfo { .. }
+        | DocumentTarget::EmailPreference { .. }
+        | DocumentTarget::WebhookSubscription { .. }
+        | DocumentTarget::OwnerSecret { .. } => {
+            return Err(RowError::unreadable("no shard manifest names this kind"));
+        }
+    };
+    checked.map_err(RowError::unreadable)?;
+    Ok((kind, change))
+}
+
+fn fitting(fits: bool) -> Result<(), String> {
+    match fits {
+        true => Ok(()),
+        false => Err("its document does not match its name, realm or bounds".to_string()),
+    }
+}
+
+/// The shard in the first bytes of a key of the shard manifest.
+fn listed_placement(key: &[u8]) -> Option<PlacementRef> {
+    let strategy_id = Ulid::from_bytes(*key.first_chunk()?);
+    let shard = u32::from_be_bytes(*key.get(24..)?.first_chunk()?);
+    Some(PlacementRef { strategy_id, shard })
+}
+
+/// Whether `target` is a save of a vault that a later one replaced.
+fn is_retired(old: &OldNode, target: &DocumentTarget) -> Result<bool, BackupError> {
+    if !matches!(target, DocumentTarget::VaultRevision { .. }) {
+        return Ok(false);
+    }
+    let key = target.storage_key();
+    let is_gone = old.get(target.storage_keyspace(), &key)?.is_none();
+    Ok(is_gone && old.get(VAULT_RETIRED_KEYSPACE, &key)?.is_some())
+}
+
+/// Whether the announcements tell what the old outbox row of `change` wanted to tell.
+fn is_stored(
+    old: &OldNode,
+    target: &DocumentTarget,
+    change: &DocumentChange,
+) -> Result<bool, RowError> {
+    let (space, key) = match target {
+        // The registry follows from the events, and the node tells its own facts as they are now.
+        DocumentTarget::MetadataRegistry { .. }
+        | DocumentTarget::NodeUsage { .. }
+        | DocumentTarget::NodeInfo { .. }
+        | DocumentTarget::WatchInterest { .. } => return Ok(true),
+        // The deletion of its document tells it too.
+        DocumentTarget::MetadataGraphLifecycle { .. } => {
+            (GRAPH_LIFECYCLE_KEYSPACE, target.storage_key())
+        }
+        DocumentTarget::WatchSubscription { .. } => {
+            (SYNC_REVISION_KEYSPACE, sync_revision_key(target))
+        }
+        DocumentTarget::MetadataDocumentLifecycle { document_id }
+        | DocumentTarget::MetadataCreateEvent { document_id, .. }
+            if change.kind == DocumentChangeKind::Upsert =>
+        {
+            let logged = document_event_key(*document_id, change.current.event_id);
+            (EVENT_LOG_KEYSPACE, logged)
+        }
+        _ => {
+            let listed = shard_manifest_key(&change.placement, target);
+            let Some(listed) = old.get(SHARD_MANIFEST_KEYSPACE, &listed)? else {
+                return Ok(false);
+            };
+            return Ok(decode::<ShardManifestEntry>(&listed)?.revision >= change.current);
+        }
+    };
+    Ok(old.get(space, &key)?.is_some())
+}
+
+#[cfg(test)]
+#[path = "announce_tests.rs"]
+mod tests;
