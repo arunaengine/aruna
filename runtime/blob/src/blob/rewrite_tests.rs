@@ -641,3 +641,51 @@ async fn answer_awaits_bytes() {
     let chunks: Vec<_> = blob.0.try_collect().await.unwrap();
     assert_eq!(chunks.concat(), data);
 }
+
+#[tokio::test]
+async fn arrived_blocks_pass() {
+    // A slow line delivers a file bit by bit, and its reader gets the part that has arrived.
+    use bao_tree::ByteRanges;
+    use bao_tree::io::fsm::{CreateOutboard, encode_ranges_validated};
+    use bao_tree::io::outboard::PreOrderOutboard;
+    use bao_tree::io::round_up_to_chunks;
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    let context = setup_two_backends().await;
+    let handler = context.blob_handle.handler.clone();
+    let data = bytes::Bytes::from(vec![7u8; 8 << 20]);
+    let (size, hash) = (data.len() as u64, *blake3::hash(&data).as_bytes());
+    let block = crate::blob::BAO_BLOCK_SIZE;
+    let mut tree = PreOrderOutboard::<bytes::BytesMut>::create(&mut data.clone(), block)
+        .await
+        .unwrap();
+    let ranges = round_up_to_chunks(&ByteRanges::from(0..size));
+    let mut encoded = Vec::new();
+    encode_ranges_validated(data, &mut tree, &ranges, &mut encoded)
+        .await
+        .unwrap();
+    let (sending, inbound) = loopback(&handler).await;
+    let stream = handler.connection_handle(sending).await.unwrap();
+
+    let half = async {
+        let mut stream = stream.lock().await;
+        let arrived = &encoded[..encoded.len() / 2];
+        stream.0.write_all(arrived).await.unwrap();
+        stream.0.finish().unwrap();
+    };
+    let read = async {
+        let read = handler.receive_read(inbound, size, hash, None).await;
+        let BlobEvent::ReadFinished { blob, .. } = read else {
+            panic!("read failed: {read:?}")
+        };
+        let chunks: Vec<_> = blob.0.collect().await;
+        chunks.into_iter().flatten().map(|chunk| chunk.len()).sum()
+    };
+    let ((), passed): ((), usize) = tokio::join!(half, read);
+
+    assert!(
+        passed as u64 >= size / 4,
+        "{passed} bytes passed on after half of {size} arrived"
+    );
+}

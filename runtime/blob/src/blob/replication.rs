@@ -10,7 +10,7 @@ use super::control_plane::{
 };
 use super::frames::SliceReader;
 use crate::bao_tree::{
-    BaoReadWriter, OpenDalWriter, RangeWriter, RecvStreamWrapper, SendStreamWrapper,
+    BaoReadWriter, OpenDalWriter, RangeWriter, RecvStreamWrapper, SendStreamWrapper, StepReader,
 };
 use crate::error::BlobLibError;
 use crate::messages::{MessageType, ReplicationMessage};
@@ -44,10 +44,10 @@ use ulid::Ulid;
 /// A copy to serve: its location, the root it must hash to, and the range to serve of it.
 pub(super) type ServeTarget = (BackendLocation, [u8; 32], Option<Range<u64>>);
 
-/// Outboards kept for reuse; with [`OUTBOARD_BYTES`] at most 64 MiB of memory.
+/// Outboards kept for reuse.
 const OUTBOARD_ENTRIES: usize = 256;
-/// Largest outboard kept, the one of an object of about 256 GiB.
-const OUTBOARD_BYTES: usize = 256 * 1024;
+/// Memory all kept outboards take at most, those of about 1 TiB of objects.
+const OUTBOARD_BYTES: usize = 64 << 20;
 
 type OutboardCache = LruCache<([u8; 32], u64), Bytes>;
 
@@ -76,6 +76,9 @@ fn keep_outboard(blake3: [u8; 32], size: u64, data: &BytesMut) {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         outboards.put((blake3, size), Bytes::copy_from_slice(data));
+        while outboards.iter().map(|(_, data)| data.len()).sum::<usize>() > OUTBOARD_BYTES {
+            outboards.pop_lru();
+        }
     }
 }
 
@@ -185,8 +188,9 @@ impl BlobHandler {
                 .stream_encoding(stream_id, reader, &mut outboard, range)
                 .await;
         }
+        let mut hashing = StepReader::new(&mut reader, size);
         let mut outboard =
-            match PreOrderOutboard::<BytesMut>::create(&mut reader, BAO_BLOCK_SIZE).await {
+            match PreOrderOutboard::<BytesMut>::create(&mut hashing, BAO_BLOCK_SIZE).await {
                 Ok(outboard) if outboard.root.as_bytes() == &expected_blake3 => {
                     keep_outboard(expected_blake3, size, &outboard.data);
                     outboard
@@ -223,6 +227,7 @@ impl BlobHandler {
             Err(event) => return event,
         };
         let mut stream = stream.lock().await;
+        let reader = StepReader::new(reader, range.end);
         let ranges = round_up_to_chunks(&ByteRanges::from(range));
         let mut sender = SendStreamWrapper::new(&mut stream.0, self.transfer_idle_timeout());
         let result = encode_ranges_validated(reader, outboard, &ranges, &mut sender).await;
@@ -423,10 +428,11 @@ impl BlobHandler {
         &self,
         (replication_id, stream_id): (Ulid, Ulid),
         sent: BackendLocation,
-        mut reader: R,
+        reader: R,
         size: u64,
         keep_alive: bool,
     ) -> Result<(), BlobEvent> {
+        let mut reader = StepReader::new(reader, size);
         let mut outboard = PreOrderOutboard::<BytesMut>::create(&mut reader, BAO_BLOCK_SIZE)
             .await
             .map_err(|err| BlobEvent::Error(BlobError::OutboardCreationFailed(err.to_string())))?;
@@ -884,7 +890,7 @@ mod tests {
 
     #[tokio::test]
     async fn outboards_reused() {
-        use super::{BAO_BLOCK_SIZE, keep_outboard, kept_outboard};
+        use super::{BAO_BLOCK_SIZE, OUTBOARD_BYTES, keep_outboard, kept_outboard};
         use bao_tree::io::fsm::CreateOutboard;
         use bao_tree::io::outboard::PreOrderOutboard;
         let bytes = vec![7u8; 3000];
@@ -899,6 +905,12 @@ mod tests {
         assert_eq!((kept.root, kept.data), (created.root, created.data));
         // Another size is another object, never served the outboard of the first.
         assert!(kept_outboard(blake3, 2999).is_none());
+        // Together they stay within the memory limit; the one used least recently goes first.
+        let large = bytes::BytesMut::zeroed(OUTBOARD_BYTES / 2 + 1);
+        keep_outboard([1; 32], 1, &large);
+        keep_outboard([2; 32], 1, &large);
+        assert!(kept_outboard([1; 32], 1).is_none());
+        assert!(kept_outboard([2; 32], 1).is_some());
     }
 
     async fn fingerprint_of(path: &Path) -> String {
