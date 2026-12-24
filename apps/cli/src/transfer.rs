@@ -788,6 +788,10 @@ fn scratch_file(dest: &Path) -> std::io::Result<tempfile::NamedTempFile> {
         let scratch = builder.tempfile_in(folder)?;
         if let Some(old) = replaced {
             let same_group = scratch.as_file().metadata()?.gid() == old.gid();
+            #[cfg(target_os = "linux")]
+            if has_list(dest) || has_list(scratch.path()) {
+                return Ok(scratch);
+            }
             let rights = Permissions::from_mode(kept_rights(old.mode(), same_group));
             // A mount that refuses the change keeps the file private.
             let _ = scratch.as_file().set_permissions(rights);
@@ -807,6 +811,15 @@ fn kept_rights(old: u32, same_group: bool) -> u32 {
     }
     let shared = (old >> 3) & old & 0o7;
     (old & 0o700) | (shared << 3) | shared
+}
+
+/// Whether the file at `path` has an access list, so its group bits are not the rights of its
+/// group. A list that cannot be read counts too.
+#[cfg(target_os = "linux")]
+fn has_list(path: &Path) -> bool {
+    use rustix::io::Errno;
+    let list = rustix::fs::lgetxattr_query(path, "system.posix_acl_access");
+    !matches!(list, Err(Errno::NODATA | Errno::OPNOTSUPP))
 }
 
 /// Whether a file name has the `.<name>.<random>.aruna-part` form of `scratch_file`.
