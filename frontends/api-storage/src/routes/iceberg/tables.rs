@@ -92,6 +92,12 @@ pub(super) fn names<'p>(namespace: &'p String, table: &'p str) -> Answer<(&'p st
     }
 }
 
+/// The names of a read. A name no table can have is a missing table: clients ask this way for
+/// branches and metadata tables, and go on only after that answer.
+fn read_names<'p>(namespace: &'p String, table: &'p str) -> Answer<(&'p str, &'p str)> {
+    names(namespace, table).map_err(|_| no_table(namespace, table))
+}
+
 pub(super) fn table_path(namespace: &str, table: &str) -> String {
     format!("{TABLES_PREFIX}{namespace}/{table}")
 }
@@ -244,7 +250,7 @@ pub(super) async fn load(
     Path((prefix, namespace, table)): TablePath,
 ) -> Answer<Json<Value>> {
     let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
-    let (namespace, table) = names(&namespace, &table)?;
+    let (namespace, table) = read_names(&namespace, &table)?;
     warehouse
         .allow(&table_path(namespace, table), Permission::READ)
         .await?;
@@ -261,7 +267,7 @@ pub(super) async fn exists(
     Path((prefix, namespace, table)): TablePath,
 ) -> Answer<StatusCode> {
     let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
-    let (namespace, table) = names(&namespace, &table)?;
+    let (namespace, table) = read_names(&namespace, &table)?;
     warehouse
         .allow(&table_path(namespace, table), Permission::READ)
         .await?;

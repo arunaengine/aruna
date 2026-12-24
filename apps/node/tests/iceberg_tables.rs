@@ -468,6 +468,16 @@ async fn tables_are_created(seed: &SeedNode, tenant: &Tenant) -> TestResult<Stri
     .await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(loaded["metadata-location"], created["metadata-location"]);
+    // Clients ask for a branch, a tag or a metadata table of a table this way, and only a
+    // missing table lets them go on.
+    let nested = format!("{CATALOG}/namespaces/sensors%1Freadings/tables/snapshots");
+    for unknown in [nested, format!("{path}/Readings")] {
+        let (status, error) = call(seed, &tenant.token, (Method::GET, &unknown), None).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}: {error}");
+        assert_eq!(error["error"]["type"], "NoSuchTableException");
+        let (status, _) = call(seed, &tenant.token, (Method::HEAD, &unknown), None).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+    }
     Ok(location)
 }
 
