@@ -3,8 +3,11 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::rows::{Fate, RowError, Run, decode};
+use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::auth::LASTING_GRANT_SECS;
 use aruna_core::keyspaces::JOB_KEYSPACE;
+use aruna_core::reducer::AdminDocumentState;
+use aruna_core::reducer::revocation::{revoked_token_entry, revoked_token_path};
 use aruna_core::structs::execution::job::identity::EXTERNAL_DUE_PREFIX;
 use aruna_core::structs::execution::job::local::{JobRecord, job_record_key, parse_schedule_key};
 use aruna_core::structs::execution::job::rows::job_schedule_key;
@@ -166,6 +169,49 @@ pub(super) fn renew_config(run: &mut Run<'_>, name: &str) -> Result<(), BackupEr
     })
 }
 
+/// Moves the same ends in the state that every config is built from, where the path of a revocation
+/// names its end too. The states of other documents stay.
+pub(super) fn renew_state(run: &mut Run<'_>, name: &str) -> Result<(), BackupError> {
+    renew(run, name, |_, value| {
+        let mut state: AdminDocumentState = decode(value)?;
+        let AdminDocumentTarget::RealmConfig { .. } = &state.target else {
+            return Ok(Renewed::Same);
+        };
+        let moved = |path: &str| {
+            let (hash, end, owner) = revoked_token_entry(path)?;
+            let new = end.saturating_add(LASTING_GRANT_SECS);
+            Some((end, new, revoked_token_path(hash, new, &owner)))
+        };
+        if state.conflicts.keys().any(|path| moved(path).is_some()) {
+            return Err(RowError::unreadable("a revocation in it has two values"));
+        }
+        let mut is_changed = false;
+        for (path, mut version) in std::mem::take(&mut state.user_subject_ids) {
+            let Some((end, new, renamed)) = moved(&path) else {
+                state.user_subject_ids.insert(path, version);
+                continue;
+            };
+            if version.value != Some(end.to_string()) {
+                return Err(RowError::unreadable("a revocation in it names two ends"));
+            }
+            version.value = Some(new.to_string());
+            state.user_subject_ids.insert(renamed, version);
+            is_changed = true;
+        }
+        for (path, dots) in std::mem::take(&mut state.equivalent_value_dots) {
+            let renamed = moved(&path).map(|(_, _, renamed)| renamed);
+            is_changed |= renamed.is_some();
+            (state.equivalent_value_dots).insert(renamed.unwrap_or(path), dots);
+        }
+        if !is_changed {
+            return Ok(Renewed::Same);
+        }
+        let next = state.revocation_next_expiry;
+        state.revocation_next_expiry = next.map(|end| end.saturating_add(LASTING_GRANT_SECS));
+        Ok(Renewed::Value(postcard::to_allocvec(&state)?))
+    })
+}
+
 /// Lets each entry of release 3.0.0-alpha.159 end as this one writes it: a week after the token.
 /// Without it, the cut-off of a user is read as a week earlier, and tokens from it work again.
 pub(super) fn extend_revocations(entries: &mut [TokenRevocation]) {
@@ -227,18 +273,25 @@ mod tests {
     use aruna_core::auth::{MAX_TOKEN_LIFETIME, user_cutoff_hash};
     use aruna_core::calls::{IoResult, Next};
     use aruna_core::keyspaces::{
-        ABE_REKEY_KEYSPACE, NOTIFICATION_INBOX_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE,
-        OBJECT_METADATA_KEYSPACE, REALM_CONFIG_KEYSPACE, SCHEDULE_INDEX_KEYSPACE,
-        SOURCE_ROOT_KEYSPACE, STORAGE_BACKEND_KEYSPACE, USER_KEYSPACE,
+        ABE_REKEY_KEYSPACE, DOCUMENT_STATE_KEYSPACE, NOTIFICATION_INBOX_KEYSPACE,
+        NOTIFICATION_OUTBOX_KEYSPACE, OBJECT_METADATA_KEYSPACE, REALM_CONFIG_KEYSPACE,
+        SCHEDULE_INDEX_KEYSPACE, SOURCE_ROOT_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
+        USER_ACCESS_KEYSPACE, USER_KEYSPACE,
     };
     use aruna_core::operation::Operation;
+    use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
+    use aruna_core::reducer::overlay::materialized_realm_config;
     use aruna_core::structs::execution::job::identity::{JobExecutionClass, JobState};
     use aruna_core::structs::execution::job::local::{due_index_key, external_due_key};
     use aruna_core::structs::execution::source_connector::SourceConnectorKind;
     use aruna_core::structs::identity::user::User;
     use aruna_core::structs::storage::backend_import::TokenGrant;
+    use aruna_core::structs::storage::blob::UserAccess;
     use aruna_core::structs::storage::group_backend::GroupBackendKind;
+    use aruna_ops_data::s3::access::cutoff::{CutoffSweepConfig, CutoffSweepOperation};
     use aruna_ops_identity::auth::bearer_token::GrantValidOperation;
+    use aruna_runner::driver::{DriverContext, drive};
+    use aruna_storage::storage::worker::FjallStorage;
     use serde::Serialize;
 
     /// The first row of the keyspace `name` in `old`.
@@ -264,7 +317,7 @@ mod tests {
 
     #[test]
     fn current_rows_stay() {
-        for number in 1..=3 {
+        for number in 1..=6 {
             let old = OldFolder::new(named_kind(), number);
             let before = node_rows(&old.from);
             for name in [
@@ -467,6 +520,114 @@ mod tests {
             entry.expires_at -= LASTING_GRANT_SECS;
         }
         assert_eq!(renewed, config);
+    }
+
+    /// A node that joins later builds its config from the state alone, so the cut-off has to hold
+    /// there as well.
+    #[test]
+    fn state_moves_too() {
+        for number in 1..=6 {
+            let old = OldFolder::new(named_kind(), number);
+            let before = node_rows(&old.from);
+            let config = |row: &[u8]| -> RealmConfigDocument { decode(row).unwrap() };
+            let new = old.step(DOCUMENT_STATE_KEYSPACE);
+            assert_eq!(new.unreadable, Vec::<String>::new());
+            let mut revoked = 0;
+            for (row, value) in &new.rows {
+                let old: AdminDocumentState = decode(&before[row]).unwrap();
+                let AdminDocumentTarget::RealmConfig { .. } = &old.target else {
+                    assert_eq!(value, &before[row]);
+                    continue;
+                };
+                let new: AdminDocumentState = decode(value).unwrap();
+                let now = old.revocation_floor;
+                let ends = old.revocation_index(now).materialized().into_iter();
+                let ends = ends.map(|(hash, end)| (hash, end + LASTING_GRANT_SECS));
+                let moved = new.revocation_index(now).materialized();
+                assert_eq!(moved, ends.collect());
+                // Who revoked what stays, and the next look for ended entries is a week later.
+                for hash in moved.keys() {
+                    assert_eq!(new.revocation_origin(hash), old.revocation_origin(hash));
+                }
+                let next = old.revocation_next_expiry;
+                let next = next.map(|end| end + LASTING_GRANT_SECS);
+                assert_eq!(new.revocation_next_expiry, next);
+                assert_eq!(new.clock, old.clock);
+                revoked = moved.len();
+            }
+            // The state and the config of a migrated node name the same ends.
+            let (_, value) = first_row(&old, REALM_CONFIG_KEYSPACE);
+            assert_eq!(revoked, config(&value).revoked_tokens.len());
+            assert_ne!(revoked, 0);
+        }
+    }
+
+    /// The S3 keys of the second realm are real and live for a year. The node deletes those from
+    /// before a cut-off, also with a config that is built from the state alone.
+    #[tokio::test]
+    async fn revoked_keys_end() {
+        let mut saved = 0;
+        for number in 4..=6 {
+            let old = OldFolder::new(named_kind(), number);
+            let (row, value) = first_row(&old, REALM_CONFIG_KEYSPACE);
+            let config: RealmConfigDocument = decode(&value).unwrap();
+            let states = old.step(DOCUMENT_STATE_KEYSPACE).rows.into_values();
+            let mut states = states.map(|state| decode::<AdminDocumentState>(&state).unwrap());
+            let state = states
+                .find(|state| matches!(state.target, AdminDocumentTarget::RealmConfig { .. }))
+                .unwrap();
+            let now = state.revocation_floor;
+            let index = state.revocation_index(now);
+            let joined =
+                materialized_realm_config(config.realm_id, &state, now, now * 1000, Some(&index));
+            let joined = postcard::to_allocvec(&joined.unwrap()).unwrap();
+            let renewed = old.step(REALM_CONFIG_KEYSPACE).rows;
+            let renewed = &renewed[&(REALM_CONFIG_KEYSPACE.to_string(), row.clone())];
+
+            let node = *old.open().node.as_bytes();
+            let accesses = node_rows(&old.from).into_iter();
+            let accesses = accesses.filter(|((space, _), _)| space == USER_ACCESS_KEYSPACE);
+            let is_ended = |access: &UserAccess| {
+                let hash = user_cutoff_hash(&access.user_identity);
+                let entries = config.revoked_tokens.iter();
+                let mut entries = entries.filter(|entry| entry.token_hash == hash);
+                let made = Ulid::from_string(&access.access_key)
+                    .unwrap()
+                    .timestamp_ms()
+                    / 1000;
+                access.issued_by == node
+                    && entries.any(|entry| made < entry.expires_at - MAX_TOKEN_LIFETIME)
+            };
+            let ended = accesses
+                .map(|(_, value)| decode::<UserAccess>(&value).unwrap())
+                .filter(is_ended)
+                .count();
+            assert_eq!(end_keys(number, &row, renewed, now).await, ended);
+            assert_eq!(end_keys(number, &row, &joined, now).await, ended);
+            saved += ended - end_keys(number, &row, &value, now).await;
+        }
+        assert!(saved > 0, "without the step no key would work again");
+    }
+
+    /// How many S3 keys the node `number` deletes at `now` with the realm config `value`.
+    async fn end_keys(number: u8, row: &[u8], value: &[u8], now: u64) -> usize {
+        let old = OldFolder::new(named_kind(), number);
+        insert(&open_database(&old.from), REALM_CONFIG_KEYSPACE, row, value);
+        let node_id = old.open().node;
+        let storage = FjallStorage::open_database(
+            named_kind(),
+            old.from.to_str().unwrap(),
+            FjallPersistPolicy::default(),
+            CACHE_BYTES,
+            SLOW_CALL,
+        );
+        let sweep = CutoffSweepOperation::new(CutoffSweepConfig {
+            realm_id: config_realm(value),
+            node_id,
+            now,
+        });
+        let context = DriverContext::storage_only(storage.unwrap());
+        drive(sweep, &context).await.unwrap()
     }
 
     fn config_realm(config: &[u8]) -> aruna_core::structs::identity::realm::RealmId {

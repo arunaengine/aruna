@@ -1,5 +1,5 @@
-//! Tests with real nodes that announcements of migrated nodes reach all of them, and that a node which
-//! joins later gets every document and proves every shard.
+//! Tests with real nodes that announcements of migrated nodes reach all of them, and that a node
+//! which joins later gets every document and proves every shard.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -27,8 +27,8 @@ use aruna_scheduler::TaskHandle;
 use aruna_scheduler::shutdown::Shutdown;
 use aruna_storage::storage::worker::FjallStorage;
 use aruna_test_harness::metadata::open_graphs;
-use commonstorage::DatabaseKind;
 use commonstorage::backup::RowWriter;
+use commonstorage::{DatabaseKind, OpenOptions};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -270,8 +270,8 @@ fn admit(node: &Node, joining: NodeId, realm: RealmId) -> (Ulid, u64) {
     })
 }
 
-/// Runs rounds of the placement work of every node until each one has all shards of `strategy_id` on
-/// the map `epoch`: the new holder proved each of them.
+/// Runs rounds of the placement work of every node until each one has all shards of `strategy_id`
+/// on the map `epoch`: the new holder proved each of them.
 fn hand_over(nodes: &[Node], realm: RealmId, (strategy_id, epoch): (Ulid, u64)) {
     let settings = DocumentTarget::RealmConfig { realm_id: realm };
     let settings = settings.sync_topic_id(realm, &PlacementRef::NIL);
@@ -338,9 +338,7 @@ fn joined_node_proves() {
     let change = admit(management, secret.public(), realm);
     // The rights and settings, which the enrollment brings a new node.
     let mut rights = management.rows();
-    rights.retain(|(space, _), _| {
-        matches!(kind_of(space), Some(Kind::Rights)) || space == REALM_CONFIG_KEYSPACE
-    });
+    rights.retain(|(space, _), _| is_enrolled(space));
     let root = dir.path().join("node-3");
     write_rows(&root, kind, &rights);
     nodes.push(Node::start(&root, kind, &secret, realm));

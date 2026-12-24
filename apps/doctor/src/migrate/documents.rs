@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn indexes_every_document() {
-        for number in 1..=3 {
+        for number in 1..=6 {
             let old = OldFolder::new(named_kind(), number);
             let before = node_rows(&old.from);
             let Stepped {
@@ -161,14 +161,14 @@ mod tests {
                     }
                 }
             }
-            assert!(expected.len() >= 4 * 67);
+            assert!(expected.len() >= 4 * 40);
             assert_eq!(rows, expected);
         }
     }
 
     #[test]
     fn keeps_only_deletes() {
-        for (number, documents) in [(1, 39), (2, 35), (3, 34)] {
+        for (number, documents) in [(1, 39), (2, 35), (3, 34), (4, 55), (5, 50), (6, 0)] {
             let old = OldFolder::new(named_kind(), number);
             let before = rows_of(&node_rows(&old.from), DOCUMENT_LIFECYCLE_KEYSPACE);
             assert_eq!(before.len(), documents + 1);
@@ -194,7 +194,7 @@ mod tests {
 
     #[test]
     fn keeps_other_revisions() {
-        for number in 1..=3 {
+        for number in 1..=6 {
             let old = OldFolder::new(named_kind(), number);
             let before = rows_of(&node_rows(&old.from), SYNC_REVISION_KEYSPACE);
             let new = old.step(SYNC_REVISION_KEYSPACE);
@@ -209,7 +209,7 @@ mod tests {
             assert_eq!(new.rows, kept);
             let spaces: BTreeSet<_> = kept.keys().map(|(_, key)| space(key)).collect();
             assert!(spaces.contains("git_records") && spaces.contains("vault_revisions"));
-            assert!(before.len() >= kept.len() + 2 * 67);
+            assert!(before.len() >= kept.len() + 2 * 40);
         }
     }
 

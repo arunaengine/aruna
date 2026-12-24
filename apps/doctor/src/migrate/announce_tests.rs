@@ -1,15 +1,14 @@
-//! Tests that the announcements of the old nodes bring each document to every node, in an order that
-//! blocks no reader, and that a node which has a document already changes nothing.
+//! Tests that the announcements of the old nodes bring each document to every node, in an order
+//! that blocks no reader, and that a node which has a document already changes nothing.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::kinds::{Kind, kind_of};
-use super::super::rows::{NewRows, OldNode, RowCount, Run};
+use super::super::rows::{NewRows, RowCount, Run};
 use super::super::tests::OldFolder;
 use super::*;
 use crate::bundle::tests::insert;
 use crate::copy::tests::{NodeRows, database_rows, node_rows};
-use crate::repair::node_layout::open_stopped;
 use crate::tests::fixtures::{named_kind, open_database};
 use aruna_core::admin_documents::{
     AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
@@ -19,8 +18,8 @@ use aruna_core::document_apply::create::CreateBatchPlan;
 use aruna_core::document_apply::events::{ApplyEventPlan, ApplyOutcome};
 use aruna_core::document_apply::followups::FollowUpNode;
 use aruna_core::keyspaces::{
-    GIT_PACK_KEYSPACE, GIT_RECORD_KEYSPACE, ID_MAPPING_KEYSPACE, KEYSPACE_CATALOG,
-    PLACEMENT_POLICY_KEYSPACE, VAULT_REVISION_KEYSPACE,
+    DOCUMENT_STATE_KEYSPACE, GIT_PACK_KEYSPACE, GIT_RECORD_KEYSPACE, ID_MAPPING_KEYSPACE,
+    KEYSPACE_CATALOG, PLACEMENT_POLICY_KEYSPACE, VAULT_REVISION_KEYSPACE,
 };
 use aruna_core::placement::cover::ShardSet;
 use aruna_core::row_plan::PlanOperation;
@@ -35,7 +34,7 @@ use aruna_ops_identity::shard::verify::ShardVerifiedOperation;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::{scan_prefix, test_context, write_entries};
 use aruna_storage::storage::memory::MemoryStorage;
-use commonstorage::{Database, KeyspaceOptions, OpenOptions};
+use commonstorage::{Database, KeyspaceOptions};
 use std::collections::BTreeSet;
 
 #[path = "node_tests.rs"]
@@ -55,12 +54,6 @@ const AGREED_SPACES: [&str; 10] = [
     DOCUMENT_LIFECYCLE_KEYSPACE,
 ];
 
-fn open_node(folder: &OldFolder) -> OldNode {
-    let main = open_stopped(&folder.from, OpenOptions::new()).unwrap();
-    let sync = folder.from.join("document-sync");
-    OldNode::open(main, &sync, &folder.from.join("craqle/store")).unwrap()
-}
-
 /// What the step of one node announces and tells.
 struct Announced {
     node: NodeId,
@@ -73,7 +66,7 @@ struct Announced {
 
 impl Announced {
     fn of(folder: &OldFolder, open: Option<ShardSet>) -> Self {
-        let old = open_node(folder);
+        let old = folder.open();
         let open = open.map(|shards| OpenShards {
             realm: String::new(),
             shards,
@@ -277,6 +270,31 @@ fn old_nodes() -> [OldFolder; 3] {
     [1, 2, 3].map(|number| OldFolder::new(named_kind(), number))
 }
 
+/// The nodes of the second realm after their open placement changes ended with every node as a
+/// holder of all shards.
+fn settled_nodes() -> [OldFolder; 3] {
+    let folders = [4, 5, 6].map(|number| OldFolder::new(named_kind(), number));
+    let rows = node_rows(&folders[0].from);
+    let (key, value) = rows_of(&rows, REALM_CONFIG_KEYSPACE).next().unwrap();
+    let mut config: RealmConfigDocument = decode(value).unwrap();
+    config.placement_transitions.clear();
+    config.placement_activations.clear();
+    for strategy in &mut config.strategies {
+        strategy.replica_count = None;
+    }
+    config.snapshot_candidate_map();
+    let value = postcard::to_allocvec(&config).unwrap();
+    for folder in &folders {
+        insert(
+            &open_database(&folder.from),
+            REALM_CONFIG_KEYSPACE,
+            key,
+            &value,
+        );
+    }
+    folders
+}
+
 // In the history of each node a create comes before the changes of its document, and every node has
 // all creates in its own history, also those that others made.
 #[test]
@@ -400,9 +418,7 @@ async fn converge(folders: &[OldFolder; 3]) -> Vec<NodeRows> {
     let realm = announced[0].realm;
     let mut starts: Vec<_> = folders.iter().map(migrated).collect();
     let mut joining = starts[0].clone();
-    joining.retain(|(space, _), _| {
-        matches!(kind_of(space), Some(Kind::Rights)) || space == REALM_CONFIG_KEYSPACE
-    });
+    joining.retain(|(space, _), _| is_enrolled(space));
     starts.push(joining);
     let joining = iroh::SecretKey::from_bytes(&[9; 32]).public();
     let nodes = announced.iter().map(|node| node.node).chain([joining]);
@@ -417,6 +433,12 @@ async fn converge(folders: &[OldFolder; 3]) -> Vec<NodeRows> {
         ends.push(receiver.rows().await);
     }
     ends
+}
+
+/// Whether a node gets the rows of `space` when it joins a realm.
+fn is_enrolled(space: &str) -> bool {
+    let settings = [REALM_CONFIG_KEYSPACE, DOCUMENT_STATE_KEYSPACE];
+    settings.contains(&space) || matches!(kind_of(space), Some(Kind::Rights))
 }
 
 fn entered(rows: &NodeRows, space: &str) -> BTreeMap<Vec<u8>, Vec<u8>> {
@@ -440,33 +462,34 @@ fn documents(rows: &NodeRows) -> BTreeMap<&'static str, BTreeMap<Vec<u8>, Vec<u8
 // that had nothing before, hold the same documents with the same revisions.
 #[tokio::test]
 async fn all_nodes_agree() {
-    let folders = old_nodes();
-    let before: Vec<_> = folders.iter().map(migrated).collect();
-    let ends = converge(&folders).await;
-    let joined = documents(ends.last().unwrap());
-    for (rows, end) in before.iter().zip(&ends) {
-        // The node enters its own waiting creates at its next start, which this test does not run.
-        let waiting: BTreeSet<_> = rows_of(rows, PENDING_PROJECTION_KEYSPACE)
-            .map(|(key, _)| key[..16].to_vec())
-            .collect();
-        let mut expected = joined.clone();
-        let listed = expected.get_mut(SHARD_MANIFEST_KEYSPACE).unwrap();
-        listed.retain(
-            |_, value| match decode::<ShardManifestEntry>(value).unwrap().target {
-                DocumentTarget::MetadataDocumentLifecycle { document_id } => {
-                    !waiting.contains(&document_id.to_bytes()[..])
-                }
-                _ => true,
-            },
-        );
-        assert!(
-            documents(end) == expected,
-            "a node differs from the joined one"
-        );
-        assert!(
-            documents(rows) != expected,
-            "the node lacked nothing before"
-        );
+    for folders in [old_nodes(), settled_nodes()] {
+        let before: Vec<_> = folders.iter().map(migrated).collect();
+        let ends = converge(&folders).await;
+        let joined = documents(ends.last().unwrap());
+        for (rows, end) in before.iter().zip(&ends) {
+            // The node enters its own waiting creates at its next start, which no test runs here.
+            let waiting: BTreeSet<_> = rows_of(rows, PENDING_PROJECTION_KEYSPACE)
+                .map(|(key, _)| key[..16].to_vec())
+                .collect();
+            let mut expected = joined.clone();
+            let listed = expected.get_mut(SHARD_MANIFEST_KEYSPACE).unwrap();
+            listed.retain(
+                |_, value| match decode::<ShardManifestEntry>(value).unwrap().target {
+                    DocumentTarget::MetadataDocumentLifecycle { document_id } => {
+                        !waiting.contains(&document_id.to_bytes()[..])
+                    }
+                    _ => true,
+                },
+            );
+            assert!(
+                documents(end) == expected,
+                "a node differs from the joined one"
+            );
+            assert!(
+                documents(rows) != expected,
+                "the node lacked nothing before"
+            );
+        }
     }
 }
 
@@ -579,7 +602,7 @@ fn unlisted_document_entered() {
     let manifest = database.keyspace(SHARD_MANIFEST_KEYSPACE, KeyspaceOptions::default());
     manifest.unwrap().remove(key).unwrap();
     drop(database);
-    let (old, new) = (open_node(&folder), Database::memory());
+    let (old, new) = (folder.open(), Database::memory());
     let mut run = Run::new(&old, NewRows::stored(new.clone()));
     announce_documents(&mut run).unwrap();
     run.new.finish().unwrap();
@@ -656,14 +679,14 @@ fn lost_author_named() {
         "{notes:?}"
     );
     // A dry run, which writes nothing, tells the same.
-    let old = open_node(&folder);
+    let old = folder.open();
     let mut run = Run::new(&old, NewRows::counted());
     announce_documents(&mut run).unwrap();
     assert_eq!(run.notes, notes);
 }
 
-// The barriers of an open placement change count events of the old history, so it has to be finished
-// before. A finished one is no obstacle.
+// The barriers of an open placement change count events of the old history, so it has to be
+// finished before. A finished one is no obstacle.
 #[test]
 fn open_placement_stops() {
     let folder = OldFolder::new(named_kind(), 1);
@@ -737,7 +760,7 @@ async fn no_proof_stays() {
 #[test]
 fn open_rows_checked() {
     let renewed = |folder: &OldFolder| {
-        let old = open_node(folder);
+        let old = folder.open();
         let mut run = Run::new(&old, NewRows::counted());
         renew_outbox(&mut run, SYNC_OUTBOX_KEYSPACE).unwrap();
         let unreadable = run.counts.iter().filter_map(RowCount::problem);

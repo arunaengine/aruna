@@ -1,5 +1,5 @@
-//! Announces the documents of this node as the first events of their new history, so that a node that
-//! joins or gets a shard later receives them.
+//! Announces the documents of this node as the first events of their new history, so that a node
+//! that joins or gets a shard later receives them.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -213,7 +213,7 @@ impl<'a> Announcer<'a> {
         Ok(())
     }
 
-    /// Announces the events of the live documents. Those of one document follow each other in the log.
+    /// Announces the events of the live documents. Those of one document stand together in the log.
     fn announce_events(&mut self, run: &mut Run<'_>) -> Result<(), BackupError> {
         let mut reader = EventReader::new(self.old);
         let mut events: Vec<MetadataEventRecord> = Vec::new();

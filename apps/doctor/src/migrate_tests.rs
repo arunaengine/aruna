@@ -13,7 +13,7 @@ use crate::tests::fixtures::{built_kinds, named_kind, open_database, write_realm
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, JOB_KEYSPACE, NODE_STATE_KEYSPACE, RECENT_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
-use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, encode_layout};
+use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, MIGRATION_ROW, encode_layout};
 use commonstorage::backup::BackupError;
 use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -57,14 +57,18 @@ impl OldFolder {
         migrate(&request, |_| Ok(u64::MAX))
     }
 
-    /// Runs only the step of the keyspace `name`, and answers the rows it writes.
-    pub(super) fn step(&self, name: &str) -> Stepped {
+    pub(super) fn open(&self) -> OldNode {
         let main = open_stopped(&self.from, OpenOptions::new()).unwrap();
         let (sync, graph) = (
             self.from.join("document-sync"),
             self.from.join("craqle/store"),
         );
-        let old = OldNode::open(main, &sync, &graph).unwrap();
+        OldNode::open(main, &sync, &graph).unwrap()
+    }
+
+    /// Runs only the step of the keyspace `name`, and answers the rows it writes.
+    pub(super) fn step(&self, name: &str) -> Stepped {
+        let old = self.open();
         let database = Database::memory();
         let mut run = Run::new(&old, NewRows::stored(database.clone()));
         let Some(Kind::Step(step)) = kind_of(name) else {
@@ -116,11 +120,18 @@ pub(super) struct Stepped {
 
 #[test]
 fn knows_old_nodes() {
-    for number in 1..=3 {
+    for number in 1..=6 {
         let old = OldFolder::new(named_kind(), number);
-        for problem in old.problems() {
-            assert!(problem.contains("this build cannot"), "{problem}");
-        }
+        let mut odd = old.problems();
+        odd.retain(|problem| !problem.contains("this build cannot"));
+        // The nodes of the second realm were stopped while shards moved.
+        let is_moving = |problem: &String| problem.contains("placement changes are not finished");
+        assert_eq!(odd.iter().any(is_moving), number > 3, "node {number}");
+        // One of them had changes of rights in its outbox.
+        let is_unsent = |problem: &String| problem.contains("changes of rights");
+        assert_eq!(odd.iter().any(is_unsent), number == 5, "node {number}");
+        odd.retain(|problem| !is_moving(problem) && !is_unsent(problem));
+        assert_eq!(odd, Vec::<String>::new(), "node {number}");
     }
 }
 
@@ -138,6 +149,8 @@ fn keeps_named_rows() {
         let mut kept = before;
         kept.retain(|(name, _), _| matches!(kind_of(name), Some(Kind::Keep | Kind::Rights)));
         assert!(kept.keys().any(|(name, _)| name == AUTH_KEYSPACE));
+        let open = (NODE_STATE_KEYSPACE.to_string(), MIGRATION_ROW.to_vec());
+        kept.insert(open, b"rights".to_vec());
         // The node announces its own usage, info and watch interest.
         let mut written = node_rows(&old.to);
         written.retain(|(name, _), _| name != SYNC_OUTBOX_KEYSPACE);
@@ -203,6 +216,25 @@ fn refuses_other_forms() {
     insert(&main(), NODE_STATE_KEYSPACE, LAYOUT_ROW, &encode_layout(3));
     insert(&main(), "graph/quads", b"key", b"");
     assert!(refusal().contains("already"), "{}", refusal());
+}
+
+#[test]
+fn refuses_foreign_shards() {
+    let old = OldFolder::new(named_kind(), 1);
+    let path = old.from.with_file_name("shards.json");
+    let foreign = r#"{"realm": "another", "shards": {}}"#;
+    std::fs::write(&path, foreign).unwrap();
+    let request = MigrateRequest {
+        from: old.from.clone(),
+        to: None,
+        craqle_path: None,
+        sync_path: None,
+        open_shards: Some(path),
+        dry_run: true,
+    };
+    let refused = migrate(&request, |_| Ok(u64::MAX)).unwrap_err();
+    let refused = refused.to_string();
+    assert!(refused.contains("the shards of realm another"), "{refused}");
 }
 
 #[test]
