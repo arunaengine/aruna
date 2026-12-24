@@ -10,7 +10,7 @@ use aruna_core::query::{
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::backend_import::TokenGrant;
 use aruna_core::structs::storage::table_bucket::{
-    TABLES_PREFIX, namespace_key, table_root, valid_name,
+    TABLES_PREFIX, TablePointer, namespace_key, table_root, valid_name,
 };
 use aruna_ops_data::s3::bucket::catalog::CatalogError;
 use aruna_ops_data::s3::bucket::commit::CommitTableError;
@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 
 use super::namespaces::create_marker;
 use super::tables::{
-    TableRead, catalog_error, commit_error, create_at, metadata, move_pointer, no_namespace,
-    pointer, table_path,
+    TableRead, catalog_error, commit_error, create_at, drop_at, metadata, move_pointer,
+    no_namespace, pointer, table_path,
 };
 use super::{IcebergError, Warehouse, internal};
 use crate::error::ServerError;
@@ -177,15 +177,25 @@ pub(crate) async fn import(
     let root = table_root(namespace, table, &table_pointer.table_uuid);
     let key = format!("{root}data/00000-{}.parquet", uuid::Uuid::new_v4());
     imported.bytes = parquet_bytes.len() as u64;
-    warehouse
-        .store_file(&key, parquet_bytes, PARQUET_MEDIA)
-        .await?;
     let file = CommitFile {
         location: warehouse.location(&key),
         bytes: imported.bytes,
     };
     let names = (namespace, table, table_pointer.table_uuid.as_str());
-    let (snapshot_id, location) = append(&warehouse, token, names, file).await?;
+    let appended = async {
+        let stored = warehouse.store_file(&key, parquet_bytes, PARQUET_MEDIA);
+        stored.await?;
+        append(&warehouse, token, names, file).await
+    };
+    let (snapshot_id, location) = match appended.await {
+        Ok(appended) => appended,
+        Err(error) => {
+            if created_table {
+                undo_create(&warehouse, (namespace, table), &table_pointer).await;
+            }
+            return Err(error.into());
+        }
+    };
     imported.snapshot_id = Some(snapshot_id);
     imported.metadata_location = location;
     Ok(imported)
@@ -322,6 +332,22 @@ async fn append(
         "CommitFailedException",
         "the table kept changing during the import; retry",
     ))
+}
+
+/// Drops the table `created` by an import that could not append, so the same import works again.
+/// A pointer that moved names rows, of this import or another writer, and stays.
+async fn undo_create(
+    warehouse: &Warehouse<'_>,
+    (namespace, table): (&str, &str),
+    created: &TablePointer,
+) {
+    let current = pointer(warehouse, namespace, table).await;
+    if let Ok(Some((head, current))) = current
+        && current == *created
+    {
+        // The import answers why it failed, also when its empty table cannot be dropped.
+        let _ = drop_at(warehouse, (namespace, table), (head, &current)).await;
+    }
 }
 
 #[cfg(test)]

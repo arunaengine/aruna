@@ -448,7 +448,19 @@ pub(super) async fn drop(
         return Err(no_table(namespace, table));
     };
     expect_table(params.expected_table_uuid.as_deref(), &current)?;
+    drop_at(&warehouse, (namespace, table), (head, &current)).await?;
     let root = table_root(namespace, table, &current.table_uuid);
+    tracing::debug!(purge = params.purge_requested, %root, "A table was dropped");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Covers the pointer version `head`, which holds `current`, and retires the whole table with
+/// it; a pointer that moved meanwhile is a conflict and stays.
+pub(super) async fn drop_at(
+    warehouse: &Warehouse<'_>,
+    (namespace, table): (&str, &str),
+    (head, current): (Ulid, &TablePointer),
+) -> Answer<()> {
     // The whole incarnation is retired with the drop; a requested purge waits the same grace.
     let entry = RetirementEntry {
         kind: RetiredKind::DroppedTable,
@@ -460,12 +472,9 @@ pub(super) async fn drop(
         retired_at_ms: unix_timestamp_millis(),
     };
     let delete = warehouse.delete(&pointer_key(namespace, table), head);
-    let dropped = DropTableOperation::new(&prefix, entry, delete);
-    match drive(dropped, state.get_ctx().as_ref()).await {
-        Ok(_) => {
-            tracing::debug!(purge = params.purge_requested, %root, "A table was dropped");
-            Ok(StatusCode::NO_CONTENT)
-        }
+    let dropped = DropTableOperation::new(&warehouse.bucket, entry, delete);
+    match drive(dropped, warehouse.state.get_ctx().as_ref()).await {
+        Ok(_) => Ok(()),
         Err(CatalogError::Raced) => Err(IcebergError::conflict(
             "CommitFailedException",
             "the table changed while it was dropped",
