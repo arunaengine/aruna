@@ -5,6 +5,7 @@
 use aruna_core::applet::record::{SubmissionReceipt, submission_key};
 use aruna_core::automation::firing::TriggerPayload;
 use aruna_core::automation::record::{Lifecycle, PauseReason, Trigger};
+use aruna_core::automation::rules::Condition;
 use aruna_core::automation::scope::Limits;
 use aruna_core::keyspaces::{APPLETS_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
 use aruna_core::plugin_runs::SourceEvent;
@@ -677,13 +678,22 @@ async fn keeps_started_replay() {
         prefix: "in/".into(),
         pattern: None,
     }];
+    spec.conditions.items = vec![Condition::File {
+        pattern: None,
+        min_bytes: Some(10),
+        max_bytes: None,
+    }];
     spec.scope.limits.max_active_firings = Some(1);
     let auto = env.create_active(spec).await;
 
     let loc = (env.realm, env.group, env.node);
     let path = group_permission_path(env.realm, env.group, env.node);
     let mut ids = Vec::new();
-    for (seed, name) in [(101u8, "in/a.csv"), (102u8, "in/b.csv")] {
+    for (seed, name, size) in [
+        (101u8, "in/a.csv", 12),
+        (102u8, "in/b.csv", 12),
+        (103u8, "in/tiny.csv", 1),
+    ] {
         let event_id = Ulid::from_bytes([seed; 16]);
         let version_id = Ulid::from_bytes([seed + 10; 16]);
         let kept = KeptEvent {
@@ -703,7 +713,7 @@ async fn keeps_started_replay() {
                 key: name.into(),
                 version_id,
                 path: format!("{path}/raw/{name}"),
-                size_bytes: Some(12),
+                size_bytes: Some(size),
             },
         };
         env.write_row(
@@ -716,7 +726,7 @@ async fn keeps_started_replay() {
     }
 
     let started = drive(
-        StartEventsOperation::new(&env.owner, auto.automation_id, env.node, ids.clone()),
+        StartEventsOperation::new(&env.owner, auto.automation_id, env.node, ids[..2].to_vec()),
         &env.ctx,
     )
     .await
@@ -728,10 +738,16 @@ async fn keeps_started_replay() {
     )
     .await
     .unwrap();
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].event_id, ids[1]);
+    let remaining: Vec<_> = remaining.iter().map(|kept| kept.event_id).collect();
+    assert_eq!(remaining, [ids[2], ids[1]]);
+    // An event whose conditions fail starts nothing, so the refusal of the next one stays.
     let blocked = drive(
-        StartEventsOperation::new(&env.owner, auto.automation_id, env.node, vec![ids[1]]),
+        StartEventsOperation::new(
+            &env.owner,
+            auto.automation_id,
+            env.node,
+            vec![ids[2], ids[1]],
+        ),
         &env.ctx,
     )
     .await;

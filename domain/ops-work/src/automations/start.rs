@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use aruna_core::automation::firing::{Firing, TriggerPayload};
+use aruna_core::automation::firing::{Firing, FiringState, TriggerPayload};
 use aruna_core::automation::keys::{firing_key, kept_key, replay_key};
 use aruna_core::automation::record::{Automation, KeptEvent};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -230,7 +230,8 @@ impl StartEventsOperation {
 
     /// Earlier admissions already committed; return them instead of hiding them behind an error.
     fn refused(&mut self, error: AutomationError) -> Result<Next<Vec<Firing>>, AutomationError> {
-        if self.started.is_empty() {
+        let skipped = |firing: &Firing| firing.state == FiringState::Skipped;
+        if self.started.iter().all(skipped) {
             return Err(error);
         }
         Ok(Next::Done(std::mem::take(&mut self.started)))
