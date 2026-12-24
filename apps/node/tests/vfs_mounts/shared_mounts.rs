@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -854,7 +855,7 @@ async fn revoked_writer_steps(mounts: &Mounts, data: Option<&'static [u8]>) -> T
 #[tokio::test]
 async fn queued_checkpoint_stays() -> TestResult<()> {
     let mounts = Mounts::start(false, None).await?;
-    let result = queued_steps(&mounts, false).await;
+    let result = queued_steps(&mounts, Some(b"saved"), false).await;
     mounts.shutdown().await;
     result
 }
@@ -862,26 +863,39 @@ async fn queued_checkpoint_stays() -> TestResult<()> {
 #[tokio::test]
 async fn refused_delete_stays() -> TestResult<()> {
     let mounts = Mounts::start(false, None).await?;
-    let result = queued_steps(&mounts, true).await;
+    let result = queued_steps(&mounts, Some(b"saved"), true).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn first_checkpoint_apart() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = queued_steps(&mounts, None, false).await;
     mounts.shutdown().await;
     result
 }
 
 /// An SMB user deletes a file that an NFS writer holds open, so the SMB close stays queued with
-/// the bytes of the file. The next COMMITs of the writer leave them, also once the delete was
-/// `refused` after a restart and recovery keeps the bytes, and the node starts again.
-async fn queued_steps(mounts: &Mounts, refused: bool) -> TestResult<()> {
+/// the bytes of the file. The next COMMITs of the writer leave them in a stage of their own, also
+/// when the writer saved no `data` before, or when the delete was `refused` after a restart.
+async fn queued_steps(
+    mounts: &Mounts,
+    data: Option<&'static [u8]>,
+    refused: bool,
+) -> TestResult<()> {
     let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
     let (route, token) = (&mounts.seed.base_url, &mounts.token);
     mounts.put("shared.txt", b"first version").await?;
     let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
     let context = mounts.seed.context.clone();
-    let mut writer = nfs_writer(mounts, context.clone(), &mount, Some(b"saved")).await?;
+    let mut writer = nfs_writer(mounts, context.clone(), &mount, data).await?;
     let (smb, mut scope) = mounts.smb_caller(context).await?;
     let keys = create_s3_credentials(route, token, &mounts.group_id).await?;
     scope.credential.access_key = keys.access_key_id.clone();
     smb.connect_tree(&scope.credential, &scope.share).await?;
-    let handle = smb_edit(&smb, &scope, "shared.txt", (0, b"")).await?;
+    let edit: &[u8] = if data.is_some() { b"" } else { b"EDIT!" };
+    let handle = smb_edit(&smb, &scope, "shared.txt", (0, edit)).await?;
     smb.set_disposition(&scope, handle, true).await?;
     smb.close(&scope, handle).await?;
     if refused {
@@ -898,6 +912,9 @@ async fn queued_steps(mounts: &Mounts, refused: bool) -> TestResult<()> {
     let (nfs, caller, object, _) = writer;
     let committed = nfs.commit(&caller, object, 0, 0).await;
     committed.map_err(|status| format!("the NFS call failed: {status:?}"))?;
+    let stages = checkpoints(&stage_dir)?.into_iter();
+    let stages: BTreeSet<_> = stages.map(|(_, stage_id)| stage_id).collect();
+    assert_eq!(stages.len(), 2, "the queued copy shares its stage");
     // The node refuses to start while a checkpoint that a row names is missing.
     let (_, report) = cold_start(mounts, &stage_dir).await?;
     assert!(report.corrupt.is_empty(), "{report:?}");

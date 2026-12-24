@@ -185,10 +185,7 @@ impl EnqueueCloseOperation {
                     });
                     return self.insert_record();
                 }
-                let (stage_id, generation) = match own {
-                    Some(existing) => (existing, summary.generation.saturating_add(1)),
-                    None => (self.ids.mint(self.now_ms), 1),
-                };
+                let (stage_id, generation) = (self.ids.mint(self.now_ms), 1);
                 self.publish_base = Some(base);
                 self.summary = Some(summary);
                 self.draft = Some((

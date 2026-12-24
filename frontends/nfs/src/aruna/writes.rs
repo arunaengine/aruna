@@ -429,12 +429,9 @@ impl ArunaNfsBackend {
         let scope = bucket_scope(binding).map_err(status_of)?;
         let read = LiveStageOperation::new(scope, object.object_id);
         let previous = drive(read, &self.context).await.map_err(status_of)?;
-        let summary = self.shared_of(binding, object, slot).await?;
         let now_ms = aruna_clock::unix_timestamp_millis();
         let owner = stage_owner(binding);
-        let known = previous.as_ref().map_or(0, |record| record.generation);
-        let running = summary.as_ref().map_or(0, |summary| summary.generation);
-        let generation = known.max(running) + 1;
+        let generation = previous.as_ref().map_or(0, |record| record.generation) + 1;
         let record = match previous.clone() {
             Some(mut record) => {
                 record.generation = generation;
@@ -444,9 +441,7 @@ impl ArunaNfsBackend {
                 record
             }
             None => NfsStageRecord {
-                stage_id: summary
-                    .and_then(|summary| summary.stage_id)
-                    .unwrap_or_else(Ulid::generate),
+                stage_id: Ulid::generate(),
                 handle_id: object.object_id,
                 owner,
                 key: slot.key.clone(),

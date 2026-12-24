@@ -1105,6 +1105,33 @@ fn dirty_delete_seals() {
 }
 
 #[test]
+fn later_copy_apart() {
+    // The instance rests on the copy of an earlier queued close, which may still go to recovery,
+    // so the copy of a later close gets a stage of its own.
+    let mut op = EnqueueCloseOperation::new(serving(), sample_record(None), 500);
+    op.seed(55);
+    op.first().unwrap();
+    op.next(IoResult::Values(vec![None, boot_value(4)]))
+        .unwrap();
+    let permit_id = Ulid::from_parts(30, 30);
+    op.next(vfs_result(VfsEvent::PermitAcquired { permit_id }))
+        .unwrap();
+    let mut found = sealed_instance();
+    found.sealed_edit = Some(1);
+    let earlier = found.stage_id;
+    let Ok(Next::Call(IoCall::Effect(effect))) = op.next(answered(Some(found))) else {
+        panic!("the later edits are copied");
+    };
+    let Effect::Vfs(effect) = *effect else {
+        panic!("expected a file server call");
+    };
+    assert!(matches!(
+        *effect,
+        VfsEffect::BeginCheckpoint { stage_id, generation: 1, .. } if Some(stage_id) != earlier
+    ));
+}
+
+#[test]
 fn restored_delete_first() {
     // Restart with delete still active honors delete first instead of publishing the checkpoint.
     for held in [true, false] {
@@ -2043,13 +2070,13 @@ fn answered<T: Send + std::fmt::Debug + PartialEq + 'static>(value: T) -> IoResu
     IoResult::Child(ChildOutcome::new(Ok::<T, VfsError>(value)))
 }
 
-/// The head of the file at `version` of its life, with no token and what recovery keeps of it.
-fn head_rows(version: u64, kept: Option<Value>) -> IoResult {
+/// The head of the file at `version` of its life, with no token.
+fn head_rows(version: u64) -> IoResult {
     let version = Ulid::from_parts(version, u128::from(version));
     let life = Some(Ulid::from_parts(11, 11));
     let head = CurrentVersionPointer::new(version).with_life(life);
     let head = Value::from(head.to_bytes().unwrap());
-    IoResult::Values(vec![Some(head), None, kept])
+    IoResult::Values(vec![Some(head), None])
 }
 
 type RetryTurn = Result<Next<RetryCloseOutcome>, VfsError>;
@@ -2100,7 +2127,7 @@ fn lost_base_retains() {
     // then the instance leaves the name and the queued close ends.
     let (mut op, turn) = refused_retry(sealed_instance());
     assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
-    let Ok(Next::Call(IoCall::Write(rows))) = op.next(head_rows(13, None)) else {
+    let Ok(Next::Call(IoCall::Write(rows))) = op.next(head_rows(13)) else {
         panic!("the sealed bytes are kept for recovery");
     };
     let kept = NfsStageRecord::from_bytes(rows[0].2.as_ref()).unwrap();
@@ -2125,7 +2152,7 @@ fn passing_conflict_waits() {
     // While the base holds, a writer joined or newer edits exist, the close stays queued.
     let (mut op, turn) = refused_retry(sealed_instance());
     assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
-    let turn = op.next(head_rows(12, None));
+    let turn = op.next(head_rows(12));
     let mut waiting = vec![(op, turn)];
     let (mut joined, mut edited) = (sealed_instance(), sealed_instance());
     (joined.open_count, joined.writer_count) = (1, 1);
@@ -2138,39 +2165,4 @@ fn passing_conflict_waits() {
             Ok(Next::Done(RetryCloseOutcome::Pending { .. }))
         ));
     }
-}
-
-#[test]
-fn newer_edits_win() {
-    // A later close of the same instance kept its newer generation and freed the name; the
-    // earlier close ends without putting its older bytes in that row.
-    let record = sealed_record();
-    let (mut op, turn) = refused_retry(sealed_instance());
-    assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
-    let Ok(Next::Call(IoCall::Write(rows))) = op.next(head_rows(13, None)) else {
-        panic!("the sealed bytes are kept for recovery");
-    };
-    let mut newer = NfsStageRecord::from_bytes(rows[0].2.as_ref()).unwrap();
-    newer.generation = 2;
-    let newer = Value::from(newer.to_bytes().unwrap());
-
-    let mut op = RetryCloseOperation::new(serving(), NodeRouting::default(), record.clone(), 900);
-    op.first().unwrap();
-    op.next(answered(Some(record))).unwrap();
-    op.next(IoResult::Values(vec![boot_value(4)])).unwrap();
-    op.next(answered(None::<InstanceSummary>)).unwrap();
-    let checked = VfsEvent::StageChecked {
-        valid: true,
-        size: 4,
-    };
-    op.next(vfs_result(checked)).unwrap();
-    let turn = op.next(head_rows(13, Some(newer)));
-    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-    assert_eq!(op.next(answered(())), Ok(Next::Call(IoCall::Sync)));
-    let remove = VfsEffect::RemoveCheckpoint {
-        stage_id: Ulid::from_parts(70, 70),
-        generation: 1,
-    };
-    let turn = op.next(IoResult::Done);
-    assert_eq!(turn, Ok(Next::Call(vfs_call(remove))));
 }

@@ -6,7 +6,7 @@
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{NFS_STATE_KEYSPACE, VFS_WATCH_KEYSPACE};
+use aruna_core::keyspaces::VFS_WATCH_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::stream::{BackendStream, ByteStream};
 use aruna_core::structs::identity::realm::RealmId;
@@ -45,8 +45,8 @@ use crate::vfs::publish::{
 };
 use crate::vfs::stages::LiveStageOperation;
 use crate::vfs::{
-    VfsError, head_of, live_life, name_reads, record_of, state_key, state_read, state_row,
-    token_of, unexpected, vfs_call, vfs_event, watch_key,
+    VfsError, head_of, live_life, name_reads, record_of, state_read, state_row, token_of,
+    unexpected, vfs_call, vfs_event, watch_key,
 };
 
 /// Outcome of one retry pass over a single pending SMB close record.
@@ -601,23 +601,16 @@ impl RetryCloseOperation {
         }
     }
 
-    /// Reads the head and token of the name and the row recovery may keep of the stage already.
+    /// Reads the head and token of the name.
     fn read_name(&mut self) -> RetryCloseTurn {
-        let scope = self.record.scope.clone();
-        let mut reads = name_reads(&scope.bucket, &self.record.key)?;
-        if let Some(sealed) = &self.record.sealed_checkpoint {
-            let kept = VfsKey::RetainedStage(scope, sealed.stage_id);
-            reads.push((NFS_STATE_KEYSPACE, state_key(&kept)?));
-        }
+        let reads = name_reads(&self.record.scope.bucket, &self.record.key)?;
         self.call(RetryCloseStep::ReadHead, IoCall::Read(reads))
     }
 
     /// Authorizes publishing the sealed checkpoint while its base holds, or retains it.
     fn authorize_sealed(&mut self, result: IoResult) -> RetryCloseTurn {
-        let mut rows = result.values()?.into_iter();
-        let mut row = || rows.next().flatten();
-        let (head, watch) = (head_of(row().as_ref())?, token_of(row().as_ref())?);
-        let kept = record_of::<NfsStageRecord>(row().as_ref())?;
+        let [head, watch] = aruna_core::rows::values::<2>(result)?;
+        let (head, watch) = (head_of(head.as_ref())?, token_of(watch.as_ref())?);
         let sealed = self
             .record
             .sealed_checkpoint
@@ -636,11 +629,7 @@ impl RetryCloseOperation {
             }
         };
         if !holds {
-            // A later close of the same stage kept newer edits, which hold these bytes too.
-            return match kept.is_some_and(|kept| kept.generation > sealed.generation) {
-                true => self.end_or_cleanup(Ok(CloseOutcome::Closed)),
-                false => self.retain_sealed(),
-            };
+            return self.retain_sealed();
         }
         // The refusal had another cause, so the live instance publishes on a later try.
         if self.held.permit.is_some() {
