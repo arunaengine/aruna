@@ -520,6 +520,7 @@ async fn put_json<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::{ArrayRef, Decimal128Array, Float64Array, Int64Array};
+    use datafusion::arrow::compute::cast;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use object_store::memory::InMemory;
@@ -532,16 +533,27 @@ mod tests {
         let target = r#"{"type":"struct","schema-id":0,"fields":[
             {"id":1,"name":"id","required":false,"type":"long"}]}"#;
         let floats = |values: Vec<f64>| Arc::new(Float64Array::from(values)) as ArrayRef;
-        let decimals = |values: Vec<i128>| {
-            let decimals = Decimal128Array::from(values).with_precision_and_scale(10, 2);
-            Arc::new(decimals.unwrap()) as ArrayRef
+        let decimals = |scale, value: i128| {
+            let decimals = Decimal128Array::from(vec![7 * 10_i128.pow(scale), value]);
+            Arc::new(decimals.with_precision_and_scale(38, scale as i8).unwrap()) as ArrayRef
         };
+        let encoded = |value: f64| {
+            let encoded = DataType::Dictionary(DataType::Int32.into(), DataType::Float64.into());
+            cast(&floats(vec![7.0, value]), &encoded).unwrap()
+        };
+        let one = 10_i128.pow(18);
         for (column, fits) in [
             (floats(vec![7.0, -0.0]), true),
             (floats(vec![7.0, 1.5]), false),
             (floats(vec![9_007_199_254_740_992.0]), false),
-            (decimals(vec![700, 200]), true),
-            (decimals(vec![700, 150]), false),
+            (decimals(2, 200), true),
+            (decimals(2, 150), false),
+            // A float would round the first one to 1 and give the second one a fraction.
+            (decimals(18, one - 1), false),
+            (decimals(18, 3001 * one), true),
+            (decimals(2, 9_007_199_254_740_993 * 100), true),
+            (encoded(2.0), true),
+            (encoded(1.5), false),
         ] {
             let read = format!("{column:?}");
             let batch = RecordBatch::try_from_iter([("id", column)]).unwrap();
