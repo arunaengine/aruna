@@ -38,6 +38,8 @@ use aruna_storage::storage::memory::MemoryStorage;
 use commonstorage::{Database, KeyspaceOptions, OpenOptions};
 use std::collections::BTreeSet;
 
+#[path = "node_tests.rs"]
+mod nodes;
 
 /// What every node has to hold in the same form after all announcements.
 const AGREED_SPACES: [&str; 10] = [
