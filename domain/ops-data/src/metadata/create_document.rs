@@ -131,6 +131,8 @@ pub struct CreateDocumentOperation {
     /// Set when a non-holder forwarded this create; the id was already minted at
     /// the origin with the blind-hash bucket, so this node keeps it unchanged.
     pub forwarded: bool,
+    /// Set for a caller that asks again itself when a busy node refuses the create.
+    pub refusable: bool,
     /// Set on a rerun after a lost conflict: it goes straight to the commit, whose fence read
     /// finds a concurrent identical create.
     conflict_recheck: bool,
@@ -196,6 +198,7 @@ impl CreateDocumentOperation {
             config,
             skip_existing_check: false,
             forwarded: false,
+            refusable: false,
             conflict_recheck: false,
             stage: CreateStage::Validate,
             route_profile_status,
@@ -238,6 +241,7 @@ impl CreateDocumentOperation {
             config: self.config.clone(),
             skip_existing_check: self.skip_existing_check,
             forwarded: self.forwarded,
+            refusable: self.refusable,
             conflict_recheck: false,
             stage: CreateStage::Validate,
             route_profile_status: self.route_profile_status.clone(),
@@ -292,6 +296,8 @@ impl CreateDocumentOperation {
                     durability: MetadataRequestDurability::WalAlreadyDurable,
                     deterministic_actor: None,
                 }),
+                forwarded: self.forwarded,
+                refusable: self.refusable,
             }),
             CreateDocumentPayload::RoCrate { jsonld } => {
                 Effect::Metadata(MetadataEffect::ValidateRoCrate {
@@ -302,6 +308,8 @@ impl CreateDocumentOperation {
                         durability: MetadataRequestDurability::WalAlreadyDurable,
                         deterministic_actor: None,
                     },
+                    forwarded: self.forwarded,
+                    refusable: self.refusable,
                 })
             }
         }

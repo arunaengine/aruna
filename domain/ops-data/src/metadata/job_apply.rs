@@ -554,6 +554,9 @@ impl MaterializationJobOperation {
             materialized.raw_revision.as_ref(),
             self.now_ms,
         );
+        // Retried and parked jobs and creates of other nodes say nothing about the pace.
+        let own_create = event.is_create() && self.node.node() == Some(event.node_id);
+        let first_try = self.job.attempts == 0 && self.job.parks == 0;
         let completed = CompletedMaterializationJob {
             job_key,
             document_job_key: Some(self.document_job_key()),
@@ -563,6 +566,7 @@ impl MaterializationJobOperation {
             raw_state_write: Some(materialized.raw_state_write),
             validation_write: materialized.validation_write,
             merge: merges(event),
+            create_ms: (own_create && first_try).then_some(event.occurred_at_ms),
             capture: self.capture.take(),
         };
         let elapsed = self.craqle_elapsed;

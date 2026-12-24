@@ -1571,6 +1571,7 @@ async fn finish_keeps_newer() {
             validation_write: None,
             merge: false,
             capture: None,
+            create_ms: None,
         },
     )];
     let newer_job = MetadataMaterializationRecord {
@@ -1681,6 +1682,7 @@ async fn finish_not_regress() {
                 validation_write: None,
                 merge: false,
                 capture: None,
+                create_ms: None,
             },
         )],
     )
@@ -1770,6 +1772,7 @@ async fn finish_stores_merge() {
             event_id: late_event.event_id,
             jsonld: "{}".to_string(),
         }),
+        create_ms: None,
     };
     finish_completed_jobs(
         &aruna_runner::testing::test_context(storage.clone()),
@@ -1869,6 +1872,7 @@ async fn late_merges_chain() {
                 validation_write: None,
                 merge: true,
                 capture: None,
+                create_ms: None,
             },
         ));
     }
@@ -2056,6 +2060,7 @@ async fn supersedes_prior_rows() {
             validation_write: None,
             merge: false,
             capture: None,
+            create_ms: None,
         }
     };
 
@@ -2380,4 +2385,94 @@ fn waiting_reaches_cap() {
     assert_eq!(waiting_delay_ms(30), 2_000);
     assert_eq!(waiting_delay_ms(31), 300_000);
     assert_eq!(waiting_delay_ms(u32::MAX), 300_000);
+}
+
+/// Whether a second create, right after a first one, has to wait at this node.
+async fn holds_creates(graph: &aruna_rdf_graph::GraphHandle) -> bool {
+    let create = MetadataEffect::ValidateRoCrate {
+        request: aruna_core::metadata::ApplyRoCrateRequest {
+            graph_iri: "https://w3id.org/aruna/paced".to_string(),
+            jsonld: "{}".to_string(),
+            policy: MetadataGraphPolicy {
+                public: true,
+                permission_paths: Vec::new(),
+            },
+            durability: MetadataRequestDurability::WalAlreadyDurable,
+            deterministic_actor: None,
+        },
+        forwarded: false,
+        refusable: false,
+    };
+    tokio::time::pause();
+    graph.run(create.clone()).await;
+    let start = tokio::time::Instant::now();
+    graph.run(create).await;
+    let waited = start.elapsed();
+    tokio::time::resume();
+    waited > Duration::ZERO
+}
+
+#[tokio::test]
+async fn only_built_counts() {
+    // Every event is from 1970, so each one that counts holds the creates of this node back.
+    let temp = tempfile::tempdir().unwrap();
+    let graph = aruna_rdf_graph::GraphHandle::open(
+        temp.path(),
+        node(1),
+        None,
+        None,
+        aruna_rdf_graph::GraphOptions::default(),
+    )
+    .unwrap();
+    let storage = MemoryStorage::open();
+    let mut context = context(&storage);
+    context.graph_handle = Some(graph.clone());
+    let local = GitNode {
+        ids: Some((node(1), RealmId::from_bytes([7u8; 32]))),
+        ..GitNode::default()
+    };
+    let drain = async |job: MetadataMaterializationRecord, event: Option<&MetadataEventRecord>| {
+        let (document_id, event_id) = (job.document_id, job.event_id);
+        let event = event.map(|event| create_event_entry(event).unwrap());
+        let job = [
+            materialization_job_entry(&job).unwrap(),
+            document_job_entry(&job).unwrap(),
+        ];
+        write_entries(&storage, event.into_iter().chain(job).collect()).await;
+        let batch = MaterializationBatchOperation::new(local.clone(), 1, false);
+        drive(batch, &context).await.unwrap();
+        let left = read_document_job(&storage, document_id, event_id).await;
+        assert_eq!(left.unwrap(), None);
+    };
+    let case = |seed: u8| {
+        let (document_id, event_id) = (Ulid::from_bytes([seed; 16]), Ulid::from_parts(3, 1));
+        let event = create_event(document_id, event_id, &format!("case-{seed}"));
+        (MetadataMaterializationRecord::new(&event, 1), event)
+    };
+
+    // Retried after a failure, parked for a while, accepted by another node, and never built.
+    let (mut job, event) = case(1);
+    job.attempts = 1;
+    drain(job, Some(&event)).await;
+    assert!(!holds_creates(&graph).await);
+    let (mut job, event) = case(2);
+    job.parks = 1;
+    drain(job, Some(&event)).await;
+    assert!(!holds_creates(&graph).await);
+    let (job, mut event) = case(3);
+    event.node_id = node(2);
+    drain(job, Some(&event)).await;
+    assert!(!holds_creates(&graph).await);
+    let (job, _) = case(4);
+    drain(job, None).await;
+    assert!(!holds_creates(&graph).await);
+
+    let (job, event) = case(5);
+    drain(job, Some(&event)).await;
+    assert!(holds_creates(&graph).await);
+    // The next one in time ends it.
+    let (job, mut event) = case(6);
+    event.occurred_at_ms = unix_timestamp_millis();
+    drain(job, Some(&event)).await;
+    assert!(!holds_creates(&graph).await);
 }

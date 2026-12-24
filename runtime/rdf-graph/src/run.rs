@@ -48,6 +48,23 @@ impl GraphHandle {
         if let MetadataEffect::StoreRegistry { records, .. } = &effect {
             self.warn_unprojected(records).await;
         }
+        if let MetadataEffect::ValidateCreateCrate {
+            forwarded,
+            refusable,
+            ..
+        }
+        | MetadataEffect::ValidateRoCrate {
+            forwarded,
+            refusable,
+            ..
+        } = &effect
+            && let Err(error) = self.inner.creates.enter(*forwarded, *refusable).await
+        {
+            return MetadataEvent::Error {
+                graph_iri: effect.graph_iri(),
+                error,
+            };
+        }
         let mutates_graph = effect.mutates_graph();
         let event = self.run_store(effect).await;
         if mutates_graph && !matches!(event, MetadataEvent::Error { .. }) {
@@ -285,7 +302,7 @@ fn validate_effect(
     effect: MetadataEffect,
 ) -> Result<MetadataEvent, Box<CraqleError>> {
     match effect {
-        MetadataEffect::ValidateCreateCrate { request } => {
+        MetadataEffect::ValidateCreateCrate { request, .. } => {
             let graph_iri = request.graph_iri.clone();
             let call_span = debug_span!(
                 "metadata.backend.craqle.validate_create_crate",
@@ -315,7 +332,7 @@ fn validate_effect(
             );
             result
         }
-        MetadataEffect::ValidateRoCrate { request } => {
+        MetadataEffect::ValidateRoCrate { request, .. } => {
             let graph_iri = request.graph_iri.clone();
             let policy = request.policy;
             let jsonld = request.jsonld;
@@ -965,6 +982,7 @@ fn handle_effect(inner: Arc<GraphInner>, effect: MetadataEffect) -> MetadataEven
         | MetadataEffect::QueryCacheGet { .. }
         | MetadataEffect::QueryCachePut { .. }
         | MetadataEffect::QueryCacheStamp
+        | MetadataEffect::CreatesBuilt { .. }
         | MetadataEffect::DeletionMark { .. }
         | MetadataEffect::MarkDeletion { .. }
         | MetadataEffect::ForgetGraph { .. }

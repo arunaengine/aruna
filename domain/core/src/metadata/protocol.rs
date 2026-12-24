@@ -816,6 +816,8 @@ pub enum MetadataTransportMessage {
     ForwardedValidation {
         violations: Vec<super::MetadataValidationViolation>,
     },
+    /// The holder cannot keep up with new documents and stored nothing of the forwarded create.
+    ForwardedCreateBusy,
 }
 
 /// PKCS8 PEM of the realm signing key; Debug never prints it.
@@ -984,7 +986,8 @@ pub fn metadata_read_error(error: MetadataError) -> MetadataReadError {
         | MetadataError::Storage(_)
         | MetadataError::LocalUnavailable(_)
         | MetadataError::Backend(_)
-        | MetadataError::MissingDependencies(_) => MetadataReadError::Unavailable,
+        | MetadataError::MissingDependencies(_)
+        | MetadataError::NodeBusy => MetadataReadError::Unavailable,
     }
 }
 
@@ -1258,6 +1261,7 @@ pub fn transport_message_kind(message: &MetadataTransportMessage) -> &'static st
             "forwarded_profile_validation"
         }
         MetadataTransportMessage::ForwardedValidation { .. } => "forwarded_validation",
+        MetadataTransportMessage::ForwardedCreateBusy => "forwarded_create_busy",
         MetadataTransportMessage::ForwardValidationStatus { .. } => {
             "forward_profile_validation_status"
         }
