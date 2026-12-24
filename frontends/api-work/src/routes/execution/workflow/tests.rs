@@ -47,6 +47,8 @@ fn scripted(kind: PreflightKind) -> Result<PreflightResult, WorkflowError> {
                     kind: NodeKind::Step,
                     tool: None,
                     version: None,
+                    file: Some("hello.cwl".into()),
+                    line: Some(2),
                 }],
                 edges: vec![GraphEdge {
                     from: "input:message".into(),
@@ -260,6 +262,11 @@ async fn serves_registry() {
         "to": {"node": "echo", "port": ""}})
     );
     assert_eq!(graph["complete"], false);
+    let step = &graph["nodes"][0];
+    assert_eq!(
+        (&step["file"], &step["line"]),
+        (&json!("hello.cwl"), &json!(2))
+    );
     let (_, tools) = node
         .call(&node.owner, "GET", &format!("{version}/tools"), None)
         .await;

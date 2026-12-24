@@ -132,13 +132,13 @@ pub fn lower_composed(text: &str, catalog: &[Value], folder: &Path) -> ComposedL
             .diagnostics
             .push(warning(message, DiagnosticPointer::default()));
     }
-    lowering.graph = graph_of(&workflow);
+    lowering.graph = placed_graph(&workflow, text);
     if let Err(message) = workflow.resolve(&mut library, None) {
         let pointer = pointer_of(text, &message);
         lowering.diagnostics.push(error(message, pointer));
         return lowering;
     }
-    lowering.graph = graph_of(&workflow);
+    lowering.graph = placed_graph(&workflow, text);
     let tools = workflow.used_tools(&library);
     let report = tool_definition::graph::check(&workflow.graph_with(&tools), &tools);
     lowering.check_json = serde_json::to_value(&report).ok();
@@ -426,7 +426,18 @@ fn node(id: &str, label: &str, kind: NodeKind) -> GraphNode {
         kind,
         tool: None,
         version: None,
+        file: None,
+        line: None,
     }
+}
+
+/// The step graph with the line of each step in the composed text.
+fn placed_graph(workflow: &ComposedWorkflow, text: &str) -> WorkflowGraph {
+    let mut graph = graph_of(workflow);
+    for step in (graph.nodes.iter_mut()).filter(|node| node.kind == NodeKind::Step) {
+        step.line = step_line(text, &step.id, None);
+    }
+    graph
 }
 
 /// The line of a step in the `steps` mapping, or of one of its keys, counting from 1.
@@ -448,12 +459,18 @@ pub fn step_line(text: &str, step: &str, key: Option<&str>) -> Option<u32> {
         .iter()
         .position(|line| indent(line) == 0 && opens(line, "steps"))?;
     let mut found = None;
+    let mut step_depth = None;
     for (number, line) in lines.iter().enumerate().skip(steps + 1) {
-        if !line.trim().is_empty() && !line.trim_start().starts_with('#') && indent(line) == 0 {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let current = indent(line);
+        if current == 0 {
             break;
         }
-        if indent(line) > 0 && opens(line, step) {
-            found = Some((number, indent(line)));
+        // A step may hold a key with the name of another step.
+        if current == *step_depth.get_or_insert(current) && opens(line, step) {
+            found = Some((number, current));
             break;
         }
     }

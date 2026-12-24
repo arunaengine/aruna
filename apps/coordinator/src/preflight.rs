@@ -284,6 +284,8 @@ fn step_graph(graph: &ExecutionGraph) -> WorkflowGraph {
                 kind: NodeKind::Step,
                 tool: None,
                 version: None,
+                file: None,
+                line: None,
             })
             .collect(),
         edges: (steps.edges.iter())

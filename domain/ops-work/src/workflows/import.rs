@@ -41,7 +41,7 @@ use aruna_ops_data::s3::object::pages::listing_path;
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_workflow_contract::preflight::{
-    ComposedLowering, Severity, SourceFile, WorkflowSource, check_path,
+    ComposedLowering, NodeKind, Severity, SourceFile, WorkflowGraph, WorkflowSource, check_path,
 };
 use aruna_workflow_contract::{PreflightKind, PreflightResult};
 use serde_json::Value;
@@ -57,6 +57,8 @@ use super::{
 pub const COMPOSED_ENTRY: &str = "workflow.uwe.yaml";
 /// The entry file of a wir document, and of the wir a composed workflow lowers to.
 pub const WIR_ENTRY: &str = "workflow.wir.json";
+/// Where the steps of a workflow lie, by step: the file, and the line where it is known.
+pub type StepPlaces = BTreeMap<String, (String, Option<u32>)>;
 /// Maximum regular files read from a Git repository tree.
 pub(crate) const MAX_GIT_FILES: usize = 1024;
 /// Total deadline for one outbound Git Smart HTTP fetch.
@@ -292,6 +294,43 @@ pub fn support_report(runnable: bool, report: &Value) -> CheckReport {
     }
 }
 
+/// The workflow file of each step, and its line where uwe knows it, from uwe's support report. It
+/// names files from the folder of the entry file; a place that is none of `files` is left out.
+pub fn step_places(report: &Value, files: &[&str], entrypoint: &str) -> StepPlaces {
+    let folder = entrypoint.rsplit_once('/').map(|(folder, _)| folder);
+    let place = |part: &Value| {
+        let mut location = part["location"].as_str()?.splitn(3, ':');
+        let name = location.next()?;
+        let file = folder.map_or(name.to_owned(), |folder| format!("{folder}/{name}"));
+        let line = location.next().and_then(|line| line.parse().ok());
+        let step = part["name"].as_str()?.to_owned();
+        (files.contains(&file.as_str())).then_some((step, (file, line)))
+    };
+    let parts = report["parts"].as_array();
+    parts.into_iter().flatten().filter_map(place).collect()
+}
+
+/// Names the file and line of the steps that `places` knows.
+pub fn place_steps(graph: &mut WorkflowGraph, places: &StepPlaces) {
+    for node in &mut graph.nodes {
+        if let Some((file, line)) = places.get(&node.id) {
+            (node.file, node.line) = (Some(file.clone()), *line);
+        }
+    }
+}
+
+/// The step graph of a composed text, whose steps all lie in the composed file.
+pub fn composed_graph(mut graph: WorkflowGraph) -> GraphView {
+    let steps = (graph.nodes.iter_mut()).filter(|node| node.kind == NodeKind::Step);
+    for step in steps {
+        step.file = Some(COMPOSED_ENTRY.into());
+    }
+    GraphView {
+        graph,
+        complete: true,
+    }
+}
+
 /// The check report of a composed lowering: it passes when it lowered without errors.
 pub fn lowering_report(lowering: &ComposedLowering) -> CheckReport {
     let errors = (lowering.diagnostics.iter()).any(|found| found.severity == Severity::Error);
@@ -349,6 +388,7 @@ pub struct PrepareVersionOperation {
     prepared: Prepared,
     report: CheckReport,
     graph: Option<GraphView>,
+    places: StepPlaces,
     schema: Option<Value>,
     unpinned: Vec<String>,
     stage: PrepareStage,
@@ -410,10 +450,7 @@ impl Operation for PrepareVersionOperation {
                     _ => return Err(super::unexpected("PreflightResult::LowerComposed")),
                 };
                 self.report = lowering_report(&lowering);
-                self.graph = Some(GraphView {
-                    graph: lowering.graph.clone(),
-                    complete: true,
-                });
+                self.graph = Some(composed_graph(lowering.graph.clone()));
                 let Some(wir) = lowering.wir_json else {
                     return self.finish();
                 };
@@ -439,13 +476,20 @@ impl Operation for PrepareVersionOperation {
                 self.prepared.language = self.prepared.language.or(detected);
                 self.unpinned = images;
                 let entrypoint = self.prepared.entrypoint.clone();
+                let files = self.prepared.files.iter();
+                let files: Vec<&str> = files.map(|file| file.path.as_str()).collect();
+                self.places = step_places(&report_json, &files, &entrypoint);
                 self.inspect(self.prepared.language, &entrypoint)
             }
             PrepareStage::Inspect => {
                 match preflight_answer(result)? {
-                    Ok(PreflightResult::Inspect { form_json, graph }) => {
+                    Ok(PreflightResult::Inspect {
+                        form_json,
+                        mut graph,
+                    }) => {
                         self.schema = Some(form_json["schema"].clone());
                         if self.graph.is_none() {
+                            place_steps(&mut graph, &self.places);
                             self.graph = Some(GraphView {
                                 graph,
                                 complete: false,
@@ -506,6 +550,7 @@ impl PrepareVersionOperation {
             },
             report: CheckReport::default(),
             graph: None,
+            places: StepPlaces::new(),
             schema: None,
             unpinned: Vec::new(),
             stage: PrepareStage::Check,
