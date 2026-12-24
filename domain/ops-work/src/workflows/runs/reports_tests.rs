@@ -20,6 +20,7 @@ use aruna_workflow_contract::{PreflightKind, PreflightResult};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+use super::super::events::time_text;
 use super::super::log::AppendLogOperation;
 use super::super::provenance::{
     PROCESS_PROFILE, PROVENANCE_PROFILE, RunCrateOperation, WORKFLOW_PROFILE,
@@ -623,6 +624,48 @@ async fn builds_missing_crate() {
     );
     let action = by_id(&built, &action_id(run.run_id));
     assert_eq!(action["identifier"], run.run_id.to_string());
+}
+
+// uwe dates the run, its own part in it and a cached task when it reads the run log, long after
+// the run. The crate gives their recorded times, and keeps uwe's times of a task that ran.
+#[test]
+fn crate_keeps_times() {
+    let mut record = super::super::tests::sample_run();
+    record.started_at_ms = Some(record.created_at_ms + 1000);
+    record.finished_at_ms = Some(record.created_at_ms + 5000);
+    let run = record.run_id;
+    let late = "2030-01-01T00:00:00+00:00";
+    let action = |id: String, kind: &str| json!({"@id": id, "@type": kind, "startTime": late, "endTime": late});
+    let mut engine = action(format!("#engine/{run}"), "OrganizeAction");
+    engine["result"] = json!({"@id": format!("#run/{run}")});
+    let uwe = json!({"@graph": [
+        action(format!("#run/{run}"), "CreateAction"),
+        engine,
+        action("#task/1".into(), "CreateAction"),
+        action("#task/2".into(), "CreateAction")
+    ]});
+    let at = |after: u64| json!(time_text(record.created_at_ms + after));
+    let LiveWorkflowEvent::TaskChanged(change) = task(TaskState::Finished, Some(0)) else {
+        panic!("a task change");
+    };
+    let ran = super::super::run::changed_task(run, &change);
+    let cached = WorkflowTaskRecord {
+        task_id: 2,
+        cached: true,
+        started_at_ms: Some(record.created_at_ms + 2000),
+        finished_at_ms: Some(record.created_at_ms + 2000),
+        ..ran.clone()
+    };
+    let merged = crate_json(&record, &[ran, cached], Some(uwe));
+    let times = |id: &str| {
+        let entity = by_id(&merged, id);
+        [entity["startTime"].clone(), entity["endTime"].clone()]
+    };
+    for id in [action_id(run), format!("#engine/{run}")] {
+        assert_eq!(times(&id), [at(1000), at(5000)], "{id}");
+    }
+    assert_eq!(times("#task/1"), [json!(late), json!(late)]);
+    assert_eq!(times("#task/2"), [at(2000), at(2000)]);
 }
 
 // A real UWE crate with relative @id tool URLs and URI @id URLs passes the embedded SHACL shapes.
