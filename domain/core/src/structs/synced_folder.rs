@@ -486,6 +486,7 @@ fn decide_two_way(
                     remote_version: remote.version_id,
                     guard: synced.guard(),
                 },
+                (true, true) if same_bytes(local, remote) => SyncAction::AdoptBase,
                 (true, true) => SyncAction::ConflictCopy {
                     remote_version: remote.version_id,
                     upload: true,

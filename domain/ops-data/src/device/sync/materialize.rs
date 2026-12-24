@@ -171,10 +171,14 @@ impl MaterializeEntryOperation {
             local: self.input.local.clone(),
             remote: self.input.remote.clone(),
         };
-        // The owner took a version older than the synced one: the file is then a local change of
-        // the realm's newest version, or the next pass would fetch that one again.
+        // The owner took another version than the realm's newest one: the file is then a local
+        // change of that one, or the next pass would fetch it again. Without a head the ids decide.
+        let (chosen, remote) = (self.input.remote_version, self.input.remote.as_ref());
+        let head = remote.and_then(|side| side.version_id);
         let newer = self.input.synced.clone().filter(|synced| {
-            self.input.audit.is_some() && synced.remote_version_id > self.input.remote_version
+            let version = synced.remote_version_id;
+            let is_newest = head.map_or(version > chosen, |head| version == head);
+            self.input.audit.is_some() && version != chosen && is_newest
         });
         match (outcome, written) {
             (MaterializeOutcome::Written, Some((fingerprint, blake3, size))) => SyncBase {
@@ -420,10 +424,21 @@ mod tests {
         assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(())));
     }
 
-    /// The base row a written file leaves when the device published a newer version before.
-    fn row_after(audit: Option<SyncActionRecord>, newer: &SyncedBytes) -> SyncBase {
+    /// The base row a written file leaves beside a synced version and the realm's newest one.
+    fn row_after(
+        audit: Option<SyncActionRecord>,
+        synced: &SyncedBytes,
+        head: Option<Ulid>,
+    ) -> SyncBase {
         let mut materialize = materialize();
-        materialize.input.synced = Some(newer.clone());
+        materialize.input.synced = Some(synced.clone());
+        materialize.input.remote = head.map(|version_id| EntrySide {
+            size: 4,
+            modified_at_ms: None,
+            fingerprint: None,
+            blake3: None,
+            version_id: Some(version_id),
+        });
         materialize.input.audit = audit;
         let written = Event::LocalFile(LocalFileEvent::Written {
             fingerprint: "5-2".to_string(),
@@ -434,17 +449,17 @@ mod tests {
         SyncBase::from_bytes(&commit.writes[0].2).unwrap()
     }
 
-    // An older version the owner chose is a local change of the newest one, so the next pass
-    // publishes it. An automatic download of a version makes that version the synced one.
-    #[test]
-    fn older_choice_published() {
-        let newer = SyncedBytes {
+    fn synced(version: u8) -> SyncedBytes {
+        SyncedBytes {
             fingerprint: "4-1".to_string(),
             blake3: [4; 32],
             size: 4,
-            remote_version_id: Ulid::from_bytes([10; 16]),
-        };
-        let action = SyncActionRecord {
+            remote_version_id: Ulid::from_bytes([version; 16]),
+        }
+    }
+
+    fn action() -> SyncActionRecord {
+        SyncActionRecord {
             action_id: Ulid::from_bytes([1; 16]),
             folder_id: folder().folder_id,
             kind: ActionKind::Replace,
@@ -456,14 +471,37 @@ mod tests {
             outcome: ActionOutcome::Applied,
             trashed_to: None,
             entries: 1,
-        };
-        let chosen = row_after(Some(action), &newer);
+        }
+    }
+
+    // An older version the owner chose is a local change of the newest one, so the next pass
+    // publishes it. An automatic download of a version makes that version the synced one.
+    #[test]
+    fn older_choice_published() {
+        let newer = synced(10);
+        let chosen = row_after(Some(action()), &newer, None);
         assert_eq!(chosen.entry, EntryState::LocalChanged);
         assert_eq!(chosen.synced.as_ref(), Some(&newer));
-        let fetched = row_after(None, &newer);
+        let fetched = row_after(None, &newer, None);
         assert_eq!(fetched.entry, EntryState::InSync);
         let version = fetched.synced.map(|synced| synced.remote_version_id);
         assert_eq!(version, Some(Ulid::from_bytes([9; 16])));
+    }
+
+    // A slow upload may publish an older id after the chosen version. The realm's newest version
+    // decides then, whatever the order of the ids.
+    #[test]
+    fn choice_survives_retry() {
+        let published = synced(8);
+        let head = Some(published.remote_version_id);
+        let chosen = row_after(Some(action()), &published, head);
+        assert_eq!(chosen.entry, EntryState::LocalChanged);
+        assert_eq!(chosen.synced, Some(published));
+        let newest = Ulid::from_bytes([9; 16]);
+        let current = row_after(Some(action()), &synced(10), Some(newest));
+        assert_eq!(current.entry, EntryState::InSync);
+        let version = current.synced.map(|synced| synced.remote_version_id);
+        assert_eq!(version, Some(newest));
     }
 
     // A failed commit fails the materialization instead of reporting the outcome.
