@@ -272,7 +272,8 @@ impl PublishUsageOperation {
             // Steady-state publishers must not mint the shared node-usage
             // genesis; bootstrap/placement-origin paths do that authoritatively.
             allow_genesis: false,
-        });
+        })
+        .strict();
         Ok(Next::Call(IoCall::child(replicate)))
     }
 

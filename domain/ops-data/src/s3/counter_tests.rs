@@ -21,6 +21,7 @@ use aruna_core::structs::execution::source_connector::SourceConnectorKind;
 use aruna_core::structs::execution::staging::{
     PortableSourceDescriptor, StagingStrategy, VersionSourceBinding,
 };
+use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::storage::blob::{
     BackendRef, BlobHeadKey, BucketInfo, CurrentVersionPointer,
 };
@@ -35,6 +36,7 @@ use aruna_core::structs::storage::usage::{BucketCounters, global_shard_index};
 use aruna_core::structs::storage::usage::{
     SUMMARY_GLOBAL_KEY, global_shard_keys, usage_global_key, usage_snapshot_key, usage_summary_key,
 };
+use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::memory_context;
 use std::time::SystemTime;
@@ -1649,6 +1651,34 @@ async fn failure_preserves_markers() {
             .await
             .is_some()
     );
+}
+
+// A snapshot without a place to go to is not announced, so its marker keeps asking for it.
+#[tokio::test]
+async fn unplaced_keeps_marker() {
+    let ctx = memory_context();
+    let (node_id, realm_id, group_id) = (node(1), RealmId([9; 32]), Ulid::from_bytes([5; 16]));
+    write_counters(&ctx, usage_group_key(group_id), logical(7)).await;
+    write_node_stat(&ctx, dirty_group_key(group_id), vec![1]).await;
+    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    config.seed_default_placement();
+    // A candidate map that no bucket uses yet.
+    config.candidate_maps.push(config.freeze_map(1));
+    let actor = Actor {
+        node_id,
+        user_id: UserId::nil(realm_id),
+        realm_id,
+    };
+    let (key, row) = (
+        realm_id.as_bytes().to_vec(),
+        config.to_bytes(&actor).unwrap(),
+    );
+    write_stat(&ctx, aruna_core::keyspaces::REALM_CONFIG_KEYSPACE, key, row).await;
+
+    let published = publish_usage_snapshots(&ctx, node_id, realm_id, false).await;
+    assert!(published.is_err(), "announced nothing: {published:?}");
+    let marker = read_node_stat(&ctx, dirty_group_key(group_id)).await;
+    assert_eq!(marker, Some(vec![1]));
 }
 
 #[tokio::test]
