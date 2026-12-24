@@ -303,3 +303,297 @@ fn names_each_damage() {
         assert!(found.to_string().contains("\nNO: "), "{found}");
     }
 }
+
+#[test]
+fn tells_lost_files() {
+    let node = Checked::new(named_kind(), 1);
+    let rows = node_rows(&node.old.from);
+    let copies = rows
+        .iter()
+        .filter(|((space, _), _)| space == names::BLOB_LOCATIONS_KEYSPACE);
+    let copies: Vec<BackendLocation> = copies.map(|(_, value)| decode(value).unwrap()).collect();
+    let path = |copy: &BackendLocation| node.files().join(copy.get_storage_path().unwrap());
+    let mut filled = copies.iter().filter(|copy| copy.stored_size() > 1);
+    let (gone, cut) = (filled.next().unwrap(), filled.next().unwrap());
+    std::fs::remove_file(path(gone)).unwrap();
+    File::create(path(cut)).unwrap().set_len(1).unwrap();
+
+    let told = |request| {
+        let mut numbers = BTreeMap::<String, u64>::new();
+        for found in Check::read(request).unwrap().findings() {
+            *numbers.entry(found.what).or_default() += found.number;
+        }
+        numbers
+    };
+    let request = node.request(&node.old.from);
+    let found = told(request.clone());
+    assert_eq!(found[NO_FILE], 1);
+    assert_eq!(found["stored copies whose file has another size"], 1);
+    assert!(found["versions whose file is gone or damaged"] >= 2);
+
+    // The files hold zeros, so that no other copy has its content.
+    let hashed = told(CheckRequest {
+        hash_files: true,
+        ..request.clone()
+    });
+    assert!(hashed["stored copies whose file has another content"] > 1);
+
+    let moved = told(CheckRequest {
+        files_at: Some(node.dir.path().join("elsewhere")),
+        ..request
+    });
+    assert_eq!(moved[NO_FOLDER], copies.len() as u64);
+}
+
+/// Every file below `folder` with its content and the time of its last change.
+fn all_files(folder: &Path) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
+    let mut files = BTreeMap::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(all_files(&path));
+        } else {
+            let changed = path.metadata().unwrap().modified().unwrap();
+            files.insert(path.clone(), (std::fs::read(&path).unwrap(), changed));
+        }
+    }
+    files
+}
+
+#[test]
+fn leaves_node_alone() {
+    for kind in built_kinds() {
+        let node = Checked::new(kind, 1);
+        let new = node.dir.path().join("new");
+        write_rows(&new, &node.new_rows());
+        let rows = |folder: &Path| {
+            let stores = ["", "document-sync", "craqle/store"].map(|store| folder.join(store));
+            let stores = stores.into_iter().filter(|store| store.exists());
+            stores.map(|store| node_rows(&store)).collect::<Vec<_>>()
+        };
+        for folder in [&node.old.from, &new] {
+            let (rows_before, before) = (rows(folder), all_files(folder));
+            node.check(folder, "result.json");
+            // Fjall finishes at each opening what the last stop left open, which changes no row.
+            if kind != DatabaseKind::Fjall {
+                assert!(all_files(folder) == before, "{kind:?} changed its files");
+            }
+            assert!(rows(folder) == rows_before, "{kind:?} changed its rows");
+
+            let inside = CheckRequest {
+                output: Some(folder.join("result.json")),
+                ..node.request(folder)
+            };
+            let error = write_result(inside).unwrap_err().to_string();
+            assert!(error.contains("lies inside"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn refuses_running_node() {
+    for kind in built_kinds() {
+        let node = Checked::new(kind, 1);
+        for folder in ["", "document-sync", "craqle/store"] {
+            let running = open_database(node.old.from.join(folder));
+            let error = Check::read(node.request(&node.old.from)).err().unwrap();
+            assert!(error.to_string().contains("is in use"), "{error}");
+            drop(running);
+        }
+    }
+}
+
+#[test]
+fn refuses_unknown_data() {
+    let node = Checked::new(named_kind(), 1);
+    let main = open_database(&node.old.from);
+    drop(main.keyspace("later", KeyspaceOptions::default()).unwrap());
+    insert(&main, names::USER_KEYSPACE, b"odd", b"");
+    insert(&main, names::EVENT_LOG_KEYSPACE, &[0; 32], b"odd");
+    drop(main);
+
+    let error = Check::read(node.request(&node.old.from)).err().unwrap();
+
+    let error = error.to_string();
+    for text in [
+        "does not know the keyspace later",
+        "1 rows of the keyspace users",
+        "1 rows of the keyspace metadata_event_log",
+    ] {
+        assert!(error.contains(text), "{error}");
+    }
+}
+
+#[test]
+fn enters_unlisted_documents() {
+    let node = Checked::new(named_kind(), 1);
+    let whole = node.check(&node.old.from, "whole.json");
+    let rows = node_rows(&node.old.from);
+    let entries = (rows.iter()).filter(|((space, _), _)| space == names::SHARD_MANIFEST_KEYSPACE);
+    let entries = entries.map(|((_, key), value)| (key, decode::<ShardManifestEntry>(value)));
+    let entries: Vec<_> = entries.map(|(key, entry)| (key, entry.unwrap())).collect();
+    let is_live = |entry: &ShardManifestEntry| match entry.target {
+        DocumentTarget::MetadataDocumentLifecycle { document_id } => {
+            let key = metadata_document_key(document_id).to_vec();
+            rows.contains_key(&(names::DOCUMENT_INDEX_KEYSPACE.to_string(), key))
+        }
+        _ => false,
+    };
+    let (document, _) = entries.iter().find(|(_, entry)| is_live(entry)).unwrap();
+    let is_save =
+        |entry: &ShardManifestEntry| matches!(entry.target, DocumentTarget::VaultRevision { .. });
+    let (_, save) = entries.iter().find(|(_, entry)| is_save(entry)).unwrap();
+    // A save that a later one replaced, of which only its entry is left.
+    let mut replaced = save.clone();
+    if let DocumentTarget::VaultRevision { revision_id, .. } = &mut replaced.target {
+        *revision_id = Ulid::from_bytes([1; 16]);
+    }
+    let placement = |key: &[u8]| PlacementRef {
+        strategy_id: Ulid::from_bytes(*key.first_chunk().unwrap()),
+        shard: u32::from_be_bytes(*key[24..].first_chunk().unwrap()),
+    };
+    let (save, _) = entries.iter().find(|(_, entry)| is_save(entry)).unwrap();
+    let main = open_database(&node.old.from);
+    let manifest = main.keyspace(names::SHARD_MANIFEST_KEYSPACE, KeyspaceOptions::default());
+    manifest.unwrap().remove(document.as_slice()).unwrap();
+    insert(
+        &main,
+        names::SHARD_MANIFEST_KEYSPACE,
+        &shard_manifest_key(&placement(save), &replaced.target),
+        &encoded(&replaced).unwrap(),
+    );
+    let gone = replaced.target.storage_key();
+    insert(&main, names::VAULT_RETIRED_KEYSPACE, &gone, b"");
+    drop(main);
+
+    let same = |path: &Path| {
+        let text = std::fs::read_to_string(path).unwrap();
+        let lines = text.lines().filter(|line| line.starts_with("{\"entry\""));
+        let lines = lines.filter(|line| !line.contains("vault_retired"));
+        lines.map(String::from).collect::<Vec<_>>()
+    };
+    let after = node.check(&node.old.from, "after.json");
+    assert_eq!(same(&after), same(&whole));
+
+    // A migrated node has to list the document.
+    let mut rows = node.new_rows();
+    rows.remove(&(
+        names::SHARD_MANIFEST_KEYSPACE.to_string(),
+        document.to_vec(),
+    ));
+    let new = node.dir.path().join("new");
+    write_rows(&new, &rows);
+    let found = Check::read(node.request(&new)).unwrap().findings();
+    let mut lost = found.iter().filter(|found| found.weight == Weight::Lost);
+    assert!(lost.any(|found| found.what == "documents that their shard does not list"));
+}
+
+#[test]
+fn names_undefined_administrators() {
+    let node = Checked::new(named_kind(), 1);
+    let undefined = |folder: &Path| {
+        let mut found = Check::read(node.request(folder)).unwrap().findings();
+        found.retain(|found| found.what == NO_DEFINITION);
+        found
+    };
+    assert!(undefined(&node.old.from).is_empty());
+
+    // An old state may know the administrator roles of a group and of the realm only by their ids.
+    let rows = node_rows(&node.old.from);
+    let main = open_database(&node.old.from);
+    let mut expected = Vec::new();
+    let documents = rows
+        .iter()
+        .filter(|((space, _), _)| space == names::AUTH_KEYSPACE);
+    let (mut groups, realms): (Vec<_>, Vec<_>) =
+        documents.partition(|((_, key), _)| key.len() == 16);
+    groups.truncate(1);
+    for ((_, key), value) in groups.into_iter().chain(realms) {
+        let (target, roles, of) = match <[u8; 16]>::try_from(key.as_slice()) {
+            Ok(group) => {
+                let group_id = Ulid::from_bytes(group);
+                let rights: GroupAuthorizationDocument = decode(value).unwrap();
+                let target = AdminDocumentTarget::Group { group_id };
+                (target, rights.roles, format!("(admin) of group {group_id}"))
+            }
+            Err(_) => {
+                let rights: RealmAuthorizationDocument = decode(value).unwrap();
+                let realm_id = rights.realm_id;
+                let target = AdminDocumentTarget::Realm { realm_id };
+                (
+                    target,
+                    rights.roles,
+                    "(realm_admin) of the realm".to_string(),
+                )
+            }
+        };
+        let key = reducer_state_key(&target);
+        let state = &rows[&(names::DOCUMENT_STATE_KEYSPACE.to_string(), key.to_vec())];
+        let mut state: AdminDocumentState = decode(state).unwrap();
+        let mut roles = roles.values();
+        let role = roles.find(|role| role.name.ends_with("admin")).unwrap();
+        let version = (state.user_subject_ids.iter_mut())
+            .find(|(path, _)| path.ends_with(&format!(".roles.{}", role.role_id)));
+        version.unwrap().1.value = Some(role.role_id.to_string());
+        let state = postcard::to_allocvec(&state).unwrap();
+        insert(&main, names::DOCUMENT_STATE_KEYSPACE, &key, &state);
+        expected.push(format!("role {} {of}", role.role_id));
+    }
+    drop(main);
+    let new = node.dir.path().join("new");
+    write_rows(&new, &node.new_rows());
+
+    for (folder, weight) in [(&node.old.from, Weight::Left), (&new, Weight::Lost)] {
+        let found = undefined(folder);
+        assert_eq!(
+            (found.len(), found[0].weight, found[0].number),
+            (1, weight, 2)
+        );
+        assert_eq!(found[0].first, expected.join(", "));
+    }
+    let files = [
+        node.check(&node.old.from, "before.json"),
+        node.check(&new, "after.json"),
+    ];
+    let found = Comparison::read(&files).unwrap();
+    let text = format!(
+        "after, this node: 2 {NO_DEFINITION}: {}",
+        expected.join(", ")
+    );
+    assert_eq!(found.differences, [text]);
+}
+
+#[test]
+fn names_open_changes() {
+    let node = Checked::new(named_kind(), 1);
+    let open = || {
+        let mut found = Check::read(node.request(&node.old.from))
+            .unwrap()
+            .findings();
+        found.retain(|found| found.what == OPEN_CHANGES);
+        found
+    };
+    assert!(open().is_empty(), "the old realm had finished its changes");
+
+    let rows = node_rows(&node.old.from);
+    let mut configs = rows
+        .iter()
+        .filter(|((space, _), _)| space == names::REALM_CONFIG_KEYSPACE);
+    let ((_, key), value) = configs.next().unwrap();
+    let mut config: RealmConfigDocument = decode(value).unwrap();
+    let change = config.placement_transitions.first_mut().unwrap();
+    (change.status, change.completed) = (TransitionStatus::Active, Vec::new());
+    let change = change.plan.transition_id.to_string();
+    let main = open_database(&node.old.from);
+    insert(
+        &main,
+        names::REALM_CONFIG_KEYSPACE,
+        key,
+        &encoded(&config).unwrap(),
+    );
+    drop(main);
+
+    let found = open();
+    assert_eq!((found[0].weight, found[0].number), (Weight::Lost, 1));
+    assert_eq!(found[0].first, change);
+}
