@@ -2,6 +2,11 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+#![expect(
+    clippy::large_unopt_stack_frames,
+    reason = "the derive builds all commands in one function, which runs once"
+)]
+
 use clap::{Parser, Subcommand, ValueEnum};
 use commonstorage::DatabaseKind;
 use std::path::PathBuf;
