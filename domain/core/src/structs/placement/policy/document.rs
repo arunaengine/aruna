@@ -179,7 +179,7 @@ pub fn policy_authority_path(realm_id: RealmId, owner_group_id: Option<GroupId>)
     }
 }
 
-/// Publication requires a permitted origin node and current write authority for the owned path.
+/// First acceptance needs a permitted origin node and current write authority for the owned path.
 /// Relays and holders cannot substitute authority; missing group authorization fails closed.
 pub fn verify_policy_authority(
     document: &PlacementPolicyDocument,
@@ -288,9 +288,8 @@ impl PlacementPolicyDocument {
         Ok(self.verified()?.policy_ref())
     }
 
-    /// Signature check alone: the publication binds this realm and definition.
-    /// Membership and realm-admin authority need a realm view and live in
-    /// [`verify_policy_authority`].
+    /// Signature check alone: the publication binds this realm and definition. It is enough for a
+    /// rule this node accepted before; a first acceptance also needs [`verify_policy_authority`].
     pub fn verify_publication(&self) -> Result<(), PolicyAuthorityError> {
         self.publication.verify(self.realm_id, self.policy_ref()?)
     }

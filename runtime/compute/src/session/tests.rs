@@ -329,6 +329,52 @@ async fn submit_resets_idle() {
     assert!(session.lock().idle_deadline > before);
 }
 
+/// Reports the kernel's state and the state of one cell, as the helper does.
+fn report_work(session: &Session, kernel: &str, cell: &str) {
+    session.apply(HelperEvent::Kernel {
+        state: kernel.to_string(),
+    });
+    session.apply(HelperEvent::Cell {
+        cell_id: "c1".to_string(),
+        state: cell.to_string(),
+        execution_count: None,
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn running_cell_stays() {
+    // A cell may run longer than the idle wait, which starts in full once the cell ended.
+    let (session, _channel) = ready(60_000);
+    session.submit_cell("c1", "1").expect("submit");
+    report_work(&session, "busy", "running");
+    let running = timeout(Duration::from_secs(100), session.finished()).await;
+    assert!(running.is_err(), "ended while the cell ran: {running:?}");
+
+    report_work(&session, "idle", "done");
+    let stopped = Instant::now();
+    assert_eq!(session.finished().await, EndReason::Idle);
+    assert!(stopped.elapsed() >= Duration::from_secs(60));
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_cell_stays() {
+    let (session, _channel) = ready(60_000);
+    session.submit_cell("c1", "1").expect("submit");
+    let queued = timeout(Duration::from_secs(100), session.finished()).await;
+    assert!(queued.is_err(), "ended with a queued cell: {queued:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn busy_kernel_stays() {
+    // After a node restart the new session knows no cells, only that the kernel computes.
+    let (session, _channel) = ready(60_000);
+    session.apply(HelperEvent::Kernel {
+        state: "busy".to_string(),
+    });
+    let busy = timeout(Duration::from_secs(100), session.finished()).await;
+    assert!(busy.is_err(), "ended while the kernel computed: {busy:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn refuses_escaping_path() {
     // A scratch path stays inside the working directory.
