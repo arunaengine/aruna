@@ -1072,3 +1072,7 @@ fn bucket_from_placement(placement: &PlacementRef) -> Result<BucketId, CreateDoc
 #[cfg(test)]
 #[path = "document_create_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "create_rows_tests.rs"]
+mod row_tests;
