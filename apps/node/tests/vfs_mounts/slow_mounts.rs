@@ -461,6 +461,38 @@ async fn empty_steps(mounts: &Mounts) -> TestResult<()> {
 }
 
 #[tokio::test]
+async fn late_checkpoint_saved() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = late_save_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// An NFS writer stores the edits of a file for good while a save of the same edits is prepared.
+/// The save takes that copy along, so a restart does not keep saved edits as lost ones.
+async fn late_save_steps(mounts: &Mounts) -> TestResult<()> {
+    let slow = SlowCopy::new(mounts).await?;
+    let (smb, scope) = &slow.other;
+    let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    mounts.put("shared.txt", b"first version").await?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let context = mounts.seed.context.clone();
+    let (nfs, caller, object, _) = nfs_writer(mounts, context, &mount, None).await?;
+    smb_edit(smb, scope, "shared.txt", (0, b"EDIT!")).await?;
+    let save = slow.save("shared.txt", b"EDIT! version", None).await?;
+    let stored = nfs.commit(&caller, object, 0, 0).await;
+    stored.map_err(|status| format!("{status:?}"))?;
+    let saving = slow.begin(save).await?;
+    slow.gate.add_permits(1);
+    saving.await??;
+    assert_eq!(mounts.get("shared.txt").await?, b"EDIT! version");
+    let (_, report) = cold_start(mounts, &stage_dir).await?;
+    assert_eq!((report.restored, report.retained), (0, 0), "{report:?}");
+    assert!(slow.settled().await, "the save leaves nothing behind");
+    Ok(())
+}
+
+#[tokio::test]
 async fn save_frees_bucket() -> TestResult<()> {
     let mounts = Mounts::start(false, None).await?;
     let result = save_steps(&mounts).await;

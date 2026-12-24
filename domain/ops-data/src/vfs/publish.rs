@@ -255,6 +255,10 @@ impl VfsPublishOperation {
         let mut keys = vec![VfsKey::Receipt(self.input.attempt_id)];
         if let Some(stage) = &self.input.stage {
             keys.push(stage_key(&scope, stage));
+        } else if let (Some(handle_id), Some(_)) = (self.input.handle_id, self.input.expected_edit)
+        {
+            // An NFS writer may have stored these very edits since the caller looked.
+            keys.push(VfsKey::LiveStage(scope.clone(), handle_id));
         }
         if let Some(handle_id) = self.input.handle_id {
             keys.push(VfsKey::Handle(scope.clone(), handle_id));
@@ -422,12 +426,13 @@ impl VfsPublishOperation {
         if values.len() != keys.len() {
             return Err(VfsError::Conflict);
         }
-        if let Some(stage) = &self.input.stage {
+        if let Some(VfsKey::LiveStage(..) | VfsKey::RetainedStage(..)) = keys.get(1) {
             let current = record_of::<NfsStageRecord>(values.get(1).and_then(Option::as_ref))?;
             // The stage generation this publication streams must still be the live one.
-            if current.as_ref() != Some(stage) {
+            if self.input.stage.is_some() && current != self.input.stage {
                 return Err(VfsError::Conflict);
             }
+            self.input.stage = current;
         }
         if values.first().is_some_and(Option::is_some) {
             return Err(VfsError::Conflict);
