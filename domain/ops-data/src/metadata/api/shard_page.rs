@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoResult, Next};
-use aruna_core::metadata::api::{DocumentNodePage, DocumentPageRequest};
+use aruna_core::metadata::api::{DocumentNodePage, DocumentPageRequest, MetadataListOrder};
 use aruna_core::operation::Operation;
 use aruna_core::placement::cover::ShardSet;
 
@@ -165,7 +165,9 @@ impl Operation for DocumentPageOperation {
     type Error = MetadataApiError;
 
     fn first(&mut self) -> PageTurn {
-        let prefix = self.request.path_prefix.as_ref();
+        // The claims leave out waiting changes, which have their own place in a recent list.
+        let by_id = self.request.order == MetadataListOrder::Created;
+        let prefix = self.request.path_prefix.as_ref().filter(|_| by_id);
         let Some(prefix) = prefix.filter(|prefix| !prefix.trim_matches('/').is_empty()) else {
             return self.step();
         };
@@ -276,7 +278,6 @@ mod call_tests {
     use super::*;
     use crate::metadata::api::access::tests::{access_for, realm};
     use crate::tests::calls::{child, runs_child};
-    use aruna_core::metadata::api::MetadataListOrder;
     use aruna_core::structs::placement::record::PlacementRef;
     use aruna_core::types::GroupId;
 
