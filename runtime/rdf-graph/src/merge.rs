@@ -242,7 +242,7 @@ pub fn join_rows(
             return Err(MergeError::Cancelled);
         }
         for other in index.get(&key(row)).into_iter().flatten() {
-            if joined.len() >= limit {
+            if plan.limit.is_some() && joined.len() >= limit {
                 return Ok(joined);
             }
             pairs += 1;
@@ -259,6 +259,11 @@ pub fn join_rows(
                 .collect();
             if seen.contains(&merged) {
                 continue;
+            }
+            if joined.len() >= limit {
+                return Err(MergeError::Refused(format!(
+                    "the join matches more than {QUERY_MAX_ROWS} rows; add a LIMIT"
+                )));
             }
             let size = serde_json::to_vec(&merged)
                 .map_err(|error| MergeError::Failed(error.to_string()))?

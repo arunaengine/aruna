@@ -102,6 +102,30 @@ fn reapplies_select_limit() {
 }
 
 #[test]
+fn unlimited_merge_refused() {
+    // Each node stays within the row limit and only the merged rows exceed it.
+    let part = |node: &str, rows: usize| {
+        let row = |index| solution_row(&[("s", &format!("<urn:{node}{index}>"))]);
+        MetadataQueryResults::Solutions((0..rows).map(row).collect())
+    };
+    let merged = |extra: usize, limit: Option<usize>| {
+        let parts = vec![part("a", QUERY_MAX_ROWS), part("b", extra)];
+        let merged = aggregate_query_results(parts, MetadataQueryForm::Select, limit)?;
+        let MetadataQueryResults::Solutions(rows) = merged else {
+            panic!("expected solutions");
+        };
+        Ok::<_, MetadataApiError>(rows.len())
+    };
+    assert_eq!(merged(0, None), Ok(QUERY_MAX_ROWS));
+    assert_eq!(merged(1, Some(QUERY_MAX_ROWS)), Ok(QUERY_MAX_ROWS));
+    let refused = merged(1, None);
+    assert!(
+        matches!(refused, Err(MetadataApiError::InvalidQuery(_))),
+        "{refused:?}"
+    );
+}
+
+#[test]
 fn reads_outermost_limit() {
     assert_eq!(
         query_select_limit("SELECT ?s WHERE { ?s ?p ?o } LIMIT 5"),
