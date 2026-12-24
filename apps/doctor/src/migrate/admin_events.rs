@@ -135,19 +135,19 @@ pub(super) enum OldOutboxEvent {
 #[derive(Clone, Debug, Deserialize)]
 pub(super) enum OldDocumentEvent {
     Upsert {
-        event_id: Ulid,
+        _event_id: Ulid,
         target: DocumentTarget,
-        bytes: Vec<u8>,
+        _bytes: Vec<u8>,
         change: DocumentChange,
     },
     AdminOperation {
         target: DocumentTarget,
         event: Box<OldAdminEvent>,
-        placement: PlacementRef,
-        origin_signature: iroh::Signature,
+        _placement: PlacementRef,
+        _origin_signature: iroh::Signature,
     },
     Delete {
-        event_id: Ulid,
+        _event_id: Ulid,
         target: DocumentTarget,
         change: DocumentChange,
     },
