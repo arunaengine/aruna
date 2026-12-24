@@ -1035,6 +1035,10 @@ async fn bystander_writes_forward() -> TestResult<()> {
         })
         .await?;
     }
+    wait_until("delete reaches non-holder", bystander.node_id(), || async {
+        !registry_row_present(bystander, document_id).await
+    })
+    .await?;
 
     realm.shutdown().await;
     Ok(())

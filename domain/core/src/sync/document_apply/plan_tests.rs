@@ -529,14 +529,51 @@ fn removes_deleted_registry() {
     let plan = DeleteRegistryPlan {
         group_id: group_id(),
         document_id: document_id(),
+        change: change(DocumentChangeKind::Delete, placed()),
     };
-    assert!(run(plan.clone(), &nothing()).unchanged());
     let stored = with_row(deleted_document(), registry_row());
     let ran = run(plan, &stored);
     assert_eq!(
         ran.deletes,
         registry_delete_entries(&registry_record(placed()))
     );
+}
+
+// A node that does not store the document gets only the delete of its registry entry.
+#[test]
+fn kept_delete_fences() {
+    let record = registry_record(placed());
+    let delete = |generation| {
+        let mut change = change(DocumentChangeKind::Delete, placed());
+        change.current.generation = generation;
+        DeleteRegistryPlan {
+            group_id: group_id(),
+            document_id: document_id(),
+            change,
+        }
+    };
+    let stored = with_row(nothing(), registry_row());
+    let older = delete(record.updated_at_ms - 1);
+    assert!(run(older, &stored).unchanged());
+
+    let covering = delete(record.updated_at_ms + 1);
+    let mut ran = run(covering, &stored);
+    assert_eq!(ran.deletes, registry_delete_entries(&record));
+    assert_eq!(ran.writes.len(), 1);
+
+    let deleted = with_row(nothing(), ran.writes.remove(0));
+    let upsert = |updated_at_ms| RegistryUpsertPlan {
+        record: MetadataRegistryRecord {
+            updated_at_ms,
+            ..record.clone()
+        },
+        primary_bytes: vec![1],
+    };
+    let late = run(upsert(record.updated_at_ms), &deleted);
+    assert!(late.unchanged());
+    assert_eq!(late.output(), PlacementOutcome::Accepted(()));
+    let newer = run(upsert(record.updated_at_ms + 2), &deleted);
+    assert_eq!(newer.output(), config_missing());
 }
 
 #[test]

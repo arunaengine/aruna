@@ -29,6 +29,7 @@ use aruna_core::effects::{Effect, NetEffect};
 use aruna_core::events::NetEvent;
 use aruna_core::operation::{Operation, SubOperation, TransactionMode};
 use aruna_core::row_plan::{PlanOperation, PlanRows, Planned, RowPlan};
+use aruna_core::storage_entries::lifecycle_revision_change;
 use aruna_core::types::Effects;
 use aruna_core::types::TxnId;
 
@@ -36,6 +37,7 @@ use super::super::{DocumentSyncService, FRAME_LEN_LIMIT, node_to_peer};
 use super::*;
 use crate::document_sync::cursor::applied_cursor_value;
 use crate::error::{NetError, Result};
+use crate::test_support::make_node;
 use ::irokle::Event as _;
 use ::irokle::oplog::Oplog;
 use aruna_core::document::DocumentEvent;
@@ -476,11 +478,12 @@ pub(crate) async fn store_document_lifecycle(
 pub(crate) async fn delete_registry_record(
     storage: &dyn StoragePort,
     group_id: Ulid,
-    document_id: Ulid,
+    delete: &MetadataLifecycleRecord,
 ) -> Result<()> {
     let build = || DeleteRegistryPlan {
         group_id,
-        document_id,
+        document_id: delete.document_id(),
+        change: lifecycle_revision_change(delete, make_node(9), PlacementRef::NIL),
     };
     retry_plan(storage, build).await
 }
