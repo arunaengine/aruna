@@ -20,6 +20,7 @@ use aruna_ops_data::metadata::api::export_types::{ExportMetadataRequest, GetVisi
 use aruna_ops_data::metadata::create_document::mint_local_document;
 use aruna_ops_data::metadata::device::drain::drain_publish_queue;
 use aruna_ops_data::metadata::device::selection::select_document;
+use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_identity::device_node::realm_documents::fetch_realm_documents;
 use aruna_test_harness::metadata::process_materialization_batch;
 use aruna_test_harness::projection::replay_event_log;
@@ -310,6 +311,8 @@ async fn replacement_removes_scaffold() -> TestResult<()> {
     .await?;
 
     // An edit whose answer got lost is sent again, and the holder answers with the change it has.
+    let stored = drive(DocumentRecordOperation::new(document_id), &holder.context).await?;
+    let stored = stored.ok_or("the holder has the document")?.last_event_id;
     let entries = drive(read_publish_entries(), &device.context).await?;
     let sent = entries.into_iter().find_map(|entry| match entry.kind {
         PublishKind::Edit {
@@ -318,12 +321,11 @@ async fn replacement_removes_scaffold() -> TestResult<()> {
         PublishKind::Create => None,
     });
     let sent = sent.ok_or("the device keeps the edit it published")?;
-    let mut events = Vec::new();
     for _ in 0..2 {
         let target = (realm.realm_id, document_id);
         let again = ApplyBatchOperation::new(target, sent.clone(), realm.bearer_token());
-        events.push(drive(again, &device.context).await?.last_event_id);
+        let answered = drive(again, &device.context).await?;
+        assert_eq!(answered.last_event_id, stored);
     }
-    assert_eq!(events[0], events[1]);
     Ok(())
 }
