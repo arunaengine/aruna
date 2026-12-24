@@ -457,22 +457,19 @@ impl ArunaSmbBackend {
         Ok(Some(self.put_config(user, bucket, prepared).await?))
     }
 
-    /// Publishes what `open` wrote into a file that an NFS user still writes without a checkpoint
-    /// of its own, since that user may lose the right to save it later.
+    /// Publishes what `open` wrote into a file that an NFS user still writes, since that user may
+    /// lose the right to save it later.
     async fn save_shared(&self, open: &FileOpen) -> Result<(), BackendError> {
         let found = match open.write && !open.delete_on_close {
             true => self.summary(open).await?,
             false => None,
         };
-        let shared = found.filter(|found| {
+        let shared = found.is_some_and(|found| {
             found.writer_count > 1 && found.handle_id.is_some() && !found.delete_pending
         });
-        let Some(found) = shared else {
-            return Ok(());
-        };
-        match self.live_stage(open, &found).await? {
-            Some(_) => Ok(()),
-            None => self.flush_file(open).await,
+        match shared {
+            true => self.flush_file(open).await,
+            false => Ok(()),
         }
     }
 
