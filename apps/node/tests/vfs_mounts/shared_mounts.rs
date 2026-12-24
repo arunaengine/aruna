@@ -882,6 +882,45 @@ async fn shared_save_steps(mounts: &Mounts, refused: bool) -> TestResult<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn lost_edit_reported() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = lost_edit_steps(&mounts, false).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn last_edit_reported() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = lost_edit_steps(&mounts, true).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// Two NFS mounts share an access key that is revoked while an SMB user edits their file. The
+/// first close then takes the file off its name, so the user learns that the edit is not saved,
+/// also as the `last` writer.
+async fn lost_edit_steps(mounts: &Mounts, last: bool) -> TestResult<()> {
+    mounts.put("shared.txt", b"first version").await?;
+    let context = mounts.seed.context.clone();
+    let mut writers = Vec::new();
+    for data in [Some(&b"saved"[..]), None] {
+        let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+        writers.push(nfs_writer(mounts, context.clone(), &mount, data).await?);
+    }
+    let (smb, scope, _) = other_user(mounts, context).await?;
+    let handle = smb_edit(&smb, &scope, "shared.txt", (6, b"EDIT")).await?;
+    mounts.revoke_key().await?;
+    for (nfs, caller, object, owner) in writers.iter().take(if last { 2 } else { 1 }) {
+        // The answer to a writer without rights does not matter here.
+        let _ = nfs.close(caller, *object, owner).await;
+    }
+    assert!(smb.flush(&scope, handle).await.is_err(), "the flush saves");
+    assert!(smb.close(&scope, handle).await.is_err(), "the close saves");
+    Ok(())
+}
+
 /// The NFS backend, its caller and the open `shared.txt` of a writer, which saves `data`.
 async fn nfs_writer(
     mounts: &Mounts,
