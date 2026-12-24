@@ -8,6 +8,7 @@ use super::cursor::applied_cursor_clock;
 use crate::error::{NetError, Result};
 use ::irokle::{Storage as _, TopicPayload};
 use aruna_core::document::{DocumentBatch, DocumentEvent};
+use aruna_core::document_apply::cursor::OwnMark;
 use aruna_core::types::Value;
 use parking_lot::Mutex;
 use std::collections::BTreeSet;
@@ -50,40 +51,6 @@ pub(in crate::document_sync) fn note_row((op_id, position): (::irokle::OpId, u32
 fn read_note(value: &[u8]) -> Option<(::irokle::OpId, u32)> {
     let (op_id, position) = value.split_last_chunk::<4>()?;
     Some((stored_id(op_id)?, u32::from_be_bytes(*position)))
-}
-
-/// What a topic holds of this node: the last own op whose documents have notes, and the sequence up
-/// to which own events applied before they were published. Only publishes write it, so they never
-/// meet a pass at the cursor of the topic.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::document_sync) struct OwnMark {
-    pub(in crate::document_sync) seq: u64,
-    pub(in crate::document_sync) op_id: ::irokle::OpId,
-    pub(in crate::document_sync) applied: u64,
-}
-
-impl OwnMark {
-    pub(in crate::document_sync) fn row(&self) -> Vec<u8> {
-        let mut mark = self.seq.to_be_bytes().to_vec();
-        mark.extend_from_slice(self.op_id.as_bytes());
-        mark.extend_from_slice(&self.applied.to_be_bytes());
-        mark
-    }
-
-    /// A mark without the applied sequence, as earlier versions wrote it, leaves it to the cursor.
-    fn read(value: &[u8]) -> Option<Self> {
-        let (seq, rest) = value.split_first_chunk::<8>()?;
-        let (op_id, applied) = rest.split_first_chunk::<32>()?;
-        let applied = match applied.is_empty() {
-            true => 0,
-            false => u64::from_be_bytes(applied.try_into().ok()?),
-        };
-        Some(Self {
-            seq: u64::from_be_bytes(*seq),
-            op_id: ::irokle::OpId::from_bytes(*op_id),
-            applied,
-        })
-    }
 }
 
 impl DocumentSyncService {

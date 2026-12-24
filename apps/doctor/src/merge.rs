@@ -9,8 +9,9 @@ use crate::copy::KeyspaceCopy;
 use crate::error::CliError;
 use crate::repair::cursor_repair::applied_dots;
 use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
+use crate::repair::topic_rows::PUBLISHED_KEYSPACE;
 use crate::storage::unix_now;
-use aruna_core::document_apply::cursor::AppliedCursor;
+use aruna_core::document_apply::cursor::{AppliedCursor, OwnMark};
 use aruna_core::keyspaces::{
     APPLIED_OPS_KEYSPACE, APPLIED_SYNC_KEYSPACE, GRAPH_SPACE_PREFIX, MATERIALIZATION_JOB_KEYSPACE,
     MATERIALIZATION_STATUS_KEYSPACE, METADATA_ACTOR_KEYSPACE, NODE_STATE_KEYSPACE,
@@ -25,7 +26,7 @@ use commonstorage::migrate::KeyspaceRows;
 use commonstorage::{Database, DatabaseKind, Durability, KeyspaceOptions, OpenOptions, Readable};
 use craqle::GraphId;
 use irokle::storage::StoragePressure;
-use irokle::{DatabaseStorage, Storage, TopicId};
+use irokle::{DatabaseStorage, PeerId, Storage, TopicId, actor_id_for};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
@@ -417,13 +418,21 @@ fn check_state(main: &Database) -> Result<MergeChecks, BackupError> {
         pressure,
     )
     .map_err(std::io::Error::other)?;
+    let own = PeerId::from_bytes(node_id(main)?);
+    let marks = main.existing_keyspace(&format!("{SYNC_SPACE_PREFIX}{PUBLISHED_KEYSPACE}"))?;
     each_row(main, APPLIED_OPS_KEYSPACE, |key, value| {
         let topic = key.strip_prefix(CURSOR_PREFIX);
         let Some(topic) = topic.and_then(|topic| <[u8; 32]>::try_from(topic).ok()) else {
             return Ok(());
         };
-        let cursor: AppliedCursor = decode(APPLIED_OPS_KEYSPACE, value)?;
-        let view = sync.topic_view(&TopicId::from_bytes(topic), None);
+        let mut cursor: AppliedCursor = decode(APPLIED_OPS_KEYSPACE, value)?;
+        let mark = marks.as_ref().map(|marks| marks.get(topic)).transpose()?;
+        let topic = TopicId::from_bytes(topic);
+        // The mark of a topic, not its cursor, holds the own events that applied.
+        if let Some(mark) = mark.flatten().and_then(|row| OwnMark::read(&row)) {
+            cursor.clock.observe(actor_id_for(topic, own), mark.applied);
+        }
+        let view = sync.topic_view(&topic, None);
         checks.cursors += 1;
         match view.map_err(std::io::Error::other)? {
             Some(view) if view.state.genesis == cursor.lineage => {

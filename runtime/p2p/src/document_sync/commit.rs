@@ -13,6 +13,7 @@ use ::irokle::{
     BoundEvent, DatabaseStorage, Op, OpBody, OpId, StagedChange, TopicId, TopicPayload,
 };
 use aruna_core::document::SettledRow;
+use aruna_core::document_apply::cursor::OwnMark;
 use aruna_core::document_apply::topic_cursor_key;
 use aruna_core::effects::StorageEffect;
 use aruna_core::errors::StorageError;
@@ -28,7 +29,7 @@ use tracing::warn;
 
 use super::DocumentSyncService;
 use super::cursor::applied_cursor_clock;
-use super::published::{OwnMark, TAIL_PAGE, note_row};
+use super::published::{TAIL_PAGE, note_row};
 use crate::error::{NetError, Result};
 
 /// Tries of one commit. Each conflict means that another commit changed a row it had read.

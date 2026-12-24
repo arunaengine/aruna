@@ -11,7 +11,7 @@ pub(crate) mod cursor_repair;
 pub(crate) mod floor_repair;
 pub(crate) mod node_layout;
 pub(crate) mod topic_purge;
-mod topic_rows;
+pub(crate) mod topic_rows;
 
 /// The node state, with the realm and the secret the node derives its sealing keys from.
 pub(crate) fn node_state(db: &Database) -> Result<Option<PersistedNodeState>, ExplorerError> {

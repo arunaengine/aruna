@@ -5,11 +5,14 @@
 
 use super::{GraphId, node_id};
 use super::{MergeChecks, MergeOutput, MergeRequest, free_space, merge_node, stored_merge};
+use super::{OwnMark, check_state};
 use crate::bundle::tests::{check_serves, insert, seed_stopped, stopped_node};
+use crate::repair::topic_rows::{self, persisted_node_state};
 use crate::tests::fixtures::{built_kinds, env_lock, node_env, open_database};
-use crate::tests::fixtures::{open_graphs, write_old_node};
+use crate::tests::fixtures::{open_graphs, open_sync, write_old_node};
+use aruna_core::document_apply::cursor::AppliedCursor;
 use aruna_core::keyspaces::{
-    CRAQLE_GRAPHS_KEYSPACE, GRAPH_SPACE_PREFIX, MATERIALIZATION_JOB_KEYSPACE,
+    APPLIED_OPS_KEYSPACE, CRAQLE_GRAPHS_KEYSPACE, GRAPH_SPACE_PREFIX, MATERIALIZATION_JOB_KEYSPACE,
     MATERIALIZATION_STATUS_KEYSPACE, METADATA_ACTOR_KEYSPACE, SYNC_SPACE_PREFIX,
 };
 use aruna_core::metadata::{MaterializationState, MaterializationStatusRecord, MetadataActor};
@@ -17,6 +20,8 @@ use aruna_core::structs::identity::node_layout::StoreMerge;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use commonstorage::backup::BackupError;
 use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
+use irokle::oplog::Oplog;
+use irokle::{Ed25519Signer, ReplicationPolicy, Signer, TopicGenesis, TopicId, actor_id_for};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use ulid::Ulid;
@@ -442,6 +447,47 @@ fn checks_name_gaps() {
     };
     assert_eq!(checks, expected);
     assert_eq!(checks.open_work[MATERIALIZATION_JOB_KEYSPACE], 1);
+}
+
+// Own events are in the mark of a topic, not in its cursor. They count as open only in neither.
+#[test]
+fn own_events_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = open_database(&stopped_node(dir.path()).database_dir);
+    let key = persisted_node_state(&main).unwrap().unwrap().net_secret_key;
+    let signer = Ed25519Signer::from_bytes(&key);
+    let topic = TopicId::hash(b"own");
+    let actor = actor_id_for(topic, signer.peer_id());
+    let genesis = TopicGenesis {
+        event_type_id: "test".to_string(),
+        initial_peers: Default::default(),
+        replication_policy: ReplicationPolicy::default(),
+    };
+    let sync = open_sync(&main);
+    let created = Oplog::with_storage(sync).create_topic_genesis(topic, actor, genesis, &signer);
+    let op_id = created.unwrap().id;
+    let cursor = AppliedCursor {
+        lineage: op_id,
+        ..AppliedCursor::default()
+    };
+    let cursor = postcard::to_allocvec(&cursor).unwrap();
+    insert(
+        &main,
+        APPLIED_OPS_KEYSPACE,
+        &topic_rows::cursor_key(&topic),
+        &cursor,
+    );
+    let marks = format!("{SYNC_SPACE_PREFIX}{}", topic_rows::PUBLISHED_KEYSPACE);
+    for (applied, behind) in [(0, 1), (1, 0)] {
+        let mark = OwnMark {
+            seq: 1,
+            op_id,
+            applied,
+        };
+        insert(&main, &marks, topic.as_bytes(), &mark.row());
+        let checks = check_state(&main).unwrap();
+        assert_eq!((checks.cursors, checks.cursors_behind), (1, behind));
+    }
 }
 
 /// The document whose graph [`write_old_node`] wrote with one edit, and one with only a policy.
