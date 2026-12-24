@@ -20,6 +20,7 @@ use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::blob::{BackendRef, BlobVersion, VersionKey};
+use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::encryption::{
     BucketEncryption, BucketKeyRecord, BucketKeyRef, KeyState,
 };
@@ -719,6 +720,45 @@ async fn delete_respects_policy() {
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn refuses_bound_buckets() {
+    // A bucket stored on several nodes is neither the source nor the target of a sync.
+    let mut accepted = Vec::new();
+    for bound in ["source", "target"] {
+        let (_storage_dir, state, auth, _) = test_state().await;
+        let mut info = bucket_info(&state, bound).await.unwrap();
+        info.distribution = Some(DistributionBinding {
+            set_id: Ulid::from_bytes([7; 16]),
+            member_id: Ulid::from_bytes([8; 16]),
+            incarnation: 1,
+            revision: Default::default(),
+        });
+        let (key, value) = (bound.as_bytes().to_vec(), info.to_bytes().unwrap());
+        write_doc(
+            &state.get_ctx(),
+            S3_BUCKET_KEYSPACE,
+            key.into(),
+            value.into(),
+        )
+        .await;
+        let created = create_sync(
+            State(state.clone()),
+            UnrestrictedAuth(auth),
+            Extension(Some(ValidatedBearer::new_for_test("sync-test-token"))),
+            JsonBody(create_request(state.get_node_id())),
+        )
+        .await;
+        let rows = row_count(&state, RELATIONSHIP_OUT_KEYSPACE).await
+            + row_count(&state, RELATIONSHIP_IN_KEYSPACE).await;
+        if rows > 0 || !matches!(created, Err(ServerError::Conflict(_))) {
+            accepted.push(bound);
+        }
+    }
+    assert!(accepted.is_empty(), "accepted as {accepted:?}");
+    let remote = MetadataError::Backend("distributed_bucket".to_string());
+    assert!(matches!(map_mirror_error(remote), ServerError::Conflict(_)));
 }
 
 #[test]

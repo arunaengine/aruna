@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::ArunaS3Service;
+use super::bucket::bound_refusal;
 use super::view::InputView;
 use crate::s3::cors::{map_bucket_cors, parse_bucket_cors};
 use crate::s3::error::IntoS3Error;
@@ -308,6 +309,10 @@ pub(super) async fn put_bucket_replication(
             error!(error = "Missing policy context");
             s3_error!(InternalError, "Missing policy context")
         })?;
+    let info = req.extensions.get::<BucketInfo>();
+    if info.is_some_and(|info| info.distribution.is_some()) {
+        return Err(bound_refusal());
+    }
     let bucket = req.input.bucket;
     let targets =
         adapter.parse_replication_targets(&bucket, &req.input.replication_configuration)?;

@@ -72,6 +72,8 @@ pub struct MirrorServeOperation {
     vouched: bool,
     auth: Option<AuthContext>,
     bucket: String,
+    /// The bucket is stored on several nodes, so it takes no mirror.
+    bound: bool,
     direction: SyncRelationshipDirection,
     stage: MirrorStage,
 }
@@ -127,7 +129,10 @@ impl Operation for MirrorServeOperation {
                 Err(_) => reject("mirror_internal"),
             },
             MirrorStage::Bucket => match result.child::<BucketInfo, GetBucketError>()? {
-                Ok(info) => self.authorize(MirrorStage::Authorize(None), local, info.group_id),
+                Ok(info) => {
+                    self.bound = info.distribution.is_some();
+                    self.authorize(MirrorStage::Authorize(None), local, info.group_id)
+                }
                 Err(GetBucketError::NotFound) => match self.request.source_group {
                     Some(group) => {
                         self.authorize(MirrorStage::Authorize(Some(group)), local, group)
@@ -143,6 +148,7 @@ impl Operation for MirrorServeOperation {
                         let create = CreateBucketOperation::new(self.bucket.clone(), info);
                         self.call(MirrorStage::Create, IoCall::child(create))
                     }
+                    None if self.bound => reject("distributed_bucket"),
                     None => self.store(),
                 },
                 Err(error) => denied(error),
@@ -211,6 +217,7 @@ impl MirrorServeOperation {
             request,
             auth: None,
             bucket: String::new(),
+            bound: false,
             direction: SyncRelationshipDirection::Incoming,
             stage: MirrorStage::Caller,
         }

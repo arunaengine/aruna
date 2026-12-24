@@ -21,10 +21,12 @@ use aruna_ops_data::replication::mirror_repair::kick::KickRepairOperation;
 use aruna_ops_data::replication::mirror_repair::record::MirrorRecordOperation;
 use aruna_ops_data::replication::mirror_repair::remove::RemoveMirrorOperation;
 use aruna_ops_data::replication::mirror_repair::request::MirrorRequestOperation;
-use aruna_ops_data::replication::sync_relationship::SyncRelationshipDirection;
 use aruna_ops_data::replication::sync_relationship::delete::DeleteRelationshipOperation;
 use aruna_ops_data::replication::sync_relationship::list::ListRelationshipsOperation;
 use aruna_ops_data::replication::sync_relationship::store::StoreRelationshipOperation;
+use aruna_ops_data::replication::sync_relationship::{
+    SyncRelationshipDirection, SyncRelationshipError,
+};
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::document_repository::GetConfigOperation;
@@ -33,7 +35,7 @@ use s3s::dto::{
     DeleteMarkerReplication, DeleteMarkerReplicationStatus, Destination, ReplicationConfiguration,
     ReplicationRule, ReplicationRuleStatus,
 };
-use s3s::{S3Result, s3_error};
+use s3s::{S3Error, S3Result, s3_error};
 use std::collections::BTreeSet;
 use tracing::{error, warn};
 
@@ -342,6 +344,9 @@ impl ArunaS3Service {
             )
             .await
             .map_err(map_authorize_error)?;
+            if bucket_info.distribution.is_some() {
+                return Err(bound_refusal());
+            }
             return self
                 .store_sync_relationship(relationship.clone(), SyncRelationshipDirection::Incoming)
                 .await;
@@ -373,6 +378,11 @@ impl ArunaS3Service {
                 }
                 aruna_core::metadata::MetadataError::Backend(message) if message == "not_found" => {
                     s3_error!(NoSuchBucket, "Replication target bucket does not exist")
+                }
+                aruna_core::metadata::MetadataError::Backend(message)
+                    if message == "distributed_bucket" =>
+                {
+                    bound_refusal()
                 }
                 error => s3_error!(InternalError, "Replication target error: {}", error),
             })
@@ -434,6 +444,11 @@ impl ArunaS3Service {
             );
         }
     }
+}
+
+/// The refusal of a replication rule from or to a bucket that is stored on several nodes.
+pub(super) fn bound_refusal() -> S3Error {
+    s3_error!(InvalidRequest, "{}", SyncRelationshipError::Distributed)
 }
 
 /// Whether the rule is for a part of its bucket; clients send an empty prefix for all of it.
