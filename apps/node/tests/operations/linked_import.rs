@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::bucket_overflow::purge;
 use crate::job_calls::insert_job;
 use crate::job_calls::{claim_job, complete_job, transition_to_running};
 use aruna::tasks::job_host::run_backend_import;
@@ -28,7 +29,8 @@ use aruna_core::structs::identity::realm::{
     RealmAuthorizationDocument, RealmConfigDocument, RealmId, RealmNodeKind,
 };
 use aruna_core::structs::storage::backend_import::{
-    BackendImport, BackendImportSpec, DEFAULT_PATTERN, PlainPath, WriteIntent, intent_key,
+    BackendImport, BackendImportSpec, DEFAULT_PATTERN, PLAIN_PATTERN, PlainPath, WriteIntent,
+    intent_key,
 };
 use aruna_core::structs::storage::blob::{
     Backend, BackendConfig, BackendLocation, BackendRef, BlobHeadKey, BlobVersion, BucketInfo,
@@ -881,9 +883,16 @@ async fn s3_purges_named() {
     let kept: Vec<_> = (files.iter()).map(|file| file.kept.is_some()).collect();
     assert_eq!(kept, [false, true]);
 
-    let job = claimed(&context, 0xE7, JobPayload::StoragePurge(spec.clone())).await;
+    purge_files(&context, &spec).await;
+    assert!(!exists(&context, &named).await);
+    assert!(exists(&context, "old/b.txt").await);
+}
+
+/// Purges `spec` with its linked files and releases them.
+async fn purge_files(context: &TestContext, spec: &StoragePurgeSpec) {
+    let job = claimed(context, 0xE7, JobPayload::StoragePurge(spec.clone())).await;
     let JobRunOutcome::Succeeded(JobResultPayload::StoragePurge(result)) =
-        run_storage_purge(&job, &spec, true).await
+        run_storage_purge(&job, spec, true).await
     else {
         panic!("the purge did not succeed")
     };
@@ -911,8 +920,70 @@ async fn s3_purges_named() {
     )
     .await
     .unwrap();
-    assert!(!exists(&context, &named).await);
-    assert!(exists(&context, "old/b.txt").await);
+}
+
+/// Makes the provider bucket of the rule keep the versions of its files.
+async fn keep_versions(context: &TestContext) {
+    use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+    use aws_sdk_s3::types::{BucketVersioningStatus, VersioningConfiguration};
+    let access = variable("ARUNA_TEST_S3_ACCESS_KEY");
+    let secret = variable("ARUNA_TEST_S3_SECRET_KEY");
+    let config = aws_sdk_s3::config::Builder::new()
+        .behavior_version(BehaviorVersion::latest())
+        .region(Region::new("us-east-1"))
+        .credentials_provider(Credentials::new(access, secret, None, None, "aruna-test"))
+        .endpoint_url(variable("ARUNA_TEST_S3_ENDPOINT"))
+        .force_path_style(true)
+        .build();
+    let versioning = VersioningConfiguration::builder()
+        .status(BucketVersioningStatus::Enabled)
+        .build();
+    let put = aws_sdk_s3::Client::from_conf(config).put_bucket_versioning();
+    let put = put.bucket(&context.folder);
+    let put = put.versioning_configuration(versioning).send().await;
+    put.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a real S3 endpoint (ARUNA_TEST_S3_* variables)"]
+async fn s3_purge_lasts() {
+    // On a storage with versions, the file of a version deleted before a purge is left at the
+    // path. The next import run passes it over, and imports a new file only at an empty path.
+    for deleted in [Some(0), Some(1), None] {
+        let context = setup_link("", PLAIN_PATTERN).await;
+        keep_versions(&context).await;
+        let first = upload(&context, "a.txt", b"first").await;
+        let second = upload(&context, "a.txt", b"second file").await;
+        let path = format!("{}/a.txt", context.folder);
+        let ids = [first, second].map(|put| {
+            assert_eq!(put.location.backend_path, path);
+            put.version_id
+        });
+        if let Some(at) = deleted {
+            purge(&context, "a.txt", ids[at]).await;
+        }
+        let spec = StoragePurgeSpec {
+            scope: StoragePurgeScope::File {
+                bucket: BUCKET.to_string(),
+                key: "a.txt".to_string(),
+            },
+            group_id: context.group_id,
+            auth_context: context.auth.clone(),
+            node_id: context.node_id,
+        };
+        purge_files(&context, &spec).await;
+        let left = u64::from(deleted.is_some());
+        assert_eq!(
+            run_import(&context, 0xC3).await,
+            (0, left, 0),
+            "{deleted:?}"
+        );
+        assert!(!has_key(&context, "a.txt").await);
+        if deleted.is_none() {
+            place_at(&context, path, b"new").await;
+            assert_eq!(run_import(&context, 0xD4).await, (1, 0, 0));
+        }
+    }
 }
 
 #[tokio::test]
