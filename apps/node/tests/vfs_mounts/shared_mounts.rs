@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use aruna_api::routes::storage::nfs::StagePage;
 use aruna_nfs::types::share;
-use aruna_nfs::{IoState, NfsBackend, NfsStat4, ObjectRef, OwnerKey, ShareRequest};
+use aruna_nfs::{IoState, NfsBackend, NfsStat4, ObjectRef, OwnerKey, ShareRequest, StableHow};
 use aruna_ops_data::vfs::recovery::{ColdStart, ColdStartOperation};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_smb::{ArunaSmbBackend, Disposition, ObjectKind, OpenRequest, Scope, SmbBackend};
@@ -676,5 +676,66 @@ async fn newest_steps(mounts: &Mounts) -> TestResult<()> {
     let files = checkpoints(&stage_dir)?;
     let (path, _) = files.first().ok_or("the edit left no checkpoint")?;
     assert_eq!(std::fs::read(path)?, b"saved EDITion");
+    Ok(())
+}
+
+#[tokio::test]
+async fn old_reader_keeps() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = old_reader_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// An NFS reader still holds the file as it was before a refused SMB edit left it. Its close
+/// does not touch what a new NFS writer has saved in the same file since.
+async fn old_reader_steps(mounts: &Mounts) -> TestResult<()> {
+    let context = mounts.seed.context.clone();
+    mounts.put("shared.txt", b"first version").await?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let (nfs, caller) = mounts.nfs_caller(context.clone(), &mount).await?;
+    let (smb, scope) = mounts.smb_caller(context).await?;
+    let failed = |status: NfsStat4| format!("the NFS call failed: {status:?}");
+    let root = ObjectRef {
+        mount_id: caller.export.mount_id,
+        object_id: caller.export.root,
+    };
+    let found = nfs.lookup(&caller, root, "shared.txt").await;
+    let object = found.map_err(failed)?;
+    let request = |owner: &'static [u8], access| ShareRequest {
+        owner: OwnerKey {
+            client_id: 1,
+            owner: owner.into(),
+        },
+        access,
+        deny: 0,
+    };
+    let reader = request(b"reader", share::READ);
+    let opened = nfs.open(&caller, object, &reader).await;
+    opened.map_err(failed)?;
+    let handle = smb_edit(&smb, &scope, "shared.txt", (0, b"EDIT!")).await?;
+    mounts.put("shared.txt", b"NEWER version").await?;
+    let closed = smb.close(&scope, handle).await;
+    assert!(closed.is_err(), "the close reports the refused edit");
+    wait_until("recovery keeps the edit", WAIT_CAP, || async {
+        let kept = kept_stages(mounts).await;
+        kept.is_ok_and(|kept| kept == ["shared.txt: lost_life"])
+    })
+    .await?;
+
+    let writer = request(b"writer", share::BOTH);
+    let opened = nfs.open(&caller, object, &writer).await;
+    opened.map_err(failed)?;
+    let state = IoState::Open {
+        owner: writer.owner.clone(),
+        lock_owner: None,
+    };
+    let data = b"SAVED"[..].into();
+    let saved = nfs.write(&caller, object, &state, 0, data, StableHow::FileSync);
+    saved.await.map_err(failed)?;
+    assert_eq!(nfs.close(&caller, object, &reader.owner).await, Ok(()));
+    assert_eq!(kept_stages(mounts).await?, ["shared.txt: lost_life"]);
+    assert_eq!(nfs.close(&caller, object, &writer.owner).await, Ok(()));
+    assert_eq!(mounts.get("shared.txt").await?, b"SAVED version");
     Ok(())
 }

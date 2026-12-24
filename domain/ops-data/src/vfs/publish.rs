@@ -1502,7 +1502,14 @@ impl VfsCloseOperation {
                 .summary
                 .as_ref()
                 .is_some_and(|summary| summary.remaining_opens > 0 && summary.delete_pending);
-        let Some(stage) = self.input.stage.as_ref() else {
+        // A detached instance's handle may name the checkpoint of a newer instance by now.
+        let foreign = |stage: &&NfsStageRecord| {
+            let summary = self.summary.as_ref();
+            summary.is_some_and(|summary| {
+                summary.detached.is_some() && summary.stage_id != Some(stage.stage_id)
+            })
+        };
+        let Some(stage) = self.input.stage.as_ref().filter(|stage| !foreign(stage)) else {
             return Ok(Next::Done(if defer_delete {
                 CloseOutcome::DeleteDeferred
             } else {
