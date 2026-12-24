@@ -307,6 +307,65 @@ mod coverage {
         assert_eq!((versions.0, uploads.0), (2, 2));
     }
 
+    #[tokio::test]
+    async fn hides_link_targets() {
+        // A link to a target the caller may not read is neither counted nor named by a marker,
+        // here as the last of the versions one call reads.
+        use crate::tests::distributed::{hidden_link, write, write_link};
+        use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE};
+        use aruna_core::structs::storage::blob::{
+            BlobHeadKey, BlobVersion, CurrentVersionPointer, VersionKey,
+        };
+        let node = node_state().await;
+        let markers = (2..MAX_PREFLIGHT_LIMIT).map(|index| format!("a/{index:04}"));
+        for key in markers.chain(["c.txt".to_string()]) {
+            let id = Ulid::generate();
+            let version = BlobVersion::deleted(SystemTime::UNIX_EPOCH, node.owner.user_id);
+            let at = VersionKey::new(BUCKET, key.clone(), id).to_bytes().unwrap();
+            let version = version.to_bytes().unwrap();
+            write(&node.state, BLOB_VERSIONS_KEYSPACE, at, version).await;
+            let at = BlobHeadKey::new(BUCKET, key).to_bytes().unwrap();
+            let head = CurrentVersionPointer::new(id).to_bytes().unwrap();
+            write(&node.state, BLOB_HEAD_KEYSPACE, at, head).await;
+        }
+        write_link(&node, "a/open", node.group_id).await;
+        hidden_link(&node, "b.txt").await;
+
+        let (mut counted, mut named) = ((0, 0), Vec::new());
+        let mut marker = (None, None);
+        loop {
+            let request = DeletionPreflightRequest {
+                scope: PurgeScopeRequest::Bucket {
+                    bucket: BUCKET.to_string(),
+                },
+                limit: None,
+                version_key_marker: marker.0.take(),
+                version_id_marker: marker.1.take(),
+                multipart_key_marker: None,
+                multipart_upload_marker: None,
+            };
+            let (_, Json(page)) = deletion_preflight(
+                State(node.state.clone()),
+                RealmAuth(node.owner.clone()),
+                Extension(None),
+                JsonBody(request),
+            )
+            .await
+            .unwrap();
+            counted.0 += page.counts.current_heads;
+            counted.1 += page.counts.delete_markers;
+            let next = page.truncation;
+            marker = (next.next_version_key, next.next_version_marker);
+            named.extend(marker.0.clone());
+            if !next.versions_truncated {
+                break;
+            }
+        }
+        let link_named = named.contains(&"b.txt".to_string());
+        let read = (counted, named.len(), link_named);
+        assert_eq!(read, ((1, MAX_PREFLIGHT_LIMIT as u64 - 1), 1, false));
+    }
+
     /// An ordinary bucket's references are not evaluated; a distributed bucket asks the set's
     /// postings on the metadata nodes.
     #[tokio::test]
