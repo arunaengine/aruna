@@ -2,11 +2,15 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::fixtures::{identity, node, realm, single_event, wrapped};
+use super::super::fixtures::{
+    check_plan, config_target, config_topic, identity, node, realm, single_event, wrapped,
+};
 use super::super::plan_tests::{Stored, run};
 use super::*;
 use crate::admin_documents::KnownClocks;
+use crate::config_authority::AdminEventValidation;
 use crate::keyspaces::SYNC_QUARANTINE_KEYSPACE;
+use crate::structs::placement::record::PlacementRef;
 
 fn clock(number: u64) -> AdminDocumentClock {
     AdminDocumentClock::default().with_observed(node(), number)
@@ -154,4 +158,32 @@ fn refusal_moves_clock() {
     assert_eq!(ran.deletes, [row]);
     let evidence = |(space, ..): &(&str, _, _)| *space == SYNC_QUARANTINE_KEYSPACE;
     assert!(ran.writes.iter().any(evidence));
+}
+
+// Only an event signed by its origin can wait, and what applies together with it counts as here.
+#[test]
+fn check_answers_waiting() {
+    let secret = iroh::SecretKey::from_bytes(&[2; 32]);
+    let mut event = single_event(3);
+    event.observed = clock(2);
+    let verdict = |ahead: u64, signed: bool, rows: &Stored| {
+        let mut check = check_plan(event.clone());
+        assert_eq!(
+            (check.topic_id, &check.target),
+            (config_topic(), &config_target())
+        );
+        if signed {
+            check.signature = secret.sign(&event.signing_bytes(&PlacementRef::NIL).unwrap());
+        }
+        check.ahead = clock(ahead);
+        run(check, rows).output.unwrap().0
+    };
+    let rows = |number| stored(&[(config(), clock(number))]);
+    assert_eq!(verdict(0, true, &rows(1)), AdminEventValidation::Waiting);
+    assert!(matches!(
+        verdict(0, false, &rows(1)),
+        AdminEventValidation::Invalid(_)
+    ));
+    assert_ne!(verdict(0, true, &rows(2)), AdminEventValidation::Waiting);
+    assert_ne!(verdict(2, true, &rows(1)), AdminEventValidation::Waiting);
 }

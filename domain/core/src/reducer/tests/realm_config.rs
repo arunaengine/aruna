@@ -1273,6 +1273,21 @@ fn kinds_follow_clocks() {
     assert_eq!(state.kind_known(&node(5), None, &clocks[4]), Some(Server));
 }
 
+// A refused event moves only the clock, so the first node can still found the realm.
+#[test]
+fn refusal_keeps_founding() {
+    use crate::config_authority::{AdminEventValidation, validate_config_authority};
+    let mut state = realm_config_state();
+    state.clock.advance(node(9), 1);
+    let op = AdminDocumentOperation::ConfigNodeEnsured {
+        node_id: node(1),
+        kind: RealmNodeKind::Management,
+    };
+    let event = realm_config_event(1, node(1), 1, AdminDocumentClock::default(), op);
+    let verdict = validate_config_authority(None, &event, Some(&state));
+    assert_eq!(verdict, AdminEventValidation::Accepted);
+}
+
 // The clock of the node changes names replaced ones too. Without them the first kind of node 5
 // would count again, since the later change of node 1 covers it and its successor would be missing.
 #[test]

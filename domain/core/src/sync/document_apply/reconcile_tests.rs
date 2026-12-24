@@ -161,6 +161,7 @@ fn holds_reconcile_scope() {
 fn plans_requested_topics() {
     let topics = vec![config_topic(), other_topic(), config_topic()];
     let plan = PendingWorkPlan {
+        realm_id: realm(),
         topics: topics.clone(),
     };
     let mut pass = ReconcileTopicsOperation::new(realm(), topics);
@@ -170,6 +171,70 @@ fn plans_requested_topics() {
     let planned = plan.plan(&mut PlanRows::with_rows(known, 1)).unwrap();
     assert_eq!(planned.output, work(&[config_topic(), other_topic()]));
     assert!(planned.writes.is_empty() && planned.deletes.is_empty());
+}
+
+// The config and the realm roles come first, since other changes name their events.
+#[test]
+fn realm_topics_first() {
+    let rights = DocumentTarget::RealmAuthorization { realm_id: realm() };
+    let rights = rights.sync_topic_id(realm(), &PlacementRef::NIL);
+    let plan = PendingWorkPlan {
+        realm_id: realm(),
+        topics: vec![other_topic(), rights, config_topic()],
+    };
+    let known = [((APPLIED_OPS_KEYSPACE, deferred_topics_key()), None)];
+    let planned = plan.plan(&mut PlanRows::with_rows(known, 1)).unwrap();
+    let first = work(&[config_topic(), rights, other_topic()]);
+    assert_eq!(planned.output, first);
+}
+
+fn ready_search() -> Answer {
+    Ok(Next::Call(plan_call(FindReadyPlan {
+        realm_id: realm(),
+        after: None,
+    })))
+}
+
+// A pass that took in admin events releases the events that waited for them before it moves the
+// cursor, also when it refused one, and searches again until nothing more is ready.
+#[test]
+fn waiting_released_last() {
+    let mut pass = applying();
+    let took_in = |rejections| BatchOutcome {
+        took_in: true,
+        rejections,
+        ..BatchOutcome::default()
+    };
+    let refused = took_in(vec![rejection()]);
+    assert_eq!(pass.next(child(refused)), ready_search());
+    let events = vec![super::super::fixtures::batch_event(wrapped(run_event(2)))];
+    let ready = ReadyEvents {
+        topics: [(other_topic(), events.clone())].into(),
+        after: None,
+    };
+    let release = ApplyBatchOperation::new(other_topic(), realm(), events, Vec::new()).releasing();
+    let release = Ok(Next::Call(IoCall::child(release)));
+    assert_eq!(pass.next(child(ready)), release);
+    assert_eq!(pass.next(child(took_in(Vec::new()))), ready_search());
+    assert_eq!(
+        pass.next(child(ReadyEvents::default())),
+        creates_plan(vec![(config_topic(), cursor_row())], vec![rejection()])
+    );
+}
+
+// A part of a pass moves cursors too, so what waits for its events is released before.
+#[test]
+fn part_releases_first() {
+    let mut pass = loading(&[config_topic(), other_topic()]);
+    pass.next(batch_answer(Some(batch()))).unwrap();
+    let outcome = BatchOutcome {
+        late_events: vec![late_event(); PASS_EVENT_LIMIT],
+        took_in: true,
+        ..BatchOutcome::default()
+    };
+    assert_eq!(pass.next(child(outcome)), ready_search());
+    pass.next(child(ReadyEvents::default())).unwrap();
+    assert_eq!(pass.stage, Stage::ApplyingPart);
 }
 
 #[test]
