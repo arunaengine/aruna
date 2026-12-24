@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use aruna_core::effects::StorageEffect;
+use aruna_core::effects::{IterEnd, IterStart, StorageEffect};
 use aruna_core::events::Event;
 use aruna_core::handle::{CommitPart, StoragePort};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE,
-    BLOB_VERSIONS_KEYSPACE, UPLOAD_KEYSPACE, USAGE_STATS_KEYSPACE,
+    APPLIED_ORDER_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
+    BLOB_RECLAIM_KEYSPACE, BLOB_VERSIONS_KEYSPACE, UPLOAD_KEYSPACE, USAGE_STATS_KEYSPACE,
 };
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::identity::realm::RealmId;
@@ -27,6 +27,7 @@ use aruna_core::structs::storage::routing::RoutingSnapshot;
 use aruna_core::structs::storage::usage::{
     BucketCounters, UsageCounters, usage_backend_keys, usage_bucket_key, usage_group_key,
 };
+use aruna_core::types::Key;
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_runner::explore::{Scenario, assert_sound};
@@ -459,6 +460,35 @@ async fn hold_thread(storage: &StorageHandle) -> mpsc::Sender<()> {
     open
 }
 
+/// Queues reads on the bulk lane that keep the storage thread busy whenever nothing waits on the
+/// other lane, from a runtime of their own whose time never pauses.
+async fn fill_lane(storage: &StorageHandle) {
+    let (bulk, (queued, waiting)) = (storage.bulk(), oneshot::channel());
+    std::thread::spawn(move || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_time().build().unwrap();
+        runtime.block_on(async {
+            let mut reads = tokio::task::JoinSet::new();
+            for _ in 0..2_000 {
+                let bulk = bulk.clone();
+                let read = StorageEffect::IterRange {
+                    key_space: APPLIED_ORDER_KEYSPACE,
+                    start: IterStart::At(Key::default()),
+                    end: IterEnd::Before(Key::from(&[0xff][..])),
+                    limit: usize::MAX,
+                    max_bytes: usize::MAX,
+                    txn_id: None,
+                };
+                reads.spawn(async move { bulk.send_storage_effect(read).await });
+            }
+            tokio::task::yield_now().await;
+            queued.send(()).unwrap();
+            reads.join_all().await;
+        });
+    });
+    waiting.await.unwrap();
+}
+
 /// The bulk lane of `real`, where the first commit waits behind many reads and a storage thread
 /// that stands still. `held` gets what lets the thread go on.
 fn busy_lane(real: &StorageHandle, held: oneshot::Sender<mpsc::Sender<()>>) -> StorageHandle {
@@ -474,16 +504,7 @@ fn busy_lane(real: &StorageHandle, held: oneshot::Sender<mpsc::Sender<()>>) -> S
                 let bulk = real.bulk();
                 if let Some(held) = held {
                     let open = hold_thread(&real).await;
-                    for _ in 0..4_000 {
-                        let bulk = bulk.clone();
-                        let read = StorageEffect::Read {
-                            key_space: BLOB_HEAD_KEYSPACE,
-                            key: b"ahead".as_slice().into(),
-                            txn_id: None,
-                        };
-                        tokio::spawn(async move { bulk.send_storage_effect(read).await });
-                    }
-                    tokio::task::yield_now().await;
+                    fill_lane(&real).await;
                     held.send(open).unwrap();
                 }
                 let Event::Storage(event) = bulk.send_storage_effect(effect).await else {
@@ -505,6 +526,16 @@ async fn late_commit_refused() {
     let storage = FjallStorage::open_test(rows.path().to_str().unwrap()).unwrap();
     let context = with_blob(&test_context(storage.clone()), files.path()).await;
     create_test_bucket(&context, group(), owner(), BUCKET).await;
+    // What the reads ahead of the commit read.
+    let writes = (0..2_000_u32).map(|row| {
+        let key = Key::from(&row.to_be_bytes()[..]);
+        (APPLIED_ORDER_KEYSPACE, key.clone(), key)
+    });
+    let writes = StorageEffect::BatchWrite {
+        writes: writes.collect(),
+        txn_id: None,
+    };
+    storage.send_storage_effect(writes).await;
     let (held, holding) = oneshot::channel();
     let late = DriverContext {
         storage_handle: busy_lane(&storage, held),
