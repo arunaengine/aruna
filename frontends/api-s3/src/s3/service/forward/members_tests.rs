@@ -137,6 +137,32 @@ async fn head_through_holder() {
     assert_eq!(output.version_id.as_deref(), Some(version.as_str()));
 }
 
+// The AWS command line asks for the tags of a file before it copies it in parts: a version a
+// HEAD describes has none, here and through the member that holds it.
+#[tokio::test]
+async fn empty_tag_set() {
+    let members = members(3, &["h", "p"], 0).await;
+    let version = put(&members, 1, "q/far", b"held").await;
+    for on in [2, 0] {
+        let node = &members.nodes[on];
+        let tags = async |key: &str| {
+            let input = s3s::dto::GetObjectTaggingInput {
+                bucket: BUCKET.to_string(),
+                key: key.to_string(),
+                ..Default::default()
+            };
+            let get = request(input, Method::GET, members.user_on(on), node.bucket().await);
+            let answer = node.service.get_object_tagging(at(get, key, "tagging"));
+            answer.await.map(|response| response.output)
+        };
+        let output = tags("q/far").await.unwrap();
+        assert!(output.tag_set.is_empty());
+        assert_eq!(output.version_id.as_deref(), Some(version.as_str()));
+        let missing = tags("q/none").await.unwrap_err();
+        assert_eq!(missing.status_code(), Some(http::StatusCode::NOT_FOUND));
+    }
+}
+
 // A delete of a key another member coordinates sets its marker there, and a bulk delete
 // keeps local keys and exact versions here while each foreign key goes to its coordinator.
 #[tokio::test]
@@ -909,7 +935,9 @@ async fn part_copy_paths() {
         copy.headers
             .insert("x-amz-copy-source", header.parse().unwrap());
         let output = node.service.upload_part_copy(copy).await.unwrap().output;
-        assert!(output.copy_part_result.is_some(), "{source}");
+        // The completion of an upload with a composite SHA256 has to name each part's checksum.
+        let part = output.copy_part_result.expect("a part result");
+        assert!(part.checksum_sha256.is_some(), "{source}");
     }
     assert_eq!(
         listed(&members, 0, key, &upload_id).await,
@@ -1836,6 +1864,15 @@ async fn copies_answer_stale() {
         let answer = node.service.head_object(head).await.unwrap();
         assert_eq!(answer.output.content_length, Some(3));
         assert_eq!(answer.headers.get(STALE_HEADER).unwrap(), stale.as_str());
+        let input = s3s::dto::GetObjectTaggingInput {
+            bucket: BUCKET.to_string(),
+            key: "k/1".to_string(),
+            ..Default::default()
+        };
+        let tags = request(input, Method::GET, members.user_on(on), node.bucket().await);
+        let answer = node.service.get_object_tagging(at(tags, "k/1", "tagging"));
+        let mark = answer.await.unwrap().headers.remove(STALE_HEADER);
+        assert_eq!(mark.expect("the tags are marked"), stale.as_str());
 
         let error = get_error(&members, on, "k/none").await;
         assert_eq!(*error.code(), s3s::S3ErrorCode::NoSuchKey);
